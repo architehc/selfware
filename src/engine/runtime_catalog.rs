@@ -568,9 +568,10 @@ pub fn min_cuda_version_for_pack(pack: &RuntimePackSpec) -> Option<(u32, u32)> {
 /// against CUDA driver version mismatches (`CUDA driver version is insufficient`).
 ///
 /// When `preferred == AcceleratorBackend::NvidiaCuda` and `hw.cuda_driver_version`
-/// is older than `min_cuda_version_for_pack(pack)`, refuses the incompatible CUDA
-/// archive and routes cleanly to `Vulkan` (when `hw.vulkan_available`) or the host
-/// CPU pack, returning an honest diagnostic note alongside the selected pack.
+/// is unmeasured (`None`) or older than `min_cuda_version_for_pack(pack)`, refuses
+/// the prebuilt CUDA archive and routes cleanly to `Vulkan` (when
+/// `hw.vulkan_available`) or the host CPU pack, returning an honest diagnostic note
+/// alongside the selected pack.
 pub fn select_runtime_pack_for_hardware(
     family: RuntimeFamily,
     hw: &HardwareProfile,
@@ -641,7 +642,46 @@ pub fn select_runtime_pack_for_hardware(
                 );
                 return (cpu_pack, Some(note));
             }
-            return (Some(cuda_candidates[0]), None);
+
+            let skipped = cuda_candidates[0];
+            let (req_maj, req_min) = min_cuda_version_for_pack(skipped).unwrap_or((12, 0));
+            if hw.vulkan_available {
+                if let Some(vk) = RUNTIME_PACKS.iter().find(|p| {
+                    p.family == family
+                        && p.os.eq_ignore_ascii_case(&hw.os)
+                        && p.arch.eq_ignore_ascii_case(&hw.arch)
+                        && p.backend == AcceleratorBackend::Vulkan
+                }) {
+                    let note = format!(
+                        "CUDA driver version is unmeasured (None); refusing prebuilt CUDA {}.{} pack ({}) and routing to {}",
+                        req_maj,
+                        req_min,
+                        skipped.archive_name,
+                        vk.backend.as_str(),
+                    );
+                    return (Some(vk), Some(note));
+                }
+            }
+            let cpu_pack = RUNTIME_PACKS.iter().find(|p| {
+                p.family == family
+                    && p.os.eq_ignore_ascii_case(&hw.os)
+                    && p.arch.eq_ignore_ascii_case(&hw.arch)
+                    && !p.backend.is_gpu()
+            });
+            let fallback_label = cpu_pack
+                .map(|p| p.backend.as_str())
+                .unwrap_or(match family {
+                    RuntimeFamily::StrataInkling => "llama-upstream",
+                    _ => hw.cpu_backend().as_str(),
+                });
+            let note = format!(
+                "CUDA driver version is unmeasured (None); refusing prebuilt CUDA {}.{} pack ({}) and routing to {}",
+                req_maj,
+                req_min,
+                skipped.archive_name,
+                fallback_label,
+            );
+            return (cpu_pack, Some(note));
         }
     }
 
@@ -1518,7 +1558,54 @@ pub(crate) fn verify_cached_runtime_pack(
     if !actual_sha.eq_ignore_ascii_case(&marker.binary_sha256) {
         return None;
     }
+
+    let mut search_dir_opt = Some(bin_dir);
+    let mut archive_verified = false;
+    for _ in 0..4 {
+        let Some(search_dir) = search_dir_opt else {
+            break;
+        };
+        let archive_candidate = search_dir.join(pack.archive_name);
+        if archive_backs_binary_digest(&archive_candidate, pack, &actual_sha) {
+            archive_verified = true;
+            break;
+        }
+        search_dir_opt = search_dir.parent();
+    }
+    if !archive_verified {
+        return None;
+    }
     Some(found)
+}
+
+fn reject_symlink_path(path: &Path, label: &str) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing symlink at {label} ({})", path.display());
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("inspecting {label} {}", path.display())),
+    }
+}
+
+fn validate_runtime_pack_dir_tree(boot_dir: &Path, bin_dir: &Path) -> Result<()> {
+    reject_symlink_path(boot_dir, "boot_dir")?;
+    if let Ok(rel) = bin_dir.strip_prefix(boot_dir) {
+        let mut cur = boot_dir.to_path_buf();
+        for comp in rel.components() {
+            cur.push(comp);
+            reject_symlink_path(&cur, "runtime pack path")?;
+        }
+    } else {
+        if let Some(parent) = bin_dir.parent() {
+            reject_symlink_path(parent, "bin_dir parent")?;
+        }
+        reject_symlink_path(bin_dir, "bin_dir")?;
+    }
+    Ok(())
 }
 
 /// Download, SHA-256 verify, and extract a pinned [`RuntimePackSpec`] under
@@ -1535,6 +1622,7 @@ pub async fn ensure_runtime_pack(boot_dir: &Path, pack: &RuntimePackSpec) -> Res
     static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
     let bin_dir = boot_dir.join(pack.install_subdir());
+    validate_runtime_pack_dir_tree(boot_dir, &bin_dir)?;
     let bin_name = pack.family.binary_name(pack.os);
     if let Some(verified) = verify_cached_runtime_pack(&bin_dir, pack) {
         return Ok(verified);
@@ -1547,6 +1635,7 @@ pub async fn ensure_runtime_pack(boot_dir: &Path, pack: &RuntimePackSpec) -> Res
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
+    validate_runtime_pack_dir_tree(boot_dir, &bin_dir)?;
     let archive_path = boot_dir.join(pack.archive_name);
 
     let mut client_builder =
@@ -1607,29 +1696,44 @@ pub async fn ensure_runtime_pack(boot_dir: &Path, pack: &RuntimePackSpec) -> Res
             actual_sha
         );
     }
-    crate::session::checkpoint::replace_atomically(&partial, &archive_path)?;
 
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staged_archive = boot_dir.join(format!(
+        ".staging.{}.{seq}.{}",
+        std::process::id(),
+        pack.archive_name
+    ));
+    if let Err(err) = crate::session::checkpoint::replace_atomically(&partial, &staged_archive) {
+        let _ = std::fs::remove_file(&partial);
+        let _ = std::fs::remove_file(&staged_archive);
+        return Err(err.into());
+    }
+
     let staging_dir = bin_dir.with_file_name(format!("bin.staging.{}.{seq}", std::process::id()));
     if staging_dir.exists() {
         let _ = std::fs::remove_dir_all(&staging_dir);
     }
-    std::fs::create_dir_all(&staging_dir)
-        .with_context(|| format!("creating staging dir {}", staging_dir.display()))?;
+    if let Err(err) = std::fs::create_dir_all(&staging_dir)
+        .with_context(|| format!("creating staging dir {}", staging_dir.display()))
+    {
+        let _ = std::fs::remove_file(&staged_archive);
+        return Err(err);
+    }
 
     let strip_hint = matches!(
         pack.family,
         RuntimeFamily::LlamaUpstream | RuntimeFamily::LlamaPrism
     );
     let extract_res =
-        extract_runtime_archive(&archive_path, pack.archive_name, &staging_dir, strip_hint);
-    let _ = std::fs::remove_file(&archive_path);
+        extract_runtime_archive(&staged_archive, pack.archive_name, &staging_dir, strip_hint);
     if let Err(err) = extract_res {
+        let _ = std::fs::remove_file(&staged_archive);
         let _ = std::fs::remove_dir_all(&staging_dir);
         return Err(err);
     }
 
     let Some(staged_bin) = find_extracted_runtime_binary(&staging_dir, bin_name) else {
+        let _ = std::fs::remove_file(&staged_archive);
         let _ = std::fs::remove_dir_all(&staging_dir);
         bail!(
             "extracted {} into {} but {} was not found",
@@ -1640,16 +1744,123 @@ pub async fn ensure_runtime_pack(boot_dir: &Path, pack: &RuntimePackSpec) -> Res
     };
 
     if let Err(err) = write_verified_pack_marker(&staging_dir, pack.sha256, &staged_bin) {
+        let _ = std::fs::remove_file(&staged_archive);
         let _ = std::fs::remove_dir_all(&staging_dir);
         return Err(err);
     }
 
-    if bin_dir.exists() {
-        std::fs::remove_dir_all(&bin_dir)
-            .with_context(|| format!("removing unverified runtime dir {}", bin_dir.display()))?;
+    validate_runtime_pack_dir_tree(boot_dir, &bin_dir)?;
+    if let Err(err) = reject_symlink_path(&archive_path, "runtime pack archive") {
+        let _ = std::fs::remove_file(&staged_archive);
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(err);
     }
+
+    let backup_archive = boot_dir.join(format!(
+        ".backup.{}.{seq}.{}",
+        std::process::id(),
+        pack.archive_name
+    ));
+    let _ = std::fs::remove_file(&backup_archive);
+    let had_existing_archive = match std::fs::symlink_metadata(&archive_path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            if let Err(err) = std::fs::rename(&archive_path, &backup_archive) {
+                let _ = std::fs::remove_file(&staged_archive);
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                return Err(err).with_context(|| {
+                    format!(
+                        "moving existing runtime archive {} to backup {}",
+                        archive_path.display(),
+                        backup_archive.display()
+                    )
+                });
+            }
+            true
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(&staged_archive);
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            bail!(
+                "refusing non-regular runtime archive path {}",
+                archive_path.display()
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            let _ = std::fs::remove_file(&staged_archive);
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(err)
+                .with_context(|| format!("inspecting runtime archive {}", archive_path.display()));
+        }
+    };
+
+    let backup_dir = bin_dir.with_file_name(format!("bin.backup.{}.{seq}", std::process::id()));
+    if std::fs::symlink_metadata(&backup_dir).is_ok() {
+        let _ = std::fs::remove_dir_all(&backup_dir);
+    }
+    let had_existing = match std::fs::symlink_metadata(&bin_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                let _ = std::fs::remove_file(&staged_archive);
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                if had_existing_archive {
+                    let _ = std::fs::rename(&backup_archive, &archive_path);
+                }
+                bail!(
+                    "refusing to replace symlink runtime dir {}",
+                    bin_dir.display()
+                );
+            }
+            if let Err(err) = std::fs::rename(&bin_dir, &backup_dir) {
+                let _ = std::fs::remove_file(&staged_archive);
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                if had_existing_archive {
+                    let _ = std::fs::rename(&backup_archive, &archive_path);
+                }
+                return Err(err).with_context(|| {
+                    format!(
+                        "moving existing runtime dir {} to backup {}",
+                        bin_dir.display(),
+                        backup_dir.display()
+                    )
+                });
+            }
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            let _ = std::fs::remove_file(&staged_archive);
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            if had_existing_archive {
+                let _ = std::fs::rename(&backup_archive, &archive_path);
+            }
+            return Err(err)
+                .with_context(|| format!("inspecting runtime dir {}", bin_dir.display()));
+        }
+    };
+
+    if let Err(err) = crate::session::checkpoint::replace_atomically(&staged_archive, &archive_path)
+    {
+        let _ = std::fs::remove_file(&staged_archive);
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        if had_existing {
+            let _ = std::fs::rename(&backup_dir, &bin_dir);
+        }
+        if had_existing_archive {
+            let _ = std::fs::rename(&backup_archive, &archive_path);
+        }
+        return Err(err.into());
+    }
+
     if let Err(err) = std::fs::rename(&staging_dir, &bin_dir) {
         let _ = std::fs::remove_dir_all(&staging_dir);
+        let _ = std::fs::remove_file(&archive_path);
+        if had_existing {
+            let _ = std::fs::rename(&backup_dir, &bin_dir);
+        }
+        if had_existing_archive {
+            let _ = std::fs::rename(&backup_archive, &archive_path);
+        }
         return Err(err).with_context(|| {
             format!(
                 "promoting verified staging dir {} to {}",
@@ -1659,13 +1870,32 @@ pub async fn ensure_runtime_pack(boot_dir: &Path, pack: &RuntimePackSpec) -> Res
         });
     }
 
-    verify_cached_runtime_pack(&bin_dir, pack).ok_or_else(|| {
-        anyhow::anyhow!(
-            "installed runtime pack {} into {} failed post-promotion binary verification",
-            pack.archive_name,
-            bin_dir.display()
-        )
-    })
+    match verify_cached_runtime_pack(&bin_dir, pack) {
+        Some(verified) => {
+            if had_existing {
+                let _ = std::fs::remove_dir_all(&backup_dir);
+            }
+            if had_existing_archive {
+                let _ = std::fs::remove_file(&backup_archive);
+            }
+            Ok(verified)
+        }
+        None => {
+            let _ = std::fs::remove_dir_all(&bin_dir);
+            let _ = std::fs::remove_file(&archive_path);
+            if had_existing {
+                let _ = std::fs::rename(&backup_dir, &bin_dir);
+            }
+            if had_existing_archive {
+                let _ = std::fs::rename(&backup_archive, &archive_path);
+            }
+            bail!(
+                "installed runtime pack {} into {} failed post-promotion binary verification",
+                pack.archive_name,
+                bin_dir.display()
+            )
+        }
+    }
 }
 
 /// Resolve the preferred `tar` executable for runtime archive extraction.
@@ -2000,6 +2230,22 @@ fn json_indicates_stub(v: &serde_json::Value) -> bool {
             .is_some_and(|arr| arr.iter().any(json_object_indicates_stub))
 }
 
+fn value_indicates_llama_prism(v: &serde_json::Value) -> bool {
+    ["engine", "engine_kind", "runtime"].iter().any(|key| {
+        v.get(*key)
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .is_some_and(|s| {
+                s.eq_ignore_ascii_case("llama-prism")
+                    || s.eq_ignore_ascii_case("managed-llama-prism")
+            })
+    })
+}
+
+fn props_indicate_llama_prism(v: &serde_json::Value) -> bool {
+    value_indicates_llama_prism(v)
+}
+
 fn health_model_matches_listed_id(health_model: &str, listed_id: &str) -> bool {
     if health_model.eq_ignore_ascii_case(listed_id) {
         return true;
@@ -2038,6 +2284,8 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
 
     let health_engine_proof = !is_stub && crate::boot::model::has_llama_health_proof(&val);
     let native_health_proof = !is_stub && crate::boot::model::is_native_engine_health(&val);
+    let health_prism_proof = !is_stub && value_indicates_llama_prism(&val);
+    let mut model_entry_prism_proof = false;
 
     let health_model = val
         .get("model")
@@ -2076,7 +2324,7 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
                             });
                         }
                     } else {
-                        let verified_entries: Vec<(String, bool)> = mval
+                        let verified_entries: Vec<(String, bool, bool)> = mval
                             .get("data")
                             .and_then(|d| d.as_array())
                             .map(|arr| {
@@ -2091,7 +2339,8 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
                                             .to_string();
                                         let entry_proof =
                                             crate::boot::model::has_llama_model_entry_proof(item);
-                                        Some((id, entry_proof))
+                                        let entry_prism = value_indicates_llama_prism(item);
+                                        Some((id, entry_proof, entry_prism))
                                     })
                                     .collect()
                             })
@@ -2103,11 +2352,14 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
                         model_id = health_model.as_deref().and_then(|hm| {
                             verified_entries
                                 .into_iter()
-                                .any(|(listed_id, entry_proof)| {
-                                    (health_engine_proof || entry_proof)
-                                        && health_model_matches_listed_id(hm, &listed_id)
+                                .find(|(listed_id, entry_proof, _)| {
+                                    (health_engine_proof || *entry_proof)
+                                        && health_model_matches_listed_id(hm, listed_id)
                                 })
-                                .then(|| hm.to_string())
+                                .map(|(_, _, entry_prism)| {
+                                    model_entry_prism_proof = entry_prism;
+                                    hm.to_string()
+                                })
                         });
                     }
                 }
@@ -2133,10 +2385,30 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
 
     let is_verified_neural = !is_stub && model_id.is_some();
     let is_in_process_rust = is_verified_neural && native_health_proof;
+    let mut is_llama_prism = is_verified_neural
+        && !is_in_process_rust
+        && (health_prism_proof || model_entry_prism_proof);
+    if is_verified_neural && !is_in_process_rust && !is_llama_prism {
+        if let LoopbackHttpResponse::Ok(props_body) =
+            http_get_loopback(port, "/props", timeout.min(Duration::from_millis(250)))
+        {
+            if let Ok(pval) = serde_json::from_str::<serde_json::Value>(&props_body) {
+                if !json_indicates_stub(&pval) && props_indicate_llama_prism(&pval) {
+                    is_llama_prism = true;
+                }
+            }
+        }
+    }
     let engine_kind = if is_stub {
         Some(EngineKind::StubHarness)
     } else if is_in_process_rust {
         Some(EngineKind::InProcessRust)
+    } else if is_verified_neural {
+        if is_llama_prism {
+            Some(EngineKind::ManagedLlamaPrism)
+        } else {
+            Some(EngineKind::ManagedLlamaUpstream)
+        }
     } else {
         None
     };
@@ -2186,13 +2458,14 @@ pub fn parse_llama_version_build_number(text: &str) -> Option<u32> {
 }
 
 /// Quickly run `<bin> --version` in a sanitized environment with a 400ms timeout
-/// to inspect its build number without risking hangs or credential leaks.
+/// to inspect its build number without risking hangs, symlink traversal, or credential leaks.
 pub fn inspect_llama_binary_build(bin: &Path) -> Option<u32> {
     use std::process::{Command, Stdio};
 
     use crate::safety::process_env::SanitizedEnvExt;
 
-    if !bin.is_file() {
+    let meta = std::fs::symlink_metadata(bin).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return None;
     }
     let mut child = Command::new(bin)
@@ -2232,6 +2505,133 @@ pub fn inspect_llama_binary_build(bin: &Path) -> Option<u32> {
     }
 }
 
+fn archive_backs_binary_digest(
+    archive_path: &Path,
+    pack: &RuntimePackSpec,
+    expected_bin_sha256: &str,
+) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::boot::model::sha256_file;
+
+    static VERIFY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let Ok(meta) = std::fs::symlink_metadata(archive_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() != pack.size_bytes
+    {
+        return false;
+    }
+    let Ok(archive_sha) = sha256_file(archive_path) else {
+        return false;
+    };
+    if !archive_sha.eq_ignore_ascii_case(pack.sha256.trim()) {
+        return false;
+    }
+
+    let seq = VERIFY_SEQ.fetch_add(1, Ordering::Relaxed);
+    let verify_dir =
+        std::env::temp_dir().join(format!("selfware-pack-verify-{}-{seq}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&verify_dir);
+    if std::fs::create_dir_all(&verify_dir).is_err() {
+        return false;
+    }
+    let strip_hint = matches!(
+        pack.family,
+        RuntimeFamily::LlamaUpstream | RuntimeFamily::LlamaPrism
+    );
+    let matched = extract_runtime_archive(archive_path, pack.archive_name, &verify_dir, strip_hint)
+        .is_ok()
+        && find_extracted_runtime_binary(&verify_dir, pack.family.binary_name(pack.os))
+            .and_then(|extracted| sha256_file(&extracted).ok())
+            .is_some_and(|extracted_sha| extracted_sha.eq_ignore_ascii_case(expected_bin_sha256));
+    let _ = std::fs::remove_dir_all(&verify_dir);
+    matched
+}
+
+fn ancestor_marker_verified_pack_in<'a>(
+    ancestor: &Path,
+    bin: &Path,
+    bin_len: u64,
+    catalog: &'a [RuntimePackSpec],
+) -> Option<&'a RuntimePackSpec> {
+    use crate::boot::model::sha256_file;
+
+    let marker_path = ancestor.join(PACK_SHA256_MARKER_FILE);
+    let marker_meta = std::fs::symlink_metadata(&marker_path).ok()?;
+    if marker_meta.file_type().is_symlink() || !marker_meta.file_type().is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&marker_path).ok()?;
+    let marker = serde_json::from_str::<VerifiedPackMarker>(&raw).ok()?;
+    let pack = catalog.iter().find(|p| {
+        p.sha256
+            .trim()
+            .eq_ignore_ascii_case(marker.pack_sha256.trim())
+    })?;
+    let rel_matches = match marker.binary_rel_path.as_deref() {
+        Some(expected_rel) => {
+            relative_binary_path_key(ancestor, bin).as_deref() == Some(expected_rel)
+        }
+        None => true,
+    };
+    if !rel_matches
+        || marker.binary_size != bin_len
+        || marker.binary_sha256.len() != 64
+        || !marker.binary_sha256.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let actual_bin_sha = sha256_file(bin).ok()?;
+    if !actual_bin_sha.eq_ignore_ascii_case(&marker.binary_sha256) {
+        return None;
+    }
+
+    // Never trust a `.pack-sha256` sidecar that merely echoes a public catalog
+    // archive SHA-256 alongside the current binary's own SHA-256: require the
+    // pinned archive file itself to be present, hash to `pack.sha256`, and
+    // extract an executable matching `actual_bin_sha`.
+    let mut search_dir_opt = Some(ancestor);
+    for _ in 0..4 {
+        let Some(search_dir) = search_dir_opt else {
+            break;
+        };
+        let archive_candidate = search_dir.join(pack.archive_name);
+        if archive_backs_binary_digest(&archive_candidate, pack, &actual_bin_sha) {
+            return Some(pack);
+        }
+        search_dir_opt = search_dir.parent();
+    }
+    None
+}
+
+pub(crate) fn verified_pinned_pack_for_binary_in<'a>(
+    bin: &Path,
+    catalog: &'a [RuntimePackSpec],
+) -> Option<&'a RuntimePackSpec> {
+    let meta = std::fs::symlink_metadata(bin).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() == 0 {
+        return None;
+    }
+
+    let mut ancestor_opt = bin.parent();
+    for _ in 0..4 {
+        let Some(ancestor) = ancestor_opt else {
+            break;
+        };
+        if let Some(pack) = ancestor_marker_verified_pack_in(ancestor, bin, meta.len(), catalog) {
+            return Some(pack);
+        }
+        ancestor_opt = ancestor.parent();
+    }
+    None
+}
+
+pub(crate) fn verified_pinned_pack_for_binary(bin: &Path) -> Option<&'static RuntimePackSpec> {
+    verified_pinned_pack_for_binary_in(bin, RUNTIME_PACKS)
+}
+
 /// Build an honest [`EngineStatusReport`] by probing `ports` (`8787..=8797` in
 /// production) over TCP/HTTP `/health`. Never claims `neural_inference: true` or
 /// `endpoint: Some(...)` when no server is listening!
@@ -2242,7 +2642,24 @@ pub fn probe_local_engine_status(
     discovered_bin: Option<&Path>,
     timeout: Duration,
 ) -> EngineStatusReport {
-    let backend = hw.preferred_backend();
+    probe_local_engine_status_with_catalog(
+        hw,
+        ports,
+        active_kind_hint,
+        discovered_bin,
+        timeout,
+        RUNTIME_PACKS,
+    )
+}
+
+pub(crate) fn probe_local_engine_status_with_catalog(
+    _hw: &HardwareProfile,
+    ports: impl IntoIterator<Item = u16>,
+    _active_kind_hint: Option<EngineKind>,
+    discovered_bin: Option<&Path>,
+    timeout: Duration,
+    catalog: &[RuntimePackSpec],
+) -> EngineStatusReport {
     let mut unverified_port: Option<u16> = None;
     for port in ports {
         if let Some(live) = probe_local_engine_port(port, timeout) {
@@ -2251,7 +2668,7 @@ pub fn probe_local_engine_status(
                 return EngineStatusReport {
                     kind: EngineKind::StubHarness,
                     neural_inference: false,
-                    backend,
+                    backend: super::AcceleratorBackend::CpuPortable,
                     backend_measured: false,
                     live_backend: None,
                     endpoint,
@@ -2269,16 +2686,10 @@ pub fn probe_local_engine_status(
             let kind = if live.is_in_process_rust {
                 EngineKind::InProcessRust
             } else {
-                match active_kind_hint {
+                match live.engine_kind {
+                    Some(EngineKind::ManagedLlamaPrism) => EngineKind::ManagedLlamaPrism,
                     Some(k) if k.is_neural() => k,
-                    _ => {
-                        let l = confirmed_model_id.to_ascii_lowercase();
-                        if l.contains("bonsai") || l.contains("ptq1") {
-                            EngineKind::ManagedLlamaPrism
-                        } else {
-                            EngineKind::ManagedLlamaUpstream
-                        }
-                    }
+                    _ => EngineKind::ManagedLlamaUpstream,
                 }
             };
             let base_detail = if kind == EngineKind::InProcessRust {
@@ -2318,19 +2729,39 @@ pub fn probe_local_engine_status(
     }
 
     let mut detail = match discovered_bin {
-        Some(bin) => match inspect_llama_binary_build(bin) {
-            Some(build) if build < MIN_RECOMMENDED_LLAMA_BUILD => format!(
-                "No local inference server listening on 127.0.0.1:8787..=8797. On-disk binary at {} reports build b{build} — WARNING: older than required b{MIN_RECOMMENDED_LLAMA_BUILD} (upgrade via `selfware boot` for inkling2_loop/lfm3/Q2_0 support).",
+        Some(bin) => match std::fs::symlink_metadata(bin) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
+                let digest_verified = verified_pinned_pack_for_binary_in(bin, catalog).is_some();
+                match inspect_llama_binary_build(bin) {
+                    Some(build) if build < MIN_RECOMMENDED_LLAMA_BUILD => format!(
+                        "No local inference server listening on 127.0.0.1:8787..=8797. On-disk binary at {} reports build b{build} — WARNING: older than required b{MIN_RECOMMENDED_LLAMA_BUILD} (upgrade via `selfware boot` for inkling2_loop/lfm3/Q2_0 support).",
+                        bin.display()
+                    ),
+                    Some(build) if digest_verified => format!(
+                        "No local inference server listening on 127.0.0.1:8787..=8797 (standby). Verified on-disk binary at {} (build b{build}, pinned runtime pack SHA-256 matched).",
+                        bin.display()
+                    ),
+                    Some(build) => format!(
+                        "No local inference server listening on 127.0.0.1:8787..=8797 (standby). On-disk binary at {} reported build b{build} via --version (digest unverified).",
+                        bin.display()
+                    ),
+                    None if digest_verified => format!(
+                        "No local inference server listening on 127.0.0.1:8787..=8797 (standby). Verified on-disk binary present at {} (pinned runtime pack SHA-256 matched).",
+                        bin.display()
+                    ),
+                    None => format!(
+                        "No local inference server listening on 127.0.0.1:8787..=8797 (standby). On-disk binary present at {} (digest unverified).",
+                        bin.display()
+                    ),
+                }
+            }
+            Ok(meta) if meta.file_type().is_symlink() => format!(
+                "No local inference server listening on 127.0.0.1:8787..=8797 (standby). Refused symlinked binary path at {} (digest unverified).",
                 bin.display()
             ),
-            Some(build) => format!(
-                "No local inference server listening on 127.0.0.1:8787..=8797 (standby). Verified on-disk binary at {} (build b{build}).",
-                bin.display()
-            ),
-            None => format!(
-                "No local inference server listening on 127.0.0.1:8787..=8797 (standby). On-disk binary present at {}.",
-                bin.display()
-            ),
+            _ => {
+                "No local inference server listening on 127.0.0.1:8787..=8797 and no on-disk llama-server binary installed yet (run `selfware boot` or `SELFWARE_BOOT_MODEL=lfm3-1.7b-gsq-1gb selfware`).".to_string()
+            }
         },
         None => {
             "No local inference server listening on 127.0.0.1:8787..=8797 and no on-disk llama-server binary installed yet (run `selfware boot` or `SELFWARE_BOOT_MODEL=lfm3-1.7b-gsq-1gb selfware`).".to_string()
@@ -2346,7 +2777,7 @@ pub fn probe_local_engine_status(
     EngineStatusReport {
         kind: EngineKind::StandbyNoServer,
         neural_inference: false,
-        backend,
+        backend: super::AcceleratorBackend::CpuPortable,
         backend_measured: false,
         live_backend: None,
         endpoint: None,
@@ -2640,6 +3071,42 @@ mod tests {
                 "11000,11000",
             ]
         }));
+
+        // 6. NVIDIA GPU with unmeasured `cuda_driver_version: None` MUST fail closed on CUDA packs,
+        //    routing to Vulkan (when available) or CPU with an explicit unmeasured-driver note!
+        let mut hw_unmeasured_cuda_vk = hw_118_vk.clone();
+        hw_unmeasured_cuda_vk.cuda_driver_version = None;
+        hw_unmeasured_cuda_vk.vulkan_available = true;
+        let (pack_vk, note_vk) = select_runtime_pack_for_hardware(
+            RuntimeFamily::LlamaUpstream,
+            &hw_unmeasured_cuda_vk,
+            AcceleratorBackend::NvidiaCuda,
+        );
+        assert_eq!(pack_vk.map(|p| p.backend), Some(AcceleratorBackend::Vulkan));
+        let note_vk_str = note_vk.expect("must emit unmeasured CUDA driver note");
+        assert!(note_vk_str.contains("unmeasured"), "{note_vk_str}");
+
+        let mut hw_unmeasured_cuda_cpu = hw_unmeasured_cuda_vk.clone();
+        hw_unmeasured_cuda_cpu.vulkan_available = false;
+        let (pack_cpu, note_cpu) = select_runtime_pack_for_hardware(
+            RuntimeFamily::LlamaUpstream,
+            &hw_unmeasured_cuda_cpu,
+            AcceleratorBackend::NvidiaCuda,
+        );
+        assert_eq!(
+            pack_cpu.map(|p| p.backend),
+            Some(AcceleratorBackend::CpuX86Avx2)
+        );
+        let note_cpu_str = note_cpu.expect("must emit unmeasured CUDA driver note");
+        assert!(note_cpu_str.contains("unmeasured"), "{note_cpu_str}");
+
+        let (strata_none, note_strata) = select_runtime_pack_for_hardware(
+            RuntimeFamily::StrataInkling,
+            &hw_unmeasured_cuda_vk,
+            AcceleratorBackend::NvidiaCuda,
+        );
+        assert!(strata_none.is_none());
+        assert!(note_strata.is_some_and(|n| n.contains("unmeasured")));
     }
 
     #[test]
@@ -2849,5 +3316,451 @@ mod tests {
         assert!(!meta_only_rep.neural_inference);
         assert!(meta_only_rep.endpoint.is_none());
         assert!(meta_only_rep.model_id.is_none());
+    }
+
+    #[test]
+    fn slice9_probe_honesty_for_prism_hint_and_unmeasured_stub_standby_backend() {
+        use std::net::TcpListener;
+
+        let hw_apple = HardwareProfile::from_json_str(
+            r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M3","cpu_cores":8,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":16384,"ram_available_mb":12288,"ram_available_measured":true,"gpus":[{"vendor":"Apple","name":"Apple M3","vram_total_mb":16384,"vram_free_mb":12288,"vram_free_measured":true,"unified_memory":true}]}"#,
+        )
+        .unwrap();
+
+        // 1. StandbyNoServer never copies hw.preferred_backend() (AppleMetal).
+        let closed_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let standby = probe_local_engine_status(
+            &hw_apple,
+            [closed_port],
+            Some(EngineKind::ManagedLlamaPrism),
+            None,
+            Duration::from_millis(100),
+        );
+        assert_eq!(standby.kind, EngineKind::StandbyNoServer);
+        assert!(!standby.backend_measured);
+        assert_eq!(standby.backend, AcceleratorBackend::CpuPortable);
+        assert_eq!(standby.live_backend, None);
+
+        // 2. StubHarness never copies hw.preferred_backend() (AppleMetal).
+        let stub_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stub_port = stub_listener.local_addr().unwrap().port();
+        let stub_srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = stub_listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let body = r#"{"status":"ok","engine":"stub-harness","model":"boot-assistant","is_stub":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        let stub_rep = probe_local_engine_status(
+            &hw_apple,
+            [stub_port],
+            None,
+            None,
+            Duration::from_millis(250),
+        );
+        stub_srv.join().unwrap();
+        assert_eq!(stub_rep.kind, EngineKind::StubHarness);
+        assert!(!stub_rep.backend_measured);
+        assert_eq!(stub_rep.backend, AcceleratorBackend::CpuPortable);
+        assert_eq!(stub_rep.live_backend, None);
+
+        // 3. Model ID substring ("bonsai" / "ptq1") + active_kind_hint NEVER classifies
+        //    ManagedLlamaPrism without explicit /health or /props Prism proof.
+        let spawn_n_req_mock = |expected_reqs: usize,
+                                health_body: &'static str,
+                                models_body: &'static str,
+                                props_body: Option<&'static str>| {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = std::thread::spawn(move || {
+                for _ in 0..expected_reqs {
+                    if let Ok((mut s, _)) = listener.accept() {
+                        let mut buf = [0u8; 512];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let resp = if req.starts_with("GET /v1/models") {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                models_body.len(),
+                                models_body
+                            )
+                        } else if req.starts_with("GET /props") {
+                            match props_body {
+                                Some(pb) => format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    pb.len(),
+                                    pb
+                                ),
+                                None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                            }
+                        } else {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                health_body.len(),
+                                health_body
+                            )
+                        };
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                }
+            });
+            (port, handle)
+        };
+
+        let (upstream_port, srv) = spawn_n_req_mock(
+            3,
+            r#"{"status":"ok","slots_idle":1,"model":"ternary-bonsai-2.5-27b-ptq1"}"#,
+            r#"{"object":"list","data":[{"id":"ternary-bonsai-2.5-27b-ptq1","owned_by":"llamacpp"}]}"#,
+            Some(r#"{"default_generation_settings":{"n_ctx":32768}}"#),
+        );
+        let upstream_rep = probe_local_engine_status(
+            &hw_apple,
+            [upstream_port],
+            Some(EngineKind::ManagedLlamaPrism),
+            None,
+            Duration::from_millis(250),
+        );
+        srv.join().unwrap();
+        assert_eq!(upstream_rep.kind, EngineKind::ManagedLlamaUpstream);
+
+        // 4. Explicit Prism proof in /props classifies ManagedLlamaPrism.
+        let (props_prism_port, srv) = spawn_n_req_mock(
+            3,
+            r#"{"status":"ok","slots_idle":1,"model":"custom-model"}"#,
+            r#"{"object":"list","data":[{"id":"custom-model","owned_by":"llamacpp"}]}"#,
+            Some(r#"{"engine":"llama-prism","prism_hadamard":true}"#),
+        );
+        let props_prism_rep = probe_local_engine_status(
+            &hw_apple,
+            [props_prism_port],
+            None,
+            None,
+            Duration::from_millis(250),
+        );
+        srv.join().unwrap();
+        assert_eq!(props_prism_rep.kind, EngineKind::ManagedLlamaPrism);
+
+        // 5. Explicit Prism proof in /health classifies ManagedLlamaPrism.
+        let (health_prism_port, srv) = spawn_n_req_mock(
+            2,
+            r#"{"status":"ok","slots_idle":1,"engine":"llama-prism","model":"custom-model"}"#,
+            r#"{"object":"list","data":[{"id":"custom-model","owned_by":"llamacpp"}]}"#,
+            None,
+        );
+        let health_prism_rep = probe_local_engine_status(
+            &hw_apple,
+            [health_prism_port],
+            None,
+            None,
+            Duration::from_millis(250),
+        );
+        srv.join().unwrap();
+        assert_eq!(health_prism_rep.kind, EngineKind::ManagedLlamaPrism);
+
+        // 6. Substring `"prism"` on `owned_by` (`"community-prism"`) or `engine` (`"custom-prism-fork"`)
+        //    or `build_info` MUST NOT misclassify as `ManagedLlamaPrism`.
+        assert!(!value_indicates_llama_prism(
+            &serde_json::json!({"owned_by": "community-prism"})
+        ));
+        assert!(!value_indicates_llama_prism(
+            &serde_json::json!({"engine": "custom-prism-fork", "prism": true})
+        ));
+        assert!(value_indicates_llama_prism(
+            &serde_json::json!({"engine": "Managed-Llama-Prism"})
+        ));
+        assert!(!value_indicates_llama_prism(
+            &serde_json::json!({"prism_hadamard": true})
+        ));
+        let (lone_bool_port, srv) = spawn_n_req_mock(
+            3,
+            r#"{"status":"ok","slots_idle":1,"prism_hadamard":true,"model":"custom-model"}"#,
+            r#"{"object":"list","data":[{"id":"custom-model","owned_by":"llamacpp","prism_hadamard":true}]}"#,
+            Some(r#"{"prism_hadamard":true}"#),
+        );
+        let lone_bool_rep = probe_local_engine_status(
+            &hw_apple,
+            [lone_bool_port],
+            None,
+            None,
+            Duration::from_millis(250),
+        );
+        srv.join().unwrap();
+        assert_eq!(lone_bool_rep.kind, EngineKind::ManagedLlamaUpstream);
+        let (community_prism_port, srv) = spawn_n_req_mock(
+            3,
+            r#"{"status":"ok","slots_idle":1,"model":"custom-model"}"#,
+            r#"{"object":"list","data":[{"id":"custom-model","owned_by":"community-prism"}]}"#,
+            Some(r#"{"build_info":"community-prism-b12859"}"#),
+        );
+        let community_prism_rep = probe_local_engine_status(
+            &hw_apple,
+            [community_prism_port],
+            None,
+            None,
+            Duration::from_millis(250),
+        );
+        srv.join().unwrap();
+        assert_eq!(community_prism_rep.kind, EngineKind::ManagedLlamaUpstream);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_runtime_pack_rejects_symlinks_and_preserves_backup_on_verify_failure() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_boot = tmp.path().join("real_boot");
+        std::fs::create_dir_all(&real_boot).unwrap();
+        let sym_boot = tmp.path().join("sym_boot");
+        symlink(&real_boot, &sym_boot).unwrap();
+
+        let pack = &RUNTIME_PACKS[0];
+        let err = ensure_runtime_pack(&sym_boot, pack).await.unwrap_err();
+        assert!(
+            err.to_string().contains("symlink"),
+            "expected symlink rejection, got: {err}"
+        );
+
+        let boot = tmp.path().join("boot_bin_sym");
+        let bin_dir = boot.join(pack.install_subdir());
+        std::fs::create_dir_all(bin_dir.parent().unwrap()).unwrap();
+        let target_dir = tmp.path().join("target_dir");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        symlink(&target_dir, &bin_dir).unwrap();
+        let err2 = ensure_runtime_pack(&boot, pack).await.unwrap_err();
+        assert!(
+            err2.to_string().contains("symlink"),
+            "expected bin_dir symlink rejection, got: {err2}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standby_probe_rejects_symlinks_and_withholds_verified_unless_pack_digest_matches() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let hw = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12288,"ram_available_measured":true,"gpus":[]}"#,
+        )
+        .unwrap();
+        let closed_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("pack_dir");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let real_bin = bin_dir.join("llama-server");
+        std::fs::write(&real_bin, b"#!/bin/sh\necho 'version: 13000 (b13000)'\n").unwrap();
+        let mut perms = std::fs::metadata(&real_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&real_bin, perms).unwrap();
+
+        // 1. Symlinked binary is refused by inspect_llama_binary_build and standby status.
+        let sym_bin = tmp.path().join("sym-llama-server");
+        symlink(&real_bin, &sym_bin).unwrap();
+        assert_eq!(inspect_llama_binary_build(&sym_bin), None);
+        let sym_rep = probe_local_engine_status(
+            &hw,
+            [closed_port],
+            None,
+            Some(&sym_bin),
+            Duration::from_millis(50),
+        );
+        assert!(sym_rep.detail.contains("Refused symlinked binary path"));
+        assert!(!sym_rep.detail.contains("Verified"));
+
+        // 2. Unhashed regular binary reports `--version (digest unverified)`, never `Verified`.
+        let unverified_rep = probe_local_engine_status(
+            &hw,
+            [closed_port],
+            None,
+            Some(&real_bin),
+            Duration::from_millis(50),
+        );
+        assert!(
+            unverified_rep
+                .detail
+                .contains("reported build b13000 via --version (digest unverified)"),
+            "unexpected detail: {}",
+            unverified_rep.detail
+        );
+        assert!(!unverified_rep.detail.contains("Verified on-disk binary"));
+
+        // 3. Self-written `.pack-sha256` sidecar echoing `RUNTIME_PACKS[0].sha256` alongside
+        //    the shell script's own SHA-256 WITHOUT a verified pinned archive MUST stay
+        //    `digest unverified` and NEVER output `Verified on-disk binary`.
+        write_verified_pack_marker(&bin_dir, RUNTIME_PACKS[0].sha256, &real_bin).unwrap();
+        let self_echoed_rep = probe_local_engine_status(
+            &hw,
+            [closed_port],
+            None,
+            Some(&real_bin),
+            Duration::from_millis(50),
+        );
+        assert!(
+            self_echoed_rep
+                .detail
+                .contains("reported build b13000 via --version (digest unverified)"),
+            "self-echoed .pack-sha256 without verified archive must stay digest unverified, got: {}",
+            self_echoed_rep.detail
+        );
+        assert!(
+            !self_echoed_rep.detail.contains("Verified on-disk binary"),
+            "self-echoed .pack-sha256 must never claim Verified on-disk binary: {}",
+            self_echoed_rep.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_cached_runtime_pack_requires_archive_and_failed_extract_preserves_prior_archive(
+    ) {
+        use std::net::TcpListener;
+
+        use crate::boot::model::sha256_file;
+        use crate::safety::process_env::SanitizedEnvExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let boot_dir = tmp.path().join("boot");
+        let pkg_src = tmp.path().join("pkg_src").join("build").join("bin");
+        std::fs::create_dir_all(&pkg_src).unwrap();
+
+        let v1_bin_bytes = b"#!/bin/sh\necho version: 12859\n";
+        let src_bin = pkg_src.join("llama-server");
+        std::fs::write(&src_bin, v1_bin_bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&src_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&src_bin, perms).unwrap();
+        }
+
+        let valid_tar = tmp.path().join("llama-test-pack.tar.gz");
+        let tar_bin = preferred_tar_executable();
+        let st = std::process::Command::new(&tar_bin)
+            .sanitized_env()
+            .args(["-czf"])
+            .arg(&valid_tar)
+            .arg("-C")
+            .arg(tmp.path().join("pkg_src"))
+            .arg("build")
+            .status()
+            .expect("pack valid tar.gz");
+        assert!(st.success());
+
+        let valid_archive_bytes = std::fs::read(&valid_tar).unwrap();
+        let valid_archive_sha = sha256_file(&valid_tar).unwrap();
+
+        // Install v1 pack cleanly from local HTTP server.
+        let listener1 = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port1 = listener1.local_addr().unwrap().port();
+        let valid_archive_srv = valid_archive_bytes.clone();
+        let srv1 = std::thread::spawn(move || {
+            let (mut stream, _) = listener1.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                valid_archive_srv.len()
+            );
+            stream.write_all(hdr.as_bytes()).unwrap();
+            stream.write_all(&valid_archive_srv).unwrap();
+        });
+
+        let url1: &'static str =
+            Box::leak(format!("http://127.0.0.1:{port1}/llama-test-pack.tar.gz").into_boxed_str());
+        let sha1: &'static str = Box::leak(valid_archive_sha.into_boxed_str());
+        let pack_v1 = RuntimePackSpec {
+            family: RuntimeFamily::LlamaUpstream,
+            version: "b12859",
+            os: "linux",
+            arch: "x86_64",
+            backend: AcceleratorBackend::CpuX86Avx2,
+            archive_name: "llama-test-pack.tar.gz",
+            url: url1,
+            sha256: sha1,
+            size_bytes: valid_archive_bytes.len() as u64,
+        };
+
+        let installed = ensure_runtime_pack(&boot_dir, &pack_v1).await.unwrap();
+        srv1.join().unwrap();
+        let bin_dir = boot_dir.join(pack_v1.install_subdir());
+        let archive_path = boot_dir.join(pack_v1.archive_name);
+        assert!(verify_cached_runtime_pack(&bin_dir, &pack_v1).is_some());
+
+        // 1. Replacing the binary + rewriting `.pack-sha256` sidecar MUST fail `verify_cached_runtime_pack`
+        //    because the archive extracts to `v1_bin_bytes`, not the forged binary!
+        std::fs::write(&installed, b"#!/bin/sh\necho FORGED_BINARY!!\n").unwrap();
+        write_verified_pack_marker(&bin_dir, pack_v1.sha256, &installed).unwrap();
+        assert!(
+            verify_cached_runtime_pack(&bin_dir, &pack_v1).is_none(),
+            "forged binary + rewritten .pack-sha256 sidecar must fail archive-backed verify_cached_runtime_pack"
+        );
+
+        // Restore authentic v1 binary + marker and verify cache hit returns.
+        std::fs::write(&installed, v1_bin_bytes).unwrap();
+        write_verified_pack_marker(&bin_dir, pack_v1.sha256, &installed).unwrap();
+        assert!(verify_cached_runtime_pack(&bin_dir, &pack_v1).is_some());
+
+        // 2. Deleting `archive_path` also invalidates `verify_cached_runtime_pack`.
+        std::fs::remove_file(&archive_path).unwrap();
+        assert!(verify_cached_runtime_pack(&bin_dir, &pack_v1).is_none());
+        std::fs::write(&archive_path, &valid_archive_bytes).unwrap();
+        assert!(verify_cached_runtime_pack(&bin_dir, &pack_v1).is_some());
+
+        // 3. Failed extraction of a newly downloaded corrupt archive MUST NOT overwrite or delete
+        //    the previously verified `archive_path` or `bin_dir`!
+        let corrupt_tar_bytes = b"not a valid tar.gz stream at all".to_vec();
+        let corrupt_tmp = tmp.path().join("corrupt.tar.gz");
+        std::fs::write(&corrupt_tmp, &corrupt_tar_bytes).unwrap();
+        let corrupt_sha = sha256_file(&corrupt_tmp).unwrap();
+
+        let listener2 = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let corrupt_srv = corrupt_tar_bytes.clone();
+        let srv2 = std::thread::spawn(move || {
+            let (mut stream, _) = listener2.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                corrupt_srv.len()
+            );
+            stream.write_all(hdr.as_bytes()).unwrap();
+            stream.write_all(&corrupt_srv).unwrap();
+        });
+
+        let url2: &'static str =
+            Box::leak(format!("http://127.0.0.1:{port2}/llama-test-pack.tar.gz").into_boxed_str());
+        let sha2: &'static str = Box::leak(corrupt_sha.into_boxed_str());
+        let pack_corrupt_v2 = RuntimePackSpec {
+            version: "b12860",
+            url: url2,
+            sha256: sha2,
+            size_bytes: corrupt_tar_bytes.len() as u64,
+            ..pack_v1
+        };
+
+        assert!(ensure_runtime_pack(&boot_dir, &pack_corrupt_v2)
+            .await
+            .is_err());
+        srv2.join().unwrap();
+
+        assert_eq!(
+            std::fs::read(&archive_path).unwrap(),
+            valid_archive_bytes,
+            "failed extract of new download must preserve previously verified archive_path"
+        );
+        assert_eq!(std::fs::read(&installed).unwrap(), v1_bin_bytes);
+        assert!(verify_cached_runtime_pack(&bin_dir, &pack_v1).is_some());
     }
 }

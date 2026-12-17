@@ -8,9 +8,11 @@ use serde::Serialize;
 use crate::errors::{SafetyError, SelfwareError};
 use crate::schedule::{
     add_schedule, check_schedule, list_schedules, remove_schedule, run_due_schedules,
-    set_schedule_enabled, update_schedule, validate_schedule_global_workdir, RunDueReport,
-    ScheduleAddRequest, ScheduleCheckReport, ScheduleCheckRequest, ScheduleContext,
-    ScheduleListReport, ScheduleMutationReport, ScheduleUpdateRequest,
+    run_schedule_daemon, set_schedule_enabled, update_schedule, validate_schedule_global_workdir,
+    AgentScheduleTaskExecutor, RunDueReport, ScheduleAddRequest, ScheduleCheckReport,
+    ScheduleCheckRequest, ScheduleContext, ScheduleDaemonOptions, ScheduleDaemonReport,
+    ScheduleListReport, ScheduleMutationReport, ScheduleStatus, ScheduleTaskExecutor,
+    ScheduleUpdateRequest,
 };
 
 use super::args::ScheduleCommands;
@@ -24,7 +26,8 @@ pub(crate) fn schedule_command_wants_json(cmd: &ScheduleCommands) -> bool {
         | ScheduleCommands::Enable { json, .. }
         | ScheduleCommands::Disable { json, .. }
         | ScheduleCommands::Remove { json, .. }
-        | ScheduleCommands::RunDue { json, .. } => *json,
+        | ScheduleCommands::RunDue { json, .. }
+        | ScheduleCommands::Daemon { json, .. } => *json,
     }
 }
 
@@ -148,6 +151,25 @@ fn emit_run_due_human(report: &RunDueReport) {
         for rem in &report.remediation {
             println!("  remediation: {rem}");
         }
+    }
+}
+
+fn emit_daemon_human(report: &ScheduleDaemonReport) {
+    if report.ok {
+        println!(
+            "✓ schedule daemon ({} tick(s), {} executed, {} notification(s), stopped: {})",
+            report.ticks, report.total_executed, report.notifications_sent, report.stopped_reason
+        );
+    } else {
+        let detail = report
+            .last_report
+            .as_ref()
+            .and_then(|r| r.error.as_deref())
+            .unwrap_or(report.stopped_reason.as_str());
+        eprintln!(
+            "✗ schedule daemon ({} tick(s), {} failed, stopped: {}): {}",
+            report.ticks, report.total_failed, report.stopped_reason, detail
+        );
     }
 }
 
@@ -516,6 +538,96 @@ async fn run_schedule_command_with_cwd_and_sandbox(
                 as_json,
             )
         }
+        ScheduleCommands::Daemon {
+            interval_secs,
+            max_ticks,
+            dry_run,
+            store,
+            ..
+        } => {
+            ctx.store_path = store.clone();
+            if let Some(wd) = global_workdir {
+                if let Err(err) = validate_schedule_global_workdir(&ctx, wd) {
+                    let is_safety = err.status == ScheduleStatus::BlockedByGuardrail
+                        || !err.guardrails.is_empty();
+                    let report = ScheduleDaemonReport {
+                        ok: false,
+                        status: err.status,
+                        ticks: 0,
+                        total_executed: 0,
+                        total_failed: 0,
+                        notifications_sent: 0,
+                        stopped_reason: err.message.clone(),
+                        last_report: None,
+                    };
+                    if !as_json {
+                        emit_daemon_human(&report);
+                    }
+                    return finish_json_or_err(
+                        &report,
+                        false,
+                        is_safety,
+                        "daemon",
+                        Some(&err.message),
+                        as_json,
+                    );
+                }
+            }
+
+            let config_file = ctx
+                .explicit_config
+                .clone()
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    let p = ctx.cwd.join("selfware.toml");
+                    p.is_file().then_some(p)
+                })
+                .or_else(|| {
+                    let p = ctx.cwd.join(".selfware.toml");
+                    p.is_file().then_some(p)
+                });
+            let loaded_cfg = if let Some(ref p) = config_file {
+                crate::config::Config::load_async(p.to_str()).await.ok()
+            } else if std::env::var_os("SELFWARE_ENDPOINT").is_some() {
+                crate::config::Config::load_async(None).await.ok()
+            } else {
+                None
+            };
+            let executor = loaded_cfg.map(AgentScheduleTaskExecutor::new);
+            let opts = ScheduleDaemonOptions {
+                interval_secs: *interval_secs,
+                max_ticks: max_ticks.map(|n| n as usize),
+                dry_run: *dry_run,
+            };
+            let report = run_schedule_daemon(
+                &ctx,
+                opts,
+                executor.as_ref().map(|e| e as &dyn ScheduleTaskExecutor),
+            )
+            .await;
+            if !as_json {
+                emit_daemon_human(&report);
+            }
+            let is_safety = !report.ok
+                && (report.status == ScheduleStatus::BlockedByGuardrail
+                    || report
+                        .last_report
+                        .as_ref()
+                        .is_some_and(|r| r.is_safety_refusal()));
+            let err_msg = report
+                .last_report
+                .as_ref()
+                .and_then(|r| r.error.clone())
+                .unwrap_or_else(|| report.stopped_reason.clone());
+            finish_json_or_err(
+                &report,
+                report.ok,
+                is_safety,
+                "daemon",
+                (!report.ok).then_some(err_msg.as_str()),
+                as_json,
+            )
+        }
     }
 }
 
@@ -735,6 +847,100 @@ mod tests {
         assert_eq!(
             loaded.jobs[0].last_status.as_deref(),
             Some("queued_for_agent")
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_schedule_daemon_parses_and_returns_error_when_report_not_ok() {
+        use std::path::PathBuf;
+        use tempfile::TempDir;
+
+        let parsed = Cli::try_parse_from([
+            "selfware",
+            "schedule",
+            "daemon",
+            "--interval-secs",
+            "5",
+            "--max-ticks",
+            "1",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Commands::Schedule {
+                command: ScheduleCommands::Daemon {
+                    interval_secs: 5,
+                    max_ticks: Some(1),
+                    dry_run: true,
+                    json: true,
+                    ..
+                }
+            })
+        ));
+
+        let ws = TempDir::new().unwrap();
+        let repo = ws.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        // Empty store with --max-ticks 1 succeeds cleanly
+        let ok_cmd = ScheduleCommands::Daemon {
+            interval_secs: 1,
+            max_ticks: Some(1),
+            dry_run: true,
+            store: Some(PathBuf::from("daemon.json")),
+            json: true,
+        };
+        super::run_schedule_command_with_cwd(
+            &ok_cmd,
+            None,
+            Some("repo"),
+            true,
+            ws.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+
+        // Due task-mode job without configured executor makes report.ok == false -> returns Err
+        let add_task = ScheduleCommands::Add {
+            name: "daemon-task".into(),
+            cron: "* * * * *".into(),
+            command: None,
+            task: Some("audit pending PRs".into()),
+            enabled: true,
+            store: Some(PathBuf::from("daemon.json")),
+            json: true,
+        };
+        super::run_schedule_command_with_cwd(
+            &add_task,
+            None,
+            Some("repo"),
+            true,
+            ws.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+
+        let live_cmd = ScheduleCommands::Daemon {
+            interval_secs: 1,
+            max_ticks: Some(1),
+            dry_run: false,
+            store: Some(PathBuf::from("daemon.json")),
+            json: true,
+        };
+        let err = super::run_schedule_command_with_cwd(
+            &live_cmd,
+            None,
+            Some("repo"),
+            true,
+            ws.path().to_path_buf(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            crate::errors::get_exit_code(&err),
+            crate::errors::EXIT_ERROR
         );
     }
 }

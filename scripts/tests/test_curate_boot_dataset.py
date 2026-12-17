@@ -89,6 +89,32 @@ def _mock_schemas_26() -> List[Dict[str, Any]]:
     return out
 
 
+def _mock_schemas_33() -> List[Dict[str, Any]]:
+    """Full 33-tool canonical schema fixture matching `boot --schemas-json`."""
+    extra_specs = [
+        ("access_check", ["desktop"], {"kind": {"type": "string", "enum": ["all", "api", "endpoint", "proxy", "folder", "trust", "device"]}, "path": {"type": "string"}, "endpoint": {"type": "string"}}, []),
+        ("access_set", ["desktop"], {"kind": {"type": "string", "enum": ["api-key", "folder", "trust", "proxy", "device"]}, "target": {"type": "string"}, "value": {"type": "string"}, "list": {"type": "string", "enum": ["allowed", "denied"]}, "action": {"type": "string", "enum": ["add", "remove"]}, "apply": {"type": "boolean"}, "allow_plaintext_remote": {"type": "boolean"}}, ["kind", "target"]),
+        ("schedule_list", ["desktop"], {"store_path": {"type": "string"}}, []),
+        ("schedule_check", ["desktop"], {"cron_expr": {"type": "string"}, "command": {"type": "string"}, "task": {"type": "string"}, "workdir": {"type": "string"}, "store_path": {"type": "string"}}, ["cron_expr"]),
+        ("schedule_set", ["desktop"], {"name": {"type": "string"}, "cron_expr": {"type": "string"}, "command": {"type": "string"}, "task": {"type": "string"}, "workdir": {"type": "string"}, "enabled": {"type": "boolean"}, "store_path": {"type": "string"}}, ["name", "cron_expr"]),
+        ("schedule_remove", ["desktop"], {"id": {"type": "string"}, "store_path": {"type": "string"}}, ["id"]),
+        ("schedule_run_due", ["desktop"], {"dry_run": {"type": "boolean"}, "now": {"type": "string"}, "store_path": {"type": "string"}}, []),
+    ]
+    out = _mock_schemas_26()
+    for name, surfaces, props, req in extra_specs:
+        for pk, pv in props.items():
+            pv.setdefault("description", f"Parameter {pk}")
+        out.append(
+            {
+                "name": name,
+                "description": f"Tool {name}.",
+                "surfaces": surfaces,
+                "parameters": {"type": "object", "properties": props, "required": req},
+            }
+        )
+    return out
+
+
 class TestCurateBootDataset(unittest.TestCase):
     def test_lazy_imports_and_isolated_python_and_help(self) -> None:
         source = SCRIPT_PATH.read_text(encoding="utf-8")
@@ -505,6 +531,49 @@ class TestCurateBootDataset(unittest.TestCase):
         clustered = cbd._cluster_rows(fake_rows)
         self.assertEqual(len(clustered), 1, "Wrapper variants of same core prompt must cluster together")
 
+    def test_canonical_33_strict_coverage_and_fail_closed_without_intersection(self) -> None:
+        cbd = _load_cbd()
+        schemas_33 = _mock_schemas_33()
+        self.assertEqual(len(schemas_33), 33)
+        self.assertEqual(
+            {s["name"] for s in schemas_33} - set(cbd._CONCISE_CANONICAL_DESCRIPTIONS.keys()),
+            set(),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            manifest = cbd.curate_dataset(
+                output_dir=Path(td),
+                selfware_bin=None,
+                synthetic_only=True,
+                strict=True,
+                seed=777,
+                skip_rust_sim=True,
+                fallback_schemas=schemas_33,
+            )
+            self.assertEqual(manifest["schema_count"], 33)
+            self.assertEqual(manifest["missing_canonical_tools_in_sft_train"], [])
+            self.assertEqual(len(manifest["canonical_tools_covered_in_sft_train"]), 33)
+
+            # Prove strict=True fails closed (no intersection masking!) if a 34th schema lacks coverage/description.
+            schemas_34 = list(schemas_33) + [
+                {
+                    "name": "uncovered_phantom_tool",
+                    "description": "Uncovered tool.",
+                    "surfaces": ["desktop"],
+                    "parameters": {"type": "object", "properties": {}, "required": []},
+                }
+            ]
+            with self.assertRaises(AssertionError):
+                cbd.curate_dataset(
+                    output_dir=Path(td) / "fail_closed",
+                    selfware_bin=None,
+                    synthetic_only=True,
+                    strict=True,
+                    seed=777,
+                    skip_rust_sim=True,
+                    fallback_schemas=schemas_34,
+                )
+
     def test_rust_boot_env_simulator_live_integration(self) -> None:
         cbd = _load_cbd()
         sw_bin = cbd.find_selfware_bin()
@@ -523,6 +592,7 @@ class TestCurateBootDataset(unittest.TestCase):
                 skip_rust_sim=False,
             )
             self.assertEqual(manifest["missing_canonical_tools_in_sft_train"], [])
+            self.assertEqual(len(manifest["canonical_tools_covered_in_sft_train"]), 33)
             val = manifest["rust_sim_validation"]
             for split_name in ("sft_train", "sft_valid", "grpo_train", "eval_heldout", "eval_hammer_ood"):
                 self.assertEqual(val[split_name]["failed"], 0, split_name)
@@ -1217,6 +1287,105 @@ class TestCurateBootDataset(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     cbd.write_text_atomic_no_symlink(Path("/evil/sub/out.json"), "{}\n")
                 mkdir_mock.assert_not_called()
+
+    def test_atomic_replace_preserves_destination_symlink_on_write_or_save_failure(self) -> None:
+        import os
+        from unittest import mock
+
+        cbd = _load_cbd()
+        tfb_path = REPO_ROOT / "scripts" / "train_functiongemma_boot.py"
+        tfb_spec = importlib.util.spec_from_file_location("train_functiongemma_boot_under_test", tfb_path)
+        assert tfb_spec is not None and tfb_spec.loader is not None
+        tfb = importlib.util.module_from_spec(tfb_spec)
+        sys.modules["train_functiongemma_boot_under_test"] = tfb
+        tfb_spec.loader.exec_module(tfb)
+
+        with tempfile.TemporaryDirectory() as td_out, tempfile.TemporaryDirectory() as td_victim:
+            out_dir = Path(td_out) / "publish"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            victim_file = Path(td_victim) / "prior_published_target.bin"
+            victim_file.write_bytes(b"PRIOR_SYMLINK_TARGET_INTACT")
+
+            # 1. Both curate_boot_dataset and train_functiongemma_boot `write_bytes_atomic_no_symlink`:
+            #    - On simulated write/fsync failure, pre-existing destination symlink MUST remain intact!
+            #    - On successful write, destination symlink is atomically replaced by regular file without touching target!
+            for label, mod in (("curate", cbd), ("train", tfb)):
+                dest = out_dir / f"{label}_out.jsonl"
+                dest.symlink_to(victim_file)
+
+                with mock.patch.object(mod.os, "write", side_effect=OSError(28, "Simulated ENOSPC")):
+                    with self.assertRaises(OSError):
+                        mod.write_bytes_atomic_no_symlink(dest, b'{"new":"payload"}\n', confine_root=out_dir)
+
+                self.assertTrue(dest.is_symlink(), f"{label}: failed write unlinked pre-existing destination symlink")
+                self.assertEqual(Path(os.readlink(dest)), victim_file)
+                self.assertEqual(victim_file.read_bytes(), b"PRIOR_SYMLINK_TARGET_INTACT")
+                self.assertEqual([p.name for p in out_dir.iterdir() if ".tmp." in p.name], [])
+
+                with mock.patch.object(mod.os, "fsync", side_effect=OSError(5, "Simulated EIO during fsync")):
+                    with self.assertRaises(OSError):
+                        mod.write_bytes_atomic_no_symlink(dest, b'{"new":"payload"}\n', confine_root=out_dir)
+
+                self.assertTrue(dest.is_symlink(), f"{label}: failed fsync unlinked pre-existing destination symlink")
+                self.assertEqual(victim_file.read_bytes(), b"PRIOR_SYMLINK_TARGET_INTACT")
+
+                # Successful write atomically replaces symlink entry with a regular file; victim stays untouched
+                mod.write_bytes_atomic_no_symlink(dest, b'{"new":"payload"}\n', confine_root=out_dir)
+                self.assertFalse(dest.is_symlink())
+                self.assertTrue(dest.is_file())
+                self.assertEqual(dest.read_bytes(), b'{"new":"payload"}\n')
+                self.assertEqual(victim_file.read_bytes(), b"PRIOR_SYMLINK_TARGET_INTACT")
+
+            # 2. `_save_lora_adapters` in `train_functiongemma_boot.py`:
+            #    - Simulated `save_safetensors` failure MUST leave pre-existing `adapters.safetensors` symlink intact!
+            #    - Successful save atomically replaces symlink with regular file without modifying symlink target!
+            adapter_dir = out_dir / "lora_out"
+            adapter_dir.mkdir(parents=True, exist_ok=True)
+            adapter_dest = adapter_dir / "adapters.safetensors"
+            cfg_dest = adapter_dir / "adapter_config.json"
+            adapter_dest.symlink_to(victim_file)
+            cfg_dest.symlink_to(victim_file)
+
+            class _DummyModel:
+                def trainable_parameters(self) -> Dict[str, Any]:
+                    return {"lora_a": [1.0, 2.0]}
+
+            class _FailingMx:
+                @staticmethod
+                def save_safetensors(path: str, weights: Dict[str, Any]) -> None:
+                    Path(path).write_bytes(b"PARTIAL")
+                    raise RuntimeError("Simulated safetensors serialization failure")
+
+            failing_ctx = {
+                "mx": _FailingMx,
+                "tree_flatten": lambda params: list(params.items()),
+            }
+            with self.assertRaises(RuntimeError):
+                tfb._save_lora_adapters(failing_ctx, _DummyModel(), adapter_dir, {"rank": 8})
+
+            self.assertTrue(adapter_dest.is_symlink(), "Failed _save_lora_adapters unlinked destination symlink!")
+            self.assertTrue(cfg_dest.is_symlink(), "Failed _save_lora_adapters touched adapter_config.json symlink!")
+            self.assertEqual(Path(os.readlink(adapter_dest)), victim_file)
+            self.assertEqual(victim_file.read_bytes(), b"PRIOR_SYMLINK_TARGET_INTACT")
+            self.assertEqual([p.name for p in adapter_dir.iterdir() if ".tmp." in p.name], [])
+
+            class _PassingMx:
+                @staticmethod
+                def save_safetensors(path: str, weights: Dict[str, Any]) -> None:
+                    Path(path).write_bytes(b"SAFETENSORS_ADAPTER_BYTES")
+
+            passing_ctx = {
+                "mx": _PassingMx,
+                "tree_flatten": lambda params: list(params.items()),
+            }
+            saved_path = tfb._save_lora_adapters(passing_ctx, _DummyModel(), adapter_dir, {"rank": 8})
+            self.assertEqual(saved_path, adapter_dest)
+            self.assertFalse(adapter_dest.is_symlink())
+            self.assertTrue(adapter_dest.is_file())
+            self.assertEqual(adapter_dest.read_bytes(), b"SAFETENSORS_ADAPTER_BYTES")
+            self.assertFalse(cfg_dest.is_symlink())
+            self.assertEqual(json.loads(cfg_dest.read_text(encoding="utf-8")), {"rank": 8})
+            self.assertEqual(victim_file.read_bytes(), b"PRIOR_SYMLINK_TARGET_INTACT")
 
 
 if __name__ == "__main__":

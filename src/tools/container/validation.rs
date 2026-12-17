@@ -299,39 +299,144 @@ fn host_path_is_safe(
         }
     }
 
-    // Disallow credential directories, private coding-agent state, selfware config, and git metadata
+    // Disallow credential directories/files, `.env` variants, `secrets`, private coding-agent state,
+    // selfware config, and git metadata
     for seg in &segs {
-        if matches!(
-            *seg,
-            ".ssh"
-                | ".aws"
-                | ".gnupg"
-                | ".git"
-                | ".selfware"
-                | ".kube"
-                | ".docker"
-                | ".azure"
-                | ".claude"
-                | ".codex"
-                | ".agents"
-                | ".qwen"
-                | ".superpowers"
-        ) {
+        if is_sensitive_bind_segment(seg) {
             return false;
         }
     }
-    let trimmed = lower.trim_end_matches('/');
-    for multi in [".config/gcloud", "library/keychains"] {
-        if trimmed == multi
-            || trimmed.starts_with(&format!("{multi}/"))
-            || trimmed.ends_with(&format!("/{multi}"))
-            || lower.contains(&format!("/{multi}/"))
-        {
-            return false;
-        }
+    if has_multi_segment_credential_path(&segs) {
+        return false;
+    }
+
+    if !is_ws_root && host_path_matches_denied_patterns(clean, workspace, &workspace_canon) {
+        return false;
     }
 
     true
+}
+
+/// Base credential and private-state path segments refused on container volume
+/// mounts across `container::validation`, `SafetyChecker`, and `YoloManager`
+/// (excluding `.ssh`, which `SafetyChecker` maps to `ContainerSshMount`, and
+/// `.env*` / `secrets`, which apply only to host binds rather than colon-less
+/// anonymous container volumes).
+pub(crate) fn is_base_volume_credential_segment(seg_lower: &str) -> bool {
+    matches!(
+        seg_lower,
+        ".aws"
+            | ".gnupg"
+            | ".git"
+            | ".selfware"
+            | ".kube"
+            | ".docker"
+            | ".azure"
+            | ".claude"
+            | ".codex"
+            | ".agents"
+            | ".qwen"
+            | ".superpowers"
+            | ".netrc"
+            | ".npmrc"
+            | ".pypirc"
+    )
+}
+
+pub(crate) fn is_host_bind_env_or_secrets_segment(seg_lower: &str) -> bool {
+    seg_lower == ".env"
+        || seg_lower == "secrets"
+        || seg_lower.starts_with(".env.")
+        || seg_lower.ends_with(".env")
+}
+
+pub(crate) fn has_multi_segment_credential_path(segs_lower: &[&str]) -> bool {
+    let mut prev: Option<&str> = None;
+    for &seg in segs_lower {
+        if seg == "." || seg == "~" {
+            continue;
+        }
+        if let Some(p) = prev {
+            if (p == ".config" && seg == "gcloud") || (p == "library" && seg == "keychains") {
+                return true;
+            }
+        }
+        prev = Some(seg);
+    }
+    false
+}
+
+fn is_sensitive_bind_segment(seg_lower: &str) -> bool {
+    seg_lower == ".ssh"
+        || is_base_volume_credential_segment(seg_lower)
+        || is_host_bind_env_or_secrets_segment(seg_lower)
+}
+
+pub(crate) fn path_matches_denied_patterns(
+    raw_path: &str,
+    workspace: &std::path::Path,
+    workspace_canon: &std::path::Path,
+    denied_paths: &[String],
+) -> bool {
+    if denied_paths.is_empty() {
+        return false;
+    }
+    let clean_fwd = raw_path
+        .trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    if clean_fwd.is_empty() || clean_fwd == "." {
+        return false;
+    }
+    let stripped_dot = clean_fwd.trim_start_matches("./");
+    let p = std::path::Path::new(raw_path.trim());
+    let rel_ws = p
+        .strip_prefix(workspace_canon)
+        .ok()
+        .or_else(|| p.strip_prefix(workspace).ok())
+        .map(|r| r.to_string_lossy().into_owned());
+
+    let mut candidates = vec![
+        crate::safety::checker::to_glob_form(&clean_fwd),
+        crate::safety::checker::to_glob_form(stripped_dot),
+    ];
+    if let Some(rel) = rel_ws {
+        let rel_glob = crate::safety::checker::to_glob_form(&rel);
+        if !rel_glob.is_empty() && !candidates.contains(&rel_glob) {
+            candidates.push(rel_glob);
+        }
+    }
+
+    for pat in denied_paths {
+        let Ok(glob_pat) = glob::Pattern::new(&crate::safety::checker::to_glob_form(pat)) else {
+            continue;
+        };
+        for cand in &candidates {
+            if glob_pat.matches_with(cand, crate::safety::checker::DENIED_GLOB_MATCH_OPTIONS) {
+                return true;
+            }
+            if !pat.contains('/') && !pat.contains('\\') {
+                let base = cand.rsplit('/').next().unwrap_or(cand.as_str());
+                if !base.is_empty()
+                    && glob_pat
+                        .matches_with(base, crate::safety::checker::DENIED_GLOB_MATCH_OPTIONS)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn host_path_matches_denied_patterns(
+    clean: &str,
+    workspace: &std::path::Path,
+    workspace_canon: &std::path::Path,
+) -> bool {
+    let safety = crate::tools::file::resolve_safety_config(None);
+    path_matches_denied_patterns(clean, workspace, workspace_canon, &safety.denied_paths)
 }
 
 /// A docker/podman memory size: digits with an optional single-letter unit
@@ -424,25 +529,52 @@ fn is_maskable_private_entry_name(name: &std::ffi::OsStr) -> bool {
     let lower = s.to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker" | ".azure" | ".env"
+        ".ssh"
+            | ".aws"
+            | ".gnupg"
+            | ".kube"
+            | ".docker"
+            | ".azure"
+            | ".env"
+            | ".netrc"
+            | ".npmrc"
+            | ".pypirc"
+            | "secrets"
     ) || lower.starts_with(".env.")
         || lower.ends_with(".env")
 }
 
+fn path_has_maskable_private_component(path: &std::path::Path) -> bool {
+    path.components().any(|c| match c {
+        std::path::Component::Normal(name) => is_maskable_private_entry_name(name),
+        _ => false,
+    })
+}
+
 /// Enumerate existing private discovery and credential entries (`.git`, `.selfware`,
 /// `.claude`, `.codex`, `.agents`, `.qwen`, `.superpowers`, `.ssh`, `.aws`,
-/// `.gnupg`, `.kube`, `.docker`, `.azure`, `.env*`, `*.env`) inside `host_dir`
+/// `.gnupg`, `.kube`, `.docker`, `.azure`, `.env*`, `*.env`, `secrets`) inside `host_dir`
 /// as `(relative_forward_slash_path, is_dir)` pairs, pruning recursion at each
 /// matched directory so large `.git/objects` trees are never traversed.
 ///
-/// Fails closed (`Err`) on any filesystem or `WalkDir` traversal error so a
-/// bind mount is never allowed with an incomplete set of private-subpath masks.
+/// Fails closed (`Err`) on any filesystem or `WalkDir` traversal error, or when
+/// the mount root itself is a maskable private/credential file or directory, so a
+/// bind mount is never allowed with an unmasked sensitive root or incomplete masks.
 pub fn existing_private_discovery_subpaths(
     host_dir: &std::path::Path,
 ) -> anyhow::Result<Vec<(String, bool)>> {
-    match std::fs::metadata(host_dir) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Ok(Vec::new()),
+    if path_has_maskable_private_component(host_dir)
+        || std::fs::canonicalize(host_dir)
+            .ok()
+            .is_some_and(|canon| path_has_maskable_private_component(&canon))
+    {
+        anyhow::bail!(
+            "Refusing bind-mount source '{}' whose root targets a private or credential path",
+            host_dir.display()
+        );
+    }
+    let smeta = match std::fs::symlink_metadata(host_dir) {
+        Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => {
             anyhow::bail!(
@@ -451,6 +583,50 @@ pub fn existing_private_discovery_subpaths(
                 err
             );
         }
+    };
+    if smeta.file_type().is_file() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if smeta.nlink() != 1 {
+                anyhow::bail!(
+                    "Refusing single-file bind-mount source '{}' with hardlink count {} (expected 1)",
+                    host_dir.display(),
+                    smeta.nlink()
+                );
+            }
+        }
+        return Ok(Vec::new());
+    }
+    if smeta.file_type().is_symlink() {
+        match std::fs::metadata(host_dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(meta) if meta.is_file() => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.nlink() != 1 {
+                        anyhow::bail!(
+                            "Refusing single-file bind-mount source '{}' with hardlink count {} (expected 1)",
+                            host_dir.display(),
+                            meta.nlink()
+                        );
+                    }
+                }
+                return Ok(Vec::new());
+            }
+            Ok(_) => return Ok(Vec::new()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                anyhow::bail!(
+                    "Failed to inspect bind-mount target '{}' while enumerating private subpaths: {}",
+                    host_dir.display(),
+                    err
+                );
+            }
+        }
+    } else if !smeta.is_dir() {
+        return Ok(Vec::new());
     }
     let mut found: Vec<(String, bool)> = Vec::new();
     let mut it = walkdir::WalkDir::new(host_dir)
@@ -467,7 +643,38 @@ pub fn existing_private_discovery_subpaths(
         if entry.depth() == 0 {
             continue;
         }
-        if is_maskable_private_entry_name(entry.file_name()) {
+        let mask_multi = entry
+            .path()
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|p| p.to_str())
+            .zip(entry.file_name().to_str())
+            .is_some_and(|(parent, child)| {
+                (parent.eq_ignore_ascii_case(".config") && child.eq_ignore_ascii_case("gcloud"))
+                    || (parent.eq_ignore_ascii_case("library")
+                        && child.eq_ignore_ascii_case("keychains"))
+            });
+        let mask_private = is_maskable_private_entry_name(entry.file_name()) || mask_multi;
+        let mut mask_hardlink = false;
+        if !mask_private && entry.file_type().is_file() {
+            let entry_meta = std::fs::symlink_metadata(entry.path()).map_err(|err| {
+                anyhow::anyhow!(
+                    "Failed to inspect bind-mount entry '{}' while checking hardlinks: {}",
+                    entry.path().display(),
+                    err
+                )
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if entry_meta.is_file() && entry_meta.nlink() != 1 {
+                    mask_hardlink = true;
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = entry_meta;
+        }
+        if mask_private || mask_hardlink {
             if let Ok(rel) = entry.path().strip_prefix(host_dir) {
                 let rel_slash = rel
                     .components()
@@ -478,12 +685,13 @@ pub fn existing_private_discovery_subpaths(
                     .collect::<Vec<_>>()
                     .join("/");
                 if !rel_slash.is_empty() {
-                    let is_dir = entry.file_type().is_dir()
-                        || (entry.file_type().is_symlink() && entry.path().is_dir());
+                    let is_dir = !mask_hardlink
+                        && (entry.file_type().is_dir()
+                            || (entry.file_type().is_symlink() && entry.path().is_dir()));
                     found.push((rel_slash, is_dir));
                 }
             }
-            if entry.file_type().is_dir() {
+            if mask_private && entry.file_type().is_dir() {
                 it.skip_current_dir();
             }
         }
@@ -510,6 +718,7 @@ pub struct ValidatedComposeBindMount {
     pub service: String,
     pub host_path: std::path::PathBuf,
     pub target: String,
+    pub is_hook_mount: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -523,6 +732,7 @@ pub struct ValidatedComposeBuild {
 
 #[derive(Debug, Clone)]
 pub struct ValidatedComposeProject {
+    pub project_dir: std::path::PathBuf,
     pub primary_file: std::path::PathBuf,
     pub extra_files: Vec<std::path::PathBuf>,
     pub root_services: std::collections::BTreeSet<String>,
@@ -550,11 +760,12 @@ struct RawComposeServiceEntry {
     extends: Option<ComposeExtendsRef>,
     raw_build: Option<serde_yaml::Value>,
     bind_mounts: Vec<ValidatedComposeBindMount>,
-    named_volume_mounts: Vec<(String, String)>,
+    named_volume_mounts: Vec<(String, String, bool)>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct ParsedComposeFileData {
+    validated_project_dirs: std::collections::HashSet<std::path::PathBuf>,
     declared_named_volumes: std::collections::HashSet<String>,
     named_volume_devices: std::collections::HashMap<String, std::path::PathBuf>,
     services: Vec<(String, RawComposeServiceEntry)>,
@@ -566,20 +777,20 @@ struct MergedRootServiceSpec {
     extends: Option<ComposeExtendsRef>,
     raw_builds: Vec<(std::path::PathBuf, serde_yaml::Value)>,
     bind_mounts: Vec<ValidatedComposeBindMount>,
-    named_volume_mounts: Vec<(String, String)>,
+    named_volume_mounts: Vec<(String, String, bool)>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct ResolvedComposeService {
     build: Option<ValidatedComposeBuild>,
     bind_mounts: Vec<ValidatedComposeBindMount>,
-    named_volume_mounts: Vec<(String, String)>,
+    named_volume_mounts: Vec<(String, String, bool)>,
 }
 
 #[derive(Default)]
 struct ComposeValidationState {
     parsed_files: std::collections::HashMap<std::path::PathBuf, ParsedComposeFileData>,
-    parsing_in_progress: std::collections::HashSet<std::path::PathBuf>,
+    parsing_in_progress: std::collections::HashSet<(std::path::PathBuf, std::path::PathBuf)>,
     include_stack: Vec<std::path::PathBuf>,
     project_files_order: Vec<(std::path::PathBuf, ComposeFileRole)>,
     declared_named_volumes: std::collections::HashSet<String>,
@@ -590,6 +801,40 @@ pub fn has_default_compose_file(project_dir: &std::path::Path) -> bool {
     DEFAULT_COMPOSE_FILENAMES
         .iter()
         .any(|name| project_dir.join(name).exists())
+}
+
+fn workspace_rel_sensitive_segment(
+    candidate: &std::path::Path,
+    workspace: &std::path::Path,
+    ws_canon: &std::path::Path,
+) -> Option<String> {
+    let rel = candidate
+        .strip_prefix(ws_canon)
+        .ok()
+        .or_else(|| candidate.strip_prefix(workspace).ok())?;
+    let mut segs_lower = Vec::new();
+    for comp in rel.components() {
+        if let std::path::Component::Normal(os) = comp {
+            let lower = os.to_string_lossy().to_ascii_lowercase();
+            if is_sensitive_bind_segment(&lower) {
+                return Some(lower);
+            }
+            segs_lower.push(lower);
+        }
+    }
+    if !segs_lower.is_empty() {
+        let joined_lower = segs_lower.join("/");
+        for multi in [".config/gcloud", "library/keychains"] {
+            if joined_lower == multi
+                || joined_lower.starts_with(&format!("{multi}/"))
+                || joined_lower.ends_with(&format!("/{multi}"))
+                || joined_lower.contains(&format!("/{multi}/"))
+            {
+                return Some(multi.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn validate_workspace_compose_ref(
@@ -604,7 +849,7 @@ fn validate_workspace_compose_ref(
     if trimmed.is_empty() {
         anyhow::bail!("compose {label} path must not be empty");
     }
-    if trimmed.contains("${") || trimmed.contains('\0') {
+    if trimmed.contains('$') || trimmed.contains('\0') {
         anyhow::bail!(
             "compose {label} '{trimmed}' uses unsupported variable interpolation or null bytes"
         );
@@ -634,6 +879,59 @@ fn validate_workspace_compose_ref(
             ws_canon.display()
         );
     }
+    if let Some(seg) = workspace_rel_sensitive_segment(&lexical, workspace, &ws_canon) {
+        anyhow::bail!(
+            "compose {label} '{}' targets sensitive or credential path segment '{seg}'",
+            joined.display()
+        );
+    }
+
+    if let Ok(smeta) = std::fs::symlink_metadata(&joined) {
+        if smeta.file_type().is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if smeta.nlink() != 1 {
+                    anyhow::bail!(
+                        "compose {label} '{}' has hardlink count {} (expected 1)",
+                        joined.display(),
+                        smeta.nlink()
+                    );
+                }
+            }
+        } else if smeta.file_type().is_symlink() {
+            match std::fs::metadata(&joined) {
+                Ok(tmeta) => {
+                    if tmeta.is_file() {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            if tmeta.nlink() != 1 {
+                                anyhow::bail!(
+                                    "compose {label} '{}' target has hardlink count {} (expected 1)",
+                                    joined.display(),
+                                    tmeta.nlink()
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    anyhow::bail!(
+                        "compose {label} '{}' is a dangling symlink",
+                        joined.display()
+                    );
+                }
+                Err(e) => {
+                    anyhow::bail!(
+                        "compose {label} '{}' symlink target cannot be inspected: {e}",
+                        joined.display()
+                    );
+                }
+            }
+        }
+    }
+
     let resolved = if joined.exists() {
         let canon = joined.canonicalize().map_err(|e| {
             anyhow::anyhow!(
@@ -654,11 +952,17 @@ fn validate_workspace_compose_ref(
                 canon.display()
             );
         }
+        if let Some(seg) = workspace_rel_sensitive_segment(&canon, workspace, &ws_canon) {
+            anyhow::bail!(
+                "compose {label} '{}' resolves into sensitive or credential path segment '{seg}'",
+                canon.display()
+            );
+        }
         canon
     } else if must_exist {
         anyhow::bail!("compose {label} '{}' does not exist", joined.display());
     } else {
-        // Check nearest existing ancestor for symlink escape
+        // Check nearest existing ancestor for symlink escape or sensitive directory target
         let mut anc = joined.parent();
         while let Some(p) = anc {
             if p.exists() {
@@ -679,40 +983,130 @@ fn validate_workspace_compose_ref(
                         canon_anc.display()
                     );
                 }
+                if let Some(seg) = workspace_rel_sensitive_segment(&canon_anc, workspace, &ws_canon)
+                {
+                    anyhow::bail!(
+                        "compose {label} '{}' resolves into sensitive or credential path segment '{seg}'",
+                        canon_anc.display()
+                    );
+                }
                 break;
             }
             anc = p.parent();
         }
-        lexical
+        lexical.clone()
     };
 
     if check_denied_patterns {
         let safety = crate::tools::file::resolve_safety_config(None);
-        let rel_str = resolved
-            .strip_prefix(&ws_canon)
-            .unwrap_or(&resolved)
-            .to_string_lossy();
-        for pat in &safety.denied_paths {
-            if let Ok(glob_pat) = glob::Pattern::new(&crate::safety::checker::to_glob_form(pat)) {
-                let candidate_glob = crate::safety::checker::to_glob_form(&rel_str);
-                let full_glob = crate::safety::checker::to_glob_form(&resolved.to_string_lossy());
-                if glob_pat.matches_with(
-                    &candidate_glob,
-                    crate::safety::checker::DENIED_GLOB_MATCH_OPTIONS,
-                ) || glob_pat.matches_with(
-                    &full_glob,
-                    crate::safety::checker::DENIED_GLOB_MATCH_OPTIONS,
-                ) {
-                    anyhow::bail!(
-                        "compose {label} '{}' matches denied path pattern '{pat}'",
-                        resolved.display()
-                    );
-                }
+        for candidate_path in [&lexical, &resolved] {
+            if path_matches_denied_patterns(
+                &candidate_path.to_string_lossy(),
+                workspace,
+                &ws_canon,
+                &safety.denied_paths,
+            ) {
+                anyhow::bail!(
+                    "compose {label} '{}' matches denied path pattern",
+                    candidate_path.display()
+                );
             }
         }
     }
 
     Ok(resolved)
+}
+
+/// Validate a compose YAML file reference (`-f`, default compose/override,
+/// `include`, `extends.file`), refusing any symlinked compose file or
+/// intermediate symlink directory inside the workspace/base directory so the
+/// CLI can never resolve relative paths from a symlink's parent directory.
+fn validate_workspace_compose_file_ref(
+    raw_ref: &str,
+    base_dir: &std::path::Path,
+    workspace: &std::path::Path,
+    label: &str,
+) -> anyhow::Result<std::path::PathBuf> {
+    let trimmed = raw_ref.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("compose {label} path must not be empty");
+    }
+    if trimmed.contains('$') || trimmed.contains('\0') {
+        anyhow::bail!(
+            "compose {label} '{trimmed}' uses unsupported variable interpolation or null bytes"
+        );
+    }
+    if trimmed.contains("://") || trimmed.starts_with("git@") || trimmed.starts_with('~') {
+        anyhow::bail!("compose {label} '{trimmed}' must be a local workspace path");
+    }
+    let joined = if std::path::Path::new(trimmed).is_absolute() {
+        std::path::PathBuf::from(trimmed)
+    } else {
+        base_dir.join(trimmed)
+    };
+    if let Ok(smeta) = std::fs::symlink_metadata(&joined) {
+        if smeta.file_type().is_symlink() {
+            anyhow::bail!(
+                "compose {label} '{}' is a symlink, which is refused",
+                joined.display()
+            );
+        }
+    }
+    let ws_canon = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let base_canon = base_dir
+        .canonicalize()
+        .unwrap_or_else(|_| base_dir.to_path_buf());
+    let mut cur_anc = joined.as_path();
+    loop {
+        if cur_anc == base_dir
+            || cur_anc == base_canon
+            || cur_anc == workspace
+            || cur_anc == ws_canon
+        {
+            break;
+        }
+        if let Ok(ameta) = std::fs::symlink_metadata(cur_anc) {
+            if ameta.file_type().is_symlink() {
+                anyhow::bail!(
+                    "compose {label} '{}' traverses symlink '{}', which is refused",
+                    joined.display(),
+                    cur_anc.display()
+                );
+            }
+        }
+        let Some(parent) = cur_anc.parent() else {
+            break;
+        };
+        if parent == cur_anc || parent.as_os_str().is_empty() {
+            break;
+        }
+        cur_anc = parent;
+    }
+    validate_workspace_compose_ref(raw_ref, base_dir, workspace, label, true, true)
+}
+
+fn reject_implicit_include_dotenv(
+    inc_proj_dir: &std::path::Path,
+    workspace: &std::path::Path,
+) -> anyhow::Result<()> {
+    let implicit_env = inc_proj_dir.join(".env");
+    if std::fs::symlink_metadata(&implicit_env).is_ok() {
+        validate_workspace_compose_ref(
+            ".env",
+            inc_proj_dir,
+            workspace,
+            "include implicit .env",
+            false,
+            true,
+        )?;
+        anyhow::bail!(
+            "compose include `project_directory` '{}' contains an implicit `.env` file, which is blocked",
+            inc_proj_dir.display()
+        );
+    }
+    Ok(())
 }
 
 fn is_plain_named_volume(source: &str) -> bool {
@@ -747,6 +1141,20 @@ pub fn validate_compose_project(
     explicit_file: Option<&str>,
     workspace: &std::path::Path,
 ) -> anyhow::Result<ValidatedComposeProject> {
+    match explicit_file {
+        Some(f) => validate_compose_project_files(project_dir, &[f], workspace),
+        None => validate_compose_project_files(project_dir, &[], workspace),
+    }
+}
+
+/// Validate a Compose project across one or more explicit `-f` files (or default
+/// project files when `explicit_files` is empty), resolving every relative host
+/// path against `project_dir` in Compose merge order.
+pub fn validate_compose_project_files(
+    project_dir: &std::path::Path,
+    explicit_files: &[&str],
+    workspace: &std::path::Path,
+) -> anyhow::Result<ValidatedComposeProject> {
     let ws_canon = workspace
         .canonicalize()
         .unwrap_or_else(|_| workspace.to_path_buf());
@@ -765,18 +1173,62 @@ pub fn validate_compose_project(
         );
     }
 
-    let (primary_file, extra_files) = if let Some(f) = explicit_file {
-        if f.trim_start().starts_with('-') {
-            anyhow::bail!("compose file '{f}' must not start with '-'");
+    // Refuse symlinked (live or dangling), non-regular, or multiply-hardlinked
+    // implicit `.env` at the top-level project directory so Compose cannot
+    // silently follow a symlink or hardlink into sensitive host files.
+    let top_dotenv = project_canon.join(".env");
+    if let Ok(env_meta) = std::fs::symlink_metadata(&top_dotenv) {
+        if env_meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "compose project directory '{}' contains a symlinked `.env`, which is refused",
+                project_canon.display()
+            );
+        }
+        if !env_meta.file_type().is_file() {
+            anyhow::bail!(
+                "compose project directory '{}' contains a non-regular `.env`, which is refused",
+                project_canon.display()
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if env_meta.nlink() != 1 {
+                anyhow::bail!(
+                    "compose implicit .env '{}' has hardlink count {} (expected 1)",
+                    top_dotenv.display(),
+                    env_meta.nlink()
+                );
+            }
+        }
+    }
+
+    let (primary_file, extra_files) = if let Some((first_f, rest_f)) = explicit_files.split_first()
+    {
+        if first_f.trim_start().starts_with('-') {
+            anyhow::bail!("compose file '{first_f}' must not start with '-'");
         }
         let primary =
-            validate_workspace_compose_ref(f, &project_canon, &ws_canon, "file", true, true)?;
-        (primary, Vec::new())
+            validate_workspace_compose_file_ref(first_f, &project_canon, &ws_canon, "file")?;
+        let mut extras = Vec::with_capacity(rest_f.len());
+        for over_f in rest_f {
+            if over_f.trim_start().starts_with('-') {
+                anyhow::bail!("compose file '{over_f}' must not start with '-'");
+            }
+            let over_path = validate_workspace_compose_file_ref(
+                over_f,
+                &project_canon,
+                &ws_canon,
+                "override file",
+            )?;
+            extras.push(over_path);
+        }
+        (primary, extras)
     } else {
         let Some(found_name) = DEFAULT_COMPOSE_FILENAMES
             .iter()
             .copied()
-            .find(|name| project_canon.join(name).exists())
+            .find(|name| std::fs::symlink_metadata(project_canon.join(name)).is_ok())
         else {
             anyhow::bail!(
                 "No compose file found in {} (expected one of: {})",
@@ -784,24 +1236,16 @@ pub fn validate_compose_project(
                 DEFAULT_COMPOSE_FILENAMES.join(", ")
             );
         };
-        let primary = validate_workspace_compose_ref(
-            found_name,
-            &project_canon,
-            &ws_canon,
-            "file",
-            true,
-            true,
-        )?;
+        let primary =
+            validate_workspace_compose_file_ref(found_name, &project_canon, &ws_canon, "file")?;
         let mut extras = Vec::new();
         for over_name in DEFAULT_COMPOSE_OVERRIDES {
-            if project_canon.join(over_name).exists() {
-                let over_path = validate_workspace_compose_ref(
+            if std::fs::symlink_metadata(project_canon.join(over_name)).is_ok() {
+                let over_path = validate_workspace_compose_file_ref(
                     over_name,
                     &project_canon,
                     &ws_canon,
                     "override file",
-                    true,
-                    true,
                 )?;
                 extras.push(over_path);
             }
@@ -854,7 +1298,7 @@ pub fn validate_compose_project(
             continue;
         }
         for (svc_name, entry) in &file_data.services {
-            for (vol_name, _) in &entry.named_volume_mounts {
+            for (vol_name, _, is_hook_mount) in &entry.named_volume_mounts {
                 if !file_data.declared_named_volumes.contains(vol_name)
                     && !state.declared_named_volumes.contains(vol_name)
                 {
@@ -862,6 +1306,21 @@ pub fn validate_compose_project(
                         "compose service '{svc_name}' in '{}' volume source '{vol_name}' is not a declared top-level named volume",
                         file_path.display()
                     );
+                }
+                if *is_hook_mount {
+                    if let Some(host_path) = file_data
+                        .named_volume_devices
+                        .get(vol_name)
+                        .or_else(|| state.named_volume_devices.get(vol_name))
+                    {
+                        if !existing_private_discovery_subpaths(host_path)?.is_empty() {
+                            anyhow::bail!(
+                                "compose service '{svc_name}' in '{}' hook volume '{vol_name}' mounts '{}' containing private discovery, credential, or multiply-hardlinked subpaths; mount on `services.{svc_name}.volumes` instead",
+                                file_path.display(),
+                                host_path.display()
+                            );
+                        }
+                    }
                 }
             }
             let mut visiting = std::collections::HashSet::new();
@@ -903,10 +1362,21 @@ pub fn validate_compose_project(
                     .push((entry.file_dir.clone(), raw_build.clone()));
             }
             for bm in &entry.bind_mounts {
-                push_unique_bind_mount(&mut spec.bind_mounts, svc_name, &bm.host_path, &bm.target);
+                push_unique_bind_mount(
+                    &mut spec.bind_mounts,
+                    svc_name,
+                    &bm.host_path,
+                    &bm.target,
+                    bm.is_hook_mount,
+                );
             }
-            for (vol_name, target) in &entry.named_volume_mounts {
-                push_unique_named_mount(&mut spec.named_volume_mounts, vol_name, target);
+            for (vol_name, target, is_hook_mount) in &entry.named_volume_mounts {
+                push_unique_named_mount(
+                    &mut spec.named_volume_mounts,
+                    vol_name,
+                    target,
+                    *is_hook_mount,
+                );
             }
         }
     }
@@ -921,14 +1391,29 @@ pub fn validate_compose_project(
         let mut resolved =
             resolve_root_compose_service(svc_name, &ws_canon, &state, &root_specs, &mut visiting)?;
 
-        for (vol_name, target) in &resolved.named_volume_mounts {
+        for (vol_name, target, is_hook_mount) in &resolved.named_volume_mounts {
             if !state.declared_named_volumes.contains(vol_name) {
                 anyhow::bail!(
                     "compose service '{svc_name}' volume source '{vol_name}' is not a declared top-level named volume"
                 );
             }
             if let Some(host_path) = state.named_volume_devices.get(vol_name) {
-                push_unique_bind_mount(&mut resolved.bind_mounts, svc_name, host_path, target);
+                push_unique_bind_mount(
+                    &mut resolved.bind_mounts,
+                    svc_name,
+                    host_path,
+                    target,
+                    *is_hook_mount,
+                );
+            }
+        }
+
+        for bm in &resolved.bind_mounts {
+            if bm.is_hook_mount && !existing_private_discovery_subpaths(&bm.host_path)?.is_empty() {
+                anyhow::bail!(
+                    "compose service '{svc_name}' lifecycle hook volume mounts '{}' containing private discovery, credential, or multiply-hardlinked subpaths; declare the volume on `services.{svc_name}.volumes` instead so service-level mask overrides apply",
+                    bm.host_path.display()
+                );
             }
         }
 
@@ -939,6 +1424,7 @@ pub fn validate_compose_project(
     }
 
     Ok(ValidatedComposeProject {
+        project_dir: project_canon,
         primary_file,
         extra_files,
         root_services,
@@ -952,22 +1438,36 @@ fn push_unique_bind_mount(
     service: &str,
     host_path: &std::path::Path,
     target: &str,
+    is_hook_mount: bool,
 ) {
-    if !list
-        .iter()
-        .any(|m| m.service == service && m.host_path == host_path && m.target == target)
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|m| m.service == service && m.host_path == host_path && m.target == target)
     {
+        existing.is_hook_mount |= is_hook_mount;
+    } else {
         list.push(ValidatedComposeBindMount {
             service: service.to_string(),
             host_path: host_path.to_path_buf(),
             target: target.to_string(),
+            is_hook_mount,
         });
     }
 }
 
-fn push_unique_named_mount(list: &mut Vec<(String, String)>, vol_name: &str, target: &str) {
-    if !list.iter().any(|(v, t)| v == vol_name && t == target) {
-        list.push((vol_name.to_string(), target.to_string()));
+fn push_unique_named_mount(
+    list: &mut Vec<(String, String, bool)>,
+    vol_name: &str,
+    target: &str,
+    is_hook_mount: bool,
+) {
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|(v, t, _)| v == vol_name && t == target)
+    {
+        existing.2 |= is_hook_mount;
+    } else {
+        list.push((vol_name.to_string(), target.to_string(), is_hook_mount));
     }
 }
 
@@ -1043,10 +1543,16 @@ fn resolve_root_compose_service(
             svc_name,
             &bm.host_path,
             &bm.target,
+            bm.is_hook_mount,
         );
     }
-    for (vol_name, target) in &spec.named_volume_mounts {
-        push_unique_named_mount(&mut resolved.named_volume_mounts, vol_name, target);
+    for (vol_name, target, is_hook_mount) in &spec.named_volume_mounts {
+        push_unique_named_mount(
+            &mut resolved.named_volume_mounts,
+            vol_name,
+            target,
+            *is_hook_mount,
+        );
     }
 
     for def_file in &spec.defining_files {
@@ -1118,14 +1624,480 @@ fn resolve_file_compose_service(
             svc_name,
             &bm.host_path,
             &bm.target,
+            bm.is_hook_mount,
         );
     }
-    for (vol_name, target) in &entry.named_volume_mounts {
-        push_unique_named_mount(&mut resolved.named_volume_mounts, vol_name, target);
+    for (vol_name, target, is_hook_mount) in &entry.named_volume_mounts {
+        push_unique_named_mount(
+            &mut resolved.named_volume_mounts,
+            vol_name,
+            target,
+            *is_hook_mount,
+        );
     }
 
     visiting.remove(&key);
     Ok(resolved)
+}
+
+fn validate_compose_service_or_hook_confinement(
+    map: &serde_yaml::Mapping,
+    owner_label: &str,
+    svc_name: &str,
+    base_dir: &std::path::Path,
+    workspace: &std::path::Path,
+    is_hook: bool,
+    svc_entry: &mut RawComposeServiceEntry,
+) -> anyhow::Result<()> {
+    // Privileged check
+    if let Some(priv_val) = map.get(serde_yaml::Value::String("privileged".into())) {
+        let is_priv = match priv_val {
+            serde_yaml::Value::Bool(b) => *b,
+            serde_yaml::Value::String(s) => {
+                s.contains('$')
+                    || !matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "false" | "no" | "0" | "off"
+                    )
+            }
+            serde_yaml::Value::Number(n) => n.as_i64() != Some(0),
+            serde_yaml::Value::Null => false,
+            _ => true,
+        };
+        if is_priv {
+            anyhow::bail!("compose {owner_label} sets `privileged: true`, which is blocked");
+        }
+    }
+
+    // Host namespaces check
+    for ns_key in ["network_mode", "pid", "ipc", "userns_mode", "uts", "cgroup"] {
+        if let Some(ns_val) = map.get(serde_yaml::Value::String(ns_key.into())) {
+            let Some(ns_str) = yaml_scalar_str(ns_val) else {
+                anyhow::bail!("compose {owner_label} `{ns_key}` must be a string");
+            };
+            let ns_lower = ns_str.trim().to_ascii_lowercase();
+            if ns_str.contains('$')
+                || ns_lower == "host"
+                || ns_lower.starts_with("host:")
+                || ns_lower.starts_with("container:")
+            {
+                anyhow::bail!("compose {owner_label} sets `{ns_key}: {ns_str}`, which is blocked");
+            }
+        }
+    }
+
+    // `cgroup_parent` and `device_cgroup_rules` confinement escape checks
+    if let Some(cgp_val) = map.get(serde_yaml::Value::String("cgroup_parent".into())) {
+        if !cgp_val.is_null() {
+            let cgp_str = yaml_scalar_str(cgp_val).unwrap_or_default();
+            if !cgp_str.trim().is_empty() {
+                anyhow::bail!(
+                    "compose {owner_label} sets `cgroup_parent: {cgp_str}`, which is blocked"
+                );
+            }
+            if !cgp_val.is_string() {
+                anyhow::bail!(
+                    "compose {owner_label} sets non-empty `cgroup_parent`, which is blocked"
+                );
+            }
+        }
+    }
+    if let Some(dcr_val) = map.get(serde_yaml::Value::String("device_cgroup_rules".into())) {
+        if !dcr_val.is_null() {
+            let is_empty_seq = dcr_val.as_sequence().is_some_and(Vec::is_empty);
+            if !is_empty_seq {
+                anyhow::bail!("compose {owner_label} sets `device_cgroup_rules`, which is blocked");
+            }
+        }
+    }
+
+    // `cap_add` check: reject non-empty capability additions
+    if let Some(cap_val) = map.get(serde_yaml::Value::String("cap_add".into())) {
+        if !cap_val.is_null() {
+            let Some(cap_seq) = cap_val.as_sequence() else {
+                anyhow::bail!("compose {owner_label} `cap_add` is blocked");
+            };
+            if !cap_seq.is_empty() {
+                anyhow::bail!("compose {owner_label} sets `cap_add`, which is blocked");
+            }
+        }
+    }
+
+    // `security_opt` check: reject confinement-disabling options
+    if let Some(sec_val) = map.get(serde_yaml::Value::String("security_opt".into())) {
+        if !sec_val.is_null() {
+            let Some(sec_seq) = sec_val.as_sequence() else {
+                anyhow::bail!("compose {owner_label} `security_opt` must be a sequence");
+            };
+            for item in sec_seq {
+                let Some(opt_str) = item.as_str() else {
+                    anyhow::bail!("compose {owner_label} `security_opt` entry must be a string");
+                };
+                if opt_str.contains('$') {
+                    anyhow::bail!(
+                        "compose {owner_label} `security_opt` '{opt_str}' may not use interpolation"
+                    );
+                }
+                let compact: String = opt_str
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .flat_map(char::to_lowercase)
+                    .collect();
+                let disables_confinement = compact == "unconfined"
+                    || compact.contains(":unconfined")
+                    || compact.contains("=unconfined")
+                    || compact == "label:disable"
+                    || compact == "label=disable"
+                    || compact.starts_with("label:disable,")
+                    || compact.starts_with("label=disable,")
+                    || compact.contains("spc_t")
+                    || compact.contains("unconfined_t")
+                    || compact == "no-new-privileges:false"
+                    || compact == "no-new-privileges=false"
+                    || compact == "no-new-privileges:0"
+                    || compact == "no-new-privileges=0"
+                    || compact.starts_with("mask=")
+                    || compact.starts_with("mask:");
+                if disables_confinement {
+                    anyhow::bail!(
+                        "compose {owner_label} sets confinement-disabling `security_opt` '{opt_str}', which is blocked"
+                    );
+                }
+            }
+        }
+    }
+
+    // `volumes_from` check
+    if let Some(vf_val) = map.get(serde_yaml::Value::String("volumes_from".into())) {
+        if !vf_val.is_null() {
+            let is_empty_seq = vf_val.as_sequence().is_some_and(Vec::is_empty);
+            if !is_empty_seq {
+                anyhow::bail!("compose {owner_label} sets `volumes_from`, which is blocked");
+            }
+        }
+    }
+
+    // `sysctls` check
+    if let Some(sys_val) = map.get(serde_yaml::Value::String("sysctls".into())) {
+        if !sys_val.is_null() {
+            let is_empty = sys_val.as_sequence().is_some_and(Vec::is_empty)
+                || sys_val
+                    .as_mapping()
+                    .is_some_and(serde_yaml::Mapping::is_empty);
+            if !is_empty {
+                anyhow::bail!("compose {owner_label} sets `sysctls`, which is blocked");
+            }
+        }
+    }
+
+    // Service/hook-level `secrets` / `configs` inline file checks
+    for svc_asset_key in ["secrets", "configs"] {
+        if let Some(sa_val) = map.get(serde_yaml::Value::String(svc_asset_key.into())) {
+            if let Some(sa_seq) = sa_val.as_sequence() {
+                for sa_item in sa_seq {
+                    if let Some(sa_map) = sa_item.as_mapping() {
+                        if let Some(f_val) = sa_map.get(serde_yaml::Value::String("file".into())) {
+                            let Some(f_str) = f_val.as_str() else {
+                                anyhow::bail!(
+                                    "compose {owner_label} `{svc_asset_key}` `file` must be a string"
+                                );
+                            };
+                            validate_workspace_compose_ref(
+                                f_str,
+                                base_dir,
+                                workspace,
+                                &format!("{owner_label} {svc_asset_key} file"),
+                                false,
+                                true,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // `env_file`
+    if let Some(ef_val) = map.get(serde_yaml::Value::String("env_file".into())) {
+        validate_compose_env_file_value(ef_val, base_dir, workspace)?;
+    }
+
+    // `label_file`
+    if let Some(lf_val) = map.get(serde_yaml::Value::String("label_file".into())) {
+        validate_compose_label_file_value(lf_val, base_dir, workspace, owner_label)?;
+    }
+
+    // `devices`
+    if let Some(devs_val) = map.get(serde_yaml::Value::String("devices".into())) {
+        let Some(devs_seq) = devs_val.as_sequence() else {
+            anyhow::bail!("compose {owner_label} `devices` must be a sequence");
+        };
+        for dev_item in devs_seq {
+            if let Some(dev_str) = dev_item.as_str() {
+                if dev_str.contains('$') {
+                    anyhow::bail!(
+                        "compose {owner_label} device '{dev_str}' may not use interpolation"
+                    );
+                }
+                let host_part = dev_str.split(':').next().unwrap_or(dev_str);
+                let resolved_host = resolve_compose_host_str(host_part, base_dir);
+                if !is_safe_host_mount_in_workspace(&resolved_host, workspace) {
+                    anyhow::bail!(
+                        "compose {owner_label} device '{dev_str}' is blocked by host mount policy"
+                    );
+                }
+                validate_workspace_compose_ref(
+                    host_part,
+                    base_dir,
+                    workspace,
+                    &format!("{owner_label} device"),
+                    false,
+                    true,
+                )?;
+            } else if let Some(dev_map) = dev_item.as_mapping() {
+                let Some(src) = dev_map
+                    .get(serde_yaml::Value::String("source".into()))
+                    .and_then(|v| v.as_str())
+                else {
+                    anyhow::bail!("compose {owner_label} device mapping requires string `source`");
+                };
+                if src.contains('$') {
+                    anyhow::bail!(
+                        "compose {owner_label} device source '{src}' may not use interpolation"
+                    );
+                }
+                if let Some(target_str) = dev_map
+                    .get(serde_yaml::Value::String("target".into()))
+                    .and_then(|v| v.as_str())
+                {
+                    if target_str.contains('$') {
+                        anyhow::bail!(
+                            "compose {owner_label} device target '{target_str}' may not use interpolation"
+                        );
+                    }
+                }
+                let resolved_host = resolve_compose_host_str(src, base_dir);
+                if !is_safe_host_mount_in_workspace(&resolved_host, workspace) {
+                    anyhow::bail!(
+                        "compose {owner_label} device '{src}' is blocked by host mount policy"
+                    );
+                }
+                validate_workspace_compose_ref(
+                    src,
+                    base_dir,
+                    workspace,
+                    &format!("{owner_label} device source"),
+                    false,
+                    true,
+                )?;
+            } else {
+                anyhow::bail!("compose {owner_label} device entry must be string or mapping");
+            }
+        }
+    }
+
+    // `volumes`
+    if let Some(vols_val) = map.get(serde_yaml::Value::String("volumes".into())) {
+        let Some(vols_seq) = vols_val.as_sequence() else {
+            anyhow::bail!("compose {owner_label} `volumes` must be a sequence");
+        };
+        for vol_item in vols_seq {
+            if let Some(vol_str) = vol_item.as_str() {
+                if vol_str.contains('$') || vol_str.contains(SHELL_METACHARACTERS) {
+                    anyhow::bail!(
+                        "compose {owner_label} volume '{vol_str}' contains blocked interpolation or metacharacters"
+                    );
+                }
+                if !vol_str.contains(':') {
+                    // Anonymous container volume (e.g. `/var/lib/data`)
+                    if !vol_str.starts_with('/') {
+                        anyhow::bail!(
+                            "compose {owner_label} volume '{vol_str}' must be an absolute container path or host:container spec"
+                        );
+                    }
+                    continue;
+                }
+                let Some((host_raw, target, opts)) = parse_volume_spec_parts(vol_str) else {
+                    anyhow::bail!("compose {owner_label} has invalid volume spec '{vol_str}'");
+                };
+                if is_plain_named_volume(host_raw) {
+                    push_unique_named_mount(
+                        &mut svc_entry.named_volume_mounts,
+                        host_raw,
+                        target,
+                        is_hook,
+                    );
+                    continue;
+                }
+                let resolved_host = resolve_compose_host_str(host_raw, base_dir);
+                let full_spec = match opts {
+                    Some(o) => format!("{resolved_host}:{target}:{o}"),
+                    None => format!("{resolved_host}:{target}"),
+                };
+                if !validate_volume_spec_in_workspace(&full_spec, workspace) {
+                    anyhow::bail!(
+                        "compose {owner_label} volume '{vol_str}' is blocked by host mount policy"
+                    );
+                }
+                let verified_host = validate_workspace_compose_ref(
+                    host_raw,
+                    base_dir,
+                    workspace,
+                    &format!("{owner_label} volume"),
+                    false,
+                    true,
+                )?;
+                if is_hook && !existing_private_discovery_subpaths(&verified_host)?.is_empty() {
+                    anyhow::bail!(
+                        "compose {owner_label} volume '{vol_str}' mounts '{}' containing private discovery, credential, or multiply-hardlinked subpaths; declare the volume on `services.{svc_name}.volumes` instead so service-level mask overrides apply",
+                        verified_host.display()
+                    );
+                }
+                push_unique_bind_mount(
+                    &mut svc_entry.bind_mounts,
+                    svc_name,
+                    &verified_host,
+                    target,
+                    is_hook,
+                );
+            } else if let Some(vol_map) = vol_item.as_mapping() {
+                let vol_type = vol_map
+                    .get(serde_yaml::Value::String("type".into()))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("volume");
+                let Some(target) = vol_map
+                    .get(serde_yaml::Value::String("target".into()))
+                    .and_then(|v| v.as_str())
+                else {
+                    anyhow::bail!(
+                        "compose {owner_label} long-syntax volume requires string `target`"
+                    );
+                };
+                if target.contains('$') || !target.starts_with('/') {
+                    anyhow::bail!(
+                        "compose {owner_label} volume target '{target}' must be a literal absolute container path"
+                    );
+                }
+                match vol_type {
+                    "tmpfs" => {}
+                    "volume" => {
+                        if let Some(src_val) =
+                            vol_map.get(serde_yaml::Value::String("source".into()))
+                        {
+                            if !src_val.is_null() {
+                                let Some(src) = src_val.as_str() else {
+                                    anyhow::bail!(
+                                        "compose {owner_label} volume `source` must be a string"
+                                    );
+                                };
+                                if src.contains('$') || !is_plain_named_volume(src) {
+                                    anyhow::bail!(
+                                        "compose {owner_label} volume source '{src}' is not a valid named volume"
+                                    );
+                                }
+                                push_unique_named_mount(
+                                    &mut svc_entry.named_volume_mounts,
+                                    src,
+                                    target,
+                                    is_hook,
+                                );
+                            }
+                        }
+                    }
+                    "bind" => {
+                        if let Some(bind_opts_val) =
+                            vol_map.get(serde_yaml::Value::String("bind".into()))
+                        {
+                            if !bind_opts_val.is_null() {
+                                let Some(bind_map) = bind_opts_val.as_mapping() else {
+                                    anyhow::bail!(
+                                        "compose {owner_label} volume `bind` options must be a mapping"
+                                    );
+                                };
+                                if let Some(prop_val) =
+                                    bind_map.get(serde_yaml::Value::String("propagation".into()))
+                                {
+                                    if !prop_val.is_null() {
+                                        let Some(prop_str) = prop_val.as_str() else {
+                                            anyhow::bail!(
+                                                "compose {owner_label} volume `bind.propagation` must be a string"
+                                            );
+                                        };
+                                        if prop_str.contains('$')
+                                            || !matches!(prop_str.trim(), "rprivate" | "private")
+                                        {
+                                            anyhow::bail!(
+                                                "compose {owner_label} bind mount uses disallowed propagation '{prop_str}' (only 'rprivate' or 'private' allowed)"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let Some(src) = vol_map
+                            .get(serde_yaml::Value::String("source".into()))
+                            .and_then(|v| v.as_str())
+                        else {
+                            anyhow::bail!(
+                                "compose {owner_label} bind mount requires string `source`"
+                            );
+                        };
+                        if src.contains('$') {
+                            anyhow::bail!(
+                                "compose {owner_label} bind source '{src}' may not use interpolation"
+                            );
+                        }
+                        let resolved_host = resolve_compose_host_str(src, base_dir);
+                        let full_spec = format!("{resolved_host}:{target}");
+                        if !validate_volume_spec_in_workspace(&full_spec, workspace) {
+                            anyhow::bail!(
+                                "compose {owner_label} bind mount '{src}:{target}' is blocked by host mount policy"
+                            );
+                        }
+                        let verified_host = validate_workspace_compose_ref(
+                            src,
+                            base_dir,
+                            workspace,
+                            &format!("{owner_label} bind source"),
+                            false,
+                            true,
+                        )?;
+                        if is_hook
+                            && !existing_private_discovery_subpaths(&verified_host)?.is_empty()
+                        {
+                            anyhow::bail!(
+                                "compose {owner_label} bind mount '{src}:{target}' mounts '{}' containing private discovery, credential, or multiply-hardlinked subpaths; declare the volume on `services.{svc_name}.volumes` instead so service-level mask overrides apply",
+                                verified_host.display()
+                            );
+                        }
+                        push_unique_bind_mount(
+                            &mut svc_entry.bind_mounts,
+                            svc_name,
+                            &verified_host,
+                            target,
+                            is_hook,
+                        );
+                    }
+                    other => {
+                        anyhow::bail!(
+                            "compose {owner_label} uses unsupported volume type '{other}'"
+                        );
+                    }
+                }
+            } else {
+                anyhow::bail!("compose {owner_label} volume entry must be a string or mapping");
+            }
+        }
+    }
+
+    // `command` and `entrypoint` private discovery inspection
+    for cmd_field in ["command", "entrypoint"] {
+        if let Some(cmd_val) = map.get(serde_yaml::Value::String(cmd_field.into())) {
+            validate_compose_command_value(cmd_val, owner_label, cmd_field)?;
+        }
+    }
+
+    Ok(())
 }
 
 fn validate_compose_file_recursive(
@@ -1143,12 +2115,21 @@ fn validate_compose_file_recursive(
         );
     }
 
+    if std::fs::symlink_metadata(compose_file).is_ok_and(|m| m.file_type().is_symlink()) {
+        anyhow::bail!(
+            "Refusing symlinked compose file '{}'",
+            compose_file.display()
+        );
+    }
     let canon_file = compose_file.canonicalize().map_err(|e| {
         anyhow::anyhow!(
             "Failed to canonicalize compose file '{}': {e}",
             compose_file.display()
         )
     })?;
+    let canon_project_dir = project_dir
+        .canonicalize()
+        .unwrap_or_else(|_| project_dir.to_path_buf());
     if role == ComposeFileRole::Included && state.include_stack.contains(&canon_file) {
         anyhow::bail!(
             "compose `include` cycle detected involving '{}'",
@@ -1156,30 +2137,33 @@ fn validate_compose_file_recursive(
         );
     }
     if let Some(existing) = state.parsed_files.get(&canon_file) {
-        if role == ComposeFileRole::Included {
-            for (svc_name, entry) in &existing.services {
-                if entry.raw_build.is_some() {
-                    anyhow::bail!(
-                        "compose service '{svc_name}' in included file '{}' uses `build`, which cannot be safely staged; declare `build` on a top-level service instead",
-                        canon_file.display()
-                    );
+        if existing.validated_project_dirs.contains(&canon_project_dir) {
+            if role == ComposeFileRole::Included {
+                for (svc_name, entry) in &existing.services {
+                    if entry.raw_build.is_some() {
+                        anyhow::bail!(
+                            "compose service '{svc_name}' in included file '{}' uses `build`, which cannot be safely staged; declare `build` on a top-level service instead",
+                            canon_file.display()
+                        );
+                    }
                 }
             }
+            if matches!(role, ComposeFileRole::Root | ComposeFileRole::Included)
+                && !state
+                    .project_files_order
+                    .iter()
+                    .any(|(p, _)| p == &canon_file)
+            {
+                state.project_files_order.push((canon_file, role));
+            }
+            return Ok(());
         }
-        if matches!(role, ComposeFileRole::Root | ComposeFileRole::Included)
-            && !state
-                .project_files_order
-                .iter()
-                .any(|(p, _)| p == &canon_file)
-        {
-            state.project_files_order.push((canon_file, role));
-        }
+    }
+    let parse_key = (canon_file.clone(), canon_project_dir.clone());
+    if state.parsing_in_progress.contains(&parse_key) {
         return Ok(());
     }
-    if state.parsing_in_progress.contains(&canon_file) {
-        return Ok(());
-    }
-    state.parsing_in_progress.insert(canon_file.clone());
+    state.parsing_in_progress.insert(parse_key.clone());
     if role == ComposeFileRole::Included {
         state.include_stack.push(canon_file.clone());
     }
@@ -1210,6 +2194,15 @@ fn validate_compose_file_recursive(
             canon_file.display()
         )
     })?;
+    if yaml_value_contains_merge_key(&doc) || {
+        let mut merged_probe = doc.clone();
+        merged_probe.apply_merge().is_err() || merged_probe != doc
+    } {
+        anyhow::bail!(
+            "Compose file '{}' uses YAML merge key (`<<`), which is blocked by container confinement policy",
+            canon_file.display()
+        );
+    }
     let Some(root_map) = doc.as_mapping() else {
         anyhow::bail!(
             "Compose file '{}' top-level YAML value must be a mapping",
@@ -1217,7 +2210,10 @@ fn validate_compose_file_recursive(
         );
     };
 
-    let file_dir = canon_file.parent().unwrap_or(project_dir);
+    // Match `compose-go` (`ApplyInclude` / `loader`): relative host paths inside a
+    // compose file resolve against the active project/working directory (`canon_project_dir`),
+    // NOT `canon_file.parent()` when `include.project_directory` overrides it.
+    let file_dir: &std::path::Path = &canon_project_dir;
     let mut file_data = ParsedComposeFileData::default();
     let child_include_role = match role {
         ComposeFileRole::Root | ComposeFileRole::Included => ComposeFileRole::Included,
@@ -1232,8 +2228,9 @@ fn validate_compose_file_recursive(
         for item in inc_seq {
             if let Some(s) = item.as_str() {
                 let inc_path =
-                    validate_workspace_compose_ref(s, file_dir, workspace, "include", true, true)?;
+                    validate_workspace_compose_file_ref(s, file_dir, workspace, "include")?;
                 let inc_proj = inc_path.parent().unwrap_or(file_dir).to_path_buf();
+                reject_implicit_include_dotenv(&inc_proj, workspace)?;
                 validate_compose_file_recursive(
                     &inc_path,
                     &inc_proj,
@@ -1243,28 +2240,6 @@ fn validate_compose_file_recursive(
                     state,
                 )?;
             } else if let Some(map) = item.as_mapping() {
-                let inc_proj_dir = if let Some(pd) =
-                    map.get(serde_yaml::Value::String("project_directory".into()))
-                {
-                    let Some(pd_str) = pd.as_str() else {
-                        anyhow::bail!("compose `include.project_directory` must be a string");
-                    };
-                    validate_workspace_compose_ref(
-                        pd_str,
-                        file_dir,
-                        workspace,
-                        "include.project_directory",
-                        true,
-                        false,
-                    )?
-                } else {
-                    file_dir.to_path_buf()
-                };
-
-                if let Some(ef) = map.get(serde_yaml::Value::String("env_file".into())) {
-                    validate_compose_env_file_value(ef, &inc_proj_dir, workspace)?;
-                }
-
                 let Some(path_field) = map.get(serde_yaml::Value::String("path".into())) else {
                     anyhow::bail!("compose `include` mapping entry requires `path`");
                 };
@@ -1281,15 +2256,69 @@ fn validate_compose_file_recursive(
                 } else {
                     anyhow::bail!("compose `include.path` must be a string or sequence");
                 }
+                if paths_to_load.is_empty() {
+                    anyhow::bail!("compose `include.path` must not be empty");
+                }
+                let mut resolved_inc_paths = Vec::with_capacity(paths_to_load.len());
                 for p_str in paths_to_load {
-                    let inc_path = validate_workspace_compose_ref(
+                    let inc_path = validate_workspace_compose_file_ref(
                         &p_str,
                         file_dir,
                         workspace,
                         "include.path",
-                        true,
-                        true,
                     )?;
+                    resolved_inc_paths.push(inc_path);
+                }
+
+                let inc_proj_dir = if let Some(pd) =
+                    map.get(serde_yaml::Value::String("project_directory".into()))
+                {
+                    if pd.is_null() {
+                        resolved_inc_paths[0]
+                            .parent()
+                            .unwrap_or(file_dir)
+                            .to_path_buf()
+                    } else {
+                        let Some(pd_str) = pd.as_str() else {
+                            anyhow::bail!("compose `include.project_directory` must be a string");
+                        };
+                        let pd_resolved = validate_workspace_compose_ref(
+                            pd_str,
+                            file_dir,
+                            workspace,
+                            "include.project_directory",
+                            true,
+                            false,
+                        )?;
+                        if !pd_resolved.is_dir() {
+                            anyhow::bail!(
+                                "compose `include.project_directory` '{}' is not a directory",
+                                pd_resolved.display()
+                            );
+                        }
+                        pd_resolved
+                    }
+                } else {
+                    resolved_inc_paths[0]
+                        .parent()
+                        .unwrap_or(file_dir)
+                        .to_path_buf()
+                };
+
+                // Match `compose-go` `ApplyInclude`: explicit `include.env_file` resolves
+                // relative to the DECLARING compose file's working directory (`file_dir`),
+                // whereas an omitted/null `include.env_file` implicitly loads
+                // `<include.project_directory>/.env`.
+                match map.get(serde_yaml::Value::String("env_file".into())) {
+                    Some(ef) if !ef.is_null() => {
+                        validate_compose_env_file_value(ef, file_dir, workspace)?;
+                    }
+                    None | Some(_) => {
+                        reject_implicit_include_dotenv(&inc_proj_dir, workspace)?;
+                    }
+                }
+
+                for inc_path in resolved_inc_paths {
                     validate_compose_file_recursive(
                         &inc_path,
                         &inc_proj_dir,
@@ -1331,7 +2360,7 @@ fn validate_compose_file_recursive(
                                 "compose top-level volume '{v_name}' `driver` must be a string"
                             );
                         };
-                        if drv_str.contains("${") || drv_str.contains(SHELL_METACHARACTERS) {
+                        if drv_str.contains('$') || drv_str.contains(SHELL_METACHARACTERS) {
                             anyhow::bail!(
                                 "compose top-level volume '{v_name}' `driver` contains blocked interpolation or metacharacters"
                             );
@@ -1357,7 +2386,7 @@ fn validate_compose_file_recursive(
                                     "compose volume '{v_name}' `driver_opts.{opt_name}` must be a scalar string"
                                 );
                             };
-                            if opt_str.contains("${") || opt_str.contains(SHELL_METACHARACTERS) {
+                            if opt_str.contains('$') || opt_str.contains(SHELL_METACHARACTERS) {
                                 anyhow::bail!(
                                     "compose volume '{v_name}' `driver_opts.{opt_name}` contains blocked interpolation or metacharacters"
                                 );
@@ -1457,6 +2486,18 @@ fn validate_compose_file_recursive(
         }
     }
 
+    // 2c. Top-level `jobs` (Docker Engine jobs extension): reject fail-closed so
+    // scheduled or manual jobs can never register container specs outside service
+    // confinement and bind-mount masking.
+    if let Some(jobs_val) = root_map.get(serde_yaml::Value::String("jobs".into())) {
+        if !jobs_val.is_null() {
+            anyhow::bail!(
+                "compose top-level `jobs` in '{}' is blocked by container confinement policy",
+                canon_file.display()
+            );
+        }
+    }
+
     // 3. `services`
     if let Some(svcs_val) = root_map.get(serde_yaml::Value::String("services".into())) {
         if !svcs_val.is_null() {
@@ -1475,45 +2516,51 @@ fn validate_compose_file_recursive(
                     ..RawComposeServiceEntry::default()
                 };
 
-                // Privileged check
-                if let Some(priv_val) = svc.get(serde_yaml::Value::String("privileged".into())) {
-                    let is_priv = match priv_val {
-                        serde_yaml::Value::Bool(b) => *b,
-                        serde_yaml::Value::String(s) => {
-                            s.contains("${")
-                                || matches!(
-                                    s.trim().to_ascii_lowercase().as_str(),
-                                    "true" | "yes" | "1" | "on"
-                                )
-                        }
-                        serde_yaml::Value::Number(n) => n.as_i64() != Some(0),
-                        serde_yaml::Value::Null => false,
-                        _ => true,
-                    };
-                    if is_priv {
-                        anyhow::bail!(
-                            "compose service '{svc_name}' sets `privileged: true`, which is blocked"
-                        );
-                    }
-                }
+                validate_compose_service_or_hook_confinement(
+                    svc,
+                    &format!("service '{svc_name}'"),
+                    svc_name,
+                    file_dir,
+                    workspace,
+                    false,
+                    &mut svc_entry,
+                )?;
 
-                // Host namespaces check
-                for ns_key in ["network_mode", "pid", "ipc", "userns_mode", "uts", "cgroup"] {
-                    if let Some(ns_val) = svc.get(serde_yaml::Value::String(ns_key.into())) {
-                        let Some(ns_str) = yaml_scalar_str(ns_val) else {
+                // Service lifecycle hooks (`pre_start`, `post_start`, `pre_stop`):
+                // require a sequence of mappings and apply the full confinement & mount policy.
+                for hook_key in ["pre_start", "post_start", "pre_stop"] {
+                    if let Some(hooks_val) = svc.get(serde_yaml::Value::String(hook_key.into())) {
+                        let Some(hooks_seq) = hooks_val.as_sequence() else {
                             anyhow::bail!(
-                                "compose service '{svc_name}' `{ns_key}` must be a string"
+                                "compose service '{svc_name}' `{hook_key}` must be a sequence of mappings"
                             );
                         };
-                        let ns_lower = ns_str.trim().to_ascii_lowercase();
-                        if ns_str.contains("${")
-                            || ns_lower == "host"
-                            || ns_lower.starts_with("host:")
-                            || ns_lower.starts_with("container:")
-                        {
-                            anyhow::bail!(
-                                "compose service '{svc_name}' sets `{ns_key}: {ns_str}`, which is blocked"
-                            );
+                        for (hook_idx, hook_item) in hooks_seq.iter().enumerate() {
+                            let Some(hook_map) = hook_item.as_mapping() else {
+                                anyhow::bail!(
+                                    "compose service '{svc_name}' `{hook_key}[{hook_idx}]` must be a mapping"
+                                );
+                            };
+                            let hook_label = format!("service '{svc_name}' {hook_key}[{hook_idx}]");
+                            for disallowed_hook_key in ["build", "extends"] {
+                                if hook_map
+                                    .get(serde_yaml::Value::String(disallowed_hook_key.into()))
+                                    .is_some_and(|v| !v.is_null())
+                                {
+                                    anyhow::bail!(
+                                        "compose {hook_label} sets unsupported `{disallowed_hook_key}`, which is blocked"
+                                    );
+                                }
+                            }
+                            validate_compose_service_or_hook_confinement(
+                                hook_map,
+                                &hook_label,
+                                svc_name,
+                                file_dir,
+                                workspace,
+                                true,
+                                &mut svc_entry,
+                            )?;
                         }
                     }
                 }
@@ -1522,7 +2569,7 @@ fn validate_compose_file_recursive(
                 if let Some(ext_val) = svc.get(serde_yaml::Value::String("extends".into())) {
                     if let Some(ext_str) = ext_val.as_str() {
                         let target_svc = ext_str.trim();
-                        if target_svc.is_empty() || target_svc.contains("${") {
+                        if target_svc.is_empty() || target_svc.contains('$') {
                             anyhow::bail!(
                                 "compose service '{svc_name}' has invalid `extends` target '{ext_str}'"
                             );
@@ -1543,7 +2590,7 @@ fn validate_compose_file_recursive(
                                 "compose service '{svc_name}' `extends` mapping requires non-empty string `service`"
                             );
                         };
-                        if target_svc.contains("${") {
+                        if target_svc.contains('$') {
                             anyhow::bail!(
                                 "compose service '{svc_name}' `extends.service` may not use interpolation"
                             );
@@ -1559,13 +2606,11 @@ fn validate_compose_file_recursive(
                                         "compose service '{svc_name}' `extends.file` must be a string"
                                     );
                                 };
-                                let ext_path = validate_workspace_compose_ref(
+                                let ext_path = validate_workspace_compose_file_ref(
                                     ext_file_str,
                                     file_dir,
                                     workspace,
                                     &format!("service '{svc_name}' extends.file"),
-                                    true,
-                                    true,
                                 )?;
                                 let ext_proj = ext_path.parent().unwrap_or(file_dir).to_path_buf();
                                 validate_compose_file_recursive(
@@ -1593,11 +2638,6 @@ fn validate_compose_file_recursive(
                     }
                 }
 
-                // `env_file`
-                if let Some(ef_val) = svc.get(serde_yaml::Value::String("env_file".into())) {
-                    validate_compose_env_file_value(ef_val, file_dir, workspace)?;
-                }
-
                 // `build`
                 if let Some(build_val) = svc.get(serde_yaml::Value::String("build".into())) {
                     if role == ComposeFileRole::Included {
@@ -1614,196 +2654,6 @@ fn validate_compose_file_recursive(
                     svc_entry.raw_build = Some(build_val.clone());
                 }
 
-                // `devices`
-                if let Some(devs_val) = svc.get(serde_yaml::Value::String("devices".into())) {
-                    let Some(devs_seq) = devs_val.as_sequence() else {
-                        anyhow::bail!("compose service '{svc_name}' `devices` must be a sequence");
-                    };
-                    for dev_item in devs_seq {
-                        if let Some(dev_str) = dev_item.as_str() {
-                            if dev_str.contains("${") {
-                                anyhow::bail!(
-                                    "compose service '{svc_name}' device '{dev_str}' may not use interpolation"
-                                );
-                            }
-                            let host_part = dev_str.split(':').next().unwrap_or(dev_str);
-                            let resolved_host = resolve_compose_host_str(host_part, file_dir);
-                            if !is_safe_host_mount_in_workspace(&resolved_host, workspace) {
-                                anyhow::bail!(
-                                    "compose service '{svc_name}' device '{dev_str}' is blocked by host mount policy"
-                                );
-                            }
-                        } else if let Some(dev_map) = dev_item.as_mapping() {
-                            let Some(src) = dev_map
-                                .get(serde_yaml::Value::String("source".into()))
-                                .and_then(|v| v.as_str())
-                            else {
-                                anyhow::bail!(
-                                    "compose service '{svc_name}' device mapping requires string `source`"
-                                );
-                            };
-                            if src.contains("${") {
-                                anyhow::bail!(
-                                    "compose service '{svc_name}' device source '{src}' may not use interpolation"
-                                );
-                            }
-                            let resolved_host = resolve_compose_host_str(src, file_dir);
-                            if !is_safe_host_mount_in_workspace(&resolved_host, workspace) {
-                                anyhow::bail!(
-                                    "compose service '{svc_name}' device '{src}' is blocked by host mount policy"
-                                );
-                            }
-                        } else {
-                            anyhow::bail!(
-                                "compose service '{svc_name}' device entry must be string or mapping"
-                            );
-                        }
-                    }
-                }
-
-                // `volumes`
-                if let Some(vols_val) = svc.get(serde_yaml::Value::String("volumes".into())) {
-                    let Some(vols_seq) = vols_val.as_sequence() else {
-                        anyhow::bail!("compose service '{svc_name}' `volumes` must be a sequence");
-                    };
-                    for vol_item in vols_seq {
-                        if let Some(vol_str) = vol_item.as_str() {
-                            if vol_str.contains("${") || vol_str.contains(SHELL_METACHARACTERS) {
-                                anyhow::bail!(
-                                    "compose service '{svc_name}' volume '{vol_str}' contains blocked interpolation or metacharacters"
-                                );
-                            }
-                            if !vol_str.contains(':') {
-                                // Anonymous container volume (e.g. `/var/lib/data`)
-                                if !vol_str.starts_with('/') {
-                                    anyhow::bail!(
-                                        "compose service '{svc_name}' volume '{vol_str}' must be an absolute container path or host:container spec"
-                                    );
-                                }
-                                continue;
-                            }
-                            let Some((host_raw, target, opts)) = parse_volume_spec_parts(vol_str)
-                            else {
-                                anyhow::bail!(
-                                    "compose service '{svc_name}' has invalid volume spec '{vol_str}'"
-                                );
-                            };
-                            if is_plain_named_volume(host_raw) {
-                                push_unique_named_mount(
-                                    &mut svc_entry.named_volume_mounts,
-                                    host_raw,
-                                    target,
-                                );
-                                continue;
-                            }
-                            let resolved_host = resolve_compose_host_str(host_raw, file_dir);
-                            let full_spec = match opts {
-                                Some(o) => format!("{resolved_host}:{target}:{o}"),
-                                None => format!("{resolved_host}:{target}"),
-                            };
-                            if !validate_volume_spec_in_workspace(&full_spec, workspace) {
-                                anyhow::bail!(
-                                    "compose service '{svc_name}' volume '{vol_str}' is blocked by host mount policy"
-                                );
-                            }
-                            push_unique_bind_mount(
-                                &mut svc_entry.bind_mounts,
-                                svc_name,
-                                std::path::Path::new(&resolved_host),
-                                target,
-                            );
-                        } else if let Some(vol_map) = vol_item.as_mapping() {
-                            let vol_type = vol_map
-                                .get(serde_yaml::Value::String("type".into()))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("volume");
-                            let Some(target) = vol_map
-                                .get(serde_yaml::Value::String("target".into()))
-                                .and_then(|v| v.as_str())
-                            else {
-                                anyhow::bail!(
-                                    "compose service '{svc_name}' long-syntax volume requires string `target`"
-                                );
-                            };
-                            if target.contains("${") || !target.starts_with('/') {
-                                anyhow::bail!(
-                                    "compose service '{svc_name}' volume target '{target}' must be a literal absolute container path"
-                                );
-                            }
-                            match vol_type {
-                                "tmpfs" => {}
-                                "volume" => {
-                                    if let Some(src_val) =
-                                        vol_map.get(serde_yaml::Value::String("source".into()))
-                                    {
-                                        if !src_val.is_null() {
-                                            let Some(src) = src_val.as_str() else {
-                                                anyhow::bail!(
-                                                    "compose service '{svc_name}' volume `source` must be a string"
-                                                );
-                                            };
-                                            if src.contains("${") || !is_plain_named_volume(src) {
-                                                anyhow::bail!(
-                                                    "compose service '{svc_name}' volume source '{src}' is not a valid named volume"
-                                                );
-                                            }
-                                            push_unique_named_mount(
-                                                &mut svc_entry.named_volume_mounts,
-                                                src,
-                                                target,
-                                            );
-                                        }
-                                    }
-                                }
-                                "bind" => {
-                                    let Some(src) = vol_map
-                                        .get(serde_yaml::Value::String("source".into()))
-                                        .and_then(|v| v.as_str())
-                                    else {
-                                        anyhow::bail!(
-                                            "compose service '{svc_name}' bind mount requires string `source`"
-                                        );
-                                    };
-                                    if src.contains("${") {
-                                        anyhow::bail!(
-                                            "compose service '{svc_name}' bind source '{src}' may not use interpolation"
-                                        );
-                                    }
-                                    let resolved_host = resolve_compose_host_str(src, file_dir);
-                                    let full_spec = format!("{resolved_host}:{target}");
-                                    if !validate_volume_spec_in_workspace(&full_spec, workspace) {
-                                        anyhow::bail!(
-                                            "compose service '{svc_name}' bind mount '{src}:{target}' is blocked by host mount policy"
-                                        );
-                                    }
-                                    push_unique_bind_mount(
-                                        &mut svc_entry.bind_mounts,
-                                        svc_name,
-                                        std::path::Path::new(&resolved_host),
-                                        target,
-                                    );
-                                }
-                                other => {
-                                    anyhow::bail!(
-                                        "compose service '{svc_name}' uses unsupported volume type '{other}'"
-                                    );
-                                }
-                            }
-                        } else {
-                            anyhow::bail!(
-                                "compose service '{svc_name}' volume entry must be a string or mapping"
-                            );
-                        }
-                    }
-                }
-
-                // `command` and `entrypoint` private discovery inspection
-                for cmd_field in ["command", "entrypoint"] {
-                    if let Some(cmd_val) = svc.get(serde_yaml::Value::String(cmd_field.into())) {
-                        validate_compose_command_value(cmd_val, svc_name, cmd_field)?;
-                    }
-                }
-
                 file_data.services.push((svc_name.to_string(), svc_entry));
             }
         }
@@ -1812,8 +2662,50 @@ fn validate_compose_file_recursive(
     if role == ComposeFileRole::Included {
         state.include_stack.pop();
     }
-    state.parsing_in_progress.remove(&canon_file);
-    state.parsed_files.insert(canon_file.clone(), file_data);
+    state.parsing_in_progress.remove(&parse_key);
+    file_data
+        .validated_project_dirs
+        .insert(canon_project_dir.clone());
+    if let Some(existing) = state.parsed_files.get_mut(&canon_file) {
+        existing
+            .validated_project_dirs
+            .extend(file_data.validated_project_dirs);
+        existing
+            .declared_named_volumes
+            .extend(file_data.declared_named_volumes);
+        existing
+            .named_volume_devices
+            .extend(file_data.named_volume_devices);
+        for (svc_name, new_entry) in file_data.services {
+            if let Some((_, cur_entry)) = existing
+                .services
+                .iter_mut()
+                .find(|(name, _)| name == &svc_name)
+            {
+                for bm in new_entry.bind_mounts {
+                    push_unique_bind_mount(
+                        &mut cur_entry.bind_mounts,
+                        &svc_name,
+                        &bm.host_path,
+                        &bm.target,
+                        bm.is_hook_mount,
+                    );
+                }
+                for (vn, target, is_hook_mount) in new_entry.named_volume_mounts {
+                    push_unique_named_mount(
+                        &mut cur_entry.named_volume_mounts,
+                        &vn,
+                        &target,
+                        is_hook_mount,
+                    );
+                }
+            } else {
+                existing.services.push((svc_name, new_entry));
+            }
+        }
+    } else {
+        state.parsed_files.insert(canon_file.clone(), file_data);
+    }
     if matches!(role, ComposeFileRole::Root | ComposeFileRole::Included)
         && !state
             .project_files_order
@@ -1824,6 +2716,36 @@ fn validate_compose_file_recursive(
     }
 
     Ok(())
+}
+
+fn is_yaml_merge_tag(tag: &serde_yaml::value::Tag) -> bool {
+    let t = tag.to_string().to_ascii_lowercase();
+    t == "!merge" || t == "!!merge" || t.ends_with(":merge")
+}
+
+fn is_yaml_merge_key(key: &serde_yaml::Value) -> bool {
+    match key {
+        serde_yaml::Value::String(s) => s == "<<",
+        serde_yaml::Value::Tagged(tagged) => {
+            is_yaml_merge_tag(&tagged.tag) || is_yaml_merge_key(&tagged.value)
+        }
+        _ => false,
+    }
+}
+
+fn yaml_value_contains_merge_key(val: &serde_yaml::Value) -> bool {
+    match val {
+        serde_yaml::Value::Mapping(map) => map.iter().any(|(k, v)| {
+            is_yaml_merge_key(k)
+                || yaml_value_contains_merge_key(k)
+                || yaml_value_contains_merge_key(v)
+        }),
+        serde_yaml::Value::Sequence(seq) => seq.iter().any(yaml_value_contains_merge_key),
+        serde_yaml::Value::Tagged(tagged) => {
+            is_yaml_merge_tag(&tagged.tag) || yaml_value_contains_merge_key(&tagged.value)
+        }
+        _ => false,
+    }
 }
 
 fn resolve_compose_host_str(raw: &str, base_dir: &std::path::Path) -> String {
@@ -1882,6 +2804,77 @@ fn validate_compose_env_file_value(
         }
     } else {
         anyhow::bail!("compose `env_file` must be a string or sequence");
+    }
+    Ok(())
+}
+
+fn reject_compose_ref_symlinks(
+    raw_ref: &str,
+    base_dir: &std::path::Path,
+    workspace: &std::path::Path,
+    label: &str,
+) -> anyhow::Result<()> {
+    let trimmed = raw_ref.trim();
+    let joined = if std::path::Path::new(trimmed).is_absolute() {
+        std::path::PathBuf::from(trimmed)
+    } else {
+        base_dir.join(trimmed)
+    };
+    let ws_canon = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let base_canon = base_dir
+        .canonicalize()
+        .unwrap_or_else(|_| base_dir.to_path_buf());
+    let mut cur_anc = joined.as_path();
+    loop {
+        if cur_anc == base_dir
+            || cur_anc == base_canon
+            || cur_anc == workspace
+            || cur_anc == ws_canon
+        {
+            break;
+        }
+        if let Ok(ameta) = std::fs::symlink_metadata(cur_anc) {
+            if ameta.file_type().is_symlink() {
+                anyhow::bail!(
+                    "compose {label} '{}' traverses or targets symlink '{}', which is refused",
+                    joined.display(),
+                    cur_anc.display()
+                );
+            }
+        }
+        let Some(parent) = cur_anc.parent() else {
+            break;
+        };
+        if parent == cur_anc || parent.as_os_str().is_empty() {
+            break;
+        }
+        cur_anc = parent;
+    }
+    Ok(())
+}
+
+fn validate_compose_label_file_value(
+    lf_val: &serde_yaml::Value,
+    base_dir: &std::path::Path,
+    workspace: &std::path::Path,
+    owner_label: &str,
+) -> anyhow::Result<()> {
+    let field_label = format!("{owner_label} label_file");
+    if let Some(s) = lf_val.as_str() {
+        validate_workspace_compose_ref(s, base_dir, workspace, &field_label, false, true)?;
+        reject_compose_ref_symlinks(s, base_dir, workspace, &field_label)?;
+    } else if let Some(seq) = lf_val.as_sequence() {
+        for item in seq {
+            let Some(s) = item.as_str() else {
+                anyhow::bail!("compose {owner_label} `label_file` sequence items must be strings");
+            };
+            validate_workspace_compose_ref(s, base_dir, workspace, &field_label, false, true)?;
+            reject_compose_ref_symlinks(s, base_dir, workspace, &field_label)?;
+        }
+    } else {
+        anyhow::bail!("compose {owner_label} `label_file` must be a string or sequence of strings");
     }
     Ok(())
 }
@@ -2029,12 +3022,30 @@ fn validate_compose_build_value(
                 "compose service '{svc_name}' `build.ssh` host SSH agent forwarding is blocked"
             );
         }
+        if let Some(priv_val) = map.get(serde_yaml::Value::String("privileged".into())) {
+            if !matches!(
+                priv_val,
+                serde_yaml::Value::Null | serde_yaml::Value::Bool(false)
+            ) {
+                anyhow::bail!("compose service '{svc_name}' `build.privileged` is blocked");
+            }
+        }
+        if let Some(ent_val) = map.get(serde_yaml::Value::String("entitlements".into())) {
+            if !ent_val.is_null() {
+                let is_empty_seq = ent_val.as_sequence().is_some_and(Vec::is_empty);
+                if !is_empty_seq {
+                    anyhow::bail!("compose service '{svc_name}' `build.entitlements` is blocked");
+                }
+            }
+        }
         if let Some(net_val) = map.get(serde_yaml::Value::String("network".into())) {
-            if net_val
-                .as_str()
-                .is_some_and(|n| n.trim().eq_ignore_ascii_case("host") || n.contains("${"))
-            {
-                anyhow::bail!("compose service '{svc_name}' `build.network: host` is blocked");
+            if !net_val.is_null() {
+                let Some(n) = net_val.as_str() else {
+                    anyhow::bail!("compose service '{svc_name}' `build.network` must be a string");
+                };
+                if n.trim().eq_ignore_ascii_case("host") || n.contains('$') {
+                    anyhow::bail!("compose service '{svc_name}' `build.network: host` is blocked");
+                }
             }
         }
         Ok(ValidatedComposeBuild {
@@ -2051,7 +3062,7 @@ fn validate_compose_build_value(
 
 fn validate_compose_command_value(
     cmd_val: &serde_yaml::Value,
-    svc_name: &str,
+    owner_label: &str,
     field: &str,
 ) -> anyhow::Result<()> {
     match cmd_val {
@@ -2059,7 +3070,7 @@ fn validate_compose_command_value(
         serde_yaml::Value::String(s) => {
             if let Some(priv_dir) = command_arg_references_private_discovery(s) {
                 anyhow::bail!(
-                    "compose service '{svc_name}' `{field}` references private discovery directory '{priv_dir}'"
+                    "compose {owner_label} `{field}` references private discovery directory '{priv_dir}'"
                 );
             }
             Ok(())
@@ -2069,14 +3080,14 @@ fn validate_compose_command_value(
                 if let Some(s) = item.as_str() {
                     if let Some(priv_dir) = command_arg_references_private_discovery(s) {
                         anyhow::bail!(
-                            "compose service '{svc_name}' `{field}` references private discovery directory '{priv_dir}'"
+                            "compose {owner_label} `{field}` references private discovery directory '{priv_dir}'"
                         );
                     }
                 }
             }
             Ok(())
         }
-        _ => anyhow::bail!("compose service '{svc_name}' `{field}` must be string or sequence"),
+        _ => anyhow::bail!("compose {owner_label} `{field}` must be string or sequence"),
     }
 }
 

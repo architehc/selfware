@@ -83,27 +83,49 @@ pub(crate) fn run_init_wizard_or_guide(template: Option<String>, scaffold: bool)
     // Step 1: Endpoint
     wizard_print!("Step 1/4: API Endpoint & Small Models");
     wizard_print!("  Where should Selfware connect?");
-    wizard_print!("  [0] Guided Small-Model Setup & Interactive Tour (pure-Rust local GGUF engine — zero external install)");
-    wizard_print!("  [1] Local Server (http://127.0.0.1:1234/v1) - LM Studio, Ollama, vLLM");
+    wizard_print!(
+        "  [0] Guided Small-Model Setup & Interactive Tour (pure-Rust local GGUF engine — default)"
+    );
+    wizard_print!("  [1] Local Server (http://127.0.0.1:1234/v1) - LM Studio, Ollama, vLLM (requires live server)");
     wizard_print!("  [2] OpenAI-compatible API (https://api.openai.com/v1)");
     wizard_print!("  [3] Custom endpoint");
     print!("  > ");
     io::stdout().flush()?;
     let mut choice = String::new();
     io::stdin().lock().read_line(&mut choice)?;
-    if matches!(choice.trim(), "0" | "g" | "guide") {
-        return Ok(true);
-    }
-    let endpoint = match choice.trim() {
-        "2" => "https://api.openai.com/v1".to_string(),
-        "3" => {
-            print!("  Enter endpoint URL: ");
-            io::stdout().flush()?;
-            let mut url = String::new();
-            io::stdin().lock().read_line(&mut url)?;
-            url.trim().to_string()
+    let trimmed_choice = choice.trim();
+    let custom_url = if trimmed_choice == "3" {
+        print!("  Enter endpoint URL: ");
+        io::stdout().flush()?;
+        let mut url = String::new();
+        io::stdin().lock().read_line(&mut url)?;
+        Some(url)
+    } else {
+        None
+    };
+    let port_1234_live = if trimmed_choice == "1" {
+        probe_endpoint_tcp(
+            "http://127.0.0.1:1234/v1",
+            std::time::Duration::from_millis(800),
+        )
+    } else {
+        false
+    };
+    let endpoint = match resolve_wizard_endpoint_choice(
+        trimmed_choice,
+        custom_url.as_deref(),
+        port_1234_live,
+    )? {
+        WizardEndpointResolution::LaunchGuide => {
+            if trimmed_choice == "1" {
+                wizard_print!(
+                        "  {} No live server detected on http://127.0.0.1:1234/v1 — launching pure-Rust Guided Small-Model Setup instead of writing a dead endpoint.",
+                        Glyphs::sprout()
+                    );
+            }
+            return Ok(true);
         }
-        _ => "http://127.0.0.1:1234/v1".to_string(),
+        WizardEndpointResolution::Endpoint(url) => url,
     };
     wizard_print!();
 
@@ -147,39 +169,27 @@ pub(crate) fn run_init_wizard_or_guide(template: Option<String>, scaffold: bool)
     }
     wizard_print!();
 
-    // Step 3: Allowed paths
+    // Step 3: Allowed paths (scoped to project directories — never home-wide `~/**`)
     wizard_print!("Step 3/4: Allowed Paths");
-    wizard_print!("  Which directories can Selfware access?");
-    wizard_print!("  [1] Current directory only (.)");
-    wizard_print!("  [2] Home directory (~)");
-    wizard_print!("  [3] Custom paths");
+    wizard_print!("  Which project directories can Selfware access?");
+    wizard_print!("  [1] Current directory only (.) [default]");
+    wizard_print!("  [2] Custom project paths (comma-separated)");
     print!("  > ");
     io::stdout().flush()?;
     let mut path_choice = String::new();
     io::stdin().lock().read_line(&mut path_choice)?;
-    let allowed_paths = match path_choice.trim() {
-        "2" => {
-            let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-            allowed_paths_toml([dir_allow_entry(&home)])
-        }
-        "3" => {
-            print!("  Enter paths (comma-separated): ");
-            io::stdout().flush()?;
-            let mut paths = String::new();
-            io::stdin().lock().read_line(&mut paths)?;
-            allowed_paths_toml(
-                paths
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .map(custom_allow_entry),
-            )
-        }
-        _ => {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            allowed_paths_toml([dir_allow_entry(&cwd)])
-        }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let custom_paths = if path_choice.trim() == "2" {
+        print!("  Enter project paths (comma-separated): ");
+        io::stdout().flush()?;
+        let mut paths = String::new();
+        io::stdin().lock().read_line(&mut paths)?;
+        Some(paths)
+    } else {
+        None
     };
+    let allowed_paths =
+        resolve_wizard_allowed_paths(path_choice.trim(), custom_paths.as_deref(), &cwd)?;
     wizard_print!();
 
     // Step 4: Execution mode
@@ -202,6 +212,104 @@ pub(crate) fn run_init_wizard_or_guide(template: Option<String>, scaffold: bool)
     // Write config
     write_config_file_with_confirm(&endpoint, &model, mode, &allowed_paths, overwrite_confirmed)?;
     Ok(false)
+}
+
+/// Resolution of Step 1 in `selfware init`: either hand off to the pure-Rust
+/// `selfware guide` engine or use a verified/explicit remote endpoint URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WizardEndpointResolution {
+    LaunchGuide,
+    Endpoint(String),
+}
+
+pub(crate) fn resolve_wizard_endpoint_choice(
+    choice: &str,
+    custom_url: Option<&str>,
+    port_1234_live: bool,
+) -> Result<WizardEndpointResolution> {
+    match choice.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "g" | "guide" => Ok(WizardEndpointResolution::LaunchGuide),
+        "1" => {
+            if port_1234_live {
+                Ok(WizardEndpointResolution::Endpoint(
+                    "http://127.0.0.1:1234/v1".to_string(),
+                ))
+            } else {
+                Ok(WizardEndpointResolution::LaunchGuide)
+            }
+        }
+        "2" => Ok(WizardEndpointResolution::Endpoint(
+            "https://api.openai.com/v1".to_string(),
+        )),
+        "3" => {
+            let url = custom_url.unwrap_or("").trim();
+            if url.is_empty() {
+                anyhow::bail!("Custom endpoint URL must not be empty.");
+            }
+            Ok(WizardEndpointResolution::Endpoint(url.to_string()))
+        }
+        _ => Ok(WizardEndpointResolution::LaunchGuide),
+    }
+}
+
+pub(crate) fn default_local_template_endpoint_and_model(port_1234_live: bool) -> (String, String) {
+    if port_1234_live {
+        (
+            "http://127.0.0.1:1234/v1".to_string(),
+            "qwen3-coder".to_string(),
+        )
+    } else {
+        (
+            format!("http://127.0.0.1:{}/v1", crate::boot::model::SERVER_PORT),
+            crate::boot::model::SHIPPED_BOOT_MODEL_ID.to_string(),
+        )
+    }
+}
+
+pub(crate) fn resolve_wizard_allowed_paths(
+    choice: &str,
+    custom_csv: Option<&str>,
+    cwd: &std::path::Path,
+) -> Result<String> {
+    match choice.trim() {
+        "2" => {
+            let raw_csv = custom_csv.unwrap_or("").trim();
+            let mut entries = Vec::new();
+            let home_glob = dirs::home_dir().map(|h| dir_allow_entry(&h));
+            for part in raw_csv.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                if matches!(part, "~" | "~/" | "~/**" | "/" | "/**" | "*" | "**")
+                    || part.starts_with("$HOME")
+                    || part.starts_with("${HOME}")
+                {
+                    anyhow::bail!(
+                        "Refusing blanket home-wide or root allowlist path `{part}` — specify concrete project directories."
+                    );
+                }
+                let formatted = custom_allow_entry(part);
+                if let Some(reason) =
+                    crate::safety::functiongemma_guardrail::is_disallowed_allowlist_target(
+                        &formatted,
+                    )
+                {
+                    anyhow::bail!(
+                        "Refusing disallowed allowlist path `{part}` ({reason}) — specify concrete project directories."
+                    );
+                }
+                if home_glob.as_deref() == Some(formatted.as_str()) {
+                    anyhow::bail!(
+                        "Refusing home-wide allowlist path `{part}` — specify concrete project directories."
+                    );
+                }
+                entries.push(formatted);
+            }
+            if entries.is_empty() {
+                Ok(allowed_paths_toml([dir_allow_entry(cwd)]))
+            } else {
+                Ok(allowed_paths_toml(entries))
+            }
+        }
+        _ => Ok(allowed_paths_toml([dir_allow_entry(cwd)])),
+    }
 }
 
 /// Refuse to run the interactive wizard without a terminal on stdin: every
@@ -377,19 +485,16 @@ fn write_template_config_in_dir(
         _ => unreachable!("template validated above"),
     }
 
-    let (endpoint, model, mode, allowed_paths) = match template {
-        "rust" | "python" | "node" | "nodejs" | "typescript" => (
-            "http://127.0.0.1:1234/v1".to_string(),
-            "qwen3-coder".to_string(),
-            "normal",
-            allowed_paths_toml([dir_allow_entry(cwd)]),
-        ),
-        _ => (
-            "http://127.0.0.1:1234/v1".to_string(),
-            "qwen3-coder".to_string(),
-            "normal",
-            "[\"./**\"]".to_string(),
-        ),
+    let port_1234_live = probe_endpoint_tcp(
+        "http://127.0.0.1:1234/v1",
+        std::time::Duration::from_millis(500),
+    );
+    let (endpoint, model) = default_local_template_endpoint_and_model(port_1234_live);
+    let (mode, allowed_paths) = match template {
+        "rust" | "python" | "node" | "nodejs" | "typescript" => {
+            ("normal", allowed_paths_toml([dir_allow_entry(cwd)]))
+        }
+        _ => ("normal", "[\"./**\"]".to_string()),
     };
 
     write_config_file_in_dir(cwd, &endpoint, &model, mode, &allowed_paths, true, reader)
@@ -650,3 +755,63 @@ fn write_config_file_in_dir(
 #[cfg(test)]
 #[path = "../../tests/unit/cli/init_wizard/init_wizard_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod ml02_tests {
+    use super::*;
+
+    #[test]
+    fn default_endpoint_choice_and_dead_1234_route_to_pure_rust_guide() {
+        assert_eq!(
+            resolve_wizard_endpoint_choice("", None, false).unwrap(),
+            WizardEndpointResolution::LaunchGuide
+        );
+        assert_eq!(
+            resolve_wizard_endpoint_choice("0", None, false).unwrap(),
+            WizardEndpointResolution::LaunchGuide
+        );
+        assert_eq!(
+            resolve_wizard_endpoint_choice("1", None, false).unwrap(),
+            WizardEndpointResolution::LaunchGuide,
+            "unverified :1234 must hand off to pure-Rust guide instead of writing dead :1234"
+        );
+        assert_eq!(
+            resolve_wizard_endpoint_choice("1", None, true).unwrap(),
+            WizardEndpointResolution::Endpoint("http://127.0.0.1:1234/v1".to_string())
+        );
+
+        let (tmpl_ep, tmpl_model) = default_local_template_endpoint_and_model(false);
+        assert_ne!(tmpl_ep, "http://127.0.0.1:1234/v1");
+        assert_eq!(
+            tmpl_ep,
+            format!("http://127.0.0.1:{}/v1", crate::boot::model::SERVER_PORT)
+        );
+        assert_eq!(tmpl_model, crate::boot::model::SHIPPED_BOOT_MODEL_ID);
+    }
+
+    #[test]
+    fn allowed_paths_never_default_to_home_and_reject_home_wildcards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let default_paths = resolve_wizard_allowed_paths("", None, tmp.path()).unwrap();
+        assert!(default_paths.contains(&format!("{}/**", tmp.path().display())));
+        assert!(!default_paths.contains("~/**"));
+
+        for forbidden in ["~", "~/**", "/", "/**", "**"] {
+            assert!(
+                resolve_wizard_allowed_paths("2", Some(forbidden), tmp.path()).is_err(),
+                "must reject forbidden allowlist target `{forbidden}`"
+            );
+        }
+        if let Some(home) = dirs::home_dir() {
+            let home_str = home.to_string_lossy().into_owned();
+            assert!(
+                resolve_wizard_allowed_paths("2", Some(&home_str), tmp.path()).is_err(),
+                "must reject home-wide allowlist target"
+            );
+        }
+        let sub = tmp.path().join("packages/app");
+        let custom_ok =
+            resolve_wizard_allowed_paths("2", Some(&sub.to_string_lossy()), tmp.path()).unwrap();
+        assert!(custom_ok.contains(&format!("{}/**", sub.display())));
+    }
+}

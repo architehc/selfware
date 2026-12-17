@@ -870,25 +870,39 @@ impl VectorIndex {
         Ok(())
     }
 
-    /// Remove an embedding by chunk ID.
+    /// Remove all live embeddings matching `chunk_id`.
     ///
-    /// The entry is soft-deleted (filtered from search results).
-    /// When the fraction of deleted entries exceeds 30%, the index
-    /// is compacted automatically.
-    pub fn remove(&mut self, chunk_id: &str) {
-        if let Some(pos) = self
-            .chunk_ids
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !self.deleted.contains(i))
-            .find(|(_, id)| id.as_str() == chunk_id)
-            .map(|(i, _)| i)
-        {
-            self.deleted.insert(pos);
-            if self.deleted.len() * 10 > self.embeddings.len() * 3 {
-                self.compact();
+    /// Matching live entries are soft-deleted (filtered from search results).
+    /// When the fraction of deleted entries exceeds 30%, the index is compacted
+    /// automatically. Returns the exact count of live rows newly soft-deleted.
+    pub fn remove(&mut self, chunk_id: &str) -> usize {
+        let mut removed = 0usize;
+        for (i, id) in self.chunk_ids.iter().enumerate() {
+            if id == chunk_id && self.deleted.insert(i) {
+                removed += 1;
             }
         }
+        if removed > 0 && self.deleted.len() * 10 > self.embeddings.len() * 3 {
+            self.compact();
+        }
+        removed
+    }
+
+    /// Whether at least one live (non-deleted) row in this index matches `chunk_id`.
+    pub fn contains_live_id(&self, chunk_id: &str) -> bool {
+        self.chunk_ids
+            .iter()
+            .enumerate()
+            .any(|(i, id)| !self.deleted.contains(&i) && id == chunk_id)
+    }
+
+    /// Exact count of live (non-deleted) rows in this index matching `chunk_id`.
+    pub fn live_count_for_id(&self, chunk_id: &str) -> usize {
+        self.chunk_ids
+            .iter()
+            .enumerate()
+            .filter(|(i, id)| !self.deleted.contains(i) && id.as_str() == chunk_id)
+            .count()
     }
 
     /// Search for the `k` most similar embeddings to `query`.
@@ -2368,25 +2382,87 @@ impl VectorStore {
         }
     }
 
-    /// Remove a file from both the persisted collection and its vector index.
+    /// Remove a file from both the persisted collection and its vector index,
+    /// returning the exact count of live vector-index rows newly soft-deleted.
     pub fn remove_file(&mut self, collection_name: &str, file_path: &Path) -> Result<usize> {
-        let chunk_ids = self
-            .collections
-            .get(collection_name)
-            .with_context(|| format!("collection '{}' not found", collection_name))?
-            .chunk_ids_for_file(file_path);
-        let index = self
-            .indices
-            .get_mut(collection_name)
-            .with_context(|| format!("index for collection '{}' not found", collection_name))?;
-        for chunk_id in &chunk_ids {
-            index.remove(chunk_id);
+        let unique_ids: Vec<String> = {
+            let collection = self
+                .collections
+                .get(collection_name)
+                .with_context(|| format!("collection '{}' not found", collection_name))?;
+            let mut seen = HashSet::new();
+            let mut ids = Vec::new();
+            for id in collection.chunk_ids_for_file(file_path) {
+                if seen.insert(id.clone()) {
+                    ids.push(id);
+                }
+            }
+            for chunk in collection.chunks() {
+                if chunk.metadata.file_path.as_ref() == file_path && seen.insert(chunk.id.clone()) {
+                    ids.push(chunk.id.clone());
+                }
+            }
+            ids
+        };
+
+        let (actual_live_rows_deleted, missing_live_ids, remaining_live_in_index) = {
+            let index = self
+                .indices
+                .get_mut(collection_name)
+                .with_context(|| format!("index for collection '{}' not found", collection_name))?;
+            let mut deleted_total = 0usize;
+            let mut missing = 0usize;
+            for chunk_id in &unique_ids {
+                let deleted = index.remove(chunk_id);
+                if deleted == 0 {
+                    missing = missing.saturating_add(1);
+                }
+                deleted_total = deleted_total.saturating_add(deleted);
+            }
+            let remaining = unique_ids
+                .iter()
+                .any(|chunk_id| index.contains_live_id(chunk_id));
+            (deleted_total, missing, remaining)
+        };
+
+        let remaining_in_collection = {
+            let collection = self
+                .collections
+                .get_mut(collection_name)
+                .expect("collection existence checked above");
+            collection.remove_file(file_path);
+            if collection
+                .chunks()
+                .iter()
+                .any(|c| c.metadata.file_path.as_ref() == file_path)
+            {
+                collection
+                    .chunks
+                    .retain(|c| c.metadata.file_path.as_ref() != file_path);
+                collection.rebuild_id_index();
+            }
+            !collection.chunk_ids_for_file(file_path).is_empty()
+                || unique_ids
+                    .iter()
+                    .any(|chunk_id| collection.get_chunk(chunk_id).is_some())
+        };
+
+        if remaining_live_in_index || remaining_in_collection {
+            anyhow::bail!(
+                "Vector store removal for '{}' in '{}' left live index or collection entries behind",
+                file_path.display(),
+                collection_name
+            );
         }
-        self.collections
-            .get_mut(collection_name)
-            .expect("collection existence checked above")
-            .remove_file(file_path);
-        Ok(chunk_ids.len())
+        if missing_live_ids > 0 {
+            anyhow::bail!(
+                "Collection '{}' and vector index disagreed while removing '{}': {} chunk ID(s) had no live vector row",
+                collection_name,
+                file_path.display(),
+                missing_live_ids
+            );
+        }
+        Ok(actual_live_rows_deleted)
     }
 
     /// Index a file into a collection
@@ -2430,11 +2506,24 @@ impl VectorStore {
             self.collection(collection_name, CollectionScope::Project);
         }
 
-        let old_ids = self
-            .collections
-            .get(collection_name)
-            .with_context(|| format!("collection '{}' not found after creation", collection_name))?
-            .chunk_ids_for_file(file_path);
+        let old_ids: Vec<String> = {
+            let collection = self.collections.get(collection_name).with_context(|| {
+                format!("collection '{}' not found after creation", collection_name)
+            })?;
+            let mut seen = HashSet::new();
+            let mut ids = Vec::new();
+            for id in collection.chunk_ids_for_file(file_path) {
+                if seen.insert(id.clone()) {
+                    ids.push(id);
+                }
+            }
+            for chunk in collection.chunks() {
+                if chunk.metadata.file_path.as_ref() == file_path && seen.insert(chunk.id.clone()) {
+                    ids.push(chunk.id.clone());
+                }
+            }
+            ids
+        };
         let collection_len = self
             .collections
             .get(collection_name)
@@ -2466,26 +2555,84 @@ impl VectorStore {
             );
         }
 
+        // Verify collection/index agreement on prior chunk IDs before mutating.
+        for chunk_id in &old_ids {
+            if !index.contains_live_id(chunk_id) {
+                anyhow::bail!(
+                    "Collection '{}' and vector index disagreed before reindexing '{}': chunk '{}' had no live vector row",
+                    collection_name,
+                    file_path.display(),
+                    chunk_id
+                );
+            }
+        }
+
         // All fallible generation and validation is complete. Replace the old
         // file in both stores only now, preserving the last good version if an
         // embedding request failed or returned a malformed batch.
         for chunk_id in &old_ids {
-            index.remove(chunk_id);
+            let deleted = index.remove(chunk_id);
+            if deleted == 0 || index.contains_live_id(chunk_id) {
+                anyhow::bail!(
+                    "Failed to purge live vector-index entries for chunk '{}' in '{}'",
+                    chunk_id,
+                    collection_name
+                );
+            }
         }
         let collection = self.collections.get_mut(collection_name).with_context(|| {
             format!("collection '{}' not found after creation", collection_name)
         })?;
         collection.remove_file(file_path);
+        if collection
+            .chunks()
+            .iter()
+            .any(|c| c.metadata.file_path.as_ref() == file_path)
+        {
+            collection
+                .chunks
+                .retain(|c| c.metadata.file_path.as_ref() != file_path);
+            collection.rebuild_id_index();
+        }
 
-        // Add chunks with embeddings
+        // Add chunks with embeddings, purging any pre-existing duplicate live
+        // index rows for incoming IDs so collection and live index stay 1:1.
+        let mut inserted_ids = Vec::with_capacity(chunk_count);
         for (chunk, embedding) in chunks.into_iter().zip(embeddings) {
             let chunk_id = chunk.id.clone();
             let chunk = chunk.with_embedding(embedding.clone());
+            index.remove(&chunk_id);
             collection.add_chunk(chunk)?;
-            index.add(chunk_id, embedding)?;
+            index.add(chunk_id.clone(), embedding)?;
+            if !inserted_ids.contains(&chunk_id) {
+                inserted_ids.push(chunk_id);
+            }
         }
 
-        Ok(chunk_count)
+        for chunk_id in &inserted_ids {
+            if collection.get_chunk(chunk_id).is_none() || index.live_count_for_id(chunk_id) != 1 {
+                anyhow::bail!(
+                    "Collection '{}' and vector index disagreed after indexing '{}': chunk '{}'",
+                    collection_name,
+                    file_path.display(),
+                    chunk_id
+                );
+            }
+        }
+        for old_id in &old_ids {
+            if !inserted_ids.contains(old_id)
+                && (collection.get_chunk(old_id).is_some() || index.contains_live_id(old_id))
+            {
+                anyhow::bail!(
+                    "Stale chunk '{}' survived reindexing '{}' in '{}'",
+                    old_id,
+                    file_path.display(),
+                    collection_name
+                );
+            }
+        }
+
+        Ok(inserted_ids.len())
     }
 
     /// Rebuild the index for a collection from its stored chunks.
@@ -3439,24 +3586,50 @@ impl BoundedVectorStore {
 
     /// Index a file, evicting oldest items if the store exceeds capacity.
     pub async fn index_file(&mut self, collection_name: &str, file_path: &Path) -> Result<usize> {
+        let prior_ids: HashSet<String> = self
+            .inner
+            .get_collection(collection_name)
+            .map(|c| c.chunk_ids_for_file(file_path).into_iter().collect())
+            .unwrap_or_default();
         let count = self.inner.index_file(collection_name, file_path).await?;
 
-        // Record insertion order for the newly added chunks
+        let mut new_ids_ordered: Vec<String> = Vec::with_capacity(count);
         if let Some(collection) = self.inner.get_collection(collection_name) {
+            let chunks = collection.chunks();
+            let start = chunks.len().saturating_sub(count);
+            for chunk in &chunks[start..] {
+                new_ids_ordered.push(chunk.id.clone());
+            }
+        }
+        let new_id_set: HashSet<&str> = new_ids_ordered.iter().map(String::as_str).collect();
+        {
             let mut order = self
                 .insertion_order
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            // The last `count` chunks in the collection are the newly added ones.
-            let chunks = collection.chunks();
-            let start = chunks.len().saturating_sub(count);
-            for chunk in &chunks[start..] {
-                order.push_back((collection_name.to_string(), chunk.id.clone()));
+            order.retain(|(c, id)| {
+                !(c == collection_name
+                    && (prior_ids.contains(id.as_str()) || new_id_set.contains(id.as_str())))
+            });
+            for id in &new_ids_ordered {
+                order.push_back((collection_name.to_string(), id.clone()));
             }
         }
 
         self.evict_if_needed();
-        Ok(count)
+        let surviving = self
+            .inner
+            .get_collection(collection_name)
+            .map(|collection| {
+                let live_ids: HashSet<&str> =
+                    collection.chunks().iter().map(|c| c.id.as_str()).collect();
+                new_ids_ordered
+                    .iter()
+                    .filter(|id| live_ids.contains(id.as_str()))
+                    .count()
+            })
+            .unwrap_or(0);
+        Ok(surviving)
     }
 
     /// Get a reference to the inner `VectorStore`.
@@ -3489,3 +3662,131 @@ impl BoundedVectorStore {
 #[cfg(test)]
 #[path = "../../tests/unit/analysis/vector_store/vector_store_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod bounded_reindex_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bounded_index_file_deduplicates_reindexed_order_and_returns_post_eviction_count() {
+        let provider = Arc::new(EmbeddingBackend::Mock(MockEmbeddingProvider::default()));
+        let mut bounded = BoundedVectorStore::new(VectorStore::new(provider), 2);
+        bounded.collection("proj", CollectionScope::Project);
+
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join("f1.rs");
+        let f2 = dir.path().join("f2.rs");
+        let f3 = dir.path().join("f3.rs");
+        std::fs::write(&f1, "pub fn one() { let a = 1; }\n").unwrap();
+        std::fs::write(&f2, "pub fn two() { let b = 2; }\n").unwrap();
+        std::fs::write(&f3, "pub fn three() { let c = 3; }\n").unwrap();
+
+        assert_eq!(bounded.index_file("proj", &f1).await.unwrap(), 1);
+        assert_eq!(bounded.index_file("proj", &f2).await.unwrap(), 1);
+        // Reindex f1 so f1 moves to the back of `insertion_order` without leaving a stale front entry.
+        assert_eq!(bounded.index_file("proj", &f1).await.unwrap(), 1);
+        assert_eq!(bounded.insertion_order.lock().unwrap().len(), 2);
+
+        // Indexing f3 at capacity=2 must evict f2 (oldest) and keep f1 + f3!
+        assert_eq!(bounded.index_file("proj", &f3).await.unwrap(), 1);
+        assert_eq!(bounded.len(), 2);
+        let coll = bounded.inner().get_collection("proj").unwrap();
+        assert_eq!(coll.chunk_ids_for_file(&f1).len(), 1);
+        assert_eq!(coll.chunk_ids_for_file(&f2).len(), 0);
+        assert_eq!(coll.chunk_ids_for_file(&f3).len(), 1);
+
+        // Zero-capacity bounded store returns 0 surviving chunks post-eviction, not pre-eviction count.
+        let provider0 = Arc::new(EmbeddingBackend::Mock(MockEmbeddingProvider::default()));
+        let mut zero_cap = BoundedVectorStore::new(VectorStore::new(provider0), 0);
+        assert_eq!(zero_cap.index_file("proj", &f1).await.unwrap(), 0);
+        assert_eq!(zero_cap.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn remove_file_and_reindex_purge_all_duplicate_live_index_rows_and_verify_agreement() {
+        // 1. `VectorIndex::remove` deletes ALL duplicate live rows and returns exact deleted count.
+        let mut idx = VectorIndex::new(2);
+        idx.add("dup".to_string(), vec![1.0, 0.0]).unwrap();
+        idx.add("keep".to_string(), vec![0.0, 1.0]).unwrap();
+        idx.add("dup".to_string(), vec![0.6, 0.8]).unwrap();
+        idx.add("dup".to_string(), vec![0.8, 0.6]).unwrap();
+        assert_eq!(idx.live_count_for_id("dup"), 3);
+        assert_eq!(idx.remove("dup"), 3);
+        assert!(!idx.contains_live_id("dup"));
+        assert_eq!(idx.remove("dup"), 0);
+        assert_eq!(idx.len(), 1);
+
+        // 2. `VectorStore::remove_file` removes all duplicate live rows and returns exact count.
+        let provider = Arc::new(EmbeddingBackend::Mock(MockEmbeddingProvider::default()));
+        let mut store = VectorStore::new(provider.clone());
+        store.collection("proj", CollectionScope::Project);
+
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join("dup_target.rs");
+        std::fs::write(&f1, "pub fn dup_target() { let x = 1; }\n").unwrap();
+
+        assert_eq!(store.index_file("proj", &f1).await.unwrap(), 1);
+        let cid = store
+            .get_collection("proj")
+            .unwrap()
+            .chunk_ids_for_file(&f1)[0]
+            .clone();
+        let dim = store.indices.get("proj").unwrap().dimension();
+        store
+            .indices
+            .get_mut("proj")
+            .unwrap()
+            .add(cid.clone(), vec![0.5; dim])
+            .unwrap();
+        store
+            .indices
+            .get_mut("proj")
+            .unwrap()
+            .add(cid.clone(), vec![0.25; dim])
+            .unwrap();
+        assert_eq!(store.indices.get("proj").unwrap().len(), 3);
+
+        let removed_live = store.remove_file("proj", &f1).unwrap();
+        assert_eq!(removed_live, 3);
+        assert_eq!(store.indices.get("proj").unwrap().len(), 0);
+        assert!(!store.indices.get("proj").unwrap().contains_live_id(&cid));
+        assert_eq!(store.get_collection("proj").unwrap().len(), 0);
+
+        // 3. `index_loaded_content` / `index_file` purges all duplicate live rows on reindex.
+        assert_eq!(store.index_file("proj", &f1).await.unwrap(), 1);
+        let old_cid = store
+            .get_collection("proj")
+            .unwrap()
+            .chunk_ids_for_file(&f1)[0]
+            .clone();
+        store
+            .indices
+            .get_mut("proj")
+            .unwrap()
+            .add(old_cid.clone(), vec![0.4; dim])
+            .unwrap();
+        assert_eq!(store.indices.get("proj").unwrap().len(), 2);
+
+        std::fs::write(&f1, "pub fn dup_target_v2() { let y = 2; }\n").unwrap();
+        assert_eq!(store.index_file("proj", &f1).await.unwrap(), 1);
+        assert_eq!(store.indices.get("proj").unwrap().len(), 1);
+        assert!(!store
+            .indices
+            .get("proj")
+            .unwrap()
+            .contains_live_id(&old_cid));
+        assert_eq!(store.get_collection("proj").unwrap().len(), 1);
+
+        // 4. Collection/index disagreement (chunk present in collection, missing from live index)
+        // returns `Err` in both `index_file` and `remove_file` instead of falsely returning `Ok(1)`.
+        let cur_cid = store
+            .get_collection("proj")
+            .unwrap()
+            .chunk_ids_for_file(&f1)[0]
+            .clone();
+        assert_eq!(store.indices.get_mut("proj").unwrap().remove(&cur_cid), 1);
+        std::fs::write(&f1, "pub fn dup_target_v3() { let z = 3; }\n").unwrap();
+        assert!(store.index_file("proj", &f1).await.is_err());
+        assert!(store.remove_file("proj", &f1).is_err());
+    }
+}

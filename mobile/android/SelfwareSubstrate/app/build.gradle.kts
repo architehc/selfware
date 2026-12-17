@@ -59,7 +59,7 @@ android {
     }
 
     // CI pre-builds `libselfware_mobile_jni.so` with `aarch64-linux-android31-clang` and verifies
-    // all 13 JNI symbols before invoking Gradle. Skip CMake when the prebuilt `.so` is already
+    // all 19 JNI symbols before invoking Gradle. Skip CMake when the prebuilt `.so` is already
     // staged in `jniLibs/arm64-v8a/` (or when `-PskipCmakeJni=true` is passed) so AGP never hits a
     // duplicate `lib/arm64-v8a/libselfware_mobile_jni.so` merge conflict, while local Android Studio
     // builds without the prebuilt `.so` still compile `selfware_jni.c` automatically via CMake.
@@ -99,6 +99,8 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    implementation("androidx.fragment:fragment-ktx:1.8.5")
+    implementation("androidx.biometric:biometric:1.1.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
@@ -106,6 +108,7 @@ dependencies {
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
+    androidTestImplementation("androidx.test.uiautomator:uiautomator:2.3.0")
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
 
     debugImplementation("androidx.compose.ui:ui-tooling")

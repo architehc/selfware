@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = SCRIPTS_DIR.parent
@@ -514,6 +515,292 @@ class PhiTmuxGameTests(unittest.TestCase):
             fallback_profile = game.load_arena_profile(ws)
             self.assertEqual(fallback_profile["xp"], 0)
             self.assertEqual(fallback_profile["level"], 1)
+
+    def test_citation_validation_blocks_private_dirs_symlinks_hardlinks_and_format_injection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws = root / "ws"
+            (ws / "src").mkdir(parents=True)
+            good_file = ws / "src" / "lib.rs"
+            good_file.write_text("pub fn first_line() {}\npub fn second_line() {}\n", encoding="utf-8")
+
+            self.assertEqual(game.validate_safe_citation_relpath(ws, "src/lib.rs"), "src/lib.rs")
+            self.assertEqual(game.validate_safe_citation_relpath(ws, "./src/lib.rs"), "src/lib.rs")
+            self.assertIn("src/lib.rs:2", game.inspect_citation_preview(ws, "src/lib.rs:2") or "")
+
+            # Create real files inside all 7 private-discovery dirs to prove policy refusal (not ENOENT)
+            private_samples = [
+                (".git", "config", ".git/config:1"),
+                (".claude", "CLAUDE.md", ".claude/CLAUDE.md:1"),
+                (".selfware", "secret.toml", ".selfware/secret.toml:1"),
+                (".codex", "config.toml", ".codex/config.toml:1"),
+                (".agents", "notes.md", ".agents/notes.md:1"),
+                (".qwen", "settings.json", ".qwen/settings.json:1"),
+                (".superpowers", "plan.md", ".superpowers/plan.md:1"),
+            ]
+            for dname, fname, cite in private_samples:
+                pdir = ws / dname
+                pdir.mkdir(exist_ok=True)
+                (pdir / fname).write_text("TOP_SECRET = 1\n", encoding="utf-8")
+                self.assertIsNone(game.validate_safe_citation_relpath(ws, f"{dname}/{fname}"), cite)
+                self.assertIsNone(game.validate_safe_citation_relpath(ws, f"{dname.upper()}/{fname}"), cite)
+                self.assertIsNone(game.inspect_citation_preview(ws, cite), cite)
+                self.assertIsNone(game.inspect_citation_preview(ws, f"{dname.upper()}/{fname}:1"), cite)
+
+            # Nested case-insensitive private-discovery component inside src/
+            nested_priv = ws / "src" / ".Claude"
+            nested_priv.mkdir()
+            (nested_priv / "CLAUDE.md").write_text("nested secret\n", encoding="utf-8")
+            self.assertIsNone(game.validate_safe_citation_relpath(ws, "src/.Claude/CLAUDE.md"))
+            self.assertIsNone(game.inspect_citation_preview(ws, "src/.Claude/CLAUDE.md:1"))
+
+            # Empty, absolute, `..`, and NUL / control characters
+            for bad_raw in (
+                "",
+                "   ",
+                str(good_file),
+                "/etc/passwd",
+                "../outside.rs",
+                "src/../../outside.rs",
+                "src/../lib.rs",
+                "src/lib.rs\x00",
+                "src/lib\n.rs",
+                "%2egit/config",
+            ):
+                self.assertIsNone(game.validate_safe_citation_relpath(ws, bad_raw), repr(bad_raw))
+
+            # Leaf symlink & ancestor directory symlink escape
+            outside_dir = root / "outside"
+            outside_dir.mkdir()
+            outside_secret = outside_dir / "secret.rs"
+            outside_secret.write_text("pub fn stolen() {}\n", encoding="utf-8")
+
+            os.symlink(outside_secret, ws / "src" / "leaf_link.rs")
+            os.symlink(outside_dir, ws / "src" / "dir_link")
+            self.assertIsNone(game.validate_safe_citation_relpath(ws, "src/leaf_link.rs"))
+            self.assertIsNone(game.inspect_citation_preview(ws, "src/leaf_link.rs:1"))
+            self.assertIsNone(game.validate_safe_citation_relpath(ws, "src/dir_link/secret.rs"))
+            self.assertIsNone(game.inspect_citation_preview(ws, "src/dir_link/secret.rs:1"))
+
+            # Symlinked workspace_root and symlinked workspace ancestor refusal
+            sym_ws = root / "sym_ws"
+            os.symlink(ws, sym_ws)
+            sym_parent = root / "sym_parent"
+            os.symlink(root, sym_parent)
+            self.assertIsNone(game.validate_safe_citation_relpath(sym_ws, "src/lib.rs"))
+            self.assertIsNone(game.validate_safe_citation_relpath(sym_parent / "ws", "src/lib.rs"))
+            self.assertFalse(game.save_arena_profile(sym_parent / "ws", game.default_arena_profile()))
+            self.assertIsNotNone(game.load_arena_profile(sym_parent / "ws").get("load_error"))
+            self.assertEqual(game.read_workspace_activity(sym_parent / "ws")["reason"], "unsafe_capture")
+
+            # Hardlink refusal (`st_nlink > 1`)
+            hardlinked = ws / "src" / "hardlinked.rs"
+            os.link(outside_secret, hardlinked)
+            self.assertIsNone(game.validate_safe_citation_relpath(ws, "src/hardlinked.rs"))
+            self.assertIsNone(game.inspect_citation_preview(ws, "src/hardlinked.rs:1"))
+
+            # Tmux format-injection `#(touch /tmp/pwn):1` refusal (even if file exists on disk!)
+            fmt_file = ws / "#(touch_pwn)"
+            fmt_file.write_text("pwn\n", encoding="utf-8")
+            self.assertIsNone(game.validate_safe_citation_relpath(ws, "#(touch_pwn)"))
+            self.assertIsNone(game.validate_safe_citation_relpath(ws, "#(touch /tmp/pwn)"))
+
+            with (
+                mock.patch.dict(os.environ, {"TMUX": "/tmp/tmux-1000/default,123,0"}),
+                mock.patch.object(game.shutil, "which", return_value="/usr/bin/tmux"),
+                mock.patch.object(game.subprocess, "run") as mock_run,
+            ):
+                for bad_cite in (
+                    ".git/config:1",
+                    ".claude/CLAUDE.md:1",
+                    "src/leaf_link.rs:1",
+                    "src/dir_link/secret.rs:1",
+                    "src/hardlinked.rs:1",
+                    "#(touch /tmp/pwn):1",
+                    "#(touch_pwn):1",
+                    "src/lib.rs:1#(touch /tmp/pwn)",
+                ):
+                    self.assertFalse(
+                        game.jump_tmux_to_citation(
+                            bad_cite,
+                            workspace_root=ws,
+                            tmux_session="phi-sess",
+                            editor_pane="0.0",
+                        ),
+                        bad_cite,
+                    )
+                self.assertFalse(
+                    game.jump_tmux_to_citation(
+                        "src/lib.rs:1",
+                        workspace_root=None,
+                        tmux_session="phi-sess",
+                        editor_pane="0.0",
+                    )
+                )
+                mock_run.assert_not_called()
+
+    def test_jump_tmux_to_citation_honest_editor_open_return_value(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp).resolve()
+            (ws / "src").mkdir()
+            (ws / "src" / "lib.rs").write_text("pub fn a() {}\npub fn b() {}\n", encoding="utf-8")
+
+            # 1. No target_pane (`tmux_session=None`): banner only -> editor not opened -> returns False
+            with (
+                mock.patch.dict(os.environ, {"TMUX": "/tmp/tmux-1000/default,123,0"}),
+                mock.patch.object(game.shutil, "which", return_value="/usr/bin/tmux"),
+                mock.patch.object(game.subprocess, "run") as mock_run,
+            ):
+                mock_run.return_value = subprocess.CompletedProcess(args=["tmux"], returncode=0, stdout="")
+                ok = game.jump_tmux_to_citation("src/lib.rs:2", workspace_root=ws)
+                self.assertFalse(ok)
+                self.assertEqual(mock_run.call_count, 1)
+                self.assertEqual(
+                    mock_run.call_args[0][0],
+                    ["tmux", "display-message", "🦊 Phi Laser locked on src/lib.rs:2"],
+                )
+
+            # 2. Target pane runs non-editor (`zsh`): send-keys is NOT run -> returns False
+            with (
+                mock.patch.dict(os.environ, {"TMUX": "/tmp/tmux-1000/default,123,0"}),
+                mock.patch.object(game.shutil, "which", return_value="/usr/bin/tmux"),
+                mock.patch.object(game.subprocess, "run") as mock_run,
+            ):
+                mock_run.side_effect = [
+                    subprocess.CompletedProcess(args=["tmux"], returncode=0, stdout="zsh\n"),
+                    subprocess.CompletedProcess(args=["tmux"], returncode=0, stdout=""),
+                ]
+                ok = game.jump_tmux_to_citation(
+                    "src/lib.rs:2",
+                    workspace_root=ws,
+                    tmux_session="phi-sess",
+                    editor_pane="0.0",
+                )
+                self.assertFalse(ok)
+                self.assertEqual(mock_run.call_count, 2)
+                self.assertNotIn("send-keys", mock_run.call_args_list[0][0][0])
+                self.assertNotIn("send-keys", mock_run.call_args_list[1][0][0])
+
+            # 3. Target pane runs `nvim`, but `send-keys` fails (returncode 1) -> returns False
+            with (
+                mock.patch.dict(os.environ, {"TMUX": "/tmp/tmux-1000/default,123,0"}),
+                mock.patch.object(game.shutil, "which", return_value="/usr/bin/tmux"),
+                mock.patch.object(game.subprocess, "run") as mock_run,
+            ):
+                mock_run.side_effect = [
+                    subprocess.CompletedProcess(args=["tmux"], returncode=0, stdout="nvim\n"),
+                    subprocess.CompletedProcess(args=["tmux"], returncode=1, stdout=""),
+                    subprocess.CompletedProcess(args=["tmux"], returncode=0, stdout=""),
+                ]
+                ok = game.jump_tmux_to_citation(
+                    "src/lib.rs:2",
+                    workspace_root=ws,
+                    tmux_session="phi-sess",
+                    editor_pane="0.0",
+                )
+                self.assertFalse(ok)
+                self.assertEqual(mock_run.call_count, 3)
+
+            # 4. Target pane runs `nvim` AND `send-keys` exits 0 -> returns True
+            with (
+                mock.patch.dict(os.environ, {"TMUX": "/tmp/tmux-1000/default,123,0"}),
+                mock.patch.object(game.shutil, "which", return_value="/usr/bin/tmux"),
+                mock.patch.object(game.subprocess, "run") as mock_run,
+            ):
+                mock_run.side_effect = [
+                    subprocess.CompletedProcess(args=["tmux"], returncode=0, stdout="nvim\n"),
+                    subprocess.CompletedProcess(args=["tmux"], returncode=0, stdout=""),
+                    subprocess.CompletedProcess(args=["tmux"], returncode=0, stdout=""),
+                ]
+                ok = game.jump_tmux_to_citation(
+                    "./src/lib.rs:2",
+                    workspace_root=ws,
+                    tmux_session="phi-sess",
+                    editor_pane="0.0",
+                )
+                self.assertTrue(ok)
+                self.assertEqual(mock_run.call_count, 3)
+                self.assertEqual(
+                    mock_run.call_args_list[1][0][0],
+                    ["tmux", "send-keys", "-t", "phi-sess:0.0", "Escape", ":e +2 src/lib.rs", "Enter"],
+                )
+                self.assertEqual(
+                    mock_run.call_args_list[2][0][0],
+                    ["tmux", "display-message", "-t", "phi-sess:0.0", "🦊 Phi Laser locked on src/lib.rs:2"],
+                )
+
+    def test_save_arena_profile_handles_partial_os_write_chunks_and_short_write_zero_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp).resolve()
+            phi_dir = ws / ".selfware" / "phi"
+            target = phi_dir / "arena_profile.json"
+            real_os_write = os.write
+            real_os_fsync = os.fsync
+
+            # 1. Partial os.write chunks (7 bytes at a time) loop until full payload is written + fsynced
+            chunk_calls = 0
+            fsynced_fds: list[int] = []
+
+            def partial_write(fd: int, data: bytes | memoryview) -> int:
+                nonlocal chunk_calls
+                chunk_calls += 1
+                raw = bytes(data)
+                step = min(len(raw), 7)
+                return real_os_write(fd, raw[:step])
+
+            def tracked_fsync(fd: int) -> None:
+                fsynced_fds.append(fd)
+                real_os_fsync(fd)
+
+            prof1 = game.default_arena_profile()
+            prof1["xp"] = 340
+            prof1["level"] = 4
+            prof1["drills_completed"] = 6
+            prof1["achievements"] = ["first_laser_lock", "drill_master"]
+
+            with (
+                mock.patch.object(game.os, "write", side_effect=partial_write),
+                mock.patch.object(game.os, "fsync", side_effect=tracked_fsync),
+            ):
+                self.assertTrue(game.save_arena_profile(ws, prof1))
+
+            self.assertGreater(chunk_calls, 10)
+            self.assertEqual(len(fsynced_fds), 1)
+            prior_bytes = target.read_bytes()
+            loaded = game.load_arena_profile(ws)
+            self.assertEqual(loaded["xp"], 340)
+            self.assertEqual(loaded["drills_completed"], 6)
+            self.assertEqual(loaded["achievements"], ["first_laser_lock", "drill_master"])
+
+            # 2. Short-write returning 0 mid-stream aborts, closes fd, unlinks temp file, preserves prior bytes
+            short_calls = 0
+
+            def short_zero_write(fd: int, data: bytes | memoryview) -> int:
+                nonlocal short_calls
+                short_calls += 1
+                if short_calls == 1:
+                    raw = bytes(data)
+                    return real_os_write(fd, raw[:11])
+                return 0
+
+            prof2 = dict(prof1, xp=999, level=10)
+            with mock.patch.object(game.os, "write", side_effect=short_zero_write):
+                self.assertFalse(game.save_arena_profile(ws, prof2))
+
+            self.assertEqual(target.read_bytes(), prior_bytes)
+            self.assertEqual(game.load_arena_profile(ws)["xp"], 340)
+            leftover_tmps = [p.name for p in phi_dir.iterdir() if p.name.startswith(".tmp-arena-profile-")]
+            self.assertEqual(leftover_tmps, [])
+
+            # 3. OSError mid-write also cleans up temp file and preserves prior profile
+            def oserror_write(fd: int, data: bytes | memoryview) -> int:
+                raise OSError(28, "No space left on device")
+
+            with mock.patch.object(game.os, "write", side_effect=oserror_write):
+                self.assertFalse(game.save_arena_profile(ws, prof2))
+
+            self.assertEqual(target.read_bytes(), prior_bytes)
+            self.assertEqual([p.name for p in phi_dir.iterdir() if p.name.startswith(".tmp-arena-profile-")], [])
 
 
 if __name__ == "__main__":

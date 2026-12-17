@@ -872,6 +872,18 @@ impl RunEnd {
             RunEnd::Terminated => "terminated",
         }
     }
+
+    /// The `SessionResult.outcome` JSON label: an exit-0 `RunEnd::Completed`
+    /// run emits `"completed"` ONLY when the run earned a clean ✅ verdict
+    /// (`FailureMode::is_clean_success`), and `"completed_with_caveat"`
+    /// otherwise so JSON consumers never read `"completed"` on a caveated run.
+    pub fn session_outcome_str(self, is_clean_success: bool) -> &'static str {
+        match self {
+            RunEnd::Completed if is_clean_success => "completed",
+            RunEnd::Completed => "completed_with_caveat",
+            other => other.as_str(),
+        }
+    }
 }
 
 #[cfg(test)]

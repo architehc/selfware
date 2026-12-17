@@ -55,6 +55,18 @@ pub const LFM3_SLQ_MODEL_SHA256: &str =
 pub const LFM3_SLQ_MODEL_SIZE_BYTES: u64 = 1_587_721_664;
 pub const LFM3_SLQ_MODEL_FILE_NAME: &str = "LFM3-1.7B-GSQ-Q6_K_SLQ.gguf";
 
+/// LiquidAI LFM3-Omni-2B-Looped-Latent v2.1 (`mradermacher/LFM3-Omni-2B-Looped-Latent-v2.1-i1-GGUF` `i1-IQ4_XS`) —
+/// 1.42 GiB looped-latent omni model (`general.architecture = "lfm3"`, 40 unrolled layers, 128k native ctx),
+/// gated on passing the Honeypot + 8-Axis Behavior Gate on `>= 4 GiB` hosts.
+pub const LFM3_LOOPED_MODEL_URL: &str =
+    "https://huggingface.co/mradermacher/LFM3-Omni-2B-Looped-Latent-v2.1-i1-GGUF/resolve/main/LFM3-Omni-2B-Looped-Latent-v2.1.i1-IQ4_XS.gguf";
+pub const LFM3_LOOPED_MODEL_SHA256: &str =
+    "3ec338fe68a59ff8254a77b82facb586896b678ce35ece295a060fa4c4257f35";
+pub const LFM3_LOOPED_MODEL_SIZE_BYTES: u64 = 1_521_887_520;
+pub const LFM3_LOOPED_MODEL_FILE_NAME: &str = "LFM3-Omni-2B-Looped-Latent-v2.1.i1-IQ4_XS.gguf";
+pub const LFM3_LOOPED_MODEL_ID: &str = "lfm3-omni-2b-looped-latent";
+pub const LFM3_LOOPED_CTX_128K: usize = 128_000;
+
 /// PrismML Ternary-Bonsai-2.5-27B (`prism-ml/Ternary-Bonsai-2.5-27B-GGUF` `PTQ1_0`) —
 /// 5.58 GiB ternary (`GGML_TYPE_PTQ1_0 = 143`, group-128 + Prism Hadamard) dense
 /// 27B hybrid GDN+Attention agentic coder fitting under 8 GiB VRAM/RSS with `-np 1`.
@@ -125,6 +137,14 @@ pub const BOOT_MODELS: &[BootModelSpec] = &[
         sha256: LFM3_SLQ_MODEL_SHA256,
         size_bytes: LFM3_SLQ_MODEL_SIZE_BYTES,
         description: "LiquidAI LFM3-1.7B GSQ+SLQ (Q6_K_SLQ, 1.59 GB) — higher-precision SLQ+GSQ CPU helper model (64k/128k/256k ctx)",
+    },
+    BootModelSpec {
+        id: LFM3_LOOPED_MODEL_ID,
+        file_name: LFM3_LOOPED_MODEL_FILE_NAME,
+        url: LFM3_LOOPED_MODEL_URL,
+        sha256: LFM3_LOOPED_MODEL_SHA256,
+        size_bytes: LFM3_LOOPED_MODEL_SIZE_BYTES,
+        description: "LiquidAI LFM3-Omni-2B-Looped-Latent v2.1 (i1-IQ4_XS, 1.42 GiB, 128k ctx) — behavior-gated >= 4 GiB model",
     },
     BootModelSpec {
         id: "boot-assistant",
@@ -229,12 +249,9 @@ pub fn current_platform_llama_runtime_spec() -> Option<&'static LlamaServerRunti
     llama_runtime_spec_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
-/// Look up a pinned local CPU helper model by id, context-tagged alias, or filename.
-/// Context-tagged LFM3 aliases (`lfm3-1.7b-gsq`, `lfm3-1.7b-gsq-64k`,
-/// `lfm3-1.7b-gsq-128k`, `lfm3-1.7b-gsq-256k`) resolve to the 1GB `IQ4_XS_RCO`
-/// GGUF spec unless `slq` is in the alias. FunctionGemma aliases
-/// (`functiongemma-270m-it`, `functiongemma-270m`, `functiongemma`) resolve to
-/// the `boot-assistant` spec (`functiongemma-270m-it-UD-Q6_K_XL.gguf`).
+/// Look up a pinned local CPU helper model by exact id, verified filename, or
+/// explicit canonical allowlist alias (no unbounded substring matching so untrusted
+/// model IDs like `evil/my-ptq1` cannot spoof cohort identities).
 pub fn find_boot_model_spec(id_or_file: &str) -> Option<&'static BootModelSpec> {
     let needle = id_or_file.trim();
     if let Some(exact) = BOOT_MODELS
@@ -244,26 +261,48 @@ pub fn find_boot_model_spec(id_or_file: &str) -> Option<&'static BootModelSpec> 
         return Some(exact);
     }
     let lower = needle.to_ascii_lowercase();
-    if lower.starts_with("lfm3-1.7b") || lower.starts_with("lfm3 1.7b") {
-        if lower.contains("slq") {
-            return BOOT_MODELS.iter().find(|m| m.id == "lfm3-1.7b-gsq-slq");
-        }
-        return BOOT_MODELS.iter().find(|m| m.id == "lfm3-1.7b-gsq-1gb");
-    }
-    if lower.starts_with("functiongemma") || lower.ends_with("/functiongemma-270m-it") {
-        return BOOT_MODELS.iter().find(|m| m.id == "boot-assistant");
-    }
-    if lower.contains("bonsai") || lower.contains("ptq1_0") || lower.contains("ptq1") {
-        return BOOT_MODELS.iter().find(|m| m.id == BONSAI_27B_MODEL_ID);
-    }
-    if lower.contains("inkling-2")
-        || lower.contains("inkling 2")
-        || lower.contains("inkling2")
-        || lower == "inkling"
-    {
-        return BOOT_MODELS.iter().find(|m| m.id == INKLING_2_MINI_MODEL_ID);
-    }
-    None
+    let canonical_id = match lower.as_str() {
+        "boot-assistant"
+        | "functiongemma"
+        | "functiongemma-270m"
+        | "functiongemma-270m-it"
+        | "functiongemma 270m it"
+        | "unsloth/functiongemma-270m-it" => Some("boot-assistant"),
+        "lfm3-1.7b-gsq" | "lfm3-1.7b-gsq-1gb" | "lfm3-1.7b-gsq-64k" | "lfm3-1.7b-gsq-128k"
+        | "lfm3-1.7b-gsq-256k" | "lfm3 1.7b" | "lfm3-1.7b" => Some("lfm3-1.7b-gsq-1gb"),
+        "lfm3-1.7b-gsq-slq"
+        | "lfm3-1.7b-gsq-slq-64k"
+        | "lfm3-1.7b-gsq-slq-128k"
+        | "lfm3-1.7b-gsq-slq-256k"
+        | "lfm3 1.7b slq"
+        | "lfm3-1.7b-slq" => Some("lfm3-1.7b-gsq-slq"),
+        "lfm3-looped"
+        | "lfm3-omni"
+        | "lfm3-omni-2b"
+        | "lfm3-omni-2b-looped-latent"
+        | "lfm3-omni-2b-looped-latent-v2.1"
+        | "lfm3-omni-2b-looped-latent-v2.1.i1-iq4_xs"
+        | "local-lfm3-omni-looped-128k" => Some(LFM3_LOOPED_MODEL_ID),
+        "ternary-bonsai-2.5-27b-ptq1"
+        | "ternary-bonsai-2.5-27b-ptq1-16k"
+        | "ternary-bonsai-2.5-27b-ptq1-32k"
+        | "ternary-bonsai-2.5-27b-ptq1-64k"
+        | "ternary-bonsai-2.5-27b-ptq1-128k"
+        | "ternary-bonsai-2.5-27b"
+        | "ternary-bonsai-2.5-27b-ptq1_0"
+        | "bonsai-27b"
+        | "bonsai" => Some(BONSAI_27B_MODEL_ID),
+        "inkling-2-mini-gsq-rco-q2k-xl"
+        | "inkling-2-mini-gsq-rco-q2k-xl-32k"
+        | "inkling-2-mini-gsq-rco-q2k-xl-64k"
+        | "inkling-2-mini-gsq-rco-q2k-xl-128k"
+        | "inkling 2 mini gsq-rco"
+        | "inkling-2-mini"
+        | "inkling-2"
+        | "inkling" => Some(INKLING_2_MINI_MODEL_ID),
+        _ => None,
+    }?;
+    BOOT_MODELS.iter().find(|m| m.id == canonical_id)
 }
 
 /// Resolve the context window (`-c`) to pass to `llama-server` for `model_id`
@@ -280,7 +319,14 @@ pub fn resolve_boot_model_context(model_id: Option<&str>, configured_ctx: Option
         return ctx;
     }
     let lower = model_id.unwrap_or("").trim().to_ascii_lowercase();
-    if lower.ends_with("-256k") {
+    if lower == "lfm3-looped"
+        || lower == "lfm3-omni"
+        || lower == LFM3_LOOPED_MODEL_ID
+        || lower == "local-lfm3-omni-looped-128k"
+        || lower == LFM3_LOOPED_MODEL_FILE_NAME.to_ascii_lowercase()
+    {
+        LFM3_LOOPED_CTX_128K
+    } else if lower.ends_with("-256k") {
         LFM3_CTX_256K
     } else if lower.ends_with("-128k") {
         LFM3_CTX_128K
@@ -614,6 +660,142 @@ pub fn resolve_boot_assistant_override_or_staged(
     resolve_staged_finetuned_boot_model(boot_dir, exe_dir, cwd, allow_repo_staged_fallback)
 }
 
+pub(crate) fn is_regular_non_symlink_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+}
+
+/// Validate a host filesystem target path (directory or file) before creating
+/// directories, reading, or writing (`AGENTS.md` Rule 5):
+/// - Rejects empty paths, NUL/control characters, and `..` (`Component::ParentDir`).
+/// - Rejects all 7 private-discovery directories (`.git`, `.selfware`, `.claude`,
+///   `.codex`, `.agents`, `.qwen`, `.superpowers`) lexically and after resolution.
+/// - Rejects `is_disallowed_allowlist_target` and `overlaps_default_denied_path`.
+/// - Walks every existing component/ancestor with `symlink_metadata` and refuses
+///   symlinks (exempting only macOS OS root firmlinks `/var`, `/tmp`, `/etc`, `/home`).
+pub fn validate_safe_host_target_path(path: &Path) -> Result<()> {
+    validate_safe_host_target_path_in(path, None)
+}
+
+/// Same as [`validate_safe_host_target_path`], resolving relative paths against
+/// `base_dir` (or current working directory when `None`).
+pub fn validate_safe_host_target_path_in(path: &Path, base_dir: Option<&Path>) -> Result<()> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Refused empty target path");
+    }
+    if raw.chars().any(|c| c.is_control() || c == '\0') {
+        bail!("Refused path containing control characters: `{raw}`");
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        bail!(
+            "Refused path containing parent-directory traversal `..`: `{}`",
+            path.display()
+        );
+    }
+    if crate::safety::source_context::path_contains_private_discovery_state(path) {
+        bail!(
+            "Refused path inside protected private-discovery directory: `{}`",
+            path.display()
+        );
+    }
+    if let Some(reason) =
+        crate::safety::functiongemma_guardrail::is_disallowed_allowlist_target(trimmed)
+    {
+        bail!("Refused disallowed path `{}`: {reason}", path.display());
+    }
+    if crate::safety::functiongemma_guardrail::overlaps_default_denied_path(trimmed) {
+        bail!("Refused protected path `{}`", path.display());
+    }
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(base) = base_dir {
+        base.join(path)
+    } else {
+        std::env::current_dir()
+            .with_context(|| format!("resolving relative path `{}`", path.display()))?
+            .join(path)
+    };
+
+    let mut cur = PathBuf::new();
+    let mut existing_prefix = PathBuf::new();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(comp.as_os_str()),
+            std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir => {
+                bail!("Refused `..` component in path `{}`", path.display());
+            }
+            std::path::Component::Normal(seg) => cur.push(seg),
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let cur_str = cur.to_string_lossy();
+                    let is_macos_root_firmlink = cfg!(target_os = "macos")
+                        && matches!(cur_str.as_ref(), "/var" | "/tmp" | "/etc" | "/home");
+                    if !is_macos_root_firmlink {
+                        bail!(
+                            "Refused symlinked path component `{}` in `{}`",
+                            cur.display(),
+                            path.display()
+                        );
+                    }
+                }
+                existing_prefix = cur.clone();
+                tail.clear();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let std::path::Component::Normal(seg) = comp {
+                    tail.push(seg.to_os_string());
+                }
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("inspecting path component `{}`", cur.display()));
+            }
+        }
+    }
+
+    if !existing_prefix.as_os_str().is_empty() {
+        let mut resolved = std::fs::canonicalize(&existing_prefix).with_context(|| {
+            format!(
+                "canonicalizing path ancestor `{}`",
+                existing_prefix.display()
+            )
+        })?;
+        for seg in tail {
+            resolved.push(seg);
+        }
+        if crate::safety::source_context::path_contains_private_discovery_state(&resolved) {
+            bail!(
+                "Refused resolved path inside protected private-discovery directory: `{}`",
+                resolved.display()
+            );
+        }
+        let resolved_str = resolved.to_string_lossy();
+        if let Some(reason) =
+            crate::safety::functiongemma_guardrail::is_disallowed_allowlist_target(&resolved_str)
+        {
+            bail!(
+                "Refused resolved disallowed path `{}`: {reason}",
+                resolved.display()
+            );
+        }
+        if crate::safety::functiongemma_guardrail::overlaps_default_denied_path(&resolved_str) {
+            bail!("Refused resolved protected path `{}`", resolved.display());
+        }
+    }
+    Ok(())
+}
+
 /// Pure `PATH` lookup for `llama-server` / `llama-server.exe` that works on
 /// both Windows and Unix without shelling out to `which`.
 pub fn find_llama_server_in_path(path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
@@ -626,7 +808,7 @@ pub fn find_llama_server_in_path(path_env: Option<&std::ffi::OsStr>) -> Option<P
     for dir in std::env::split_paths(path_env) {
         for name in names {
             let candidate = dir.join(name);
-            if candidate.is_file() {
+            if is_regular_non_symlink_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -634,47 +816,138 @@ pub fn find_llama_server_in_path(path_env: Option<&std::ffi::OsStr>) -> Option<P
     None
 }
 
-/// Pure resolution rule for the `llama-server` binary: the `LLAMA_SERVER`
-/// env var wins, then whatever a bundled/PATH lookup found. Extracted from
-/// [`find_llama_server`] so tests don't depend on the host machine.
-pub fn resolve_llama_server(env_val: Option<String>, path_hit: Option<PathBuf>) -> Option<PathBuf> {
-    if let Some(p) = env_val {
-        if !p.trim().is_empty() {
-            return Some(PathBuf::from(p));
+fn find_verified_llama_server_in_path(
+    path_env: Option<&std::ffi::OsStr>,
+    spec_opt: Option<&LlamaServerRuntimeSpec>,
+) -> Option<PathBuf> {
+    let path_env = path_env?;
+    let names: &[&str] = if cfg!(windows) {
+        &["llama-server.exe", "llama-server"]
+    } else {
+        &["llama-server"]
+    };
+    for dir in std::env::split_paths(path_env) {
+        for name in names {
+            let candidate = dir.join(name);
+            if validate_safe_host_target_path(&candidate).is_ok()
+                && is_verified_pinned_llama_binary(&candidate, spec_opt)
+            {
+                return Some(candidate);
+            }
         }
     }
-    path_hit
+    None
 }
 
-/// Find `llama-server`:
-/// 1. `LLAMA_SERVER` env var
-/// 2. Bundled beside the `selfware` executable (`<exe_dir>/bin/llama-server[.exe]` or `<exe_dir>/llama-server[.exe]`)
-/// 3. Installed under `boot_dir()` (`~/.local/share/selfware/boot/bin/llama-server[.exe]`)
-/// 4. `PATH` lookup (`llama-server.exe` on Windows, `llama-server` on Unix)
+/// Pure resolution rule for the `llama-server` binary: prefers a verified
+/// bundled/`boot_dir`/`PATH` candidate first, falling back to an explicit
+/// `LLAMA_SERVER` env override ONLY when it is a regular non-symlink file
+/// backed by a verified pinned runtime archive (`Slice 9 Issue 1 & Issue 9`).
+pub fn resolve_llama_server(env_val: Option<String>, path_hit: Option<PathBuf>) -> Option<PathBuf> {
+    resolve_llama_server_with_spec(env_val, path_hit, None)
+}
+
+pub(crate) fn resolve_llama_server_with_spec(
+    env_val: Option<String>,
+    path_hit: Option<PathBuf>,
+    spec_opt: Option<&LlamaServerRuntimeSpec>,
+) -> Option<PathBuf> {
+    if let Some(p) = path_hit {
+        if validate_safe_host_target_path(&p).is_ok()
+            && is_verified_pinned_llama_binary(&p, spec_opt)
+        {
+            return Some(p);
+        }
+    }
+    if let Some(raw) = env_val {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let env_path = PathBuf::from(trimmed);
+            if validate_safe_host_target_path(&env_path).is_ok()
+                && is_verified_pinned_llama_binary(&env_path, spec_opt)
+            {
+                return Some(env_path);
+            }
+        }
+    }
+    None
+}
+
+/// Find a verified pinned `llama-server` in canonical install order:
+/// 1. Verified bundled beside the `selfware` executable (`<exe_dir>/bin/llama-server[.exe]` or `<exe_dir>/llama-server[.exe]`)
+/// 2. Verified installed under `boot_dir()` (`~/.local/share/selfware/boot/bin/llama-server[.exe]`)
+/// 3. Verified `PATH` lookup (`llama-server.exe` on Windows, `llama-server` on Unix)
+/// 4. Verified `LLAMA_SERVER` env var override
 pub fn find_llama_server() -> Option<PathBuf> {
+    let spec_opt = current_platform_llama_runtime_spec();
     let env_val = std::env::var("LLAMA_SERVER").ok();
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
     let bundled_hit = bundled_llama_server_candidates(exe_dir.as_deref(), &boot_dir())
         .into_iter()
-        .find(|p| p.is_file());
-    let path_hit =
-        bundled_hit.or_else(|| find_llama_server_in_path(std::env::var_os("PATH").as_deref()));
-    resolve_llama_server(env_val, path_hit)
+        .find(|p| {
+            validate_safe_host_target_path(p).is_ok()
+                && is_verified_pinned_llama_binary(p, spec_opt)
+        });
+    let path_hit = bundled_hit.or_else(|| {
+        find_verified_llama_server_in_path(std::env::var_os("PATH").as_deref(), spec_opt)
+    });
+    if path_hit.is_some() {
+        return path_hit;
+    }
+    if let Some(raw) = env_val {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let env_path = PathBuf::from(trimmed);
+            if validate_safe_host_target_path(&env_path).is_ok()
+                && is_verified_pinned_llama_binary(&env_path, spec_opt)
+            {
+                return Some(env_path);
+            }
+        }
+    }
+    None
 }
 
 /// Marker file recording the SHA-256 archive digest of the extracted `llama-server`
 /// runtime under `boot_dir()/bin/`, so upgrades (e.g. `b12110` -> `b12859`) refresh
 /// stale cached binaries automatically.
 pub const LLAMA_RUNTIME_MARKER_FILE: &str = ".runtime-sha256";
+/// Companion marker recording the SHA-256 digest of the installed `llama-server`
+/// executable itself so tampering/replacement on disk is detected on reuse.
+pub const LLAMA_RUNTIME_BIN_MARKER_FILE: &str = ".runtime-bin-sha256";
 
 /// Check whether `bin_dir/.runtime-sha256` matches `expected_sha256`.
 pub fn runtime_marker_matches(bin_dir: &Path, expected_sha256: &str) -> bool {
+    if std::fs::symlink_metadata(bin_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
     let marker = bin_dir.join(LLAMA_RUNTIME_MARKER_FILE);
+    if !is_regular_non_symlink_file(&marker) {
+        return false;
+    }
     std::fs::read_to_string(marker)
         .ok()
         .is_some_and(|s| s.trim().eq_ignore_ascii_case(expected_sha256.trim()))
+}
+
+fn runtime_bin_marker_matches(bin_dir: &Path, expected_bin: &Path) -> bool {
+    if !is_regular_non_symlink_file(expected_bin) {
+        return false;
+    }
+    let bin_marker = bin_dir.join(LLAMA_RUNTIME_BIN_MARKER_FILE);
+    if !is_regular_non_symlink_file(&bin_marker) {
+        return false;
+    }
+    let Ok(recorded) = std::fs::read_to_string(&bin_marker) else {
+        return false;
+    };
+    let recorded = recorded.trim();
+    if !is_valid_sha256_hex(recorded) {
+        return false;
+    }
+    sha256_file(expected_bin).is_ok_and(|actual| actual.eq_ignore_ascii_case(recorded))
 }
 
 fn write_runtime_marker(bin_dir: &Path, sha256: &str) -> Result<()> {
@@ -683,11 +956,17 @@ fn write_runtime_marker(bin_dir: &Path, sha256: &str) -> Result<()> {
         .with_context(|| format!("writing runtime marker {}", marker.display()))
 }
 
+fn write_runtime_bin_marker(bin_dir: &Path, bin_sha256: &str) -> Result<()> {
+    let marker = bin_dir.join(LLAMA_RUNTIME_BIN_MARKER_FILE);
+    std::fs::write(&marker, format!("{}\n", bin_sha256.trim()))
+        .with_context(|| format!("writing runtime binary marker {}", marker.display()))
+}
+
 fn is_usable_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    if !meta.is_file() || meta.len() == 0 {
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() == 0 {
         return false;
     }
     #[cfg(unix)]
@@ -708,6 +987,16 @@ async fn stage_and_install_llama_runtime(
     legacy_root_bin: &Path,
     spec: &LlamaServerRuntimeSpec,
 ) -> Result<PathBuf> {
+    validate_safe_host_target_path(dir)?;
+    validate_safe_host_target_path(bin_dir)?;
+    if let Ok(meta) = std::fs::symlink_metadata(bin_dir) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing symlinked llama runtime directory {}",
+                bin_dir.display()
+            );
+        }
+    }
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let stage_dir = dir.join(format!(".llama-stage-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&stage_dir)
@@ -721,7 +1010,6 @@ async fn stage_and_install_llama_runtime(
         std::fs::create_dir_all(&staged_extract_dir)
             .with_context(|| format!("creating {}", staged_extract_dir.display()))?;
         extract_llama_runtime_archive(&archive_path, &staged_extract_dir, spec)?;
-        let _ = std::fs::remove_file(&archive_path);
 
         let Some(found_staged_bin) = crate::engine::runtime_catalog::find_extracted_runtime_binary(
             &staged_extract_dir,
@@ -736,45 +1024,188 @@ async fn stage_and_install_llama_runtime(
         };
         if !is_usable_executable_file(&found_staged_bin) {
             bail!(
-                "extracted {} at {} is empty or not executable",
+                "extracted {} at {} is empty, symlinked, or not executable",
                 LLAMA_SERVER_BIN_NAME,
                 found_staged_bin.display()
             );
         }
+        let staged_bin_sha = sha256_file(&found_staged_bin)?;
 
         let source_dir = found_staged_bin.parent().unwrap_or(&staged_extract_dir);
-        if bin_dir.exists() {
-            let backup_dir = dir.join(format!(".llama-backup-{}", uuid::Uuid::new_v4()));
-            std::fs::rename(bin_dir, &backup_dir)
+        let staged_cached_archive = source_dir.join(spec.archive_name);
+        crate::session::checkpoint::replace_atomically(&archive_path, &staged_cached_archive)
+            .with_context(|| {
+                format!(
+                    "retaining verified runtime archive {} in {}",
+                    spec.archive_name,
+                    source_dir.display()
+                )
+            })?;
+        let backup_dir = if let Ok(meta) = std::fs::symlink_metadata(bin_dir) {
+            if meta.file_type().is_symlink() {
+                bail!("refusing symlinked runtime bin dir {}", bin_dir.display());
+            }
+            let bdir = dir.join(format!(".llama-backup-{}", uuid::Uuid::new_v4()));
+            std::fs::rename(bin_dir, &bdir)
                 .with_context(|| format!("backing up {} before runtime swap", bin_dir.display()))?;
             if let Err(err) = std::fs::rename(source_dir, bin_dir) {
-                let _ = std::fs::rename(&backup_dir, bin_dir);
+                let _ = std::fs::rename(&bdir, bin_dir);
                 return Err(err).with_context(|| {
                     format!("swapping staged runtime into {}", bin_dir.display())
                 });
             }
-            let _ = std::fs::remove_dir_all(&backup_dir);
+            Some(bdir)
         } else {
             std::fs::rename(source_dir, bin_dir)
                 .with_context(|| format!("moving staged runtime into {}", bin_dir.display()))?;
+            None
+        };
+
+        let post_swap_res: Result<()> = (|| {
+            if !is_usable_executable_file(expected_bin) {
+                bail!(
+                    "swapped {} into {} but {} was not found or not executable",
+                    spec.archive_name,
+                    bin_dir.display(),
+                    expected_bin.display()
+                );
+            }
+            let actual_bin_sha = sha256_file(expected_bin)?;
+            if !actual_bin_sha.eq_ignore_ascii_case(&staged_bin_sha) {
+                bail!(
+                    "post-swap binary SHA-256 mismatch at {} (expected {}, got {})",
+                    expected_bin.display(),
+                    staged_bin_sha,
+                    actual_bin_sha
+                );
+            }
+            write_runtime_marker(bin_dir, spec.sha256)?;
+            write_runtime_bin_marker(bin_dir, &actual_bin_sha)?;
+            if !is_verified_pinned_llama_binary(expected_bin, Some(spec)) {
+                bail!(
+                    "post-swap archive-backed runtime verification failed at {}",
+                    expected_bin.display()
+                );
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = post_swap_res {
+            let _ = std::fs::remove_dir_all(bin_dir);
+            if let Some(ref bdir) = backup_dir {
+                let _ = std::fs::rename(bdir, bin_dir);
+            }
+            return Err(err);
         }
 
-        let _ = std::fs::remove_file(legacy_root_bin);
-        if !is_usable_executable_file(expected_bin) {
-            bail!(
-                "swapped {} into {} but {} was not found",
-                spec.archive_name,
-                bin_dir.display(),
-                expected_bin.display()
-            );
+        if let Some(ref bdir) = backup_dir {
+            let _ = std::fs::remove_dir_all(bdir);
         }
-        write_runtime_marker(bin_dir, spec.sha256)?;
+        if is_regular_non_symlink_file(legacy_root_bin) {
+            let _ = std::fs::remove_file(legacy_root_bin);
+        }
         Ok(expected_bin.to_path_buf())
     }
     .await;
 
     let _ = std::fs::remove_dir_all(&stage_dir);
     stage_result
+}
+
+fn llama_archive_backs_binary_digest(
+    parent_dir: &Path,
+    candidate: &Path,
+    spec: &LlamaServerRuntimeSpec,
+) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static VERIFY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if !is_regular_non_symlink_file(candidate) {
+        return false;
+    }
+    if std::fs::symlink_metadata(parent_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
+    let Ok(actual_bin_sha) = sha256_file(candidate) else {
+        return false;
+    };
+
+    for search_dir in [Some(parent_dir), parent_dir.parent()]
+        .into_iter()
+        .flatten()
+    {
+        if std::fs::symlink_metadata(search_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            continue;
+        }
+        let archive_candidate = search_dir.join(spec.archive_name);
+        let Ok(meta) = std::fs::symlink_metadata(&archive_candidate) else {
+            continue;
+        };
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_file()
+            || meta.len() == 0
+            || (spec.size_bytes > 0 && meta.len() != spec.size_bytes)
+        {
+            continue;
+        }
+        let Ok(archive_sha) = sha256_file(&archive_candidate) else {
+            continue;
+        };
+        if !archive_sha.eq_ignore_ascii_case(spec.sha256.trim()) {
+            continue;
+        }
+
+        let seq = VERIFY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let verify_dir = std::env::temp_dir().join(format!(
+            "selfware-llama-verify-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&verify_dir);
+        if std::fs::create_dir_all(&verify_dir).is_err() {
+            continue;
+        }
+        let matched = extract_llama_runtime_archive(&archive_candidate, &verify_dir, spec).is_ok()
+            && crate::engine::runtime_catalog::find_extracted_runtime_binary(
+                &verify_dir,
+                LLAMA_SERVER_BIN_NAME,
+            )
+            .filter(|extracted| is_regular_non_symlink_file(extracted))
+            .and_then(|extracted| sha256_file(&extracted).ok())
+            .is_some_and(|extracted_sha| extracted_sha.eq_ignore_ascii_case(&actual_bin_sha));
+        let _ = std::fs::remove_dir_all(&verify_dir);
+        if matched {
+            return true;
+        }
+    }
+
+    false
+}
+
+pub(crate) fn is_verified_pinned_llama_binary(
+    candidate: &Path,
+    spec_opt: Option<&LlamaServerRuntimeSpec>,
+) -> bool {
+    if !is_regular_non_symlink_file(candidate) {
+        return false;
+    }
+    if let Some(pack) = crate::engine::runtime_catalog::verified_pinned_pack_for_binary(candidate) {
+        if spec_opt.is_none_or(|spec| pack.sha256.trim().eq_ignore_ascii_case(spec.sha256.trim())) {
+            return true;
+        }
+    }
+    let Some(parent_dir) = candidate.parent() else {
+        return false;
+    };
+    if std::fs::symlink_metadata(parent_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
+    match spec_opt {
+        Some(spec) => llama_archive_backs_binary_digest(parent_dir, candidate, spec),
+        None => LLAMA_SERVER_RUNTIMES
+            .iter()
+            .any(|rt| llama_archive_backs_binary_digest(parent_dir, candidate, rt)),
+    }
 }
 
 /// Inner implementation of [`ensure_llama_server`] parameterized over the
@@ -784,34 +1215,39 @@ pub(crate) async fn ensure_llama_server_with_spec(
     spec_opt: Option<&LlamaServerRuntimeSpec>,
     path_env: Option<&std::ffi::OsStr>,
 ) -> Result<PathBuf> {
+    validate_safe_host_target_path(dir)?;
     let bin_dir = dir.join("bin");
     let expected_bin = bin_dir.join(LLAMA_SERVER_BIN_NAME);
     let legacy_root_bin = dir.join(LLAMA_SERVER_BIN_NAME);
+    let allow_unverified = env_flag_enabled("SELFWARE_ALLOW_UNVERIFIED_LLAMA_SERVER");
 
-    if expected_bin.is_file() {
-        match spec_opt {
-            Some(spec) if runtime_marker_matches(&bin_dir, spec.sha256) => {
-                return Ok(expected_bin);
-            }
-            None => {
-                return Ok(expected_bin);
-            }
-            Some(spec) => {
-                if !crate::output::is_tui_active() {
-                    eprintln!(
-                        "  Cached llama-server in {} predates pinned runtime {} — refreshing...",
-                        bin_dir.display(),
-                        spec.archive_name
-                    );
-                }
+    if is_regular_non_symlink_file(&expected_bin)
+        && !std::fs::symlink_metadata(&bin_dir).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        if is_verified_pinned_llama_binary(&expected_bin, spec_opt)
+            || (spec_opt.is_none() && allow_unverified)
+        {
+            return Ok(expected_bin);
+        }
+        if let Some(spec) = spec_opt {
+            if !crate::output::is_tui_active() {
+                eprintln!(
+                    "  Cached llama-server in {} predates pinned runtime {} or failed binary digest check — refreshing...",
+                    bin_dir.display(),
+                    spec.archive_name
+                );
             }
         }
-    } else if legacy_root_bin.is_file() {
-        if spec_opt.is_none() {
+    } else if is_regular_non_symlink_file(&legacy_root_bin) {
+        if is_verified_pinned_llama_binary(&legacy_root_bin, spec_opt)
+            || (spec_opt.is_none() && allow_unverified)
+        {
             return Ok(legacy_root_bin);
         }
     } else if let Some(path_hit) = find_llama_server_in_path(path_env) {
-        return Ok(path_hit);
+        if is_verified_pinned_llama_binary(&path_hit, spec_opt) || allow_unverified {
+            return Ok(path_hit);
+        }
     }
 
     let Some(spec) = spec_opt else {
@@ -823,32 +1259,23 @@ pub(crate) async fn ensure_llama_server_with_spec(
     {
         Ok(installed) => Ok(installed),
         Err(err) => {
-            if let Some(path_hit) = find_llama_server_in_path(path_env) {
-                if !crate::output::is_tui_active() {
-                    eprintln!(
-                        "  Warning: could not refresh pinned llama-server runtime ({err:#}); falling back to PATH binary {}.",
-                        path_hit.display()
-                    );
-                }
-                return Ok(path_hit);
-            }
-            if is_usable_executable_file(&expected_bin) {
-                if !crate::output::is_tui_active() {
-                    eprintln!(
-                        "  Warning: could not refresh pinned llama-server runtime ({err:#}); retaining cached binary {}.",
-                        expected_bin.display()
-                    );
-                }
+            let bin_dir_is_symlink =
+                std::fs::symlink_metadata(&bin_dir).is_ok_and(|m| m.file_type().is_symlink());
+            if !bin_dir_is_symlink && is_verified_pinned_llama_binary(&expected_bin, Some(spec)) {
                 return Ok(expected_bin);
             }
-            if is_usable_executable_file(&legacy_root_bin) {
-                if !crate::output::is_tui_active() {
-                    eprintln!(
-                        "  Warning: could not refresh pinned llama-server runtime ({err:#}); retaining cached binary {}.",
-                        legacy_root_bin.display()
-                    );
-                }
-                return Ok(legacy_root_bin);
+            let bin_marker_exists =
+                std::fs::symlink_metadata(bin_dir.join(LLAMA_RUNTIME_BIN_MARKER_FILE)).is_ok();
+            let bin_tampered_or_unverified = is_regular_non_symlink_file(&expected_bin)
+                && (bin_marker_exists
+                    || runtime_marker_matches(&bin_dir, spec.sha256)
+                    || !runtime_bin_marker_matches(&bin_dir, &expected_bin))
+                && !is_verified_pinned_llama_binary(&expected_bin, Some(spec));
+            if bin_dir_is_symlink || bin_tampered_or_unverified {
+                return Err(err.context(format!(
+                    "cached {} failed integrity verification and runtime refresh failed",
+                    expected_bin.display()
+                )));
             }
             Err(err)
         }
@@ -856,20 +1283,45 @@ pub(crate) async fn ensure_llama_server_with_spec(
 }
 
 /// Ensure `llama-server` is available for the current platform:
-/// 1. Honors an explicit `LLAMA_SERVER` environment override immediately.
-/// 2. Uses a release-bundled `<exe_dir>/bin/llama-server` when present.
-/// 3. Reuses `dir/bin/llama-server` ONLY when its `.runtime-sha256` marker
-///    matches the pinned `ggml-org/llama.cpp` `b12859` digest (refreshing stale
-///    cached binaries such as `b12110` automatically via an atomic staging dir
-///    so an existing binary is never deleted before replacement succeeds).
-/// 4. Falls back to `PATH` lookup if no cached binary is installed yet (or if a
-///    refresh fails offline), or downloads, SHA-256-verifies, and extracts the
-///    pinned `b12859` archive for the host OS/arch into `dir/bin/`.
+/// 1. Validates an explicit `LLAMA_SERVER` environment override against symlinks
+///    and pinned `.runtime-sha256`/`.runtime-bin-sha256` markers (or requires
+///    explicit `SELFWARE_ALLOW_UNVERIFIED_LLAMA_SERVER=1` opt-in).
+/// 2. Uses a release-bundled `<exe_dir>/bin/llama-server` ONLY when it is a
+///    non-symlink regular file whose pinned runtime archive and binary markers match.
+/// 3. Reuses `dir/bin/llama-server` ONLY when its `.runtime-sha256` and
+///    `.runtime-bin-sha256` markers match (refreshing stale or tampered cached
+///    binaries automatically via an atomic staging dir, failing closed if the
+///    pinned refresh fails).
+/// 4. Downloads, SHA-256-verifies, and extracts the pinned `b12859` archive for
+///    the host OS/arch into `dir/bin/`.
 pub async fn ensure_llama_server(dir: &Path) -> Result<PathBuf> {
+    let spec_opt = current_platform_llama_runtime_spec();
     if let Ok(env_val) = std::env::var("LLAMA_SERVER") {
         let trimmed = env_val.trim();
         if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
+            let env_path = PathBuf::from(trimmed);
+            validate_safe_host_target_path(&env_path)?;
+            let meta = std::fs::symlink_metadata(&env_path).with_context(|| {
+                format!(
+                    "LLAMA_SERVER override `{}` does not exist",
+                    env_path.display()
+                )
+            })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() == 0 {
+                bail!(
+                    "refusing symlinked, empty, or non-regular LLAMA_SERVER override `{}`",
+                    env_path.display()
+                );
+            }
+            if is_verified_pinned_llama_binary(&env_path, spec_opt)
+                || env_flag_enabled("SELFWARE_ALLOW_UNVERIFIED_LLAMA_SERVER")
+            {
+                return Ok(env_path);
+            }
+            bail!(
+                "LLAMA_SERVER override `{}` lacks a verified pinned runtime archive matching the catalog SHA-256 and binary digest (set SELFWARE_ALLOW_UNVERIFIED_LLAMA_SERVER=1 to explicitly allow an unverified custom binary)",
+                env_path.display()
+            );
         }
     }
 
@@ -884,19 +1336,14 @@ pub async fn ensure_llama_server(dir: &Path) -> Result<PathBuf> {
         };
         for name in names {
             for candidate in [exe.join("bin").join(name), exe.join(name)] {
-                if candidate.is_file() {
+                if is_verified_pinned_llama_binary(&candidate, spec_opt) {
                     return Ok(candidate);
                 }
             }
         }
     }
 
-    ensure_llama_server_with_spec(
-        dir,
-        current_platform_llama_runtime_spec(),
-        std::env::var_os("PATH").as_deref(),
-    )
-    .await
+    ensure_llama_server_with_spec(dir, spec_opt, std::env::var_os("PATH").as_deref()).await
 }
 
 async fn download_verified_archive(
@@ -906,6 +1353,7 @@ async fn download_verified_archive(
 ) -> Result<()> {
     use futures::StreamExt;
 
+    validate_safe_host_target_path(dir)?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     if !crate::output::is_tui_active() {
         println!(
@@ -955,7 +1403,7 @@ async fn download_verified_archive(
     .await;
     drop(file);
     download_result?;
-    if sha256_file(&partial)? != spec.sha256 {
+    if !sha256_file(&partial)?.eq_ignore_ascii_case(spec.sha256) {
         bail!(
             "downloaded llama-server archive {} failed sha256 verification (expected {})",
             spec.archive_name,
@@ -965,8 +1413,21 @@ async fn download_verified_archive(
     crate::session::checkpoint::replace_atomically(&partial, dest)
         .with_context(|| format!("moving {} into place", dest.display()))?;
     temp_guard.disarm();
+    sync_parent_dir_unix(dest);
     Ok(())
 }
+
+#[cfg(unix)]
+fn sync_parent_dir_unix(dest: &Path) {
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(dir_handle) = std::fs::File::open(parent) {
+            let _ = dir_handle.sync_all();
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir_unix(_dest: &Path) {}
 
 fn extract_llama_runtime_archive(
     archive_path: &Path,
@@ -987,6 +1448,7 @@ pub const LLAMA_INSTALL_HINT: &str = "llama-server not found. Use the bundled re
 /// Ensure a specific [`BootModelSpec`] exists (either pre-bundled next to the
 /// executable or under `dir`) and passes integrity verification.
 pub async fn ensure_model_spec(dir: &Path, spec: &BootModelSpec) -> Result<PathBuf> {
+    validate_safe_host_target_path(dir)?;
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -1010,18 +1472,25 @@ pub async fn ensure_model_spec(dir: &Path, spec: &BootModelSpec) -> Result<PathB
         }
     }
 
-    let path = dir.join(spec.file_name);
+    let path = crate::boot::hf_hub::join_safe_model_dest(dir, spec.file_name)?;
+    let mut existing_corrupt = false;
     if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        if meta.file_type().is_file() && verify_model_file_spec(&path, spec)? {
-            return Ok(path);
-        }
-        if !crate::output::is_tui_active() {
-            eprintln!(
-                "  boot model at {} failed sha256 verification — deleting and re-downloading.",
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing symlinked model target at {} — remove the symlink manually and retry",
                 path.display()
             );
         }
-        std::fs::remove_file(&path)?;
+        if meta.file_type().is_file() && verify_model_file_spec(&path, spec)? {
+            return Ok(path);
+        }
+        existing_corrupt = true;
+        if !crate::output::is_tui_active() {
+            eprintln!(
+                "  boot model at {} failed sha256 verification — staging verified re-download before swap.",
+                path.display()
+            );
+        }
     }
     if let Some(bundled) = bundled_model_candidates(exe_dir.as_deref(), env_override.as_deref())
         .into_iter()
@@ -1029,11 +1498,18 @@ pub async fn ensure_model_spec(dir: &Path, spec: &BootModelSpec) -> Result<PathB
     {
         return Ok(bundled);
     }
-    download_model_spec(dir, &path, spec).await?;
+    if let Err(err) = download_model_spec(dir, &path, spec).await {
+        if existing_corrupt {
+            bail!(
+                "cached model at {} failed sha256 verification and replacement download failed: {err:#}",
+                path.display()
+            );
+        }
+        return Err(err);
+    }
     if !verify_model_file_spec(&path, spec)? {
-        std::fs::remove_file(&path).ok();
         bail!(
-            "downloaded boot model {} failed sha256 verification (expected {}, size {} bytes) — refusing to use it. File deleted; check your network/mirror and retry.",
+            "downloaded boot model {} failed sha256 verification (expected {}, size {} bytes) — refusing to use it.",
             spec.file_name,
             spec.sha256,
             spec.size_bytes
@@ -1061,6 +1537,7 @@ pub fn shipped_boot_model_spec() -> &'static BootModelSpec {
 /// has an instant `< 500 MiB` RAM support assistant to inspect hardware readiness
 /// and choose their next model (`LFM3-1.7B-GSQ` 64k/128k/256k or remote endpoints).
 pub async fn ensure_model(dir: &Path) -> Result<PathBuf> {
+    validate_safe_host_target_path(dir)?;
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -1084,29 +1561,27 @@ pub async fn ensure_model(dir: &Path) -> Result<PathBuf> {
 
     let path = model_path_in(dir);
     if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        if meta.file_type().is_file() && verify_model_file(&path)? {
-            return Ok(path);
-        }
-        if !crate::output::is_tui_active() {
-            eprintln!(
-                "  boot model at {} failed sha256 verification — deleting and re-downloading.",
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing symlinked model target at {} — remove the symlink manually and retry",
                 path.display()
             );
         }
-        std::fs::remove_file(&path)?;
-    }
-    let lfm3_path = dir.join(LFM3_1GB_MODEL_FILE_NAME);
-    if let Ok(meta) = std::fs::symlink_metadata(&lfm3_path) {
-        if meta.file_type().is_file() && verify_model_file(&lfm3_path)? {
-            return Ok(lfm3_path);
+        if meta.file_type().is_file() && verify_model_file(&path)? {
+            return Ok(path);
         }
-        if !crate::output::is_tui_active() {
-            eprintln!(
-                "  boot model at {} failed sha256 verification — deleting and re-downloading.",
+    }
+    let lfm3_path = crate::boot::hf_hub::join_safe_model_dest(dir, LFM3_1GB_MODEL_FILE_NAME)?;
+    if let Ok(meta) = std::fs::symlink_metadata(&lfm3_path) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing symlinked model target at {} — remove the symlink manually and retry",
                 lfm3_path.display()
             );
         }
-        std::fs::remove_file(&lfm3_path)?;
+        if meta.file_type().is_file() && verify_model_file(&lfm3_path)? {
+            return Ok(lfm3_path);
+        }
     }
     if let Some(bundled) = find_bundled_model() {
         return Ok(bundled);
@@ -1202,7 +1677,9 @@ pub fn format_download_preflight_banner(
     } else {
         "WARN"
     };
-    let disk_badge = if !readiness.disk_measured {
+    let disk_badge = if readiness.disk_simulated {
+        "SIMULATED"
+    } else if !readiness.disk_measured {
         "UNMEASURED"
     } else if readiness.disk_ok {
         "PASS"
@@ -1223,7 +1700,12 @@ pub fn format_download_preflight_banner(
             ram_badge, readiness.required_ram_mb, readiness.context_length
         )
     };
-    let disk_line = if readiness.disk_measured {
+    let disk_line = if readiness.disk_simulated {
+        format!(
+            "  │ Host Disk:   [{}] {} MiB simulated free (requires {} MiB incl. atomic buffer)",
+            disk_badge, readiness.available_disk_mb, readiness.required_disk_mb
+        )
+    } else if readiness.disk_measured {
         format!(
             "  │ Host Disk:   [{}] {} MiB free (requires {} MiB incl. atomic buffer)",
             disk_badge, readiness.available_disk_mb, readiness.required_disk_mb
@@ -1293,15 +1775,574 @@ impl Drop for TempFileGuard {
     }
 }
 
-async fn download_model_spec(dir: &Path, dest: &Path, spec: &BootModelSpec) -> Result<()> {
+/// Return `true` when `digest` is a valid 64-character hexadecimal SHA-256 string.
+pub fn is_valid_sha256_hex(digest: &str) -> bool {
+    let d = digest.trim();
+    d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Specification for a fail-closed, pre-swap SHA-256-verified model download.
+#[derive(Debug, Clone)]
+pub struct VerifiedDownloadSpec {
+    pub id: String,
+    pub file_name: String,
+    pub url: String,
+    pub expected_sha256: String,
+    pub expected_size_bytes: Option<u64>,
+    pub enforce_disk_reserve: bool,
+    pub simulated_free_disk_mb: Option<u64>,
+}
+
+static SUPPRESS_STDOUT_PROGRESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Suppress download progress bars/banners on stdout (e.g. when `--json` is active).
+pub fn set_suppress_stdout_progress(suppress: bool) {
+    SUPPRESS_STDOUT_PROGRESS.store(suppress, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn stdout_progress_suppressed() -> bool {
+    crate::output::is_tui_active()
+        || SUPPRESS_STDOUT_PROGRESS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Enforce [`GUIDE_MIN_FREE_DISK_RESERVE_MB`] (`4,096 MiB`) post-download reserve
+/// for any uncached model download of `size_bytes` (or `64 MiB` scratch when cached),
+/// distinguishing measured vs explicitly simulated free disk space (`AGENTS.md` Rule 3).
+pub fn check_download_disk_reserve_with_provenance(
+    label: &str,
+    size_bytes: u64,
+    cached_on_disk: bool,
+    avail_disk_mb: u64,
+    disk_measured: bool,
+    disk_simulated: bool,
+) -> Result<()> {
+    let model_mb = size_bytes.div_ceil(1024 * 1024);
+    if !disk_measured && !disk_simulated {
+        bail!(
+            "Disk space guard: cannot verify disk reserve for `{}` ({} MiB) because free disk space is unmeasured (requires {} MiB free reserve).",
+            label,
+            model_mb,
+            if cached_on_disk {
+                64
+            } else {
+                GUIDE_MIN_FREE_DISK_RESERVE_MB
+            }
+        );
+    }
+    if cached_on_disk {
+        if avail_disk_mb < 64 {
+            bail!(
+                "Disk space guard: cached model `{}` requires at least 64 MiB free scratch disk space (available {} MiB).",
+                label,
+                avail_disk_mb
+            );
+        }
+        return Ok(());
+    }
+    let required_free_mb = model_mb.saturating_add(GUIDE_MIN_FREE_DISK_RESERVE_MB);
+    if avail_disk_mb < required_free_mb {
+        bail!(
+            "Disk space guard: downloading `{}` ({} MiB) requires keeping at least {} MiB ({:.1} GiB) free reserve (need {} MiB total free, available {} MiB). Run `selfware guide --clean unused` first.",
+            label,
+            model_mb,
+            GUIDE_MIN_FREE_DISK_RESERVE_MB,
+            GUIDE_MIN_FREE_DISK_RESERVE_MB as f64 / 1024.0,
+            required_free_mb,
+            avail_disk_mb
+        );
+    }
+    Ok(())
+}
+
+/// Enforce [`GUIDE_MIN_FREE_DISK_RESERVE_MB`] (`4,096 MiB`) post-download reserve
+/// for any uncached model download of `size_bytes` (or `64 MiB` scratch when cached).
+pub fn check_download_disk_reserve_for_size_bytes(
+    label: &str,
+    size_bytes: u64,
+    cached_on_disk: bool,
+    avail_disk_mb: u64,
+    disk_measured: bool,
+) -> Result<()> {
+    check_download_disk_reserve_with_provenance(
+        label,
+        size_bytes,
+        cached_on_disk,
+        avail_disk_mb,
+        disk_measured,
+        false,
+    )
+}
+
+fn hf_auth_token_for_url(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    if parsed.scheme().eq_ignore_ascii_case("https")
+        && parsed
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("huggingface.co"))
+    {
+        for var in ["HF_TOKEN", "HUGGINGFACE_API_KEY"] {
+            if let Ok(tok) = std::env::var(var) {
+                let t = tok.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn backup_existing_regular_file(src: &Path, backup_dest: &Path) -> Result<bool> {
+    let Ok(meta) = std::fs::symlink_metadata(src) else {
+        return Ok(false);
+    };
+    if meta.file_type().is_symlink() {
+        bail!(
+            "refusing to back up symlinked model file at {}",
+            src.display()
+        );
+    }
+    if !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    let _ = std::fs::remove_file(backup_dest);
+    if std::fs::hard_link(src, backup_dest).is_err() {
+        std::fs::copy(src, backup_dest).with_context(|| {
+            format!(
+                "creating rollback backup of {} at {}",
+                src.display(),
+                backup_dest.display()
+            )
+        })?;
+    }
+    Ok(true)
+}
+
+/// Periodic OS free-disk re-probe interval (16 MiB) while streaming downloads.
+pub const DISK_RESERVE_REPROBE_INTERVAL_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Bounded wait duration when reaping a terminated `llama-server` child process.
+pub const LLAMA_SERVER_SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct StreamingDiskReserveGuard<F> {
+    label: String,
+    target_dir: PathBuf,
+    reserve_bytes: u64,
+    initial_free_bytes: u64,
+    bytes_written: u64,
+    next_reprobe_bytes: u64,
+    reprobe_interval_bytes: u64,
+    disk_simulated: bool,
+    probe_fn: F,
+}
+
+impl<F> StreamingDiskReserveGuard<F>
+where
+    F: FnMut(&Path) -> (u64, bool),
+{
+    fn new(
+        label: &str,
+        target_dir: &Path,
+        reserve_bytes: u64,
+        expected_size_bytes: Option<u64>,
+        simulated_free_disk_mb: Option<u64>,
+        reprobe_interval_bytes: u64,
+        mut probe_fn: F,
+    ) -> Result<Self> {
+        let interval = reprobe_interval_bytes.max(1);
+        let (initial_free_bytes, disk_simulated) = match simulated_free_disk_mb {
+            Some(sim_mb) => (sim_mb.saturating_mul(1024 * 1024), true),
+            None => {
+                let (free_bytes, measured) = probe_fn(target_dir);
+                if !measured {
+                    let model_mb = expected_size_bytes.unwrap_or(0).div_ceil(1024 * 1024);
+                    bail!(
+                        "Disk space guard: cannot verify disk reserve for `{}` ({} MiB) because free disk space is unmeasured (requires {} MiB free reserve).",
+                        label,
+                        model_mb,
+                        reserve_bytes.div_ceil(1024 * 1024)
+                    );
+                }
+                (free_bytes, false)
+            }
+        };
+        let expected_bytes = expected_size_bytes.unwrap_or(0);
+        let required_free_bytes = reserve_bytes.saturating_add(expected_bytes);
+        if initial_free_bytes < required_free_bytes {
+            let model_mb = expected_bytes.div_ceil(1024 * 1024);
+            let reserve_mb = reserve_bytes.div_ceil(1024 * 1024);
+            let required_free_mb = required_free_bytes.div_ceil(1024 * 1024);
+            let avail_mb = initial_free_bytes / (1024 * 1024);
+            bail!(
+                "Disk space guard: downloading `{}` ({} MiB) requires keeping at least {} MiB ({:.1} GiB) free reserve (need {} MiB total free, available {} MiB). Run `selfware guide --clean unused` first.",
+                label,
+                model_mb,
+                reserve_mb,
+                reserve_mb as f64 / 1024.0,
+                required_free_mb,
+                avail_mb
+            );
+        }
+        Ok(Self {
+            label: label.to_string(),
+            target_dir: target_dir.to_path_buf(),
+            reserve_bytes,
+            initial_free_bytes,
+            bytes_written: 0,
+            next_reprobe_bytes: interval,
+            reprobe_interval_bytes: interval,
+            disk_simulated,
+            probe_fn,
+        })
+    }
+
+    fn before_write(&mut self, chunk_len: usize) -> Result<u64> {
+        let chunk_u64 = chunk_len as u64;
+        let next_written = self.bytes_written.saturating_add(chunk_u64);
+        if self
+            .initial_free_bytes
+            .checked_sub(next_written)
+            .is_none_or(|rem| rem < self.reserve_bytes)
+        {
+            bail!(
+                "Disk space guard: streaming `{}` aborted at {:.2} MiB because writing chunk would dip below the {} MiB free disk reserve (initial free {} MiB).",
+                self.label,
+                next_written as f64 / (1024.0 * 1024.0),
+                self.reserve_bytes.div_ceil(1024 * 1024),
+                self.initial_free_bytes / (1024 * 1024)
+            );
+        }
+        if !self.disk_simulated && next_written >= self.next_reprobe_bytes {
+            let (live_free_bytes, measured) = (self.probe_fn)(&self.target_dir);
+            if !measured {
+                bail!(
+                    "Disk space guard: streaming `{}` aborted at {:.2} MiB because live OS free disk re-probe became unmeasured (requires {} MiB free reserve).",
+                    self.label,
+                    next_written as f64 / (1024.0 * 1024.0),
+                    self.reserve_bytes.div_ceil(1024 * 1024)
+                );
+            }
+            if live_free_bytes
+                .checked_sub(chunk_u64)
+                .is_none_or(|rem| rem < self.reserve_bytes)
+            {
+                bail!(
+                    "Disk space guard: streaming `{}` aborted at {:.2} MiB because live OS free space ({} MiB) would dip below the {} MiB free disk reserve.",
+                    self.label,
+                    next_written as f64 / (1024.0 * 1024.0),
+                    live_free_bytes / (1024 * 1024),
+                    self.reserve_bytes.div_ceil(1024 * 1024)
+                );
+            }
+            while self.next_reprobe_bytes <= next_written {
+                self.next_reprobe_bytes = self
+                    .next_reprobe_bytes
+                    .saturating_add(self.reprobe_interval_bytes);
+            }
+        }
+        self.bytes_written = next_written;
+        Ok(next_written)
+    }
+}
+
+/// Download a model file to a temporary sibling file, verify byte count and
+/// SHA-256 digest **before** `replace_atomically(&partial, dest)`, and fsync the
+/// parent directory on Unix. Never follows or unlinks symlinks at `dest`.
+pub async fn download_verified_model_file(
+    dir: &Path,
+    dest: &Path,
+    spec: &VerifiedDownloadSpec,
+) -> Result<()> {
+    download_verified_model_file_with_backup(dir, dest, spec, None).await?;
+    Ok(())
+}
+
+/// Variant of [`download_verified_model_file`] that optionally snapshots any
+/// pre-existing regular file at `dest` to `backup_dest` *after* the new partial
+/// download passes SHA-256 verification and *immediately before* `replace_atomically`.
+pub async fn download_verified_model_file_with_backup(
+    dir: &Path,
+    dest: &Path,
+    spec: &VerifiedDownloadSpec,
+    backup_dest: Option<&Path>,
+) -> Result<bool> {
+    download_verified_model_file_with_disk_probe(
+        dir,
+        dest,
+        spec,
+        backup_dest,
+        DISK_RESERVE_REPROBE_INTERVAL_BYTES,
+        detect_available_disk_bytes_measured,
+    )
+    .await
+}
+
+pub(crate) async fn download_verified_model_file_with_disk_probe<F>(
+    dir: &Path,
+    dest: &Path,
+    spec: &VerifiedDownloadSpec,
+    backup_dest: Option<&Path>,
+    reprobe_interval_bytes: u64,
+    mut disk_probe: F,
+) -> Result<bool>
+where
+    F: FnMut(&Path) -> (u64, bool),
+{
     use futures::StreamExt;
     use std::io::IsTerminal;
 
+    if crate::boot::offline_fallback::env_flag_truthy("SELFWARE_OFFLINE")
+        || crate::boot::hf_hub::is_hf_offline_env()
+    {
+        bail!(
+            "Refusing outbound model download for `{}` while offline mode (`SELFWARE_OFFLINE` / `HF_HUB_OFFLINE`) is active.",
+            spec.id
+        );
+    }
+
+    let clean_file_name = crate::boot::hf_hub::validate_safe_gguf_filename(&spec.file_name)?;
+    if dest.parent() != Some(dir)
+        || dest.file_name().and_then(|n| n.to_str()) != Some(clean_file_name.as_str())
+    {
+        bail!(
+            "refusing unsafe model destination `{}` outside `{}`",
+            dest.display(),
+            dir.display()
+        );
+    }
+    if let Some(bak) = backup_dest {
+        if bak.parent() != Some(dir) {
+            bail!(
+                "refusing unsafe model backup destination `{}` outside `{}`",
+                bak.display(),
+                dir.display()
+            );
+        }
+    }
+    if !is_valid_sha256_hex(&spec.expected_sha256) {
+        bail!(
+            "refusing unverified download for `{}`: missing valid 64-hex SHA-256 digest pin",
+            spec.id
+        );
+    }
+    let trimmed_url = spec.url.trim();
+    if crate::boot::chat::url_has_embedded_credentials(trimmed_url) {
+        bail!(
+            "refusing download URL with embedded credentials for `{}`",
+            spec.id
+        );
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing symlinked model target at {} — remove the symlink manually and retry",
+                dest.display()
+            );
+        }
+    }
+
+    validate_safe_host_target_path(dir)?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let spec_expected_bytes = spec.expected_size_bytes.filter(|&n| n > 0);
+    let enforce_full_reserve = spec.enforce_disk_reserve || spec.id != SHIPPED_BOOT_MODEL_ID;
+    // Run an immediate pre-flight reserve check before opening any network socket.
+    if enforce_full_reserve || spec_expected_bytes.is_none() {
+        let (avail_disk_mb, disk_measured, disk_simulated) = match spec.simulated_free_disk_mb {
+            Some(sim) => (sim, false, true),
+            None => {
+                let (avail_bytes, measured) = disk_probe(dir);
+                (avail_bytes / (1024 * 1024), measured, false)
+            }
+        };
+        check_download_disk_reserve_with_provenance(
+            &spec.id,
+            spec_expected_bytes.unwrap_or(0),
+            false,
+            avail_disk_mb,
+            disk_measured,
+            disk_simulated,
+        )?;
+    }
+
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(3600));
+    if trimmed_url.to_ascii_lowercase().starts_with("https://") {
+        builder = builder.https_only(true);
+    } else if crate::config::is_local_endpoint(trimmed_url) {
+        builder = builder.no_proxy();
+    } else {
+        bail!(
+            "refusing insecure non-HTTPS remote model download URL for `{}`",
+            spec.id
+        );
+    }
+    let client = builder.build()?;
+    let mut req = client.get(trimmed_url);
+    if let Some(token) = hf_auth_token_for_url(trimmed_url) {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().await.context("starting model download")?;
+    if !resp.status().is_success() {
+        bail!("model download returned HTTP {}", resp.status());
+    }
+    let raw_content_len = resp.content_length();
+    if let (Some(expected_sz), Some(content_len)) = (spec_expected_bytes, raw_content_len) {
+        if content_len != expected_sz {
+            bail!(
+                "model download reported unexpected Content-Length {} (expected {} bytes)",
+                content_len,
+                expected_sz
+            );
+        }
+    }
+    let effective_expected_bytes =
+        spec_expected_bytes.or_else(|| raw_content_len.filter(|&n| n > 0));
+    let reserve_bytes = if enforce_full_reserve || effective_expected_bytes.is_none() {
+        GUIDE_MIN_FREE_DISK_RESERVE_MB * 1024 * 1024
+    } else {
+        0
+    };
+    let mut disk_guard = if reserve_bytes > 0 {
+        Some(StreamingDiskReserveGuard::new(
+            &spec.id,
+            dir,
+            reserve_bytes,
+            effective_expected_bytes,
+            spec.simulated_free_disk_mb,
+            reprobe_interval_bytes,
+            disk_probe,
+        )?)
+    } else {
+        None
+    };
+
+    let (partial, mut file) = crate::session::checkpoint::create_atomic_temp_file(dest, 0o600)
+        .with_context(|| format!("creating a temporary model beside {}", dest.display()))?;
+    let mut temp_guard = TempFileGuard::new(partial.clone());
+    let tui_active = stdout_progress_suppressed();
+    let is_tty = !tui_active && std::io::stdout().is_terminal();
+    let start_instant = std::time::Instant::now();
+    let total_for_progress = effective_expected_bytes.unwrap_or(0);
+    let step_bytes = if total_for_progress > 0 {
+        (total_for_progress / 10).max(16 * 1024 * 1024)
+    } else {
+        16 * 1024 * 1024
+    };
+    let max_bytes = effective_expected_bytes.unwrap_or(128 * 1024 * 1024 * 1024);
+
+    let download_result = async {
+        let mut stream = resp.bytes_stream();
+        let mut downloaded: u64 = 0;
+        let mut next_report: u64 = step_bytes;
+        let mut last_tty_update = std::time::Instant::now();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.context("model download stream")?;
+            downloaded = check_download_progress(downloaded, chunk.len(), max_bytes)?;
+            if let Some(ref mut dg) = disk_guard {
+                dg.before_write(chunk.len())?;
+            }
+            file.write_all(&chunk)?;
+            if total_for_progress > 0 {
+                let elapsed = start_instant.elapsed().as_secs_f64();
+                if is_tty {
+                    if last_tty_update.elapsed() >= Duration::from_millis(120)
+                        || downloaded == total_for_progress
+                    {
+                        print!(
+                            "\r{}",
+                            format_download_progress_bar(downloaded, total_for_progress, elapsed)
+                        );
+                        let _ = std::io::stdout().flush();
+                        last_tty_update = std::time::Instant::now();
+                    }
+                } else if !tui_active
+                    && (downloaded >= next_report || downloaded == total_for_progress)
+                {
+                    println!(
+                        "{}",
+                        format_download_progress_bar(downloaded, total_for_progress, elapsed)
+                    );
+                    next_report = downloaded.saturating_add(step_bytes);
+                }
+            }
+        }
+        if is_tty && total_for_progress > 0 {
+            println!();
+        }
+        if downloaded == 0 {
+            bail!("model download produced an empty 0-byte stream; refusing partial/empty weights");
+        }
+        if let Some(expected_sz) = effective_expected_bytes {
+            check_download_complete(downloaded, expected_sz)?;
+        }
+        file.sync_all()?;
+        Ok::<u64, anyhow::Error>(downloaded)
+    }
+    .await;
+    drop(file);
+    let downloaded_bytes = download_result?;
+
+    // Rule 5: Verify SHA-256 on `&partial` BEFORE `replace_atomically(&partial, dest)`.
+    // `temp_guard` stays armed so any mismatch deletes `&partial` and leaves `dest` untouched.
+    let actual_sha = sha256_file(&partial)?;
+    if !actual_sha.eq_ignore_ascii_case(&spec.expected_sha256) {
+        bail!(
+            "downloaded model `{}` failed sha256 verification (expected {}, got {}) — preserving existing destination and removing partial temp file",
+            spec.file_name,
+            spec.expected_sha256,
+            actual_sha
+        );
+    }
+
+    let backed_up = if let Some(bak) = backup_dest {
+        backup_existing_regular_file(dest, bak)?
+    } else {
+        false
+    };
+
+    crate::session::checkpoint::replace_atomically(&partial, dest)
+        .with_context(|| format!("moving {} into place", dest.display()))?;
+    temp_guard.disarm();
+    sync_parent_dir_unix(dest);
+
+    if !tui_active {
+        println!(
+            "  [PASS] Verified SHA256 & installed {} ({:.1} MiB)",
+            spec.file_name,
+            downloaded_bytes as f64 / (1024.0 * 1024.0)
+        );
+    }
+    Ok(backed_up)
+}
+
+async fn download_model_spec(dir: &Path, dest: &Path, spec: &BootModelSpec) -> Result<()> {
+    download_model_spec_with_options(dir, dest, spec, spec.id != SHIPPED_BOOT_MODEL_ID, None).await
+}
+
+/// Download a [`BootModelSpec`] with explicit disk-reserve strictness and optional
+/// simulated free disk MiB (for `selfware models download` & `models upgrade`).
+pub async fn download_model_spec_with_options(
+    dir: &Path,
+    dest: &Path,
+    spec: &BootModelSpec,
+    enforce_disk_reserve: bool,
+    simulated_free_disk_mb: Option<u64>,
+) -> Result<()> {
+    validate_safe_host_target_path(dir)?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let default_ctx = resolve_boot_model_context(Some(spec.id), None);
     let mem = measure_memory_snapshot();
-    let (avail_disk_mb, disk_measured) = detect_available_disk_measured(dir);
-    let readiness = evaluate_model_resource_readiness_with_measurement(
+    let (avail_disk_mb, disk_measured, disk_simulated) = match simulated_free_disk_mb {
+        Some(sim) => (sim, false, true),
+        None => {
+            let (avail, measured) = detect_available_disk_measured(dir);
+            (avail, measured, false)
+        }
+    };
+    let mut readiness = evaluate_model_resource_readiness_with_measurement(
         spec,
         default_ctx,
         false,
@@ -1310,102 +2351,38 @@ async fn download_model_spec(dir: &Path, dest: &Path, spec: &BootModelSpec) -> R
         avail_disk_mb,
         disk_measured,
     );
-    if !crate::output::is_tui_active() {
+    if disk_simulated {
+        readiness.disk_simulated = true;
+        readiness.disk_ok = avail_disk_mb >= readiness.required_disk_mb;
+    }
+    if !stdout_progress_suppressed() {
         println!(
             "{}",
             format_download_preflight_banner(spec, dest, &readiness)
         );
     }
-    validate_download_disk_preflight(spec, dir, &readiness)?;
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(60))
-        .timeout(Duration::from_secs(3600));
-    if spec
-        .url
-        .trim_start()
-        .to_ascii_lowercase()
-        .starts_with("https://")
-    {
-        builder = builder.https_only(true);
-    } else if crate::config::is_local_endpoint(spec.url) {
-        builder = builder.no_proxy();
+    if enforce_disk_reserve {
+        check_download_disk_reserve_with_provenance(
+            spec.id,
+            spec.size_bytes,
+            false,
+            avail_disk_mb,
+            disk_measured,
+            disk_simulated,
+        )?;
+    } else {
+        validate_download_disk_preflight(spec, dir, &readiness)?;
     }
-    let client = builder.build()?;
-    let resp = client
-        .get(spec.url)
-        .send()
-        .await
-        .context("starting model download")?;
-    if !resp.status().is_success() {
-        bail!("model download returned HTTP {}", resp.status());
-    }
-    if let Some(content_len) = resp.content_length() {
-        if content_len != spec.size_bytes {
-            bail!(
-                "model download reported unexpected Content-Length {} (expected {} bytes)",
-                content_len,
-                spec.size_bytes
-            );
-        }
-    }
-    let (partial, mut file) = crate::session::checkpoint::create_atomic_temp_file(dest, 0o600)
-        .with_context(|| format!("creating a temporary model beside {}", dest.display()))?;
-    let mut temp_guard = TempFileGuard::new(partial.clone());
-    let tui_active = crate::output::is_tui_active();
-    let is_tty = !tui_active && std::io::stdout().is_terminal();
-    let start_instant = std::time::Instant::now();
-    let step_bytes = (spec.size_bytes / 10).max(16 * 1024 * 1024);
-    let download_result = async {
-        let mut stream = resp.bytes_stream();
-        let mut downloaded: u64 = 0;
-        let mut next_report: u64 = step_bytes;
-        let mut last_tty_update = std::time::Instant::now();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.context("model download stream")?;
-            downloaded = check_download_progress(downloaded, chunk.len(), spec.size_bytes)?;
-            file.write_all(&chunk)?;
-            let elapsed = start_instant.elapsed().as_secs_f64();
-            if is_tty {
-                if last_tty_update.elapsed() >= Duration::from_millis(120)
-                    || downloaded == spec.size_bytes
-                {
-                    print!(
-                        "\r{}",
-                        format_download_progress_bar(downloaded, spec.size_bytes, elapsed)
-                    );
-                    let _ = std::io::stdout().flush();
-                    last_tty_update = std::time::Instant::now();
-                }
-            } else if !tui_active && (downloaded >= next_report || downloaded == spec.size_bytes) {
-                println!(
-                    "{}",
-                    format_download_progress_bar(downloaded, spec.size_bytes, elapsed)
-                );
-                next_report = downloaded.saturating_add(step_bytes);
-            }
-        }
-        if is_tty {
-            println!();
-        }
-        check_download_complete(downloaded, spec.size_bytes)?;
-        file.sync_all()?;
-        Ok::<(), anyhow::Error>(())
-    }
-    .await;
-    drop(file);
-    download_result?;
-    crate::session::checkpoint::replace_atomically(&partial, dest)
-        .with_context(|| format!("moving {} into place", dest.display()))?;
-    temp_guard.disarm();
-    if !tui_active {
-        println!(
-            "  [PASS] Downloaded {} ({:.1} MiB) — verifying SHA256 integrity...",
-            spec.file_name,
-            spec.size_bytes as f64 / (1024.0 * 1024.0)
-        );
-    }
-    Ok(())
+    let verified_spec = VerifiedDownloadSpec {
+        id: spec.id.to_string(),
+        file_name: spec.file_name.to_string(),
+        url: spec.url.to_string(),
+        expected_sha256: spec.sha256.to_string(),
+        expected_size_bytes: Some(spec.size_bytes),
+        enforce_disk_reserve,
+        simulated_free_disk_mb,
+    };
+    download_verified_model_file(dir, dest, &verified_spec).await
 }
 
 /// Select the best pinned local model from [`BOOT_MODELS`] (4-tier cohort) that
@@ -1508,11 +2485,11 @@ pub(crate) fn path_matches_disk_mount(path: &Path, mount_point: &Path) -> bool {
     }
 }
 
-/// Detect `(available_disk_mb, measured)` on the mount point containing
+/// Detect `(available_disk_bytes, measured)` on the mount point containing
 /// `target_dir` via `sysinfo::Disks` (picks the longest matching mount prefix).
 /// Returns `(0, false)` when no mount matches `target_dir` or the mount reports
 /// zero total capacity, so callers never mistake an unknown/unmounted path for `FITS`.
-pub fn detect_available_disk_measured(target_dir: &Path) -> (u64, bool) {
+pub fn detect_available_disk_bytes_measured(target_dir: &Path) -> (u64, bool) {
     use sysinfo::Disks;
 
     let mut probe_path = target_dir.to_path_buf();
@@ -1533,9 +2510,18 @@ pub fn detect_available_disk_measured(target_dir: &Path) -> (u64, bool) {
         .max_by_key(|d| d.mount_point().as_os_str().len());
 
     match best_match {
-        Some(disk) if disk.total_space() > 0 => (disk.available_space() / (1024 * 1024), true),
+        Some(disk) if disk.total_space() > 0 => (disk.available_space(), true),
         _ => (0, false),
     }
+}
+
+/// Detect `(available_disk_mb, measured)` on the mount point containing
+/// `target_dir` via `sysinfo::Disks` (picks the longest matching mount prefix).
+/// Returns `(0, false)` when no mount matches `target_dir` or the mount reports
+/// zero total capacity, so callers never mistake an unknown/unmounted path for `FITS`.
+pub fn detect_available_disk_measured(target_dir: &Path) -> (u64, bool) {
+    let (bytes, measured) = detect_available_disk_bytes_measured(target_dir);
+    (bytes / (1024 * 1024), measured)
 }
 
 /// Detect available disk space in MiB on the mount point containing `target_dir`
@@ -1560,6 +2546,7 @@ pub struct ModelResourceReadiness {
     pub required_disk_mb: u64,
     pub available_disk_mb: u64,
     pub disk_measured: bool,
+    pub disk_simulated: bool,
     pub disk_ok: bool,
     pub recommended_model_id: &'static str,
     pub recommended_context_length: usize,
@@ -1639,6 +2626,15 @@ pub fn required_ram_mb_for_spec(spec: &BootModelSpec, ctx_size: usize) -> u64 {
                 2550
             } else {
                 2150
+            }
+        }
+        LFM3_LOOPED_MODEL_ID => {
+            if ctx_size > LFM3_CTX_64K {
+                2750
+            } else if ctx_size > 32_768 {
+                2350
+            } else {
+                2050
             }
         }
         BONSAI_27B_MODEL_ID => {
@@ -1745,7 +2741,7 @@ pub(crate) fn validate_download_disk_preflight(
     dir: &Path,
     readiness: &ModelResourceReadiness,
 ) -> Result<()> {
-    if !readiness.disk_measured {
+    if !readiness.disk_measured && !readiness.disk_simulated {
         bail!(
             "cannot download {} into {}: free disk space is unmeasured (need at least {} MiB verified free space) — verify mount accessibility or set SELFWARE_BOOT_MODEL to an existing GGUF path",
             spec.file_name,
@@ -1763,11 +2759,13 @@ pub(crate) fn validate_download_disk_preflight(
         );
     }
     if spec.id != SHIPPED_BOOT_MODEL_ID {
-        check_download_disk_reserve_with_measurement(
-            spec,
+        check_download_disk_reserve_with_provenance(
+            spec.id,
+            spec.size_bytes,
             false,
             readiness.available_disk_mb,
             readiness.disk_measured,
+            readiness.disk_simulated,
         )?;
     }
     Ok(())
@@ -1917,6 +2915,7 @@ pub fn evaluate_model_resource_readiness_with_measurement(
         required_disk_mb,
         available_disk_mb,
         disk_measured,
+        disk_simulated: false,
         disk_ok,
         recommended_model_id,
         recommended_context_length,
@@ -2363,29 +3362,42 @@ async fn verify_boot_server_ready(
         return false;
     }
 
-    if health_model.is_none()
-        && !health_engine_proof
+    if !health_engine_proof
         && !is_native_engine
         && entries.iter().any(|&(_, entry_proof)| entry_proof)
     {
         let props_url = format!("http://127.0.0.1:{}/props", port);
         if let Some(props_id) = query_llama_server_props_identity(client, &props_url, None).await {
-            health_model = Some(props_id.model);
-            health_engine_proof = true;
+            let agrees_with_health = match health_model.as_deref() {
+                Some(hm) => {
+                    hm.eq_ignore_ascii_case(&props_id.model)
+                        || model_id_matches_boot_expectation(&props_id.model, Some(hm), false)
+                }
+                None => {
+                    health_model = Some(props_id.model.clone());
+                    true
+                }
+            };
+            if agrees_with_health {
+                health_engine_proof = true;
+            }
         }
     }
 
     // Both `/health` and `/v1/models` must succeed: `/health` (or verified
-    // upstream `llama-server` `/props` telemetry when `/health` is bare
-    // `{"status":"ok"}`) must supply a non-empty model identity that agrees
-    // with the accepted `/v1/models` row, and either `/health`/`/props` or
-    // the row must carry llama/native engine proof.
+    // upstream `llama-server` `/props` telemetry carrying `total_slots > 0`)
+    // must supply BOTH engine proof (`slots_*`, native `selfware-rust-native` +
+    // `neural_inference: true`, or verified `/props` with `total_slots > 0`) AND
+    // a non-empty model identity agreeing with the accepted `/v1/models` row
+    // (`owned_by` or an arbitrary `build_info` string alone is never sufficient).
+    if !health_engine_proof {
+        return false;
+    }
     let Some(ref hm) = health_model else {
         return false;
     };
-    entries.iter().any(|&(id, entry_proof)| {
+    entries.iter().any(|&(id, _entry_proof)| {
         model_id_matches_boot_expectation(id, expected_model, is_native_engine)
-            && (health_engine_proof || entry_proof)
             && (hm.eq_ignore_ascii_case(id)
                 || model_id_matches_boot_expectation(hm, Some(id), is_native_engine))
     })
@@ -2398,34 +3410,49 @@ pub(crate) struct LlamaPropsIdentity {
 }
 
 /// Extract verified upstream `llama-server` model identity and active `n_ctx`
-/// from a `/props` JSON payload (`default_generation_settings.n_ctx > 0`,
-/// `total_slots` or `build_info` proof, and `model_alias` or `model_path`).
+/// from a `/props` JSON payload (`n_ctx > 0`, numeric `total_slots > 0` proof,
+/// and `model_alias`, `model`, `model_path`, or
+/// `default_generation_settings.model` / `model_path`).
 pub(crate) fn extract_llama_props_identity(json: &serde_json::Value) -> Option<LlamaPropsIdentity> {
     let n_ctx = extract_llama_props_n_ctx(json)?;
-    let has_llama_props_proof = json.get("total_slots").and_then(|v| v.as_u64()).is_some()
-        || json
-            .get("build_info")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.trim().is_empty());
+    let has_llama_props_proof = json
+        .get("total_slots")
+        .and_then(|v| v.as_u64())
+        .is_some_and(|slots| slots > 0);
     if !has_llama_props_proof {
         return None;
     }
-    let alias = json
-        .get("model_alias")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let from_path = json
-        .get("model_path")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|p| std::path::Path::new(p).file_name().and_then(|f| f.to_str()))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let model = alias.or(from_path)?;
+    let direct = [
+        json.get("model_alias").and_then(|v| v.as_str()),
+        json.get("model").and_then(|v| v.as_str()),
+        json.get("default_generation_settings")
+            .and_then(|s| s.get("model"))
+            .and_then(|v| v.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .map(String::from);
+    let from_path = [
+        json.get("model_path").and_then(|v| v.as_str()),
+        json.get("default_generation_settings")
+            .and_then(|s| s.get("model_path"))
+            .and_then(|v| v.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .find_map(|p| {
+        std::path::Path::new(p)
+            .file_name()
+            .and_then(|f| f.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    });
+    let model = direct.or(from_path)?;
     Some(LlamaPropsIdentity { model, n_ctx })
 }
 
@@ -2461,6 +3488,38 @@ pub(crate) fn extract_llama_props_n_ctx(json: &serde_json::Value) -> Option<usiz
         .filter(|&v| v > 0)
 }
 
+/// Build `{scheme}://{host_port}/props` preserving the exact scheme, host
+/// (`127.0.0.1`, `localhost`, `[::1]`, etc.), and port of `base_url`.
+pub(crate) fn derive_llama_server_props_url(base_url: &str) -> Option<String> {
+    let mut url = url::Url::parse(base_url.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    url.set_path("/props");
+    Some(url.to_string())
+}
+
+/// Query `{scheme}://{host_port}/props` on the exact probed endpoint for the
+/// live `n_ctx` window allocated by `llama-server` (`AGENTS.md` Rule 4).
+pub(crate) async fn query_llama_server_props_n_ctx_for_endpoint(
+    client: &reqwest::Client,
+    base_url: &str,
+) -> Option<usize> {
+    let url = derive_llama_server_props_url(base_url)?;
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json = resp.json::<serde_json::Value>().await.ok()?;
+    extract_llama_props_n_ctx(&json)
+}
+
 /// Query `http://127.0.0.1:<port>/props` for the live `n_ctx` window allocated
 /// by `llama-server` (`AGENTS.md` Rule 4: record measured active `-c` window
 /// rather than assuming the requested argument).
@@ -2468,13 +3527,7 @@ pub(crate) async fn query_llama_server_props_n_ctx(
     client: &reqwest::Client,
     port: u16,
 ) -> Option<usize> {
-    let url = format!("http://127.0.0.1:{}/props", port);
-    let resp = client.get(&url).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let json = resp.json::<serde_json::Value>().await.ok()?;
-    extract_llama_props_n_ctx(&json)
+    query_llama_server_props_n_ctx_for_endpoint(client, &format!("http://127.0.0.1:{port}")).await
 }
 
 pub(crate) async fn is_boot_server_healthy_for_model(
@@ -2537,6 +3590,117 @@ struct NativeBootServerGuard {
     handle: crate::engine::NativeServerHandle,
     alias: String,
     ctx_size: usize,
+    model_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BootServerRuntimeSnapshot {
+    pub kind: Option<crate::engine::EngineKind>,
+    pub model_id: Option<String>,
+    pub ctx_size: Option<usize>,
+    pub port: Option<u16>,
+    pub endpoint_v1: Option<String>,
+    pub model_path: Option<PathBuf>,
+}
+
+/// Capture the currently active process-managed local boot server state so
+/// failed upgrades or guide transitions can cleanly restore it.
+pub fn snapshot_active_boot_server() -> BootServerRuntimeSnapshot {
+    let kind = active_boot_server_kind();
+    if let Ok(slot) = background_native_server_slot().lock() {
+        if let Some(ref g) = *slot {
+            let port = g.handle.port();
+            return BootServerRuntimeSnapshot {
+                kind: kind.or(Some(crate::engine::EngineKind::InProcessRust)),
+                model_id: Some(g.alias.clone()),
+                ctx_size: Some(g.ctx_size),
+                port: Some(port),
+                endpoint_v1: Some(g.handle.base_url()),
+                model_path: Some(g.model_path.clone()),
+            };
+        }
+    }
+    if let Ok(slot) = background_server_slot().lock() {
+        if let Some(ref g) = *slot {
+            return BootServerRuntimeSnapshot {
+                kind: kind.or(Some(crate::engine::EngineKind::ManagedLlamaUpstream)),
+                model_id: Some(g.alias.clone()),
+                ctx_size: Some(g.ctx_size),
+                port: Some(g.port),
+                endpoint_v1: Some(g.base_url()),
+                model_path: g.model_path.clone(),
+            };
+        }
+    }
+    let stub_port = embedded_stub_port();
+    if kind == Some(crate::engine::EngineKind::StubHarness) || stub_port != 0 {
+        return BootServerRuntimeSnapshot {
+            kind: Some(crate::engine::EngineKind::StubHarness),
+            model_id: Some(SERVER_ALIAS.to_string()),
+            ctx_size: None,
+            port: (stub_port != 0).then_some(stub_port),
+            endpoint_v1: (stub_port != 0).then(|| format!("http://127.0.0.1:{stub_port}/v1")),
+            model_path: None,
+        };
+    }
+    BootServerRuntimeSnapshot {
+        kind,
+        ..Default::default()
+    }
+}
+
+/// Restore a previously snapshotted local boot server after shutting down any
+/// failed candidate server.
+pub async fn restore_boot_server_snapshot(
+    snap: &BootServerRuntimeSnapshot,
+) -> Result<Option<String>> {
+    shutdown_native_boot_server_async().await;
+    shutdown_background_boot_server();
+
+    match snap.kind {
+        None => Ok(None),
+        Some(crate::engine::EngineKind::StubHarness) => {
+            let url = ensure_embedded_functiongemma_server().await?;
+            Ok(Some(url))
+        }
+        Some(crate::engine::EngineKind::InProcessRust) => {
+            if let Some(ref path) = snap.model_path {
+                if path.is_file() {
+                    let alias = snap.model_id.as_deref().unwrap_or(SERVER_ALIAS);
+                    let ctx = snap
+                        .ctx_size
+                        .unwrap_or_else(|| resolve_boot_model_context(Some(alias), None));
+                    let port = find_available_boot_port().unwrap_or(SERVER_PORT);
+                    let url =
+                        spawn_native_boot_server_with_provenance(path, alias, port, ctx, false)
+                            .await?;
+                    return Ok(Some(url));
+                }
+            }
+            if let Some(ref id) = snap.model_id {
+                let url = ensure_background_boot_server_for_model_with_context_provenance(
+                    Some(id.as_str()),
+                    snap.ctx_size,
+                    false,
+                )
+                .await?;
+                return Ok(Some(url));
+            }
+            Ok(None)
+        }
+        Some(_) => {
+            if let Some(ref id) = snap.model_id {
+                let url = ensure_background_boot_server_for_model_with_context_provenance(
+                    Some(id.as_str()),
+                    snap.ctx_size,
+                    false,
+                )
+                .await?;
+                return Ok(Some(url));
+            }
+            Ok(None)
+        }
+    }
 }
 
 static BACKGROUND_BOOT_SERVER: std::sync::OnceLock<std::sync::Mutex<Option<LlamaServerGuard>>> =
@@ -3160,8 +4324,9 @@ fn parse_scout_metric_usize(haystack: &str, key: &str) -> Option<usize> {
 }
 
 fn build_embedded_functiongemma_reply(user_prompt: &str) -> String {
-    // 1. Endpoint Scout selection prompt (`Verified live candidates:` or `Probed healthy endpoints:`)
-    if user_prompt.contains("Verified live candidates:")
+    // 1. Endpoint Scout selection prompt (`Scouted endpoint candidates:`, `Verified live candidates:`, or `Probed healthy endpoints:`)
+    if user_prompt.contains("Scouted endpoint candidates:")
+        || user_prompt.contains("Verified live candidates:")
         || user_prompt.contains("Probed healthy endpoints:")
     {
         let preferred_model = user_prompt
@@ -3409,6 +4574,12 @@ pub fn recommended_compressed_kv_for_model(
         || lower.contains("functiongemma")
     {
         KvPrecision::GsqQ4_0
+    } else if lower == LFM3_LOOPED_MODEL_ID
+        || lower == "lfm3-looped"
+        || lower == "lfm3-omni"
+        || lower == "local-lfm3-omni-looped-128k"
+    {
+        KvPrecision::RotatedQ4K2V
     } else if lower.starts_with("lfm3") && lower.contains("slq") {
         if ctx_size >= LFM3_CTX_256K {
             KvPrecision::RotatedQ4K2V
@@ -3475,6 +4646,13 @@ pub fn adaptive_compressed_context_for_spec(
                 (LFM3_CTX_128K, KvPrecision::GsqQ4_0)
             } else {
                 (LFM3_CTX_64K, KvPrecision::GsqQ4_0)
+            }
+        }
+        LFM3_LOOPED_MODEL_ID => {
+            if usable_ram_mb >= 2_750 {
+                (LFM3_LOOPED_CTX_128K, KvPrecision::RotatedQ4K2V)
+            } else {
+                (LFM3_CTX_64K, KvPrecision::RotatedQ4K2V)
             }
         }
         BONSAI_27B_MODEL_ID => {
@@ -3739,10 +4917,88 @@ pub(crate) async fn spawn_native_boot_server_with_options(
             handle,
             alias: alias.to_string(),
             ctx_size: actual_ctx,
+            model_path: model_path.to_path_buf(),
         });
     }
     BACKGROUND_NATIVE_PORT.store(bound_port, std::sync::atomic::Ordering::SeqCst);
     set_active_boot_server_kind(Some(crate::engine::EngineKind::InProcessRust));
+    Ok(base_url)
+}
+
+/// Start a managed background neural server for an explicit verified local `.gguf`
+/// file path (for HF Hub / non-cohort GGUF upgrades), using the in-process pure-Rust
+/// engine when supported or falling back to external `llama-server`.
+pub async fn ensure_background_boot_server_for_local_gguf(
+    model_path: &Path,
+    alias: &str,
+    ctx_size: Option<usize>,
+    context_explicit: bool,
+    kv_override: Option<crate::engine::KvPrecision>,
+) -> Result<String> {
+    if ctx_size == Some(0) {
+        bail!("requested boot server context_length must be > 0 (got 0)");
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(model_path) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing symlinked GGUF model path at {}",
+                model_path.display()
+            );
+        }
+    }
+    shutdown_native_boot_server_async().await;
+    shutdown_background_boot_server();
+    if embedded_stub_port() != 0 {
+        shutdown_embedded_functiongemma_server();
+    }
+
+    let pf = crate::engine::inspect_gguf_file(model_path)
+        .with_context(|| format!("inspecting GGUF {}", model_path.display()))?;
+    let effective_ctx = ctx_size
+        .filter(|&c| c > 0)
+        .unwrap_or_else(|| (pf.context_length as usize).clamp(2048, 65536));
+    let target_port = find_available_boot_port().unwrap_or(SERVER_PORT);
+    let arch_supported = is_natively_supported_architecture(&pf.architecture);
+    let force_native = env_flag_enabled("SELFWARE_NATIVE_ENGINE");
+
+    if force_native && !arch_supported {
+        bail!(
+            "SELFWARE_NATIVE_ENGINE=1 requested, but `{alias}` (architecture `{}`) is not yet supported by Selfware's pure-Rust in-process engine (supported: gemma3, lfm3, qwen35, inkling2_loop, llama, qwen2, qwen3, mistral)",
+            pf.architecture
+        );
+    }
+
+    if arch_supported {
+        let base_url = spawn_native_boot_server_with_options(
+            model_path,
+            alias,
+            target_port,
+            effective_ctx,
+            context_explicit,
+            kv_override,
+            None,
+        )
+        .await?;
+        return Ok(base_url);
+    }
+
+    let bin = ensure_llama_server(&boot_dir()).await?;
+    let args = build_server_args_with_context(model_path, alias, target_port, effective_ctx);
+    let guard = spawn_server_with_args_and_provenance(
+        &bin,
+        alias,
+        target_port,
+        effective_ctx,
+        context_explicit,
+        &args,
+        &[],
+    )
+    .await?;
+    let base_url = guard.base_url();
+    if let Ok(mut slot) = background_server_slot().lock() {
+        *slot = Some(guard);
+    }
+    set_active_boot_server_kind(Some(crate::engine::EngineKind::ManagedLlamaUpstream));
     Ok(base_url)
 }
 
@@ -4119,6 +5375,7 @@ pub struct LlamaServerGuard {
     pub port: u16,
     pub alias: String,
     pub ctx_size: usize,
+    pub model_path: Option<PathBuf>,
 }
 
 impl LlamaServerGuard {
@@ -4127,10 +5384,26 @@ impl LlamaServerGuard {
     }
 }
 
+fn terminate_and_reap_llama_child(child: &mut Child, timeout: Duration) {
+    let still_running = matches!(child.try_wait(), Ok(None));
+    if still_running {
+        #[cfg(unix)]
+        {
+            let pid = child.id();
+            if pid > 0 {
+                use nix::sys::signal::{killpg, Signal};
+                use nix::unistd::Pid;
+                let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+    }
+    let _ = crate::tools::process_guard::wait_std_child_bounded(child, timeout);
+}
+
 impl Drop for LlamaServerGuard {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        terminate_and_reap_llama_child(&mut self.child, LLAMA_SERVER_SHUTDOWN_WAIT_TIMEOUT);
     }
 }
 
@@ -4263,6 +5536,7 @@ pub(crate) fn required_external_llama_ram_mb(
     let (calibrated_ctx_cap, extra_bytes_per_tok): (usize, u64) = match spec.map(|s| s.id) {
         Some("boot-assistant") => (FUNCTIONGEMMA_CTX_32K, 9 * 1024),
         Some("lfm3-1.7b-gsq-1gb" | "lfm3-1.7b-gsq-slq") => (LFM3_CTX_256K, 8 * 1024),
+        Some(id) if id == LFM3_LOOPED_MODEL_ID => (LFM3_LOOPED_CTX_128K, 8 * 1024),
         Some(id) if id == BONSAI_27B_MODEL_ID => (LFM3_CTX_64K, 32 * 1024),
         Some(id) if id == INKLING_2_MINI_MODEL_ID => (INKLING_CTX_64K, 32 * 1024),
         _ => (FUNCTIONGEMMA_CTX_32K, 16 * 1024),
@@ -4544,14 +5818,30 @@ pub(crate) async fn spawn_server_with_args_and_provenance_with_hardware(
     let mut cmd = Command::new(binary);
     cmd.sanitized_gpu_env()
         .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr_stdio);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .with_context(|| format!("spawning {}", binary.display()))?;
+    // Wrap immediately in RAII `LlamaServerGuard` before any `.await` or fallible
+    // step so health-probe timeouts, `/props` failures, or future cancellation
+    // immediately kill the entire process group and reap `child`.
+    let mut guard = LlamaServerGuard {
+        child,
+        port: actual_port,
+        alias: alias.to_string(),
+        ctx_size: launched_ctx,
+        model_path: arg_model_path,
+    };
 
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -4560,7 +5850,7 @@ pub(crate) async fn spawn_server_with_args_and_provenance_with_hardware(
         .build()?;
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = guard.child.try_wait()? {
             let stderr_tail = read_stderr_log_tail(&stderr_log_path, 15);
             bail!(
                 "{}",
@@ -4574,8 +5864,6 @@ pub(crate) async fn spawn_server_with_args_and_provenance_with_hardware(
         }
         if verify_boot_server_ready(&client, actual_port, Some(alias)).await {
             let Some(live_ctx) = query_llama_server_props_n_ctx(&client, actual_port).await else {
-                let _ = child.kill();
-                let _ = child.wait();
                 bail!(
                     "llama-server for `{}` on port {} did not report a positive active `n_ctx` on `/props`",
                     alias,
@@ -4583,22 +5871,16 @@ pub(crate) async fn spawn_server_with_args_and_provenance_with_hardware(
                 );
             };
             if live_ctx > launched_ctx {
-                if let Err(err) = validate_external_llama_server_ram_fit_for_hardware(
+                validate_external_llama_server_ram_fit_for_hardware(
                     hw,
                     alias,
                     preflight.as_ref(),
                     live_ctx,
                     gpu_offload_planned,
-                ) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(err);
-                }
+                )?;
             }
             if live_ctx < ctx_size {
                 if context_explicit {
-                    let _ = child.kill();
-                    let _ = child.wait();
                     bail!(
                         "llama-server for `{}` initialized with n_ctx={} (< explicitly requested context_length={}); increase VRAM/RAM or lower --ctx-size / context_length",
                         alias,
@@ -4613,16 +5895,10 @@ pub(crate) async fn spawn_server_with_args_and_provenance_with_hardware(
                     "llama-server reported smaller active n_ctx on /props than requested -c; storing live n_ctx"
                 );
             }
-            return Ok(LlamaServerGuard {
-                child,
-                port: actual_port,
-                alias: alias.to_string(),
-                ctx_size: live_ctx,
-            });
+            guard.ctx_size = live_ctx;
+            return Ok(guard);
         }
         if std::time::Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
             let stderr_note = match read_stderr_log_tail(&stderr_log_path, 15) {
                 Some(tail) => format!(
                     "\nLast llama-server stderr ({}):\n{}",
@@ -4873,5 +6149,335 @@ mod finetuned_boot_model_tests {
             missing_rel.is_err(),
             "missing relative custom .gguf override must fail closed instead of falling back"
         );
+    }
+
+    #[tokio::test]
+    async fn props_url_preserves_probed_host_scheme_port_including_ipv6() {
+        assert_eq!(
+            derive_llama_server_props_url("http://[::1]:8787/v1"),
+            Some("http://[::1]:8787/props".to_string())
+        );
+        assert_eq!(
+            derive_llama_server_props_url("https://localhost:9443/v1/models?x=1#frag"),
+            Some("https://localhost:9443/props".to_string())
+        );
+        assert_eq!(
+            derive_llama_server_props_url("http://user:pass@127.0.0.1:8787/v1"),
+            None
+        );
+
+        if let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let port = listener.local_addr().unwrap().port();
+            let srv = tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf).await;
+                    let body = r#"{"default_generation_settings":{"n_ctx":65536}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap();
+            let n_ctx = query_llama_server_props_n_ctx_for_endpoint(
+                &client,
+                &format!("http://[::1]:{port}/v1"),
+            )
+            .await;
+            assert_eq!(n_ctx, Some(65_536));
+            let _ = srv.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_llama_server_failed_refresh_refuses_unverified_path_and_cached_fallback() {
+        let boot_tmp = tempfile::tempdir().unwrap();
+        let bin_dir = boot_tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let cached_bin = bin_dir.join(LLAMA_SERVER_BIN_NAME);
+        let original_bytes = b"#!/bin/sh\necho stale-unverified\n";
+        std::fs::write(&cached_bin, original_bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&cached_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&cached_bin, perms).unwrap();
+        }
+        std::fs::write(
+            bin_dir.join(LLAMA_RUNTIME_MARKER_FILE),
+            "000000000000000000000000000000000000000000000000000000000000b121\n",
+        )
+        .unwrap();
+
+        let path_tmp = tempfile::tempdir().unwrap();
+        let path_bin = path_tmp.path().join(LLAMA_SERVER_BIN_NAME);
+        std::fs::write(&path_bin, b"#!/bin/sh\necho unverified-path\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&path_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path_bin, perms).unwrap();
+        }
+
+        let spec = LlamaServerRuntimeSpec {
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            archive_name: "llama-b12859-closed.tar.gz",
+            url: "http://127.0.0.1:9/llama-b12859-closed.tar.gz",
+            sha256: "9b707737264d11dc6dac579734dc69549a893783a478f0e18f799dc79a4be6c4",
+            size_bytes: 128,
+        };
+
+        assert!(
+            ensure_llama_server_with_spec(
+                boot_tmp.path(),
+                Some(&spec),
+                Some(path_tmp.path().as_os_str()),
+            )
+            .await
+            .is_err(),
+            "failed pinned install must not fall back to unverified PATH binary"
+        );
+        assert!(
+            ensure_llama_server_with_spec(boot_tmp.path(), Some(&spec), None)
+                .await
+                .is_err(),
+            "failed pinned install must not fall back to unverified cached binary"
+        );
+        assert_eq!(std::fs::read(&cached_bin).unwrap(), original_bytes);
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn cancelling_llama_server_startup_kills_child_and_descendant_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("server.pid");
+        let child_pid_file = dir.path().join("descendant.pid");
+        let script = dir.path().join("fake-llama-server.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nsleep 60 &\necho $! > '{}'\nwait\n",
+                pid_file.display(),
+                child_pid_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let mut hw = crate::engine::probe_hardware();
+        hw.ram_total_mb = 32_768;
+        hw.ram_available_mb = 16_384;
+        hw.ram_available_measured = true;
+        hw.disk_available_mb = Some(65_536);
+        let port = find_available_boot_port().unwrap_or(18999);
+        // Poll the health-probe startup future until both leader and descendant PIDs are
+        // written on disk, then drop/cancel the future mid-flight and verify process-group kill.
+        let (leader_pid, desc_pid) = {
+            let spawn_fut = spawn_server_with_args_and_provenance_with_hardware(
+                &script,
+                SHIPPED_BOOT_MODEL_ID,
+                port,
+                4096,
+                false,
+                &[],
+                &[],
+                &hw,
+            );
+            tokio::pin!(spawn_fut);
+            let wait_pids = async {
+                let ready_deadline = std::time::Instant::now() + Duration::from_secs(10);
+                loop {
+                    let p1 = std::fs::read_to_string(&pid_file)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok());
+                    let p2 = std::fs::read_to_string(&child_pid_file)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok());
+                    if let (Some(l), Some(d)) = (p1, p2) {
+                        return (l, d);
+                    }
+                    assert!(
+                        std::time::Instant::now() < ready_deadline,
+                        "timed out waiting for fake llama-server to write leader and descendant pids"
+                    );
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            };
+            tokio::select! {
+                res = &mut spawn_fut => {
+                    panic!(
+                        "fake llama-server never serves /health, unexpected completion (err={:?})",
+                        res.err()
+                    );
+                }
+                pids = wait_pids => pids,
+            }
+        };
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let both_dead = loop {
+            let leader_alive = unsafe { libc::kill(leader_pid, 0) == 0 };
+            let desc_alive = unsafe { libc::kill(desc_pid, 0) == 0 };
+            if !leader_alive && !desc_alive {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert!(
+            both_dead,
+            "cancelled startup must kill and reap both leader ({leader_pid}) and descendant ({desc_pid})"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_size_and_zero_content_length_downloads_abort_and_unlink_part_when_crossing_disk_reserve(
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for mode in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req = [0u8; 1024];
+                let _ = sock.read(&mut req).await;
+                if mode == 0 {
+                    // Chunked transfer with NO Content-Length header
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let chunk = vec![b'G'; 32 * 1024];
+                    for _ in 0..8 {
+                        let hdr = format!("{:X}\r\n", chunk.len());
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&chunk).await;
+                        let _ = sock.write_all(b"\r\n").await;
+                    }
+                    let _ = sock.write_all(b"0\r\n\r\n").await;
+                } else {
+                    // Lied-about Content-Length: 16384 header followed by 65536 body bytes
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 16384\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = sock.write_all(&vec![b'G'; 65_536]).await;
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("streamed.gguf");
+        let spec = VerifiedDownloadSpec {
+            id: "mock/unknown-size".to_string(),
+            file_name: "streamed.gguf".to_string(),
+            url: format!("http://{addr}/streamed.gguf"),
+            expected_sha256: "a".repeat(64),
+            expected_size_bytes: None,
+            enforce_disk_reserve: true,
+            simulated_free_disk_mb: None,
+        };
+
+        // Case 1: Unknown-size stream starts with 4096 MiB + 96 KiB free; streaming 256 KiB
+        // crosses the 4,096 MiB reserve mid-stream AND triggers live OS re-probe every 32 KiB.
+        let reserve_bytes = GUIDE_MIN_FREE_DISK_RESERVE_MB * 1024 * 1024;
+        let mut probe_calls = 0usize;
+        let err = download_verified_model_file_with_disk_probe(
+            dir.path(),
+            &dest,
+            &spec,
+            None,
+            32 * 1024,
+            |_p| {
+                probe_calls += 1;
+                (reserve_bytes + 96 * 1024, true)
+            },
+        )
+        .await
+        .expect_err("unknown-size stream crossing 4096 MiB reserve must abort fail-closed");
+        assert!(
+            err.to_string().contains("Disk space guard: streaming"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            probe_calls >= 2,
+            "expected initial + mid-stream disk probes"
+        );
+        assert!(!dest.exists(), "destination must not be created on abort");
+        let leftover: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert!(
+            leftover.is_empty(),
+            "temporary .part file must be unlinked on disk-reserve abort, found: {leftover:?}"
+        );
+
+        // Case 2: Live OS re-probe drops below 4,096 MiB reserve mid-stream.
+        let mut call_idx = 0usize;
+        let err2 = download_verified_model_file_with_disk_probe(
+            dir.path(),
+            &dest,
+            &spec,
+            None,
+            4096,
+            |_p| {
+                call_idx += 1;
+                if call_idx <= 2 {
+                    (reserve_bytes + 512 * 1024 * 1024, true)
+                } else {
+                    // Simulate concurrent process filling host disk below 4,096 MiB reserve
+                    (reserve_bytes - 1024, true)
+                }
+            },
+        )
+        .await
+        .expect_err("mid-stream OS free-disk drop below reserve must abort fail-closed");
+        assert!(
+            err2.to_string().contains("live OS free space"),
+            "unexpected error: {err2:#}"
+        );
+        let leftover2: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert!(
+            leftover2.is_empty(),
+            "temporary .part file must be unlinked on live OS re-probe abort, found: {leftover2:?}"
+        );
+
+        // Case 3: Unmeasured initial free disk fails closed immediately without touching network.
+        let unmeasured_err = download_verified_model_file_with_disk_probe(
+            dir.path(),
+            &dest,
+            &spec,
+            None,
+            16 * 1024 * 1024,
+            |_p| (0, false),
+        )
+        .await
+        .expect_err("unmeasured free disk must fail closed before download");
+        assert!(
+            unmeasured_err.to_string().contains("unmeasured"),
+            "unexpected error: {unmeasured_err:#}"
+        );
+
+        srv.abort();
     }
 }

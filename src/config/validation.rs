@@ -83,10 +83,16 @@ impl Config {
 
         // --- Token limits ---
         if self.max_tokens == 0 {
-            bail!("Config error: max_tokens must be greater than 0");
+            return Err(anyhow::Error::new(super::BudgetValidationError::new(
+                "max_tokens",
+                "max_tokens must be greater than 0",
+            )));
         }
         if self.context_length == 0 {
-            bail!("Config error: context_length must be greater than 0");
+            return Err(anyhow::Error::new(super::BudgetValidationError::new(
+                "context_length",
+                "context_length must be greater than 0",
+            )));
         }
         const MAX_TOKEN_LIMIT: usize = 10_000_000;
         if self.max_tokens > MAX_TOKEN_LIMIT {
@@ -113,13 +119,28 @@ impl Config {
 
         // --- Agent config ---
         if self.agent.max_iterations == 0 {
-            bail!("Config error: agent.max_iterations must be greater than 0");
+            return Err(anyhow::Error::new(super::BudgetValidationError::new(
+                "agent.max_iterations",
+                "agent.max_iterations must be greater than 0",
+            )));
         }
         if self.agent.step_timeout_secs == 0 {
-            bail!("Config error: agent.step_timeout_secs must be greater than 0");
+            return Err(anyhow::Error::new(super::BudgetValidationError::new(
+                "agent.step_timeout_secs",
+                "agent.step_timeout_secs must be greater than 0",
+            )));
         }
         if self.agent.token_budget == 0 {
-            bail!("Config error: agent.token_budget must be greater than 0");
+            return Err(anyhow::Error::new(super::BudgetValidationError::new(
+                "agent.token_budget",
+                "agent.token_budget must be greater than 0",
+            )));
+        }
+        if self.agent.max_budget_tokens == Some(0) {
+            return Err(anyhow::Error::new(super::BudgetValidationError::new(
+                "agent.max_budget_tokens",
+                "agent.max_budget_tokens must be greater than 0 when set",
+            )));
         }
         if self.agent.token_budget > MAX_TOKEN_LIMIT {
             bail!(
@@ -141,16 +162,16 @@ impl Config {
         // abort immediately.
         if let Some(max_cost) = self.agent.max_cost_usd {
             if !max_cost.is_finite() {
-                bail!(
-                    "Config error: agent.max_cost_usd must be a finite number, got: {}",
-                    max_cost
-                );
+                return Err(anyhow::Error::new(super::BudgetValidationError::new(
+                    "agent.max_cost_usd",
+                    format!("agent.max_cost_usd must be a finite number, got: {max_cost}"),
+                )));
             }
             if max_cost <= 0.0 {
-                bail!(
-                    "Config error: agent.max_cost_usd must be greater than 0 when set, got: {}",
-                    max_cost
-                );
+                return Err(anyhow::Error::new(super::BudgetValidationError::new(
+                    "agent.max_cost_usd",
+                    format!("agent.max_cost_usd must be greater than 0 when set, got: {max_cost}"),
+                )));
             }
         }
 
@@ -168,6 +189,12 @@ impl Config {
         // request; anything past 30 days is a misconfiguration, not a budget.
         const MAX_WALL_SECS_LIMIT: u64 = 30 * 24 * 60 * 60;
         if let Some(max_wall) = self.agent.max_wall_secs {
+            if max_wall == 0 {
+                return Err(anyhow::Error::new(super::BudgetValidationError::new(
+                    "agent.max_wall_secs",
+                    "agent.max_wall_secs must be greater than 0 when set",
+                )));
+            }
             if max_wall > MAX_WALL_SECS_LIMIT {
                 bail!(
                     "Config error: agent.max_wall_secs ({}) exceeds maximum allowed ({} = 30 days)",
@@ -180,10 +207,11 @@ impl Config {
         // wait — every streamed request fails and the retry loop re-bills it.
         if let Some(stall) = self.agent.stream_stall_timeout_secs {
             if stall == 0 {
-                bail!(
-                    "Config error: agent.stream_stall_timeout_secs must be greater than 0 when set \
-                     (0 would time out every stream immediately)"
-                );
+                return Err(anyhow::Error::new(super::BudgetValidationError::new(
+                    "agent.stream_stall_timeout_secs",
+                    "agent.stream_stall_timeout_secs must be greater than 0 when set \
+                     (0 would time out every stream immediately)",
+                )));
             }
         }
         // u32::MAX overflows `max_retries + 1` (debug panic; release wraps to
@@ -256,6 +284,9 @@ impl Config {
 
         // --- Concurrency limits ---
         self.concurrency.validate()?;
+
+        // --- Phi meta-agent policy ---
+        self.phi.validate()?;
 
         // --- Glob pattern validation ---
         // Fail fast on invalid patterns instead of deferring to runtime.
@@ -517,10 +548,15 @@ pub async fn probe_sglang_backend_async(endpoint: &str) -> bool {
         return true;
     }
 
-    // 3. Bounded HTTP probe
+    // 3. Bounded HTTP probe (strictly skipped on non-loopback hosts in offline mode)
     let Some(parsed_url) = build_sglang_probe_url(trimmed) else {
         return false;
     };
+    if crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(parsed_url.as_str())
+        .is_err()
+    {
+        return false;
+    }
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_millis(500))
@@ -568,6 +604,11 @@ fn probe_sglang_backend_blocking_direct(base: &str) -> (bool, bool) {
     let Some(parsed_url) = build_sglang_probe_url(base) else {
         return (false, false);
     };
+    if crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(parsed_url.as_str())
+        .is_err()
+    {
+        return (false, false);
+    }
     let mut builder = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_millis(500))
@@ -745,5 +786,39 @@ mod security_hardening_tests {
     #[tokio::test]
     async fn probe_sglang_backend_async_rejects_userinfo() {
         assert!(!probe_sglang_backend_async("http://user:pass@127.0.0.1:30000/v1").await);
+    }
+
+    #[test]
+    fn zero_valued_budgets_fail_with_typed_budget_validation_error() {
+        type BudgetMutator = fn(&mut Config);
+        let cases: &[(&str, BudgetMutator)] = &[
+            ("max_tokens", |c| c.max_tokens = 0),
+            ("context_length", |c| c.context_length = 0),
+            ("agent.max_iterations", |c| c.agent.max_iterations = 0),
+            ("agent.step_timeout_secs", |c| c.agent.step_timeout_secs = 0),
+            ("agent.token_budget", |c| c.agent.token_budget = 0),
+            ("agent.max_budget_tokens", |c| {
+                c.agent.max_budget_tokens = Some(0)
+            }),
+            ("agent.max_wall_secs", |c| c.agent.max_wall_secs = Some(0)),
+            ("agent.max_cost_usd", |c| c.agent.max_cost_usd = Some(0.0)),
+            ("agent.max_cost_usd", |c| c.agent.max_cost_usd = Some(-0.25)),
+            ("agent.stream_stall_timeout_secs", |c| {
+                c.agent.stream_stall_timeout_secs = Some(0)
+            }),
+        ];
+
+        for &(expected_field, mutate) in cases {
+            let mut cfg = Config::default();
+            mutate(&mut cfg);
+            let err = cfg
+                .validate()
+                .expect_err(&format!("expected `{expected_field}` zero budget to fail"));
+            let typed = err
+                .downcast_ref::<crate::config::BudgetValidationError>()
+                .expect("zero budget validation must return typed BudgetValidationError");
+            assert_eq!(typed.field, expected_field);
+            assert!(err.to_string().contains("Config error:"));
+        }
     }
 }

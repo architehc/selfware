@@ -59,7 +59,10 @@ use super::kv_cache::{
     resolve_explicit_kv_context_with_provenance, KvCache, KvCacheStats, KvLayerSpec, KvPrecision,
     KvPrefixCheckpoint, DEFAULT_KV_PAGE_TOKENS,
 };
-use super::native_server::{NativeCausalModel, NativeStreamResult};
+use super::native_server::{
+    format_chat_prompt_for_arch, format_lfm3_looped_latent_prompt,
+    tokenizer_has_lfm3_latent_registers, NativeCausalModel, NativeChatMessage, NativeStreamResult,
+};
 use super::quant_kernels::{
     detect_cpu_isa, rms_norm_inplace, rms_norm_into, silu_mul_inplace, vec_add_inplace,
     vec_fma_inplace, vec_mul_inplace, vec_mul_into, CpuIsa,
@@ -108,8 +111,9 @@ pub struct Lfm3Config {
     pub shortconv_l_cache: usize,
     /// RMSNorm epsilon (`lfm3.attention.layer_norm_rms_epsilon`).
     pub rms_eps: f32,
-    /// Training context window declared in GGUF metadata (`lfm3.context_length`).
-    pub context_length_train: usize,
+    /// Training context window declared in GGUF metadata (`lfm3.context_length`),
+    /// or `None` when omitted or zeroed in GGUF metadata.
+    pub context_length_train: Option<usize>,
     /// Effective active context limit enforced by this engine instance.
     pub max_context: usize,
     /// Vocabulary size inferred from `token_embd.weight`.
@@ -292,9 +296,11 @@ impl Lfm3Config {
         let context_length_train = gguf
             .kv_u32("lfm3.context_length")
             .map(|v| v as usize)
-            .unwrap_or(262_144)
-            .max(1);
-        let max_context = requested_max_context.min(context_length_train);
+            .filter(|&v| v > 0);
+        let max_context = match context_length_train {
+            Some(train) => requested_max_context.min(train),
+            None => requested_max_context,
+        };
 
         let embd_info = gguf
             .tensor_info("token_embd.weight")
@@ -2418,31 +2424,15 @@ fn gpu_matvec_multi_token_generic(
     x_batch: &[f32],
     out_batch: &mut [f32],
 ) -> Result<()> {
-    if let Some((backend, weights)) = gpu.as_metal() {
-        return backend.matvec_quant_multi_token(
-            mat.qtype,
-            weights,
-            mat.range.start,
-            mat.out_rows,
-            mat.in_cols,
-            batch_size,
-            x_batch,
-            out_batch,
-        );
-    }
-    for t in 0..batch_size {
-        let x_t = &x_batch[t * mat.in_cols..(t + 1) * mat.in_cols];
-        let out_t = &mut out_batch[t * mat.out_rows..(t + 1) * mat.out_rows];
-        gpu.matvec_quant(
-            mat.qtype,
-            mat.range.start,
-            mat.out_rows,
-            mat.in_cols,
-            x_t,
-            out_t,
-        )?;
-    }
-    Ok(())
+    gpu.matvec_quant_multi_token(
+        mat.qtype,
+        mat.range.start,
+        mat.out_rows,
+        mat.in_cols,
+        batch_size,
+        x_batch,
+        out_batch,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3438,6 +3428,7 @@ pub struct NativeLfm3Engine {
     model_id: String,
     config: Lfm3Config,
     tokenizer: GgufTokenizer,
+    uses_latent_prefill: bool,
     cpu_isa: CpuIsa,
     token_embd: MatrixRef,
     output_weight: MatrixRef,
@@ -3614,21 +3605,22 @@ impl NativeLfm3Engine {
             bail!("lfm3 requested max_context must be > 0 (got 0)");
         }
         let mut config = Lfm3Config::from_gguf(&gguf, max_context)?;
-        if max_context > config.context_length_train {
-            if context_explicit {
-                bail!(
-                    "Explicitly configured context_length ({max_context}) exceeds model GGUF training context ({}) — pass `--ctx-size <= {}` or remove the explicit override",
-                    config.context_length_train,
-                    config.context_length_train,
+        if let Some(train) = config.context_length_train {
+            if max_context > train {
+                if context_explicit {
+                    bail!(
+                        "Explicitly configured context_length ({max_context}) exceeds model GGUF training context ({train}) — pass `--ctx-size <= {train}` or remove the explicit override",
+                    );
+                }
+                tracing::warn!(
+                    requested_context = max_context,
+                    effective_context = train,
+                    "Clamping unpinned context window to model GGUF training context"
                 );
             }
-            tracing::warn!(
-                requested_context = max_context,
-                effective_context = config.context_length_train,
-                "Clamping unpinned context window to model GGUF training context"
-            );
         }
         let tokenizer = gguf.load_tokenizer()?;
+        let uses_latent_prefill = tokenizer_has_lfm3_latent_registers(&tokenizer);
         let cpu_isa = detect_cpu_isa();
 
         let token_embd =
@@ -4033,6 +4025,7 @@ impl NativeLfm3Engine {
             model_id: resolved_model_id,
             config,
             tokenizer,
+            uses_latent_prefill,
             cpu_isa,
             token_embd,
             output_weight,
@@ -4063,6 +4056,12 @@ impl NativeLfm3Engine {
     /// Borrow embedded [`GgufTokenizer`].
     pub fn tokenizer(&self) -> &GgufTokenizer {
         &self.tokenizer
+    }
+
+    /// Whether the loaded GGUF tokenizer includes `<think>`, `</think>`, and all
+    /// 16 Looped-Latent register tokens (`<|latent_0|>`..`<|latent_15|>`).
+    pub fn uses_latent_prefill(&self) -> bool {
+        self.uses_latent_prefill
     }
 
     /// Runtime-detected CPU SIMD tier.
@@ -4735,11 +4734,22 @@ impl NativeLfm3Engine {
     /// `B = 1..=16` (CPU via [`matvec_batch_q8_0_with_acts`]) or `B = 1..=16`
     /// (Metal via `encode_matvec_multi_token`), keeping causal ShortConv
     /// recurrence and causal GQA attention strictly exact in token order.
+    #[cfg(test)]
     fn prefill_tokens(
         &mut self,
         tokens: &[u32],
         start_pos: usize,
         compute_last_logits: bool,
+    ) -> Result<()> {
+        self.prefill_tokens_cancellable(tokens, start_pos, compute_last_logits, None)
+    }
+
+    fn prefill_tokens_cancellable(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        compute_last_logits: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
         if tokens.is_empty() {
             return Ok(());
@@ -4751,6 +4761,12 @@ impl NativeLfm3Engine {
         };
         let mut offset = 0usize;
         while offset < tokens.len() {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(super::native_server::NativeInferenceError::Cancelled(
+                    "request cancelled during prompt prefill".to_string(),
+                )
+                .into());
+            }
             let batch = (tokens.len() - offset).min(chunk_size);
             let is_final_chunk = offset + batch == tokens.len();
             let compute_logits = compute_last_logits && is_final_chunk;
@@ -6627,7 +6643,35 @@ impl NativeLfm3Engine {
         seed: u64,
         reuse_prefix: bool,
         on_piece: &mut dyn FnMut(&str) -> bool,
+        logit_mask: Option<Lfm3LogitMask<'_>>,
+    ) -> Result<(NativeStreamResult, usize)> {
+        self.generate_streaming_inner_cancellable(
+            prompt,
+            max_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            reuse_prefix,
+            on_piece,
+            logit_mask,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_streaming_inner_cancellable(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        reuse_prefix: bool,
+        on_piece: &mut dyn FnMut(&str) -> bool,
         mut logit_mask: Option<Lfm3LogitMask<'_>>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(NativeStreamResult, usize)> {
         let (prompt_ids, new_token_cache) = if reuse_prefix {
             let prev = if !self.cached_prompt_tokens.is_empty()
@@ -6663,6 +6707,13 @@ impl NativeLfm3Engine {
         // Prefill uncached suffix using micro-batched multi-token prefill,
         // capturing lightweight turn-boundary checkpoints for future ShortConv/SWA reuse.
         let prefill_start = Instant::now();
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            self.reset_kv();
+            return Err(super::native_server::NativeInferenceError::Cancelled(
+                "request cancelled during prompt prefill".to_string(),
+            )
+            .into());
+        }
         if reuse_len < prompt_tokens {
             let sys_boundary = self
                 .find_system_prefix_boundary(
@@ -6673,9 +6724,12 @@ impl NativeLfm3Engine {
                 .filter(|&b| b > reuse_len && b < prompt_tokens);
 
             if let Some(sys_len) = sys_boundary {
-                if let Err(err) =
-                    self.prefill_tokens(&prompt_ids[reuse_len..sys_len], reuse_len, false)
-                {
+                if let Err(err) = self.prefill_tokens_cancellable(
+                    &prompt_ids[reuse_len..sys_len],
+                    reuse_len,
+                    false,
+                    cancel,
+                ) {
                     self.reset_kv();
                     return Err(err);
                 }
@@ -6685,7 +6739,9 @@ impl NativeLfm3Engine {
                 debug_assert_eq!(self.cached_prompt_tokens.len(), self.active_seq_len());
                 self.record_prefix_checkpoint();
 
-                if let Err(err) = self.prefill_tokens(&prompt_ids[sys_len..], sys_len, true) {
+                if let Err(err) =
+                    self.prefill_tokens_cancellable(&prompt_ids[sys_len..], sys_len, true, cancel)
+                {
                     self.reset_kv();
                     return Err(err);
                 }
@@ -6695,7 +6751,12 @@ impl NativeLfm3Engine {
                 debug_assert_eq!(self.cached_prompt_tokens.len(), self.active_seq_len());
                 self.record_prefix_checkpoint();
             } else {
-                if let Err(err) = self.prefill_tokens(&prompt_ids[reuse_len..], reuse_len, true) {
+                if let Err(err) = self.prefill_tokens_cancellable(
+                    &prompt_ids[reuse_len..],
+                    reuse_len,
+                    true,
+                    cancel,
+                ) {
                     self.reset_kv();
                     return Err(err);
                 }
@@ -6855,8 +6916,26 @@ impl NativeCausalModel for NativeLfm3Engine {
         self.config.max_context
     }
 
+    fn measured_max_context(&self) -> Option<usize> {
+        self.config
+            .context_length_train
+            .map(|_| self.config.max_context)
+    }
+
     fn kv_stats(&self) -> KvCacheStats {
         NativeLfm3Engine::kv_stats(self)
+    }
+
+    fn format_chat_prompt(
+        &self,
+        messages: &[NativeChatMessage],
+        tools: Option<&serde_json::Value>,
+    ) -> String {
+        if self.uses_latent_prefill {
+            format_lfm3_looped_latent_prompt(messages, tools)
+        } else {
+            format_chat_prompt_for_arch(self.architecture(), messages, tools)
+        }
     }
 
     fn supports_prefix_cache(&self) -> bool {
@@ -6917,6 +6996,71 @@ impl NativeCausalModel for NativeLfm3Engine {
     fn reset_kv(&mut self) {
         NativeLfm3Engine::reset_kv(self);
     }
+
+    fn supports_native_prefill_cancellation(&self) -> bool {
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_streaming_cancellable(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        reuse_prefix: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+        grammar_mask: Option<&mut super::native_server::FunctionGemmaCallGrammarMask>,
+        on_piece: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(NativeStreamResult, usize)> {
+        let mut wrapped_on_piece = |piece: &str| {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return false;
+            }
+            on_piece(piece)
+        };
+        if let Some(mask) = grammar_mask {
+            let res = {
+                let mut mask_fn = |logits: &mut [f32], prev: Option<u32>| {
+                    mask.apply_logits(logits, prev);
+                };
+                self.generate_streaming_inner_cancellable(
+                    prompt,
+                    max_tokens,
+                    temperature,
+                    top_k,
+                    top_p,
+                    seed,
+                    reuse_prefix,
+                    &mut wrapped_on_piece,
+                    Some(&mut mask_fn),
+                    Some(cancel),
+                )
+            };
+            if let Some(mask_err) = mask.mask_error() {
+                return Err(
+                    super::native_server::NativeInferenceError::GrammarMaskFailed(mask_err.clone())
+                        .into(),
+                );
+            }
+            res
+        } else {
+            self.generate_streaming_inner_cancellable(
+                prompt,
+                max_tokens,
+                temperature,
+                top_k,
+                top_p,
+                seed,
+                reuse_prefix,
+                &mut wrapped_on_piece,
+                None,
+                Some(cancel),
+            )
+        }
+    }
 }
 
 // ============================================================================
@@ -6933,19 +7077,7 @@ fn resolve_native_thread_count(cfg: &Lfm3Config) -> usize {
     if cfg.vocab_size < 1024 && cfg.n_embd < 128 {
         return 1;
     }
-    #[cfg(target_os = "android")]
-    {
-        super::k_quants::detect_mobile_pcore_threads(
-            super::hardware_probe::MobileThermalLevel::Nominal,
-        )
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            .clamp(1, 12)
-    }
+    super::k_quants::detect_physical_pcore_threads().clamp(1, 12)
 }
 
 /// Apply NeoX half-split RoPE (`GGML_ROPE_TYPE_NEOX`) in-place to one head
@@ -7202,6 +7334,15 @@ mod tests {
     /// - Layer 1: SWA GQA (`head_count_kv = 2`, `sliding_window = 4`)
     /// - Layer 2: Full GQA (`head_count_kv = 2`, partial RoPE via `rope_freqs.weight`)
     fn build_micro_lfm3_gguf(include_post_attn: bool, include_post_ffw: bool) -> GgufModelFile {
+        build_micro_lfm3_gguf_with_opts(include_post_attn, include_post_ffw, Some(128), false)
+    }
+
+    fn build_micro_lfm3_gguf_with_opts(
+        include_post_attn: bool,
+        include_post_ffw: bool,
+        context_length: Option<u32>,
+        include_latent_registers: bool,
+    ) -> GgufModelFile {
         let n_embd = 32usize;
         let n_ff = 64usize;
         let n_head = 4usize;
@@ -7225,16 +7366,26 @@ mod tests {
             tokens.push(tok.to_string());
             token_types.push(tt);
         }
+        if include_latent_registers {
+            for idx in 0..16 {
+                tokens.push(format!("<|latent_{idx}|>"));
+                token_types.push(TOKEN_TYPE_CONTROL);
+            }
+        }
         let vocab_size = tokens.len();
 
-        let kvs = vec![
+        let mut kvs = vec![
             ("general.architecture", TestKvVal::Str("lfm3".to_string())),
             (
                 "general.name",
                 TestKvVal::Str("micro-lfm3-test".to_string()),
             ),
             ("lfm3.block_count", TestKvVal::U32(3)),
-            ("lfm3.context_length", TestKvVal::U32(128)),
+        ];
+        if let Some(ctx) = context_length {
+            kvs.push(("lfm3.context_length", TestKvVal::U32(ctx)));
+        }
+        kvs.extend([
             ("lfm3.embedding_length", TestKvVal::U32(n_embd as u32)),
             ("lfm3.feed_forward_length", TestKvVal::U32(n_ff as u32)),
             ("lfm3.attention.head_count", TestKvVal::U32(n_head as u32)),
@@ -7274,7 +7425,7 @@ mod tests {
                 TestKvVal::U32(special_base + 3),
             ),
             ("tokenizer.ggml.add_bos_token", TestKvVal::Bool(false)),
-        ];
+        ]);
 
         let mut tensors = Vec::new();
         fn push_f32(tensors: &mut Vec<TestTensor>, name: String, dims: Vec<u64>, vals: &[f32]) {
@@ -9855,5 +10006,191 @@ mod tests {
                 "NativeLfm3Engine::from_gguf_with_kv must reject max_context == 0 (kv={kv:?})"
             );
         }
+    }
+
+    #[test]
+    fn micro_lfm3_looped_latent_detects_registers_and_formats_prompt() {
+        let stock_gguf = build_micro_lfm3_gguf(true, true);
+        let stock_engine = NativeLfm3Engine::from_gguf_with_kv(
+            stock_gguf,
+            32,
+            Some(KvPrecision::Q8_0),
+            "micro-lfm3".to_string(),
+        )
+        .expect("load stock micro-LFM3");
+        assert!(!stock_engine.uses_latent_prefill());
+        let stock_prompt =
+            stock_engine.format_chat_prompt(&[NativeChatMessage::new("user", "hi")], None);
+        assert!(stock_prompt.ends_with("<|im_start|>assistant\n"));
+
+        let looped_gguf = build_micro_lfm3_gguf_with_opts(true, true, None, true);
+        let looped_engine = NativeLfm3Engine::from_gguf_with_kv(
+            looped_gguf,
+            32,
+            Some(KvPrecision::Q8_0),
+            "micro-lfm3-looped".to_string(),
+        )
+        .expect("load looped-latent micro-LFM3");
+        assert!(looped_engine.uses_latent_prefill());
+
+        let tools = serde_json::json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "file_read",
+                    "description": "Read a file",
+                    "parameters": {"type": "object"},
+                    "defer_loading": false
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "deferred_tool",
+                    "description": "Should be excluded while defer_loading is true",
+                    "parameters": {"type": "object"},
+                    "defer_loading": true
+                }
+            }
+        ]);
+        let msgs = vec![
+            NativeChatMessage::new("system", "Be exact."),
+            NativeChatMessage::new("user", "Read Cargo.toml"),
+            NativeChatMessage::new("tool", "ok"),
+        ];
+        let looped_prompt = looped_engine.format_chat_prompt(&msgs, Some(&tools));
+        assert!(
+            looped_prompt.starts_with("<|startoftext|><|im_start|>system\nBe exact.\n\n<tools>\n")
+        );
+        assert!(looped_prompt.contains("\"name\":\"file_read\""));
+        assert!(!looped_prompt.contains("deferred_tool"));
+        assert!(!looped_prompt.contains("defer_loading"));
+        assert!(looped_prompt.contains("<|im_start|>tool\n<tool_response>\nok\n</tool_response>"));
+        assert!(looped_prompt.ends_with(
+            "<|im_start|>assistant\n<think><|latent_0|><|latent_1|><|latent_2|><|latent_3|><|latent_4|><|latent_5|><|latent_6|><|latent_7|><|latent_8|><|latent_9|><|latent_10|><|latent_11|><|latent_12|><|latent_13|><|latent_14|><|latent_15|></think>"
+        ));
+
+        let all_deferred = serde_json::json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "deferred_fn",
+                    "description": "Deferred on function",
+                    "parameters": {"type": "object"},
+                    "defer_loading": true
+                }
+            },
+            {
+                "type": "function",
+                "defer_loading": true,
+                "function": {
+                    "name": "deferred_top",
+                    "description": "Deferred on tool wrapper",
+                    "parameters": {"type": "object"}
+                }
+            }
+        ]);
+        let omitted_prompt = looped_engine.format_chat_prompt(&msgs[..2], Some(&all_deferred));
+        assert!(!omitted_prompt.contains("<tools>"));
+        assert!(!omitted_prompt.contains("deferred_fn"));
+        assert!(!omitted_prompt.contains("deferred_top"));
+        assert!(omitted_prompt.contains("<|im_start|>system\nBe exact.<|im_end|>\n"));
+    }
+
+    #[test]
+    fn lfm3_missing_or_zero_context_length_stays_unmeasured() {
+        for ctx in [None, Some(0)] {
+            let gguf = build_micro_lfm3_gguf_with_opts(true, true, ctx, false);
+            let cfg = Lfm3Config::from_gguf(&gguf, 64).expect("parse Lfm3Config");
+            assert_eq!(cfg.context_length_train, None);
+            assert_eq!(cfg.max_context, 64);
+
+            let engine = NativeLfm3Engine::from_gguf_with_kv_opts(
+                gguf,
+                64,
+                Some(KvPrecision::Q8_0),
+                "micro-lfm3-unmeasured".to_string(),
+                true,
+            )
+            .expect("explicit ctx allowed when GGUF context_length unmeasured");
+            assert_eq!(engine.config().context_length_train, None);
+            assert_eq!(engine.max_context(), 64);
+            assert_eq!(NativeCausalModel::measured_max_context(&engine), None);
+        }
+
+        let measured_gguf = build_micro_lfm3_gguf_with_opts(true, true, Some(128), false);
+        let measured_engine = NativeLfm3Engine::from_gguf_with_kv(
+            measured_gguf,
+            64,
+            Some(KvPrecision::Q8_0),
+            "micro-lfm3-measured".to_string(),
+        )
+        .expect("measured LFM3");
+        assert_eq!(measured_engine.config().context_length_train, Some(128));
+        assert_eq!(
+            NativeCausalModel::measured_max_context(&measured_engine),
+            Some(64)
+        );
+    }
+
+    #[test]
+    fn lfm3_supports_native_prefill_cancellation_and_resets_kv_on_mid_prefill_cancel() {
+        let gguf = build_micro_lfm3_gguf_with_opts(true, true, Some(256), false);
+        let mut engine = NativeLfm3Engine::from_gguf_with_kv(
+            gguf,
+            256,
+            Some(KvPrecision::Q8_0),
+            "micro-lfm3-cancel".to_string(),
+        )
+        .expect("build LFM3 test engine");
+
+        assert!(NativeCausalModel::supports_native_prefill_cancellation(
+            &engine
+        ));
+
+        // Seed KV cache first so we can verify mid-prefill cancellation calls reset_kv().
+        let mut noop = |_s: &str| true;
+        let _ = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "hello world",
+            1,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut noop,
+        )
+        .expect("seed prefix cache");
+        assert!(engine.cached_prefix_len() > 0);
+
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let long_prompt = "hello world ".repeat(12);
+        let err = NativeCausalModel::generate_streaming_cancellable(
+            &mut engine,
+            &long_prompt,
+            4,
+            0.0,
+            1,
+            1.0,
+            42,
+            true,
+            &cancel,
+            None,
+            &mut noop,
+        )
+        .expect_err("cancelled prefill must abort");
+        assert!(
+            matches!(
+                err.downcast_ref::<super::super::native_server::NativeInferenceError>(),
+                Some(super::super::native_server::NativeInferenceError::Cancelled(msg))
+                    if msg == "request cancelled during prompt prefill"
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            engine.cached_prefix_len(),
+            0,
+            "prefill cancellation must reset KV cache cleanly"
+        );
     }
 }

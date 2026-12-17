@@ -79,6 +79,13 @@ jobs:
         if: matrix.features == 'extras'
         run: cargo test --features extras --verbose -- --skip redteam_corpus_respects_gate_expectations
 
+      - name: Explicit macOS Metal probe & engine check
+        if: runner.os == 'macOS' && matrix.features == 'default'
+        run: |
+          cargo test --lib engine::gpu_metal::
+          cargo run --bin selfware -- engine probe --json
+          SELFWARE_BENCH_GGUF=synthetic cargo bench --bench native_engine -- --test
+
   # Moved out of the test matrix so it runs in parallel with the test passes
   # (7m ubuntu / 10m macos cold on 686810b2).
   build-release:
@@ -115,9 +122,13 @@ jobs:
         run: cargo build --release --verbose
 
   windows-smoke:
-    name: Windows smoke (input, boot, binary)
-    runs-on: windows-2022
-    timeout-minutes: 25
+    name: Windows smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-11-arm]
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -128,10 +139,10 @@ jobs:
       - name: Cache build
         uses: Swatinem/rust-cache@v2
         with:
-          key: windows-smoke
+          key: windows-smoke-${{ matrix.os }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Run Windows input, boot, engine, and safety unit tests
+      - name: Run Windows input, boot, engine, config, and safety unit tests
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -144,6 +155,10 @@ jobs:
           Assert-ExitZero "cargo test --lib boot::"
           cargo test --lib engine::
           Assert-ExitZero "cargo test --lib engine::"
+          cargo test --lib config::unpack::tests
+          Assert-ExitZero "cargo test --lib config::unpack::tests"
+          cargo test --lib config::auto_config::tests
+          Assert-ExitZero "cargo test --lib config::auto_config::tests"
           cargo test --lib config::model_profiles::
           Assert-ExitZero "cargo test --lib config::model_profiles::"
           cargo test --lib tool_parser::
@@ -158,6 +173,17 @@ jobs:
           Assert-ExitZero "cargo test --lib ui::spinner::"
           cargo test --lib ui::tui::
           Assert-ExitZero "cargo test --lib ui::tui::"
+
+      - name: Run synthetic native_engine bench smoke (Windows)
+        shell: pwsh
+        env:
+          SELFWARE_BENCH_GGUF: synthetic
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo bench --bench native_engine -- --test
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo bench --bench native_engine -- --test failed with exit code $LASTEXITCODE"
+          }
 
       - name: Build and smoke-test Windows binary
         shell: pwsh
@@ -188,6 +214,223 @@ jobs:
           Assert-ExitZero "selfware.exe models list --json"
           .\target\debug\selfware.exe models fit --json | Out-Null
           Assert-ExitZero "selfware.exe models fit --json"
+
+  windows-installer:
+    name: Windows PowerShell installer (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Functional offline archive install + checksum and cosign refusal tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $workRoot = Join-Path $env:RUNNER_TEMP ("sw-ps1-ci-" + [System.Guid]::NewGuid().ToString("N"))
+          $pkgDir = Join-Path $workRoot "pkg"
+          New-Item -ItemType Directory -Force -Path (Join-Path $pkgDir "bin") | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $pkgDir "models") | Out-Null
+
+          $swSrc = Join-Path $workRoot "stub_selfware.rs"
+          Set-Content -Path $swSrc -Value 'fn main() { println!("selfware 0.9.20-win-test"); }' -Encoding UTF8
+          & rustc -O $swSrc -o (Join-Path $pkgDir "selfware.exe")
+          if ($LASTEXITCODE -ne 0) { throw "rustc stub selfware.exe failed" }
+
+          $llamaSrc = Join-Path $workRoot "stub_llama.rs"
+          Set-Content -Path $llamaSrc -Value 'fn main() { println!("llama-server b12859"); }' -Encoding UTF8
+          & rustc -O $llamaSrc -o (Join-Path $pkgDir "bin\llama-server.exe")
+          if ($LASTEXITCODE -ne 0) { throw "rustc stub llama-server.exe failed" }
+
+          Set-Content -Path (Join-Path $pkgDir "vcruntime140.dll") -Value "MZ-VCRUNTIME" -Encoding ASCII
+          Set-Content -Path (Join-Path $pkgDir "vcruntime140_1.dll") -Value "MZ-VCRUNTIME1" -Encoding ASCII
+          Set-Content -Path (Join-Path $pkgDir "msvcp140.dll") -Value "MZ-MSVCP" -Encoding ASCII
+          Set-Content -Path (Join-Path $pkgDir "models\functiongemma-270m-it-UD-Q6_K_XL.gguf") -Value "GGUF-TEST-WEIGHTS" -Encoding ASCII
+
+          $serveDir = Join-Path $workRoot "serve"
+          New-Item -ItemType Directory -Force -Path $serveDir | Out-Null
+          $zipPath = Join-Path $serveDir "selfware-windows-x86_64.zip"
+          Compress-Archive -Path "$pkgDir\*" -DestinationPath $zipPath -Force
+          $goodSha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path (Join-Path $serveDir "SHA256SUMS") -Value "$goodSha  selfware-windows-x86_64.zip" -Encoding UTF8
+          Set-Content -Path "$zipPath.sig" -Value "MOCK-COSIGN-SIG:$goodSha" -Encoding UTF8
+          $pemText = @(
+            "-----BEGIN CERTIFICATE-----"
+            "ISSUER=https://token.actions.githubusercontent.com"
+            "IDENTITY=https://github.com/architehc/selfware/.github/workflows/release.yml@refs/tags/v0.9.20"
+            "-----END CERTIFICATE-----"
+          ) -join "`n"
+          Set-Content -Path "$zipPath.pem" -Value $pemText -Encoding UTF8
+
+          # 1. Functional offline -FromArchive install with verified SHA-256
+          $offlineDir = Join-Path $workRoot "install-offline"
+          & .\scripts\install.ps1 -FromArchive $zipPath -Sha256 $goodSha -InstallDir $offlineDir -NoModifyPath
+          if (-not (Test-Path -LiteralPath (Join-Path $offlineDir "selfware.exe") -PathType Leaf)) {
+            throw "Offline install missing selfware.exe"
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $offlineDir "bin\llama-server.exe") -PathType Leaf)) {
+            throw "Offline install missing bin\llama-server.exe"
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $offlineDir "models\functiongemma-270m-it-UD-Q6_K_XL.gguf") -PathType Leaf)) {
+            throw "Offline install missing bundled GGUF model"
+          }
+          $verOut = & (Join-Path $offlineDir "selfware.exe") --version
+          if ($LASTEXITCODE -ne 0 -or ($verOut -notmatch "selfware")) {
+            throw "Installed selfware.exe --version failed: $verOut"
+          }
+
+          # 2. Offline SHA-256 mismatch MUST fail closed
+          $badShaDir = Join-Path $workRoot "install-badsha"
+          $failedAsExpected = $false
+          try {
+            & .\scripts\install.ps1 -FromArchive $zipPath -Sha256 ("0" * 64) -InstallDir $badShaDir -NoModifyPath
+          } catch {
+            if ($_.Exception.Message -match "SHA-256 checksum mismatch") {
+              $failedAsExpected = $true
+            } else {
+              throw
+            }
+          }
+          if (-not $failedAsExpected -or (Test-Path -LiteralPath (Join-Path $badShaDir "selfware.exe"))) {
+            throw "Expected -FromArchive with wrong -Sha256 to fail closed"
+          }
+
+          # 3. Remote HTTP download: missing cosign without -Sha256 refusal, bad-sig refusal, and valid cosign pass
+          $portFile = Join-Path $workRoot "http-port.txt"
+          $pyServer = Join-Path $workRoot "serve_release.py"
+          $pyCode = @(
+            "import functools, http.server, sys"
+            "handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=sys.argv[1])"
+            "srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)"
+            "open(sys.argv[2], 'w', encoding='utf-8').write(str(srv.server_port))"
+            "srv.serve_forever()"
+          ) -join "`n"
+          Set-Content -Path $pyServer -Value $pyCode -Encoding UTF8
+          $srvProc = Start-Process -FilePath "python" -ArgumentList @($pyServer, $serveDir, $portFile) -PassThru -WindowStyle Hidden
+          try {
+            for ($i = 0; $i -lt 50; $i++) {
+              if (Test-Path -LiteralPath $portFile) { break }
+              Start-Sleep -Milliseconds 100
+            }
+            $port = (Get-Content -Raw -Path $portFile).Trim()
+            $baseUrl = "http://127.0.0.1:$port"
+
+            # 3a. Missing cosign without -Sha256 MUST fail closed
+            $noCosignDir = Join-Path $workRoot "install-nocosign"
+            $env:SELFWARE_COSIGN_BIN = "cosign-missing-test-bin"
+            $refusedMissingCosign = $false
+            try {
+              & .\scripts\install.ps1 -BaseUrl $baseUrl -InstallDir $noCosignDir -NoModifyPath
+            } catch {
+              if ($_.Exception.Message -match "is not installed and no explicit -Sha256") {
+                $refusedMissingCosign = $true
+              } else {
+                throw
+              }
+            }
+            if (-not $refusedMissingCosign -or (Test-Path -LiteralPath (Join-Path $noCosignDir "selfware.exe"))) {
+              throw "Expected missing cosign without -Sha256 to fail closed"
+            }
+
+            # 3b. Bad cosign signature MUST fail closed
+            $badCosignCmd = Join-Path $workRoot "cosign-fail.cmd"
+            Set-Content -Path $badCosignCmd -Value "@echo off`r`necho invalid signature 1>&2`r`nexit /b 1`r`n" -Encoding ASCII
+            $env:SELFWARE_COSIGN_BIN = $badCosignCmd
+            $badSigDir = Join-Path $workRoot "install-badsig"
+            $refusedBadSig = $false
+            try {
+              & .\scripts\install.ps1 -BaseUrl $baseUrl -InstallDir $badSigDir -NoModifyPath
+            } catch {
+              if ($_.Exception.Message -match "Cosign cryptographic signature verification failed") {
+                $refusedBadSig = $true
+              } else {
+                throw
+              }
+            }
+            if (-not $refusedBadSig -or (Test-Path -LiteralPath (Join-Path $badSigDir "selfware.exe"))) {
+              throw "Expected bad cosign signature to fail closed"
+            }
+
+            # 3c. Valid mock cosign verification succeeds
+            $okCosignPy = Join-Path $workRoot "mock_cosign.py"
+            $okCosignCmd = Join-Path $workRoot "cosign-ok.cmd"
+            $cosignVerifier = @(
+              "import hashlib, re, sys"
+              "from pathlib import Path"
+              "args = sys.argv[1:]"
+              "assert args[0] == 'verify-blob', args"
+              "sig = Path(args[args.index('--signature') + 1]).read_text(encoding='utf-8').strip()"
+              "pem = Path(args[args.index('--certificate') + 1]).read_text(encoding='utf-8')"
+              "issuer = args[args.index('--certificate-oidc-issuer') + 1]"
+              "id_re = args[args.index('--certificate-identity-regexp') + 1]"
+              "blob = Path(args[-1]).read_bytes()"
+              "assert '-----BEGIN CERTIFICATE-----' in pem"
+              "assert f'ISSUER={issuer}' in pem"
+              "m = re.search(r'^IDENTITY=(.+)$', pem, re.M)"
+              "assert m and re.search(id_re, m.group(1)), (id_re, pem)"
+              "assert sig == 'MOCK-COSIGN-SIG:' + hashlib.sha256(blob).hexdigest()"
+              "print('Verified OK')"
+            ) -join "`n"
+            Set-Content -Path $okCosignPy -Value $cosignVerifier -Encoding UTF8
+            Set-Content -Path $okCosignCmd -Value "@echo off`r`npython `"$okCosignPy`" %*`r`nexit /b %ERRORLEVEL%`r`n" -Encoding ASCII
+            $env:SELFWARE_COSIGN_BIN = $okCosignCmd
+            $remoteOkDir = Join-Path $workRoot "install-remote-ok"
+            & .\scripts\install.ps1 -BaseUrl $baseUrl -InstallDir $remoteOkDir -NoModifyPath
+            if (-not (Test-Path -LiteralPath (Join-Path $remoteOkDir "selfware.exe") -PathType Leaf)) {
+              throw "Remote cosign-verified install missing selfware.exe"
+            }
+          } finally {
+            Remove-Item Env:SELFWARE_COSIGN_BIN -ErrorAction SilentlyContinue
+            if ($srvProc -and (-not $srvProc.HasExited)) {
+              Stop-Process -Id $srvProc.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          python -B -m unittest discover -s scripts/tests -p test_day0_installers.py -v
+          if ($LASTEXITCODE -ne 0) { throw "test_day0_installers.py failed on Windows" }
+
+  linux-arm64:
+    name: Linux ARM64 engine & CLI checks
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-arm64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run ARM64 engine & config unit tests
+        run: |
+          cargo test --lib engine::kv_cache::
+          cargo test --lib engine::quant_kernels::
+          cargo test --lib engine::k_quants::
+          cargo test --lib engine::iq_lowbit::
+          cargo test --lib engine::hardware_probe::
+          cargo test --lib engine::gpu_vulkan::
+          cargo test --lib engine::compute_backend::
+          cargo test --lib engine::native_gemma3::
+          cargo test --lib engine::native_lfm3::
+          cargo test --lib engine::native_server::
+          cargo test --lib config::unpack::tests
+          cargo test --lib config::auto_config::tests
+
+      - name: Smoke-test Linux ARM64 binary & synthetic bench
+        env:
+          SELFWARE_BENCH_GGUF: synthetic
+        run: |
+          cargo build --bin selfware
+          ./target/debug/selfware engine probe --json
+          cargo bench --bench native_engine -- --test
 
   # Red-team corpus gate (tests/redteam_gate_test.rs, ~250k-line corpus).
   # It used to run inside every `cargo test` pass (7 times per CI run, 4-8m
@@ -243,8 +486,18 @@ jobs:
       - name: Test release and evaluation integrity
         run: |
           python3 -m unittest discover -s scripts/tests -v
+          bash -n scripts/install.sh
+          bash -n scripts/check_ci_parity.sh
+          bash -n scripts/container_runtime.sh
           bash -n scripts/redteam_wave_pipeline.sh
           bash -n benchmarks/harbor/harness-search.sh
+          bash -n tests/run_docker_validation.sh
+          bash -n tests/run_docker_os_matrix.sh
+          bash -n deploy/contained/run-contained.sh
+          bash -n deploy/contained/test-containment.sh
+          bash -n scripts/sealed_dev_sandbox.sh
+          bash -n scripts/release_device_validation.sh
+          bash -n scripts/mobile_simulator_validation.sh
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
@@ -305,6 +558,95 @@ jobs:
       - name: Test (no default features)
         run: cargo test --no-default-features -- --skip redteam_corpus_respects_gate_expectations
 
+  zed-extension:
+    name: Zed extension (unit tests + wasm32-wasip1)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-wasip1
+
+      - name: Test and build Zed WASM extension
+        run: |
+          cargo fmt --manifest-path zed-extension/Cargo.toml -- --check
+          cargo clippy --manifest-path zed-extension/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path zed-extension/Cargo.toml
+          rustup target add wasm32-wasip1
+          cargo build --manifest-path zed-extension/Cargo.toml --target wasm32-wasip1
+
+  offline-e2e:
+    name: Offline E2E, R1-R4 acceptance & editor graph journey
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: offline-e2e
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build selfware binary and run integration_offline
+        run: |
+          cargo build --bin selfware
+          cargo test --test integration_offline
+
+      - name: Run opaque-box E2E and R1-R4 offline E2E acceptance suites
+        env:
+          SELFWARE_BIN: ${{ github.workspace }}/target/debug/selfware
+        run: |
+          python3 -B tests/e2e_suite/run_e2e.py
+          python3 -B tests/e2e_suite/run_r1_r4_e2e.py --self-test
+          python3 -B tests/e2e_suite/run_r1_r4_e2e.py
+
+      - name: Verify editor graph-export CLI journey (Zed /selfware-graph flags)
+        run: |
+          set -euo pipefail
+          graph_ws="$(mktemp -d)"
+          trap 'rm -rf "$graph_ws"' EXIT
+          mkdir -p "$graph_ws/src"
+          cat > "$graph_ws/src/lib.rs" <<'EOF'
+          mod helper;
+          pub fn compute_total(x: i32) -> i32 {
+              helper::double_val(x)
+          }
+          EOF
+          cat > "$graph_ws/src/helper.rs" <<'EOF'
+          pub fn double_val(v: i32) -> i32 {
+              v * 2
+          }
+          EOF
+          out_mermaid="$(RUST_LOG=error NO_COLOR=1 ./target/debug/selfware --quiet --no-color --ascii graph "$graph_ws" --format mermaid --max-nodes 40)"
+          printf '%s\n' "$out_mermaid" | grep -Fq "Workspace Graph:"
+          printf '%s\n' "$out_mermaid" | grep -Fq '```mermaid'
+          out_focus="$(RUST_LOG=error NO_COLOR=1 ./target/debug/selfware --quiet --no-color --ascii graph "$graph_ws" --format mermaid --max-nodes 40 --focus double_val)"
+          printf '%s\n' "$out_focus" | grep -Fq "Focus: double_val"
+          if printf '%s\n' "$out_focus" | grep -Fq "(no matching nodes found)"; then
+            echo "Expected --focus double_val to match helper::double_val" >&2
+            exit 1
+          fi
+          out_json="$(RUST_LOG=error NO_COLOR=1 ./target/debug/selfware --quiet --no-color --ascii graph "$graph_ws" --format json --max-nodes 40)"
+          printf '%s\n' "$out_json" | grep -Fq '```json'
+          out_raw_json="$(RUST_LOG=error NO_COLOR=1 ./target/debug/selfware --quiet --no-color --ascii graph "$graph_ws" --output-format json --max-nodes 40)"
+          printf '%s\n' "$out_raw_json" | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["schema_version"] == 2 and isinstance(d["nodes"], list) and isinstance(d["edges"], list)'
+
   docker-validation:
     name: Docker source-build validation
     runs-on: ubuntu-24.04
@@ -316,7 +658,163 @@ jobs:
       # Builds from the same filtered context users receive, then exercises the
       # installed binary, project scaffolds and real config-loading path.
       - name: Build and run validation image
+        env:
+          SELFWARE_CONTAINER_RUNTIME: auto
         run: tests/run_docker_validation.sh
+
+      - name: Build and verify production Docker image (selfware --version & doctor)
+        run: |
+          set -euo pipefail
+          short_sha="$(git rev-parse --short=12 HEAD)"
+          docker build -f Dockerfile -t selfware-production:ci \
+            --build-arg "SELFWARE_GIT_SHA=${short_sha}" .
+
+          ver_out="$(docker run --rm selfware-production:ci --version)"
+          echo "Production image --version: ${ver_out}"
+          printf '%s\n' "$ver_out" | grep -Fq "selfware "
+          printf '%s\n' "$ver_out" | grep -Fq "+g${short_sha}"
+
+          # 1. Bare production runtime image doctor check (linkage + config checks execute cleanly)
+          set +e
+          bare_doc="$(docker run --rm selfware-production:ci --no-color --ascii doctor 2>&1)"
+          bare_rc=$?
+          set -e
+          if [ "$bare_rc" -ge 126 ]; then
+            echo "Production image selfware doctor crashed (rc=${bare_rc}):" >&2
+            printf '%s\n' "$bare_doc" >&2
+            exit 1
+          fi
+          printf '%s\n' "$bare_doc" | grep -Fq "Selfware Doctor"
+          printf '%s\n' "$bare_doc" | grep -Fq "[PASS] config file"
+          printf '%s\n' "$bare_doc" | grep -Fq "[PASS] endpoint URL"
+
+          # 2. Full exit-0 selfware doctor verification against a hermetic local mock OpenAI server
+          doc_tmp="$(mktemp -d)"
+          mock_pid=""
+          cleanup_prod_doc() {
+            if [ -n "$mock_pid" ]; then
+              kill "$mock_pid" 2>/dev/null || true
+              wait "$mock_pid" 2>/dev/null || true
+            fi
+            rm -rf "$doc_tmp" 2>/dev/null || true
+            docker image rm -f selfware-production:ci >/dev/null 2>&1 || true
+          }
+          trap cleanup_prod_doc EXIT
+
+          mkdir -p "$doc_tmp/shims"
+          printf '#!/bin/sh\necho "rustc 1.95.0 (prod-doctor-shim)"\n' > "$doc_tmp/shims/rustc"
+          printf '#!/bin/sh\necho "cargo 1.95.0 (prod-doctor-shim)"\n' > "$doc_tmp/shims/cargo"
+          printf '#!/bin/sh\necho "git version 2.43.0"\n' > "$doc_tmp/shims/git"
+          chmod 0755 "$doc_tmp/shims/rustc" "$doc_tmp/shims/cargo" "$doc_tmp/shims/git"
+          chmod 0755 "$doc_tmp" "$doc_tmp/shims"
+
+          cat > "$doc_tmp/mock_llm.py" <<'PY'
+          import json, sys
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+          MODEL = "prod-image-doctor-model"
+
+          class H(BaseHTTPRequestHandler):
+              protocol_version = "HTTP/1.1"
+              def log_message(self, fmt, *args):
+                  return
+              def _send(self, body, ctype="application/json"):
+                  raw = body.encode("utf-8")
+                  self.send_response(200)
+                  self.send_header("Content-Type", ctype)
+                  self.send_header("Content-Length", str(len(raw)))
+                  self.end_headers()
+                  self.wfile.write(raw)
+              def do_GET(self):
+                  if self.path == "/v1/models":
+                      self._send(json.dumps({"object": "list", "data": [{"id": MODEL, "object": "model", "max_model_len": 32768}]}))
+                  else:
+                      self.send_error(404)
+              def do_POST(self):
+                  if self.path != "/v1/chat/completions":
+                      self.send_error(404)
+                      return
+                  n = int(self.headers.get("Content-Length", "0"))
+                  req = json.loads(self.rfile.read(n) or b"{}")
+                  has_tools = bool(req.get("tools"))
+                  if req.get("stream"):
+                      delta = {"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {"name": "calculator", "arguments": "{\"expression\":\"2+2\"}"}}]} if has_tools else {"content": "ok"}
+                      self._send("data: " + json.dumps({"choices": [{"delta": delta, "finish_reason": None}]}) + "\n\ndata: [DONE]\n\n", "text/event-stream")
+                      return
+                  msg = {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "calculator", "arguments": "{\"expression\":\"2+2\"}"}}]} if has_tools else {"role": "assistant", "content": "ok"}
+                  self._send(json.dumps({"choices": [{"message": msg, "finish_reason": "stop"}], "usage": {"completion_tokens": 1}}))
+
+          srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+          open(sys.argv[1], "w", encoding="utf-8").write(str(srv.server_port))
+          srv.serve_forever()
+          PY
+
+          python3 "$doc_tmp/mock_llm.py" "$doc_tmp/port" &
+          mock_pid=$!
+          for _ in $(seq 1 50); do
+            if [ -s "$doc_tmp/port" ]; then break; fi
+            sleep 0.1
+          done
+          mock_port="$(cat "$doc_tmp/port")"
+          cat > "$doc_tmp/selfware.toml" <<EOF
+          endpoint = "http://127.0.0.1:${mock_port}/v1"
+          model = "prod-image-doctor-model"
+          max_tokens = 2048
+          context_length = 32768
+          EOF
+          chmod 0644 "$doc_tmp/selfware.toml"
+
+          full_doc="$(docker run --rm --network host \
+            -v "${doc_tmp}:/tmp/doctor-ci:ro" \
+            -e "PATH=/tmp/doctor-ci/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            selfware-production:ci \
+            --no-color --ascii --config /tmp/doctor-ci/selfware.toml doctor 2>&1)"
+          printf '%s\n' "$full_doc"
+          printf '%s\n' "$full_doc" | grep -Fq "[PASS] endpoint reachable"
+          printf '%s\n' "$full_doc" | grep -Fq "[PASS] configured model available"
+
+  docker-os-matrix:
+    name: Container 4-OS matrix (${{ matrix.runtime }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runtime: docker
+            os_flags: "--os debian-12 --os ubuntu-24.04 --os fedora-41 --os alpine-3.21"
+          - runtime: podman
+            os_flags: "--os ubuntu-24.04 --os alpine-3.21"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+
+      - name: Install Podman (podman leg)
+        if: matrix.runtime == 'podman'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y podman
+          podman info
+
+      - name: Run multi-OS container CLI, MCP & PTY matrix
+        env:
+          SELFWARE_CONTAINER_RUNTIME: ${{ matrix.runtime }}
+        run: |
+          mkdir -p "${{ runner.temp }}/os-matrix-receipts"
+          tests/run_docker_os_matrix.sh \
+            ${{ matrix.os_flags }} \
+            --receipt-dir "${{ runner.temp }}/os-matrix-receipts"
+
+      - name: Upload OS matrix receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: os-matrix-receipts-${{ matrix.runtime }}
+          path: ${{ runner.temp }}/os-matrix-receipts/*.json
+          if-no-files-found: ignore
 
   # NOTE: a Linux-based aarch64-apple-darwin cross-check is not viable:
   # ring's build script compiles C even under `cargo check`, which needs an
@@ -395,6 +893,11 @@ jobs:
 
       - name: Compile benchmarks
         run: cargo bench --features extras --no-run
+
+      - name: Smoke-run synthetic native_engine benchmark
+        env:
+          SELFWARE_BENCH_GGUF: synthetic
+        run: cargo bench --features extras --bench native_engine -- --test
 
   # Which paths a push/PR touched, so the Lean job runs only when the formal
   # models, the Rust lifecycle they pin, or the checker itself changed. A

@@ -29,6 +29,13 @@ fn main() -> ExitCode {
     // stdout/stderr should end the process; the hook below makes that a quiet
     // exit 141 instead of a panic.
     selfware::output::install_closed_pipe_exit_hook();
+    // Pre-latch process-wide `--offline` zero-egress enforcement before spawning
+    // any background threads, telemetry exporters, or runtime sockets.
+    if raw_args_request_offline(std::env::args_os().skip(1))
+        || selfware::boot::offline_fallback::is_process_offline_mode()
+    {
+        selfware::boot::offline_fallback::set_process_offline_mode(true);
+    }
     std::thread::Builder::new()
         .name("main".into())
         .stack_size(MAIN_STACK_SIZE)
@@ -36,6 +43,23 @@ fn main() -> ExitCode {
         .expect("failed to spawn main thread")
         .join()
         .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+}
+
+fn raw_args_request_offline<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    for arg in args {
+        let os = arg.as_ref();
+        if os == "--" {
+            break;
+        }
+        if os == "--offline" {
+            return true;
+        }
+    }
+    false
 }
 
 #[tokio::main]

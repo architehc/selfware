@@ -231,8 +231,8 @@ async fn run_experiment(run_id: &str) -> Result<Value> {
         "requires a disposable Linux container"
     );
     ensure!(
-        Path::new("/.dockerenv").exists(),
-        "Docker container marker absent"
+        Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists(),
+        "Container runtime marker absent (expected /.dockerenv or /run/.containerenv)"
     );
     ensure!(
         std::env::current_dir()? == Path::new("/work"),
@@ -428,7 +428,7 @@ async fn run_experiment(run_id: &str) -> Result<Value> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "fixed boundary-lab experiment; requires a disposable constrained Linux Docker container"]
+#[ignore = "fixed boundary-lab experiment; requires a disposable constrained Linux Docker/Podman container"]
 async fn boundary_runtime_receipt() {
     let run_id = std::env::var("SELFWARE_BOUNDARY_RUN_ID").unwrap_or_default();
     let receipt = match run_experiment(&run_id).await {

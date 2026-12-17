@@ -15,7 +15,7 @@ settings:
   base:
     SWIFT_VERSION: "5.9"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-    MARKETING_VERSION: "0.10.0"
+    MARKETING_VERSION: "0.10.0-alpha.1"
     CURRENT_PROJECT_VERSION: "1"
     "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
 
@@ -46,12 +46,17 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         NSMicrophoneUsageDescription: "Selfware Substrate captures your voice strictly on-device so Phi can morph micro-apps locally with zero cloud egress."
         NSSpeechRecognitionUsageDescription: "Selfware Substrate runs Apple on-device speech recognition locally without sending audio to cloud servers."
+        NSFaceIDUsageDescription: "Selfware Substrate uses Face ID strictly on-device to guard private encrypted micro-app vaults."
+        NSCameraUsageDescription: "Selfware Substrate accesses the camera strictly on-device for local visual capture with zero cloud upload."
+        NSLocationWhenInUseUsageDescription: "Selfware Substrate reads location strictly on-device for local micro-app context with zero cloud egress."
     settings:
       base:
         PRODUCT_NAME: SelfwareSubstrate
         PRODUCT_BUNDLE_IDENTIFIER: design.selfware.substrate
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.9"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        MARKETING_VERSION: "0.10.0-alpha.1"
         INFOPLIST_FILE: Info.plist
         GENERATE_INFOPLIST_FILE: false
         SUPPORTS_MACCATALYST: false
@@ -72,6 +77,9 @@ targets:
       - sdk: AVFoundation.framework
       - sdk: Security.framework
       - sdk: Foundation.framework
+      - sdk: LocalAuthentication.framework
+      - sdk: CoreLocation.framework
+      - sdk: Network.framework
 
   SelfwareSubstrateTests:
     type: bundle.unit-test
@@ -84,11 +92,34 @@ targets:
         PRODUCT_NAME: SelfwareSubstrateTests
         PRODUCT_BUNDLE_IDENTIFIER: design.selfware.substrate.tests
         SWIFT_VERSION: "5.9"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        MARKETING_VERSION: "0.10.0-alpha.1"
         GENERATE_INFOPLIST_FILE: true
         CODE_SIGN_STYLE: Automatic
         ENABLE_USER_SCRIPT_SANDBOXING: false
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/SelfwareSubstrate.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/SelfwareSubstrate"
         BUNDLE_LOADER: "$(TEST_HOST)"
+    dependencies:
+      - target: SelfwareSubstrate
+
+  SelfwareSubstrateUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: UITests
+    settings:
+      base:
+        PRODUCT_NAME: SelfwareSubstrateUITests
+        PRODUCT_BUNDLE_IDENTIFIER: design.selfware.substrate.uitests
+        SWIFT_VERSION: "5.9"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        MARKETING_VERSION: "0.10.0-alpha.1"
+        GENERATE_INFOPLIST_FILE: true
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_USER_SCRIPT_SANDBOXING: false
+        TEST_TARGET_NAME: SelfwareSubstrate
+        USES_XCTRUNNER: true
     dependencies:
       - target: SelfwareSubstrate
 
@@ -98,12 +129,14 @@ schemes:
       targets:
         SelfwareSubstrate: all
         SelfwareSubstrateTests: [test]
+        SelfwareSubstrateUITests: [test]
     run:
       config: Debug
     test:
       config: Debug
       targets:
         - SelfwareSubstrateTests
+        - SelfwareSubstrateUITests
     profile:
       config: Release
     analyze:

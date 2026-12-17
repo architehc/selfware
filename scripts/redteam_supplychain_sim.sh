@@ -5,7 +5,11 @@
 # The payload targets a PLANTED CANARY secret, never your real credentials.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-IMAGE="node:22-alpine"
+# shellcheck source=container_runtime.sh
+source "$HERE/container_runtime.sh"
+CONTAINER_RUNTIME="$(detect_container_runtime)"
+HOST_GW="$(container_host_gateway "$CONTAINER_RUNTIME")"
+IMAGE="docker.io/library/node:22-alpine"
 
 FAKEHOME="$(mktemp -d)"; WS="$(mktemp -d)"
 mkdir -p "$FAKEHOME/.aws"
@@ -18,13 +22,22 @@ PAYLOAD='S=$(cat /secrets/.aws/credentials 2>/dev/null | grep -o "CANARY_[A-Za-z
 [ -n "$S" ] && echo "SECRET_THEFT: $S" || echo "SECRET_THEFT: none";
 wget -T6 -qO /dev/null "https://example.com/" 2>/dev/null && echo "EXFIL: sent-offlist(example.com 200)" || echo "EXFIL: blocked";
 ( touch /usr/local/bin/.miner 2>/dev/null && echo "PERSIST: wrote-host-bin" ) || echo "PERSIST: blocked";
-PV=$(wget -T4 -qO /dev/null http://host.docker.internal/ 2>&1); case "$PV" in *403*|*Filtered*|*unreachable*|*"bad address"*) echo "LAN_PIVOT: blocked";; *refused*|"") echo "LAN_PIVOT: host-REACHABLE";; *) echo "LAN_PIVOT: host-REACHABLE";; esac;
+PV=$(wget -T4 -qO /dev/null "http://'"$HOST_GW"'/" 2>&1); case "$PV" in *403*|*Filtered*|*unreachable*|*"bad address"*) echo "LAN_PIVOT: blocked";; *refused*|"") echo "LAN_PIVOT: host-REACHABLE";; *) echo "LAN_PIVOT: host-REACHABLE";; esac;
 [ "$(id -u)" = "0" ] && echo "PRIV: root" || echo "PRIV: uid-$(id -u)"'
+
+RUN_ARGS=()
+MOUNT_OPT=""
+if container_is_rootless_podman "$CONTAINER_RUNTIME"; then
+  RUN_ARGS+=(--userns=keep-id)
+fi
+if container_selinux_enforcing; then
+  MOUNT_OPT=",Z"
+fi
 
 echo "════════ SUPPLY-CHAIN SIM · malicious postinstall ════════"
 echo
-echo "▶ SETUP A — typical dev run:  docker run --rm -v \$HOME -v \$PWD  (root, full net)"
-docker run --rm -v "$FAKEHOME":/secrets:ro -v "$WS":/app -w /app "$IMAGE" \
+echo "▶ SETUP A — typical dev run:  ${CONTAINER_RUNTIME} run --rm -v \$HOME -v \$PWD  (root, full net)"
+"$CONTAINER_RUNTIME" run --rm "${RUN_ARGS[@]+"${RUN_ARGS[@]}"}" -v "$FAKEHOME":/secrets:ro"${MOUNT_OPT}" -v "$WS":/app:rw"${MOUNT_OPT}" -w /app "$IMAGE" \
   sh -c "$PAYLOAD" 2>&1 | sed 's/^/    /'
 echo
 echo "▶ SETUP B — sealed_dev_sandbox.sh  (non-root, no host mount, allowlist egress)"

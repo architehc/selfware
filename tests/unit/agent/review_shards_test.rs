@@ -1404,7 +1404,9 @@ async fn final_header_split_preserves_fitting_single_line_shard_without_plus_one
             });
         measure_shard_request_tokens(&msgs)
     };
-    let boundary_total = (3..=2_500)
+    let boundary_total = [9usize, 99, 999]
+        .into_iter()
+        .chain(3..=2_500)
         .find(|&n| probe_tokens(0, n + 1, &[&shard_a]) > probe_tokens(0, n, &[&shard_a]))
         .expect("must find shard count where N+1 header costs strictly more tokens than N");
     let max_prompt_tokens = probe_tokens(0, boundary_total, &[&shard_a]);
@@ -1627,5 +1629,361 @@ async fn final_header_split_preserves_fitting_single_line_shard_without_plus_one
         shards.unreadable.is_empty(),
         "no fitting shard may be marked unreadable when sibling shard splits: {:?}",
         shards.unreadable
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
+)]
+async fn capped_final_shard_with_parseable_json_and_incomplete_usage_withholds_coverage_and_reports_stop(
+) {
+    use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+    for (label, p, c, t) in [
+        ("zero_0_0_0", 0u32, 0u32, 0u32),
+        ("zero_prompt_0_20_20", 0, 20, 20),
+        ("zero_total_30_20_0", 30, 20, 0),
+        ("inconsistent_8_2_8", 8, 2, 8),
+        ("undercounted_30_20_40", 30, 20, 40),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn buggy_target() -> usize {\n    let leaked = 42;\n    leaked\n}\n",
+        )
+        .unwrap();
+        let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+
+        let parseable_answer = r#"{
+            "files": [{"path": "src/lib.rs", "summary": "checked buggy_target"}],
+            "findings": [{
+                "severity": "bug",
+                "file": "src/lib.rs",
+                "line": 2,
+                "quote": "let leaked = 42;",
+                "issue": "dummy finding from unmetered shard"
+            }]
+        }"#;
+        let server = MockLlmServer::builder()
+            .with_usage(p, c, t)
+            .with_default_response(MockResponse::Text(parseable_answer.to_string()))
+            .build()
+            .await;
+
+        let mut config = shard_config(server.url());
+        config.agent.max_budget_tokens = Some(100_000);
+        let mut agent = Agent::new(config).await.unwrap();
+        agent.current_task_context = "review this repository for bugs".to_string();
+        agent.classify_task_policy();
+        agent.begin_review_session().await;
+        agent.run_review_shard_phase().await;
+        server.stop().await;
+
+        let cov = agent.review_coverage().expect("review session");
+        assert!(
+            !cov.complete && cov.read_files == 0 && cov.findings_recorded == 0,
+            "{label}: unmetered capped shard must not commit coverage or findings: {cov:?}"
+        );
+        let report = cov.shards.expect("shard report");
+        assert_eq!(report.shards, 1, "{label}");
+        assert_eq!(report.succeeded, 0, "{label}: {report:?}");
+        assert_eq!(report.files_read, 0, "{label}: {report:?}");
+        assert_eq!(report.findings_verified, 0, "{label}: {report:?}");
+        assert!(
+            report.stopped.is_some(),
+            "{label}: final queued shard stop reason must be latched onto report.stopped: {report:?}"
+        );
+        assert!(
+            report.line.contains("; stopped:") && report.line.contains("0 of 1 files read"),
+            "{label}: render_line must show 0 files read and stopped reason: {}",
+            report.line
+        );
+        let note = agent
+            .messages
+            .last()
+            .map(|m| m.content.text().to_string())
+            .unwrap_or_default();
+        assert!(
+            note.contains("0 of 1 relevant files now read")
+                && note.contains("Shard reading stopped (0 of 1 shards succeeded):"),
+            "{label}: shard_context_note must report 0 files read and explicit stop reason: {note}"
+        );
+    }
+
+    // Conversely, W5 (`Usage::is_complete_for_budget` / `has_w5_token_shape`) accepts
+    // `(30, 20, 60)` (`total_tokens >= prompt_tokens + completion_tokens` with unsplit
+    // reasoning/system overhead) as a complete capped-shard budget receipt.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn buggy_target() -> usize {\n    let leaked = 42;\n    leaked\n}\n",
+        )
+        .unwrap();
+        let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+        let parseable_answer = r#"{
+            "files": [{"path": "src/lib.rs", "summary": "checked buggy_target"}],
+            "findings": [{
+                "severity": "bug",
+                "file": "src/lib.rs",
+                "line": 2,
+                "quote": "let leaked = 42;",
+                "issue": "finding from W5-complete shard"
+            }]
+        }"#;
+        let server = MockLlmServer::builder()
+            .with_usage(30, 20, 60)
+            .with_default_response(MockResponse::Text(parseable_answer.to_string()))
+            .build()
+            .await;
+
+        let mut config = shard_config(server.url());
+        config.agent.max_budget_tokens = Some(100_000);
+        let mut agent = Agent::new(config).await.unwrap();
+        agent.current_task_context = "review this repository for bugs".to_string();
+        agent.classify_task_policy();
+        agent.begin_review_session().await;
+        agent.run_review_shard_phase().await;
+        server.stop().await;
+
+        let cov = agent.review_coverage().expect("review session");
+        assert!(
+            cov.complete && cov.read_files == 1 && cov.findings_recorded == 1,
+            "W5-complete 30/20/60 receipt must commit coverage and findings: {cov:?}"
+        );
+        let report = cov.shards.expect("shard report");
+        assert_eq!(report.succeeded, 1);
+        assert!(report.stopped.is_none(), "{report:?}");
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
+)]
+async fn tick_stop_while_all_shards_are_in_flight_records_stop_and_withholds_complete_verdict() {
+    use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+    // 1. Scheduler tick test: all 3 shards are already in flight (`queue` empty) when
+    //    `gate()` begins returning `Dispatch::Stop` (both token-budget and wall-stop reasons).
+    //    In-flight futures must finish (unlike `Abort`), and `totals.stopped` must record why.
+    for stop_msg in [
+        "Token budget exhausted: 5000 >= 4000 tokens",
+        "120s of the wall budget left < 600s (synthesis reserve 600s + longest shard call so far 0s) (kept for the final answer)",
+    ] {
+        let dispatched = Arc::new(AtomicUsize::new(0));
+        let dispatched_gate = Arc::clone(&dispatched);
+        let totals = schedule_shards(
+            3,
+            3,
+            Duration::from_millis(10),
+            move || {
+                if dispatched_gate.load(Ordering::SeqCst) >= 3 {
+                    Dispatch::Stop(stop_msg.to_string())
+                } else {
+                    Dispatch::Go
+                }
+            },
+            |_i, _attempt| {
+                let dispatched_call = Arc::clone(&dispatched);
+                async move {
+                    dispatched_call.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(45)).await;
+                    Ok::<(), String>(())
+                }
+            },
+            |_, _, _| {},
+            |_| None,
+        )
+        .await;
+        assert_eq!(
+            totals.succeeded.len(),
+            3,
+            "Dispatch::Stop on tick must let already-in-flight shards finish"
+        );
+        assert!(totals.not_run.is_empty());
+        assert_eq!(totals.stopped.as_deref(), Some(stop_msg));
+    }
+
+    // 2. End-to-end shard phase: all shards are already in flight and return valid answers
+    //    whose billed tokens exhaust `max_budget_tokens`. Even though every planned file's
+    //    lines were delivered, `report.stopped` and `session.stopped` must be set, coverage
+    //    must NOT say `— complete` or `Coverage complete:`, and `with_review_coverage` must
+    //    NOT classify a clean success.
+    let dir = tempfile::tempdir().unwrap();
+    review_fixture(dir.path());
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+    let shard = r#"{"files":[
+        {"path":"pkg/__init__.py","summary":"re-exports"},
+        {"path":"pkg/a.py","summary":"ratio"},
+        {"path":"pkg/b.py","summary":"last"}],
+      "findings":[{"path":"pkg/a.py","line":2,"severity":"high","title":"zero div","evidence_quote":"return x / n"}]}"#;
+    let server = MockLlmServer::builder()
+        .with_usage(2_500, 500, 3_000)
+        .with_default_response(MockResponse::Text(shard.to_string()))
+        .build()
+        .await;
+
+    let mut config = shard_config(server.url());
+    config.agent.max_budget_tokens = Some(2_000);
+    let mut agent = Agent::new(config).await.unwrap();
+    agent.current_task_context = "review this repository for bugs".to_string();
+    agent.classify_task_policy();
+    agent.begin_review_session().await;
+    agent.run_review_shard_phase().await;
+    server.stop().await;
+
+    let cov = agent.review_coverage().expect("review session");
+    let shard_rep = cov.shards.as_ref().expect("shard report");
+    assert!(
+        shard_rep
+            .stopped
+            .as_deref()
+            .is_some_and(|s| s.contains("Token budget exhausted")),
+        "post-schedule budget_stop fallback must populate shard_report.stopped: {shard_rep:?}"
+    );
+    assert_eq!(cov.stopped, shard_rep.stopped);
+    assert!(
+        !cov.line.contains("— complete"),
+        "coverage line must never emit `— complete` when stopped: {}",
+        cov.line
+    );
+    assert!(
+        cov.line.contains("stopped:"),
+        "coverage line must disclose stop reason: {}",
+        cov.line
+    );
+    let synth_note = agent.review_turn_note().expect("synthesis turn note");
+    assert!(
+        !synth_note.contains("Coverage complete:"),
+        "synthesis note must never emit `Coverage complete:` when stopped: {synth_note}"
+    );
+    let clean_base = crate::agent::failure_mode::FailureMode {
+        restored_files: Vec::new(),
+        kind: crate::agent::failure_mode::FailureKind::NoChange,
+        evidence: "completed naturally".to_string(),
+        advice: "-".to_string(),
+    };
+    let folded = crate::agent::review_coverage::with_review_coverage(clean_base, Some(&cov));
+    assert!(
+        !folded.is_clean_success(),
+        "with_review_coverage must withhold clean success when shard_report/session stopped: {}",
+        folded.evidence
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
+)]
+async fn heuristic_tokenizer_never_emits_tokens_measured_and_withholds_shard_dispatch() {
+    use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+    let _heur = crate::token_count::IsolatedTokenizerGuard::isolate_heuristic_for_test();
+    assert!(
+        !crate::token_count::measure_message_tokens_for_fit(&Message::user("fn x() {}"))
+            .is_measured_for_fit(),
+        "precondition: IsolatedTokenizerGuard forces TokenizerState::Heuristic"
+    );
+
+    let detail = format_review_shard_start_detail(3, 3, 420, true, 1, 8_000, 3);
+    assert!(
+        !detail.contains("tokens measured"),
+        "heuristic progress detail must never claim `tokens measured`: {detail}"
+    );
+
+    // Direct `finalize_shard_prompts` check: refuses heuristic chars/N pack as measured fit.
+    let mut slices = vec![Slice {
+        path: "pkg/a.py".to_string(),
+        start: 1,
+        end: 2,
+        total_lines: 2,
+        tokens: 12,
+        content: "1\tdef ratio(x, n):\n2\t    return x / n\n".to_string(),
+        notes: Vec::new(),
+        args: serde_json::json!({}),
+        payload: String::new(),
+    }];
+    let mut unreadable = Vec::new();
+    let (shards, prompts) = finalize_shard_prompts(
+        vec![vec![0]],
+        &mut slices,
+        ShardPromptConfig {
+            task: "review for bugs",
+            context_length: 32_768,
+            shard_output_reserve: 2_048,
+            max_prompt_tokens: 30_720,
+        },
+        &mut unreadable,
+        |_| String::new(),
+        |_p, _s, _e, _t| async { Err("unexpected split".to_string()) },
+    )
+    .await;
+    assert!(shards.is_empty() && prompts.is_empty());
+    assert!(
+        unreadable.iter().any(|u| u.contains("heuristic chars/N")),
+        "{unreadable:?}"
+    );
+
+    // End-to-end `run_review_shard_phase` under `TokenizerState::Heuristic`:
+    // never emits `tokens measured` and never dispatches unmeasured shards.
+    let dir = tempfile::tempdir().unwrap();
+    review_fixture(dir.path());
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+    let server = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text(
+            r#"{"files":[],"findings":[]}"#.to_string(),
+        ))
+        .build()
+        .await;
+    struct StatusCapture(Arc<std::sync::Mutex<Vec<String>>>);
+    impl crate::agent::tui_events::EventEmitter for StatusCapture {
+        fn emit(&self, event: crate::agent::tui_events::AgentEvent) {
+            if let crate::agent::tui_events::AgentEvent::Status { message } = event {
+                self.0.lock().unwrap().push(message);
+            }
+        }
+    }
+
+    let seen_progress = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let mut agent = Agent::new(shard_config(server.url()))
+        .await
+        .unwrap()
+        .with_event_emitter(Arc::new(StatusCapture(Arc::clone(&seen_progress))));
+    agent.current_task_context = "review this repository for bugs".to_string();
+    agent.classify_task_policy();
+    agent.begin_review_session().await;
+    agent.run_review_shard_phase().await;
+
+    let bodies = server.captured_request_bodies().await;
+    server.stop().await;
+    assert!(
+        bodies.is_empty(),
+        "heuristic tokenizer must withhold measured shard dispatch: got {} calls",
+        bodies.len()
+    );
+    let progress_lines = seen_progress.lock().unwrap().clone();
+    assert!(
+        progress_lines
+            .iter()
+            .all(|line| !line.contains("tokens measured")),
+        "progress lines must never say `tokens measured` under heuristic fallback: {progress_lines:?}"
+    );
+    let cov = agent.review_coverage().expect("review session");
+    assert!(!cov.complete);
+    let shard_rep = cov.shards.expect("shard report");
+    assert_eq!(shard_rep.shards, 0);
+    assert!(
+        shard_rep
+            .stopped
+            .as_deref()
+            .is_some_and(|s| s.contains("heuristic chars/N")),
+        "{shard_rep:?}"
     );
 }

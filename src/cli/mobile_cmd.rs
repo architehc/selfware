@@ -232,16 +232,41 @@ pub(crate) const PERIPHERAL_COMMANDS_SPEC: &[PeripheralCommandSpec] = &[
 pub(crate) const MOBILE_WEB_CAPABILITY_PROBE_JS: &str = r#"(() => {
   const nav = typeof navigator !== 'undefined' ? navigator : {};
   const win = typeof window !== 'undefined' ? window : {};
+  const doc = typeof document !== 'undefined' ? document : null;
   const vv = win.visualViewport || null;
   const width = vv ? Math.round(vv.width) : (win.innerWidth || 0);
   const height = vv ? Math.round(vv.height) : (win.innerHeight || 0);
-  const viewportClass = width < 390 ? 'compact' : (width >= 700 ? 'foldable' : 'flagship');
+  const vw = win.innerWidth || (doc && doc.documentElement ? doc.documentElement.clientWidth : 0) || width;
+  const viewportClass = width < 390 ? 'compact' : (width >= 700 ? 'tablet' : 'flagship');
+  const horizontalOverflow = Boolean(doc && doc.documentElement && vw > 0 && doc.documentElement.scrollWidth > vw);
+  let phiOverlapPx = 0;
+  if (doc && doc.querySelectorAll) {
+    const mascots = doc.querySelectorAll('.phi-mascot-wrapper');
+    const captions = doc.querySelectorAll('.narration-panel, #transcript, [data-phi-caption]');
+    for (let i = 0; i < mascots.length; i++) {
+      const mascot = mascots[i];
+      if (!mascot || !mascot.getBoundingClientRect) continue;
+      const r = mascot.getBoundingClientRect();
+      if (!(r.width > 0 && r.height > 0)) continue;
+      for (let j = 0; j < captions.length; j++) {
+        const caption = captions[j];
+        if (!caption || caption === mascot || (mascot.contains && mascot.contains(caption)) || !caption.getBoundingClientRect) continue;
+        const c = caption.getBoundingClientRect();
+        if (!(c.width > 0 && c.height > 0)) continue;
+        const dx = Math.max(0, Math.min(r.right, c.right) - Math.max(r.left, c.left));
+        const dy = Math.max(0, Math.min(r.bottom, c.bottom) - Math.max(r.top, c.top));
+        phiOverlapPx += Math.round(dx * dy);
+      }
+    }
+  }
   return {
     userAgent: nav.userAgent || '',
     platform: nav.platform || '',
     hardwareConcurrency: nav.hardwareConcurrency || null,
     deviceMemoryGb: nav.deviceMemory || null,
     viewport: { width, height, dpr: win.devicePixelRatio || 1, viewportClass },
+    horizontalOverflow,
+    phiOverlapPx,
     capabilities: {
       webgpu: Boolean(nav.gpu),
       webassembly: typeof WebAssembly === 'object',
@@ -257,26 +282,130 @@ pub(crate) const MOBILE_WEB_CAPABILITY_PROBE_JS: &str = r#"(() => {
   };
 })();"#;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Tri-state boolean that serializes as JSON `true`, `false`, or `null` when unmeasured,
+/// while implementing `Display` (`"true"` / `"false"` / `"unmeasured"`) for human summaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct MeasuredBool(pub Option<bool>);
+
+impl MeasuredBool {
+    pub const UNMEASURED: Self = Self(None);
+
+    pub const fn measured(value: bool) -> Self {
+        Self(Some(value))
+    }
+
+    #[cfg(test)]
+    pub const fn as_option(self) -> Option<bool> {
+        self.0
+    }
+}
+
+impl std::fmt::Display for MeasuredBool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(true) => f.write_str("true"),
+            Some(false) => f.write_str("false"),
+            None => f.write_str("unmeasured"),
+        }
+    }
+}
+
+impl Serialize for MeasuredBool {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for MeasuredBool {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        Option::<bool>::deserialize(deserializer).map(Self)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SolanaMobileCapabilities {
     pub seed_vault_tee: String,
     pub mobile_wallet_adapter_2: String,
     pub seeker_genesis_token: String,
     pub solana_dapp_store: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solana_dapp_store_measured: bool,
     pub seed_vault_package: Option<String>,
+}
+
+impl SolanaMobileCapabilities {
+    pub(crate) const fn solana_dapp_store_option(&self) -> Option<bool> {
+        if self.solana_dapp_store_measured {
+            Some(self.solana_dapp_store)
+        } else {
+            None
+        }
+    }
+}
+
+impl Serialize for SolanaMobileCapabilities {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let field_count = if self.seed_vault_package.is_some() {
+            5
+        } else {
+            4
+        };
+        let mut st = serializer.serialize_struct("SolanaMobileCapabilities", field_count)?;
+        st.serialize_field("seed_vault_tee", &self.seed_vault_tee)?;
+        st.serialize_field("mobile_wallet_adapter_2", &self.mobile_wallet_adapter_2)?;
+        st.serialize_field("seeker_genesis_token", &self.seeker_genesis_token)?;
+        let dapp_store = self.solana_dapp_store_option();
+        st.serialize_field("solana_dapp_store", &dapp_store)?;
+        if let Some(ref pkg) = self.seed_vault_package {
+            st.serialize_field("seed_vault_package", pkg)?;
+        }
+        st.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for SolanaMobileCapabilities {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            seed_vault_tee: String,
+            mobile_wallet_adapter_2: String,
+            seeker_genesis_token: String,
+            solana_dapp_store: Option<bool>,
+            #[serde(default)]
+            seed_vault_package: Option<String>,
+        }
+        let w = Wire::deserialize(deserializer)?;
+        Ok(Self {
+            seed_vault_tee: w.seed_vault_tee,
+            mobile_wallet_adapter_2: w.mobile_wallet_adapter_2,
+            seeker_genesis_token: w.seeker_genesis_token,
+            solana_dapp_store: w.solana_dapp_store.unwrap_or(false),
+            solana_dapp_store_measured: w.solana_dapp_store.is_some(),
+            seed_vault_package: w.seed_vault_package,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct WebCompanionCapabilities {
     pub browser_engine: String,
     pub webgpu: String,
-    pub webaudio_pcm: bool,
-    pub speech_synthesis: bool,
-    pub webauthn_passkeys: bool,
+    pub webaudio_pcm: Option<bool>,
+    pub speech_synthesis: Option<bool>,
+    pub webauthn_passkeys: Option<bool>,
     pub viewport_logical_px: (u32, u32),
     pub viewport_class: String,
-    pub refresh_rate_hz: u32,
+    pub refresh_rate_hz: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -309,9 +438,15 @@ pub(crate) struct MobileDeviceProfile {
     pub solana: SolanaMobileCapabilities,
     pub web: WebCompanionCapabilities,
     pub verified_live: bool,
+    #[serde(default)]
+    pub airgap_verified: bool,
+    #[serde(default)]
+    pub hardware_biometric_enrolled: bool,
     pub measurement_source: String,
     pub probed_at_ms: u64,
     pub notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_names: Option<Vec<String>>,
 }
 
 impl MobileDeviceProfile {
@@ -320,7 +455,7 @@ impl MobileDeviceProfile {
             .iter()
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_str())
-            .unwrap_or("hardware_absent")
+            .unwrap_or("unmeasured")
     }
 
     /// Emit wire-compatible `DevicePeripheralInventory` JSON matching `crates/selfware-mobile`.
@@ -329,7 +464,9 @@ impl MobileDeviceProfile {
             .iter()
             .map(|&name| {
                 let avail = self.interface_availability(name);
-                let perm = if matches!(
+                let perm = if avail == "unmeasured" {
+                    "not_determined"
+                } else if matches!(
                     name,
                     "haptics"
                         | "imu_motion"
@@ -339,8 +476,6 @@ impl MobileDeviceProfile {
                 ) || avail == "hardware_absent"
                 {
                     "not_applicable"
-                } else if avail == "available" && self.verified_live {
-                    "granted"
                 } else {
                     "not_determined"
                 };
@@ -353,11 +488,11 @@ impl MobileDeviceProfile {
             })
             .collect();
 
-        let sensor_names = if self.interface_availability("environment_sensors") == "available" {
-            vec!["accelerometer", "gyroscope", "magnetometer", "barometer"]
-        } else {
-            vec!["accelerometer", "gyroscope"]
-        };
+        let sensor_names: Vec<&str> = self
+            .sensor_names
+            .as_ref()
+            .map(|measured| measured.iter().map(String::as_str).collect())
+            .unwrap_or_default();
 
         json!({
             "slug": self.slug,
@@ -374,14 +509,17 @@ impl MobileDeviceProfile {
             "biometric_modality": self.biometric_modality,
             "interfaces": iface_rows,
             "sensor_names": sensor_names,
-            "ble_state": if self.interface_availability("ble_gatt") != "hardware_absent" { "on" } else { "unsupported" },
-            "nfc_state": if self.interface_availability("nfc_ndef") != "hardware_absent" { "on" } else { "unsupported" },
+            "ble_state": if self.interface_availability("ble_gatt") != "hardware_absent" { "unmeasured" } else { "unsupported" },
+            "nfc_state": if self.interface_availability("nfc_ndef") != "hardware_absent" { "unmeasured" } else { "unsupported" },
             "usb_host_supported": self.usb_host_supported,
-            "attached_usb_count": 0,
+            "attached_usb_count": Value::Null,
             "strongbox_or_secure_enclave": self.strongbox_or_secure_enclave,
-            "hardware_biometric_enrolled": self.verified_live,
+            "hardware_biometric_enrolled": self.hardware_biometric_enrolled && self.verified_live,
             "cameras": self.cameras,
-            "airgap_verified": true,
+            "airgap_verified": self.airgap_verified
+                && self.verified_live
+                && self.measurement_source != "reference_spec_unprobed"
+                && !self.measurement_source.starts_with("receipt_ingested"),
             "verified_live": self.verified_live,
             "measurement_source": self.measurement_source,
             "solana_mobile": self.solana,
@@ -394,50 +532,50 @@ impl MobileDeviceProfile {
 fn android_interfaces(barometer: bool) -> Vec<(String, String)> {
     vec![
         ("audio_mic".into(), "permission_required".into()),
-        ("audio_speaker".into(), "available".into()),
-        ("haptics".into(), "available".into()),
+        ("audio_speaker".into(), "unmeasured".into()),
+        ("haptics".into(), "unmeasured".into()),
         ("camera_optical".into(), "permission_required".into()),
-        ("imu_motion".into(), "available".into()),
+        ("imu_motion".into(), "unmeasured".into()),
         (
             "environment_sensors".into(),
             if barometer {
-                "available"
+                "unmeasured"
             } else {
                 "hardware_absent"
             }
             .into(),
         ),
         ("ble_gatt".into(), "permission_required".into()),
-        ("nfc_ndef".into(), "available".into()),
-        ("usb_host".into(), "available".into()),
-        ("biometric_hsm".into(), "available".into()),
+        ("nfc_ndef".into(), "unmeasured".into()),
+        ("usb_host".into(), "unmeasured".into()),
+        ("biometric_hsm".into(), "unmeasured".into()),
         ("local_gnss".into(), "permission_required".into()),
-        ("system_telemetry".into(), "available".into()),
+        ("system_telemetry".into(), "unmeasured".into()),
     ]
 }
 
 fn ios_interfaces(barometer: bool) -> Vec<(String, String)> {
     vec![
         ("audio_mic".into(), "permission_required".into()),
-        ("audio_speaker".into(), "available".into()),
-        ("haptics".into(), "available".into()),
+        ("audio_speaker".into(), "unmeasured".into()),
+        ("haptics".into(), "unmeasured".into()),
         ("camera_optical".into(), "permission_required".into()),
-        ("imu_motion".into(), "available".into()),
+        ("imu_motion".into(), "unmeasured".into()),
         (
             "environment_sensors".into(),
             if barometer {
-                "available"
+                "unmeasured"
             } else {
                 "hardware_absent"
             }
             .into(),
         ),
         ("ble_gatt".into(), "permission_required".into()),
-        ("nfc_ndef".into(), "available".into()),
+        ("nfc_ndef".into(), "unmeasured".into()),
         ("usb_host".into(), "hardware_absent".into()),
-        ("biometric_hsm".into(), "available".into()),
+        ("biometric_hsm".into(), "unmeasured".into()),
         ("local_gnss".into(), "permission_required".into()),
-        ("system_telemetry".into(), "available".into()),
+        ("system_telemetry".into(), "unmeasured".into()),
     ]
 }
 
@@ -462,17 +600,19 @@ pub(crate) fn default_mobile_fleet() -> Vec<MobileDeviceProfile> {
         ]
     };
     let stock_android_solana = || SolanaMobileCapabilities {
-        seed_vault_tee: "hardware_absent".into(),
+        seed_vault_tee: "unmeasured".into(),
         mobile_wallet_adapter_2: "optional_wallet_app".into(),
-        seeker_genesis_token: "hardware_absent".into(),
+        seeker_genesis_token: "unmeasured".into(),
         solana_dapp_store: false,
+        solana_dapp_store_measured: false,
         seed_vault_package: None,
     };
     let ios_solana = || SolanaMobileCapabilities {
-        seed_vault_tee: "hardware_absent".into(),
+        seed_vault_tee: "unmeasured".into(),
         mobile_wallet_adapter_2: "deep_link_only".into(),
-        seeker_genesis_token: "hardware_absent".into(),
+        seeker_genesis_token: "unmeasured".into(),
         solana_dapp_store: false,
+        solana_dapp_store_measured: false,
         seed_vault_package: None,
     };
 
@@ -501,29 +641,33 @@ pub(crate) fn default_mobile_fleet() -> Vec<MobileDeviceProfile> {
             },
             interfaces: android_interfaces(true),
             solana: SolanaMobileCapabilities {
-                seed_vault_tee: "available".into(),
-                mobile_wallet_adapter_2: "available".into(),
-                seeker_genesis_token: "available".into(),
-                solana_dapp_store: true,
-                seed_vault_package: Some("com.solanamobile.seedvaultimpl".into()),
+                seed_vault_tee: "unmeasured".into(),
+                mobile_wallet_adapter_2: "unmeasured".into(),
+                seeker_genesis_token: "unmeasured".into(),
+                solana_dapp_store: false,
+                solana_dapp_store_measured: false,
+                seed_vault_package: None,
             },
             web: WebCompanionCapabilities {
                 browser_engine: "blink_chrome".into(),
-                webgpu: "available".into(),
-                webaudio_pcm: true,
-                speech_synthesis: true,
-                webauthn_passkeys: true,
+                webgpu: "unmeasured".into(),
+                webaudio_pcm: None,
+                speech_synthesis: None,
+                webauthn_passkeys: None,
                 viewport_logical_px: (400, 890),
                 viewport_class: "flagship".into(),
-                refresh_rate_hz: 120,
+                refresh_rate_hz: Some(120),
             },
             verified_live: false,
+            airgap_verified: false,
+            hardware_biometric_enrolled: false,
             measurement_source: "reference_spec_unprobed".into(),
             probed_at_ms: 0,
             notes: vec![
                 "Hardware Seed Vault TEE (`com.solanamobile.seedvaultimpl` v1.1+, `.contentprovider.WalletContentProvider`) signs Ed25519 transactions via `com.solanamobile.seedvault.wallet.v1.ACTION_SIGN_TRANSACTION` / `ACTION_SIGN_MESSAGE` without exposing private keys.".into(),
                 "Supports zero-slack USB-C `adb reverse tcp:8787 tcp:8787` to host `selfware engine serve --prefix-cache`.".into(),
             ],
+            sensor_names: None,
         },
         MobileDeviceProfile {
             slug: "samsung_galaxy_s24_ultra".into(),
@@ -551,18 +695,21 @@ pub(crate) fn default_mobile_fleet() -> Vec<MobileDeviceProfile> {
             solana: stock_android_solana(),
             web: WebCompanionCapabilities {
                 browser_engine: "blink_chrome".into(),
-                webgpu: "available".into(),
-                webaudio_pcm: true,
-                speech_synthesis: true,
-                webauthn_passkeys: true,
+                webgpu: "unmeasured".into(),
+                webaudio_pcm: None,
+                speech_synthesis: None,
+                webauthn_passkeys: None,
                 viewport_logical_px: (412, 915),
                 viewport_class: "flagship".into(),
-                refresh_rate_hz: 120,
+                refresh_rate_hz: Some(120),
             },
             verified_live: false,
+            airgap_verified: false,
+            hardware_biometric_enrolled: false,
             measurement_source: "reference_spec_unprobed".into(),
             probed_at_ms: 0,
             notes: Vec::new(),
+            sensor_names: None,
         },
         MobileDeviceProfile {
             slug: "samsung_galaxy_s24".into(),
@@ -590,18 +737,21 @@ pub(crate) fn default_mobile_fleet() -> Vec<MobileDeviceProfile> {
             solana: stock_android_solana(),
             web: WebCompanionCapabilities {
                 browser_engine: "blink_chrome".into(),
-                webgpu: "available".into(),
-                webaudio_pcm: true,
-                speech_synthesis: true,
-                webauthn_passkeys: true,
+                webgpu: "unmeasured".into(),
+                webaudio_pcm: None,
+                speech_synthesis: None,
+                webauthn_passkeys: None,
                 viewport_logical_px: (384, 832),
                 viewport_class: "compact".into(),
-                refresh_rate_hz: 120,
+                refresh_rate_hz: Some(120),
             },
             verified_live: false,
+            airgap_verified: false,
+            hardware_biometric_enrolled: false,
             measurement_source: "reference_spec_unprobed".into(),
             probed_at_ms: 0,
             notes: Vec::new(),
+            sensor_names: None,
         },
         MobileDeviceProfile {
             slug: "google_pixel_9_pro".into(),
@@ -629,18 +779,21 @@ pub(crate) fn default_mobile_fleet() -> Vec<MobileDeviceProfile> {
             solana: stock_android_solana(),
             web: WebCompanionCapabilities {
                 browser_engine: "blink_chrome".into(),
-                webgpu: "available".into(),
-                webaudio_pcm: true,
-                speech_synthesis: true,
-                webauthn_passkeys: true,
+                webgpu: "unmeasured".into(),
+                webaudio_pcm: None,
+                speech_synthesis: None,
+                webauthn_passkeys: None,
                 viewport_logical_px: (412, 915),
                 viewport_class: "flagship".into(),
-                refresh_rate_hz: 120,
+                refresh_rate_hz: Some(120),
             },
             verified_live: false,
+            airgap_verified: false,
+            hardware_biometric_enrolled: false,
             measurement_source: "reference_spec_unprobed".into(),
             probed_at_ms: 0,
             notes: Vec::new(),
+            sensor_names: None,
         },
         MobileDeviceProfile {
             slug: "google_pixel_8".into(),
@@ -668,27 +821,30 @@ pub(crate) fn default_mobile_fleet() -> Vec<MobileDeviceProfile> {
             solana: stock_android_solana(),
             web: WebCompanionCapabilities {
                 browser_engine: "blink_chrome".into(),
-                webgpu: "available".into(),
-                webaudio_pcm: true,
-                speech_synthesis: true,
-                webauthn_passkeys: true,
+                webgpu: "unmeasured".into(),
+                webaudio_pcm: None,
+                speech_synthesis: None,
+                webauthn_passkeys: None,
                 viewport_logical_px: (412, 915),
                 viewport_class: "flagship".into(),
-                refresh_rate_hz: 120,
+                refresh_rate_hz: Some(120),
             },
             verified_live: false,
+            airgap_verified: false,
+            hardware_biometric_enrolled: false,
             measurement_source: "reference_spec_unprobed".into(),
             probed_at_ms: 0,
             notes: Vec::new(),
+            sensor_names: None,
         },
         MobileDeviceProfile {
-            slug: "samsung_galaxy_z_fold_6".into(),
-            display_name: "Samsung Galaxy Z Fold 6".into(),
+            slug: "samsung_galaxy_tab_s10_plus".into(),
+            display_name: "Samsung Galaxy Tab S10 Plus".into(),
             platform: "android".into(),
-            os_version: "14.0".into(),
-            browserstack_device_name: Some("Samsung Galaxy Z Fold 6".into()),
-            browserstack_os_version: Some("14.0".into()),
-            soc: "Snapdragon 8 Gen 3".into(),
+            os_version: "15.0".into(),
+            browserstack_device_name: Some("Samsung Galaxy Tab S10 Plus".into()),
+            browserstack_os_version: Some("15.0".into()),
+            soc: "MediaTek Dimensity 9300+".into(),
             cpu_simd: armv9_simd(),
             gpu_backend: "vulkan_1_3".into(),
             ram_mib: 12288,
@@ -698,7 +854,7 @@ pub(crate) fn default_mobile_fleet() -> Vec<MobileDeviceProfile> {
             strongbox_or_secure_enclave: true,
             usb_host_supported: true,
             cameras: CameraSummary {
-                camera_count: 5,
+                camera_count: 3,
                 has_back_camera: true,
                 has_front_camera: true,
                 has_torch: true,
@@ -707,20 +863,23 @@ pub(crate) fn default_mobile_fleet() -> Vec<MobileDeviceProfile> {
             solana: stock_android_solana(),
             web: WebCompanionCapabilities {
                 browser_engine: "blink_chrome".into(),
-                webgpu: "available".into(),
-                webaudio_pcm: true,
-                speech_synthesis: true,
-                webauthn_passkeys: true,
-                viewport_logical_px: (773, 901),
-                viewport_class: "foldable".into(),
-                refresh_rate_hz: 120,
+                webgpu: "unmeasured".into(),
+                webaudio_pcm: None,
+                speech_synthesis: None,
+                webauthn_passkeys: None,
+                viewport_logical_px: (800, 1280),
+                viewport_class: "tablet".into(),
+                refresh_rate_hz: Some(120),
             },
             verified_live: false,
+            airgap_verified: false,
+            hardware_biometric_enrolled: false,
             measurement_source: "reference_spec_unprobed".into(),
             probed_at_ms: 0,
             notes: vec![
-                "Dual-posture foldable: inner unfolded `foldable` (2-3 column Grid) and cover `compact` (<390dp).".into(),
+                "12.4-inch wide `tablet` display (800x1280dp): adaptive multi-column `VStack`/`Card`/`KanbanBoard` layout.".into(),
             ],
+            sensor_names: None,
         },
         MobileDeviceProfile {
             slug: "iphone_16_pro".into(),
@@ -748,18 +907,21 @@ pub(crate) fn default_mobile_fleet() -> Vec<MobileDeviceProfile> {
             solana: ios_solana(),
             web: WebCompanionCapabilities {
                 browser_engine: "webkit_safari".into(),
-                webgpu: "flag_or_version_gated".into(),
-                webaudio_pcm: true,
-                speech_synthesis: true,
-                webauthn_passkeys: true,
+                webgpu: "unmeasured".into(),
+                webaudio_pcm: None,
+                speech_synthesis: None,
+                webauthn_passkeys: None,
                 viewport_logical_px: (402, 874),
                 viewport_class: "flagship".into(),
-                refresh_rate_hz: 120,
+                refresh_rate_hz: Some(120),
             },
             verified_live: false,
+            airgap_verified: false,
+            hardware_biometric_enrolled: false,
             measurement_source: "reference_spec_unprobed".into(),
             probed_at_ms: 0,
             notes: Vec::new(),
+            sensor_names: None,
         },
         MobileDeviceProfile {
             slug: "iphone_15".into(),
@@ -787,26 +949,29 @@ pub(crate) fn default_mobile_fleet() -> Vec<MobileDeviceProfile> {
             solana: ios_solana(),
             web: WebCompanionCapabilities {
                 browser_engine: "webkit_safari".into(),
-                webgpu: "flag_or_version_gated".into(),
-                webaudio_pcm: true,
-                speech_synthesis: true,
-                webauthn_passkeys: true,
+                webgpu: "unmeasured".into(),
+                webaudio_pcm: None,
+                speech_synthesis: None,
+                webauthn_passkeys: None,
                 viewport_logical_px: (393, 852),
                 viewport_class: "flagship".into(),
-                refresh_rate_hz: 60,
+                refresh_rate_hz: Some(60),
             },
             verified_live: false,
+            airgap_verified: false,
+            hardware_biometric_enrolled: false,
             measurement_source: "reference_spec_unprobed".into(),
             probed_at_ms: 0,
             notes: Vec::new(),
+            sensor_names: None,
         },
         MobileDeviceProfile {
             slug: "iphone_14".into(),
             display_name: "iPhone 14".into(),
             platform: "ios".into(),
-            os_version: "16".into(),
+            os_version: "17".into(),
             browserstack_device_name: Some("iPhone 14".into()),
-            browserstack_os_version: Some("16".into()),
+            browserstack_os_version: Some("17".into()),
             soc: "Apple A15 Bionic".into(),
             cpu_simd: armv8_simd(),
             gpu_backend: "metal".into(),
@@ -826,18 +991,21 @@ pub(crate) fn default_mobile_fleet() -> Vec<MobileDeviceProfile> {
             solana: ios_solana(),
             web: WebCompanionCapabilities {
                 browser_engine: "webkit_safari".into(),
-                webgpu: "unavailable".into(),
-                webaudio_pcm: true,
-                speech_synthesis: true,
-                webauthn_passkeys: true,
+                webgpu: "unmeasured".into(),
+                webaudio_pcm: None,
+                speech_synthesis: None,
+                webauthn_passkeys: None,
                 viewport_logical_px: (390, 844),
                 viewport_class: "flagship".into(),
-                refresh_rate_hz: 60,
+                refresh_rate_hz: Some(60),
             },
             verified_live: false,
+            airgap_verified: false,
+            hardware_biometric_enrolled: false,
             measurement_source: "reference_spec_unprobed".into(),
             probed_at_ms: 0,
             notes: Vec::new(),
+            sensor_names: None,
         },
         MobileDeviceProfile {
             slug: "iphone_se_2022".into(),
@@ -865,20 +1033,23 @@ pub(crate) fn default_mobile_fleet() -> Vec<MobileDeviceProfile> {
             solana: ios_solana(),
             web: WebCompanionCapabilities {
                 browser_engine: "webkit_safari".into(),
-                webgpu: "flag_or_version_gated".into(),
-                webaudio_pcm: true,
-                speech_synthesis: true,
-                webauthn_passkeys: true,
+                webgpu: "unmeasured".into(),
+                webaudio_pcm: None,
+                speech_synthesis: None,
+                webauthn_passkeys: None,
                 viewport_logical_px: (375, 667),
                 viewport_class: "compact".into(),
-                refresh_rate_hz: 60,
+                refresh_rate_hz: Some(60),
             },
             verified_live: false,
+            airgap_verified: false,
+            hardware_biometric_enrolled: false,
             measurement_source: "reference_spec_unprobed".into(),
             probed_at_ms: 0,
             notes: vec![
                 "4 GB RAM + 375x667 compact viewport: requires `wrap_on_compact: true` on HStack and Tier 1 270M or paired LAN/USB builder offload.".into(),
             ],
+            sensor_names: None,
         },
     ]
 }
@@ -1033,7 +1204,7 @@ pub(crate) struct AdbProbeOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub serial: Option<String>,
     pub is_solana_seeker: bool,
-    pub substrate_installed: bool,
+    pub substrate_installed: MeasuredBool,
     pub solana_packages: Vec<String>,
     pub attached_devices: Vec<AdbAttachedDevice>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1056,11 +1227,7 @@ fn device_selection_priority(dev: &AdbAttachedDevice) -> (u8, u8) {
     (u8::from(is_emulator), u8::from(!is_seeker))
 }
 
-fn parse_logical_viewport_px(
-    wm_size_out: &str,
-    wm_density_out: &str,
-    default_px: (u32, u32),
-) -> (u32, u32) {
+fn parse_logical_viewport_px(wm_size_out: &str, wm_density_out: &str) -> Option<(u32, u32)> {
     let dims = wm_size_out.lines().find_map(|line| {
         let rhs = line.rsplit_once(':').map(|(_, r)| r).unwrap_or(line).trim();
         let (w_s, h_s) = rhs.split_once('x')?;
@@ -1078,14 +1245,49 @@ fn parse_logical_viewport_px(
         (val > 0).then_some(val)
     });
     let (Some((phys_w, phys_h)), Some(dpi)) = (dims, dpi) else {
-        return default_px;
+        return None;
     };
     let w_dp = ((u64::from(phys_w) * 160 + u64::from(dpi) / 2) / u64::from(dpi)) as u32;
     let h_dp = ((u64::from(phys_h) * 160 + u64::from(dpi) / 2) / u64::from(dpi)) as u32;
-    if w_dp > 0 && h_dp > 0 {
-        (w_dp, h_dp)
+    (w_dp > 0 && h_dp > 0).then_some((w_dp, h_dp))
+}
+
+fn parse_android_vulkan_backend(features_stdout: &str) -> String {
+    let mut has_vulkan_compute = false;
+    let mut best_ver: Option<(u32, u32)> = None;
+    for line in features_stdout.lines() {
+        let Some(rest) = line.trim().strip_prefix("feature:") else {
+            continue;
+        };
+        if let Some((name, ver_str)) = rest.split_once('=') {
+            let name = name.trim();
+            if name == "android.hardware.vulkan.version" {
+                if let Ok(v) = ver_str.trim().parse::<u32>() {
+                    let major = (v >> 22) & 0x7f;
+                    let minor = (v >> 12) & 0x3ff;
+                    best_ver = Some(match best_ver {
+                        Some(cur) if cur >= (major, minor) => cur,
+                        _ => (major, minor),
+                    });
+                }
+            } else if name == "android.hardware.vulkan.compute" {
+                has_vulkan_compute = true;
+            }
+        } else {
+            let trimmed = rest.trim();
+            if trimmed == "android.hardware.vulkan.compute"
+                || trimmed == "android.hardware.vulkan.version"
+            {
+                has_vulkan_compute = true;
+            }
+        }
+    }
+    if let Some((major, minor)) = best_ver {
+        format!("vulkan_{major}_{minor}")
+    } else if has_vulkan_compute {
+        "vulkan".to_string()
     } else {
-        default_px
+        "unmeasured".to_string()
     }
 }
 
@@ -1103,7 +1305,7 @@ pub(crate) async fn probe_android_device_via_adb(
                     measurement_source: "invalid_serial_operand".into(),
                     serial: None,
                     is_solana_seeker: false,
-                    substrate_installed: false,
+                    substrate_installed: MeasuredBool::UNMEASURED,
                     solana_packages: Vec::new(),
                     attached_devices: Vec::new(),
                     profile: None,
@@ -1125,7 +1327,7 @@ pub(crate) async fn probe_android_device_via_adb(
                 measurement_source: "adb_unavailable".into(),
                 serial: None,
                 is_solana_seeker: false,
-                substrate_installed: false,
+                substrate_installed: MeasuredBool::UNMEASURED,
                 solana_packages: Vec::new(),
                 attached_devices: Vec::new(),
                 profile: None,
@@ -1165,7 +1367,7 @@ pub(crate) async fn probe_android_device_via_adb(
             measurement_source: "no_authorized_adb_device".into(),
             serial: requested_serial,
             is_solana_seeker: false,
-            substrate_installed: false,
+            substrate_installed: MeasuredBool::UNMEASURED,
             solana_packages: Vec::new(),
             attached_devices: attached,
             profile: None,
@@ -1184,7 +1386,7 @@ pub(crate) async fn probe_android_device_via_adb(
                 measurement_source: "invalid_serial_operand".into(),
                 serial: None,
                 is_solana_seeker: false,
-                substrate_installed: false,
+                substrate_installed: MeasuredBool::UNMEASURED,
                 solana_packages: Vec::new(),
                 attached_devices: attached,
                 profile: None,
@@ -1221,7 +1423,14 @@ pub(crate) async fn probe_android_device_via_adb(
     .await;
     let sdk_res = shell_prop(runner, &target_serial, &["getprop", "ro.build.version.sdk"]).await;
     let soc_res = shell_prop(runner, &target_serial, &["getprop", "ro.soc.model"]).await;
+    let gen_res = shell_prop(
+        runner,
+        &target_serial,
+        &["getprop", "ro.solanamobile.genesis"],
+    )
+    .await;
     let feat_res = shell_prop(runner, &target_serial, &["pm", "list", "features"]).await;
+    let all_pkg_res = shell_prop(runner, &target_serial, &["pm", "list", "packages"]).await;
     let pkg_res = shell_prop(
         runner,
         &target_serial,
@@ -1238,6 +1447,8 @@ pub(crate) async fn probe_android_device_via_adb(
     let cpu_res = shell_prop(runner, &target_serial, &["cat", "/proc/cpuinfo"]).await;
     let sz_res = shell_prop(runner, &target_serial, &["wm", "size"]).await;
     let dn_res = shell_prop(runner, &target_serial, &["wm", "density"]).await;
+    let vib_res = shell_prop(runner, &target_serial, &["dumpsys", "vibrator_manager"]).await;
+    let bat_res = shell_prop(runner, &target_serial, &["dumpsys", "battery"]).await;
 
     let (Ok(mfg_out), Ok(feat_out)) = (mfg_res, feat_res) else {
         return AdbProbeOutcome {
@@ -1246,7 +1457,7 @@ pub(crate) async fn probe_android_device_via_adb(
             measurement_source: "adb_probe_incomplete".into(),
             serial: Some(target_serial),
             is_solana_seeker: false,
-            substrate_installed: false,
+            substrate_installed: MeasuredBool::UNMEASURED,
             solana_packages: Vec::new(),
             attached_devices: attached,
             profile: None,
@@ -1262,7 +1473,7 @@ pub(crate) async fn probe_android_device_via_adb(
             measurement_source: "adb_probe_incomplete".into(),
             serial: Some(target_serial),
             is_solana_seeker: false,
-            substrate_installed: false,
+            substrate_installed: MeasuredBool::UNMEASURED,
             solana_packages: Vec::new(),
             attached_devices: attached,
             profile: None,
@@ -1294,7 +1505,7 @@ pub(crate) async fn probe_android_device_via_adb(
         .filter(|r| r.success)
         .map(|r| r.stdout.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "ARM64 SoC".into());
+        .unwrap_or_else(|| "unmeasured".into());
 
     // Strip `=version` suffixes (e.g. `android.hardware.strongbox_keystore=300`,
     // `android.hardware.vulkan.version=4206592`) emitted by Android `pm list features`.
@@ -1305,24 +1516,63 @@ pub(crate) async fn probe_android_device_via_adb(
         .map(|s| s.split('=').next().unwrap_or(s).trim().to_string())
         .collect();
 
-    let substrate_installed = sub_res.ok().filter(|r| r.success).is_some_and(|r| {
-        r.stdout
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("package:"))
-            .any(|p| p.trim() == "design.selfware.substrate")
-    });
+    let (all_packages_probed_ok, all_pkgs): (bool, std::collections::HashSet<String>) =
+        match all_pkg_res.ok().filter(|r| r.success) {
+            Some(r) => (
+                true,
+                r.stdout
+                    .lines()
+                    .filter_map(|l| l.trim().strip_prefix("package:"))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            ),
+            None => (false, std::collections::HashSet::new()),
+        };
 
-    let mut solana_pkgs: Vec<String> = pkg_res
-        .ok()
-        .filter(|r| r.success)
-        .map(|r| {
-            r.stdout
+    let substrate_installed = match sub_res.ok().filter(|r| r.success) {
+        Some(r) => {
+            let found = r
+                .stdout
                 .lines()
                 .filter_map(|l| l.trim().strip_prefix("package:"))
-                .map(|s| s.trim().to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+                .any(|p| p.trim() == "design.selfware.substrate")
+                || all_pkgs.contains("design.selfware.substrate");
+            MeasuredBool::measured(found)
+        }
+        None if all_packages_probed_ok && !all_pkgs.is_empty() => {
+            MeasuredBool::measured(all_pkgs.contains("design.selfware.substrate"))
+        }
+        None => MeasuredBool::UNMEASURED,
+    };
+
+    let (packages_probed_ok, mut solana_pkgs): (bool, Vec<String>) =
+        match pkg_res.ok().filter(|r| r.success) {
+            Some(r) => {
+                let mut pkgs: Vec<String> = r
+                    .stdout
+                    .lines()
+                    .filter_map(|l| l.trim().strip_prefix("package:"))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                for p in &all_pkgs {
+                    if p.starts_with("com.solanamobile") {
+                        pkgs.push(p.clone());
+                    }
+                }
+                (true, pkgs)
+            }
+            None if all_packages_probed_ok && !all_pkgs.is_empty() => (
+                true,
+                all_pkgs
+                    .iter()
+                    .filter(|p| p.starts_with("com.solanamobile"))
+                    .cloned()
+                    .collect(),
+            ),
+            None => (false, Vec::new()),
+        };
     solana_pkgs.sort();
     solana_pkgs.dedup();
 
@@ -1342,26 +1592,35 @@ pub(crate) async fn probe_android_device_via_adb(
         .unwrap_or(0);
     let ram_measured = ram_mib > 0;
 
-    let mut cpu_simd = vec!["neon".to_string()];
+    let mut cpu_simd: Vec<String> = Vec::new();
     if let Ok(cpu_out) = cpu_res {
-        if cpu_out.success {
-            let lower = cpu_out.stdout.to_ascii_lowercase();
-            if lower.contains("asimddp") || lower.contains("dotprod") {
+        if cpu_out.success && !cpu_out.stdout.trim().is_empty() {
+            let tokens: std::collections::HashSet<&str> = cpu_out
+                .stdout
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|s| !s.is_empty())
+                .collect();
+            let has_tok = |want: &str| tokens.iter().any(|t| t.eq_ignore_ascii_case(want));
+            if has_tok("asimd") || has_tok("neon") {
+                cpu_simd.push("neon".into());
+            }
+            if has_tok("asimddp") || has_tok("dotprod") {
                 cpu_simd.push("dotprod".into());
             }
-            if lower.contains("i8mm") {
+            if has_tok("i8mm") {
                 cpu_simd.push("i8mm".into());
             }
-            if lower.contains("asimdhp") || lower.contains("fphp") {
+            if has_tok("asimdhp") || has_tok("fphp") {
                 cpu_simd.push("fp16".into());
             }
         }
     }
 
-    let has_seed_vault = solana_pkgs
-        .iter()
-        .any(|p| p == "com.solanamobile.seedvaultimpl")
-        || features.contains("com.solanamobile.seedvault");
+    let has_seed_vault_pkg = packages_probed_ok
+        && solana_pkgs
+            .iter()
+            .any(|p| p == "com.solanamobile.seedvaultimpl");
+    let has_seed_vault = has_seed_vault_pkg || features.contains("com.solanamobile.seedvault");
     let is_seeker = model.to_ascii_lowercase().contains("seeker")
         || (mfg.to_ascii_lowercase().contains("solana") && has_seed_vault);
 
@@ -1374,28 +1633,70 @@ pub(crate) async fn probe_android_device_via_adb(
     let has_back_cam = features.contains("android.hardware.camera");
     let has_front_cam = features.contains("android.hardware.camera.front");
     let has_flash = features.contains("android.hardware.camera.flash");
-    let has_mic = features.contains("android.hardware.microphone")
-        || features.contains("android.hardware.audio.output")
-        || is_seeker;
-    let has_vulkan = features.contains("android.hardware.vulkan.version")
-        || features.contains("android.hardware.vulkan.compute");
+    let has_mic = features.contains("android.hardware.microphone");
+    let has_speaker = features.contains("android.hardware.audio.output");
+    let gpu_backend = parse_android_vulkan_backend(&feat_out.stdout);
     let has_accel = features.contains("android.hardware.sensor.accelerometer");
+    let has_gyro = features.contains("android.hardware.sensor.gyroscope");
+    let has_compass = features.contains("android.hardware.sensor.compass");
     let has_fp = features.contains("android.hardware.fingerprint");
+    let has_face = features.contains("android.hardware.biometrics.face");
+    let has_iris = features.contains("android.hardware.biometrics.iris");
+    let has_biometric = has_fp || has_face || has_iris;
 
-    let default_vp = if is_seeker { (400, 890) } else { (412, 915) };
-    let viewport_px = match (
+    let has_haptics_measured = vib_res.ok().filter(|r| r.success).is_some_and(|r| {
+        let low = r.stdout.to_ascii_lowercase();
+        [
+            "vibratorids",
+            "vibrator_ids",
+            "mhasvibrator=true",
+            "defaultvibrator",
+            "vibratorinfo",
+        ]
+        .iter()
+        .any(|tok| low.contains(tok))
+    });
+    let has_telemetry_measured = bat_res.ok().filter(|r| r.success).is_some_and(|r| {
+        r.stdout.lines().any(|line| {
+            line.trim()
+                .strip_prefix("level:")
+                .is_some_and(|rest| rest.trim().parse::<u32>().is_ok())
+        })
+    });
+
+    let mut measured_sensors = Vec::new();
+    if has_accel {
+        measured_sensors.push("accelerometer".to_string());
+    }
+    if has_gyro {
+        measured_sensors.push("gyroscope".to_string());
+    }
+    if has_compass {
+        measured_sensors.push("magnetometer".to_string());
+    }
+    if has_barometer {
+        measured_sensors.push("barometer".to_string());
+    }
+
+    let parsed_vp = match (
         sz_res.ok().filter(|r| r.success),
         dn_res.ok().filter(|r| r.success),
     ) {
-        (Some(sz), Some(dn)) => parse_logical_viewport_px(&sz.stdout, &dn.stdout, default_vp),
-        _ => default_vp,
+        (Some(sz), Some(dn)) => parse_logical_viewport_px(&sz.stdout, &dn.stdout),
+        _ => None,
     };
-    let viewport_class = if viewport_px.0 < 390 {
-        "compact"
-    } else if viewport_px.0 >= 700 {
-        "foldable"
-    } else {
-        "flagship"
+    let (viewport_px, viewport_class) = match parsed_vp {
+        Some((w, h)) if w > 0 && h > 0 => {
+            let cls = if w < 390 {
+                "compact"
+            } else if w >= 700 {
+                "tablet"
+            } else {
+                "flagship"
+            };
+            ((w, h), cls)
+        }
+        _ => ((0, 0), "unmeasured"),
     };
 
     // Never invent a RAM floor when `/proc/meminfo` was unreadable (`AGENTS.md` Rule 3 & 4).
@@ -1419,8 +1720,24 @@ pub(crate) async fn probe_android_device_via_adb(
             }
             .into(),
         ),
-        ("audio_speaker".into(), "available".into()),
-        ("haptics".into(), "available".into()),
+        (
+            "audio_speaker".into(),
+            if has_speaker {
+                "available"
+            } else {
+                "unmeasured"
+            }
+            .into(),
+        ),
+        (
+            "haptics".into(),
+            if has_haptics_measured {
+                "available"
+            } else {
+                "unmeasured"
+            }
+            .into(),
+        ),
         (
             "camera_optical".into(),
             if has_back_cam || has_front_cam {
@@ -1477,8 +1794,10 @@ pub(crate) async fn probe_android_device_via_adb(
         ),
         (
             "biometric_hsm".into(),
-            if has_fp || has_strongbox {
+            if has_strongbox && has_biometric {
                 "available"
+            } else if has_strongbox || has_biometric {
+                "unmeasured"
             } else {
                 "hardware_absent"
             }
@@ -1493,7 +1812,15 @@ pub(crate) async fn probe_android_device_via_adb(
             }
             .into(),
         ),
-        ("system_telemetry".into(), "available".into()),
+        (
+            "system_telemetry".into(),
+            if has_telemetry_measured {
+                "available"
+            } else {
+                "unmeasured"
+            }
+            .into(),
+        ),
     ];
 
     let slug = if is_seeker {
@@ -1536,6 +1863,34 @@ pub(crate) async fn probe_android_device_via_adb(
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
 
+    let genesis_prop_present = gen_res.ok().filter(|r| r.success).is_some_and(|r| {
+        let clean = r.stdout.trim().to_ascii_lowercase();
+        !matches!(
+            clean.as_str(),
+            "" | "0" | "false" | "none" | "absent" | "null"
+        )
+    });
+    let has_genesis_token = solana_pkgs.iter().any(|p| {
+        matches!(
+            p.as_str(),
+            "com.solanamobile.genesis" | "com.solanamobile.genesistoken"
+        )
+    }) || features.contains("com.solanamobile.genesis")
+        || features.contains("com.solanamobile.genesistoken")
+        || genesis_prop_present;
+    let has_mwa_wallet = packages_probed_ok
+        && solana_pkgs.iter().any(|p| {
+            matches!(
+                p.as_str(),
+                "com.solanamobile.wallet" | "com.solanamobile.mwa" | "com.solanamobile.fakewallet"
+            )
+        });
+    let has_blink_browser = all_packages_probed_ok
+        && (all_pkgs.contains("com.android.chrome")
+            || all_pkgs.contains("com.google.android.webview"));
+    // ADB shell runs no JS `navigator.gpu` probe; never infer WebGPU from Vulkan `pm list features`.
+    let webgpu_state = "unmeasured";
+
     let profile = MobileDeviceProfile {
         slug,
         display_name,
@@ -1545,20 +1900,18 @@ pub(crate) async fn probe_android_device_via_adb(
         browserstack_os_version: None,
         soc,
         cpu_simd,
-        gpu_backend: if has_vulkan {
-            "vulkan_1_3".into()
-        } else {
-            "cpu_neon".into()
-        },
+        gpu_backend,
         ram_mib,
         ram_measured,
         recommended_model_tier: rec_tier.into(),
-        biometric_modality: if has_strongbox {
+        biometric_modality: if has_strongbox && has_biometric {
             "strongbox_biometric".into()
+        } else if has_biometric {
+            "biometric".into()
         } else {
-            "tee_biometric".into()
+            "none".into()
         },
-        strongbox_or_secure_enclave: has_strongbox || has_seed_vault,
+        strongbox_or_secure_enclave: has_strongbox,
         usb_host_supported: has_usb_host,
         cameras: CameraSummary {
             camera_count: u8::from(has_back_cam) + u8::from(has_front_cam),
@@ -1570,46 +1923,55 @@ pub(crate) async fn probe_android_device_via_adb(
         solana: SolanaMobileCapabilities {
             seed_vault_tee: if has_seed_vault {
                 "available".into()
+            } else if !packages_probed_ok {
+                "unmeasured".into()
             } else {
                 "hardware_absent".into()
             },
-            mobile_wallet_adapter_2: if has_seed_vault || !solana_pkgs.is_empty() {
+            mobile_wallet_adapter_2: if !packages_probed_ok {
+                "unmeasured".into()
+            } else if has_mwa_wallet {
                 "available".into()
             } else {
                 "optional_wallet_app".into()
             },
-            seeker_genesis_token: if is_seeker {
+            seeker_genesis_token: if has_genesis_token {
                 "available".into()
             } else {
-                "hardware_absent".into()
+                "unmeasured".into()
             },
-            solana_dapp_store: solana_pkgs
-                .iter()
-                .any(|p| p == "com.solanamobile.dappstore"),
-            seed_vault_package: if has_seed_vault {
+            solana_dapp_store: packages_probed_ok
+                && solana_pkgs
+                    .iter()
+                    .any(|p| p == "com.solanamobile.dappstore"),
+            solana_dapp_store_measured: packages_probed_ok,
+            seed_vault_package: if has_seed_vault_pkg {
                 Some("com.solanamobile.seedvaultimpl".into())
             } else {
                 None
             },
         },
         web: WebCompanionCapabilities {
-            browser_engine: "blink_chrome".into(),
-            webgpu: if has_vulkan {
-                "available".into()
+            browser_engine: if has_blink_browser {
+                "blink_chrome".into()
             } else {
-                "flag_or_version_gated".into()
+                "unmeasured".into()
             },
-            webaudio_pcm: true,
-            speech_synthesis: true,
-            webauthn_passkeys: true,
+            webgpu: webgpu_state.into(),
+            webaudio_pcm: None,
+            speech_synthesis: None,
+            webauthn_passkeys: None,
             viewport_logical_px: viewport_px,
             viewport_class: viewport_class.into(),
-            refresh_rate_hz: 120,
+            refresh_rate_hz: None,
         },
         verified_live: true,
+        airgap_verified: false,
+        hardware_biometric_enrolled: false,
         measurement_source: "adb_live_probe".into(),
         probed_at_ms: now_ms,
         notes: Vec::new(),
+        sensor_names: Some(measured_sensors),
     };
     let inv = profile.to_peripheral_inventory_json();
 
@@ -1784,14 +2146,14 @@ pub(crate) fn build_browserstack_test_plan(
         .map(|p| {
             json!({
                 "slug": p.slug,
-                "browserName": if p.platform == "ios" { "safari" } else { "chrome" },
+                "browserName": if p.platform == "ios" { "iphone" } else { "android" },
                 "bstack:options": {
                     "projectName": project_name,
                     "buildName": "selfware-phi-mobile-web-matrix",
                     "sessionName": format!("{}_phi_companion_and_web_capabilities", p.slug),
                     "deviceName": p.browserstack_device_name,
                     "osVersion": p.browserstack_os_version,
-                    "realMobile": true,
+                    "realMobile": "true",
                     "local": true,
                 },
                 "probe_script": MOBILE_WEB_CAPABILITY_PROBE_JS,
@@ -1799,12 +2161,71 @@ pub(crate) fn build_browserstack_test_plan(
                     "capabilities.webassembly === true",
                     "capabilities.webaudio_pcm === true",
                     "capabilities.webauthn_passkeys === true",
-                    "document.documentElement.scrollWidth <= window.innerWidth",
-                    "overlap(phiRigBounds, captionBounds) === 0",
+                    "horizontalOverflow === false",
+                    "phiOverlapPx === 0",
                 ],
             })
         })
         .collect();
+
+    let desktop_web_targets = vec![
+        json!({
+            "slug": "windows_11_desktop",
+            "os": "Windows",
+            "osVersion": "11",
+            "browsers": ["chrome", "edge", "firefox"],
+            "resolution": "1920x1080",
+            "browserstack_supported": true,
+            "runner": "browserstack_automate",
+            "local": true,
+        }),
+        json!({
+            "slug": "windows_10_desktop",
+            "os": "Windows",
+            "osVersion": "10",
+            "browsers": ["chrome", "edge", "firefox"],
+            "resolution": "1920x1080",
+            "browserstack_supported": true,
+            "runner": "browserstack_automate",
+            "local": true,
+        }),
+        json!({
+            "slug": "osx_sequoia_desktop",
+            "os": "OS X",
+            "osVersion": "Sequoia",
+            "browsers": ["safari", "chrome"],
+            "resolution": "1920x1080",
+            "browserstack_supported": true,
+            "runner": "browserstack_automate",
+            "local": true,
+        }),
+        json!({
+            "slug": "osx_sonoma_desktop",
+            "os": "OS X",
+            "osVersion": "Sonoma",
+            "browsers": ["safari", "chrome"],
+            "resolution": "1920x1080",
+            "browserstack_supported": true,
+            "runner": "browserstack_automate",
+            "local": true,
+        }),
+        json!({
+            "slug": "linux_local_container_chromium",
+            "os": "Linux (local/container)",
+            "osVersion": "local_or_container",
+            "browsers": ["chromium"],
+            "resolution": "1920x1080",
+            "browserstack_supported": false,
+            "runner": "local_or_container_playwright_chromium",
+            "notes": "BrowserStack Automate catalog has 0 Linux rows; run honestly via local or container Playwright/Chromium.",
+        }),
+    ];
+
+    let ios_safari_webdriver_rules = vec![
+        "Use `get_element_attribute` (`name: \"value\"`) instead of `get_element_property` (HTTP 405 Method Not Allowed on Safari for iOS).",
+        "Never rely on `\\n` in `send_keys` to submit forms on Safari for iOS; locate the submit button, call `scroll_to_element` if needed, and invoke `click_element`.",
+        "Prefer `scroll_to_element` over `scroll_page(\"bottom\")`, or re-read resting `scrollY` with `scroll_page(0)` before measuring coordinates.",
+    ];
 
     let usb_targets: Vec<Value> = fleet
         .iter()
@@ -1832,6 +2253,8 @@ pub(crate) fn build_browserstack_test_plan(
         "app_automate_xcuitest_batches": chunk_cloud("ios"),
         "appium_capabilities": appium_caps,
         "automate_mobile_web_targets": web_targets,
+        "desktop_web_targets": desktop_web_targets,
+        "ios_safari_webdriver_rules": ios_safari_webdriver_rules,
         "physical_usb_targets": usb_targets,
     })
 }
@@ -1879,7 +2302,7 @@ pub(crate) fn render_mobile_agent_prompt(
     let mut lines: Vec<String> = vec![
         "# Selfware Sovereign Mobile Substrate".into(),
         String::new(),
-        "Build declarative apps for SwiftUI (iOS) & Jetpack Compose (Android/Seeker) on pure-Rust `selfware-mobile` C-ABI. Honor capability provenance strictly: never assume a sensor, USB host, or Seed Vault unless `available`; wire fallbacks when `hardware_absent` or `permission_required`.".into(),
+        "Build declarative apps for SwiftUI (iOS) & Jetpack Compose (Android/Seeker) on pure-Rust `selfware-mobile` C-ABI. Honor capability provenance strictly: never assume a sensor, USB host, WebGPU, or Seed Vault unless `verified_live` is `true` AND the capability is measured `available`; wire fallbacks whenever a row is unprobed (`verified_live: false`), `unmeasured`, `hardware_absent`, or `permission_required`.".into(),
         String::new(),
         "## 1. On-Device Voice Router Tools (FunctionGemma 270M, `tool_choice=\"required\"`)".into(),
         format!("- **Canonical Router Tools ({})**: `{}`.", FUNCTIONGEMMA_ROUTER_TOOLS.len(), FUNCTIONGEMMA_ROUTER_TOOLS.join("`, `")),
@@ -1908,9 +2331,9 @@ pub(crate) fn render_mobile_agent_prompt(
     lines.extend([
         String::new(),
         "## 4. Solana Seeker (Chapter 2) Exclusive Blocks & Fallbacks".into(),
-        "- **Seed Vault TEE (`com.solanamobile.seedvaultimpl` v1.1+)**: Available on `solana_seeker`; use `ACTION_AUTHORIZE_SEED_ACCESS`/`GET_PUBLIC_KEY`/`SIGN_TRANSACTION`/`SIGN_MESSAGE` (never raw seed export).".into(),
-        "- **MWA 2.0 (`com.solanamobile.wallet`)**: Native on `solana_seeker`; optional on stock Android; `deep_link_only` on iOS (fallback: `biometric_challenge` / `webauthn_passkeys` / `qr_barcode`).".into(),
-        "- **SGT (`com.solanamobile.rewards`, `dappstore`) & `usb_host`**: Soft-gate SGT perks; `usb_host` is `available` on Android/Seeker (`usb_enumerate`/`usb_transfer`) and `hardware_absent` on iOS (fallback: `ble_gatt` / `nfc_ndef`).".into(),
+        "- **Seed Vault TEE (`com.solanamobile.seedvaultimpl` v1.1+)**: Assume ONLY when `verified_live: true` and `seed_vault_tee: available`; use `ACTION_AUTHORIZE_SEED_ACCESS`/`GET_PUBLIC_KEY`/`SIGN_TRANSACTION`/`SIGN_MESSAGE` (never raw seed export).".into(),
+        "- **MWA 2.0 (`com.solanamobile.wallet`)**: Native when `verified_live: true` and `available`; optional on stock Android; `deep_link_only` on iOS (fallback: `biometric_challenge` / `webauthn_passkeys` / `qr_barcode`).".into(),
+        "- **SGT (`com.solanamobile.rewards`, `dappstore`) & `usb_host`**: Soft-gate SGT perks; assume `usb_host` (`usb_enumerate`/`usb_transfer`) ONLY when `verified_live: true` and `usb_host: available` (`hardware_absent` on iOS; fallback: `ble_gatt` / `nfc_ndef`).".into(),
         String::new(),
         "## 5. Target Phone Capability Matrix (Provenance-Labeled)".into(),
         "| Device | OS | Viewport | RAM / Tier | GPU | USB Host | Biometric HSM | Solana Seed Vault / MWA | Provenance |".into(),
@@ -1923,27 +2346,38 @@ pub(crate) fn render_mobile_agent_prompt(
         } else {
             format!("unprobed ({})", p.measurement_source)
         };
-        let ram_label = if p.verified_live && !p.ram_measured {
-            format!("unmeasured (`{}`)", p.recommended_model_tier)
-        } else {
+        let ram_label = if p.verified_live && p.ram_measured {
             format!("{} MiB (`{}`)", p.ram_mib, p.recommended_model_tier)
+        } else {
+            format!("unmeasured (`{}`)", p.recommended_model_tier)
+        };
+        let clamp_unprobed = |val: &str| -> String {
+            if !p.verified_live && matches!(val, "available" | "supported") {
+                "unmeasured".to_string()
+            } else {
+                val.to_string()
+            }
         };
         let (w_px, h_px) = p.web.viewport_logical_px;
+        let hz_label = match p.web.refresh_rate_hz {
+            Some(hz) => format!("@{hz}Hz"),
+            None => "@unmeasured".to_string(),
+        };
         lines.push(format!(
-            "| {} (`{}`) | {} | `{}` {}x{} @{}Hz | {} | `{}` | `{}` | `{}` | SeedVault=`{}`, MWA=`{}` | {} |",
+            "| {} (`{}`) | {} | `{}` {}x{} {} | {} | `{}` | `{}` | `{}` | SeedVault=`{}`, MWA=`{}` | {} |",
             p.display_name,
             p.slug,
             p.os_version,
             p.web.viewport_class,
             w_px,
             h_px,
-            p.web.refresh_rate_hz,
+            hz_label,
             ram_label,
-            p.gpu_backend,
-            p.interface_availability("usb_host"),
-            p.biometric_modality,
-            p.solana.seed_vault_tee,
-            p.solana.mobile_wallet_adapter_2,
+            if p.verified_live { p.gpu_backend.as_str() } else { "unmeasured" },
+            clamp_unprobed(p.interface_availability("usb_host")),
+            if p.verified_live { p.biometric_modality.as_str() } else { "unmeasured" },
+            clamp_unprobed(&p.solana.seed_vault_tee),
+            clamp_unprobed(&p.solana.mobile_wallet_adapter_2),
             prov
         ));
     }
@@ -1993,14 +2427,20 @@ fn read_cli_json_input(path_or_dash: &str) -> Result<String> {
     }
 
     let path = std::path::Path::new(path_or_dash);
-    if crate::safety::source_context::path_contains_private_discovery_state(path) {
-        bail!(
-            "refusing to read JSON input inside private discovery directory: {}",
-            path.display()
-        );
-    }
-    let file = std::fs::File::open(path)
-        .map_err(|e| anyhow::anyhow!("failed to open '{}': {e}", path.display()))?;
+    crate::boot::model::validate_safe_host_target_path(path).map_err(|e| {
+        anyhow::anyhow!("refusing unsafe JSON input path '{}': {e}", path.display())
+    })?;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path);
+    let file = file.map_err(|e| anyhow::anyhow!("failed to open '{}': {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take((MAX_JSON_INPUT_BYTES + 1) as u64)
         .read_to_end(&mut buf)?;
@@ -2088,7 +2528,7 @@ pub async fn mobile_slash_text(arg: &str) -> String {
             let mut out = String::new();
             if let Some(ref prof) = live.profile {
                 out.push_str(&format!(
-                    "/mobile: LIVE ADB device {} (serial={}, slug={}, seeker={})\n  OS: {} | SoC: {} | GPU: {} | RAM: {} MiB | tier: {}\n  Solana SMS 2.0: seed_vault_tee={}, mwa2={}, pkgs={:?}\n",
+                    "/mobile: LIVE ADB device {} (serial={}, slug={}, seeker={})\n  OS: {} | SoC: {} | GPU: {} | RAM: {} | tier: {}\n  Solana SMS 2.0: seed_vault_tee={}, mwa2={}, pkgs={:?}\n",
                     prof.display_name,
                     live.serial.as_deref().unwrap_or("?"),
                     prof.slug,
@@ -2096,7 +2536,11 @@ pub async fn mobile_slash_text(arg: &str) -> String {
                     prof.os_version,
                     prof.soc,
                     prof.gpu_backend,
-                    prof.ram_mib,
+                    if prof.ram_measured {
+                        format!("{} MiB", prof.ram_mib)
+                    } else {
+                        "unmeasured".to_string()
+                    },
                     prof.recommended_model_tier,
                     prof.solana.seed_vault_tee,
                     prof.solana.mobile_wallet_adapter_2,
@@ -2171,7 +2615,20 @@ pub async fn mobile_slash_text(arg: &str) -> String {
             ),
             Err(e) => format!("/mobile align error: {e}"),
         },
-        _ => "Usage: `/mobile [probe [serial] | fleet | prompt [slug...] | align]`".to_string(),
+        "pair" => {
+            let ep_opt = (!rest.is_empty()).then_some(rest);
+            match build_sovereign_mesh_pairing_bundle(ep_opt, false) {
+                Ok(b) => format!(
+                    "/mobile pair (Sovereign Zero-Cloud Mesh):\n  Endpoint   : {}\n  Fingerprint: {}\n  TOTP (30s) : {}\n  URI        : {}",
+                    b["endpoint"].as_str().unwrap_or(""),
+                    b["fingerprint_hex"].as_str().unwrap_or(""),
+                    b["totp_code"].as_str().unwrap_or(""),
+                    b["pairing_uri"].as_str().unwrap_or(""),
+                ),
+                Err(e) => format!("/mobile pair error: {e}"),
+            }
+        }
+        _ => "Usage: `/mobile [probe [serial] | fleet | prompt [slug...] | align | pair [endpoint]]`".to_string(),
     }
 }
 
@@ -2257,7 +2714,11 @@ pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
                     "  OS: {} | SoC: {} | SIMD: {} | GPU: {} | RAM: {}",
                     prof.os_version,
                     prof.soc,
-                    prof.cpu_simd.join(","),
+                    if prof.cpu_simd.is_empty() {
+                        "unmeasured".to_string()
+                    } else {
+                        prof.cpu_simd.join(",")
+                    },
                     prof.gpu_backend,
                     if prof.ram_measured {
                         format!("{} MiB ({})", prof.ram_mib, prof.recommended_model_tier)
@@ -2544,7 +3005,509 @@ pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
             }
             Ok(())
         }
+        MobileCommands::Pair { endpoint, qr, json } => {
+            let bundle = build_sovereign_mesh_pairing_bundle(endpoint.as_deref(), *qr)?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&bundle)?);
+            } else {
+                println!(
+                    "# Sovereign Zero-Cloud Device Mesh Pairing (RFC 8032 Ed25519 + TOTP-SHA256)"
+                );
+                println!(
+                    "  Endpoint           : {}",
+                    bundle["endpoint"].as_str().unwrap_or("")
+                );
+                println!(
+                    "  Desktop Public Key : {}",
+                    bundle["desktop_public_key_hex"].as_str().unwrap_or("")
+                );
+                println!(
+                    "  SHA-256 Fingerprint: {}",
+                    bundle["fingerprint_hex"].as_str().unwrap_or("")
+                );
+                println!(
+                    "  6-Digit TOTP Code  : {} (step={}s, expires_in={}s)",
+                    bundle["totp_code"].as_str().unwrap_or(""),
+                    bundle["totp_step_secs"].as_u64().unwrap_or(30),
+                    bundle["totp_expires_in_secs"].as_u64().unwrap_or(30),
+                );
+                println!(
+                    "  Pairing URI        : {}",
+                    bundle["pairing_uri"].as_str().unwrap_or("")
+                );
+                if let Some(ascii_qr) = bundle["ascii_qr"].as_str() {
+                    println!("\n{ascii_qr}");
+                }
+            }
+            Ok(())
+        }
     }
+}
+
+/// Default local `self-evolve` / Sovereign Device Mesh HTTP endpoint when `--endpoint` is omitted.
+const DEFAULT_MESH_PAIR_ENDPOINT: &str = "http://127.0.0.1:7777";
+
+fn validate_sovereign_mesh_endpoint(raw_endpoint: Option<&str>) -> Result<String> {
+    let candidate = raw_endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_MESH_PAIR_ENDPOINT);
+    let parsed = url::Url::parse(candidate)
+        .map_err(|e| anyhow::anyhow!("invalid --endpoint URL '{candidate}': {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        bail!(
+            "--endpoint must use http:// or https:// scheme, got '{}'",
+            parsed.scheme()
+        );
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("--endpoint must not contain embedded userinfo credentials");
+    }
+    if parsed.fragment().is_some() || parsed.query().is_some() {
+        bail!("--endpoint must be a clean base URL without query or fragment");
+    }
+    let Some(host_str) = parsed.host_str() else {
+        bail!("--endpoint is missing a host authority");
+    };
+    let unbracketed = host_str.trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        if !crate::evolve::server::device_mesh::is_allowed_mesh_peer_ip(ip) {
+            bail!(
+                "--endpoint IP '{ip}' is outside sovereign loopback/RFC1918/Tailscale-CGNAT/ULA mesh boundary"
+            );
+        }
+    } else {
+        let tier = crate::boot::endpoint_scout::classify_endpoint_privacy_tier(candidate);
+        if !matches!(
+            tier,
+            crate::boot::endpoint_scout::PrivacyTier::SovereignLoopback
+                | crate::boot::endpoint_scout::PrivacyTier::PrivateLanCompute
+        ) {
+            bail!(
+                "--endpoint '{candidate}' classified as non-sovereign tier {:?}; refusing cloud/public mesh pairing URI",
+                tier
+            );
+        }
+    }
+    Ok(candidate.trim_end_matches('/').to_string())
+}
+
+fn resolve_best_effort_local_mesh_upstream() -> (String, String) {
+    const FALLBACK_ENDPOINT: &str = "http://127.0.0.1:8787/v1";
+    const FALLBACK_MODEL: &str = "lfm3-1.7b-gsq-1gb";
+
+    let Ok(cfg) = crate::config::Config::load(None) else {
+        return (FALLBACK_ENDPOINT.to_string(), FALLBACK_MODEL.to_string());
+    };
+    let raw_ep = cfg.endpoint.trim();
+    let clean_ep = if !raw_ep.is_empty()
+        && matches!(
+            crate::boot::endpoint_scout::classify_endpoint_privacy_tier(raw_ep),
+            crate::boot::endpoint_scout::PrivacyTier::SovereignLoopback
+                | crate::boot::endpoint_scout::PrivacyTier::PrivateLanCompute
+        ) {
+        let scrubbed =
+            crate::config::redact_endpoint(&crate::api::usage::scrub_endpoint_url(raw_ep));
+        if scrubbed.contains("REDACTED") || scrubbed.contains("<redacted>") {
+            FALLBACK_ENDPOINT.to_string()
+        } else {
+            scrubbed
+        }
+    } else {
+        FALLBACK_ENDPOINT.to_string()
+    };
+
+    let raw_model = cfg.model.trim();
+    let clean_model = if raw_model.is_empty() {
+        FALLBACK_MODEL.to_string()
+    } else {
+        crate::api::usage::redact_and_bound_preview(raw_model, 128)
+    };
+    (clean_ep, clean_model)
+}
+
+/// Build a Sovereign Device Mesh pairing bundle (`selfware mobile pair [--endpoint ...] [--qr] [--json]`)
+/// backed by the workspace's persistent owner-only bootstrap identity (`.selfware/mesh_hub_identity.json`).
+pub(crate) fn build_sovereign_mesh_pairing_bundle(
+    endpoint: Option<&str>,
+    include_qr: bool,
+) -> Result<Value> {
+    let project_root = std::env::current_dir().map_err(|e| {
+        anyhow::anyhow!(
+            "failed to resolve current workspace directory for mobile mesh pairing: {e}"
+        )
+    })?;
+    build_sovereign_mesh_pairing_bundle_for_project(&project_root, endpoint, include_qr)
+}
+
+/// Build a Sovereign Device Mesh pairing bundle for an explicit `project_root`, loading or
+/// creating `<project_root>/.selfware/mesh_hub_identity.json` (`0600`, `O_NOFOLLOW`, `nlink == 1`)
+/// so the QR/TOTP bundle matches a running `EvolveServer` on the same workspace.
+pub(crate) fn build_sovereign_mesh_pairing_bundle_for_project(
+    project_root: &std::path::Path,
+    endpoint: Option<&str>,
+    include_qr: bool,
+) -> Result<Value> {
+    let (upstream_endpoint, configured_model) = resolve_best_effort_local_mesh_upstream();
+    let hub = crate::evolve::server::device_mesh::DeviceMeshHub::load_or_create(
+        project_root,
+        upstream_endpoint,
+        configured_model,
+    )
+    .map_err(|e| anyhow::anyhow!("failed loading sovereign mesh bootstrap identity: {e}"))?;
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    build_sovereign_mesh_pairing_bundle_with_hub(&hub, endpoint, unix_ms, include_qr)
+}
+
+/// Deterministic helper building a Sovereign Device Mesh pairing bundle from an explicit `DeviceMeshHub` and clock.
+pub(crate) fn build_sovereign_mesh_pairing_bundle_with_hub(
+    hub: &crate::evolve::server::device_mesh::DeviceMeshHub,
+    endpoint: Option<&str>,
+    unix_ms: u64,
+    include_qr: bool,
+) -> Result<Value> {
+    hub.check_identity_health()
+        .map_err(|e| anyhow::anyhow!("sovereign mesh bootstrap identity invalid: {e}"))?;
+    let clean_endpoint = validate_sovereign_mesh_endpoint(endpoint)?;
+    let bootstrap = hub.bootstrap_for_endpoint(&clean_endpoint);
+    let pairing_uri = bootstrap.pairing_uri();
+    let totp_code = bootstrap.totp_code_at(unix_ms);
+    let step_secs = bootstrap.totp_step_secs.max(1);
+    let totp_expires_in_secs = step_secs - ((unix_ms / 1000) % step_secs);
+    let ascii_qr = if include_qr {
+        Some(render_iso18004_ascii_qr(pairing_uri.as_str())?)
+    } else {
+        None
+    };
+    Ok(json!({
+        "ok": true,
+        "version": bootstrap.version,
+        "hub_id": bootstrap.hub_id,
+        "endpoint": bootstrap.endpoint,
+        "pairing_uri": pairing_uri.as_str(),
+        "desktop_public_key_hex": bootstrap.desktop_public_key_hex,
+        "fingerprint_hex": bootstrap.fingerprint_hex,
+        "totp_code": totp_code,
+        "totp_step_secs": bootstrap.totp_step_secs,
+        "totp_expires_in_secs": totp_expires_in_secs,
+        "cloud_bytes_sent": 0,
+        "ascii_qr": ascii_qr,
+    }))
+}
+
+fn qr_gf256_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut acc = 0u8;
+    for _ in 0..8 {
+        if (b & 1) != 0 {
+            acc ^= a;
+        }
+        let carry = (a & 0x80) != 0;
+        a <<= 1;
+        if carry {
+            a ^= 0x1d;
+        }
+        b >>= 1;
+    }
+    acc
+}
+
+fn qr_rs_remainder(data: &[u8], ec_len: usize) -> Vec<u8> {
+    let mut gen = vec![1u8];
+    let mut root = 1u8;
+    for _ in 0..ec_len {
+        let mut next = vec![0u8; gen.len() + 1];
+        for (i, &coef) in gen.iter().enumerate() {
+            next[i] ^= coef;
+            next[i + 1] ^= qr_gf256_mul(coef, root);
+        }
+        gen = next;
+        root = qr_gf256_mul(root, 2);
+    }
+
+    let mut rem = vec![0u8; ec_len];
+    for &byte in data {
+        let factor = byte ^ rem[0];
+        rem.rotate_left(1);
+        rem[ec_len - 1] = 0;
+        for (slot, &g) in rem.iter_mut().zip(&gen[1..]) {
+            *slot ^= qr_gf256_mul(g, factor);
+        }
+    }
+    rem
+}
+
+/// Pure-Rust ISO/IEC 18004 Level-L Byte-mode compact terminal QR renderer (`▀`, `▄`, `█`, ` `).
+pub(crate) fn render_iso18004_ascii_qr(payload: &str) -> Result<String> {
+    let bytes = payload.as_bytes();
+    let (version, size, align, blocks): (u32, usize, &[usize], &[(usize, usize, usize)]) =
+        if bytes.len() <= 78 {
+            (4, 33, &[6, 26], &[(1, 80, 20)])
+        } else if bytes.len() <= 271 {
+            (10, 57, &[6, 28, 50], &[(2, 68, 18), (2, 69, 18)])
+        } else if bytes.len() <= 425 {
+            (13, 69, &[6, 34, 62], &[(4, 107, 26)])
+        } else {
+            bail!(
+                "QR payload length {} exceeds compact terminal QR capacity (425 bytes)",
+                bytes.len()
+            );
+        };
+
+    let total_data_cw: usize = blocks.iter().map(|(cnt, dcw, _)| cnt * dcw).sum();
+    let mut bits = Vec::with_capacity(total_data_cw * 8);
+    let push_bits = |out: &mut Vec<bool>, val: usize, width: usize| {
+        for shift in (0..width).rev() {
+            out.push(((val >> shift) & 1) == 1);
+        }
+    };
+    // Byte mode indicator (0100) + character count (8 bits for v<=9, 16 bits for v>=10).
+    push_bits(&mut bits, 0b0100, 4);
+    push_bits(&mut bits, bytes.len(), if version <= 9 { 8 } else { 16 });
+    for &b in bytes {
+        push_bits(&mut bits, usize::from(b), 8);
+    }
+    let max_bits = total_data_cw * 8;
+    let term_zeros = 4.min(max_bits.saturating_sub(bits.len()));
+    bits.resize(bits.len() + term_zeros, false);
+    while !bits.len().is_multiple_of(8) {
+        bits.push(false);
+    }
+
+    let mut data_cw = Vec::with_capacity(total_data_cw);
+    for chunk in bits.chunks_exact(8) {
+        let mut byte = 0u8;
+        for &bit in chunk {
+            byte = (byte << 1) | u8::from(bit);
+        }
+        data_cw.push(byte);
+    }
+    for idx in data_cw.len()..total_data_cw {
+        data_cw.push(if (idx - bits.len() / 8).is_multiple_of(2) {
+            0xec
+        } else {
+            0x11
+        });
+    }
+
+    let mut block_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut offset = 0usize;
+    let mut max_dcw = 0usize;
+    let mut ec_len = 0usize;
+    for &(count, dcw, ecw) in blocks {
+        max_dcw = max_dcw.max(dcw);
+        ec_len = ecw;
+        for _ in 0..count {
+            let slice = data_cw[offset..offset + dcw].to_vec();
+            offset += dcw;
+            let ec = qr_rs_remainder(&slice, ecw);
+            block_pairs.push((slice, ec));
+        }
+    }
+
+    let mut interleaved = Vec::with_capacity(total_data_cw + block_pairs.len() * ec_len);
+    for col in 0..max_dcw {
+        for (d, _) in &block_pairs {
+            if col < d.len() {
+                interleaved.push(d[col]);
+            }
+        }
+    }
+    for col in 0..ec_len {
+        for (_, e) in &block_pairs {
+            interleaved.push(e[col]);
+        }
+    }
+
+    let mut grid: Vec<Vec<Option<bool>>> = vec![vec![None; size]; size];
+    let mut is_func: Vec<Vec<bool>> = vec![vec![false; size]; size];
+    macro_rules! set_func {
+        ($r:expr, $c:expr, $dark:expr) => {{
+            let (r_idx, c_idx) = ($r, $c);
+            grid[r_idx][c_idx] = Some($dark);
+            is_func[r_idx][c_idx] = true;
+        }};
+    }
+
+    // 3 corner 7x7 finder patterns + 1-module white separators.
+    for &(fr, fc) in &[(0usize, 0usize), (0, size - 7), (size - 7, 0)] {
+        for dr in -1isize..=7 {
+            for dc in -1isize..=7 {
+                let nr = fr as isize + dr;
+                let nc = fc as isize + dc;
+                if nr >= 0 && nr < size as isize && nc >= 0 && nc < size as isize {
+                    let dark = (0..=6).contains(&dr)
+                        && (0..=6).contains(&dc)
+                        && (dr == 0
+                            || dr == 6
+                            || dc == 0
+                            || dc == 6
+                            || ((2..=4).contains(&dr) && (2..=4).contains(&dc)));
+                    set_func!(nr as usize, nc as usize, dark);
+                }
+            }
+        }
+    }
+
+    // 5x5 alignment patterns skipping the 3 finder corners.
+    for &ar in align {
+        for &ac in align {
+            let overlaps_finder =
+                (ar <= 8 && (ac <= 8 || ac >= size - 9)) || (ar >= size - 9 && ac <= 8);
+            if overlaps_finder {
+                continue;
+            }
+            for dr in -2isize..=2 {
+                for dc in -2isize..=2 {
+                    let dark = dr.abs().max(dc.abs()) != 1;
+                    set_func!(
+                        (ar as isize + dr) as usize,
+                        (ac as isize + dc) as usize,
+                        dark
+                    );
+                }
+            }
+        }
+    }
+
+    // Timing lines (row 6 and col 6).
+    for i in 8..(size - 8) {
+        if !is_func[6][i] {
+            set_func!(6, i, i.is_multiple_of(2));
+        }
+        if !is_func[i][6] {
+            set_func!(i, 6, i.is_multiple_of(2));
+        }
+    }
+
+    // Reserve format information + dark module.
+    for i in 0..9 {
+        if i != 6 && !is_func[8][i] {
+            set_func!(8, i, false);
+        }
+        if i != 6 && !is_func[i][8] {
+            set_func!(i, 8, false);
+        }
+    }
+    for i in 0..8 {
+        set_func!(8, size - 1 - i, false);
+        if i < 7 {
+            set_func!(size - 1 - i, 8, false);
+        }
+    }
+    set_func!(size - 8, 8, true);
+
+    // 18-bit BCH version information for v >= 7.
+    if version >= 7 {
+        let mut rem = version << 12;
+        for i in (0..6).rev() {
+            if (rem & (1 << (i + 12))) != 0 {
+                rem ^= 0x1f25 << i;
+            }
+        }
+        let vbits = (version << 12) | rem;
+        for i in 0..18usize {
+            let dark = ((vbits >> i) & 1) == 1;
+            let a = i / 3;
+            let b = size - 11 + (i % 3);
+            set_func!(a, b, dark);
+            set_func!(b, a, dark);
+        }
+    }
+
+    // Zig-zag codeword placement with Mask 0 ((r + c) % 2 == 0).
+    let mut bit_idx = 0usize;
+    let total_stream_bits = interleaved.len() * 8;
+    let mut upward = true;
+    let mut col = size as isize - 1;
+    while col >= 1 {
+        if col == 6 {
+            col -= 1;
+        }
+        let c_usize = col as usize;
+        for step in 0..size {
+            let r = if upward { size - 1 - step } else { step };
+            for dc in [0usize, 1usize] {
+                let cc = c_usize - dc;
+                if !is_func[r][cc] {
+                    let raw_bit = if bit_idx < total_stream_bits {
+                        ((interleaved[bit_idx / 8] >> (7 - (bit_idx % 8))) & 1) == 1
+                    } else {
+                        false
+                    };
+                    bit_idx += 1;
+                    let masked = if (r + cc).is_multiple_of(2) {
+                        !raw_bit
+                    } else {
+                        raw_bit
+                    };
+                    grid[r][cc] = Some(masked);
+                }
+            }
+        }
+        upward = !upward;
+        col -= 2;
+    }
+
+    // 15-bit BCH format info for Level L (0b01) + Mask 0 (0b000), XOR 0x5412.
+    let fmt_data: u32 = 0b01_000;
+    let mut fmt_rem = fmt_data << 10;
+    for i in (0..5).rev() {
+        if (fmt_rem & (1 << (i + 10))) != 0 {
+            fmt_rem ^= 0x537 << i;
+        }
+    }
+    let fbits = ((fmt_data << 10) | fmt_rem) ^ 0x5412;
+    let fmt_bit = |idx: usize| ((fbits >> idx) & 1) == 1;
+    for (i, cell) in grid[8].iter_mut().enumerate().take(6) {
+        *cell = Some(fmt_bit(i));
+    }
+    grid[8][7] = Some(fmt_bit(6));
+    grid[8][8] = Some(fmt_bit(7));
+    grid[7][8] = Some(fmt_bit(8));
+    for i in 9..15 {
+        grid[14 - i][8] = Some(fmt_bit(i));
+    }
+    for i in 0..8 {
+        grid[8][size - 1 - i] = Some(fmt_bit(i));
+    }
+    for i in 8..15 {
+        grid[size - 15 + i][8] = Some(fmt_bit(i));
+    }
+
+    // Render with 2-module quiet zone using half-blocks (2 vertical modules per line).
+    let quiet = 2isize;
+    let span = size as isize + quiet * 2;
+    let is_dark = |r: isize, c: isize| -> bool {
+        if r < 0 || c < 0 || r >= size as isize || c >= size as isize {
+            false
+        } else {
+            grid[r as usize][c as usize].unwrap_or(false)
+        }
+    };
+    let mut out = String::new();
+    let mut r = -quiet;
+    while r < span - quiet {
+        for c in -quiet..(size as isize + quiet) {
+            let top = is_dark(r, c);
+            let bot = is_dark(r + 1, c);
+            let ch = match (top, bot) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            };
+            out.push(ch);
+        }
+        r += 2;
+        if r < span - quiet {
+            out.push('\n');
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2611,11 +3574,16 @@ mod tests {
                         ["getprop", "ro.build.version.release"] => "16\n",
                         ["getprop", "ro.build.version.sdk"] => "36\n",
                         ["getprop", "ro.soc.model"] => "MT6878\n",
+                        ["getprop", "ro.solanamobile.genesis"] => "1\n",
                         ["pm", "list", "features"] => concat!(
+                            "feature:android.hardware.microphone\n",
+                            "feature:android.hardware.audio.output\n",
                             "feature:android.hardware.camera\n",
                             "feature:android.hardware.camera.front\n",
                             "feature:android.hardware.camera.flash\n",
                             "feature:android.hardware.sensor.accelerometer\n",
+                            "feature:android.hardware.sensor.gyroscope\n",
+                            "feature:android.hardware.sensor.compass\n",
                             "feature:android.hardware.sensor.barometer\n",
                             "feature:android.hardware.bluetooth_le\n",
                             "feature:android.hardware.nfc\n",
@@ -2626,9 +3594,20 @@ mod tests {
                             "feature:android.hardware.vulkan.compute\n",
                             "feature:android.hardware.vulkan.version=4206592\n",
                         ),
+                        ["pm", "list", "packages"] => concat!(
+                            "package:com.android.chrome\n",
+                            "package:com.google.android.webview\n",
+                            "package:com.solanamobile.seedvaultimpl\n",
+                            "package:com.solanamobile.wallet\n",
+                            "package:com.solanamobile.genesis\n",
+                            "package:com.solanamobile.dappstore\n",
+                            "package:com.solanamobile.rewards\n",
+                            "package:design.selfware.substrate\n",
+                        ),
                         ["pm", "list", "packages", "com.solanamobile"] => concat!(
                             "package:com.solanamobile.seedvaultimpl\n",
                             "package:com.solanamobile.wallet\n",
+                            "package:com.solanamobile.genesis\n",
                             "package:com.solanamobile.dappstore\n",
                             "package:com.solanamobile.rewards\n",
                         ),
@@ -2641,6 +3620,10 @@ mod tests {
                         }
                         ["wm", "size"] => "Physical size: 1200x2670\n",
                         ["wm", "density"] => "Physical density: 480\n",
+                        ["dumpsys", "vibrator_manager"] => {
+                            "VibratorManagerService:\n  vibratorIds: [0]\n"
+                        }
+                        ["dumpsys", "battery"] => "Current Battery Service state:\n  level: 88\n",
                         _ => "",
                     };
                     Ok(AdbExecResult {
@@ -2661,7 +3644,63 @@ mod tests {
         for prof in &fleet {
             assert!(!prof.verified_live, "{}", prof.slug);
             assert_eq!(prof.measurement_source, "reference_spec_unprobed");
+            assert_eq!(prof.web.webgpu, "unmeasured", "{}", prof.slug);
+            assert_eq!(prof.web.webaudio_pcm, None, "{}", prof.slug);
+            assert_eq!(prof.web.speech_synthesis, None, "{}", prof.slug);
+            assert_eq!(prof.web.webauthn_passkeys, None, "{}", prof.slug);
+            assert_eq!(prof.solana.seed_vault_tee, "unmeasured", "{}", prof.slug);
+            assert_eq!(
+                prof.solana.seeker_genesis_token, "unmeasured",
+                "{}",
+                prof.slug
+            );
+            assert!(!prof.solana.solana_dapp_store_measured, "{}", prof.slug);
+            assert_eq!(
+                prof.solana.solana_dapp_store_option(),
+                None,
+                "{}",
+                prof.slug
+            );
+            assert_eq!(prof.solana.seed_vault_package, None, "{}", prof.slug);
+            assert_eq!(
+                prof.interface_availability("missing_unread_iface"),
+                "unmeasured"
+            );
             let inv = prof.to_peripheral_inventory_json();
+            assert_eq!(inv["airgap_verified"], json!(false), "{}", prof.slug);
+            assert_eq!(inv["ble_state"], json!("unmeasured"), "{}", prof.slug);
+            assert_eq!(inv["nfc_state"], json!("unmeasured"), "{}", prof.slug);
+            assert_eq!(inv["attached_usb_count"], Value::Null, "{}", prof.slug);
+            assert_eq!(inv["ram_measured"], json!(false), "{}", prof.slug);
+            assert_eq!(
+                inv["solana_mobile"]["solana_dapp_store"],
+                Value::Null,
+                "{}",
+                prof.slug
+            );
+            assert!(
+                inv["solana_mobile"].get("seed_vault_package").is_none(),
+                "{}",
+                prof.slug
+            );
+            assert_eq!(
+                inv["web_companion"]["webaudio_pcm"],
+                Value::Null,
+                "{}",
+                prof.slug
+            );
+            assert_eq!(
+                inv["web_companion"]["speech_synthesis"],
+                Value::Null,
+                "{}",
+                prof.slug
+            );
+            assert_eq!(
+                inv["web_companion"]["webauthn_passkeys"],
+                Value::Null,
+                "{}",
+                prof.slug
+            );
             assert_eq!(
                 inv["interfaces"].as_array().map(|a| a.len()),
                 Some(ALL_PERIPHERAL_INTERFACES.len())
@@ -2669,18 +3708,16 @@ mod tests {
             if prof.platform == "ios" {
                 assert!(!prof.usb_host_supported);
                 assert_eq!(prof.interface_availability("usb_host"), "hardware_absent");
-                assert_eq!(prof.solana.seed_vault_tee, "hardware_absent");
             } else {
                 assert!(prof.usb_host_supported);
+                assert_eq!(prof.interface_availability("usb_host"), "unmeasured");
             }
         }
         let seeker = fleet.iter().find(|p| p.slug == "solana_seeker").unwrap();
-        assert_eq!(seeker.solana.seed_vault_tee, "available");
-        assert_eq!(seeker.solana.seeker_genesis_token, "available");
-        assert_eq!(
-            seeker.solana.seed_vault_package.as_deref(),
-            Some("com.solanamobile.seedvaultimpl")
-        );
+        assert_eq!(seeker.solana.seed_vault_tee, "unmeasured");
+        assert_eq!(seeker.solana.seeker_genesis_token, "unmeasured");
+        assert_eq!(seeker.solana.mobile_wallet_adapter_2, "unmeasured");
+        assert_eq!(seeker.solana.seed_vault_package, None);
     }
 
     #[tokio::test]
@@ -2721,16 +3758,48 @@ mod tests {
         assert!(ok.ok);
         assert!(ok.verified_live);
         assert!(ok.is_solana_seeker);
-        assert!(ok.substrate_installed);
+        assert_eq!(ok.substrate_installed.as_option(), Some(true));
         assert_eq!(ok.serial.as_deref(), Some("SEEKER2026CH2"));
         let prof = ok.profile.unwrap();
         assert_eq!(prof.slug, "solana_seeker");
         assert!(prof.ram_measured);
         assert_eq!(prof.gpu_backend, "vulkan_1_3");
         assert_eq!(prof.biometric_modality, "strongbox_biometric");
+        assert_eq!(prof.web.browser_engine, "blink_chrome");
+        assert_eq!(prof.web.webgpu, "unmeasured");
+        assert_eq!(prof.web.webaudio_pcm, None);
         assert_eq!(prof.web.viewport_logical_px, (400, 890));
         assert_eq!(prof.solana.seed_vault_tee, "available");
+        assert_eq!(
+            prof.solana.seed_vault_package.as_deref(),
+            Some("com.solanamobile.seedvaultimpl")
+        );
+        assert_eq!(prof.solana.solana_dapp_store_option(), Some(true));
         assert_eq!(prof.cpu_simd, vec!["neon", "dotprod", "fp16"]);
+        let adb_inv = prof.to_peripheral_inventory_json();
+        for row in adb_inv["interfaces"].as_array().unwrap() {
+            assert_ne!(
+                row["permission"],
+                json!("granted"),
+                "live ADB probe without dumpsys/appops permission read must not claim granted: {row}"
+            );
+        }
+        assert_eq!(adb_inv["airgap_verified"], json!(false));
+        assert_eq!(adb_inv["hardware_biometric_enrolled"], json!(false));
+        assert!(prof.web.speech_synthesis.is_none());
+        assert!(prof.web.webauthn_passkeys.is_none());
+        assert!(prof.web.refresh_rate_hz.is_none());
+        assert_eq!(adb_inv["ble_state"], json!("unmeasured"));
+        assert_eq!(adb_inv["nfc_state"], json!("unmeasured"));
+        assert_eq!(adb_inv["attached_usb_count"], Value::Null);
+        assert_eq!(
+            parse_android_vulkan_backend("feature:android.hardware.vulkan.version=4198400\n"),
+            "vulkan_1_1"
+        );
+        assert_eq!(
+            parse_android_vulkan_backend("feature:android.hardware.camera\n"),
+            "unmeasured"
+        );
 
         let tun = setup_adb_native_tunnel(
             None,
@@ -2748,9 +3817,270 @@ mod tests {
         assert_eq!(tun["tunnels"].as_array().map(|a| a.len()), Some(2));
     }
 
+    #[tokio::test]
+    async fn adb_probe_leaves_unread_soc_simd_gpu_biometric_and_strongbox_unmeasured() {
+        struct SparseAdbRunner {
+            features: &'static str,
+            packages_solana: &'static str,
+            packages_ok: bool,
+            cpuinfo_ok: bool,
+            cpuinfo_stdout: &'static str,
+            soc_stdout: &'static str,
+        }
+
+        #[async_trait]
+        impl AdbRunner for SparseAdbRunner {
+            async fn run_adb(&self, args: &[&str], _timeout: Duration) -> Result<AdbExecResult> {
+                if args == ["devices", "-l"] {
+                    return Ok(AdbExecResult {
+                        success: true,
+                        exit_code: Some(0),
+                        stdout:
+                            "List of devices attached\nSPARSE01\tdevice usb:1-2 model:Generic\n"
+                                .into(),
+                        stderr: String::new(),
+                    });
+                }
+                let tail = if args.len() > 3 { &args[3..] } else { &[] };
+                if tail == ["cat", "/proc/cpuinfo"] {
+                    return Ok(AdbExecResult {
+                        success: self.cpuinfo_ok,
+                        exit_code: Some(if self.cpuinfo_ok { 0 } else { 1 }),
+                        stdout: self.cpuinfo_stdout.into(),
+                        stderr: String::new(),
+                    });
+                }
+                if matches!(
+                    tail,
+                    ["pm", "list", "packages"]
+                        | ["pm", "list", "packages", "com.solanamobile"]
+                        | ["pm", "list", "packages", "design.selfware.substrate"]
+                ) && !self.packages_ok
+                {
+                    return Ok(AdbExecResult {
+                        success: false,
+                        exit_code: Some(1),
+                        stdout: String::new(),
+                        stderr: "Can't find service: package\n".into(),
+                    });
+                }
+                let stdout = match tail {
+                    ["getprop", "ro.product.manufacturer"] => "GenericCorp\n",
+                    ["getprop", "ro.product.model"] => "DevBoard\n",
+                    ["getprop", "ro.build.version.release"] => "15\n",
+                    ["getprop", "ro.build.version.sdk"] => "35\n",
+                    ["getprop", "ro.soc.model"] => self.soc_stdout,
+                    ["pm", "list", "features"] => self.features,
+                    ["pm", "list", "packages", "com.solanamobile"] => self.packages_solana,
+                    _ => "",
+                };
+                Ok(AdbExecResult {
+                    success: true,
+                    exit_code: Some(0),
+                    stdout: stdout.into(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        // 1. Empty SoC, failed cpuinfo, no Vulkan, no Chrome/WebView package, no fingerprint, Seed Vault without StrongBox.
+        let sparse = probe_android_device_via_adb(
+            None,
+            &SparseAdbRunner {
+                features: "feature:android.hardware.camera\nfeature:android.hardware.nfc\n",
+                packages_solana: "package:com.solanamobile.seedvaultimpl\n",
+                packages_ok: true,
+                cpuinfo_ok: false,
+                cpuinfo_stdout: "",
+                soc_stdout: "   \n",
+            },
+        )
+        .await;
+        assert!(sparse.ok && sparse.verified_live);
+        assert_eq!(sparse.substrate_installed.as_option(), Some(false));
+        let prof = sparse.profile.expect("live profile");
+        assert_eq!(prof.soc, "unmeasured");
+        assert!(
+            prof.cpu_simd.is_empty(),
+            "failed cpuinfo must leave cpu_simd empty"
+        );
+        assert_eq!(prof.gpu_backend, "unmeasured");
+        assert_eq!(prof.web.browser_engine, "unmeasured");
+        assert_eq!(prof.web.webgpu, "unmeasured");
+        assert_eq!(prof.web.webaudio_pcm, None);
+        assert_eq!(prof.biometric_modality, "none");
+        assert!(
+            !prof.strongbox_or_secure_enclave,
+            "Seed Vault without StrongBox must not claim strongbox_or_secure_enclave"
+        );
+        assert_eq!(prof.solana.seed_vault_tee, "available");
+        assert_eq!(
+            prof.solana.seed_vault_package.as_deref(),
+            Some("com.solanamobile.seedvaultimpl")
+        );
+        assert_eq!(
+            prof.interface_availability("biometric_hsm"),
+            "hardware_absent"
+        );
+        assert_eq!(prof.web.viewport_logical_px, (0, 0));
+        assert_eq!(prof.web.viewport_class, "unmeasured");
+        assert_eq!(prof.interface_availability("audio_speaker"), "unmeasured");
+        assert_eq!(prof.interface_availability("haptics"), "unmeasured");
+        assert_eq!(
+            prof.interface_availability("system_telemetry"),
+            "unmeasured"
+        );
+        let has_mic = prof.interface_availability("audio_mic") != "hardware_absent";
+        assert!(!has_mic);
+        assert_eq!(prof.solana.seeker_genesis_token, "unmeasured");
+        assert_eq!(prof.solana.mobile_wallet_adapter_2, "optional_wallet_app");
+        let inv = prof.to_peripheral_inventory_json();
+        assert_eq!(inv["strongbox_or_secure_enclave"], json!(false));
+        assert_eq!(inv["biometric_modality"], json!("none"));
+        assert_eq!(inv["web_companion"]["webaudio_pcm"], Value::Null);
+        assert_eq!(inv["web_companion"]["webgpu"], json!("unmeasured"));
+        assert_eq!(inv["web_companion"]["browser_engine"], json!("unmeasured"));
+        let nfc_row = inv["interfaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["interface"] == "nfc_ndef")
+            .expect("nfc_ndef row");
+        assert_eq!(nfc_row["availability"], json!("available"));
+        assert_eq!(nfc_row["permission"], json!("not_determined"));
+        let sensor_names = inv["sensor_names"].as_array().expect("sensor_names array");
+        assert!(sensor_names.is_empty());
+        for unmeasured_iface in ["audio_speaker", "haptics", "system_telemetry"] {
+            let row = inv["interfaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["interface"] == unmeasured_iface)
+                .expect("unmeasured interface row");
+            assert_eq!(row["availability"], json!("unmeasured"));
+            assert_eq!(
+                row["permission"],
+                json!("not_determined"),
+                "unmeasured interface '{unmeasured_iface}' must report permission not_determined"
+            );
+        }
+
+        // 2. Biometric sensor without StrongBox reports "biometric" (never "tee_biometric"),
+        // leaves biometric_hsm availability "unmeasured" (no HSM read), and permission "not_determined".
+        let bio_no_sb = probe_android_device_via_adb(
+            None,
+            &SparseAdbRunner {
+                features: "feature:android.hardware.biometrics.face\n",
+                packages_solana: "",
+                packages_ok: true,
+                cpuinfo_ok: true,
+                cpuinfo_stdout: "Features : fp asimd aes\n",
+                soc_stdout: "\n",
+            },
+        )
+        .await
+        .profile
+        .expect("bio_no_sb profile");
+        assert_eq!(bio_no_sb.soc, "unmeasured");
+        assert_eq!(bio_no_sb.cpu_simd, vec!["neon"]);
+        assert_eq!(bio_no_sb.biometric_modality, "biometric");
+        assert!(!bio_no_sb.strongbox_or_secure_enclave);
+        assert_eq!(
+            bio_no_sb.interface_availability("biometric_hsm"),
+            "unmeasured"
+        );
+        let bio_inv = bio_no_sb.to_peripheral_inventory_json();
+        let bio_row = bio_inv["interfaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["interface"] == "biometric_hsm")
+            .expect("biometric_hsm row");
+        assert_eq!(bio_row["availability"], json!("unmeasured"));
+        assert_eq!(bio_row["permission"], json!("not_determined"));
+
+        // 3. StrongBox without any biometric feature reports biometric_modality == "none"
+        // while strongbox_or_secure_enclave == true and biometric_hsm == "unmeasured" (no biometric sensor read).
+        let sb_no_bio = probe_android_device_via_adb(
+            None,
+            &SparseAdbRunner {
+                features: "feature:android.hardware.strongbox_keystore=300\n",
+                packages_solana: "",
+                packages_ok: true,
+                cpuinfo_ok: false,
+                cpuinfo_stdout: "",
+                soc_stdout: "",
+            },
+        )
+        .await
+        .profile
+        .expect("sb_no_bio profile");
+        assert_eq!(sb_no_bio.biometric_modality, "none");
+        assert!(sb_no_bio.strongbox_or_secure_enclave);
+        assert_eq!(
+            sb_no_bio.interface_availability("biometric_hsm"),
+            "unmeasured"
+        );
+
+        // 4. Feature-only `com.solanamobile.seedvault` or failed `pm list packages` must NOT
+        // fabricate `seed_vault_package`, `substrate_installed: false`, `solana_dapp_store: false`,
+        // or `mobile_wallet_adapter_2: "optional_wallet_app"`.
+        let pkg_failed = probe_android_device_via_adb(
+            None,
+            &SparseAdbRunner {
+                features: "feature:com.solanamobile.seedvault\n",
+                packages_solana: "",
+                packages_ok: false,
+                cpuinfo_ok: false,
+                cpuinfo_stdout: "",
+                soc_stdout: "",
+            },
+        )
+        .await;
+        assert!(pkg_failed.ok && pkg_failed.verified_live);
+        assert_eq!(pkg_failed.substrate_installed.as_option(), None);
+        let pkg_failed_json = serde_json::to_value(&pkg_failed).unwrap();
+        assert_eq!(pkg_failed_json["substrate_installed"], Value::Null);
+        let pf_prof = pkg_failed.profile.expect("pkg_failed profile");
+        assert_eq!(pf_prof.solana.seed_vault_tee, "available");
+        assert_eq!(pf_prof.solana.seed_vault_package, None);
+        assert_eq!(pf_prof.solana.mobile_wallet_adapter_2, "unmeasured");
+        assert_eq!(pf_prof.solana.solana_dapp_store_option(), None);
+        let pf_inv = pf_prof.to_peripheral_inventory_json();
+        assert_eq!(pf_inv["solana_mobile"]["solana_dapp_store"], Value::Null);
+        assert_eq!(
+            pf_inv["solana_mobile"]["mobile_wallet_adapter_2"],
+            json!("unmeasured")
+        );
+        assert!(pf_inv["solana_mobile"].get("seed_vault_package").is_none());
+    }
+
     #[test]
     fn browserstack_plan_and_measured_prompt_enforce_caps() {
         let fleet = default_mobile_fleet();
+        for cat_dev in &fleet {
+            let cat_inv = cat_dev.to_peripheral_inventory_json();
+            assert_eq!(
+                cat_inv["sensor_names"],
+                json!([]),
+                "unprobed catalog profile '{}' must not synthesize sensor_names",
+                cat_dev.slug
+            );
+        }
+        let iphone_14 = fleet.iter().find(|p| p.slug == "iphone_14").unwrap();
+        assert_eq!(iphone_14.os_version, "17");
+        assert_eq!(iphone_14.browserstack_os_version.as_deref(), Some("17"));
+        let iphone_se = fleet.iter().find(|p| p.slug == "iphone_se_2022").unwrap();
+        assert_eq!(iphone_se.os_version, "17");
+        assert_eq!(iphone_se.browserstack_os_version.as_deref(), Some("17"));
+        let tab_s10 = fleet
+            .iter()
+            .find(|p| p.slug == "samsung_galaxy_tab_s10_plus")
+            .unwrap();
+        assert_eq!(tab_s10.web.viewport_class, "tablet");
+        assert_eq!(tab_s10.web.viewport_logical_px, (800, 1280));
+        assert!(fleet.iter().all(|p| p.slug != "samsung_galaxy_z_fold_6"));
+
         let plan = build_browserstack_test_plan(&fleet, "Test-Matrix");
         assert_eq!(plan["appium_version"], json!("2.19.0"));
         assert_eq!(
@@ -2764,6 +4094,44 @@ mod tests {
         for batch in plan["app_automate_espresso_batches"].as_array().unwrap() {
             assert!(batch.as_array().unwrap().len() <= 3);
         }
+        let mobile_web = plan["automate_mobile_web_targets"].as_array().unwrap();
+        assert_eq!(mobile_web.len(), 9);
+        for target in mobile_web {
+            let slug = target["slug"].as_str().unwrap();
+            let dev = fleet.iter().find(|p| p.slug == slug).unwrap();
+            let expected_browser = if dev.platform == "ios" {
+                "iphone"
+            } else {
+                "android"
+            };
+            assert_eq!(target["browserName"], json!(expected_browser));
+            assert_eq!(target["bstack:options"]["realMobile"], json!("true"));
+            assert!(target.get("browserVersion").is_none());
+            assert!(target["bstack:options"].get("browserVersion").is_none());
+            let script = target["probe_script"].as_str().unwrap();
+            assert!(script.contains("horizontalOverflow"));
+            assert!(script.contains("phiOverlapPx"));
+            assert!(script.contains("doc.querySelectorAll('.phi-mascot-wrapper')"));
+            assert!(script.contains(
+                "doc.querySelectorAll('.narration-panel, #transcript, [data-phi-caption]')"
+            ));
+            assert!(script.contains("mascot.contains(caption)"));
+            assert!(!script.contains("doc.querySelector("));
+        }
+        let desktop_web = plan["desktop_web_targets"].as_array().unwrap();
+        assert!(desktop_web.iter().any(|t| t["os"] == "Windows"));
+        assert!(desktop_web.iter().any(|t| t["os"] == "OS X"));
+        let linux_target = desktop_web
+            .iter()
+            .find(|t| t["os"] == "Linux (local/container)")
+            .expect("Linux local/container target present");
+        assert_eq!(linux_target["browserstack_supported"], json!(false));
+        assert_eq!(
+            linux_target["runner"],
+            json!("local_or_container_playwright_chromium")
+        );
+        let safari_rules = plan["ios_safari_webdriver_rules"].as_array().unwrap();
+        assert_eq!(safari_rules.len(), 3);
 
         let rendered = render_mobile_agent_prompt(&fleet, &[], None).unwrap();
         assert!(rendered.fits);
@@ -2839,5 +4207,97 @@ mod tests {
                 "widget '{w}' missing from mobile prompt widget line"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_cli_json_input_rejects_file_and_dir_symlinks_into_private_discovery_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let priv_claude = tmp.path().join("priv").join(".claude");
+        let priv_git = tmp.path().join("priv").join(".git");
+        std::fs::create_dir_all(&priv_claude).unwrap();
+        std::fs::create_dir_all(&priv_git).unwrap();
+        let secret_claude = priv_claude.join("bs_secret.json");
+        let secret_git = priv_git.join("config.json");
+        std::fs::write(&secret_claude, r#"[{"slug":"iphone_16_pro"}]"#).unwrap();
+        std::fs::write(&secret_git, r#"[{"slug":"iphone_16_pro"}]"#).unwrap();
+
+        let links_dir = tmp.path().join("links");
+        std::fs::create_dir_all(&links_dir).unwrap();
+        let file_link = links_dir.join("safe_receipts.json");
+        std::os::unix::fs::symlink(&secret_claude, &file_link).unwrap();
+        let dir_link = links_dir.join("git_link");
+        std::os::unix::fs::symlink(&priv_git, &dir_link).unwrap();
+
+        assert!(
+            read_cli_json_input(&file_link.to_string_lossy()).is_err(),
+            "file symlink into .claude must be rejected"
+        );
+        assert!(
+            read_cli_json_input(&dir_link.join("config.json").to_string_lossy()).is_err(),
+            "directory symlink into .git must be rejected"
+        );
+
+        let clean = tmp.path().join("clean.json");
+        std::fs::write(&clean, r#"{"ok":true}"#).unwrap();
+        assert_eq!(
+            read_cli_json_input(&clean.to_string_lossy()).unwrap(),
+            r#"{"ok":true}"#
+        );
+    }
+
+    #[test]
+    fn sovereign_mesh_pairing_bundle_generates_uri_totp_ascii_qr_and_rejects_cloud_endpoints() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = [0x31u8; 32];
+        let secret = *b"12345678901234567890123456789012";
+        let hub = crate::evolve::server::device_mesh::DeviceMeshHub::with_keys(
+            tmp.path(),
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            seed,
+            secret,
+        );
+
+        // RFC 6238 reference clock 1_234_567_890_000 ms -> TOTP-SHA256 = "819424"
+        let bundle = build_sovereign_mesh_pairing_bundle_with_hub(
+            &hub,
+            Some("http://192.168.1.42:7777/"),
+            1_234_567_890_000,
+            true,
+        )
+        .expect("pairing bundle");
+
+        assert_eq!(bundle["ok"], json!(true));
+        assert_eq!(bundle["cloud_bytes_sent"], json!(0));
+        assert_eq!(bundle["endpoint"], json!("http://192.168.1.42:7777"));
+        assert_eq!(bundle["totp_code"], json!("819424"));
+        assert_eq!(bundle["fingerprint_hex"].as_str().map(str::len), Some(64));
+        let uri = bundle["pairing_uri"].as_str().expect("pairing_uri");
+        assert!(uri.starts_with("selfware://mesh/pair?v=1&ep=http%3A%2F%2F192.168.1.42%3A7777&pk="));
+        assert!(uri.contains(&format!(
+            "&fp={}",
+            bundle["fingerprint_hex"].as_str().unwrap()
+        )));
+
+        let qr = bundle["ascii_qr"].as_str().expect("ascii_qr present");
+        assert!(qr.contains('█'));
+        assert!(qr.lines().count() >= 25);
+
+        // Reject public cloud and IMDS endpoints fail-closed.
+        assert!(build_sovereign_mesh_pairing_bundle_with_hub(
+            &hub,
+            Some("https://api.openai.com/v1"),
+            1_234_567_890_000,
+            false,
+        )
+        .is_err());
+        assert!(build_sovereign_mesh_pairing_bundle_with_hub(
+            &hub,
+            Some("http://169.254.169.254:80"),
+            1_234_567_890_000,
+            false,
+        )
+        .is_err());
     }
 }

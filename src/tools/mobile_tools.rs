@@ -121,18 +121,18 @@ pub const VALID_MODEL_TIERS: &[&str] = &[
 // BrowserStack Live Receipt Ingestion & Honesty Verification (`Rule 3`)
 // ---------------------------------------------------------------------------
 
-/// A single BrowserStack App Automate or Automate Mobile Web session receipt.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A single BrowserStack (or local/container Linux) verification session receipt.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BrowserStackSessionReceipt {
-    /// Canonical device slug (e.g. `"iphone_16_pro"`, `"samsung_galaxy_s24_ultra"`).
+    /// Canonical device/target slug (e.g. `"iphone_16_pro"`, `"samsung_galaxy_s24_ultra"`, `"windows_11_chrome"`).
     pub slug: String,
-    /// BrowserStack session identifier (must be non-empty to count as live evidence).
+    /// Session identifier (must be non-empty to count as live evidence).
     pub session_id: String,
-    /// `"mobile_web"` or `"app_automate"`.
+    /// `"mobile_web"`, `"app_automate"`, `"desktop_web"`, `"accessibility"`, `"percy"`, `"load_test"`, or `"test_management"`.
     pub kind: String,
     /// Session execution status (`"passed"` required for live verification).
     pub status: String,
-    /// Output of `MOBILE_WEB_CAPABILITY_PROBE_JS` when `kind == "mobile_web"`.
+    /// Output of `MOBILE_WEB_CAPABILITY_PROBE_JS` when `kind == "mobile_web"` or `"desktop_web"`.
     #[serde(default)]
     pub web_probe: Option<Value>,
     /// Whether horizontal overflow (`scrollWidth > innerWidth`) was observed.
@@ -144,6 +144,24 @@ pub struct BrowserStackSessionReceipt {
     /// Wire `DevicePeripheralInventory` snapshot when `kind == "app_automate"`.
     #[serde(default)]
     pub peripheral_inventory: Option<Value>,
+    /// Target OS family (`"Windows"`, `"OS X"`, `"iOS"`, `"Android"`, or `"Linux (local/container)"`).
+    #[serde(default)]
+    pub os: Option<String>,
+    /// BrowserStack pillar (`"web_automate"`, `"app_automate"`, `"accessibility"`, `"percy"`, `"load_test"`, `"test_management"`).
+    #[serde(default)]
+    pub pillar: Option<String>,
+    /// Epoch milliseconds when the live probe executed (`> 0` required when provided or on pillar/app receipts).
+    #[serde(default)]
+    pub probed_at_ms: Option<u64>,
+    /// Pillar-specific structured verification metrics.
+    #[serde(default)]
+    pub metrics: Option<Value>,
+    /// Execution provenance (e.g. `"browserstack_cloud"`, `"local_container"`).
+    #[serde(default)]
+    pub provenance: Option<String>,
+    /// Runner identifier (e.g. `"browserstack_automate"`, `"local_or_container_playwright_chromium"`).
+    #[serde(default)]
+    pub runner: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,21 +177,179 @@ pub struct BrowserStackIngestionReport {
     pub rejected_count: usize,
     pub accepted_slugs: Vec<String>,
     pub rejections: Vec<RejectedBrowserStackReceipt>,
+    #[serde(default)]
+    pub accepted_pillars: std::collections::BTreeMap<String, usize>,
+    #[serde(default)]
+    pub accepted_oses: std::collections::BTreeMap<String, usize>,
 }
 
-/// Validate and merge BrowserStack cloud session receipts into `fleet`.
+const VALID_INTERFACE_AVAILABILITIES: &[&str] = &[
+    "available",
+    "permission_required",
+    "hardware_absent",
+    "unmeasured",
+];
+
+fn normalize_receipt_os(raw_os: &str) -> Option<&'static str> {
+    let low = raw_os.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    if low.contains("windows") {
+        Some("Windows")
+    } else if low.contains("os x") || low.contains("macos") || low.contains("darwin") {
+        Some("OS X")
+    } else if low.contains("ios") || low.contains("iphone") || low.contains("ipad") {
+        Some("iOS")
+    } else if low.contains("android") {
+        Some("Android")
+    } else if low.contains("linux") {
+        Some("Linux (local/container)")
+    } else {
+        None
+    }
+}
+
+fn validate_linux_local_provenance(
+    rec: &BrowserStackSessionReceipt,
+) -> std::result::Result<(), String> {
+    let prov = rec.provenance.as_deref().unwrap_or("").trim();
+    let runner = rec.runner.as_deref().unwrap_or("").trim();
+    let combined = format!(
+        "{} {}",
+        prov.to_ascii_lowercase(),
+        runner.to_ascii_lowercase()
+    );
+    if combined.contains("browserstack") {
+        return Err(
+            "Linux cannot claim BrowserStack cloud provenance; BrowserStack has 0 Linux rows — must use local_container provenance".into(),
+        );
+    }
+    let is_local_or_container = combined.contains("local")
+        || combined.contains("container")
+        || combined.contains("playwright")
+        || combined.contains("docker")
+        || combined.contains("podman");
+    if !is_local_or_container {
+        return Err(
+            "Linux receipt must honestly declare local_container provenance/runner (`AGENTS.md` Rule 3)".into(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_mobile_web_ua_platform(
+    dev_platform: &str,
+    probe: &Value,
+) -> std::result::Result<(), String> {
+    if let Some(ua) = probe.get("userAgent").and_then(Value::as_str) {
+        let ua_trim = ua.trim();
+        if !ua_trim.is_empty() {
+            let low = ua_trim.to_ascii_lowercase();
+            if dev_platform == "ios" {
+                if low.contains("android") || low.contains("linux") || low.contains("windows") {
+                    return Err(format!(
+                        "web_probe.userAgent '{ua_trim}' mismatches device platform 'ios'"
+                    ));
+                }
+                if !(low.contains("iphone")
+                    || low.contains("ipad")
+                    || low.contains("ipod")
+                    || low.contains("ios")
+                    || low.contains("cpu os"))
+                {
+                    return Err(format!(
+                        "web_probe.userAgent '{ua_trim}' lacks iOS device token for platform 'ios'"
+                    ));
+                }
+            } else if dev_platform == "android" {
+                if low.contains("iphone") || low.contains("ipad") || low.contains("ipod") {
+                    return Err(format!(
+                        "web_probe.userAgent '{ua_trim}' mismatches device platform 'android'"
+                    ));
+                }
+                if !low.contains("android") {
+                    return Err(format!(
+                        "web_probe.userAgent '{ua_trim}' lacks Android token for platform 'android'"
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(plat) = probe.get("platform").and_then(Value::as_str) {
+        let plat_trim = plat.trim();
+        if !plat_trim.is_empty() {
+            let low = plat_trim.to_ascii_lowercase();
+            if dev_platform == "ios" {
+                if low.contains("android") || low.contains("linux") || low.contains("win") {
+                    return Err(format!(
+                        "web_probe.platform '{plat_trim}' mismatches device platform 'ios'"
+                    ));
+                }
+            } else if dev_platform == "android" {
+                if low.contains("iphone")
+                    || low.contains("ipad")
+                    || low.contains("ipod")
+                    || low.contains("ios")
+                {
+                    return Err(format!(
+                        "web_probe.platform '{plat_trim}' mismatches device platform 'android'"
+                    ));
+                }
+                if !(low.contains("linux")
+                    || low.contains("android")
+                    || low.contains("arm")
+                    || low.contains("aarch64"))
+                {
+                    return Err(format!(
+                        "web_probe.platform '{plat_trim}' mismatches device platform 'android'"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn metric_first_non_null<'a>(m: &'a Value, primary: &str, alias: &str) -> Option<&'a Value> {
+    m.get(primary)
+        .filter(|v| !v.is_null())
+        .or_else(|| m.get(alias).filter(|v| !v.is_null()))
+}
+
+fn validate_pillar_tag(
+    rec: &BrowserStackSessionReceipt,
+    expected_pillars: &[&'static str],
+) -> std::result::Result<&'static str, String> {
+    if let Some(raw_pillar) = rec.pillar.as_deref() {
+        let trimmed = raw_pillar.trim();
+        if !expected_pillars.contains(&trimmed) {
+            return Err(format!(
+                "receipt pillar '{trimmed}' does not match kind '{}'",
+                rec.kind
+            ));
+        }
+    }
+    Ok(expected_pillars[0])
+}
+
+/// Validate and merge BrowserStack cloud (and honest local/container Linux) session receipts into `fleet`.
 ///
 /// Enforces `AGENTS.md` Rule 3 honesty: receipts missing a `session_id`,
-/// reporting non-`"passed"` status, `0x0` viewports, horizontal overflow,
-/// `phi_overlap_px > 0`, missing core WebAssembly/WebAudio/Passkeys support, or
-/// incomplete 12-interface HAL inventories are rejected and leave the target
-/// device marked `verified_live: false` (`reference_spec_unprobed`).
+/// reporting non-`"passed"` status, `0x0` viewports, missing/failing horizontal overflow
+/// or `phi_overlap_px > 0`, `probed_at_ms == 0`, UA/platform mismatches, unverified or
+/// incomplete 12-interface HAL inventories, missing/failed pillar metrics, or Linux claiming
+/// BrowserStack cloud provenance are rejected fail-closed.
 pub(crate) fn ingest_browserstack_receipts(
     fleet: &mut [MobileDeviceProfile],
     receipts: &[BrowserStackSessionReceipt],
 ) -> BrowserStackIngestionReport {
     let mut accepted_slugs = Vec::new();
     let mut rejections = Vec::new();
+    let mut accepted_pillars: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut accepted_oses: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
 
     for rec in receipts {
         let session_trimmed = rec.session_id.trim();
@@ -197,17 +373,75 @@ pub(crate) fn ingest_browserstack_receipts(
             });
             continue;
         }
-        let Some(dev) = fleet.iter_mut().find(|d| d.slug == rec.slug) else {
+        if rec.probed_at_ms == Some(0) {
             rejections.push(RejectedBrowserStackReceipt {
                 slug: rec.slug.clone(),
                 session_id: rec.session_id.clone(),
-                reason: format!("unknown mobile device slug '{}'", rec.slug),
+                reason: "probed_at_ms must be > 0 (never 0)".into(),
             });
             continue;
+        }
+
+        let norm_os = if let Some(raw_os) = rec.os.as_deref() {
+            let Some(os) = normalize_receipt_os(raw_os) else {
+                rejections.push(RejectedBrowserStackReceipt {
+                    slug: rec.slug.clone(),
+                    session_id: rec.session_id.clone(),
+                    reason: format!("unsupported receipt os '{raw_os}'"),
+                });
+                continue;
+            };
+            if os == "Linux (local/container)" {
+                if let Err(reason) = validate_linux_local_provenance(rec) {
+                    rejections.push(RejectedBrowserStackReceipt {
+                        slug: rec.slug.clone(),
+                        session_id: rec.session_id.clone(),
+                        reason,
+                    });
+                    continue;
+                }
+            }
+            Some(os)
+        } else {
+            None
         };
 
         match rec.kind.trim() {
             "mobile_web" => {
+                if let Err(reason) = validate_pillar_tag(rec, &["web_automate", "mobile_web"]) {
+                    rejections.push(RejectedBrowserStackReceipt {
+                        slug: rec.slug.clone(),
+                        session_id: rec.session_id.clone(),
+                        reason,
+                    });
+                    continue;
+                }
+                let Some(dev) = fleet.iter_mut().find(|d| d.slug == rec.slug) else {
+                    rejections.push(RejectedBrowserStackReceipt {
+                        slug: rec.slug.clone(),
+                        session_id: rec.session_id.clone(),
+                        reason: format!("unknown mobile device slug '{}'", rec.slug),
+                    });
+                    continue;
+                };
+                let expected_os = if dev.platform == "ios" {
+                    "iOS"
+                } else {
+                    "Android"
+                };
+                if let Some(os) = norm_os {
+                    if os != expected_os {
+                        rejections.push(RejectedBrowserStackReceipt {
+                            slug: rec.slug.clone(),
+                            session_id: rec.session_id.clone(),
+                            reason: format!(
+                                "receipt os '{os}' mismatches device platform '{}' ({expected_os})",
+                                dev.platform
+                            ),
+                        });
+                        continue;
+                    }
+                }
                 let Some(probe) = rec.web_probe.as_ref() else {
                     rejections.push(RejectedBrowserStackReceipt {
                         slug: rec.slug.clone(),
@@ -232,24 +466,85 @@ pub(crate) fn ingest_browserstack_receipts(
                     });
                     continue;
                 }
-                if rec.horizontal_overflow.unwrap_or(false) {
+                match rec.horizontal_overflow {
+                    Some(false) => {}
+                    Some(true) => {
+                        rejections.push(RejectedBrowserStackReceipt {
+                            slug: rec.slug.clone(),
+                            session_id: rec.session_id.clone(),
+                            reason: "horizontal overflow detected (`scrollWidth > innerWidth`)"
+                                .into(),
+                        });
+                        continue;
+                    }
+                    None => {
+                        rejections.push(RejectedBrowserStackReceipt {
+                            slug: rec.slug.clone(),
+                            session_id: rec.session_id.clone(),
+                            reason:
+                                "missing required `horizontal_overflow` measurement (fail-closed)"
+                                    .into(),
+                        });
+                        continue;
+                    }
+                }
+                if let Some(probe_overflow) = probe.get("horizontalOverflow") {
+                    if probe_overflow.as_bool() != Some(false) {
+                        rejections.push(RejectedBrowserStackReceipt {
+                            slug: rec.slug.clone(),
+                            session_id: rec.session_id.clone(),
+                            reason: "web_probe.horizontalOverflow must be false".into(),
+                        });
+                        continue;
+                    }
+                }
+                match rec.phi_overlap_px {
+                    Some(0) => {}
+                    Some(px) => {
+                        rejections.push(RejectedBrowserStackReceipt {
+                            slug: rec.slug.clone(),
+                            session_id: rec.session_id.clone(),
+                            reason: format!("Phi mascot overlapped caption/controls by {px} px"),
+                        });
+                        continue;
+                    }
+                    None => {
+                        rejections.push(RejectedBrowserStackReceipt {
+                            slug: rec.slug.clone(),
+                            session_id: rec.session_id.clone(),
+                            reason: "missing required `phi_overlap_px` measurement (fail-closed)"
+                                .into(),
+                        });
+                        continue;
+                    }
+                }
+                if let Some(probe_overlap) = probe.get("phiOverlapPx") {
+                    if probe_overlap.as_u64() != Some(0) {
+                        rejections.push(RejectedBrowserStackReceipt {
+                            slug: rec.slug.clone(),
+                            session_id: rec.session_id.clone(),
+                            reason: "web_probe.phiOverlapPx must be 0".into(),
+                        });
+                        continue;
+                    }
+                }
+                if let Err(reason) = validate_mobile_web_ua_platform(&dev.platform, probe) {
                     rejections.push(RejectedBrowserStackReceipt {
                         slug: rec.slug.clone(),
                         session_id: rec.session_id.clone(),
-                        reason: "horizontal overflow detected (`scrollWidth > innerWidth`)".into(),
+                        reason,
                     });
                     continue;
                 }
-                if rec.phi_overlap_px.unwrap_or(0) > 0 {
-                    rejections.push(RejectedBrowserStackReceipt {
-                        slug: rec.slug.clone(),
-                        session_id: rec.session_id.clone(),
-                        reason: format!(
-                            "Phi mascot overlapped caption/controls by {} px",
-                            rec.phi_overlap_px.unwrap_or(0)
-                        ),
-                    });
-                    continue;
+                if let Some(probe_ts_val) = probe.get("probed_at_ms") {
+                    if probe_ts_val.as_u64().unwrap_or(0) == 0 {
+                        rejections.push(RejectedBrowserStackReceipt {
+                            slug: rec.slug.clone(),
+                            session_id: rec.session_id.clone(),
+                            reason: "web_probe.probed_at_ms must be > 0".into(),
+                        });
+                        continue;
+                    }
                 }
                 let wasm_ok = probe
                     .pointer("/capabilities/webassembly")
@@ -274,28 +569,120 @@ pub(crate) fn ingest_browserstack_receipts(
                     continue;
                 }
 
-                let webgpu = probe
+                let browser_engine = probe
+                    .get("browser_engine")
+                    .or_else(|| probe.get("browserEngine"))
+                    .or_else(|| probe.pointer("/capabilities/browser_engine"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| matches!(*s, "blink_chrome" | "webkit_safari"))
+                    .unwrap_or("unmeasured")
+                    .to_string();
+                let webgpu_state = match probe
                     .pointer("/capabilities/webgpu")
+                    .or_else(|| probe.get("webgpu"))
                     .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                {
+                    // Caller receipts keep `verified_live == false`; never promote `webgpu: true` to `"available"`.
+                    Some(false) => "unavailable",
+                    Some(true) | None => "unmeasured",
+                };
+                let webaudio_pcm = probe
+                    .pointer("/capabilities/webaudio_pcm")
+                    .or_else(|| probe.get("webaudio_pcm"))
+                    .and_then(Value::as_bool);
+                let speech_synthesis = probe
+                    .pointer("/capabilities/speech_synthesis")
+                    .or_else(|| probe.get("speech_synthesis"))
+                    .or_else(|| probe.get("speechSynthesis"))
+                    .and_then(Value::as_bool);
+                let webauthn_passkeys = probe
+                    .pointer("/capabilities/webauthn_passkeys")
+                    .or_else(|| probe.get("webauthn_passkeys"))
+                    .and_then(Value::as_bool);
+                let refresh_rate_hz = probe
+                    .get("refresh_rate_hz")
+                    .or_else(|| probe.get("refreshRateHz"))
+                    .or_else(|| probe.pointer("/viewport/refresh_rate_hz"))
+                    .or_else(|| probe.pointer("/viewport/refreshRateHz"))
+                    .and_then(Value::as_u64)
+                    .filter(|&hz| hz > 0 && hz <= u64::from(u32::MAX))
+                    .map(|hz| hz as u32);
+                dev.web.browser_engine = browser_engine;
                 dev.web.viewport_logical_px = (width, height);
-                dev.web.viewport_class = if width < 390 {
+                let explicit_vp_class = probe
+                    .pointer("/viewport/viewportClass")
+                    .or_else(|| probe.pointer("/viewport/viewport_class"))
+                    .or_else(|| probe.get("viewportClass"))
+                    .or_else(|| probe.get("viewport_class"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| matches!(*s, "compact" | "flagship" | "foldable" | "tablet"));
+                dev.web.viewport_class = if let Some(explicit) = explicit_vp_class {
+                    explicit.to_string()
+                } else if width < 390 {
                     "compact".into()
                 } else if width >= 700 {
-                    "foldable".into()
+                    "tablet".into()
                 } else {
                     "flagship".into()
                 };
-                dev.web.webgpu = if webgpu {
-                    "available".into()
-                } else {
-                    "unavailable".into()
-                };
-                dev.verified_live = true;
-                dev.measurement_source = format!("browserstack_web:{session_trimmed}");
+                dev.web.webgpu = webgpu_state.into();
+                dev.web.webaudio_pcm = webaudio_pcm;
+                dev.web.speech_synthesis = speech_synthesis;
+                dev.web.webauthn_passkeys = webauthn_passkeys;
+                dev.web.refresh_rate_hz = refresh_rate_hz;
+                if let Some(ts) = rec
+                    .probed_at_ms
+                    .or_else(|| probe.get("probed_at_ms").and_then(Value::as_u64))
+                    .filter(|&t| t > 0)
+                {
+                    dev.probed_at_ms = ts;
+                }
+                // Record receipt provenance honestly without promoting unprobed `verified_live` (`AGENTS.md` Rule 3).
+                dev.verified_live = false;
+                dev.ram_measured = false;
+                dev.measurement_source =
+                    format!("receipt_ingested:browserstack_web:{session_trimmed}");
                 accepted_slugs.push(dev.slug.clone());
+                *accepted_pillars.entry("web_automate".into()).or_insert(0) += 1;
+                *accepted_oses.entry(expected_os.into()).or_insert(0) += 1;
             }
             "app_automate" => {
+                if let Err(reason) = validate_pillar_tag(rec, &["app_automate"]) {
+                    rejections.push(RejectedBrowserStackReceipt {
+                        slug: rec.slug.clone(),
+                        session_id: rec.session_id.clone(),
+                        reason,
+                    });
+                    continue;
+                }
+                let Some(dev) = fleet.iter_mut().find(|d| d.slug == rec.slug) else {
+                    rejections.push(RejectedBrowserStackReceipt {
+                        slug: rec.slug.clone(),
+                        session_id: rec.session_id.clone(),
+                        reason: format!("unknown mobile device slug '{}'", rec.slug),
+                    });
+                    continue;
+                };
+                let expected_os = if dev.platform == "ios" {
+                    "iOS"
+                } else {
+                    "Android"
+                };
+                if let Some(os) = norm_os {
+                    if os != expected_os {
+                        rejections.push(RejectedBrowserStackReceipt {
+                            slug: rec.slug.clone(),
+                            session_id: rec.session_id.clone(),
+                            reason: format!(
+                                "receipt os '{os}' mismatches device platform '{}' ({expected_os})",
+                                dev.platform
+                            ),
+                        });
+                        continue;
+                    }
+                }
                 let Some(inv) = rec.peripheral_inventory.as_ref() else {
                     rejections.push(RejectedBrowserStackReceipt {
                         slug: rec.slug.clone(),
@@ -312,6 +699,38 @@ pub(crate) fn ingest_browserstack_receipts(
                     });
                     continue;
                 }
+                if inv.get("verified_live").and_then(Value::as_bool) != Some(true) {
+                    rejections.push(RejectedBrowserStackReceipt {
+                        slug: rec.slug.clone(),
+                        session_id: rec.session_id.clone(),
+                        reason: "`verified_live` was not true in `peripheral_inventory`".into(),
+                    });
+                    continue;
+                }
+                if inv.get("platform").and_then(Value::as_str) != Some(dev.platform.as_str()) {
+                    rejections.push(RejectedBrowserStackReceipt {
+                        slug: rec.slug.clone(),
+                        session_id: rec.session_id.clone(),
+                        reason: format!(
+                            "`peripheral_inventory.platform` {:?} does not match expected '{}'",
+                            inv.get("platform").and_then(Value::as_str),
+                            dev.platform
+                        ),
+                    });
+                    continue;
+                }
+                let Some(probed_ts) = inv
+                    .get("probed_at_ms")
+                    .and_then(Value::as_u64)
+                    .filter(|&t| t > 0)
+                else {
+                    rejections.push(RejectedBrowserStackReceipt {
+                        slug: rec.slug.clone(),
+                        session_id: rec.session_id.clone(),
+                        reason: "`probed_at_ms` must be > 0 in `peripheral_inventory`".into(),
+                    });
+                    continue;
+                };
                 let Some(rows) = inv.get("interfaces").and_then(Value::as_array) else {
                     rejections.push(RejectedBrowserStackReceipt {
                         slug: rec.slug.clone(),
@@ -321,62 +740,441 @@ pub(crate) fn ingest_browserstack_receipts(
                     continue;
                 };
                 let mut parsed_ifaces = Vec::with_capacity(ALL_PERIPHERAL_INTERFACES.len());
-                let mut missing_iface = None;
+                let mut bad_iface_reason: Option<String> = None;
                 for &expected in ALL_PERIPHERAL_INTERFACES {
                     if let Some(found) = rows
                         .iter()
                         .find(|r| r.get("interface").and_then(Value::as_str) == Some(expected))
                     {
-                        let avail = found
-                            .get("availability")
-                            .and_then(Value::as_str)
-                            .unwrap_or("hardware_absent");
-                        parsed_ifaces.push((expected.to_string(), avail.to_string()));
+                        match found.get("availability").and_then(Value::as_str) {
+                            Some(avail) if VALID_INTERFACE_AVAILABILITIES.contains(&avail) => {
+                                parsed_ifaces.push((expected.to_string(), avail.to_string()));
+                            }
+                            Some(bad) => {
+                                bad_iface_reason = Some(format!(
+                                    "invalid availability '{bad}' on interface '{expected}'"
+                                ));
+                                break;
+                            }
+                            None => {
+                                bad_iface_reason =
+                                    Some(format!("missing availability on interface '{expected}'"));
+                                break;
+                            }
+                        }
                     } else {
-                        missing_iface = Some(expected);
+                        bad_iface_reason = Some(format!(
+                            "incomplete 12-interface inventory: missing '{expected}'"
+                        ));
                         break;
                     }
                 }
-                if let Some(missing) = missing_iface {
+                if let Some(reason) = bad_iface_reason {
                     rejections.push(RejectedBrowserStackReceipt {
                         slug: rec.slug.clone(),
                         session_id: rec.session_id.clone(),
-                        reason: format!("incomplete 12-interface inventory: missing '{missing}'"),
+                        reason,
                     });
                     continue;
                 }
 
-                dev.interfaces = parsed_ifaces;
+                let usb_iface_avail = parsed_ifaces
+                    .iter()
+                    .find(|(k, _)| k == "usb_host")
+                    .map(|(_, v)| v.as_str());
                 if let Some(usb) = inv.get("usb_host_supported").and_then(Value::as_bool) {
-                    dev.usb_host_supported = usb;
+                    if usb && usb_iface_avail == Some("hardware_absent") {
+                        rejections.push(RejectedBrowserStackReceipt {
+                            slug: rec.slug.clone(),
+                            session_id: rec.session_id.clone(),
+                            reason: "contradictory app_automate receipt: `usb_host_supported: true` conflicts with `interfaces.usb_host: hardware_absent`".into(),
+                        });
+                        continue;
+                    }
+                    if !usb && matches!(usb_iface_avail, Some("available" | "supported")) {
+                        rejections.push(RejectedBrowserStackReceipt {
+                            slug: rec.slug.clone(),
+                            session_id: rec.session_id.clone(),
+                            reason: format!(
+                                "contradictory app_automate receipt: `usb_host_supported: false` conflicts with `interfaces.usb_host: {}`",
+                                usb_iface_avail.unwrap_or("")
+                            ),
+                        });
+                        continue;
+                    }
+                }
+
+                // Caller receipts remain `verified_live == false`: never promote caller `"available"` / `true` claims
+                // into live hardware availability assumptions (`AGENTS.md` Rule 3).
+                dev.interfaces = parsed_ifaces
+                    .into_iter()
+                    .map(|(iface, avail)| {
+                        let clamped = if matches!(avail.as_str(), "available" | "supported") {
+                            "unmeasured".to_string()
+                        } else {
+                            avail
+                        };
+                        (iface, clamped)
+                    })
+                    .collect();
+                if let Some(usb) = inv.get("usb_host_supported").and_then(Value::as_bool) {
+                    if !usb {
+                        dev.usb_host_supported = false;
+                    }
                 }
                 if let Some(hsm) = inv
                     .get("strongbox_or_secure_enclave")
                     .and_then(Value::as_bool)
                 {
-                    dev.strongbox_or_secure_enclave = hsm;
+                    if !hsm {
+                        dev.strongbox_or_secure_enclave = false;
+                    }
                 }
                 if let Some(cam_val) = inv.get("cameras") {
-                    if let Ok(cams) = serde_json::from_value::<CameraSummary>(cam_val.clone()) {
+                    if let Ok(mut cams) = serde_json::from_value::<CameraSummary>(cam_val.clone()) {
+                        if !dev.cameras.has_torch {
+                            cams.has_torch = false;
+                        }
                         dev.cameras = cams;
                     }
                 }
-                if let Some(ram) = inv.get("ram_mib").and_then(Value::as_u64) {
-                    if ram > 0 {
-                        dev.ram_mib = ram;
-                        dev.ram_measured = true;
+                // Do NOT promote `verified_live`, `ram_measured`, or overwrite `ram_mib` from caller JSON (`AGENTS.md` Rule 3).
+                dev.ram_measured = false;
+                dev.probed_at_ms = probed_ts;
+                dev.verified_live = false;
+                dev.measurement_source =
+                    format!("receipt_ingested:browserstack_app:{session_trimmed}");
+                accepted_slugs.push(dev.slug.clone());
+                *accepted_pillars.entry("app_automate".into()).or_insert(0) += 1;
+                *accepted_oses.entry(expected_os.into()).or_insert(0) += 1;
+            }
+            "desktop_web" | "accessibility" | "percy" | "load_test" | "test_management" => {
+                let kind_str = rec.kind.trim();
+                if rec.slug.trim().is_empty() {
+                    rejections.push(RejectedBrowserStackReceipt {
+                        slug: rec.slug.clone(),
+                        session_id: rec.session_id.clone(),
+                        reason: format!("{kind_str} receipt requires non-empty `slug`"),
+                    });
+                    continue;
+                }
+                let Some(os) = norm_os else {
+                    rejections.push(RejectedBrowserStackReceipt {
+                        slug: rec.slug.clone(),
+                        session_id: rec.session_id.clone(),
+                        reason: format!(
+                            "{kind_str} receipt requires valid `os` (Windows, OS X, iOS, Android, or Linux (local/container))"
+                        ),
+                    });
+                    continue;
+                };
+                let metrics_obj = rec.metrics.as_ref();
+                let wp_ts_raw = rec
+                    .web_probe
+                    .as_ref()
+                    .and_then(|p| p.get("probed_at_ms"))
+                    .filter(|v| !v.is_null());
+                let wp_ts = match wp_ts_raw {
+                    Some(v) => match v.as_u64().filter(|&n| n > 0) {
+                        Some(n) => Some(n),
+                        None => {
+                            rejections.push(RejectedBrowserStackReceipt {
+                                slug: rec.slug.clone(),
+                                session_id: rec.session_id.clone(),
+                                reason: format!(
+                                    "{kind_str} receipt has non-positive `web_probe.probed_at_ms`"
+                                ),
+                            });
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+                let metrics_ts_raw = metrics_obj
+                    .and_then(|m| m.get("probed_at_ms"))
+                    .filter(|v| !v.is_null());
+                let metrics_ts = match metrics_ts_raw {
+                    Some(v) => match v.as_u64().filter(|&n| n > 0) {
+                        Some(n) => Some(n),
+                        None => {
+                            rejections.push(RejectedBrowserStackReceipt {
+                                slug: rec.slug.clone(),
+                                session_id: rec.session_id.clone(),
+                                reason: format!(
+                                    "{kind_str} receipt has non-positive `metrics.probed_at_ms`"
+                                ),
+                            });
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+                if let (Some(top), Some(wp)) = (rec.probed_at_ms.filter(|&n| n > 0), wp_ts) {
+                    if top != wp {
+                        rejections.push(RejectedBrowserStackReceipt {
+                            slug: rec.slug.clone(),
+                            session_id: rec.session_id.clone(),
+                            reason: format!(
+                                "{kind_str} receipt `web_probe.probed_at_ms` ({wp}) mismatches top-level `probed_at_ms` ({top})"
+                            ),
+                        });
+                        continue;
                     }
                 }
-                dev.verified_live = true;
-                dev.measurement_source = format!("browserstack_app:{session_trimmed}");
-                accepted_slugs.push(dev.slug.clone());
+                if let (Some(top), Some(mt)) = (rec.probed_at_ms.filter(|&n| n > 0), metrics_ts) {
+                    if top != mt {
+                        rejections.push(RejectedBrowserStackReceipt {
+                            slug: rec.slug.clone(),
+                            session_id: rec.session_id.clone(),
+                            reason: format!(
+                                "{kind_str} receipt `metrics.probed_at_ms` ({mt}) mismatches top-level `probed_at_ms` ({top})"
+                            ),
+                        });
+                        continue;
+                    }
+                }
+                if let (Some(wp), Some(mt)) = (wp_ts, metrics_ts) {
+                    if wp != mt {
+                        rejections.push(RejectedBrowserStackReceipt {
+                            slug: rec.slug.clone(),
+                            session_id: rec.session_id.clone(),
+                            reason: format!(
+                                "{kind_str} receipt `web_probe.probed_at_ms` ({wp}) mismatches `metrics.probed_at_ms` ({mt})"
+                            ),
+                        });
+                        continue;
+                    }
+                }
+                if rec.probed_at_ms == Some(0) {
+                    rejections.push(RejectedBrowserStackReceipt {
+                        slug: rec.slug.clone(),
+                        session_id: rec.session_id.clone(),
+                        reason: format!("{kind_str} receipt requires `probed_at_ms > 0`"),
+                    });
+                    continue;
+                }
+                let probed_ts = rec.probed_at_ms.or(wp_ts).or(metrics_ts).unwrap_or(0);
+                if probed_ts == 0 {
+                    rejections.push(RejectedBrowserStackReceipt {
+                        slug: rec.slug.clone(),
+                        session_id: rec.session_id.clone(),
+                        reason: format!("{kind_str} receipt requires `probed_at_ms > 0`"),
+                    });
+                    continue;
+                }
+
+                let pillar_ok = match kind_str {
+                    "desktop_web" => {
+                        validate_pillar_tag(rec, &["web_automate", "desktop_web"]).and_then(|_| {
+                            if !matches!(os, "Windows" | "OS X" | "Linux (local/container)") {
+                                return Err(format!(
+                                    "desktop_web expects Windows, OS X, or Linux (local/container), got '{os}'"
+                                ));
+                            }
+                            if rec.horizontal_overflow != Some(false) {
+                                return Err(
+                                    "desktop_web requires `horizontal_overflow: false` (fail-closed)".into(),
+                                );
+                            }
+                            if rec.phi_overlap_px != Some(0) {
+                                return Err(
+                                    "desktop_web requires `phi_overlap_px: 0` (fail-closed)".into(),
+                                );
+                            }
+                            let vp_source = rec.web_probe.as_ref().or(metrics_obj).ok_or_else(|| {
+                                "desktop_web receipt requires `web_probe` or `metrics`".to_string()
+                            })?;
+                            let width = vp_source
+                                .pointer("/viewport/width")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let height = vp_source
+                                .pointer("/viewport/height")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            if width == 0 || height == 0 {
+                                return Err(format!(
+                                    "desktop_web invalid 0-dimension viewport ({width}x{height})"
+                                ));
+                            }
+                            if let Some(probe) = rec.web_probe.as_ref() {
+                                if let Some(ov) = probe.get("horizontalOverflow") {
+                                    if ov.as_bool() != Some(false) {
+                                        return Err("web_probe.horizontalOverflow must be false".into());
+                                    }
+                                }
+                                if let Some(ov) = probe.get("phiOverlapPx") {
+                                    if ov.as_u64() != Some(0) {
+                                        return Err("web_probe.phiOverlapPx must be 0".into());
+                                    }
+                                }
+                                if probe.get("capabilities").is_some() {
+                                    let wasm_ok = probe
+                                        .pointer("/capabilities/webassembly")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    let audio_ok = probe
+                                        .pointer("/capabilities/webaudio_pcm")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    if !(wasm_ok && audio_ok) {
+                                        return Err(format!(
+                                            "desktop_web capability check failed (wasm={wasm_ok}, webaudio={audio_ok})"
+                                        ));
+                                    }
+                                }
+                            }
+                            Ok("web_automate")
+                        })
+                    }
+                    "accessibility" => validate_pillar_tag(rec, &["accessibility"]).and_then(|p| {
+                        let m = metrics_obj.ok_or_else(|| {
+                            "accessibility receipt missing `metrics`".to_string()
+                        })?;
+                        if m.get("wcag_passed").and_then(Value::as_bool) == Some(false) {
+                            return Err("accessibility `wcag_passed` was false".into());
+                        }
+                        let critical = metric_first_non_null(m, "critical_issues", "critical")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| {
+                                "accessibility `metrics` missing `critical_issues`".to_string()
+                            })?;
+                        let serious = metric_first_non_null(m, "serious_issues", "serious")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| {
+                                "accessibility `metrics` missing `serious_issues`".to_string()
+                            })?;
+                        if critical > 0 || serious > 0 {
+                            return Err(format!(
+                                "accessibility scan failed (critical={critical}, serious={serious})"
+                            ));
+                        }
+                        Ok(p)
+                    }),
+                    "percy" => validate_pillar_tag(rec, &["percy"]).and_then(|p| {
+                        let m = metrics_obj
+                            .ok_or_else(|| "percy receipt missing `metrics`".to_string())?;
+                        let snapshots = metric_first_non_null(m, "snapshots_count", "snapshots")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        if snapshots == 0 {
+                            return Err("percy receipt requires `snapshots_count > 0`".into());
+                        }
+                        let diffs = metric_first_non_null(m, "diff_count", "unapproved_diffs")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| {
+                                "percy `metrics` missing `diff_count`".to_string()
+                            })?;
+                        if diffs > 0 || m.get("approved").and_then(Value::as_bool) == Some(false) {
+                            return Err(format!(
+                                "percy visual diff check failed (diff_count={diffs})"
+                            ));
+                        }
+                        Ok(p)
+                    }),
+                    "load_test" => validate_pillar_tag(rec, &["load_test"]).and_then(|p| {
+                        let m = metrics_obj
+                            .ok_or_else(|| "load_test receipt missing `metrics`".to_string())?;
+                        let requests = metric_first_non_null(m, "requests_total", "requests")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        if requests == 0 {
+                            return Err("load_test receipt requires `requests_total > 0`".into());
+                        }
+                        let error_rate = metric_first_non_null(m, "error_rate_pct", "error_rate")
+                            .and_then(Value::as_f64)
+                            .ok_or_else(|| {
+                                "load_test `metrics` missing `error_rate_pct`".to_string()
+                            })?;
+                        if !(error_rate.is_finite() && (0.0..=5.0).contains(&error_rate)) {
+                            return Err(format!(
+                                "load_test error_rate_pct {error_rate} exceeds 5.0% ceiling"
+                            ));
+                        }
+                        let p95 = m
+                            .get("p95_latency_ms")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0);
+                        if !(p95.is_finite() && p95 > 0.0) {
+                            return Err("load_test receipt requires `p95_latency_ms > 0`".into());
+                        }
+                        Ok(p)
+                    }),
+                    "test_management" => {
+                        validate_pillar_tag(rec, &["test_management"]).and_then(|p| {
+                            let m = metrics_obj.ok_or_else(|| {
+                                "test_management receipt missing `metrics`".to_string()
+                            })?;
+                            let run_id = m
+                                .get("test_run_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .unwrap_or("");
+                            if run_id.is_empty() {
+                                return Err(
+                                    "test_management receipt requires non-empty `test_run_id`".into(),
+                                );
+                            }
+                            let has_case = m
+                                .get("test_case_id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.trim().is_empty())
+                                || m.get("test_case_ids")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|a| !a.is_empty())
+                                || m.get("total_cases")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0)
+                                    > 0;
+                            if !has_case {
+                                return Err(
+                                    "test_management receipt requires test_case_id / test_case_ids / total_cases > 0".into(),
+                                );
+                            }
+                            if let Some(failed_val) = m.get("failed_cases") {
+                                match failed_val.as_u64() {
+                                    Some(0) => {}
+                                    Some(_) => {
+                                        return Err(
+                                            "test_management receipt reports `failed_cases > 0`"
+                                                .into(),
+                                        );
+                                    }
+                                    None => {
+                                        return Err(
+                                            "test_management receipt `failed_cases` must be a non-negative integer"
+                                                .into(),
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(p)
+                        })
+                    }
+                    _ => unreachable!(),
+                };
+
+                match pillar_ok {
+                    Ok(pillar_name) => {
+                        accepted_slugs.push(rec.slug.clone());
+                        *accepted_pillars.entry(pillar_name.into()).or_insert(0) += 1;
+                        *accepted_oses.entry(os.into()).or_insert(0) += 1;
+                    }
+                    Err(reason) => {
+                        rejections.push(RejectedBrowserStackReceipt {
+                            slug: rec.slug.clone(),
+                            session_id: rec.session_id.clone(),
+                            reason,
+                        });
+                    }
+                }
             }
             other => {
                 rejections.push(RejectedBrowserStackReceipt {
                     slug: rec.slug.clone(),
                     session_id: rec.session_id.clone(),
                     reason: format!(
-                        "unsupported receipt kind '{other}' (expected 'mobile_web' or 'app_automate')"
+                        "unsupported receipt kind '{other}' (expected 'mobile_web', 'app_automate', 'desktop_web', 'accessibility', 'percy', 'load_test', or 'test_management')"
                     ),
                 });
             }
@@ -388,6 +1186,8 @@ pub(crate) fn ingest_browserstack_receipts(
         rejected_count: rejections.len(),
         accepted_slugs,
         rejections,
+        accepted_pillars,
+        accepted_oses,
     }
 }
 
@@ -453,7 +1253,7 @@ pub struct DeviceCompatVerdict {
     pub platform: String,
     pub verified_live: bool,
     pub measurement_source: String,
-    /// `"supported_native"`, `"compatible_via_fallback"`, or `"blocked"`.
+    /// `"supported_native"`, `"compatible_via_fallback"`, `"unverified_reference"`, or `"blocked"`.
     pub status: String,
     pub active_services: Vec<String>,
     pub active_fallbacks: Vec<String>,
@@ -768,56 +1568,102 @@ pub(crate) fn audit_mobile_app_spec(
         let mut active_fallbacks = Vec::new();
         let mut blockers = Vec::new();
 
-        // 1. Hardware PeripheralInterface availability & transport fallbacks.
+        // 1. Hardware PeripheralInterface availability & transport fallbacks (`verified_live` required).
         for iface in &required_interfaces {
             let avail = dev.interface_availability(iface);
-            if avail == "hardware_absent" {
-                if iface == "usb_host" && (has_fallback("ble_gatt") || has_fallback("nfc_ndef")) {
-                    let fb = if has_fallback("ble_gatt") {
-                        "ble_gatt"
-                    } else {
-                        "nfc_ndef"
-                    };
-                    active_fallbacks.push(format!("usb_host->{fb}"));
+            if iface == "system_telemetry" {
+                let effective = if dev.verified_live {
+                    avail
                 } else {
+                    "unmeasured"
+                };
+                if effective == "hardware_absent" {
                     blockers.push(format!(
-                        "interface `{iface}` is `hardware_absent` on {} and no transport fallback is declared",
+                        "interface `{iface}` is `hardware_absent` on {}",
                         dev.slug
                     ));
+                } else {
+                    active_services.push(format!("{iface}:{effective}"));
                 }
-            } else {
+                continue;
+            }
+
+            let live_measured_ok = dev.verified_live
+                && matches!(avail, "available" | "supported" | "permission_required");
+            if live_measured_ok {
                 active_services.push(format!("{iface}:{avail}"));
+            } else if iface == "usb_host" && (has_fallback("ble_gatt") || has_fallback("nfc_ndef"))
+            {
+                let fb = if has_fallback("ble_gatt") {
+                    "ble_gatt"
+                } else {
+                    "nfc_ndef"
+                };
+                active_fallbacks.push(format!("usb_host->{fb}"));
+            } else if iface == "environment_sensors" && has_fallback("barometer_optional") {
+                active_fallbacks.push("environment_sensors->barometer_optional".into());
+            } else if iface == "biometric_hsm"
+                && (has_fallback("webauthn_passkeys") || has_fallback("qr_barcode"))
+            {
+                let fb = if has_fallback("webauthn_passkeys") {
+                    "webauthn_passkeys"
+                } else {
+                    "qr_barcode"
+                };
+                active_fallbacks.push(format!("biometric_hsm->{fb}"));
+            } else {
+                let state_label = if !dev.verified_live && avail != "hardware_absent" {
+                    "unverified_unprobed"
+                } else {
+                    avail
+                };
+                blockers.push(format!(
+                    "interface `{iface}` is `{state_label}` on {} (verified_live={}) and no fallback is declared",
+                    dev.slug, dev.verified_live
+                ));
             }
         }
 
-        if needs_barometer && dev.interface_availability("environment_sensors") == "hardware_absent"
-        {
+        let barometer_live_ok = dev.verified_live
+            && matches!(
+                dev.interface_availability("environment_sensors"),
+                "available" | "supported" | "permission_required"
+            );
+        if needs_barometer && !barometer_live_ok {
             if has_fallback("barometer_optional") {
                 active_fallbacks.push("barometer->barometer_optional".into());
             } else {
                 blockers.push(format!(
-                    "`read_imu(include_barometer=true)` requested, but barometer is `hardware_absent` on {}",
-                    dev.slug
+                    "`read_imu(include_barometer=true)` requested, but barometer is `{}` on {} (verified_live={}); declare `barometer_optional` fallback",
+                    dev.interface_availability("environment_sensors"),
+                    dev.slug,
+                    dev.verified_live
                 ));
             }
         }
 
-        if needs_torch && !dev.cameras.has_torch {
+        let torch_live_ok = dev.verified_live
+            && dev.cameras.has_torch
+            && matches!(
+                dev.interface_availability("camera_optical"),
+                "available" | "supported" | "permission_required"
+            );
+        if needs_torch && !torch_live_ok {
             if has_fallback("torch_optional") {
                 active_fallbacks.push("camera_torch->torch_optional".into());
             } else {
                 blockers.push(format!(
-                    "`camera_torch` requested, but `cameras.has_torch` is false on {}",
-                    dev.slug
+                    "`camera_torch` requested, but `cameras.has_torch` is {} on {} (verified_live={}); declare `torch_optional` fallback",
+                    dev.cameras.has_torch, dev.slug, dev.verified_live
                 ));
             }
         }
 
-        // 2. Solana Mobile Stack 2.0 exclusives & mandatory Android/iOS fallbacks.
+        // 2. Solana Mobile Stack 2.0 exclusives & mandatory Android/iOS fallbacks (`verified_live` required).
         for sf in &spec.solana_features {
             match sf.as_str() {
                 "seed_vault_tee" => {
-                    if dev.solana.seed_vault_tee == "available" {
+                    if dev.verified_live && dev.solana.seed_vault_tee == "available" {
                         active_services.push("solana:seed_vault_tee".into());
                     } else if has_fallback("biometric_challenge")
                         || has_fallback("webauthn_passkeys")
@@ -826,13 +1672,13 @@ pub(crate) fn audit_mobile_app_spec(
                         active_fallbacks.push("seed_vault_tee->biometric_or_passkey".into());
                     } else {
                         blockers.push(format!(
-                            "`seed_vault_tee` is `{}` on {}; declare `biometric_challenge`, `webauthn_passkeys`, or `qr_barcode` fallback",
-                            dev.solana.seed_vault_tee, dev.slug
+                            "`seed_vault_tee` is `{}` (verified_live={}) on {}; declare `biometric_challenge`, `webauthn_passkeys`, or `qr_barcode` fallback",
+                            dev.solana.seed_vault_tee, dev.verified_live, dev.slug
                         ));
                     }
                 }
                 "mobile_wallet_adapter_2" => {
-                    if dev.solana.mobile_wallet_adapter_2 == "available" {
+                    if dev.verified_live && dev.solana.mobile_wallet_adapter_2 == "available" {
                         active_services.push("solana:mobile_wallet_adapter_2".into());
                     } else if has_fallback("webauthn_passkeys")
                         || has_fallback("qr_barcode")
@@ -844,32 +1690,32 @@ pub(crate) fn audit_mobile_app_spec(
                         ));
                     } else {
                         blockers.push(format!(
-                            "`mobile_wallet_adapter_2` is `{}` on {}; declare `webauthn_passkeys`, `qr_barcode`, or `biometric_challenge` fallback",
-                            dev.solana.mobile_wallet_adapter_2, dev.slug
+                            "`mobile_wallet_adapter_2` is `{}` (verified_live={}) on {}; declare `webauthn_passkeys`, `qr_barcode`, or `biometric_challenge` fallback",
+                            dev.solana.mobile_wallet_adapter_2, dev.verified_live, dev.slug
                         ));
                     }
                 }
                 "seeker_genesis_token" => {
-                    if dev.solana.seeker_genesis_token == "available" {
+                    if dev.verified_live && dev.solana.seeker_genesis_token == "available" {
                         active_services.push("solana:seeker_genesis_token".into());
                     } else if has_fallback("soft_perk_gate") {
                         active_fallbacks.push("seeker_genesis_token->soft_perk_gate".into());
                     } else {
                         blockers.push(format!(
-                            "`seeker_genesis_token` is `hardware_absent` on {}; declare `soft_perk_gate` so non-Seeker phones are not hard-blocked",
-                            dev.slug
+                            "`seeker_genesis_token` is `{}` (verified_live={}) on {}; declare `soft_perk_gate` so unverified/non-Seeker phones are not hard-blocked",
+                            dev.solana.seeker_genesis_token, dev.verified_live, dev.slug
                         ));
                     }
                 }
                 "solana_dapp_store" => {
-                    if dev.solana.solana_dapp_store {
+                    if dev.verified_live && dev.solana.solana_dapp_store_option() == Some(true) {
                         active_services.push("solana:dapp_store".into());
                     } else if has_fallback("soft_perk_gate") {
                         active_fallbacks.push("solana_dapp_store->soft_perk_gate".into());
                     } else {
                         blockers.push(format!(
-                            "`solana_dapp_store` is absent on {}; declare `soft_perk_gate`",
-                            dev.slug
+                            "`solana_dapp_store` is unverified or absent on {} (verified_live={}); declare `soft_perk_gate`",
+                            dev.slug, dev.verified_live
                         ));
                     }
                 }
@@ -896,34 +1742,34 @@ pub(crate) fn audit_mobile_app_spec(
             }
         }
 
-        // 4. Local GGUF model RAM tier fit (`AGENTS.md` Rule 3 & Rule 4: never invent RAM when unmeasured).
+        // 4. Local GGUF model RAM tier fit (`AGENTS.md` Rule 3 & Rule 4: require `verified_live && ram_measured`).
         if let Some(ref tier) = spec.model_tier {
-            let ram_unmeasured_live = dev.verified_live && !dev.ram_measured;
+            let ram_measured_live = dev.verified_live && dev.ram_measured;
             match tier.as_str() {
                 "tier1_router_only" | "paired_lan_offload" => {
                     active_services.push(format!("model_tier:{tier}"));
                 }
                 "tier2_builder_1gb" => {
-                    if !ram_unmeasured_live && dev.ram_mib >= 5_500 {
+                    if ram_measured_live && dev.ram_mib >= 5_500 {
                         active_services.push("model_tier:tier2_builder_1gb".into());
                     } else if has_fallback("paired_lan_offload") {
                         active_fallbacks.push("tier2_builder_1gb->paired_lan_offload".into());
                     } else {
                         blockers.push(format!(
-                            "`tier2_builder_1gb` requires >= 5500 MiB RAM (device {} has {} MiB, measured={}); declare `paired_lan_offload` fallback",
-                            dev.slug, dev.ram_mib, !ram_unmeasured_live
+                            "`tier2_builder_1gb` requires live-measured >= 5500 MiB RAM (device {} has {} MiB, verified_live={}, measured={}); declare `paired_lan_offload` fallback",
+                            dev.slug, dev.ram_mib, dev.verified_live, ram_measured_live
                         ));
                     }
                 }
                 "tier2_builder_slq" => {
-                    if !ram_unmeasured_live && dev.ram_mib >= 11_000 {
+                    if ram_measured_live && dev.ram_mib >= 11_000 {
                         active_services.push("model_tier:tier2_builder_slq".into());
                     } else if has_fallback("paired_lan_offload") {
                         active_fallbacks.push("tier2_builder_slq->paired_lan_offload".into());
                     } else {
                         blockers.push(format!(
-                            "`tier2_builder_slq` requires >= 11000 MiB RAM (device {} has {} MiB, measured={}); declare `paired_lan_offload` fallback",
-                            dev.slug, dev.ram_mib, !ram_unmeasured_live
+                            "`tier2_builder_slq` requires live-measured >= 11000 MiB RAM (device {} has {} MiB, verified_live={}, measured={}); declare `paired_lan_offload` fallback",
+                            dev.slug, dev.ram_mib, dev.verified_live, ram_measured_live
                         ));
                     }
                 }
@@ -935,8 +1781,10 @@ pub(crate) fn audit_mobile_app_spec(
             "blocked"
         } else if !active_fallbacks.is_empty() {
             "compatible_via_fallback"
-        } else {
+        } else if dev.verified_live {
             "supported_native"
+        } else {
+            "unverified_reference"
         };
 
         device_verdicts.push(DeviceCompatVerdict {
@@ -1253,12 +2101,42 @@ mod tests {
         ]
     }
 
+    fn probed_live_fleet() -> Vec<MobileDeviceProfile> {
+        let mut fleet = default_mobile_fleet();
+        for dev in &mut fleet {
+            dev.verified_live = true;
+            dev.ram_measured = true;
+            dev.measurement_source = "adb_live_probe".into();
+            dev.probed_at_ms = 1_765_700_000_000;
+            for (iface, avail) in &mut dev.interfaces {
+                if avail == "unmeasured" {
+                    if iface == "usb_host" && dev.platform == "ios" {
+                        *avail = "hardware_absent".into();
+                    } else {
+                        *avail = "available".into();
+                    }
+                }
+            }
+            if dev.slug == "solana_seeker" {
+                dev.solana.seed_vault_tee = "available".into();
+                dev.solana.mobile_wallet_adapter_2 = "available".into();
+                dev.solana.seeker_genesis_token = "available".into();
+                dev.solana.solana_dapp_store = true;
+                dev.solana.solana_dapp_store_measured = true;
+            }
+        }
+        fleet
+    }
+
     #[test]
     fn all_15_peripheral_commands_7_router_tools_27_widgets_9_actions_validate_across_all_10_phones(
     ) {
         assert_eq!(DECLARATIVE_UI_WIDGETS.len(), 27);
-        let fleet = default_mobile_fleet();
-        let selected: Vec<&MobileDeviceProfile> = fleet.iter().collect();
+        let unprobed_fleet = default_mobile_fleet();
+        let unprobed_selected: Vec<&MobileDeviceProfile> = unprobed_fleet.iter().collect();
+
+        let live_fleet = probed_live_fleet();
+        let selected: Vec<&MobileDeviceProfile> = live_fleet.iter().collect();
 
         let ui_nodes: Vec<UiNodeAuditSpec> = DECLARATIVE_UI_WIDGETS
             .iter()
@@ -1317,6 +2195,13 @@ mod tests {
             app_in_foreground: true,
         };
 
+        // Unprobed catalog rows (`verified_live == false`) must never claim `supported_native`
+        // or pass hardware-assuming sensor/bus commands without live verification.
+        let unprobed_report = audit_mobile_app_spec(&spec, &unprobed_selected);
+        assert!(!unprobed_report.overall_ok);
+        assert_eq!(unprobed_report.supported_native_count, 0);
+        assert_eq!(unprobed_report.blocked_device_count, 10);
+
         let report = audit_mobile_app_spec(&spec, &selected);
         assert!(
             report.overall_ok,
@@ -1324,7 +2209,7 @@ mod tests {
             report.global_errors, report.device_verdicts
         );
         assert_eq!(report.device_count, 10);
-        // Only Solana Seeker supports Seed Vault + MWA 2.0 + SGT + dApp Store + USB Host + 8GB natively.
+        // Only live-verified Solana Seeker supports Seed Vault + MWA 2.0 + SGT + dApp Store + USB Host + 8GB natively.
         assert_eq!(report.supported_native_count, 1);
         assert_eq!(report.compatible_via_fallback_count, 9);
         assert_eq!(report.blocked_device_count, 0);
@@ -1339,7 +2224,9 @@ mod tests {
 
     #[test]
     fn ios_usb_host_and_non_seeker_solana_features_block_without_fallbacks() {
-        let fleet = default_mobile_fleet();
+        let unprobed_fleet = default_mobile_fleet();
+        let unprobed_selected: Vec<&MobileDeviceProfile> = unprobed_fleet.iter().collect();
+        let fleet = probed_live_fleet();
         let selected: Vec<&MobileDeviceProfile> = fleet.iter().collect();
 
         // 1. USB Host without BLE/NFC fallback blocks all 4 iPhones and passes all 6 Androids.
@@ -1360,6 +2247,12 @@ mod tests {
             model_tier: Some("tier1_router_only".into()),
             app_in_foreground: true,
         };
+        // Unprobed catalog rows block USB Host and Solana exclusives across all 10 phones when no fallback is declared.
+        let unprobed_usb = audit_mobile_app_spec(&usb_only, &unprobed_selected);
+        assert!(!unprobed_usb.overall_ok);
+        assert_eq!(unprobed_usb.supported_native_count, 0);
+        assert_eq!(unprobed_usb.blocked_device_count, 10);
+
         let usb_report = audit_mobile_app_spec(&usb_only, &selected);
         assert!(!usb_report.overall_ok);
         assert_eq!(usb_report.supported_native_count, 6);
@@ -1372,7 +2265,8 @@ mod tests {
             }
         }
 
-        // 2. Solana Seed Vault + SGT without fallbacks passes only `solana_seeker` and blocks the other 9 phones.
+        // 2. Solana Seed Vault + SGT without fallbacks blocks all 10 unprobed phones,
+        // and passes only live-probed `solana_seeker` when `verified_live == true`.
         let seeker_exclusive = MobileAppAuditSpec {
             app_id: "seeker-seed-vault-only".into(),
             router_tools: vec!["create_micro_app".into()],
@@ -1385,6 +2279,11 @@ mod tests {
             model_tier: None,
             app_in_foreground: true,
         };
+        let unprobed_sol = audit_mobile_app_spec(&seeker_exclusive, &unprobed_selected);
+        assert!(!unprobed_sol.overall_ok);
+        assert_eq!(unprobed_sol.supported_native_count, 0);
+        assert_eq!(unprobed_sol.blocked_device_count, 10);
+
         let sol_report = audit_mobile_app_spec(&seeker_exclusive, &selected);
         assert!(!sol_report.overall_ok);
         assert_eq!(sol_report.supported_native_count, 1);
@@ -1449,12 +2348,16 @@ mod tests {
 
     #[test]
     fn compact_and_foldable_hstack_wrapping_and_ram_tiers_per_phone() {
-        let mut fleet = default_mobile_fleet();
+        let unprobed_fleet = default_mobile_fleet();
+        let unprobed_refs: Vec<&MobileDeviceProfile> = unprobed_fleet.iter().collect();
+
+        let mut fleet = probed_live_fleet();
         let selected_refs: Vec<&MobileDeviceProfile> = fleet.iter().collect();
 
         // Unwrapped 4-item HStack + `tier2_builder_slq` without `paired_lan_offload`:
-        // Only >=11GB non-compact/non-foldable phones (`samsung_galaxy_s24_ultra`, `google_pixel_9_pro`) pass natively!
-        // `samsung_galaxy_z_fold_6` has 12GB RAM, so it passes SLQ, but fails the unwrapped HStack cover-posture check!
+        // On unprobed fleet, all 10 phones block (`supported_native_count == 0`).
+        // On live-measured fleet, only >=11GB non-compact/non-foldable devices (`samsung_galaxy_s24_ultra`,
+        // `google_pixel_9_pro`, and `samsung_galaxy_tab_s10_plus` tablet) pass natively.
         let heavy_spec = MobileAppAuditSpec {
             app_id: "heavy-slq-unwrapped".into(),
             router_tools: vec!["create_micro_app".into()],
@@ -1473,13 +2376,18 @@ mod tests {
             app_in_foreground: true,
         };
 
+        let unprobed_heavy = audit_mobile_app_spec(&heavy_spec, &unprobed_refs);
+        assert!(!unprobed_heavy.overall_ok);
+        assert_eq!(unprobed_heavy.supported_native_count, 0);
+        assert_eq!(unprobed_heavy.blocked_device_count, 10);
+
         let report = audit_mobile_app_spec(&heavy_spec, &selected_refs);
         assert!(!report.overall_ok);
-        assert_eq!(report.supported_native_count, 2);
+        assert_eq!(report.supported_native_count, 3);
         for v in &report.device_verdicts {
             if matches!(
                 v.slug.as_str(),
-                "samsung_galaxy_s24_ultra" | "google_pixel_9_pro"
+                "samsung_galaxy_s24_ultra" | "google_pixel_9_pro" | "samsung_galaxy_tab_s10_plus"
             ) {
                 assert_eq!(v.status, "supported_native", "{}", v.slug);
             } else {
@@ -1527,6 +2435,9 @@ mod tests {
 
         let mut valid_app_inv = s24u_template.clone();
         valid_app_inv["ram_mib"] = json!(11800);
+        valid_app_inv["verified_live"] = json!(true);
+        valid_app_inv["airgap_verified"] = json!(true);
+        valid_app_inv["probed_at_ms"] = json!(1_765_700_000_000u64);
 
         let mut incomplete_app_inv = s24u_template;
         incomplete_app_inv["interfaces"]
@@ -1552,7 +2463,7 @@ mod tests {
                 })),
                 horizontal_overflow: Some(false),
                 phi_overlap_px: Some(0),
-                peripheral_inventory: None,
+                ..Default::default()
             },
             // Valid Galaxy S24 Ultra App Automate receipt
             BrowserStackSessionReceipt {
@@ -1560,10 +2471,8 @@ mod tests {
                 session_id: "bs_app_def456".into(),
                 kind: "app_automate".into(),
                 status: "passed".into(),
-                web_probe: None,
-                horizontal_overflow: None,
-                phi_overlap_px: None,
                 peripheral_inventory: Some(valid_app_inv),
+                ..Default::default()
             },
             // Invalid: 0x0 viewport
             BrowserStackSessionReceipt {
@@ -1577,7 +2486,7 @@ mod tests {
                 })),
                 horizontal_overflow: Some(false),
                 phi_overlap_px: Some(0),
-                peripheral_inventory: None,
+                ..Default::default()
             },
             // Invalid: Phi mascot overlap > 0
             BrowserStackSessionReceipt {
@@ -1591,7 +2500,7 @@ mod tests {
                 })),
                 horizontal_overflow: Some(false),
                 phi_overlap_px: Some(14),
-                peripheral_inventory: None,
+                ..Default::default()
             },
             // Invalid: incomplete <12 interface HAL inventory
             BrowserStackSessionReceipt {
@@ -1599,10 +2508,8 @@ mod tests {
                 session_id: "bs_incomplete_hal".into(),
                 kind: "app_automate".into(),
                 status: "passed".into(),
-                web_probe: None,
-                horizontal_overflow: None,
-                phi_overlap_px: None,
                 peripheral_inventory: Some(incomplete_app_inv),
+                ..Default::default()
             },
         ];
 
@@ -1611,18 +2518,41 @@ mod tests {
         assert_eq!(report.rejected_count, 3);
 
         let ip16 = fleet.iter().find(|d| d.slug == "iphone_16_pro").unwrap();
-        assert!(ip16.verified_live);
-        assert_eq!(ip16.measurement_source, "browserstack_web:bs_web_abc123");
-        assert_eq!(ip16.web.webgpu, "available");
+        assert!(!ip16.verified_live);
+        assert!(!ip16.ram_measured);
+        assert_eq!(
+            ip16.measurement_source,
+            "receipt_ingested:browserstack_web:bs_web_abc123"
+        );
+        assert_eq!(ip16.web.webgpu, "unmeasured");
+        assert_eq!(ip16.web.browser_engine, "unmeasured");
+        assert_eq!(ip16.web.webaudio_pcm, Some(true));
+        assert_eq!(ip16.web.webauthn_passkeys, Some(true));
+        assert_eq!(ip16.web.speech_synthesis, None);
+        assert_eq!(ip16.web.refresh_rate_hz, None);
+        assert_eq!(
+            ip16.to_peripheral_inventory_json()["airgap_verified"],
+            json!(false)
+        );
 
         let s24u = fleet
             .iter()
             .find(|d| d.slug == "samsung_galaxy_s24_ultra")
             .unwrap();
-        assert!(s24u.verified_live);
-        assert!(s24u.ram_measured);
-        assert_eq!(s24u.ram_mib, 11800);
-        assert_eq!(s24u.measurement_source, "browserstack_app:bs_app_def456");
+        assert!(!s24u.verified_live);
+        assert!(!s24u.ram_measured);
+        assert_eq!(s24u.ram_mib, 12288);
+        assert_eq!(s24u.probed_at_ms, 1_765_700_000_000);
+        assert_eq!(s24u.interface_availability("usb_host"), "unmeasured");
+        assert_eq!(s24u.interface_availability("biometric_hsm"), "unmeasured");
+        assert_eq!(
+            s24u.measurement_source,
+            "receipt_ingested:browserstack_app:bs_app_def456"
+        );
+        assert_eq!(
+            s24u.to_peripheral_inventory_json()["airgap_verified"],
+            json!(false)
+        );
 
         // Rejected targets must remain honestly unverified!
         for unverified_slug in ["iphone_15", "iphone_se_2022", "google_pixel_9_pro"] {
@@ -1630,6 +2560,442 @@ mod tests {
             assert!(!d.verified_live, "{unverified_slug}");
             assert_eq!(d.measurement_source, "reference_spec_unprobed");
         }
+    }
+
+    #[test]
+    fn fail_closed_receipt_checks_reject_missing_metrics_unverified_and_mismatches() {
+        let mut fleet = default_mobile_fleet();
+        let valid_caps = json!({
+            "webassembly": true,
+            "webaudio_pcm": true,
+            "webauthn_passkeys": true
+        });
+        let s24_inv = fleet
+            .iter()
+            .find(|d| d.slug == "samsung_galaxy_s24")
+            .unwrap()
+            .to_peripheral_inventory_json();
+
+        let mut inv_unverified = s24_inv.clone();
+        inv_unverified["verified_live"] = json!(false);
+        inv_unverified["probed_at_ms"] = json!(1_765_700_000_111u64);
+
+        let mut inv_zero_ts = s24_inv.clone();
+        inv_zero_ts["verified_live"] = json!(true);
+        inv_zero_ts["airgap_verified"] = json!(true);
+        inv_zero_ts["probed_at_ms"] = json!(0);
+
+        let mut inv_wrong_plat = s24_inv.clone();
+        inv_wrong_plat["verified_live"] = json!(true);
+        inv_wrong_plat["airgap_verified"] = json!(true);
+        inv_wrong_plat["probed_at_ms"] = json!(1_765_700_000_222u64);
+        inv_wrong_plat["platform"] = json!("ios");
+
+        let mut inv_forged_unverified_airgap = s24_inv.clone();
+        inv_forged_unverified_airgap["verified_live"] = json!(false);
+        inv_forged_unverified_airgap["airgap_verified"] = json!(true);
+        inv_forged_unverified_airgap["probed_at_ms"] = json!(1_765_700_000_444u64);
+
+        let mut inv_forged_airgap_false = s24_inv.clone();
+        inv_forged_airgap_false["verified_live"] = json!(true);
+        inv_forged_airgap_false["airgap_verified"] = json!(false);
+        inv_forged_airgap_false["probed_at_ms"] = json!(1_765_700_000_555u64);
+
+        let mut inv_bad_avail = s24_inv;
+        inv_bad_avail["verified_live"] = json!(true);
+        inv_bad_avail["airgap_verified"] = json!(true);
+        inv_bad_avail["probed_at_ms"] = json!(1_765_700_000_333u64);
+        inv_bad_avail["interfaces"][0]["availability"] = json!("maybe_present");
+
+        let receipts = vec![
+            // Valid tablet receipt preserves "tablet" viewport_class and updates probed_at_ms
+            BrowserStackSessionReceipt {
+                slug: "samsung_galaxy_tab_s10_plus".into(),
+                session_id: "bs_tab_ok".into(),
+                kind: "mobile_web".into(),
+                status: "passed".into(),
+                probed_at_ms: Some(1_765_700_000_999),
+                web_probe: Some(json!({
+                    "userAgent": "Mozilla/5.0 (Linux; Android 15; SM-X820) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36",
+                    "platform": "Linux armv81",
+                    "viewport": {"width": 800, "height": 1280, "dpr": 2, "viewportClass": "tablet"},
+                    "horizontalOverflow": false,
+                    "phiOverlapPx": 0,
+                    "capabilities": valid_caps
+                })),
+                horizontal_overflow: Some(false),
+                phi_overlap_px: Some(0),
+                ..Default::default()
+            },
+            // Fail closed: horizontal_overflow is None
+            BrowserStackSessionReceipt {
+                slug: "iphone_16_pro".into(),
+                session_id: "bs_none_overflow".into(),
+                kind: "mobile_web".into(),
+                status: "passed".into(),
+                web_probe: Some(json!({
+                    "viewport": {"width": 402, "height": 874},
+                    "capabilities": valid_caps
+                })),
+                horizontal_overflow: None,
+                phi_overlap_px: Some(0),
+                ..Default::default()
+            },
+            // Fail closed: phi_overlap_px is None
+            BrowserStackSessionReceipt {
+                slug: "iphone_15".into(),
+                session_id: "bs_none_phi".into(),
+                kind: "mobile_web".into(),
+                status: "passed".into(),
+                web_probe: Some(json!({
+                    "viewport": {"width": 393, "height": 852},
+                    "capabilities": valid_caps
+                })),
+                horizontal_overflow: Some(false),
+                phi_overlap_px: None,
+                ..Default::default()
+            },
+            // Fail closed: web_probe UA mismatch (Android UA on iPhone)
+            BrowserStackSessionReceipt {
+                slug: "iphone_14".into(),
+                session_id: "bs_ua_mismatch".into(),
+                kind: "mobile_web".into(),
+                status: "passed".into(),
+                web_probe: Some(json!({
+                    "userAgent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/130.0",
+                    "platform": "Linux armv81",
+                    "viewport": {"width": 390, "height": 844},
+                    "horizontalOverflow": false,
+                    "phiOverlapPx": 0,
+                    "capabilities": valid_caps
+                })),
+                horizontal_overflow: Some(false),
+                phi_overlap_px: Some(0),
+                ..Default::default()
+            },
+            // Fail closed: probed_at_ms == 0
+            BrowserStackSessionReceipt {
+                slug: "iphone_se_2022".into(),
+                session_id: "bs_zero_ts".into(),
+                kind: "mobile_web".into(),
+                status: "passed".into(),
+                probed_at_ms: Some(0),
+                web_probe: Some(json!({
+                    "viewport": {"width": 375, "height": 667},
+                    "capabilities": valid_caps
+                })),
+                horizontal_overflow: Some(false),
+                phi_overlap_px: Some(0),
+                ..Default::default()
+            },
+            // Fail closed: app_automate verified_live == false
+            BrowserStackSessionReceipt {
+                slug: "samsung_galaxy_s24".into(),
+                session_id: "bs_app_unverified".into(),
+                kind: "app_automate".into(),
+                status: "passed".into(),
+                peripheral_inventory: Some(inv_unverified),
+                ..Default::default()
+            },
+            // Fail closed: app_automate probed_at_ms == 0
+            BrowserStackSessionReceipt {
+                slug: "samsung_galaxy_s24".into(),
+                session_id: "bs_app_zero_ts".into(),
+                kind: "app_automate".into(),
+                status: "passed".into(),
+                peripheral_inventory: Some(inv_zero_ts),
+                ..Default::default()
+            },
+            // Fail closed: app_automate platform mismatch
+            BrowserStackSessionReceipt {
+                slug: "samsung_galaxy_s24".into(),
+                session_id: "bs_app_plat_mismatch".into(),
+                kind: "app_automate".into(),
+                status: "passed".into(),
+                peripheral_inventory: Some(inv_wrong_plat),
+                ..Default::default()
+            },
+            // Fail closed: app_automate invalid availability string
+            BrowserStackSessionReceipt {
+                slug: "samsung_galaxy_s24".into(),
+                session_id: "bs_app_bad_avail".into(),
+                kind: "app_automate".into(),
+                status: "passed".into(),
+                peripheral_inventory: Some(inv_bad_avail),
+                ..Default::default()
+            },
+            // Fail closed: forged contradiction (`verified_live: false` + `airgap_verified: true`)
+            BrowserStackSessionReceipt {
+                slug: "samsung_galaxy_s24".into(),
+                session_id: "bs_app_forged_unverified_airgap".into(),
+                kind: "app_automate".into(),
+                status: "passed".into(),
+                peripheral_inventory: Some(inv_forged_unverified_airgap),
+                ..Default::default()
+            },
+            // Fail closed: `airgap_verified: false` paired with `verified_live: true`
+            BrowserStackSessionReceipt {
+                slug: "samsung_galaxy_s24".into(),
+                session_id: "bs_app_forged_airgap_false".into(),
+                kind: "app_automate".into(),
+                status: "passed".into(),
+                peripheral_inventory: Some(inv_forged_airgap_false),
+                ..Default::default()
+            },
+        ];
+
+        let report = ingest_browserstack_receipts(&mut fleet, &receipts);
+        assert_eq!(report.accepted_count, 1, "{:?}", report.rejections);
+        assert_eq!(report.rejected_count, 10, "{:?}", report.accepted_slugs);
+        let rejected_by_id: std::collections::BTreeMap<&str, &str> = report
+            .rejections
+            .iter()
+            .map(|r| (r.session_id.as_str(), r.reason.as_str()))
+            .collect();
+        assert!(rejected_by_id["bs_app_zero_ts"].contains("probed_at_ms"));
+        assert!(rejected_by_id["bs_app_forged_unverified_airgap"].contains("verified_live"));
+        assert!(rejected_by_id["bs_app_forged_airgap_false"].contains("airgap_verified"));
+
+        let tab = fleet
+            .iter()
+            .find(|d| d.slug == "samsung_galaxy_tab_s10_plus")
+            .unwrap();
+        assert!(!tab.verified_live);
+        assert!(!tab.ram_measured);
+        assert_eq!(
+            tab.measurement_source,
+            "receipt_ingested:browserstack_web:bs_tab_ok"
+        );
+        assert_eq!(tab.web.viewport_class, "tablet");
+        assert_eq!(tab.web.webgpu, "unmeasured");
+        assert_eq!(tab.web.browser_engine, "unmeasured");
+        assert_eq!(tab.web.webaudio_pcm, Some(true));
+        assert_eq!(tab.web.webauthn_passkeys, Some(true));
+        assert_eq!(tab.web.speech_synthesis, None);
+        assert_eq!(tab.web.refresh_rate_hz, None);
+        assert_eq!(tab.probed_at_ms, 1_765_700_000_999);
+
+        // Explicit boolean false / explicit web_probe keys are copied honestly without catalog leakage.
+        let explicit_receipts = vec![
+            BrowserStackSessionReceipt {
+                slug: "iphone_15".into(),
+                session_id: "bs_ip15_explicit_false".into(),
+                kind: "mobile_web".into(),
+                status: "passed".into(),
+                probed_at_ms: Some(1_765_700_001_111),
+                web_probe: Some(json!({
+                    "browser_engine": "webkit_safari",
+                    "refresh_rate_hz": 60,
+                    "viewport": {"width": 393, "height": 852},
+                    "horizontalOverflow": false,
+                    "phiOverlapPx": 0,
+                    "capabilities": {
+                        "webgpu": false,
+                        "webassembly": true,
+                        "webaudio_pcm": true,
+                        "speech_synthesis": false,
+                        "webauthn_passkeys": true
+                    }
+                })),
+                horizontal_overflow: Some(false),
+                phi_overlap_px: Some(0),
+                ..Default::default()
+            },
+            BrowserStackSessionReceipt {
+                slug: "google_pixel_8".into(),
+                session_id: "bs_p8_nonbool_webgpu".into(),
+                kind: "mobile_web".into(),
+                status: "passed".into(),
+                probed_at_ms: Some(1_765_700_001_222),
+                web_probe: Some(json!({
+                    "viewport": {"width": 412, "height": 915},
+                    "horizontalOverflow": false,
+                    "phiOverlapPx": 0,
+                    "capabilities": {
+                        "webgpu": "unsupported_string",
+                        "webassembly": true,
+                        "webaudio_pcm": true,
+                        "webauthn_passkeys": true
+                    }
+                })),
+                horizontal_overflow: Some(false),
+                phi_overlap_px: Some(0),
+                ..Default::default()
+            },
+        ];
+        let explicit_rep = ingest_browserstack_receipts(&mut fleet, &explicit_receipts);
+        assert_eq!(
+            explicit_rep.accepted_count, 2,
+            "{:?}",
+            explicit_rep.rejections
+        );
+        let ip15 = fleet.iter().find(|d| d.slug == "iphone_15").unwrap();
+        assert_eq!(ip15.web.browser_engine, "webkit_safari");
+        assert_eq!(ip15.web.webgpu, "unavailable");
+        assert_eq!(ip15.web.speech_synthesis, Some(false));
+        assert_eq!(ip15.web.refresh_rate_hz, Some(60));
+        let p8 = fleet.iter().find(|d| d.slug == "google_pixel_8").unwrap();
+        assert_eq!(p8.web.webgpu, "unmeasured");
+        assert_eq!(p8.web.browser_engine, "unmeasured");
+        assert_eq!(p8.web.speech_synthesis, None);
+        assert_eq!(p8.web.refresh_rate_hz, None);
+    }
+
+    #[test]
+    fn multi_pillar_and_all_os_receipts_validate_and_reject_dishonest_linux_cloud() {
+        let mut fleet = default_mobile_fleet();
+        let ts = Some(1_765_700_123_456);
+        let desktop_probe = Some(json!({
+            "viewport": {"width": 1920, "height": 1080},
+            "horizontalOverflow": false,
+            "phiOverlapPx": 0,
+            "capabilities": {"webassembly": true, "webaudio_pcm": true}
+        }));
+
+        let receipts = vec![
+            BrowserStackSessionReceipt {
+                slug: "windows_11_chrome".into(),
+                session_id: "bs_win11_001".into(),
+                kind: "desktop_web".into(),
+                status: "passed".into(),
+                os: Some("Windows".into()),
+                pillar: Some("web_automate".into()),
+                probed_at_ms: ts,
+                web_probe: desktop_probe.clone(),
+                horizontal_overflow: Some(false),
+                phi_overlap_px: Some(0),
+                provenance: Some("browserstack_cloud".into()),
+                runner: Some("browserstack_automate".into()),
+                ..Default::default()
+            },
+            BrowserStackSessionReceipt {
+                slug: "osx_sequoia_safari".into(),
+                session_id: "bs_osx_002".into(),
+                kind: "desktop_web".into(),
+                status: "passed".into(),
+                os: Some("OS X".into()),
+                probed_at_ms: ts,
+                web_probe: desktop_probe.clone(),
+                horizontal_overflow: Some(false),
+                phi_overlap_px: Some(0),
+                provenance: Some("browserstack_cloud".into()),
+                ..Default::default()
+            },
+            BrowserStackSessionReceipt {
+                slug: "linux_local_chromium".into(),
+                session_id: "local_linux_003".into(),
+                kind: "desktop_web".into(),
+                status: "passed".into(),
+                os: Some("Linux (local/container)".into()),
+                probed_at_ms: ts,
+                web_probe: desktop_probe.clone(),
+                horizontal_overflow: Some(false),
+                phi_overlap_px: Some(0),
+                provenance: Some("local_container".into()),
+                runner: Some("local_or_container_playwright_chromium".into()),
+                ..Default::default()
+            },
+            BrowserStackSessionReceipt {
+                slug: "phi_wcag_scan".into(),
+                session_id: "bs_a11y_004".into(),
+                kind: "accessibility".into(),
+                status: "passed".into(),
+                os: Some("Windows".into()),
+                probed_at_ms: ts,
+                metrics: Some(
+                    json!({"wcag_passed": true, "critical_issues": 0, "serious_issues": 0}),
+                ),
+                ..Default::default()
+            },
+            BrowserStackSessionReceipt {
+                slug: "phi_percy_visual".into(),
+                session_id: "bs_percy_005".into(),
+                kind: "percy".into(),
+                status: "passed".into(),
+                os: Some("OS X".into()),
+                probed_at_ms: ts,
+                metrics: Some(json!({"snapshots_count": 6, "diff_count": 0, "approved": true})),
+                ..Default::default()
+            },
+            BrowserStackSessionReceipt {
+                slug: "phi_load_perf".into(),
+                session_id: "bs_load_006".into(),
+                kind: "load_test".into(),
+                status: "passed".into(),
+                os: Some("Linux (local/container)".into()),
+                probed_at_ms: ts,
+                provenance: Some("local_container".into()),
+                metrics: Some(
+                    json!({"requests_total": 500, "error_rate_pct": 0.0, "p95_latency_ms": 42.5}),
+                ),
+                ..Default::default()
+            },
+            BrowserStackSessionReceipt {
+                slug: "phi_tm_run".into(),
+                session_id: "bs_tm_007".into(),
+                kind: "test_management".into(),
+                status: "passed".into(),
+                os: Some("iOS".into()),
+                probed_at_ms: ts,
+                metrics: Some(
+                    json!({"test_run_id": "run_42", "test_case_id": "tc_101", "failed_cases": 0}),
+                ),
+                ..Default::default()
+            },
+            // Reject: Linux falsely claiming BrowserStack cloud provenance
+            BrowserStackSessionReceipt {
+                slug: "linux_fake_bs".into(),
+                session_id: "bs_linux_fake".into(),
+                kind: "desktop_web".into(),
+                status: "passed".into(),
+                os: Some("Linux".into()),
+                probed_at_ms: ts,
+                web_probe: desktop_probe,
+                horizontal_overflow: Some(false),
+                phi_overlap_px: Some(0),
+                provenance: Some("browserstack_cloud".into()),
+                ..Default::default()
+            },
+            // Reject: accessibility with serious_issues > 0
+            BrowserStackSessionReceipt {
+                slug: "phi_a11y_fail".into(),
+                session_id: "bs_a11y_bad".into(),
+                kind: "accessibility".into(),
+                status: "passed".into(),
+                os: Some("Windows".into()),
+                probed_at_ms: ts,
+                metrics: Some(
+                    json!({"wcag_passed": true, "critical_issues": 0, "serious_issues": 2}),
+                ),
+                ..Default::default()
+            },
+            // Reject: percy missing metrics
+            BrowserStackSessionReceipt {
+                slug: "phi_percy_empty".into(),
+                session_id: "bs_percy_bad".into(),
+                kind: "percy".into(),
+                status: "passed".into(),
+                os: Some("OS X".into()),
+                probed_at_ms: ts,
+                metrics: None,
+                ..Default::default()
+            },
+        ];
+
+        let report = ingest_browserstack_receipts(&mut fleet, &receipts);
+        assert_eq!(report.accepted_count, 7, "{:?}", report.rejections);
+        assert_eq!(report.rejected_count, 3, "{:?}", report.accepted_slugs);
+        assert_eq!(report.accepted_oses.get("Windows"), Some(&2));
+        assert_eq!(report.accepted_oses.get("OS X"), Some(&2));
+        assert_eq!(
+            report.accepted_oses.get("Linux (local/container)"),
+            Some(&2)
+        );
+        assert_eq!(report.accepted_oses.get("iOS"), Some(&1));
+        assert_eq!(report.accepted_pillars.get("accessibility"), Some(&1));
+        assert_eq!(report.accepted_pillars.get("percy"), Some(&1));
+        assert_eq!(report.accepted_pillars.get("load_test"), Some(&1));
+        assert_eq!(report.accepted_pillars.get("test_management"), Some(&1));
     }
 
     #[tokio::test]
@@ -1739,8 +3105,13 @@ mod tests {
         };
         let report_24 = audit_mobile_app_spec(&spec_24, &selected);
         assert!(report_24.overall_ok);
+        assert_eq!(report_24.supported_native_count, 0);
         assert_eq!(report_24.blocked_device_count, 0);
         assert_eq!(report_24.device_count, 10);
+        assert!(report_24
+            .device_verdicts
+            .iter()
+            .all(|v| v.status == "unverified_reference"));
         let ok_json = serde_json::to_string(&report_24).unwrap();
         let ok_excerpt: String = ok_json.chars().take(240).collect();
         assert!(ok_excerpt.contains("\"app_id\":\"e2e-24-audit\""));
@@ -1790,5 +3161,344 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("warning_double"));
+    }
+
+    #[test]
+    fn m21_polish_receipt_edge_cases_null_caps_failed_cases_and_null_aliases() {
+        let mut fleet = default_mobile_fleet();
+        let ts = Some(1_765_700_123_456);
+        let mk_desktop = |sid: &str, probe: Value| BrowserStackSessionReceipt {
+            slug: sid.into(),
+            session_id: sid.into(),
+            kind: "desktop_web".into(),
+            status: "passed".into(),
+            os: Some("Windows".into()),
+            probed_at_ms: ts,
+            web_probe: Some(probe),
+            horizontal_overflow: Some(false),
+            phi_overlap_px: Some(0),
+            ..Default::default()
+        };
+
+        let receipts = vec![
+            // Accepted: desktop_web with omitted capabilities
+            mk_desktop(
+                "desk_omit_caps",
+                json!({"viewport": {"width": 1280, "height": 800}}),
+            ),
+            // Rejected: desktop_web with capabilities: null
+            mk_desktop(
+                "desk_null_caps",
+                json!({"viewport": {"width": 1280, "height": 800}, "capabilities": null}),
+            ),
+            // Rejected: desktop_web with capabilities: "bad"
+            mk_desktop(
+                "desk_bad_caps",
+                json!({"viewport": {"width": 1280, "height": 800}, "capabilities": "bad"}),
+            ),
+            // Accepted: test_management with failed_cases omitted
+            BrowserStackSessionReceipt {
+                slug: "tm_omit_failed".into(),
+                session_id: "tm_omit_failed".into(),
+                kind: "test_management".into(),
+                status: "passed".into(),
+                os: Some("OS X".into()),
+                probed_at_ms: ts,
+                metrics: Some(json!({"test_run_id": "run_1", "test_case_id": "tc_1"})),
+                ..Default::default()
+            },
+            // Rejected: test_management with malformed failed_cases ("2", -1, true, null, 1.5)
+            BrowserStackSessionReceipt {
+                slug: "tm_str_failed".into(),
+                session_id: "tm_str_failed".into(),
+                kind: "test_management".into(),
+                status: "passed".into(),
+                os: Some("OS X".into()),
+                probed_at_ms: ts,
+                metrics: Some(
+                    json!({"test_run_id": "run_1", "test_case_id": "tc_1", "failed_cases": "2"}),
+                ),
+                ..Default::default()
+            },
+            BrowserStackSessionReceipt {
+                slug: "tm_neg_failed".into(),
+                session_id: "tm_neg_failed".into(),
+                kind: "test_management".into(),
+                status: "passed".into(),
+                os: Some("OS X".into()),
+                probed_at_ms: ts,
+                metrics: Some(
+                    json!({"test_run_id": "run_1", "test_case_id": "tc_1", "failed_cases": -1}),
+                ),
+                ..Default::default()
+            },
+            BrowserStackSessionReceipt {
+                slug: "tm_bool_failed".into(),
+                session_id: "tm_bool_failed".into(),
+                kind: "test_management".into(),
+                status: "passed".into(),
+                os: Some("OS X".into()),
+                probed_at_ms: ts,
+                metrics: Some(
+                    json!({"test_run_id": "run_1", "test_case_id": "tc_1", "failed_cases": true}),
+                ),
+                ..Default::default()
+            },
+            BrowserStackSessionReceipt {
+                slug: "tm_null_failed".into(),
+                session_id: "tm_null_failed".into(),
+                kind: "test_management".into(),
+                status: "passed".into(),
+                os: Some("OS X".into()),
+                probed_at_ms: ts,
+                metrics: Some(
+                    json!({"test_run_id": "run_1", "test_case_id": "tc_1", "failed_cases": null}),
+                ),
+                ..Default::default()
+            },
+            BrowserStackSessionReceipt {
+                slug: "tm_float_failed".into(),
+                session_id: "tm_float_failed".into(),
+                kind: "test_management".into(),
+                status: "passed".into(),
+                os: Some("OS X".into()),
+                probed_at_ms: ts,
+                metrics: Some(
+                    json!({"test_run_id": "run_1", "test_case_id": "tc_1", "failed_cases": 1.5}),
+                ),
+                ..Default::default()
+            },
+            // Null-alias shadowing:
+            // Rejected: percy diff_count: null shadows unapproved_diffs: 3
+            BrowserStackSessionReceipt {
+                slug: "percy_null_alias_fail".into(),
+                session_id: "percy_null_alias_fail".into(),
+                kind: "percy".into(),
+                status: "passed".into(),
+                os: Some("OS X".into()),
+                probed_at_ms: ts,
+                metrics: Some(
+                    json!({"snapshots_count": 5, "diff_count": null, "unapproved_diffs": 3}),
+                ),
+                ..Default::default()
+            },
+            // Accepted: percy primary keys null, valid alias keys
+            BrowserStackSessionReceipt {
+                slug: "percy_null_alias_ok".into(),
+                session_id: "percy_null_alias_ok".into(),
+                kind: "percy".into(),
+                status: "passed".into(),
+                os: Some("OS X".into()),
+                probed_at_ms: ts,
+                metrics: Some(
+                    json!({"snapshots_count": null, "snapshots": 5, "diff_count": null, "unapproved_diffs": 0}),
+                ),
+                ..Default::default()
+            },
+            // Rejected: accessibility critical_issues: null shadows critical: 2
+            BrowserStackSessionReceipt {
+                slug: "a11y_null_alias_fail".into(),
+                session_id: "a11y_null_alias_fail".into(),
+                kind: "accessibility".into(),
+                status: "passed".into(),
+                os: Some("Windows".into()),
+                probed_at_ms: ts,
+                metrics: Some(json!({"critical_issues": null, "critical": 2, "serious_issues": 0})),
+                ..Default::default()
+            },
+            // Accepted: accessibility primary keys null, valid alias keys
+            BrowserStackSessionReceipt {
+                slug: "a11y_null_alias_ok".into(),
+                session_id: "a11y_null_alias_ok".into(),
+                kind: "accessibility".into(),
+                status: "passed".into(),
+                os: Some("Windows".into()),
+                probed_at_ms: ts,
+                metrics: Some(
+                    json!({"critical_issues": null, "critical": 0, "serious_issues": null, "serious": 0}),
+                ),
+                ..Default::default()
+            },
+            // Rejected: load_test error_rate_pct: null shadows error_rate: 8.0
+            BrowserStackSessionReceipt {
+                slug: "load_null_alias_fail".into(),
+                session_id: "load_null_alias_fail".into(),
+                kind: "load_test".into(),
+                status: "passed".into(),
+                os: Some("Windows".into()),
+                probed_at_ms: ts,
+                metrics: Some(
+                    json!({"requests_total": null, "requests": 100, "error_rate_pct": null, "error_rate": 8.0, "p95_latency_ms": 20.0}),
+                ),
+                ..Default::default()
+            },
+            // Accepted: load_test primary keys null, valid alias keys
+            BrowserStackSessionReceipt {
+                slug: "load_null_alias_ok".into(),
+                session_id: "load_null_alias_ok".into(),
+                kind: "load_test".into(),
+                status: "passed".into(),
+                os: Some("Windows".into()),
+                probed_at_ms: ts,
+                metrics: Some(
+                    json!({"requests_total": null, "requests": 100, "error_rate_pct": null, "error_rate": 0.5, "p95_latency_ms": 20.0}),
+                ),
+                ..Default::default()
+            },
+        ];
+
+        let report = ingest_browserstack_receipts(&mut fleet, &receipts);
+        assert_eq!(
+            report.accepted_slugs,
+            vec![
+                "desk_omit_caps",
+                "tm_omit_failed",
+                "percy_null_alias_ok",
+                "a11y_null_alias_ok",
+                "load_null_alias_ok",
+            ],
+            "{:?}",
+            report.rejections
+        );
+        assert_eq!(report.rejected_count, 10, "{:?}", report.accepted_slugs);
+        let by_id: std::collections::BTreeMap<&str, &str> = report
+            .rejections
+            .iter()
+            .map(|r| (r.session_id.as_str(), r.reason.as_str()))
+            .collect();
+        assert!(by_id["desk_null_caps"].contains("capability check failed"));
+        assert!(by_id["desk_bad_caps"].contains("capability check failed"));
+        assert!(by_id["percy_null_alias_fail"].contains("diff_count=3"));
+        assert!(by_id["a11y_null_alias_fail"].contains("critical=2"));
+        assert!(by_id["load_null_alias_fail"].contains("exceeds 5.0% ceiling"));
+    }
+
+    #[test]
+    fn tier5_gap5_rejects_contradictory_nested_probed_at_ms_and_usb_host_inventory() {
+        let mut fleet = default_mobile_fleet();
+        let ts = 1_765_700_000_000u64;
+        let base_ifaces = serde_json::to_value(
+            fleet
+                .iter()
+                .find(|d| d.slug == "samsung_galaxy_s24_ultra")
+                .unwrap()
+                .interfaces
+                .iter()
+                .map(|(k, v)| {
+                    json!({
+                        "interface": k,
+                        "availability": if k == "usb_host" { "hardware_absent" } else { v.as_str() }
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        let contra_app_true_absent = json!({
+            "platform": "android",
+            "airgap_verified": true,
+            "verified_live": true,
+            "probed_at_ms": ts,
+            "usb_host_supported": true,
+            "interfaces": base_ifaces,
+        });
+
+        let avail_ifaces = serde_json::to_value(
+            ALL_PERIPHERAL_INTERFACES
+                .iter()
+                .map(|&k| {
+                    json!({
+                        "interface": k,
+                        "availability": if k == "usb_host" { "available" } else { "permission_required" }
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let contra_app_false_avail = json!({
+            "platform": "android",
+            "airgap_verified": true,
+            "verified_live": true,
+            "probed_at_ms": ts,
+            "usb_host_supported": false,
+            "interfaces": avail_ifaces,
+        });
+
+        let receipts = vec![
+            BrowserStackSessionReceipt {
+                slug: "mac_safari".into(),
+                session_id: "desk_nested_zero".into(),
+                kind: "desktop_web".into(),
+                status: "passed".into(),
+                os: Some("OS X".into()),
+                probed_at_ms: Some(ts),
+                horizontal_overflow: Some(false),
+                phi_overlap_px: Some(0),
+                web_probe: Some(json!({
+                    "probed_at_ms": 0,
+                    "viewport": {"width": 1440, "height": 900},
+                })),
+                ..Default::default()
+            },
+            BrowserStackSessionReceipt {
+                slug: "win_edge".into(),
+                session_id: "desk_nested_mismatch".into(),
+                kind: "desktop_web".into(),
+                status: "passed".into(),
+                os: Some("Windows".into()),
+                probed_at_ms: Some(ts),
+                horizontal_overflow: Some(false),
+                phi_overlap_px: Some(0),
+                web_probe: Some(json!({
+                    "probed_at_ms": ts + 1000,
+                    "viewport": {"width": 1920, "height": 1080},
+                })),
+                ..Default::default()
+            },
+            BrowserStackSessionReceipt {
+                slug: "win_a11y".into(),
+                session_id: "a11y_metrics_zero".into(),
+                kind: "accessibility".into(),
+                status: "passed".into(),
+                os: Some("Windows".into()),
+                probed_at_ms: Some(ts),
+                metrics: Some(json!({
+                    "probed_at_ms": 0,
+                    "critical_issues": 0,
+                    "serious_issues": 0,
+                })),
+                ..Default::default()
+            },
+            BrowserStackSessionReceipt {
+                slug: "samsung_galaxy_s24_ultra".into(),
+                session_id: "app_usb_true_absent".into(),
+                kind: "app_automate".into(),
+                status: "passed".into(),
+                peripheral_inventory: Some(contra_app_true_absent),
+                ..Default::default()
+            },
+            BrowserStackSessionReceipt {
+                slug: "samsung_galaxy_s24_ultra".into(),
+                session_id: "app_usb_false_avail".into(),
+                kind: "app_automate".into(),
+                status: "passed".into(),
+                peripheral_inventory: Some(contra_app_false_avail),
+                ..Default::default()
+            },
+        ];
+
+        let report = ingest_browserstack_receipts(&mut fleet, &receipts);
+        assert_eq!(report.accepted_count, 0, "{:?}", report.accepted_slugs);
+        assert_eq!(report.rejected_count, 5, "{:?}", report.rejections);
+        let by_id: std::collections::BTreeMap<&str, &str> = report
+            .rejections
+            .iter()
+            .map(|r| (r.session_id.as_str(), r.reason.as_str()))
+            .collect();
+        assert!(by_id["desk_nested_zero"].contains("web_probe.probed_at_ms"));
+        assert!(by_id["desk_nested_mismatch"].contains("mismatches"));
+        assert!(by_id["a11y_metrics_zero"].contains("metrics.probed_at_ms"));
+        assert!(by_id["app_usb_true_absent"].contains("usb_host_supported"));
+        assert!(by_id["app_usb_false_avail"].contains("usb_host_supported"));
     }
 }

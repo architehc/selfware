@@ -26,18 +26,44 @@ pub const SPL_TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ
 /// SPL Token-2022 Program base58 public key.
 pub const SPL_TOKEN_2022_PROGRAM_ID: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 
+/// Associated Token Account Program base58 public key.
+pub const ASSOCIATED_TOKEN_PROGRAM_ID: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+
+/// Compute Budget Program base58 public key.
+pub const COMPUTE_BUDGET_PROGRAM_ID: &str = "ComputeBudget111111111111111111111111111111";
+
+/// SPL Memo v2 Program base58 public key.
+pub const MEMO_PROGRAM_ID: &str = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
+
+/// Legacy SPL Memo v1 Program base58 public key.
+pub const MEMO_V1_PROGRAM_ID: &str = "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo";
+
 /// Default maximum safe allowance (`1_000_000_000_000` base units) before emitting a warning.
 pub const DEFAULT_MAX_SAFE_ALLOWANCE: u64 = 1_000_000_000_000;
 
 const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
+/// Closed allowlist of offline-verifiable Solana programs. Any instruction targeting a
+/// program outside this allowlist fails closed with [`PreflightFindingCode::UnknownProgramRejected`].
+/// Closed offline allowlist of audited Solana executable program IDs (`P1 #7`).
+pub const AUDITED_EXECUTABLE_PROGRAM_IDS: &[&str] = &[
+    SYSTEM_PROGRAM_ID,
+    SPL_TOKEN_PROGRAM_ID,
+    SPL_TOKEN_2022_PROGRAM_ID,
+    ASSOCIATED_TOKEN_PROGRAM_ID,
+    COMPUTE_BUDGET_PROGRAM_ID,
+    MEMO_PROGRAM_ID,
+    MEMO_V1_PROGRAM_ID,
+];
+
 const WELL_KNOWN_PROGRAM_IDS: &[&str] = &[
     SYSTEM_PROGRAM_ID,
     SPL_TOKEN_PROGRAM_ID,
     SPL_TOKEN_2022_PROGRAM_ID,
-    "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
-    "ComputeBudget111111111111111111111111111111",
-    "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+    ASSOCIATED_TOKEN_PROGRAM_ID,
+    COMPUTE_BUDGET_PROGRAM_ID,
+    MEMO_PROGRAM_ID,
+    MEMO_V1_PROGRAM_ID,
     "SysvarRent111111111111111111111111111111111",
     "SysvarC1ock11111111111111111111111111111111",
 ];
@@ -72,6 +98,10 @@ pub enum PreflightFindingCode {
     MalformedTransaction,
     /// Version 0 Address Lookup Table index could not be resolved offline.
     UnresolvedLookupTable,
+    /// Instruction targets an unverified or unknown program ID outside the offline allowlist.
+    UnknownProgramRejected,
+    /// Instruction opcode or binary payload is unrecognized or undecodable offline.
+    UnrecognizedInstructionData,
 }
 
 /// Tactile haptic trigger payload aligned with `PERIPHERAL_COMMANDS_SPEC` (`trigger_haptic`).
@@ -354,22 +384,50 @@ pub fn seeker_tx_preflight(req: &SeekerTxPreflightRequest) -> SeekerTxPreflightR
     let safe_ceiling = req.max_safe_allowance.unwrap_or(DEFAULT_MAX_SAFE_ALLOWANCE);
     let mut seen_lookalikes: HashSet<(String, String)> = HashSet::new();
 
-    // 3. Analyze every decoded instruction.
+    // 3. Analyze every decoded instruction (fail-closed on unknown programs or unrecognized opcodes).
     for (idx, ix) in decoded.iter().enumerate() {
         let Some(program_id) = ix.program_id.as_deref() else {
             findings.push(PreflightFinding {
                 code: PreflightFindingCode::UnresolvedLookupTable,
-                severity: PreflightRiskLevel::Warn,
+                severity: PreflightRiskLevel::Block,
                 instruction_index: Some(idx),
                 program_id: None,
-                summary: "v0 Address Lookup Table program index cannot be resolved offline"
-                    .to_string(),
+                summary:
+                    "v0 Address Lookup Table program index cannot be verified offline (fail-closed)"
+                        .to_string(),
                 detail: ix
                     .unresolved_program_index
                     .map(|p| format!("program_id_index={p}")),
             });
             continue;
         };
+
+        if !is_valid_base58_pubkey(program_id) {
+            findings.push(PreflightFinding {
+                code: PreflightFindingCode::MalformedTransaction,
+                severity: PreflightRiskLevel::Block,
+                instruction_index: Some(idx),
+                program_id: Some(program_id.to_string()),
+                summary: "Instruction program_id is not a valid 32-byte Base58 Solana public key"
+                    .to_string(),
+                detail: None,
+            });
+            continue;
+        }
+
+        if !AUDITED_EXECUTABLE_PROGRAM_IDS.contains(&program_id) {
+            findings.push(PreflightFinding {
+                code: PreflightFindingCode::UnknownProgramRejected,
+                severity: PreflightRiskLevel::Block,
+                instruction_index: Some(idx),
+                program_id: Some(program_id.to_string()),
+                summary: format!(
+                    "Unverified program '{program_id}' rejected by offline Seed Vault preflight"
+                ),
+                detail: Some("program_id is outside offline audited program allowlist".to_string()),
+            });
+            continue;
+        }
 
         let norm_kind = ix
             .instruction_kind
@@ -380,6 +438,22 @@ pub fn seeker_tx_preflight(req: &SeekerTxPreflightRequest) -> SeekerTxPreflightR
         let is_token_prog =
             program_id == SPL_TOKEN_PROGRAM_ID || program_id == SPL_TOKEN_2022_PROGRAM_ID;
         let is_system_prog = program_id == SYSTEM_PROGRAM_ID;
+
+        // Validate opcode / instruction_kind recognition for every allowlisted program so
+        // opaque or unrecognized opcodes fail closed as `Block` (never `Safe`).
+        if let Some(unrec_detail) =
+            check_known_program_instruction_recognized(program_id, &norm_kind, &ix.raw_data)
+        {
+            findings.push(PreflightFinding {
+                code: PreflightFindingCode::UnrecognizedInstructionData,
+                severity: PreflightRiskLevel::Block,
+                instruction_index: Some(idx),
+                program_id: Some(program_id.to_string()),
+                summary: "Unrecognized or undecodable instruction opcode/payload blocked offline"
+                    .to_string(),
+                detail: Some(unrec_detail),
+            });
+        }
 
         // 3a. Bundled SPL Token / Token-2022 SetAuthority / SetCloseAuthority -> Block.
         let raw_is_set_authority = is_token_prog && ix.raw_data.first() == Some(&6);
@@ -482,11 +556,11 @@ pub fn seeker_tx_preflight(req: &SeekerTxPreflightRequest) -> SeekerTxPreflightR
                 }
                 None => {
                     findings.push(PreflightFinding {
-                        code: PreflightFindingCode::ExcessiveTokenAllowance,
-                        severity: PreflightRiskLevel::Warn,
+                        code: PreflightFindingCode::UnrecognizedInstructionData,
+                        severity: PreflightRiskLevel::Block,
                         instruction_index: Some(idx),
                         program_id: Some(program_id.to_string()),
-                        summary: "Token Approve instruction has undecodable allowance amount"
+                        summary: "Token Approve instruction has undecodable allowance amount (blocked fail-closed)"
                             .to_string(),
                         detail: None,
                     });
@@ -717,6 +791,194 @@ fn normalize_instruction_kind(raw: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
         .collect()
+}
+
+fn check_known_program_instruction_recognized(
+    program_id: &str,
+    norm_kind: &str,
+    raw_data: &[u8],
+) -> Option<String> {
+    if program_id == SYSTEM_PROGRAM_ID {
+        let kind_ok = matches!(
+            norm_kind,
+            "createaccount"
+                | "assign"
+                | "transfer"
+                | "soltransfer"
+                | "systemtransfer"
+                | "transferwithseed"
+                | "allocate"
+                | "assignwithseed"
+        );
+        if !norm_kind.is_empty() && !kind_ok {
+            return Some(format!(
+                "unrecognized System Program instruction_kind '{norm_kind}'"
+            ));
+        }
+        if !raw_data.is_empty() {
+            if raw_data.len() < 4 {
+                return Some(format!(
+                    "truncated System Program instruction data ({} < 4 bytes)",
+                    raw_data.len()
+                ));
+            }
+            let op = u32::from_le_bytes([raw_data[0], raw_data[1], raw_data[2], raw_data[3]]);
+            let raw_ok = match op {
+                0 => {
+                    // CreateAccount: 4B opcode + 8B lamports + 8B space + 32B owner_pubkey
+                    if raw_data.len() == 52 {
+                        let owner_b58 = encode_base58(&raw_data[20..52]);
+                        AUDITED_EXECUTABLE_PROGRAM_IDS.contains(&owner_b58.as_str())
+                    } else {
+                        false
+                    }
+                }
+                1 | 10 => true, // Assign / AssignWithSeed (flagged as BundledSystemAssign Block)
+                2 | 8 => raw_data.len() == 12, // Transfer / Allocate
+                7 => raw_data.len() >= 44, // TransferWithSeed
+                _ => false,
+            };
+            if !raw_ok {
+                return Some(format!(
+                    "unrecognized or unsafe System Program opcode={op} (len={})",
+                    raw_data.len()
+                ));
+            }
+            return None;
+        }
+        if kind_ok {
+            return None;
+        }
+        return Some(
+            "System Program instruction missing both instruction_kind and raw data".to_string(),
+        );
+    }
+
+    if program_id == SPL_TOKEN_PROGRAM_ID || program_id == SPL_TOKEN_2022_PROGRAM_ID {
+        let kind_ok = matches!(
+            norm_kind,
+            "initializeaccount"
+                | "initializeaccount2"
+                | "initializeaccount3"
+                | "transfer"
+                | "transferchecked"
+                | "approve"
+                | "approvechecked"
+                | "revoke"
+                | "revokedelegate"
+                | "setauthority"
+                | "setcloseauthority"
+                | "mintto"
+                | "minttochecked"
+                | "burn"
+                | "burnchecked"
+                | "closeaccount"
+                | "syncnative"
+        );
+        if !norm_kind.is_empty() && !kind_ok {
+            return Some(format!(
+                "unrecognized SPL Token instruction_kind '{norm_kind}'"
+            ));
+        }
+        if !raw_data.is_empty() {
+            let op = raw_data[0];
+            let raw_ok = match op {
+                1 | 5 | 9 | 17 => raw_data.len() == 1,
+                3 | 4 | 7 | 8 => raw_data.len() == 9,
+                6 => raw_data.len() >= 3, // SetAuthority (flagged as BundledSetAuthority Block)
+                12..=15 => raw_data.len() == 10,
+                16 | 18 => raw_data.len() == 33,
+                _ => false,
+            };
+            if !raw_ok {
+                return Some(format!(
+                    "unrecognized SPL Token opcode={op} (len={})",
+                    raw_data.len()
+                ));
+            }
+            return None;
+        }
+        if kind_ok {
+            return None;
+        }
+        return Some(
+            "SPL Token instruction missing both instruction_kind and raw data".to_string(),
+        );
+    }
+
+    if program_id == ASSOCIATED_TOKEN_PROGRAM_ID {
+        let kind_ok = matches!(
+            norm_kind,
+            "create"
+                | "createassociatedtokenaccount"
+                | "createidempotent"
+                | "createassociatedtokenaccountidempotent"
+        );
+        if !norm_kind.is_empty() && !kind_ok {
+            return Some(format!("unrecognized ATA instruction_kind '{norm_kind}'"));
+        }
+        if !raw_data.is_empty() && !matches!(raw_data, [0] | [1]) {
+            return Some(format!(
+                "unrecognized ATA opcode bytes (len={})",
+                raw_data.len()
+            ));
+        }
+        return None;
+    }
+
+    if program_id == COMPUTE_BUDGET_PROGRAM_ID {
+        let kind_ok = matches!(
+            norm_kind,
+            "requestunits"
+                | "requestheapframe"
+                | "setcomputeunitlimit"
+                | "setcomputeunitprice"
+                | "setloadedaccountsdatasizelimit"
+        );
+        if !norm_kind.is_empty() && !kind_ok {
+            return Some(format!(
+                "unrecognized ComputeBudget instruction_kind '{norm_kind}'"
+            ));
+        }
+        if !raw_data.is_empty() {
+            let raw_ok = matches!(
+                (raw_data[0], raw_data.len()),
+                (0, 9) | (1, 5) | (2, 5) | (3, 9) | (4, 5)
+            );
+            if !raw_ok {
+                return Some(format!(
+                    "unrecognized ComputeBudget opcode={} (len={})",
+                    raw_data[0],
+                    raw_data.len()
+                ));
+            }
+            return None;
+        }
+        if kind_ok {
+            return None;
+        }
+        return Some(
+            "ComputeBudget instruction missing both instruction_kind and raw data".to_string(),
+        );
+    }
+
+    if program_id == MEMO_PROGRAM_ID || program_id == MEMO_V1_PROGRAM_ID {
+        if !norm_kind.is_empty() && norm_kind != "memo" {
+            return Some(format!("unrecognized Memo instruction_kind '{norm_kind}'"));
+        }
+        if !raw_data.is_empty() {
+            if std::str::from_utf8(raw_data).is_err() {
+                return Some("Memo instruction payload is not valid UTF-8".to_string());
+            }
+            return None;
+        }
+        if norm_kind == "memo" {
+            return None;
+        }
+        return Some("empty Memo instruction without instruction_kind or UTF-8 text".to_string());
+    }
+
+    Some(format!("unhandled program '{program_id}'"))
 }
 
 fn decode_hex_bytes(raw: &str) -> Result<Vec<u8>, String> {
@@ -989,4 +1251,66 @@ fn read_compact_u16(bytes: &[u8], pos: &mut usize) -> Result<u16, String> {
         shift += 7;
     }
     Err("overlong compact-u16".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unknown_programs_and_unrecognized_opcodes_fail_closed() {
+        let unknown_prog = encode_base58(&[0x77u8; 32]);
+        let alice = encode_base58(&[0x21u8; 32]);
+
+        // 1. Unknown third-party program MUST be Blocked (`UnknownProgramRejected`), NEVER Safe!
+        let unknown_rep = seeker_tx_preflight(&SeekerTxPreflightRequest {
+            instructions: vec![SolanaInstructionInput {
+                program_id: unknown_prog,
+                instruction_kind: Some("Swap".to_string()),
+                accounts: vec![alice.clone()],
+                data_hex: Some("01020304".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(unknown_rep.risk_level, PreflightRiskLevel::Block);
+        assert_eq!(unknown_rep.verdict, "block");
+        assert!(unknown_rep.requires_explicit_block);
+        assert!(unknown_rep
+            .findings
+            .iter()
+            .any(|f| f.code == PreflightFindingCode::UnknownProgramRejected));
+
+        // 2. Known program with unrecognized opcode / opaque data MUST be Blocked (`UnrecognizedInstructionData`).
+        let opaque_token_rep = seeker_tx_preflight(&SeekerTxPreflightRequest {
+            instructions: vec![SolanaInstructionInput {
+                program_id: SPL_TOKEN_2022_PROGRAM_ID.to_string(),
+                accounts: vec![alice.clone()],
+                data_hex: Some("ff010203".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(opaque_token_rep.risk_level, PreflightRiskLevel::Block);
+        assert!(opaque_token_rep
+            .findings
+            .iter()
+            .any(|f| f.code == PreflightFindingCode::UnrecognizedInstructionData));
+
+        // 3. System AuthorizeNonceAccount (opcode 11) MUST be Blocked.
+        let nonce_hijack_rep = seeker_tx_preflight(&SeekerTxPreflightRequest {
+            instructions: vec![SolanaInstructionInput {
+                program_id: SYSTEM_PROGRAM_ID.to_string(),
+                accounts: vec![alice],
+                data_hex: Some("0b000000".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(nonce_hijack_rep.risk_level, PreflightRiskLevel::Block);
+        assert!(nonce_hijack_rep
+            .findings
+            .iter()
+            .any(|f| f.code == PreflightFindingCode::UnrecognizedInstructionData));
+    }
 }

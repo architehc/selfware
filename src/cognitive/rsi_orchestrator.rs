@@ -842,10 +842,8 @@ impl RSIOrchestrator {
             std::process::id().to_string().as_bytes(),
             0o600,
         );
-        let _lease_guard = crate::evolution::fitness::LeaseGuard {
-            dir: unique_out_dir.clone(),
-            lease_file: Some(_lease_file),
-        };
+        let _lease_guard =
+            crate::evolution::fitness::LeaseGuard::new(unique_out_dir.clone(), _lease_file);
 
         let output = Command::new("bash")
             .sanitized_env()

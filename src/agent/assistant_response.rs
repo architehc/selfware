@@ -34,13 +34,93 @@ struct StepCompletion {
 }
 
 impl Agent {
+    /// Render the per-turn RAG context hint, surfacing both token-budget
+    /// `omitted_chunks` and scan-time index incompleteness (`incomplete` /
+    /// `omitted_files`) so callers and the model never treat an incomplete
+    /// RAG index as a complete corpus.
+    pub(crate) fn format_rag_turn_hint_with(
+        ctx: &crate::cognitive::rag::RetrievedContext,
+        rag_budget: usize,
+        sanitize: impl FnOnce(&str) -> String,
+    ) -> Option<String> {
+        if !ctx.context.is_empty() && ctx.token_count > 0 {
+            let omitted_note = if ctx.omitted_chunks > 0 {
+                format!(
+                    "\n\n// [{} lower-ranked retrieved chunk(s) omitted to fit the {}-token RAG budget]",
+                    ctx.omitted_chunks, rag_budget
+                )
+            } else {
+                String::new()
+            };
+            let incomplete_note = if ctx.incomplete {
+                format!(
+                    "\n\n// [RAG index incomplete: {} file(s)/director(ies) omitted during workspace discovery; absence from retrieved context is not confirmed]",
+                    ctx.omitted_files
+                )
+            } else {
+                String::new()
+            };
+            let context_str = sanitize(&format!(
+                "{}{}{}",
+                ctx.context, omitted_note, incomplete_note
+            ));
+            return Some(format!(
+                "## Relevant Code Context (RAG)\n\
+                 The following code chunks were retrieved from the indexed codebase \
+                 based on semantic similarity to the current query. Use them as \
+                 reference when answering.\n\n{}",
+                context_str
+            ));
+        }
+
+        if ctx.incomplete {
+            let mut caveat = format!(
+                "// [RAG index incomplete: {} file(s)/director(ies) omitted during workspace discovery; 0 indexed chunks were injected, so absence is not confirmed]",
+                ctx.omitted_files
+            );
+            if ctx.omitted_chunks > 0 {
+                caveat.push_str(&format!(
+                    "\n// [{} retrieved chunk(s) omitted to fit the {}-token RAG budget]",
+                    ctx.omitted_chunks, rag_budget
+                ));
+            }
+            let context_str = sanitize(&caveat);
+            let rag_hint = format!(
+                "## Relevant Code Context (RAG)\n\
+                 No indexed code chunks were injected for the current query, and the RAG index is incomplete.\n\n{}",
+                context_str
+            );
+            if crate::token_count::estimate_content_tokens(&rag_hint) <= rag_budget {
+                return Some(rag_hint);
+            }
+        }
+
+        None
+    }
+
+    pub(crate) fn format_rag_turn_hint(
+        &self,
+        ctx: &crate::cognitive::rag::RetrievedContext,
+        rag_budget: usize,
+    ) -> Option<String> {
+        Self::format_rag_turn_hint_with(ctx, rag_budget, |raw| {
+            self.sanitize_context_data(std::path::Path::new("<rag-retrieval>"), raw)
+        })
+    }
+
     /// Accumulate a NON-streaming response's token usage into the session-wide
     /// counters and display, mirroring what the streaming path does on its
     /// `StreamChunk::Usage` arm (see `agent/streaming.rs`). Without this, runs
     /// with `agent.streaming = false` — and streaming-failure fallback calls —
     /// never fed `output::get_total_tokens()`, so `/cost` and the session
     /// stats showed 0 tokens for the entire run.
-    fn record_nonstreaming_usage(&self, usage: &crate::api::types::Usage) {
+    fn record_nonstreaming_usage(
+        &self,
+        meta: &crate::api::types::ChatMetadata,
+        raw_response_usage: &crate::api::types::Usage,
+        attempts: &[crate::api::usage::UsageAttempt],
+    ) {
+        let usage = meta.accounted_usage.as_ref().unwrap_or(raw_response_usage);
         let prompt = usage.prompt_tokens as u64;
         let completion = usage.completion_tokens as u64;
         output::record_tokens(prompt, completion);
@@ -49,10 +129,23 @@ impl Agent {
             std::sync::atomic::Ordering::Relaxed,
         );
         output::print_token_usage(prompt, completion);
-        self.emit_event(AgentEvent::TokenUsage {
-            prompt_tokens: prompt,
-            completion_tokens: completion,
-        });
+        let attempts_complete = !attempts.is_empty()
+            && attempts
+                .iter()
+                .all(|a| a.estimated_usage.is_none() && a.reported_fields.is_complete());
+        if attempts_complete && meta.has_complete_provider_token_usage(usage) {
+            let total = (usage.total_tokens as u64).max(prompt.saturating_add(completion));
+            self.emit_event(AgentEvent::TokenUsageWithTotal {
+                prompt_tokens: prompt,
+                completion_tokens: completion,
+                total_tokens: total,
+            });
+        } else {
+            self.emit_event(AgentEvent::TokenUsageIncomplete {
+                prompt_tokens: prompt,
+                completion_tokens: completion,
+            });
+        }
     }
 
     /// Reconcile provider-reported step token usage with measured tokenizer
@@ -66,6 +159,23 @@ impl Agent {
         prompt_token_estimate: usize,
         content: &str,
         reasoning: Option<&str>,
+    ) {
+        self.reconcile_step_token_usage_inner(
+            chat_metadata,
+            prompt_token_estimate,
+            content,
+            reasoning,
+            false,
+        );
+    }
+
+    fn reconcile_step_token_usage_inner(
+        &mut self,
+        chat_metadata: Option<&crate::api::types::ChatMetadata>,
+        prompt_token_estimate: usize,
+        content: &str,
+        reasoning: Option<&str>,
+        step_events_already_emitted: bool,
     ) {
         let reported_prompt = chat_metadata
             .and_then(|m| m.prompt_tokens)
@@ -179,6 +289,22 @@ impl Agent {
         } else {
             0
         };
+        let provider_usage_complete = chat_metadata.is_some_and(|meta| {
+            meta.accounted_usage
+                .as_ref()
+                .is_some_and(|u| meta.has_complete_provider_token_usage(u))
+        });
+        if estimated_input > 0
+            || estimated_output > 0
+            || missing_total > 0
+            || (already_accounted
+                && !provider_usage_complete
+                && (input_tokens > 0 || output_tokens > 0))
+        {
+            super::session_usage::mark_agent_task_estimated_fallback(std::sync::Arc::as_ptr(
+                &self.esc_paused,
+            ) as usize);
+        }
         self.cumulative_token_usage.input += estimated_input;
         self.cumulative_token_usage.output += estimated_output;
         self.cumulative_token_usage.total += missing_total;
@@ -189,6 +315,50 @@ impl Agent {
         );
         self.client
             .ensure_budget_floor(self.cumulative_token_usage.total, self.cumulative_cost_usd);
+
+        let streamed_step = chat_metadata.is_some_and(|m| m.time_to_headers_ms.is_some());
+        if !already_accounted
+            && (!step_events_already_emitted || !streamed_step)
+            && (estimated_input > 0
+                || estimated_output > 0
+                || missing_total > 0
+                || reported_total.is_none()
+                || reported_total == Some(0))
+        {
+            self.emit_event(AgentEvent::TokenUsageIncomplete {
+                prompt_tokens: if step_events_already_emitted || streamed_step {
+                    estimated_input as u64
+                } else {
+                    input_tokens as u64
+                },
+                completion_tokens: if step_events_already_emitted || streamed_step {
+                    estimated_output as u64
+                } else {
+                    output_tokens as u64
+                },
+            });
+        } else if already_accounted && !step_events_already_emitted && !streamed_step {
+            if let Some(meta) = chat_metadata {
+                if let Some(ref accounted) = meta.accounted_usage {
+                    let prompt = accounted.prompt_tokens as u64;
+                    let completion = accounted.completion_tokens as u64;
+                    if meta.has_complete_provider_token_usage(accounted) {
+                        let total =
+                            (accounted.total_tokens as u64).max(prompt.saturating_add(completion));
+                        self.emit_event(AgentEvent::TokenUsageWithTotal {
+                            prompt_tokens: prompt,
+                            completion_tokens: completion,
+                            total_tokens: total,
+                        });
+                    } else {
+                        self.emit_event(AgentEvent::TokenUsageIncomplete {
+                            prompt_tokens: prompt,
+                            completion_tokens: completion,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     pub(super) async fn get_assistant_step_response(
@@ -545,37 +715,21 @@ impl Agent {
                 if rag_budget > 0 {
                     let engine = rag_engine.read().await;
                     match engine.retrieve_within(&query, rag_budget).await {
-                        Ok(ctx) if !ctx.context.is_empty() && ctx.token_count > 0 => {
-                            let omitted_note = if ctx.omitted_chunks > 0 {
-                                format!(
-                                    "\n\n// [{} lower-ranked retrieved chunk(s) omitted to fit the {}-token RAG budget]",
-                                    ctx.omitted_chunks, rag_budget
-                                )
-                            } else {
-                                String::new()
-                            };
-                            let context_str = self.sanitize_context_data(
-                                std::path::Path::new("<rag-retrieval>"),
-                                &format!("{}{}", ctx.context, omitted_note),
-                            );
-                            let rag_hint = format!(
-                                "## Relevant Code Context (RAG)\n\
-                                 The following code chunks were retrieved from the indexed codebase \
-                                 based on semantic similarity to the current query. Use them as \
-                                 reference when answering.\n\n{}",
-                                context_str
-                            );
-                            debug!(
-                                "RAG injected {} tokens from {} sources ({} omitted, budget {}, {}ms)",
-                                ctx.token_count,
-                                ctx.sources.len(),
-                                ctx.omitted_chunks,
-                                rag_budget,
-                                ctx.retrieval_time_ms
-                            );
-                            turn_hints.push(rag_hint);
+                        Ok(ctx) => {
+                            if let Some(rag_hint) = self.format_rag_turn_hint(&ctx, rag_budget) {
+                                debug!(
+                                    "RAG injected {} tokens from {} sources ({} omitted chunks, incomplete={}, omitted_files={}, budget {}, {}ms)",
+                                    ctx.token_count,
+                                    ctx.sources.len(),
+                                    ctx.omitted_chunks,
+                                    ctx.incomplete,
+                                    ctx.omitted_files,
+                                    rag_budget,
+                                    ctx.retrieval_time_ms
+                                );
+                                turn_hints.push(rag_hint);
+                            }
                         }
-                        Ok(_) => {} // No relevant results
                         Err(e) => {
                             debug!("RAG retrieval error (non-fatal): {}", e);
                         }
@@ -761,11 +915,12 @@ impl Agent {
         // Accumulate token usage from this assistant step. Prefer the provider-
         // reported numbers, but fall back to a tokenizer estimate when the
         // backend omits `usage` (common on local vLLM/SGLang or Colibri fast-path).
-        self.reconcile_step_token_usage(
+        self.reconcile_step_token_usage_inner(
             chat_metadata.as_ref(),
             prompt_token_estimate,
             &content,
             reasoning.as_deref(),
+            true,
         );
 
         let response = AssistantStepResponse {
@@ -1181,6 +1336,7 @@ impl Agent {
                         stream_err
                     );
 
+                    let fallback_attempts_before = self.client.usage_attempts().len();
                     let response = self
                         .await_nonstreaming_llm(self.client.chat_with_meta(
                             request_messages,
@@ -1219,12 +1375,11 @@ impl Agent {
 
                     // The fallback is a NON-streaming response: its usage never
                     // passes through the SSE usage arm, so record it here.
-                    self.record_nonstreaming_usage(
-                        fallback_meta
-                            .accounted_usage
-                            .as_ref()
-                            .unwrap_or(&response.usage),
-                    );
+                    let fallback_attempts = self.client.usage_attempts();
+                    let fallback_slice = fallback_attempts
+                        .get(fallback_attempts_before..)
+                        .unwrap_or(&[]);
+                    self.record_nonstreaming_usage(&fallback_meta, &response.usage, fallback_slice);
 
                     let choice = response
                         .choices
@@ -1263,6 +1418,7 @@ impl Agent {
                 }
             }
         } else {
+            let sync_attempts_before = self.client.usage_attempts().len();
             let response = self
                 .await_nonstreaming_llm(self.client.chat_with_meta(
                     request_messages,
@@ -1302,12 +1458,9 @@ impl Agent {
 
             // A non-streaming response never produces a `StreamChunk::Usage`
             // event, so accumulate its usage into the session totals here.
-            self.record_nonstreaming_usage(
-                sync_meta
-                    .accounted_usage
-                    .as_ref()
-                    .unwrap_or(&response.usage),
-            );
+            let sync_attempts = self.client.usage_attempts();
+            let sync_slice = sync_attempts.get(sync_attempts_before..).unwrap_or(&[]);
+            self.record_nonstreaming_usage(&sync_meta, &response.usage, sync_slice);
 
             let choice = response
                 .choices
@@ -1707,5 +1860,85 @@ mod empty_stream_contract_tests {
         }
         .into();
         assert!(is_terminal_api_client_error(&err));
+    }
+}
+
+#[cfg(test)]
+mod rag_incomplete_hint_wire_tests {
+    use super::*;
+    use crate::analysis::vector_store::{EmbeddingBackend, MockEmbeddingProvider};
+    use crate::api::types::Message;
+    use crate::cognitive::rag::{RagConfig, RagEngine};
+    use crate::config::{Config, ExecutionMode};
+    use crate::testing::mock_api::MockLlmServer;
+    use std::sync::Arc;
+    use tokio::sync::RwLock;
+
+    #[tokio::test]
+    #[cfg_attr(
+        target_os = "windows",
+        ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
+    )]
+    async fn wire_request_surfaces_incomplete_rag_index_caveat_with_omitted_files_count() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        std::fs::write(
+            ws.path().join("src/lib.rs"),
+            "pub fn target_wire_rag_symbol() -> usize { 42 }\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws.path().join(".claude")).unwrap();
+        std::fs::write(
+            ws.path().join(".claude/private.rs"),
+            "pub fn hidden_note() {}\n",
+        )
+        .unwrap();
+
+        let provider = Arc::new(EmbeddingBackend::Mock(MockEmbeddingProvider::default()));
+        let mut rag_cfg = RagConfig::rust();
+        rag_cfg.min_score = -1.0;
+        let mut engine = RagEngine::new(ws.path(), provider, rag_cfg);
+        let stats = engine.build_index().await.unwrap();
+        assert!(stats.incomplete);
+        assert_eq!(stats.omitted_files, 1);
+
+        let server = MockLlmServer::builder().with_response("ok").build().await;
+        let cfg = Config {
+            endpoint: format!("{}/v1", server.url()),
+            model: "mock-model".to_string(),
+            context_length: 24_000,
+            max_tokens: 2048,
+            agent: crate::config::AgentConfig {
+                max_iterations: 4,
+                step_timeout_secs: 30,
+                streaming: false,
+                native_function_calling: true,
+                min_completion_steps: 0,
+                require_verification_before_completion: false,
+                ..Default::default()
+            },
+            safety: crate::config::SafetyConfig {
+                allowed_paths: vec!["./**".to_string(), "/**".to_string()],
+                ..Default::default()
+            },
+            execution_mode: ExecutionMode::Yolo,
+            ..Default::default()
+        };
+        let mut agent = Agent::new(cfg).await.unwrap();
+        agent.rag_engine = Some(Arc::new(RwLock::new(engine)));
+        agent.messages = vec![
+            Message::system("Stable system prompt."),
+            Message::user("Explain target_wire_rag_symbol"),
+        ];
+
+        agent.get_assistant_step_response(false).await.unwrap();
+        let bodies = server.captured_request_bodies().await;
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].contains("RAG index incomplete: 1 file(s)/director(ies) omitted"),
+            "wire payload must surface incomplete RAG index caveat: {}",
+            bodies[0]
+        );
+        server.stop().await;
     }
 }

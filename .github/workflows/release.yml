@@ -32,6 +32,30 @@ jobs:
       sha: ${{ steps.resolve.outputs.sha }}
       tag: ${{ steps.resolve.outputs.tag }}
     steps:
+      - name: Enforce trusted OIDC signing ref for release workflow
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          case "$RELEASE_TAG" in
+            v?*) ;;
+            *)
+              echo "::error::Release tag '$RELEASE_TAG' must start with 'v' (e.g., v0.9.20)." >&2
+              exit 1
+              ;;
+          esac
+          case "$GITHUB_REF" in
+            "refs/tags/${RELEASE_TAG}"|"refs/heads/main")
+              echo "Verified trusted OIDC signing ref: ${GITHUB_REF} (event=${EVENT_NAME}, tag=${RELEASE_TAG})"
+              ;;
+            *)
+              echo "::error::Refusing release signing from untrusted ref '${GITHUB_REF}'. Push tag '${RELEASE_TAG}' or run workflow_dispatch from 'main' or '${RELEASE_TAG}'." >&2
+              exit 1
+              ;;
+          esac
+
       - name: Checkout release resolver
         uses: actions/checkout@v6
       # Review finding: a manual dispatch could name a tag pointing at one
@@ -499,6 +523,39 @@ jobs:
       - name: List artifacts
         run: find artifacts -type f
 
+      - name: Generate SHA256SUMS manifest
+        run: |
+          set -euo pipefail
+          mkdir -p sha256-stage
+          release_files=(
+            artifacts/selfware-linux-x86_64/selfware-linux-x86_64.tar.gz
+            artifacts/selfware-linux-x86_64/selfware-linux-x86_64.boot-bench.json
+            artifacts/selfware-linux-aarch64/selfware-linux-aarch64.tar.gz
+            artifacts/selfware-macos-aarch64/selfware-macos-aarch64.zip
+            artifacts/selfware-macos-aarch64/selfware-macos-aarch64.boot-bench.json
+            artifacts/selfware-macos-x86_64/selfware-macos-x86_64.zip
+            artifacts/selfware-windows-x86_64/selfware-windows-x86_64.zip
+            artifacts/selfware-windows-x86_64/selfware-windows-x86_64-hotpatch.zip
+            artifacts/selfware-windows-x86_64/selfware-windows-x86_64.boot-bench.json
+            artifacts/sbom/selfware-linux-x86_64.sbom.cdx.json
+            artifacts/sbom/selfware-linux-aarch64.sbom.cdx.json
+            artifacts/sbom/selfware-macos-aarch64.sbom.cdx.json
+            artifacts/sbom/selfware-macos-x86_64.sbom.cdx.json
+            artifacts/sbom/selfware-windows-x86_64.sbom.cdx.json
+          )
+          for f in "${release_files[@]}"; do
+            test -f "$f"
+            ln -f "$f" "sha256-stage/$(basename "$f")"
+          done
+          (cd sha256-stage && sha256sum * > ../SHA256SUMS)
+          cat SHA256SUMS
+
+      - name: Upload SHA256SUMS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sha256sums
+          path: SHA256SUMS
+
       - name: Get version from tag
         id: version
         env:
@@ -515,6 +572,7 @@ jobs:
           prerelease: ${{ contains(steps.version.outputs.version, 'alpha') || contains(steps.version.outputs.version, 'beta') || contains(steps.version.outputs.version, 'rc') }}
           generate_release_notes: true
           files: |
+            SHA256SUMS
             artifacts/selfware-linux-x86_64/selfware-linux-x86_64.tar.gz
             artifacts/selfware-linux-x86_64/selfware-linux-x86_64.boot-bench.json
             artifacts/selfware-linux-aarch64/selfware-linux-aarch64.tar.gz
@@ -531,12 +589,15 @@ jobs:
             artifacts/sbom/selfware-windows-x86_64.sbom.cdx.json
 
   verify-release:
-    name: Verify signed release assets are downloadable
+    name: Verify signed release assets and cosign blobs
     needs: [sign-release, resolve]
     runs-on: ubuntu-22.04
     permissions:
       contents: read
     steps:
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
       - name: Get version
         id: version
         env:
@@ -544,14 +605,16 @@ jobs:
         run: echo "version=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
 
       # Regression guard: fail if any shipped archive, target-aligned SBOM or
-      # keyless-signing evidence is missing from the release.
-      - name: Download every expected asset
+      # keyless-signing evidence is missing or fails cryptographic verification.
+      - name: Download and cryptographically verify every expected asset
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
         run: |
           set -euo pipefail
           assets=(
+            SHA256SUMS
             selfware-linux-x86_64.tar.gz
             selfware-linux-x86_64.boot-bench.json
             selfware-linux-aarch64.tar.gz
@@ -568,15 +631,25 @@ jobs:
             selfware-windows-x86_64.sbom.cdx.json
           )
           for asset in "${assets[@]}"; do
-            for suffix in "" .sig .cert; do
+            for suffix in "" .sig .pem .cert; do
               expected="${asset}${suffix}"
-              echo "checking $expected"
+              echo "downloading $expected"
               gh release download "$RELEASE_TAG" \
-                --repo "${{ github.repository }}" \
+                --repo "${GITHUB_REPOSITORY}" \
                 -p "$expected" --dir /tmp/verify-assets --clobber
             done
           done
           ls -la /tmp/verify-assets
+          (cd /tmp/verify-assets && sha256sum -c SHA256SUMS)
+          for asset in "${assets[@]}"; do
+            echo "verifying cosign signature for $asset"
+            cosign verify-blob \
+              --signature "/tmp/verify-assets/${asset}.sig" \
+              --certificate "/tmp/verify-assets/${asset}.pem" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+              --certificate-identity-regexp "^https://github\.com/${GITHUB_REPOSITORY}/\.github/workflows/release\.yml@refs/(tags/v.+|heads/main)$" \
+              "/tmp/verify-assets/${asset}"
+          done
 
   sign-release:
     name: Sign Release Artifacts
@@ -603,7 +676,7 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -d '' files < <(
-            find artifacts -type f ! -name '*.sig' ! -name '*.cert' -print0
+            find artifacts -type f ! -name '*.sig' ! -name '*.pem' ! -name '*.cert' -print0
           )
           if [ "${#files[@]}" -eq 0 ]; then
             echo "No release artifacts were downloaded" >&2
@@ -611,7 +684,8 @@ jobs:
           fi
           for file in "${files[@]}"; do
             echo "Signing $file..."
-            cosign sign-blob --yes "$file" --output-signature "${file}.sig" --output-certificate "${file}.cert"
+            cosign sign-blob --yes "$file" --output-signature "${file}.sig" --output-certificate "${file}.pem"
+            cp "${file}.pem" "${file}.cert"
           done
         env:
           COSIGN_EXPERIMENTAL: "1"
@@ -623,6 +697,11 @@ jobs:
           target_commitish: ${{ needs.resolve.outputs.sha }}
           files: |
             artifacts/selfware-*/*.sig
+            artifacts/selfware-*/*.pem
             artifacts/selfware-*/*.cert
             artifacts/sbom/*.sig
+            artifacts/sbom/*.pem
             artifacts/sbom/*.cert
+            artifacts/sha256sums/*.sig
+            artifacts/sha256sums/*.pem
+            artifacts/sha256sums/*.cert

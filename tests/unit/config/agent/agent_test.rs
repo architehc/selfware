@@ -201,6 +201,8 @@ fn test_agent_config_serde_roundtrip() {
         max_cost_usd: Some(1.5),
         max_call_secs: Some(90),
         max_subagent_depth: 3,
+        offline_mode: false,
+        auto_offline_fallback: true,
     };
 
     let json = serde_json::to_string(&cfg).unwrap();

@@ -1207,3 +1207,78 @@ async fn modeless_snapshot_does_not_widen_live_zero_or_readonly_file() {
         "original_zero\n"
     );
 }
+
+#[tokio::test]
+async fn real_file_write_created_tombstone_undo_unlinks_and_redo_recreates_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_canon = std::fs::canonicalize(dir.path()).unwrap();
+    let mut cfg = crate::config::Config {
+        execution_mode: crate::config::ExecutionMode::Yolo,
+        ..Default::default()
+    };
+    cfg.safety.allowed_paths = vec![format!("{}/**", ws_canon.display())];
+    cfg.safety.denied_paths.clear();
+
+    let mut agent = crate::agent::Agent::new(cfg).await.expect("build agent");
+    agent.set_test_workspace_root(ws_canon.clone());
+
+    let new_file = ws_canon.join("nested").join("created_by_write.rs");
+    assert!(!new_file.exists());
+
+    let content = "pub fn created_via_file_write() -> usize {\n    42\n}\n";
+    let args = serde_json::json!({
+        "path": new_file.to_string_lossy(),
+        "content": content,
+    });
+    let args_str = args.to_string();
+    let (ok, _res, _sum) = agent
+        .execute_single_tool("file_write", &args_str, &args, std::time::Instant::now())
+        .await
+        .expect("file_write dispatch");
+    assert!(ok, "file_write must succeed");
+    assert_eq!(std::fs::read_to_string(&new_file).unwrap(), content);
+
+    // EditHistory recorded a sealed created-file tombstone (`FileCreate`, `!existed_before`).
+    let tip = agent
+        .edit_history()
+        .current_checkpoint()
+        .expect("checkpoint recorded for newly created file");
+    assert!(matches!(tip.action, EditAction::FileCreate { .. }));
+    let tomb = tip.files.get(&new_file).expect("tombstone stored for path");
+    assert!(tomb.is_created_tombstone());
+    assert!(!tomb.existed_before());
+    assert!(tomb.created_after_sha256().is_some());
+
+    // `/undo` removes the newly-created file from disk.
+    let undo_msg = agent.undo_last_edit().await;
+    assert!(
+        undo_msg.contains("Undone"),
+        "expected clean undo summary, got: {undo_msg}"
+    );
+    assert!(
+        !new_file.exists(),
+        "/undo on newly created file must unlink it from disk"
+    );
+
+    // `/redo` recreates the file on disk with its exact written bytes.
+    let redo_msg = agent.redo_last_edit().await;
+    assert!(
+        redo_msg.contains("Reapplied"),
+        "expected clean redo summary, got: {redo_msg}"
+    );
+    assert!(
+        new_file.exists(),
+        "/redo must recreate the unlinked file on disk"
+    );
+    assert_eq!(std::fs::read_to_string(&new_file).unwrap(), content);
+
+    // If the user modifies the file after `/redo`, a subsequent `/undo` refuses to clobber user edits.
+    let user_edited = "pub fn user_customized() -> usize { 99 }\n";
+    std::fs::write(&new_file, user_edited).unwrap();
+    let drifted_undo = agent.undo_last_edit().await;
+    assert!(
+        new_file.exists(),
+        "drifted user edits must never be unlinked by /undo: {drifted_undo}"
+    );
+    assert_eq!(std::fs::read_to_string(&new_file).unwrap(), user_edited);
+}

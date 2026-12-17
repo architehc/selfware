@@ -26,16 +26,19 @@ from __future__ import annotations
 import argparse
 import base64
 from dataclasses import asdict, dataclass, field
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 
 # Canonical 12-interface order matching `PeripheralInterface::ALL` in Rust,
@@ -181,7 +184,6 @@ FUNCTIONGEMMA_ROUTER_TOOLS: Tuple[str, ...] = (
 DECLARATIVE_UI_WIDGETS: Tuple[str, ...] = (
     "VStack",
     "HStack",
-    "Grid",
     "Card",
     "Text",
     "Markdown",
@@ -204,6 +206,9 @@ DECLARATIVE_UI_WIDGETS: Tuple[str, ...] = (
     "SegmentedControl",
     "DatePicker",
     "SearchBar",
+    "SuggestionChips",
+    "KanbanBoard",
+    "FlashcardDeck",
 )
 
 DECLARATIVE_SWL_ACTIONS: Tuple[str, ...] = (
@@ -223,6 +228,126 @@ SECRET_KEY_RE = re.compile(
     r"((?:access_key|api_key|token|password|secret)\s*[=:]\s*)([^\s\"'&]+)",
     re.IGNORECASE,
 )
+SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+# Minimum supported iOS deployment major version matching `Package.swift` (.iOS(.v17))
+# and `mobile/ios/SelfwareSubstrateApp/project.yml` (`IPHONEOS_DEPLOYMENT_TARGET = "17.0"`).
+MIN_IOS_DEPLOYMENT_MAJOR: int = 17
+
+
+def parse_ios_major_version(raw_version: Optional[str]) -> Optional[int]:
+    """Extract the leading integer major version from strings like '17', '18.1', or 'iOS 17.4'."""
+    if not isinstance(raw_version, str):
+        return None
+    m = re.search(r"(\d+)", raw_version.strip())
+    return int(m.group(1)) if m else None
+
+
+def is_supported_ios_deployment_profile(prof: "MobileDeviceProfile") -> bool:
+    """Return True iff `prof` is non-iOS or targets iOS >= MIN_IOS_DEPLOYMENT_MAJOR (17)."""
+    if prof.platform.strip().lower() != "ios":
+        return True
+    os_major = parse_ios_major_version(prof.os_version)
+    if os_major is None or os_major < MIN_IOS_DEPLOYMENT_MAJOR:
+        return False
+    if prof.browserstack_os_version is not None:
+        bs_major = parse_ios_major_version(prof.browserstack_os_version)
+        if bs_major is None or bs_major < MIN_IOS_DEPLOYMENT_MAJOR:
+            return False
+    return True
+
+
+def _is_valid_sha256_digest(raw: Any) -> Optional[str]:
+    """Normalize a valid non-zero 64-char hex SHA-256 digest to lowercase, or return None."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    if not SHA256_HEX_RE.match(cleaned):
+        return None
+    if cleaned == ("0" * 64):
+        return None
+    return cleaned
+
+
+def compute_artifact_sha256(artifact_path: Union[str, Path]) -> Dict[str, Any]:
+    """Measure a fail-closed SHA-256 digest for a regular binary (`.apk`, `.ipa`) or bundle directory (`SelfwareCore.xcframework`).
+
+    Refuses missing paths, symlinks (`O_NOFOLLOW` / `os.lstat`), empty 0-byte files, and empty directories.
+    """
+    p = Path(artifact_path)
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError as exc:
+        raise ValueError(f"artifact path does not exist: {p}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"refusing symlinked artifact path: {p}")
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    if stat.S_ISREG(st.st_mode):
+        hasher = hashlib.sha256()
+        total_bytes = 0
+        fd = os.open(os.fspath(p), open_flags)
+        with os.fdopen(fd, "rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                hasher.update(chunk)
+        if total_bytes <= 0:
+            raise ValueError(f"refusing empty 0-byte artifact file: {p}")
+        return {
+            "path": os.fspath(p),
+            "kind": "file",
+            "sha256": hasher.hexdigest(),
+            "size_bytes": total_bytes,
+            "file_count": 1,
+        }
+
+    if stat.S_ISDIR(st.st_mode):
+        rel_entries: List[Tuple[str, Path]] = []
+        stack: List[Path] = [p]
+        while stack:
+            cur_dir = stack.pop()
+            for child_name in sorted(os.listdir(cur_dir)):
+                child = cur_dir / child_name
+                cst = os.lstat(child)
+                if stat.S_ISLNK(cst.st_mode):
+                    raise ValueError(f"refusing symlink inside artifact bundle '{p}': {child}")
+                if stat.S_ISDIR(cst.st_mode):
+                    stack.append(child)
+                elif stat.S_ISREG(cst.st_mode):
+                    rel_posix = child.relative_to(p).as_posix()
+                    rel_entries.append((rel_posix, child))
+        rel_entries.sort(key=lambda item: item[0])
+        if not rel_entries:
+            raise ValueError(f"artifact bundle directory contains 0 regular files: {p}")
+        tree_hasher = hashlib.sha256()
+        total_bytes = 0
+        for rel_posix, file_path in rel_entries:
+            file_hasher = hashlib.sha256()
+            file_bytes = 0
+            fd = os.open(os.fspath(file_path), open_flags)
+            with os.fdopen(fd, "rb") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    file_bytes += len(chunk)
+                    file_hasher.update(chunk)
+            total_bytes += file_bytes
+            tree_hasher.update(f"{rel_posix}\0{file_bytes}\0{file_hasher.hexdigest()}\n".encode("utf-8"))
+        if total_bytes <= 0:
+            raise ValueError(f"artifact bundle directory has 0 total bytes: {p}")
+        return {
+            "path": os.fspath(p),
+            "kind": "directory_tree",
+            "sha256": tree_hasher.hexdigest(),
+            "size_bytes": total_bytes,
+            "file_count": len(rel_entries),
+        }
+
+    raise ValueError(f"unsupported non-file/non-directory artifact path: {p}")
 
 
 def redact_secrets(text: str) -> str:
@@ -240,9 +365,9 @@ class SolanaMobileCapabilities:
     """Solana Mobile Stack (SMS 2.0) & hardware Seed Vault capabilities."""
 
     seed_vault_tee: str  # "available" | "hardware_absent" | "unmeasured"
-    mobile_wallet_adapter_2: str  # "available" | "optional_wallet_app" | "deep_link_only"
+    mobile_wallet_adapter_2: str  # "available" | "optional_wallet_app" | "deep_link_only" | "unmeasured"
     seeker_genesis_token: str  # "available" | "hardware_absent" | "unmeasured"
-    solana_dapp_store: bool
+    solana_dapp_store: Optional[bool]
     seed_vault_package: Optional[str] = None
 
 
@@ -250,14 +375,14 @@ class SolanaMobileCapabilities:
 class WebCompanionCapabilities:
     """Browser / WebView capabilities for `/phi/` companion & hybrid surfaces."""
 
-    browser_engine: str  # "webkit_safari" | "blink_chrome"
-    webgpu: str  # "available" | "flag_or_version_gated" | "unavailable"
-    webaudio_pcm: bool
-    speech_synthesis: bool
-    webauthn_passkeys: bool
+    browser_engine: str  # "webkit_safari" | "blink_chrome" | "unmeasured"
+    webgpu: str  # "available" | "flag_or_version_gated" | "unavailable" | "unmeasured"
+    webaudio_pcm: Optional[bool]
+    speech_synthesis: Optional[bool]
+    webauthn_passkeys: Optional[bool]
     viewport_logical_px: Tuple[int, int]
     viewport_class: str  # "compact" | "flagship" | "foldable" | "tablet"
-    refresh_rate_hz: int
+    refresh_rate_hz: Optional[int]
 
 
 @dataclass
@@ -285,19 +410,25 @@ class MobileDeviceProfile:
     verified_live: bool = False
     measurement_source: str = "reference_spec_unprobed"
     probed_at_ms: Optional[int] = None
+    ram_measured: bool = False
+    airgap_verified: bool = False
+    hardware_biometric_enrolled: bool = False
     notes: List[str] = field(default_factory=list)
+    sensor_names: Optional[List[str]] = None
+
+    def interface_availability(self, name: str) -> str:
+        """Return measured availability for `name`, defaulting omitted/unread keys to `unmeasured`."""
+        return self.interfaces.get(name, "unmeasured")
 
     def to_peripheral_inventory_json(self) -> Dict[str, Any]:
         """Emit wire-compatible `DevicePeripheralInventory` JSON for `crates/selfware-mobile`."""
         ts = self.probed_at_ms if self.probed_at_ms is not None else 0
         iface_rows = []
         for name in ALL_PERIPHERAL_INTERFACES:
-            avail = self.interfaces.get(name, "hardware_absent")
-            if name in ("haptics", "imu_motion", "environment_sensors", "system_telemetry", "audio_speaker"):
-                perm = "not_applicable"
-            elif avail == "available" and self.verified_live:
-                perm = "granted"
-            elif avail == "hardware_absent":
+            avail = self.interface_availability(name)
+            if avail == "unmeasured":
+                perm = "not_determined"
+            elif name in ("haptics", "imu_motion", "environment_sensors", "system_telemetry", "audio_speaker") or avail == "hardware_absent":
                 perm = "not_applicable"
             else:
                 perm = "not_determined"
@@ -309,60 +440,74 @@ class MobileDeviceProfile:
                     "detail": f"{self.slug}:{self.measurement_source}",
                 }
             )
+        resolved_sensor_names = list(self.sensor_names) if self.sensor_names is not None else []
         return {
+            "slug": self.slug,
+            "display_name": self.display_name,
             "platform": self.platform,
             "os_version": self.os_version,
             "probed_at_ms": ts,
+            "soc": self.soc,
+            "cpu_simd": list(self.cpu_simd),
+            "gpu_backend": self.gpu_backend,
+            "ram_mib": self.ram_mib,
+            "ram_measured": self.ram_measured,
+            "recommended_model_tier": self.recommended_model_tier,
+            "biometric_modality": self.biometric_modality,
             "interfaces": iface_rows,
-            "sensor_names": ["accelerometer", "gyroscope", "magnetometer", "barometer"]
-            if self.interfaces.get("environment_sensors") == "available"
-            else ["accelerometer", "gyroscope"],
-            "ble_state": "on" if self.interfaces.get("ble_gatt") != "hardware_absent" else "unsupported",
-            "nfc_state": "on" if self.interfaces.get("nfc_ndef") != "hardware_absent" else "unsupported",
+            "sensor_names": resolved_sensor_names,
+            "ble_state": "unmeasured" if self.interface_availability("ble_gatt") != "hardware_absent" else "unsupported",
+            "nfc_state": "unmeasured" if self.interface_availability("nfc_ndef") != "hardware_absent" else "unsupported",
             "usb_host_supported": self.usb_host_supported,
-            "attached_usb_count": 0,
+            "attached_usb_count": None,
             "strongbox_or_secure_enclave": self.strongbox_or_secure_enclave,
-            "hardware_biometric_enrolled": self.verified_live,
+            "hardware_biometric_enrolled": bool(self.hardware_biometric_enrolled and self.verified_live),
             "cameras": dict(self.cameras),
-            "airgap_verified": True,
+            "airgap_verified": bool(
+                self.airgap_verified
+                and self.verified_live
+                and self.measurement_source != "reference_spec_unprobed"
+                and not self.measurement_source.startswith("receipt_ingested")
+            ),
             "verified_live": self.verified_live,
             "measurement_source": self.measurement_source,
             "solana_mobile": asdict(self.solana),
             "web_companion": asdict(self.web),
+            "notes": list(self.notes),
         }
 
 
 def _android_interfaces(*, barometer: bool = True) -> Dict[str, str]:
     return {
         "audio_mic": "permission_required",
-        "audio_speaker": "available",
-        "haptics": "available",
+        "audio_speaker": "unmeasured",
+        "haptics": "unmeasured",
         "camera_optical": "permission_required",
-        "imu_motion": "available",
-        "environment_sensors": "available" if barometer else "hardware_absent",
+        "imu_motion": "unmeasured",
+        "environment_sensors": "unmeasured" if barometer else "hardware_absent",
         "ble_gatt": "permission_required",
-        "nfc_ndef": "available",
-        "usb_host": "available",
-        "biometric_hsm": "available",
+        "nfc_ndef": "unmeasured",
+        "usb_host": "unmeasured",
+        "biometric_hsm": "unmeasured",
         "local_gnss": "permission_required",
-        "system_telemetry": "available",
+        "system_telemetry": "unmeasured",
     }
 
 
 def _ios_interfaces(*, barometer: bool = True) -> Dict[str, str]:
     return {
         "audio_mic": "permission_required",
-        "audio_speaker": "available",
-        "haptics": "available",
+        "audio_speaker": "unmeasured",
+        "haptics": "unmeasured",
         "camera_optical": "permission_required",
-        "imu_motion": "available",
-        "environment_sensors": "available" if barometer else "hardware_absent",
+        "imu_motion": "unmeasured",
+        "environment_sensors": "unmeasured" if barometer else "hardware_absent",
         "ble_gatt": "permission_required",
-        "nfc_ndef": "available",
+        "nfc_ndef": "unmeasured",
         "usb_host": "hardware_absent",
-        "biometric_hsm": "available",
+        "biometric_hsm": "unmeasured",
         "local_gnss": "permission_required",
-        "system_telemetry": "available",
+        "system_telemetry": "unmeasured",
     }
 
 
@@ -387,18 +532,18 @@ def default_mobile_fleet() -> Dict[str, MobileDeviceProfile]:
             cameras={"camera_count": 2, "has_back_camera": True, "has_front_camera": True, "has_torch": True},
             interfaces=_android_interfaces(barometer=True),
             solana=SolanaMobileCapabilities(
-                seed_vault_tee="available",
-                mobile_wallet_adapter_2="available",
-                seeker_genesis_token="available",
-                solana_dapp_store=True,
-                seed_vault_package="com.solanamobile.seedvaultimpl",
+                seed_vault_tee="unmeasured",
+                mobile_wallet_adapter_2="unmeasured",
+                seeker_genesis_token="unmeasured",
+                solana_dapp_store=None,
+                seed_vault_package=None,
             ),
             web=WebCompanionCapabilities(
                 browser_engine="blink_chrome",
-                webgpu="available",
-                webaudio_pcm=True,
-                speech_synthesis=True,
-                webauthn_passkeys=True,
+                webgpu="unmeasured",
+                webaudio_pcm=None,
+                speech_synthesis=None,
+                webauthn_passkeys=None,
                 viewport_logical_px=(400, 890),
                 viewport_class="flagship",
                 refresh_rate_hz=120,
@@ -426,17 +571,17 @@ def default_mobile_fleet() -> Dict[str, MobileDeviceProfile]:
             cameras={"camera_count": 5, "has_back_camera": True, "has_front_camera": True, "has_torch": True},
             interfaces=_android_interfaces(barometer=True),
             solana=SolanaMobileCapabilities(
-                seed_vault_tee="hardware_absent",
+                seed_vault_tee="unmeasured",
                 mobile_wallet_adapter_2="optional_wallet_app",
-                seeker_genesis_token="hardware_absent",
-                solana_dapp_store=False,
+                seeker_genesis_token="unmeasured",
+                solana_dapp_store=None,
             ),
             web=WebCompanionCapabilities(
                 browser_engine="blink_chrome",
-                webgpu="available",
-                webaudio_pcm=True,
-                speech_synthesis=True,
-                webauthn_passkeys=True,
+                webgpu="unmeasured",
+                webaudio_pcm=None,
+                speech_synthesis=None,
+                webauthn_passkeys=None,
                 viewport_logical_px=(412, 915),
                 viewport_class="flagship",
                 refresh_rate_hz=120,
@@ -460,17 +605,17 @@ def default_mobile_fleet() -> Dict[str, MobileDeviceProfile]:
             cameras={"camera_count": 4, "has_back_camera": True, "has_front_camera": True, "has_torch": True},
             interfaces=_android_interfaces(barometer=True),
             solana=SolanaMobileCapabilities(
-                seed_vault_tee="hardware_absent",
+                seed_vault_tee="unmeasured",
                 mobile_wallet_adapter_2="optional_wallet_app",
-                seeker_genesis_token="hardware_absent",
-                solana_dapp_store=False,
+                seeker_genesis_token="unmeasured",
+                solana_dapp_store=None,
             ),
             web=WebCompanionCapabilities(
                 browser_engine="blink_chrome",
-                webgpu="available",
-                webaudio_pcm=True,
-                speech_synthesis=True,
-                webauthn_passkeys=True,
+                webgpu="unmeasured",
+                webaudio_pcm=None,
+                speech_synthesis=None,
+                webauthn_passkeys=None,
                 viewport_logical_px=(384, 832),
                 viewport_class="compact",
                 refresh_rate_hz=120,
@@ -494,17 +639,17 @@ def default_mobile_fleet() -> Dict[str, MobileDeviceProfile]:
             cameras={"camera_count": 4, "has_back_camera": True, "has_front_camera": True, "has_torch": True},
             interfaces=_android_interfaces(barometer=True),
             solana=SolanaMobileCapabilities(
-                seed_vault_tee="hardware_absent",
+                seed_vault_tee="unmeasured",
                 mobile_wallet_adapter_2="optional_wallet_app",
-                seeker_genesis_token="hardware_absent",
-                solana_dapp_store=False,
+                seeker_genesis_token="unmeasured",
+                solana_dapp_store=None,
             ),
             web=WebCompanionCapabilities(
                 browser_engine="blink_chrome",
-                webgpu="available",
-                webaudio_pcm=True,
-                speech_synthesis=True,
-                webauthn_passkeys=True,
+                webgpu="unmeasured",
+                webaudio_pcm=None,
+                speech_synthesis=None,
+                webauthn_passkeys=None,
                 viewport_logical_px=(412, 915),
                 viewport_class="flagship",
                 refresh_rate_hz=120,
@@ -528,30 +673,30 @@ def default_mobile_fleet() -> Dict[str, MobileDeviceProfile]:
             cameras={"camera_count": 3, "has_back_camera": True, "has_front_camera": True, "has_torch": True},
             interfaces=_android_interfaces(barometer=True),
             solana=SolanaMobileCapabilities(
-                seed_vault_tee="hardware_absent",
+                seed_vault_tee="unmeasured",
                 mobile_wallet_adapter_2="optional_wallet_app",
-                seeker_genesis_token="hardware_absent",
-                solana_dapp_store=False,
+                seeker_genesis_token="unmeasured",
+                solana_dapp_store=None,
             ),
             web=WebCompanionCapabilities(
                 browser_engine="blink_chrome",
-                webgpu="available",
-                webaudio_pcm=True,
-                speech_synthesis=True,
-                webauthn_passkeys=True,
+                webgpu="unmeasured",
+                webaudio_pcm=None,
+                speech_synthesis=None,
+                webauthn_passkeys=None,
                 viewport_logical_px=(412, 915),
                 viewport_class="flagship",
                 refresh_rate_hz=120,
             ),
         ),
         MobileDeviceProfile(
-            slug="samsung_galaxy_z_fold_6",
-            display_name="Samsung Galaxy Z Fold 6",
+            slug="samsung_galaxy_tab_s10_plus",
+            display_name="Samsung Galaxy Tab S10 Plus",
             platform="android",
-            os_version="14.0",
-            browserstack_device_name="Samsung Galaxy Z Fold 6",
-            browserstack_os_version="14.0",
-            soc="Snapdragon 8 Gen 3",
+            os_version="15.0",
+            browserstack_device_name="Samsung Galaxy Tab S10 Plus",
+            browserstack_os_version="15.0",
+            soc="MediaTek Dimensity 9300+",
             cpu_simd=["neon", "dotprod", "i8mm", "fp16"],
             gpu_backend="vulkan_1_3",
             ram_mib=12288,
@@ -559,25 +704,25 @@ def default_mobile_fleet() -> Dict[str, MobileDeviceProfile]:
             biometric_modality="strongbox_biometric",
             strongbox_or_secure_enclave=True,
             usb_host_supported=True,
-            cameras={"camera_count": 5, "has_back_camera": True, "has_front_camera": True, "has_torch": True},
+            cameras={"camera_count": 3, "has_back_camera": True, "has_front_camera": True, "has_torch": True},
             interfaces=_android_interfaces(barometer=True),
             solana=SolanaMobileCapabilities(
-                seed_vault_tee="hardware_absent",
+                seed_vault_tee="unmeasured",
                 mobile_wallet_adapter_2="optional_wallet_app",
-                seeker_genesis_token="hardware_absent",
-                solana_dapp_store=False,
+                seeker_genesis_token="unmeasured",
+                solana_dapp_store=None,
             ),
             web=WebCompanionCapabilities(
                 browser_engine="blink_chrome",
-                webgpu="available",
-                webaudio_pcm=True,
-                speech_synthesis=True,
-                webauthn_passkeys=True,
-                viewport_logical_px=(773, 901),
-                viewport_class="foldable",
+                webgpu="unmeasured",
+                webaudio_pcm=None,
+                speech_synthesis=None,
+                webauthn_passkeys=None,
+                viewport_logical_px=(800, 1280),
+                viewport_class="tablet",
                 refresh_rate_hz=120,
             ),
-            notes=["Dual-posture foldable: inner unfolded `foldable` (2-3 column Grid) and cover `compact` (<390dp)."],
+            notes=["12.4-inch wide `tablet` display (800x1280dp): adaptive multi-column `VStack`/`Card`/`KanbanBoard` layout."],
         ),
         MobileDeviceProfile(
             slug="iphone_16_pro",
@@ -597,17 +742,17 @@ def default_mobile_fleet() -> Dict[str, MobileDeviceProfile]:
             cameras={"camera_count": 4, "has_back_camera": True, "has_front_camera": True, "has_torch": True},
             interfaces=_ios_interfaces(barometer=True),
             solana=SolanaMobileCapabilities(
-                seed_vault_tee="hardware_absent",
+                seed_vault_tee="unmeasured",
                 mobile_wallet_adapter_2="deep_link_only",
-                seeker_genesis_token="hardware_absent",
-                solana_dapp_store=False,
+                seeker_genesis_token="unmeasured",
+                solana_dapp_store=None,
             ),
             web=WebCompanionCapabilities(
                 browser_engine="webkit_safari",
-                webgpu="flag_or_version_gated",
-                webaudio_pcm=True,
-                speech_synthesis=True,
-                webauthn_passkeys=True,
+                webgpu="unmeasured",
+                webaudio_pcm=None,
+                speech_synthesis=None,
+                webauthn_passkeys=None,
                 viewport_logical_px=(402, 874),
                 viewport_class="flagship",
                 refresh_rate_hz=120,
@@ -631,17 +776,17 @@ def default_mobile_fleet() -> Dict[str, MobileDeviceProfile]:
             cameras={"camera_count": 3, "has_back_camera": True, "has_front_camera": True, "has_torch": True},
             interfaces=_ios_interfaces(barometer=True),
             solana=SolanaMobileCapabilities(
-                seed_vault_tee="hardware_absent",
+                seed_vault_tee="unmeasured",
                 mobile_wallet_adapter_2="deep_link_only",
-                seeker_genesis_token="hardware_absent",
-                solana_dapp_store=False,
+                seeker_genesis_token="unmeasured",
+                solana_dapp_store=None,
             ),
             web=WebCompanionCapabilities(
                 browser_engine="webkit_safari",
-                webgpu="flag_or_version_gated",
-                webaudio_pcm=True,
-                speech_synthesis=True,
-                webauthn_passkeys=True,
+                webgpu="unmeasured",
+                webaudio_pcm=None,
+                speech_synthesis=None,
+                webauthn_passkeys=None,
                 viewport_logical_px=(393, 852),
                 viewport_class="flagship",
                 refresh_rate_hz=60,
@@ -651,9 +796,9 @@ def default_mobile_fleet() -> Dict[str, MobileDeviceProfile]:
             slug="iphone_14",
             display_name="iPhone 14",
             platform="ios",
-            os_version="16",
+            os_version="17",
             browserstack_device_name="iPhone 14",
-            browserstack_os_version="16",
+            browserstack_os_version="17",
             soc="Apple A15 Bionic",
             cpu_simd=["neon", "dotprod", "fp16"],
             gpu_backend="metal",
@@ -665,17 +810,17 @@ def default_mobile_fleet() -> Dict[str, MobileDeviceProfile]:
             cameras={"camera_count": 3, "has_back_camera": True, "has_front_camera": True, "has_torch": True},
             interfaces=_ios_interfaces(barometer=True),
             solana=SolanaMobileCapabilities(
-                seed_vault_tee="hardware_absent",
+                seed_vault_tee="unmeasured",
                 mobile_wallet_adapter_2="deep_link_only",
-                seeker_genesis_token="hardware_absent",
-                solana_dapp_store=False,
+                seeker_genesis_token="unmeasured",
+                solana_dapp_store=None,
             ),
             web=WebCompanionCapabilities(
                 browser_engine="webkit_safari",
-                webgpu="unavailable",
-                webaudio_pcm=True,
-                speech_synthesis=True,
-                webauthn_passkeys=True,
+                webgpu="unmeasured",
+                webaudio_pcm=None,
+                speech_synthesis=None,
+                webauthn_passkeys=None,
                 viewport_logical_px=(390, 844),
                 viewport_class="flagship",
                 refresh_rate_hz=60,
@@ -699,17 +844,17 @@ def default_mobile_fleet() -> Dict[str, MobileDeviceProfile]:
             cameras={"camera_count": 2, "has_back_camera": True, "has_front_camera": True, "has_torch": True},
             interfaces=_ios_interfaces(barometer=True),
             solana=SolanaMobileCapabilities(
-                seed_vault_tee="hardware_absent",
+                seed_vault_tee="unmeasured",
                 mobile_wallet_adapter_2="deep_link_only",
-                seeker_genesis_token="hardware_absent",
-                solana_dapp_store=False,
+                seeker_genesis_token="unmeasured",
+                solana_dapp_store=None,
             ),
             web=WebCompanionCapabilities(
                 browser_engine="webkit_safari",
-                webgpu="flag_or_version_gated",
-                webaudio_pcm=True,
-                speech_synthesis=True,
-                webauthn_passkeys=True,
+                webgpu="unmeasured",
+                webaudio_pcm=None,
+                speech_synthesis=None,
+                webauthn_passkeys=None,
                 viewport_logical_px=(375, 667),
                 viewport_class="compact",
                 refresh_rate_hz=60,
@@ -817,7 +962,11 @@ def _device_selection_priority(dev: Dict[str, str]) -> Tuple[int, int]:
     return (1 if is_emulator else 0, 0 if is_seeker else 1)
 
 
-def _parse_logical_viewport_px(wm_size_out: str, wm_density_out: str, default_px: Tuple[int, int]) -> Tuple[int, int]:
+def _parse_logical_viewport_px(
+    wm_size_out: str,
+    wm_density_out: str,
+    default_px: Tuple[int, int] = (0, 0),
+) -> Tuple[int, int]:
     """Compute logical `(width_dp, height_dp)` from `wm size` and `wm density` when available."""
     size_match = re.search(r"(\d+)\s*x\s*(\d+)", wm_size_out)
     dens_match = re.search(r"density:\s*(\d+)", wm_density_out, re.IGNORECASE)
@@ -827,7 +976,41 @@ def _parse_logical_viewport_px(wm_size_out: str, wm_density_out: str, default_px
     dpi = int(dens_match.group(1))
     if phys_w <= 0 or phys_h <= 0 or dpi <= 0:
         return default_px
-    return (round(phys_w * 160 / dpi), round(phys_h * 160 / dpi))
+    w_dp = round(phys_w * 160 / dpi)
+    h_dp = round(phys_h * 160 / dpi)
+    if w_dp <= 0 or h_dp <= 0:
+        return default_px
+    return (w_dp, h_dp)
+
+
+def _parse_android_vulkan_backend(features_out: str) -> str:
+    has_vulkan_compute = False
+    best_ver: Optional[Tuple[int, int]] = None
+    for line in features_out.splitlines():
+        if not line.startswith("feature:"):
+            continue
+        rest = line.split("feature:", 1)[1].strip()
+        if "=" in rest:
+            name, ver_str = rest.split("=", 1)
+            name = name.strip()
+            if name == "android.hardware.vulkan.version":
+                try:
+                    v = int(ver_str.strip())
+                except ValueError:
+                    continue
+                major = (v >> 22) & 0x7F
+                minor = (v >> 12) & 0x3FF
+                if best_ver is None or (major, minor) > best_ver:
+                    best_ver = (major, minor)
+            elif name == "android.hardware.vulkan.compute":
+                has_vulkan_compute = True
+        elif rest in ("android.hardware.vulkan.compute", "android.hardware.vulkan.version"):
+            has_vulkan_compute = True
+    if best_ver is not None:
+        return f"vulkan_{best_ver[0]}_{best_ver[1]}"
+    if has_vulkan_compute:
+        return "vulkan"
+    return "unmeasured"
 
 
 def probe_android_device_via_adb(
@@ -886,17 +1069,21 @@ def probe_android_device_via_adb(
         return runner(["adb", "-s", target_serial, "shell", *shell_args], 8.0)
 
     rc_m, manufacturer, _ = adb_shell(["getprop", "ro.product.manufacturer"])
-    _, model, _ = adb_shell(["getprop", "ro.product.model"])
-    _, release, _ = adb_shell(["getprop", "ro.build.version.release"])
-    _, sdk, _ = adb_shell(["getprop", "ro.build.version.sdk"])
-    _, soc_model, _ = adb_shell(["getprop", "ro.soc.model"])
+    rc_mod, model, _ = adb_shell(["getprop", "ro.product.model"])
+    rc_rel, release, _ = adb_shell(["getprop", "ro.build.version.release"])
+    rc_sdk, sdk, _ = adb_shell(["getprop", "ro.build.version.sdk"])
+    rc_soc, soc_model, _ = adb_shell(["getprop", "ro.soc.model"])
+    rc_gen, genesis_prop, _ = adb_shell(["getprop", "ro.solanamobile.genesis"])
     rc_f, features_out, _ = adb_shell(["pm", "list", "features"])
+    rc_all_pkg, all_pkgs_out, _ = adb_shell(["pm", "list", "packages"])
     rc_p, solana_pkgs_out, _ = adb_shell(["pm", "list", "packages", "com.solanamobile"])
     rc_sub, substrate_pkgs_out, _ = adb_shell(["pm", "list", "packages", "design.selfware.substrate"])
     rc_mem, meminfo_out, _ = adb_shell(["cat", "/proc/meminfo"])
     rc_cpu, cpuinfo_out, _ = adb_shell(["cat", "/proc/cpuinfo"])
     rc_sz, wm_size_out, _ = adb_shell(["wm", "size"])
     rc_dn, wm_density_out, _ = adb_shell(["wm", "density"])
+    rc_vib, vib_out, _ = adb_shell(["dumpsys", "vibrator_manager"])
+    rc_bat, bat_out, _ = adb_shell(["dumpsys", "battery"])
 
     if rc_m != 0 or rc_f != 0:
         return {
@@ -908,10 +1095,10 @@ def probe_android_device_via_adb(
         }
 
     mfg_clean = manufacturer.strip()
-    model_clean = model.strip()
-    rel_clean = release.strip() or "unknown"
-    sdk_clean = sdk.strip()
-    soc_clean = soc_model.strip() or "ARM64 SoC"
+    model_clean = model.strip() if rc_mod == 0 else ""
+    rel_clean = (release.strip() if rc_rel == 0 else "") or "unknown"
+    sdk_clean = sdk.strip() if rc_sdk == 0 else ""
+    soc_clean = (soc_model.strip() if rc_soc == 0 else "") or "unmeasured"
 
     # Strip `=version` suffixes (e.g. `android.hardware.strongbox_keystore=300`,
     # `android.hardware.vulkan.version=4206592`) emitted by Android `pm list features`.
@@ -920,16 +1107,34 @@ def probe_android_device_via_adb(
         for line in features_out.splitlines()
         if line.startswith("feature:")
     }
+    all_packages_probed_ok = rc_all_pkg == 0
+    all_pkgs = {
+        line.split("package:", 1)[1].strip()
+        for line in all_pkgs_out.splitlines()
+        if all_packages_probed_ok and line.startswith("package:") and line.split("package:", 1)[1].strip()
+    }
+    packages_probed_ok = (rc_p == 0) or (all_packages_probed_ok and bool(all_pkgs))
     solana_pkgs = {
         line.split("package:", 1)[1].strip()
         for line in solana_pkgs_out.splitlines()
-        if rc_p == 0 and line.startswith("package:")
+        if rc_p == 0 and line.startswith("package:") and line.split("package:", 1)[1].strip()
     }
+    if packages_probed_ok:
+        solana_pkgs |= {p for p in all_pkgs if p.startswith("com.solanamobile")}
+
+    substrate_probed_ok = (rc_sub == 0) or (all_packages_probed_ok and bool(all_pkgs))
     substrate_pkgs = {
         line.split("package:", 1)[1].strip()
         for line in substrate_pkgs_out.splitlines()
-        if rc_sub == 0 and line.startswith("package:")
+        if rc_sub == 0 and line.startswith("package:") and line.split("package:", 1)[1].strip()
     }
+    if substrate_probed_ok:
+        substrate_installed: Optional[bool] = (
+            "design.selfware.substrate" in substrate_pkgs
+            or "design.selfware.substrate" in all_pkgs
+        )
+    else:
+        substrate_installed = None
 
     ram_mib = 0
     if rc_mem == 0:
@@ -940,20 +1145,20 @@ def probe_android_device_via_adb(
                     ram_mib = nums[0] // 1024
                 break
 
-    cpu_simd: List[str] = ["neon"]
-    if rc_cpu == 0:
-        lower_cpu = cpuinfo_out.lower()
-        if "asimddp" in lower_cpu or "dotprod" in lower_cpu:
+    cpu_simd: List[str] = []
+    if rc_cpu == 0 and cpuinfo_out.strip():
+        cpu_tokens = set(re.findall(r"[a-z0-9_]+", cpuinfo_out.lower()))
+        if "asimd" in cpu_tokens or "neon" in cpu_tokens:
+            cpu_simd.append("neon")
+        if "asimddp" in cpu_tokens or "dotprod" in cpu_tokens:
             cpu_simd.append("dotprod")
-        if "i8mm" in lower_cpu:
+        if "i8mm" in cpu_tokens:
             cpu_simd.append("i8mm")
-        if "asimdhp" in lower_cpu or "fphp" in lower_cpu:
+        if "asimdhp" in cpu_tokens or "fphp" in cpu_tokens:
             cpu_simd.append("fp16")
 
-    has_seed_vault = (
-        "com.solanamobile.seedvaultimpl" in solana_pkgs
-        or "com.solanamobile.seedvault" in features
-    )
+    has_seed_vault_pkg = packages_probed_ok and ("com.solanamobile.seedvaultimpl" in solana_pkgs)
+    has_seed_vault = has_seed_vault_pkg or ("com.solanamobile.seedvault" in features)
     is_seeker = (
         "seeker" in model_clean.lower()
         or ("solana" in mfg_clean.lower() and has_seed_vault)
@@ -963,27 +1168,55 @@ def probe_android_device_via_adb(
     has_nfc = "android.hardware.nfc" in features
     has_usb_host = "android.hardware.usb.host" in features
     has_ble = "android.hardware.bluetooth_le" in features
+    has_accel = "android.hardware.sensor.accelerometer" in features
+    has_gyro = "android.hardware.sensor.gyroscope" in features
+    has_compass = "android.hardware.sensor.compass" in features
     has_barometer = "android.hardware.sensor.barometer" in features
     has_gnss = "android.hardware.location.gps" in features
     has_back_cam = "android.hardware.camera" in features
     has_front_cam = "android.hardware.camera.front" in features
     has_flash = "android.hardware.camera.flash" in features
-    has_mic = (
-        "android.hardware.microphone" in features
-        or "android.hardware.audio.output" in features
-        or is_seeker
+    has_mic = "android.hardware.microphone" in features
+    has_speaker = "android.hardware.audio.output" in features
+    has_biometric = any(
+        f in features
+        for f in (
+            "android.hardware.fingerprint",
+            "android.hardware.biometrics.face",
+            "android.hardware.biometrics.iris",
+        )
     )
-    has_vulkan = (
-        "android.hardware.vulkan.version" in features
-        or "android.hardware.vulkan.compute" in features
+    has_haptics_measured = rc_vib == 0 and any(
+        tok in vib_out.lower()
+        for tok in ("vibratorids", "vibrator_ids", "mhasvibrator=true", "defaultvibrator", "vibratorinfo")
     )
-    default_vp = (400, 890) if is_seeker else (412, 915)
+    has_telemetry_measured = rc_bat == 0 and bool(re.search(r"(?m)^\s*level:\s*\d+", bat_out))
+
+    measured_sensors: List[str] = []
+    if has_accel:
+        measured_sensors.append("accelerometer")
+    if has_gyro:
+        measured_sensors.append("gyroscope")
+    if has_compass:
+        measured_sensors.append("magnetometer")
+    if has_barometer:
+        measured_sensors.append("barometer")
+
+    gpu_backend = _parse_android_vulkan_backend(features_out)
     viewport_px = (
-        _parse_logical_viewport_px(wm_size_out, wm_density_out, default_vp)
+        _parse_logical_viewport_px(wm_size_out, wm_density_out, (0, 0))
         if (rc_sz == 0 and rc_dn == 0)
-        else default_vp
+        else (0, 0)
     )
-    vp_class = "compact" if viewport_px[0] < 390 else ("foldable" if viewport_px[0] >= 700 else "flagship")
+    if viewport_px[0] <= 0 or viewport_px[1] <= 0:
+        viewport_px = (0, 0)
+        vp_class = "unmeasured"
+    elif viewport_px[0] < 390:
+        vp_class = "compact"
+    elif viewport_px[0] >= 700:
+        vp_class = "tablet"
+    else:
+        vp_class = "flagship"
 
     if ram_mib >= 11000:
         rec_tier = "tier2_builder_slq"
@@ -996,18 +1229,48 @@ def probe_android_device_via_adb(
 
     interfaces = {
         "audio_mic": "permission_required" if has_mic else "hardware_absent",
-        "audio_speaker": "available",
-        "haptics": "available",
+        "audio_speaker": "available" if has_speaker else "unmeasured",
+        "haptics": "available" if has_haptics_measured else "unmeasured",
         "camera_optical": "permission_required" if (has_back_cam or has_front_cam) else "hardware_absent",
-        "imu_motion": "available" if "android.hardware.sensor.accelerometer" in features else "hardware_absent",
+        "imu_motion": "available" if has_accel else "hardware_absent",
         "environment_sensors": "available" if has_barometer else "hardware_absent",
         "ble_gatt": "permission_required" if has_ble else "hardware_absent",
         "nfc_ndef": "available" if has_nfc else "hardware_absent",
         "usb_host": "available" if has_usb_host else "hardware_absent",
-        "biometric_hsm": "available" if ("android.hardware.fingerprint" in features or has_strongbox) else "hardware_absent",
+        "biometric_hsm": (
+            "available"
+            if (has_strongbox and has_biometric)
+            else ("unmeasured" if (has_strongbox or has_biometric) else "hardware_absent")
+        ),
         "local_gnss": "permission_required" if has_gnss else "hardware_absent",
-        "system_telemetry": "available",
+        "system_telemetry": "available" if has_telemetry_measured else "unmeasured",
     }
+
+    genesis_packages = ("com.solanamobile.genesis", "com.solanamobile.genesistoken")
+    gen_prop_clean = genesis_prop.strip().lower() if rc_gen == 0 else ""
+    has_genesis_token = (
+        any(pkg in solana_pkgs for pkg in genesis_packages)
+        or any(feat in features for feat in genesis_packages)
+        or (gen_prop_clean not in ("", "0", "false", "none", "absent", "null"))
+    )
+    mwa_wallet_packages = (
+        "com.solanamobile.wallet",
+        "com.solanamobile.mwa",
+        "com.solanamobile.fakewallet",
+    )
+    has_mwa_wallet = packages_probed_ok and any(pkg in solana_pkgs for pkg in mwa_wallet_packages)
+    has_blink_browser = all_packages_probed_ok and (
+        "com.android.chrome" in all_pkgs or "com.google.android.webview" in all_pkgs
+    )
+    # ADB shell runs no JS `navigator.gpu` probe; never infer WebGPU from Vulkan `pm list features`.
+    webgpu_state = "unmeasured"
+
+    if has_strongbox and has_biometric:
+        biometric_modality = "strongbox_biometric"
+    elif has_biometric:
+        biometric_modality = "biometric"
+    else:
+        biometric_modality = "none"
 
     slug = "solana_seeker" if is_seeker else re.sub(r"[^a-z0-9]+", "_", f"{mfg_clean}_{model_clean}".lower()).strip("_")
     now_ms = int(time.time() * 1000)
@@ -1020,11 +1283,11 @@ def probe_android_device_via_adb(
         browserstack_os_version=None,
         soc=soc_clean,
         cpu_simd=cpu_simd,
-        gpu_backend="vulkan_1_3" if has_vulkan else "cpu_neon",
+        gpu_backend=gpu_backend,
         ram_mib=ram_mib,
         recommended_model_tier=rec_tier,
-        biometric_modality="strongbox_biometric" if has_strongbox else "tee_biometric",
-        strongbox_or_secure_enclave=has_strongbox or has_seed_vault,
+        biometric_modality=biometric_modality,
+        strongbox_or_secure_enclave=has_strongbox,
         usb_host_supported=has_usb_host,
         cameras={
             "camera_count": int(has_back_cam) + int(has_front_cam),
@@ -1034,32 +1297,44 @@ def probe_android_device_via_adb(
         },
         interfaces=interfaces,
         solana=SolanaMobileCapabilities(
-            seed_vault_tee="available" if has_seed_vault else "hardware_absent",
-            mobile_wallet_adapter_2="available" if (has_seed_vault or solana_pkgs) else "optional_wallet_app",
-            seeker_genesis_token="available" if is_seeker else "hardware_absent",
-            solana_dapp_store="com.solanamobile.dappstore" in solana_pkgs,
-            seed_vault_package="com.solanamobile.seedvaultimpl" if has_seed_vault else None,
+            seed_vault_tee=(
+                "available"
+                if has_seed_vault
+                else ("unmeasured" if not packages_probed_ok else "hardware_absent")
+            ),
+            mobile_wallet_adapter_2=(
+                "unmeasured"
+                if not packages_probed_ok
+                else ("available" if has_mwa_wallet else "optional_wallet_app")
+            ),
+            seeker_genesis_token="available" if has_genesis_token else "unmeasured",
+            solana_dapp_store=("com.solanamobile.dappstore" in solana_pkgs) if packages_probed_ok else None,
+            seed_vault_package="com.solanamobile.seedvaultimpl" if has_seed_vault_pkg else None,
         ),
         web=WebCompanionCapabilities(
-            browser_engine="blink_chrome",
-            webgpu="available" if has_vulkan else "flag_or_version_gated",
-            webaudio_pcm=True,
-            speech_synthesis=True,
-            webauthn_passkeys=True,
+            browser_engine="blink_chrome" if has_blink_browser else "unmeasured",
+            webgpu=webgpu_state,
+            webaudio_pcm=None,
+            speech_synthesis=None,
+            webauthn_passkeys=None,
             viewport_logical_px=viewport_px,
             viewport_class=vp_class,
-            refresh_rate_hz=120,
+            refresh_rate_hz=None,
         ),
         verified_live=True,
         measurement_source="adb_live_probe",
         probed_at_ms=now_ms,
+        ram_measured=(ram_mib > 0),
+        airgap_verified=False,
+        hardware_biometric_enrolled=False,
+        sensor_names=measured_sensors,
     )
     return {
         "ok": True,
         "verified_live": True,
         "serial": target_serial,
         "is_solana_seeker": is_seeker,
-        "substrate_installed": "design.selfware.substrate" in substrate_pkgs,
+        "substrate_installed": substrate_installed,
         "solana_packages": sorted(solana_pkgs),
         "ram_measured": ram_mib > 0,
         "profile": asdict(profile),
@@ -1143,16 +1418,41 @@ MOBILE_WEB_CAPABILITY_PROBE_JS: str = """\
 (() => {
   const nav = typeof navigator !== 'undefined' ? navigator : {};
   const win = typeof window !== 'undefined' ? window : {};
+  const doc = typeof document !== 'undefined' ? document : null;
   const vv = win.visualViewport || null;
   const width = vv ? Math.round(vv.width) : (win.innerWidth || 0);
   const height = vv ? Math.round(vv.height) : (win.innerHeight || 0);
-  const viewportClass = width < 390 ? 'compact' : (width >= 700 ? 'foldable' : 'flagship');
+  const vw = win.innerWidth || (doc && doc.documentElement ? doc.documentElement.clientWidth : 0) || width;
+  const viewportClass = width < 390 ? 'compact' : (width >= 700 ? 'tablet' : 'flagship');
+  const horizontalOverflow = Boolean(doc && doc.documentElement && vw > 0 && doc.documentElement.scrollWidth > vw);
+  let phiOverlapPx = 0;
+  if (doc && doc.querySelectorAll) {
+    const mascots = doc.querySelectorAll('.phi-mascot-wrapper');
+    const captions = doc.querySelectorAll('.narration-panel, #transcript, [data-phi-caption]');
+    for (let i = 0; i < mascots.length; i++) {
+      const mascot = mascots[i];
+      if (!mascot || !mascot.getBoundingClientRect) continue;
+      const r = mascot.getBoundingClientRect();
+      if (!(r.width > 0 && r.height > 0)) continue;
+      for (let j = 0; j < captions.length; j++) {
+        const caption = captions[j];
+        if (!caption || caption === mascot || (mascot.contains && mascot.contains(caption)) || !caption.getBoundingClientRect) continue;
+        const c = caption.getBoundingClientRect();
+        if (!(c.width > 0 && c.height > 0)) continue;
+        const dx = Math.max(0, Math.min(r.right, c.right) - Math.max(r.left, c.left));
+        const dy = Math.max(0, Math.min(r.bottom, c.bottom) - Math.max(r.top, c.top));
+        phiOverlapPx += Math.round(dx * dy);
+      }
+    }
+  }
   return {
     userAgent: nav.userAgent || '',
     platform: nav.platform || '',
     hardwareConcurrency: nav.hardwareConcurrency || null,
     deviceMemoryGb: nav.deviceMemory || null,
     viewport: { width, height, dpr: win.devicePixelRatio || 1, viewportClass },
+    horizontalOverflow,
+    phiOverlapPx,
     capabilities: {
       webgpu: Boolean(nav.gpu),
       webassembly: typeof WebAssembly === 'object',
@@ -1163,21 +1463,22 @@ MOBILE_WEB_CAPABILITY_PROBE_JS: str = """\
       media_devices: Boolean(nav.mediaDevices && nav.mediaDevices.getUserMedia),
       web_bluetooth: Boolean(nav.bluetooth),
       web_usb: Boolean(nav.usb),
-      web_nfc: Boolean('NDEFReader' in win),
+      web_nfc: Boolean('NDEFReader' in win)
     }
   };
-})();
-"""
+})();"""
 
 
 def chunk_browserstack_batches(
     profiles: Iterable[MobileDeviceProfile],
     max_batch_size: int = 3,
 ) -> List[List[Dict[str, str]]]:
-    """Chunk cloud-testable phones into batches of `<= 3` (BrowserStack MCP `devices` limit)."""
+    """Chunk cloud-testable phones into batches of `<= 3` (BrowserStack MCP `devices` limit), excluding iOS < 17."""
     step = max(1, min(max_batch_size, 3))
     cloud_items: List[Dict[str, str]] = []
     for prof in profiles:
+        if not is_supported_ios_deployment_profile(prof):
+            continue
         if prof.browserstack_device_name and prof.browserstack_os_version:
             cloud_items.append(
                 {
@@ -1194,14 +1495,31 @@ def build_browserstack_test_plan(
     fleet: Optional[Dict[str, MobileDeviceProfile]] = None,
     project_name: str = "Selfware-Phi-Mobile-Capability-Matrix",
 ) -> Dict[str, Any]:
-    """Construct App Automate (Android Espresso / iOS XCUITest / Appium 2.19.0) + Automate Web test plan."""
+    """Construct App Automate (Android Espresso / iOS XCUITest / Appium 2.19.0) + Automate Web test plan.
+
+    Enforces `IPHONEOS_DEPLOYMENT_TARGET = 17.0`: any iOS profile below iOS 17 is strictly filtered out
+    of BrowserStack execution batches and reported under `excluded_unsupported_ios_targets`.
+    """
     active_fleet = fleet if fleet is not None else default_mobile_fleet()
     android_profiles = [p for p in active_fleet.values() if p.platform == "android" and p.browserstack_device_name]
-    ios_profiles = [p for p in active_fleet.values() if p.platform == "ios" and p.browserstack_device_name]
+    all_cloud_ios = [p for p in active_fleet.values() if p.platform == "ios" and p.browserstack_device_name]
+    ios_profiles = [p for p in all_cloud_ios if is_supported_ios_deployment_profile(p)]
+    excluded_ios = [
+        {
+            "slug": p.slug,
+            "os_version": p.os_version,
+            "browserstack_os_version": p.browserstack_os_version,
+            "reason": f"below IPHONEOS_DEPLOYMENT_TARGET {MIN_IOS_DEPLOYMENT_MAJOR}.0",
+        }
+        for p in all_cloud_ios
+        if not is_supported_ios_deployment_profile(p)
+    ]
 
     return {
         "project": project_name,
         "appium_version": "2.19.0",
+        "min_ios_deployment_target": f"{MIN_IOS_DEPLOYMENT_MAJOR}.0",
+        "excluded_unsupported_ios_targets": excluded_ios,
         "app_automate_espresso_batches": chunk_browserstack_batches(android_profiles, max_batch_size=3),
         "app_automate_xcuitest_batches": chunk_browserstack_batches(ios_profiles, max_batch_size=3),
         "appium_capabilities": [
@@ -1225,14 +1543,14 @@ def build_browserstack_test_plan(
         "automate_mobile_web_targets": [
             {
                 "slug": p.slug,
-                "browserName": "safari" if p.platform == "ios" else "chrome",
+                "browserName": "iphone" if p.platform == "ios" else "android",
                 "bstack:options": {
                     "projectName": project_name,
                     "buildName": "selfware-phi-mobile-web-matrix",
                     "sessionName": f"{p.slug}_phi_companion_and_web_capabilities",
                     "deviceName": p.browserstack_device_name,
                     "osVersion": p.browserstack_os_version,
-                    "realMobile": True,
+                    "realMobile": "true",
                     "local": True,
                 },
                 "probe_script": MOBILE_WEB_CAPABILITY_PROBE_JS,
@@ -1240,11 +1558,68 @@ def build_browserstack_test_plan(
                     "capabilities.webassembly === true",
                     "capabilities.webaudio_pcm === true",
                     "capabilities.webauthn_passkeys === true",
-                    "document.documentElement.scrollWidth <= window.innerWidth",
-                    "overlap(phiRigBounds, captionBounds) === 0",
+                    "horizontalOverflow === false",
+                    "phiOverlapPx === 0",
                 ],
             }
             for p in [*android_profiles, *ios_profiles]
+        ],
+        "desktop_web_targets": [
+            {
+                "slug": "windows_11_desktop",
+                "os": "Windows",
+                "osVersion": "11",
+                "browsers": ["chrome", "edge", "firefox"],
+                "resolution": "1920x1080",
+                "browserstack_supported": True,
+                "runner": "browserstack_automate",
+                "local": True,
+            },
+            {
+                "slug": "windows_10_desktop",
+                "os": "Windows",
+                "osVersion": "10",
+                "browsers": ["chrome", "edge", "firefox"],
+                "resolution": "1920x1080",
+                "browserstack_supported": True,
+                "runner": "browserstack_automate",
+                "local": True,
+            },
+            {
+                "slug": "osx_sequoia_desktop",
+                "os": "OS X",
+                "osVersion": "Sequoia",
+                "browsers": ["safari", "chrome"],
+                "resolution": "1920x1080",
+                "browserstack_supported": True,
+                "runner": "browserstack_automate",
+                "local": True,
+            },
+            {
+                "slug": "osx_sonoma_desktop",
+                "os": "OS X",
+                "osVersion": "Sonoma",
+                "browsers": ["safari", "chrome"],
+                "resolution": "1920x1080",
+                "browserstack_supported": True,
+                "runner": "browserstack_automate",
+                "local": True,
+            },
+            {
+                "slug": "linux_local_container_chromium",
+                "os": "Linux (local/container)",
+                "osVersion": "local_or_container",
+                "browsers": ["chromium"],
+                "resolution": "1920x1080",
+                "browserstack_supported": False,
+                "runner": "local_or_container_playwright_chromium",
+                "notes": "BrowserStack Automate catalog has 0 Linux rows; run honestly via local or container Playwright/Chromium.",
+            },
+        ],
+        "ios_safari_webdriver_rules": [
+            'Use `get_element_attribute` (`name: "value"`) instead of `get_element_property` (HTTP 405 Method Not Allowed on Safari for iOS).',
+            'Never rely on `\\n` in `send_keys` to submit forms on Safari for iOS; locate the submit button, call `scroll_to_element` if needed, and invoke `click_element`.',
+            'Prefer `scroll_to_element` over `scroll_page("bottom")`, or re-read resting `scrollY` with `scroll_page(0)` before measuring coordinates.',
         ],
         "physical_usb_targets": [
             {
@@ -1344,7 +1719,7 @@ def render_mobile_agent_prompt(
         "# Selfware Sovereign Mobile Substrate — Phone Tools, Phi HAL & Cross-Device Capability Map",
         "",
         "You are building or extending an app inside the Selfware Mobile Substrate (SwiftUI on iOS, Jetpack Compose on Android & Solana Seeker, pure-Rust `selfware-mobile` C-ABI core).",
-        "Honor capability provenance strictly: never assume a hardware sensor, USB host bus, or Solana Seed Vault exists unless the target device row marks it `available`, and always wire a graceful fallback for phones where it is `hardware_absent` or `permission_required`.",
+        "Honor capability provenance strictly: never assume a hardware sensor, USB host bus, WebGPU, or Solana Seed Vault exists unless the target device row has `verified_live: true` AND marks that capability `available`; always wire a graceful fallback for phones where `verified_live` is `false` or the capability is `unmeasured`, `hardware_absent`, or `permission_required`.",
         "",
         "## 1. On-Device Voice Router Tools (FunctionGemma 270M, `tool_choice=\"required\"`)",
         "- `create_micro_app(prompt, suggested_id?)`: Synthesize a new declarative `MicroAppBundle`.",
@@ -1356,10 +1731,9 @@ def render_mobile_agent_prompt(
         "- `pair_lan_node(endpoint_url)`: Pair over USB `adb reverse` (`http://127.0.0.1:8787/v1`) or private LAN to desktop `selfware engine serve --prefix-cache`.",
         "",
         "## 2. Declarative UI & Local SWL Building Blocks (App Store 2.5.2 & Play Compliant)",
-        f"- **25 Native 120 Hz Widgets (`UiNode`)**: {', '.join(DECLARATIVE_UI_WIDGETS)}.",
+        f"- **27 Native 120 Hz Widgets (`UiNode`)**: {', '.join(DECLARATIVE_UI_WIDGETS)}.",
         f"- **9 Local-Only Actions (`SwlAction`)**: {', '.join(DECLARATIVE_SWL_ACTIONS)}.",
-        "- **Responsive Layout Rules**: Use `HStack(wrap_on_compact: true)` and `Grid(columns: {compact: 1, flagship: 2, foldable: 3, tablet: 3})` so `compact` `<390pt` screens (iPhone SE, Galaxy S24, Z Fold cover) never clip horizontally and `foldable` inner displays expand cleanly.",
-        "- **Phi Mascot Clearance**: Keep primary interactive controls clear of the floating Phi Orb / caption safe area (`overlap == 0`).",
+        "- **Responsive Layout & Phi Clearance**: Use `HStack(wrap_on_compact: true)` and adaptive `VStack`/`Card`/`KanbanBoard`/`SuggestionChips` for `<390pt` `compact` and `foldable` screens; keep controls clear of Phi Orb (`overlap == 0`).",
         "",
         "## 3. 12-Interface Phone Peripheral HAL (`PeripheralInterface` + `PeripheralCommand`)",
         "All hardware access is **deny-by-default** (`PeripheralPolicyEngine`):",
@@ -1376,10 +1750,10 @@ def render_mobile_agent_prompt(
         [
             "",
             "## 4. Solana Seeker (Chapter 2) Exclusive Building Blocks & Mandatory Fallbacks",
-            "- **Seed Vault Hardware TEE (`com.solanamobile.seedvaultimpl` v1.1+, `.contentprovider.WalletContentProvider`)**: Available on `solana_seeker`. Private keys never leave hardware TEE; invoke `com.solanamobile.seedvault.wallet.v1.ACTION_AUTHORIZE_SEED_ACCESS`, `ACTION_GET_PUBLIC_KEY`, `ACTION_SIGN_TRANSACTION`, and `ACTION_SIGN_MESSAGE` (never raw seed export).",
-            "- **Mobile Wallet Adapter 2.0 (`com.solanamobile.wallet`, `solana-wallet://` & `solana:` schemes)**: Native on `solana_seeker`; optional wallet-app intent on stock Android (`samsung_galaxy_s24*`, `google_pixel_*`); `deep_link_only` on iOS. Always provide a Secure Enclave / StrongBox `biometric_challenge` + Passkey (`webauthn_passkeys`) or QR (`camera_local_capture: qr_barcode`) fallback when MWA / Seed Vault is `hardware_absent`.",
-            "- **Seeker Genesis Token (SGT) & Rewards (`com.solanamobile.rewards`, `com.solanamobile.dappstore`)**: Soulbound attestation available only on `solana_seeker`; gate Seeker perks softly without blocking stock Android or iPhone users.",
-            "- **Wired USB Host (`usb_host`) & NFC eSE/HCE (`nfc_ndef`)**: `usb_host` is `available` on `solana_seeker` and Android (`usb_enumerate` / `usb_transfer` with `allowed_usb_vids`) and **`hardware_absent` on all iPhones** — always offer `ble_gatt` or `nfc_ndef` as the iOS transport fallback.",
+            "- **Seed Vault Hardware TEE (`com.solanamobile.seedvaultimpl` v1.1+, `.contentprovider.WalletContentProvider`)**: Assume ONLY when `verified_live: true` and `seed_vault_tee: available` on `solana_seeker`. Private keys never leave hardware TEE; invoke `com.solanamobile.seedvault.wallet.v1.ACTION_AUTHORIZE_SEED_ACCESS`, `ACTION_GET_PUBLIC_KEY`, `ACTION_SIGN_TRANSACTION`, and `ACTION_SIGN_MESSAGE` (never raw seed export).",
+            "- **Mobile Wallet Adapter 2.0 (`com.solanamobile.wallet`, `solana-wallet://` & `solana:` schemes)**: Native when `verified_live: true` and `available`; optional wallet-app intent on stock Android (`samsung_galaxy_s24*`, `google_pixel_*`); `deep_link_only` on iOS. Always provide a Secure Enclave / StrongBox `biometric_challenge` + Passkey (`webauthn_passkeys`) or QR (`camera_local_capture: qr_barcode`) fallback when unprobed, `unmeasured`, or `hardware_absent`.",
+            "- **Seeker Genesis Token (SGT) & Rewards (`com.solanamobile.rewards`, `com.solanamobile.dappstore`)**: Soulbound attestation available only when `verified_live: true` and `available`; gate Seeker perks softly without blocking unprobed, stock Android, or iPhone users.",
+            "- **Wired USB Host (`usb_host`) & NFC eSE/HCE (`nfc_ndef`)**: Assume `usb_host` (`usb_enumerate` / `usb_transfer` with `allowed_usb_vids`) ONLY when `verified_live: true` and `usb_host: available` (**`hardware_absent` on all iPhones**) — always offer `ble_gatt` or `nfc_ndef` as the fallback.",
             "",
             "## 5. Target Phone Capability Matrix (Provenance-Labeled)",
             "| Device | OS | Viewport | RAM / Tier | GPU | USB Host | Biometric HSM | Solana Seed Vault / MWA | Provenance |",
@@ -1388,11 +1762,20 @@ def render_mobile_agent_prompt(
     )
     for p in selected:
         prov = f"verified ({p.measurement_source})" if p.verified_live else f"unprobed ({p.measurement_source})"
+        ram_label = (
+            f"{p.ram_mib} MiB (`{p.recommended_model_tier}`)"
+            if (p.verified_live and p.ram_measured)
+            else f"unmeasured (`{p.recommended_model_tier}`)"
+        )
+        clamp = lambda val: ("unmeasured" if (not p.verified_live and val in ("available", "supported")) else val)
         w_px, h_px = p.web.viewport_logical_px
+        hz_label = f"@{p.web.refresh_rate_hz}Hz" if p.web.refresh_rate_hz is not None else "@unmeasured"
+        gpu_cell = p.gpu_backend if p.verified_live else "unmeasured"
+        bio_cell = p.biometric_modality if p.verified_live else "unmeasured"
         lines.append(
-            f"| {p.display_name} (`{p.slug}`) | {p.os_version} | `{p.web.viewport_class}` {w_px}x{h_px} @{p.web.refresh_rate_hz}Hz | "
-            f"{p.ram_mib} MiB (`{p.recommended_model_tier}`) | `{p.gpu_backend}` | `{p.interfaces['usb_host']}` | "
-            f"`{p.biometric_modality}` | SeedVault=`{p.solana.seed_vault_tee}`, MWA=`{p.solana.mobile_wallet_adapter_2}` | {prov} |"
+            f"| {p.display_name} (`{p.slug}`) | {p.os_version} | `{p.web.viewport_class}` {w_px}x{h_px} {hz_label} | "
+            f"{ram_label} | `{gpu_cell}` | `{clamp(p.interface_availability('usb_host'))}` | "
+            f"`{bio_cell}` | SeedVault=`{clamp(p.solana.seed_vault_tee)}`, MWA=`{clamp(p.solana.mobile_wallet_adapter_2)}` | {prov} |"
         )
 
     lines.extend(
@@ -1416,6 +1799,1316 @@ def render_mobile_agent_prompt(
         "device_count": len(selected),
         "verified_live_count": sum(1 for p in selected if p.verified_live),
         "prompt": prompt_text if fits else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Fail-Closed BrowserStack Receipt Ingestion, App Audit & Native Alignment
+# ---------------------------------------------------------------------------
+
+VALID_HAPTIC_PATTERNS: Tuple[str, ...] = (
+    "click",
+    "double_click",
+    "heavy_thud",
+    "success_pulse",
+    "warning_double",
+    "error_buzz",
+    "breathing_wave",
+)
+VALID_CAMERA_MODES: Tuple[str, ...] = ("photo", "qr_barcode", "document_ocr", "color_sample")
+VALID_GNSS_ACCURACIES: Tuple[str, ...] = ("coarse", "balanced", "fine")
+VALID_NDEF_RECORD_KINDS: Tuple[str, ...] = ("text", "uri", "mime")
+VALID_SOLANA_FEATURES: Tuple[str, ...] = (
+    "seed_vault_tee",
+    "mobile_wallet_adapter_2",
+    "seeker_genesis_token",
+    "solana_dapp_store",
+)
+VALID_FALLBACKS: Tuple[str, ...] = (
+    "ble_gatt",
+    "nfc_ndef",
+    "biometric_challenge",
+    "webauthn_passkeys",
+    "qr_barcode",
+    "paired_lan_offload",
+    "soft_perk_gate",
+    "barometer_optional",
+    "torch_optional",
+)
+VALID_MODEL_TIERS: Tuple[str, ...] = (
+    "tier1_router_only",
+    "tier2_builder_1gb",
+    "tier2_builder_slq",
+    "paired_lan_offload",
+)
+VALID_INTERFACE_AVAILABILITIES: Tuple[str, ...] = (
+    "available",
+    "permission_required",
+    "hardware_absent",
+    "unmeasured",
+)
+_PRIVATE_DISCOVERY_DIRS = frozenset({
+    ".claude",
+    ".codex",
+    ".agents",
+    ".qwen",
+    ".superpowers",
+    ".git",
+    ".selfware",
+})
+_MAX_CLI_JSON_BYTES = 4 * 1024 * 1024
+
+
+def _read_cli_json_input(path_or_dash: str) -> str:
+    """Read up to 4 MiB JSON from `-` (stdin) or a safe file path."""
+    if path_or_dash.strip() == "-":
+        raw_bytes = sys.stdin.buffer.read(_MAX_CLI_JSON_BYTES + 1)
+        if len(raw_bytes) > _MAX_CLI_JSON_BYTES:
+            raise ValueError("JSON input on stdin exceeds 4 MiB limit")
+        return raw_bytes.decode("utf-8")
+
+    p = Path(path_or_dash)
+    if ".." in p.parts:
+        raise ValueError(f"refusing path containing '..' traversal: {p}")
+    if any(part.lower() in _PRIVATE_DISCOVERY_DIRS for part in p.parts):
+        raise ValueError(f"refusing to read JSON input inside private discovery directory: {p}")
+    abs_p = Path(os.path.abspath(os.fspath(p))) if not p.is_absolute() else p
+    cur = Path(abs_p.anchor or "/")
+    abs_parts = abs_p.parts[1:] if abs_p.anchor else abs_p.parts
+    firmlink_targets = {
+        "/var": ("private/var", "/private/var"),
+        "/tmp": ("private/tmp", "/private/tmp"),
+        "/etc": ("private/etc", "/private/etc"),
+    }
+    mapped_private = False
+    for idx, part in enumerate(abs_parts):
+        cur = cur / part
+        is_leaf = idx == len(abs_parts) - 1
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            exp_targets = firmlink_targets.get(os.fspath(cur)) if (sys.platform == "darwin" and not is_leaf) else None
+            if exp_targets is None or os.readlink(cur) not in exp_targets:
+                raise ValueError(f"refusing symlinked path component '{cur}' in '{p}'")
+            mapped_private = True
+    if mapped_private:
+        priv_cur = Path("/")
+        for part in ("private", *abs_parts):
+            priv_cur = priv_cur / part
+            try:
+                pst = os.lstat(priv_cur)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(pst.st_mode):
+                raise ValueError(f"refusing symlinked /private path component '{priv_cur}' in '{p}'")
+            if part.lower() in _PRIVATE_DISCOVERY_DIRS:
+                raise ValueError(f"refusing resolved JSON input inside private discovery directory: {priv_cur}")
+        open_target = os.fspath(priv_cur)
+    else:
+        open_target = os.fspath(abs_p)
+    if any(part.lower() in _PRIVATE_DISCOVERY_DIRS for part in Path(open_target).parts):
+        raise ValueError(f"refusing resolved JSON input inside private discovery directory: {open_target}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(open_target, flags)
+    with os.fdopen(fd, "rb") as fh:
+        raw_bytes = fh.read(_MAX_CLI_JSON_BYTES + 1)
+    if len(raw_bytes) > _MAX_CLI_JSON_BYTES:
+        raise ValueError(f"JSON input '{p}' exceeds 4 MiB limit")
+    return raw_bytes.decode("utf-8")
+
+
+def _normalize_receipt_os(raw_os: str) -> Optional[str]:
+    low = raw_os.strip().lower()
+    if not low:
+        return None
+    if "windows" in low:
+        return "Windows"
+    if "os x" in low or "macos" in low or "darwin" in low:
+        return "OS X"
+    if "ios" in low or "iphone" in low or "ipad" in low:
+        return "iOS"
+    if "android" in low:
+        return "Android"
+    if "linux" in low:
+        return "Linux (local/container)"
+    return None
+
+
+def _validate_linux_local_provenance(rec: Dict[str, Any]) -> Optional[str]:
+    prov = str(rec.get("provenance") or "").strip().lower()
+    runner = str(rec.get("runner") or "").strip().lower()
+    combined = f"{prov} {runner}"
+    if "browserstack" in combined:
+        return "Linux cannot claim BrowserStack cloud provenance; BrowserStack has 0 Linux rows — must use local_container provenance"
+    if not any(tok in combined for tok in ("local", "container", "playwright", "docker", "podman")):
+        return "Linux receipt must honestly declare local_container provenance/runner (`AGENTS.md` Rule 3)"
+    return None
+
+
+def _validate_mobile_web_ua_platform(dev_platform: str, probe: Dict[str, Any]) -> Optional[str]:
+    ua = probe.get("userAgent")
+    if isinstance(ua, str) and ua.strip():
+        low = ua.strip().lower()
+        if dev_platform == "ios":
+            if any(tok in low for tok in ("android", "linux", "windows")):
+                return f"web_probe.userAgent '{ua.strip()}' mismatches device platform 'ios'"
+            if not any(tok in low for tok in ("iphone", "ipad", "ipod", "ios", "cpu os")):
+                return f"web_probe.userAgent '{ua.strip()}' lacks iOS device token for platform 'ios'"
+        elif dev_platform == "android":
+            if any(tok in low for tok in ("iphone", "ipad", "ipod")):
+                return f"web_probe.userAgent '{ua.strip()}' mismatches device platform 'android'"
+            if "android" not in low:
+                return f"web_probe.userAgent '{ua.strip()}' lacks Android token for platform 'android'"
+    plat = probe.get("platform")
+    if isinstance(plat, str) and plat.strip():
+        low = plat.strip().lower()
+        if dev_platform == "ios":
+            if any(tok in low for tok in ("android", "linux", "win")):
+                return f"web_probe.platform '{plat.strip()}' mismatches device platform 'ios'"
+        elif dev_platform == "android":
+            if any(tok in low for tok in ("iphone", "ipad", "ipod", "ios")):
+                return f"web_probe.platform '{plat.strip()}' mismatches device platform 'android'"
+            if not any(tok in low for tok in ("linux", "android", "arm", "aarch64")):
+                return f"web_probe.platform '{plat.strip()}' mismatches device platform 'android'"
+    return None
+
+
+def _as_nonneg_int(val: Any) -> Optional[int]:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        return None
+    return val
+
+
+def _first_non_none(mapping: Dict[str, Any], primary: str, alias: str) -> Any:
+    val = mapping.get(primary)
+    if val is not None:
+        return val
+    return mapping.get(alias)
+
+
+def build_artifact_bound_browserstack_receipt(
+    *,
+    slug: str,
+    session_id: str,
+    exit_code: int,
+    build_status: str,
+    passed_tests: int,
+    failed_tests: int,
+    artifacts: Dict[str, Union[str, Path]],
+    probed_at_ms: int,
+    kind: str = "app_automate",
+    build_id: Optional[str] = None,
+    peripheral_inventory: Optional[Dict[str, Any]] = None,
+    web_probe: Optional[Dict[str, Any]] = None,
+    fleet: Optional[Dict[str, MobileDeviceProfile]] = None,
+) -> Dict[str, Any]:
+    """Construct an honest BrowserStack / device test receipt bound to actual command/build outcomes and SHA-256 digests.
+
+    Enforces `AGENTS.md` Rule 3: NEVER emits `"status": "passed"` or `"verified": True` unless:
+    1. `exit_code == 0` and `build_status.strip().lower() == "passed"`,
+    2. `passed_tests > 0` and `failed_tests == 0`,
+    3. Target device exists and satisfies `iOS >= 17.0` on iOS, and
+    4. Every required artifact (`.apk` + `android_test_apk` on Android; `ipa` and/or `xcframework` on iOS)
+       exists and measures a valid 64-hex SHA-256 digest.
+    """
+    active_fleet = fleet if fleet is not None else default_mobile_fleet()
+    cleaned_session = str(session_id).strip()
+    if not cleaned_session or any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned_session):
+        raise ValueError("session_id must be a non-empty token without whitespace or control characters")
+    if isinstance(probed_at_ms, bool) or not isinstance(probed_at_ms, int) or probed_at_ms <= 0:
+        raise ValueError("probed_at_ms must be a positive integer (> 0)")
+
+    failure_reasons: List[str] = []
+    dev = active_fleet.get(slug)
+    if dev is None:
+        failure_reasons.append(f"unknown device slug '{slug}'")
+        platform = "unknown"
+        os_family = None
+        os_ver = None
+    else:
+        platform = dev.platform
+        os_family = "iOS" if dev.platform == "ios" else "Android"
+        os_ver = dev.browserstack_os_version or dev.os_version
+        if not is_supported_ios_deployment_profile(dev):
+            failure_reasons.append(
+                f"iOS target '{slug}' ({os_ver}) is below IPHONEOS_DEPLOYMENT_TARGET {MIN_IOS_DEPLOYMENT_MAJOR}.0"
+            )
+
+    if isinstance(exit_code, bool) or not isinstance(exit_code, int) or exit_code != 0:
+        failure_reasons.append(f"command exit_code={exit_code!r} (require exit_code == 0)")
+    norm_build_status = str(build_status).strip().lower()
+    if norm_build_status != "passed":
+        failure_reasons.append(f"BrowserStack build_status={build_status!r} (require 'passed')")
+    if isinstance(passed_tests, bool) or not isinstance(passed_tests, int) or passed_tests <= 0:
+        failure_reasons.append(f"passed_tests={passed_tests!r} (require > 0)")
+    if isinstance(failed_tests, bool) or not isinstance(failed_tests, int) or failed_tests != 0:
+        failure_reasons.append(f"failed_tests={failed_tests!r} (require == 0)")
+
+    measured_artifacts: Dict[str, Dict[str, Any]] = {}
+    if not isinstance(artifacts, dict) or not artifacts:
+        failure_reasons.append("artifacts mapping is empty; measured SHA-256 digests are required")
+    else:
+        for key, raw_path in sorted(artifacts.items()):
+            if raw_path is None or str(raw_path).strip() == "":
+                failure_reasons.append(f"artifact '{key}' path is empty")
+                continue
+            try:
+                measured_artifacts[key] = compute_artifact_sha256(raw_path)
+            except (OSError, ValueError) as exc:
+                failure_reasons.append(f"artifact '{key}' SHA-256 measurement failed: {exc}")
+
+    if kind == "app_automate" and dev is not None:
+        if dev.platform == "android":
+            for req_key in ("apk", "android_test_apk"):
+                if req_key not in measured_artifacts:
+                    failure_reasons.append(f"Android app_automate receipt missing measured '{req_key}' SHA-256")
+        elif dev.platform == "ios":
+            if "ipa" not in measured_artifacts and "xcframework" not in measured_artifacts:
+                failure_reasons.append("iOS app_automate receipt requires measured 'ipa' and/or 'xcframework' SHA-256")
+
+    all_passed = len(failure_reasons) == 0
+    primary_sha = None
+    for candidate_key in ("apk", "ipa", "xcframework", "android_test_apk"):
+        if candidate_key in measured_artifacts:
+            primary_sha = measured_artifacts[candidate_key]["sha256"]
+            break
+    if primary_sha is None and measured_artifacts:
+        primary_sha = next(iter(measured_artifacts.values()))["sha256"]
+
+    receipt: Dict[str, Any] = {
+        "slug": slug,
+        "session_id": cleaned_session,
+        "build_id": build_id,
+        "kind": kind,
+        "pillar": "app_automate" if kind == "app_automate" else "web_automate",
+        "os": os_family,
+        "os_version": os_ver,
+        "platform": platform,
+        "status": "passed" if all_passed else "failed",
+        "verified": all_passed,
+        "exit_code": exit_code,
+        "build_status": build_status,
+        "passed": passed_tests,
+        "failed": failed_tests,
+        "probed_at_ms": probed_at_ms,
+        "artifact_sha256": primary_sha,
+        "artifacts": measured_artifacts,
+        "failure_reasons": failure_reasons,
+    }
+    if peripheral_inventory is not None:
+        receipt["peripheral_inventory"] = peripheral_inventory
+    if web_probe is not None:
+        receipt["web_probe"] = web_probe
+    return receipt
+
+
+def _validate_receipt_execution_and_artifacts(
+    rec: Dict[str, Any],
+    *,
+    kind: str,
+    dev_platform: Optional[str],
+    require_artifact_hashes: bool,
+    expected_artifact_hashes: Optional[Dict[str, str]],
+) -> Tuple[Optional[str], Dict[str, str]]:
+    """Validate optional/required execution outcome counters and SHA-256 artifact digests fail-closed."""
+    if "exit_code" in rec and rec["exit_code"] is not None:
+        ec = rec["exit_code"]
+        if isinstance(ec, bool) or not isinstance(ec, int) or ec != 0:
+            return (f"receipt reports non-zero command exit_code={ec!r} despite status='passed'", {})
+    if "build_status" in rec and rec["build_status"] is not None:
+        bs_stat = str(rec["build_status"]).strip().lower()
+        if bs_stat != "passed":
+            return (f"receipt build_status '{rec['build_status']}' is not 'passed'", {})
+    if rec.get("verified") is False:
+        return ("receipt explicitly marks `verified: false`", {})
+    if isinstance(rec.get("failure_reasons"), list) and len(rec["failure_reasons"]) > 0:
+        return (f"receipt carries non-empty failure_reasons: {rec['failure_reasons'][0]}", {})
+
+    summary_sources: List[Dict[str, Any]] = [rec]
+    if isinstance(rec.get("build_summary"), dict):
+        summary_sources.append(rec["build_summary"])
+    for src in summary_sources:
+        for fail_key in ("failed", "failed_tests", "failures", "errors"):
+            if fail_key in src and src[fail_key] is not None:
+                f_int = _as_nonneg_int(src[fail_key])
+                if f_int is None or f_int > 0:
+                    return (f"receipt reports `{fail_key}={src[fail_key]!r}` (require 0 failures)", {})
+        for pass_key in ("passed", "passed_tests", "executed_tests"):
+            if pass_key in src and src[pass_key] is not None:
+                p_int = _as_nonneg_int(src[pass_key])
+                if p_int is None or p_int <= 0:
+                    return (f"receipt reports `{pass_key}={src[pass_key]!r}` (require > 0 executed/passed tests)", {})
+
+    normalized_hashes: Dict[str, str] = {}
+    if "artifact_sha256" in rec and rec["artifact_sha256"] is not None:
+        norm_top = _is_valid_sha256_digest(rec["artifact_sha256"])
+        if norm_top is None:
+            return (f"invalid 64-hex SHA-256 digest in `artifact_sha256`: {rec['artifact_sha256']!r}", {})
+        normalized_hashes["artifact_sha256"] = norm_top
+    elif require_artifact_hashes and "artifact_sha256" in rec and rec["artifact_sha256"] is None:
+        return ("missing `artifact_sha256` (null) under strict artifact-hash enforcement", {})
+
+    if "artifacts" in rec and rec["artifacts"] is not None:
+        arts = rec["artifacts"]
+        if not isinstance(arts, dict) or not arts:
+            return ("`artifacts` field must be a non-empty JSON object of SHA-256 digests", {})
+        for art_key, art_val in arts.items():
+            raw_sha = art_val.get("sha256") if isinstance(art_val, dict) else art_val
+            norm_sha = _is_valid_sha256_digest(raw_sha)
+            if norm_sha is None:
+                return (f"artifact '{art_key}' has missing or invalid 64-hex SHA-256 digest: {raw_sha!r}", {})
+            if isinstance(art_val, dict) and "size_bytes" in art_val:
+                sz = _as_nonneg_int(art_val.get("size_bytes"))
+                if sz is None or sz <= 0:
+                    return (f"artifact '{art_key}' must have `size_bytes > 0`", {})
+            normalized_hashes[str(art_key)] = norm_sha
+
+    if require_artifact_hashes and kind == "app_automate":
+        if not normalized_hashes:
+            return ("app_automate receipt missing measured artifact SHA-256 digests (`artifacts` / `artifact_sha256`)", {})
+        if dev_platform == "android":
+            if "artifacts" in rec and isinstance(rec.get("artifacts"), dict):
+                for req_k in ("apk", "android_test_apk"):
+                    if req_k not in normalized_hashes:
+                        return (f"Android app_automate receipt missing required '{req_k}' SHA-256 digest", {})
+        elif dev_platform == "ios":
+            if "artifacts" in rec and isinstance(rec.get("artifacts"), dict):
+                if "ipa" not in normalized_hashes and "xcframework" not in normalized_hashes:
+                    return ("iOS app_automate receipt requires 'ipa' and/or 'xcframework' SHA-256 digest", {})
+
+    if expected_artifact_hashes:
+        for exp_key, exp_raw in expected_artifact_hashes.items():
+            exp_norm = _is_valid_sha256_digest(exp_raw)
+            if exp_norm is None:
+                return (f"invalid expected SHA-256 configured for '{exp_key}': {exp_raw!r}", {})
+            if exp_key in normalized_hashes and normalized_hashes[exp_key] != exp_norm:
+                return (
+                    f"artifact '{exp_key}' SHA-256 mismatch: receipt has {normalized_hashes[exp_key]}, expected {exp_norm}",
+                    {},
+                )
+            if require_artifact_hashes and kind == "app_automate" and exp_key not in normalized_hashes:
+                if (dev_platform == "android" and exp_key in ("apk", "android_test_apk")) or (
+                    dev_platform == "ios" and exp_key in ("ipa", "xcframework")
+                ):
+                    return (f"receipt missing expected '{exp_key}' SHA-256 digest", {})
+
+    return (None, normalized_hashes)
+
+
+def ingest_browserstack_receipts(
+    fleet: Dict[str, MobileDeviceProfile],
+    receipts: Sequence[Dict[str, Any]],
+    *,
+    require_artifact_hashes: bool = False,
+    expected_artifact_hashes: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Validate and merge BrowserStack (and local/container Linux) receipts fail-closed."""
+    accepted_slugs: List[str] = []
+    rejections: List[Dict[str, str]] = []
+    accepted_pillars: Dict[str, int] = {}
+    accepted_oses: Dict[str, int] = {}
+    verified_artifact_hashes: Dict[str, Dict[str, str]] = {}
+
+    def reject(rec: Dict[str, Any], reason: str) -> None:
+        rejections.append(
+            {
+                "slug": str(rec.get("slug", "")),
+                "session_id": str(rec.get("session_id", "")),
+                "reason": reason,
+            }
+        )
+
+    for rec in receipts:
+        if not isinstance(rec, dict):
+            rejections.append({"slug": "", "session_id": "", "reason": "receipt entry must be a JSON object"})
+            continue
+        slug = str(rec.get("slug", ""))
+        session_raw = str(rec.get("session_id", ""))
+        session_trimmed = session_raw.strip()
+        if not session_trimmed or any(ch.isspace() or ord(ch) < 0x20 for ch in session_trimmed):
+            reject(rec, "missing or malformed BrowserStack session_id")
+            continue
+        status = str(rec.get("status", "")).strip().lower()
+        if status != "passed":
+            reject(rec, f"session status '{rec.get('status', '')}' is not 'passed'")
+            continue
+        rec_ts = rec.get("probed_at_ms")
+        if rec_ts is not None:
+            ts_int = _as_nonneg_int(rec_ts)
+            if ts_int is None or ts_int == 0:
+                reject(rec, "probed_at_ms must be > 0 (never 0)")
+                continue
+
+        norm_os: Optional[str] = None
+        if rec.get("os") is not None:
+            norm_os = _normalize_receipt_os(str(rec.get("os")))
+            if norm_os is None:
+                reject(rec, f"unsupported receipt os '{rec.get('os')}'")
+                continue
+            if norm_os == "Linux (local/container)":
+                err = _validate_linux_local_provenance(rec)
+                if err:
+                    reject(rec, err)
+                    continue
+
+        kind = str(rec.get("kind", "")).strip()
+        raw_pillar = rec.get("pillar")
+
+        if kind == "mobile_web":
+            if raw_pillar is not None and str(raw_pillar).strip() not in ("web_automate", "mobile_web"):
+                reject(rec, f"receipt pillar '{raw_pillar}' does not match kind '{kind}'")
+                continue
+            dev = fleet.get(slug)
+            if dev is None:
+                reject(rec, f"unknown mobile device slug '{slug}'")
+                continue
+            expected_os = "iOS" if dev.platform == "ios" else "Android"
+            if norm_os is not None and norm_os != expected_os:
+                reject(rec, f"receipt os '{norm_os}' mismatches device platform '{dev.platform}' ({expected_os})")
+                continue
+            if dev.platform == "ios":
+                if not is_supported_ios_deployment_profile(dev):
+                    reject(rec, f"iOS device '{slug}' ({dev.os_version}) is below minimum iOS {MIN_IOS_DEPLOYMENT_MAJOR}.0 target")
+                    continue
+                if rec.get("os_version") is not None:
+                    rec_ios_major = parse_ios_major_version(str(rec.get("os_version")))
+                    if rec_ios_major is None or rec_ios_major < MIN_IOS_DEPLOYMENT_MAJOR:
+                        reject(rec, f"iOS receipt os_version '{rec.get('os_version')}' is below minimum iOS {MIN_IOS_DEPLOYMENT_MAJOR}.0")
+                        continue
+            exec_err, art_hashes = _validate_receipt_execution_and_artifacts(
+                rec,
+                kind=kind,
+                dev_platform=dev.platform,
+                require_artifact_hashes=require_artifact_hashes,
+                expected_artifact_hashes=expected_artifact_hashes,
+            )
+            if exec_err:
+                reject(rec, exec_err)
+                continue
+            probe = rec.get("web_probe")
+            if not isinstance(probe, dict):
+                reject(rec, "mobile_web receipt missing `web_probe` payload")
+                continue
+            vp = probe.get("viewport") if isinstance(probe.get("viewport"), dict) else {}
+            width = _as_nonneg_int(vp.get("width")) or 0
+            height = _as_nonneg_int(vp.get("height")) or 0
+            if width == 0 or height == 0:
+                reject(rec, f"invalid 0-dimension viewport ({width}x{height})")
+                continue
+            h_ov = rec.get("horizontal_overflow")
+            if h_ov is None:
+                reject(rec, "missing required `horizontal_overflow` measurement (fail-closed)")
+                continue
+            if h_ov is not False:
+                reject(rec, "horizontal overflow detected (`scrollWidth > innerWidth`)")
+                continue
+            if "horizontalOverflow" in probe and probe.get("horizontalOverflow") is not False:
+                reject(rec, "web_probe.horizontalOverflow must be false")
+                continue
+            phi_ov = rec.get("phi_overlap_px")
+            if phi_ov is None:
+                reject(rec, "missing required `phi_overlap_px` measurement (fail-closed)")
+                continue
+            phi_int = _as_nonneg_int(phi_ov)
+            if phi_int is None or phi_int > 0:
+                reject(rec, f"Phi mascot overlapped caption/controls by {phi_ov} px")
+                continue
+            if "phiOverlapPx" in probe and _as_nonneg_int(probe.get("phiOverlapPx")) != 0:
+                reject(rec, "web_probe.phiOverlapPx must be 0")
+                continue
+            ua_err = _validate_mobile_web_ua_platform(dev.platform, probe)
+            if ua_err:
+                reject(rec, ua_err)
+                continue
+            if "probed_at_ms" in probe:
+                p_ts = _as_nonneg_int(probe.get("probed_at_ms"))
+                if p_ts is None or p_ts == 0:
+                    reject(rec, "web_probe.probed_at_ms must be > 0")
+                    continue
+            caps = probe.get("capabilities") if isinstance(probe.get("capabilities"), dict) else {}
+            wasm_ok = caps.get("webassembly") is True
+            audio_ok = caps.get("webaudio_pcm") is True
+            passkeys_ok = caps.get("webauthn_passkeys") is True
+            if not (wasm_ok and audio_ok and passkeys_ok):
+                reject(rec, f"mandatory web substrate check failed (wasm={wasm_ok}, webaudio={audio_ok}, passkeys={passkeys_ok})")
+                continue
+
+            raw_vp_class = (
+                vp.get("viewportClass")
+                if vp.get("viewportClass") is not None
+                else (
+                    vp.get("viewport_class")
+                    if vp.get("viewport_class") is not None
+                    else (
+                        probe.get("viewportClass")
+                        if probe.get("viewportClass") is not None
+                        else probe.get("viewport_class")
+                    )
+                )
+            )
+            if isinstance(raw_vp_class, str) and raw_vp_class.strip() in ("compact", "flagship", "foldable", "tablet"):
+                vp_class = raw_vp_class.strip()
+            elif width < 390:
+                vp_class = "compact"
+            elif width >= 700:
+                vp_class = "tablet"
+            else:
+                vp_class = "flagship"
+            raw_engine = (
+                probe.get("browser_engine")
+                if "browser_engine" in probe
+                else (probe.get("browserEngine") if "browserEngine" in probe else caps.get("browser_engine"))
+            )
+            browser_engine = (
+                raw_engine.strip()
+                if isinstance(raw_engine, str) and raw_engine.strip() in ("blink_chrome", "webkit_safari")
+                else "unmeasured"
+            )
+            raw_webgpu = caps.get("webgpu") if "webgpu" in caps else probe.get("webgpu")
+            # Caller receipts keep `verified_live == False`; never promote `webgpu: True` to `"available"`.
+            if raw_webgpu is False:
+                webgpu_state = "unavailable"
+            else:
+                webgpu_state = "unmeasured"
+            raw_audio = caps.get("webaudio_pcm") if "webaudio_pcm" in caps else probe.get("webaudio_pcm")
+            webaudio_pcm = raw_audio if isinstance(raw_audio, bool) else None
+            raw_speech = (
+                caps.get("speech_synthesis")
+                if "speech_synthesis" in caps
+                else (probe.get("speech_synthesis") if "speech_synthesis" in probe else probe.get("speechSynthesis"))
+            )
+            speech_synthesis = raw_speech if isinstance(raw_speech, bool) else None
+            raw_passkeys = caps.get("webauthn_passkeys") if "webauthn_passkeys" in caps else probe.get("webauthn_passkeys")
+            webauthn_passkeys = raw_passkeys if isinstance(raw_passkeys, bool) else None
+            raw_hz = (
+                probe.get("refresh_rate_hz")
+                if "refresh_rate_hz" in probe
+                else (
+                    probe.get("refreshRateHz")
+                    if "refreshRateHz" in probe
+                    else (vp.get("refresh_rate_hz") if "refresh_rate_hz" in vp else vp.get("refreshRateHz"))
+                )
+            )
+            hz_int = _as_nonneg_int(raw_hz)
+            refresh_rate_hz = hz_int if (hz_int is not None and hz_int > 0) else None
+            dev.web = WebCompanionCapabilities(
+                browser_engine=browser_engine,
+                webgpu=webgpu_state,
+                webaudio_pcm=webaudio_pcm,
+                speech_synthesis=speech_synthesis,
+                webauthn_passkeys=webauthn_passkeys,
+                viewport_logical_px=(width, height),
+                viewport_class=vp_class,
+                refresh_rate_hz=refresh_rate_hz,
+            )
+            resolved_ts = rec_ts if rec_ts is not None else probe.get("probed_at_ms")
+            if isinstance(resolved_ts, int) and not isinstance(resolved_ts, bool) and resolved_ts > 0:
+                dev.probed_at_ms = resolved_ts
+            # Record receipt provenance honestly without promoting unprobed `verified_live` (`AGENTS.md` Rule 3).
+            dev.verified_live = False
+            dev.ram_measured = False
+            dev.measurement_source = f"receipt_ingested:browserstack_web:{session_trimmed}"
+            if art_hashes:
+                verified_artifact_hashes[session_trimmed] = art_hashes
+            accepted_slugs.append(dev.slug)
+            accepted_pillars["web_automate"] = accepted_pillars.get("web_automate", 0) + 1
+            accepted_oses[expected_os] = accepted_oses.get(expected_os, 0) + 1
+
+        elif kind == "app_automate":
+            if raw_pillar is not None and str(raw_pillar).strip() != "app_automate":
+                reject(rec, f"receipt pillar '{raw_pillar}' does not match kind '{kind}'")
+                continue
+            dev = fleet.get(slug)
+            if dev is None:
+                reject(rec, f"unknown mobile device slug '{slug}'")
+                continue
+            expected_os = "iOS" if dev.platform == "ios" else "Android"
+            if norm_os is not None and norm_os != expected_os:
+                reject(rec, f"receipt os '{norm_os}' mismatches device platform '{dev.platform}' ({expected_os})")
+                continue
+            if dev.platform == "ios":
+                if not is_supported_ios_deployment_profile(dev):
+                    reject(
+                        rec,
+                        f"iOS app_automate target '{slug}' ({dev.os_version}) is below IPHONEOS_DEPLOYMENT_TARGET {MIN_IOS_DEPLOYMENT_MAJOR}.0",
+                    )
+                    continue
+                for raw_ios_ver in (rec.get("os_version"), (rec.get("peripheral_inventory") or {}).get("os_version") if isinstance(rec.get("peripheral_inventory"), dict) else None):
+                    if raw_ios_ver is not None:
+                        ios_major = parse_ios_major_version(str(raw_ios_ver))
+                        if ios_major is None or ios_major < MIN_IOS_DEPLOYMENT_MAJOR:
+                            reject(
+                                rec,
+                                f"iOS app_automate os_version '{raw_ios_ver}' is below IPHONEOS_DEPLOYMENT_TARGET {MIN_IOS_DEPLOYMENT_MAJOR}.0",
+                            )
+                            ios_major = -1
+                            break
+                else:
+                    ios_major = MIN_IOS_DEPLOYMENT_MAJOR
+                if ios_major == -1:
+                    continue
+            exec_err, art_hashes = _validate_receipt_execution_and_artifacts(
+                rec,
+                kind=kind,
+                dev_platform=dev.platform,
+                require_artifact_hashes=require_artifact_hashes,
+                expected_artifact_hashes=expected_artifact_hashes,
+            )
+            if exec_err:
+                reject(rec, exec_err)
+                continue
+            inv = rec.get("peripheral_inventory")
+            if not isinstance(inv, dict):
+                reject(rec, "app_automate receipt missing `peripheral_inventory`")
+                continue
+            if inv.get("airgap_verified") is not True:
+                reject(rec, "`airgap_verified` was not true in `peripheral_inventory`")
+                continue
+            if inv.get("verified_live") is not True:
+                reject(rec, "`verified_live` was not true in `peripheral_inventory`")
+                continue
+            if inv.get("platform") != dev.platform:
+                reject(rec, f"`peripheral_inventory.platform` {inv.get('platform')!r} does not match expected '{dev.platform}'")
+                continue
+            probed_ts = _as_nonneg_int(inv.get("probed_at_ms"))
+            if probed_ts is None or probed_ts == 0:
+                reject(rec, "`probed_at_ms` must be > 0 in `peripheral_inventory`")
+                continue
+            rows = inv.get("interfaces")
+            if not isinstance(rows, list):
+                reject(rec, "`interfaces` array missing in `peripheral_inventory`")
+                continue
+            parsed_ifaces: Dict[str, str] = {}
+            bad_iface_reason: Optional[str] = None
+            for expected in ALL_PERIPHERAL_INTERFACES:
+                found = next((r for r in rows if isinstance(r, dict) and r.get("interface") == expected), None)
+                if found is None:
+                    bad_iface_reason = f"incomplete 12-interface inventory: missing '{expected}'"
+                    break
+                avail = found.get("availability")
+                if not isinstance(avail, str):
+                    bad_iface_reason = f"missing availability on interface '{expected}'"
+                    break
+                if avail not in VALID_INTERFACE_AVAILABILITIES:
+                    bad_iface_reason = f"invalid availability '{avail}' on interface '{expected}'"
+                    break
+                parsed_ifaces[expected] = avail
+            if bad_iface_reason:
+                reject(rec, bad_iface_reason)
+                continue
+
+            usb_sup = inv.get("usb_host_supported")
+            usb_avail = parsed_ifaces.get("usb_host")
+            if isinstance(usb_sup, bool):
+                if usb_sup and usb_avail == "hardware_absent":
+                    reject(
+                        rec,
+                        "contradictory app_automate receipt: `usb_host_supported: true` conflicts with `interfaces.usb_host: hardware_absent`",
+                    )
+                    continue
+                if (not usb_sup) and usb_avail in ("available", "supported"):
+                    reject(
+                        rec,
+                        f"contradictory app_automate receipt: `usb_host_supported: false` conflicts with `interfaces.usb_host: {usb_avail}`",
+                    )
+                    continue
+
+            # Caller receipts remain `verified_live == False`: never promote caller `"available"` / `True` claims
+            # into live hardware availability assumptions (`AGENTS.md` Rule 3).
+            dev.interfaces = {
+                iface: ("unmeasured" if avail in ("available", "supported") else avail)
+                for iface, avail in parsed_ifaces.items()
+            }
+            if isinstance(inv.get("usb_host_supported"), bool) and not inv["usb_host_supported"]:
+                dev.usb_host_supported = False
+            if isinstance(inv.get("strongbox_or_secure_enclave"), bool) and not inv["strongbox_or_secure_enclave"]:
+                dev.strongbox_or_secure_enclave = False
+            if isinstance(inv.get("cameras"), dict):
+                merged_cams = dict(inv["cameras"])
+                if not dev.cameras.get("has_torch", False):
+                    merged_cams["has_torch"] = False
+                dev.cameras = merged_cams
+            # Do NOT promote `verified_live`, `ram_measured`, or overwrite `ram_mib` from caller JSON (`AGENTS.md` Rule 3).
+            dev.ram_measured = False
+            dev.probed_at_ms = probed_ts
+            dev.verified_live = False
+            dev.measurement_source = f"receipt_ingested:browserstack_app:{session_trimmed}"
+            if art_hashes:
+                verified_artifact_hashes[session_trimmed] = art_hashes
+            accepted_slugs.append(dev.slug)
+            accepted_pillars["app_automate"] = accepted_pillars.get("app_automate", 0) + 1
+            accepted_oses[expected_os] = accepted_oses.get(expected_os, 0) + 1
+
+        elif kind in ("desktop_web", "accessibility", "percy", "load_test", "test_management"):
+            if not slug.strip():
+                reject(rec, f"{kind} receipt requires non-empty `slug`")
+                continue
+            if norm_os is None:
+                reject(rec, f"{kind} receipt requires valid `os` (Windows, OS X, iOS, Android, or Linux (local/container))")
+                continue
+            exec_err, art_hashes = _validate_receipt_execution_and_artifacts(
+                rec,
+                kind=kind,
+                dev_platform=None,
+                require_artifact_hashes=False,
+                expected_artifact_hashes=expected_artifact_hashes,
+            )
+            if exec_err:
+                reject(rec, exec_err)
+                continue
+            metrics_obj = rec.get("metrics") if isinstance(rec.get("metrics"), dict) else None
+            probe_obj = rec.get("web_probe") if isinstance(rec.get("web_probe"), dict) else None
+            top_ts = _as_nonneg_int(rec_ts) if rec_ts is not None else None
+            wp_ts: Optional[int] = None
+            if probe_obj is not None and probe_obj.get("probed_at_ms") is not None:
+                wp_ts = _as_nonneg_int(probe_obj.get("probed_at_ms"))
+                if wp_ts is None or wp_ts <= 0:
+                    reject(rec, f"{kind} receipt has non-positive `web_probe.probed_at_ms`")
+                    continue
+                if top_ts is not None and top_ts > 0 and wp_ts != top_ts:
+                    reject(rec, f"{kind} receipt `web_probe.probed_at_ms` ({wp_ts}) mismatches top-level `probed_at_ms` ({top_ts})")
+                    continue
+            metrics_ts: Optional[int] = None
+            if metrics_obj is not None and metrics_obj.get("probed_at_ms") is not None:
+                metrics_ts = _as_nonneg_int(metrics_obj.get("probed_at_ms"))
+                if metrics_ts is None or metrics_ts <= 0:
+                    reject(rec, f"{kind} receipt has non-positive `metrics.probed_at_ms`")
+                    continue
+                if top_ts is not None and top_ts > 0 and metrics_ts != top_ts:
+                    reject(rec, f"{kind} receipt `metrics.probed_at_ms` ({metrics_ts}) mismatches top-level `probed_at_ms` ({top_ts})")
+                    continue
+            if wp_ts is not None and metrics_ts is not None and wp_ts != metrics_ts:
+                reject(rec, f"{kind} receipt `web_probe.probed_at_ms` ({wp_ts}) mismatches `metrics.probed_at_ms` ({metrics_ts})")
+                continue
+            ts_cand = top_ts if (top_ts is not None and top_ts > 0) else (wp_ts if wp_ts is not None else metrics_ts)
+            if not isinstance(ts_cand, int) or ts_cand <= 0:
+                reject(rec, f"{kind} receipt requires `probed_at_ms > 0`")
+                continue
+
+            pillar_name: Optional[str] = None
+            err_msg: Optional[str] = None
+            if kind == "desktop_web":
+                if raw_pillar is not None and str(raw_pillar).strip() not in ("web_automate", "desktop_web"):
+                    err_msg = f"receipt pillar '{raw_pillar}' does not match kind '{kind}'"
+                elif norm_os not in ("Windows", "OS X", "Linux (local/container)"):
+                    err_msg = f"desktop_web expects Windows, OS X, or Linux (local/container), got '{norm_os}'"
+                elif rec.get("horizontal_overflow") is not False:
+                    err_msg = "desktop_web requires `horizontal_overflow: false` (fail-closed)"
+                elif _as_nonneg_int(rec.get("phi_overlap_px")) != 0:
+                    err_msg = "desktop_web requires `phi_overlap_px: 0` (fail-closed)"
+                else:
+                    vp_source = probe_obj or metrics_obj
+                    if not isinstance(vp_source, dict):
+                        err_msg = "desktop_web receipt requires `web_probe` or `metrics`"
+                    else:
+                        vp = vp_source.get("viewport") if isinstance(vp_source.get("viewport"), dict) else {}
+                        w = _as_nonneg_int(vp.get("width")) or 0
+                        h = _as_nonneg_int(vp.get("height")) or 0
+                        if w == 0 or h == 0:
+                            err_msg = f"desktop_web invalid 0-dimension viewport ({w}x{h})"
+                        elif probe_obj is not None and "horizontalOverflow" in probe_obj and probe_obj.get("horizontalOverflow") is not False:
+                            err_msg = "web_probe.horizontalOverflow must be false"
+                        elif probe_obj is not None and "phiOverlapPx" in probe_obj and _as_nonneg_int(probe_obj.get("phiOverlapPx")) != 0:
+                            err_msg = "web_probe.phiOverlapPx must be 0"
+                        elif probe_obj is not None and "capabilities" in probe_obj:
+                            caps = probe_obj.get("capabilities")
+                            wasm_ok = isinstance(caps, dict) and caps.get("webassembly") is True
+                            audio_ok = isinstance(caps, dict) and caps.get("webaudio_pcm") is True
+                            if not (wasm_ok and audio_ok):
+                                err_msg = f"desktop_web capability check failed (wasm={wasm_ok}, webaudio={audio_ok})"
+                    if err_msg is None:
+                        pillar_name = "web_automate"
+
+            elif kind == "accessibility":
+                if raw_pillar is not None and str(raw_pillar).strip() != "accessibility":
+                    err_msg = f"receipt pillar '{raw_pillar}' does not match kind '{kind}'"
+                elif metrics_obj is None:
+                    err_msg = "accessibility receipt missing `metrics`"
+                elif metrics_obj.get("wcag_passed") is False:
+                    err_msg = "accessibility `wcag_passed` was false"
+                else:
+                    crit = _as_nonneg_int(_first_non_none(metrics_obj, "critical_issues", "critical"))
+                    ser = _as_nonneg_int(_first_non_none(metrics_obj, "serious_issues", "serious"))
+                    if crit is None:
+                        err_msg = "accessibility `metrics` missing `critical_issues`"
+                    elif ser is None:
+                        err_msg = "accessibility `metrics` missing `serious_issues`"
+                    elif crit > 0 or ser > 0:
+                        err_msg = f"accessibility scan failed (critical={crit}, serious={ser})"
+                    else:
+                        pillar_name = "accessibility"
+
+            elif kind == "percy":
+                if raw_pillar is not None and str(raw_pillar).strip() != "percy":
+                    err_msg = f"receipt pillar '{raw_pillar}' does not match kind '{kind}'"
+                elif metrics_obj is None:
+                    err_msg = "percy receipt missing `metrics`"
+                else:
+                    snaps = _as_nonneg_int(_first_non_none(metrics_obj, "snapshots_count", "snapshots")) or 0
+                    diffs = _as_nonneg_int(_first_non_none(metrics_obj, "diff_count", "unapproved_diffs"))
+                    if snaps == 0:
+                        err_msg = "percy receipt requires `snapshots_count > 0`"
+                    elif diffs is None:
+                        err_msg = "percy `metrics` missing `diff_count`"
+                    elif diffs > 0 or metrics_obj.get("approved") is False:
+                        err_msg = f"percy visual diff check failed (diff_count={diffs})"
+                    else:
+                        pillar_name = "percy"
+
+            elif kind == "load_test":
+                if raw_pillar is not None and str(raw_pillar).strip() != "load_test":
+                    err_msg = f"receipt pillar '{raw_pillar}' does not match kind '{kind}'"
+                elif metrics_obj is None:
+                    err_msg = "load_test receipt missing `metrics`"
+                else:
+                    reqs = _as_nonneg_int(_first_non_none(metrics_obj, "requests_total", "requests")) or 0
+                    err_rate = _first_non_none(metrics_obj, "error_rate_pct", "error_rate")
+                    p95 = metrics_obj.get("p95_latency_ms")
+                    if reqs == 0:
+                        err_msg = "load_test receipt requires `requests_total > 0`"
+                    elif isinstance(err_rate, bool) or not isinstance(err_rate, (int, float)) or not math.isfinite(float(err_rate)):
+                        err_msg = "load_test `metrics` missing `error_rate_pct`"
+                    elif not (0.0 <= float(err_rate) <= 5.0):
+                        err_msg = f"load_test error_rate_pct {err_rate} exceeds 5.0% ceiling"
+                    elif isinstance(p95, bool) or not isinstance(p95, (int, float)) or not math.isfinite(float(p95)) or float(p95) <= 0.0:
+                        err_msg = "load_test receipt requires `p95_latency_ms > 0`"
+                    else:
+                        pillar_name = "load_test"
+
+            elif kind == "test_management":
+                if raw_pillar is not None and str(raw_pillar).strip() != "test_management":
+                    err_msg = f"receipt pillar '{raw_pillar}' does not match kind '{kind}'"
+                elif metrics_obj is None:
+                    err_msg = "test_management receipt missing `metrics`"
+                else:
+                    run_id = str(metrics_obj.get("test_run_id") or "").strip()
+                    has_case = (
+                        (isinstance(metrics_obj.get("test_case_id"), str) and bool(metrics_obj["test_case_id"].strip()))
+                        or (isinstance(metrics_obj.get("test_case_ids"), list) and len(metrics_obj["test_case_ids"]) > 0)
+                        or ((_as_nonneg_int(metrics_obj.get("total_cases")) or 0) > 0)
+                    )
+                    failed_present = "failed_cases" in metrics_obj
+                    failed_cases = _as_nonneg_int(metrics_obj.get("failed_cases")) if failed_present else 0
+                    if not run_id:
+                        err_msg = "test_management receipt requires non-empty `test_run_id`"
+                    elif not has_case:
+                        err_msg = "test_management receipt requires test_case_id / test_case_ids / total_cases > 0"
+                    elif failed_present and failed_cases is None:
+                        err_msg = "test_management receipt `failed_cases` must be a non-negative integer"
+                    elif failed_cases is not None and failed_cases > 0:
+                        err_msg = "test_management receipt reports `failed_cases > 0`"
+                    else:
+                        pillar_name = "test_management"
+
+            if err_msg is not None or pillar_name is None:
+                reject(rec, err_msg or "validation failed")
+                continue
+            if art_hashes:
+                verified_artifact_hashes[session_trimmed] = art_hashes
+            accepted_slugs.append(slug)
+            accepted_pillars[pillar_name] = accepted_pillars.get(pillar_name, 0) + 1
+            accepted_oses[norm_os] = accepted_oses.get(norm_os, 0) + 1
+
+        else:
+            reject(
+                rec,
+                f"unsupported receipt kind '{kind}' (expected 'mobile_web', 'app_automate', 'desktop_web', 'accessibility', 'percy', 'load_test', or 'test_management')",
+            )
+
+    return {
+        "accepted_count": len(accepted_slugs),
+        "rejected_count": len(rejections),
+        "accepted_slugs": accepted_slugs,
+        "rejections": rejections,
+        "accepted_pillars": accepted_pillars,
+        "accepted_oses": accepted_oses,
+        "verified_artifact_hashes": verified_artifact_hashes,
+    }
+
+
+def _is_valid_hex(s: Any) -> Optional[int]:
+    if not isinstance(s, str) or len(s) % 2 != 0:
+        return None
+    if not all(ch in "0123456789abcdefABCDEF" for ch in s):
+        return None
+    return len(s) // 2
+
+
+def audit_mobile_app_spec(
+    spec: Dict[str, Any],
+    selected: Sequence[MobileDeviceProfile],
+) -> Dict[str, Any]:
+    """Audit a `MobileAppAuditSpec` dict across `selected` devices (1:1 parity with Rust)."""
+    global_errors: List[str] = []
+    app_id = str(spec.get("app_id", ""))
+    if not app_id.strip():
+        global_errors.append("`app_id` must not be empty")
+
+    for rt in spec.get("router_tools", []) or []:
+        if rt not in FUNCTIONGEMMA_ROUTER_TOOLS:
+            global_errors.append(f"unknown FunctionGemma router tool '{rt}'")
+
+    ui_nodes = spec.get("ui_nodes", []) or []
+    for node in ui_nodes:
+        kind = str(node.get("kind", ""))
+        if kind not in DECLARATIVE_UI_WIDGETS:
+            global_errors.append(f"unsupported declarative UiNode widget '{kind}'")
+        if node.get("respects_phi_safe_area") is False:
+            global_errors.append(
+                f"UiNode '{kind}' sets `respects_phi_safe_area: false` (violates Phi Orb `overlap == 0` invariant)"
+            )
+
+    for act in spec.get("swl_actions", []) or []:
+        if act not in DECLARATIVE_SWL_ACTIONS:
+            global_errors.append(f"unsupported declarative SwlAction '{act}'")
+
+    for sf in spec.get("solana_features", []) or []:
+        if sf not in VALID_SOLANA_FEATURES:
+            global_errors.append(f"unknown Solana Mobile feature '{sf}'")
+
+    fallbacks = list(spec.get("fallbacks", []) or [])
+    for fb in fallbacks:
+        if fb not in VALID_FALLBACKS:
+            global_errors.append(f"unknown fallback identifier '{fb}'")
+
+    model_tier = spec.get("model_tier")
+    if model_tier is not None and model_tier not in VALID_MODEL_TIERS:
+        global_errors.append(f"unknown mobile model tier '{model_tier}'")
+
+    grants = list(spec.get("grants", []) or [])
+    for g in grants:
+        iface = g.get("interface", "")
+        if iface not in ALL_PERIPHERAL_INTERFACES:
+            global_errors.append(f"grant references unknown PeripheralInterface '{iface}'")
+
+    app_in_foreground = spec.get("app_in_foreground", True)
+    required_interfaces: List[str] = []
+    needs_barometer = False
+    needs_torch = False
+    cmd_spec_by_name = {s["cmd"]: s for s in PERIPHERAL_COMMANDS_SPEC}
+
+    for idx, cmd_val in enumerate(spec.get("peripheral_commands", []) or []):
+        if not isinstance(cmd_val, dict) or not isinstance(cmd_val.get("cmd"), str):
+            global_errors.append(f"peripheral_commands[{idx}] missing string tag `cmd`")
+            continue
+        cmd_name = cmd_val["cmd"]
+        cmd_spec = cmd_spec_by_name.get(cmd_name)
+        if cmd_spec is None:
+            global_errors.append(f"peripheral_commands[{idx}] unknown command '{cmd_name}'")
+            continue
+        iface = cmd_spec["interface"]
+        if iface not in required_interfaces:
+            required_interfaces.append(iface)
+
+        if not app_in_foreground and iface in FOREGROUND_ONLY_INTERFACES:
+            global_errors.append(
+                f"command '{cmd_name}' (`{iface}`) is foreground-only and blocked when `app_in_foreground` is false"
+            )
+
+        matching_grant = next((g for g in grants if g.get("interface") == iface), None)
+        if iface in SENSITIVE_INTERFACES:
+            if matching_grant is None:
+                global_errors.append(
+                    f"command '{cmd_name}' missing explicit `PeripheralGrant` for sensitive interface `{iface}`"
+                )
+            elif matching_grant.get("user_confirmed") is not True:
+                global_errors.append(
+                    f"command '{cmd_name}' requires `user_confirmed: true` on sensitive interface `{iface}`"
+                )
+
+        if cmd_name == "trigger_haptic":
+            pat = cmd_val.get("pattern")
+            if not isinstance(pat, str):
+                global_errors.append("trigger_haptic missing `pattern`")
+            elif pat not in VALID_HAPTIC_PATTERNS:
+                global_errors.append(f"trigger_haptic invalid pattern '{pat}'")
+            intensity = cmd_val.get("intensity")
+            if isinstance(intensity, (int, float)) and not isinstance(intensity, bool):
+                if not (0.0 <= float(intensity) <= 1.0):
+                    global_errors.append(f"trigger_haptic `intensity` {intensity} out of range 0.0..=1.0")
+            dur = cmd_val.get("duration_ms")
+            if isinstance(dur, int) and not isinstance(dur, bool):
+                if not (1 <= dur <= 5000):
+                    global_errors.append(f"trigger_haptic `duration_ms` {dur} out of range 1..=5000")
+        elif cmd_name == "read_imu":
+            if cmd_val.get("include_barometer") is True:
+                needs_barometer = True
+        elif cmd_name == "ble_scan":
+            timeout_ms = cmd_val.get("timeout_ms", 0)
+            if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or not (100 <= timeout_ms <= 15000):
+                global_errors.append(f"ble_scan `timeout_ms` {timeout_ms} out of bounds 100..=15000")
+            uuids = [u for u in (cmd_val.get("service_uuids") or []) if isinstance(u, str)]
+            if not uuids:
+                global_errors.append("ble_scan requires non-empty `service_uuids` filter (unbounded scans prohibited)")
+            elif matching_grant is not None:
+                allowed = [a.lower() for a in (matching_grant.get("allowed_ble_services") or []) if isinstance(a, str)]
+                for u in uuids:
+                    if u.lower() not in allowed:
+                        global_errors.append(f"ble_scan service UUID '{u}' is not allowlisted in `allowed_ble_services`")
+        elif cmd_name == "ble_write_characteristic":
+            if _is_valid_hex(cmd_val.get("payload_hex")) is None:
+                global_errors.append("ble_write_characteristic requires valid even-length hex `payload_hex`")
+        elif cmd_name == "usb_transfer":
+            nbytes = _is_valid_hex(cmd_val.get("payload_hex"))
+            if nbytes is None:
+                global_errors.append("usb_transfer requires valid even-length hex `payload_hex`")
+            elif nbytes > 4096:
+                global_errors.append(f"usb_transfer payload ({nbytes} bytes) exceeds 4096-byte zero-trust cap")
+            if matching_grant is not None and not (matching_grant.get("allowed_usb_vids") or []):
+                global_errors.append("usb_transfer requires non-empty `allowed_usb_vids` on `usb_host` grant")
+        elif cmd_name == "nfc_write_ndef":
+            recs = cmd_val.get("records")
+            if not isinstance(recs, list):
+                global_errors.append("nfc_write_ndef requires `records` array")
+            elif not recs:
+                global_errors.append("nfc_write_ndef `records` must not be empty")
+            else:
+                total_bytes = 0
+                for r in recs:
+                    rk = r.get("kind", "") if isinstance(r, dict) else ""
+                    if rk not in VALID_NDEF_RECORD_KINDS:
+                        global_errors.append(f"nfc_write_ndef invalid record kind '{rk}'")
+                    if isinstance(r, dict):
+                        for fld in ("text", "uri", "data_hex"):
+                            val = r.get(fld)
+                            if isinstance(val, str):
+                                total_bytes += len(val.encode("utf-8"))
+                if total_bytes > 65536:
+                    global_errors.append(f"nfc_write_ndef payload ({total_bytes} bytes) exceeds 65536-byte NDEF cap")
+        elif cmd_name == "camera_local_capture":
+            mode = cmd_val.get("mode", "")
+            if mode not in VALID_CAMERA_MODES:
+                global_errors.append(f"camera_local_capture invalid `mode` '{mode}'")
+        elif cmd_name == "camera_torch":
+            needs_torch = True
+        elif cmd_name == "biometric_challenge":
+            reason = cmd_val.get("reason")
+            if not isinstance(reason, str) or not reason.strip():
+                global_errors.append("biometric_challenge requires non-empty `reason`")
+        elif cmd_name == "read_local_gnss":
+            acc = cmd_val.get("accuracy", "")
+            if acc not in VALID_GNSS_ACCURACIES:
+                global_errors.append(f"read_local_gnss invalid `accuracy` '{acc}'")
+
+    has_fb = lambda name: name in fallbacks
+    device_verdicts: List[Dict[str, Any]] = []
+    for dev in selected:
+        active_services: List[str] = []
+        active_fallbacks: List[str] = []
+        blockers: List[str] = []
+
+        for iface in required_interfaces:
+            avail = dev.interface_availability(iface)
+            if iface == "system_telemetry":
+                effective = avail if dev.verified_live else "unmeasured"
+                if effective == "hardware_absent":
+                    blockers.append(f"interface `{iface}` is `hardware_absent` on {dev.slug}")
+                else:
+                    active_services.append(f"{iface}:{effective}")
+                continue
+
+            live_measured_ok = dev.verified_live and avail in ("available", "supported", "permission_required")
+            if live_measured_ok:
+                active_services.append(f"{iface}:{avail}")
+            elif iface == "usb_host" and (has_fb("ble_gatt") or has_fb("nfc_ndef")):
+                fb = "ble_gatt" if has_fb("ble_gatt") else "nfc_ndef"
+                active_fallbacks.append(f"usb_host->{fb}")
+            elif iface == "environment_sensors" and has_fb("barometer_optional"):
+                active_fallbacks.append("environment_sensors->barometer_optional")
+            elif iface == "biometric_hsm" and (has_fb("webauthn_passkeys") or has_fb("qr_barcode")):
+                fb = "webauthn_passkeys" if has_fb("webauthn_passkeys") else "qr_barcode"
+                active_fallbacks.append(f"biometric_hsm->{fb}")
+            else:
+                state_label = "unverified_unprobed" if (not dev.verified_live and avail != "hardware_absent") else avail
+                blockers.append(
+                    f"interface `{iface}` is `{state_label}` on {dev.slug} (verified_live={dev.verified_live}) and no fallback is declared"
+                )
+
+        baro_live_ok = dev.verified_live and dev.interface_availability("environment_sensors") in (
+            "available",
+            "supported",
+            "permission_required",
+        )
+        if needs_barometer and not baro_live_ok:
+            if has_fb("barometer_optional"):
+                active_fallbacks.append("barometer->barometer_optional")
+            else:
+                blockers.append(
+                    f"`read_imu(include_barometer=true)` requested, but barometer is `{dev.interface_availability('environment_sensors')}` on {dev.slug} (verified_live={dev.verified_live}); declare `barometer_optional` fallback"
+                )
+
+        torch_live_ok = (
+            dev.verified_live
+            and bool(dev.cameras.get("has_torch", False))
+            and dev.interface_availability("camera_optical") in ("available", "supported", "permission_required")
+        )
+        if needs_torch and not torch_live_ok:
+            if has_fb("torch_optional"):
+                active_fallbacks.append("camera_torch->torch_optional")
+            else:
+                blockers.append(
+                    f"`camera_torch` requested, but `cameras.has_torch` is {bool(dev.cameras.get('has_torch', False))} on {dev.slug} (verified_live={dev.verified_live}); declare `torch_optional` fallback"
+                )
+
+        for sf in spec.get("solana_features", []) or []:
+            if sf == "seed_vault_tee":
+                if dev.verified_live and dev.solana.seed_vault_tee == "available":
+                    active_services.append("solana:seed_vault_tee")
+                elif has_fb("biometric_challenge") or has_fb("webauthn_passkeys") or has_fb("qr_barcode"):
+                    active_fallbacks.append("seed_vault_tee->biometric_or_passkey")
+                else:
+                    blockers.append(
+                        f"`seed_vault_tee` is `{dev.solana.seed_vault_tee}` (verified_live={dev.verified_live}) on {dev.slug}; declare `biometric_challenge`, `webauthn_passkeys`, or `qr_barcode` fallback"
+                    )
+            elif sf == "mobile_wallet_adapter_2":
+                if dev.verified_live and dev.solana.mobile_wallet_adapter_2 == "available":
+                    active_services.append("solana:mobile_wallet_adapter_2")
+                elif has_fb("webauthn_passkeys") or has_fb("qr_barcode") or has_fb("biometric_challenge"):
+                    active_fallbacks.append(f"mwa2({dev.solana.mobile_wallet_adapter_2})->passkey_or_qr")
+                else:
+                    blockers.append(
+                        f"`mobile_wallet_adapter_2` is `{dev.solana.mobile_wallet_adapter_2}` (verified_live={dev.verified_live}) on {dev.slug}; declare `webauthn_passkeys`, `qr_barcode`, or `biometric_challenge` fallback"
+                    )
+            elif sf == "seeker_genesis_token":
+                if dev.verified_live and dev.solana.seeker_genesis_token == "available":
+                    active_services.append("solana:seeker_genesis_token")
+                elif has_fb("soft_perk_gate"):
+                    active_fallbacks.append("seeker_genesis_token->soft_perk_gate")
+                else:
+                    blockers.append(
+                        f"`seeker_genesis_token` is `{dev.solana.seeker_genesis_token}` (verified_live={dev.verified_live}) on {dev.slug}; declare `soft_perk_gate` so unverified/non-Seeker phones are not hard-blocked"
+                    )
+            elif sf == "solana_dapp_store":
+                if dev.verified_live and dev.solana.solana_dapp_store is True:
+                    active_services.append("solana:dapp_store")
+                elif has_fb("soft_perk_gate"):
+                    active_fallbacks.append("solana_dapp_store->soft_perk_gate")
+                else:
+                    blockers.append(
+                        f"`solana_dapp_store` is unverified or absent on {dev.slug} (verified_live={dev.verified_live}); declare `soft_perk_gate`"
+                    )
+
+        w_px, h_px = dev.web.viewport_logical_px
+        needs_compact_wrap = w_px < 390 or dev.web.viewport_class in ("compact", "foldable")
+        if needs_compact_wrap:
+            for node in ui_nodes:
+                if node.get("kind") == "HStack" and (node.get("children_count") or 0) >= 3 and not node.get("wrap_on_compact", False):
+                    blockers.append(
+                        f"`HStack` with {node.get('children_count')} children lacks `wrap_on_compact: true` for {dev.slug} (`{dev.web.viewport_class}` viewport {w_px}x{h_px})"
+                    )
+
+        if model_tier is not None:
+            ram_measured_live = dev.verified_live and dev.ram_measured
+            if model_tier in ("tier1_router_only", "paired_lan_offload"):
+                active_services.append(f"model_tier:{model_tier}")
+            elif model_tier == "tier2_builder_1gb":
+                if ram_measured_live and dev.ram_mib >= 5500:
+                    active_services.append("model_tier:tier2_builder_1gb")
+                elif has_fb("paired_lan_offload"):
+                    active_fallbacks.append("tier2_builder_1gb->paired_lan_offload")
+                else:
+                    blockers.append(
+                        f"`tier2_builder_1gb` requires live-measured >= 5500 MiB RAM (device {dev.slug} has {dev.ram_mib} MiB, verified_live={dev.verified_live}, measured={ram_measured_live}); declare `paired_lan_offload` fallback"
+                    )
+            elif model_tier == "tier2_builder_slq":
+                if ram_measured_live and dev.ram_mib >= 11000:
+                    active_services.append("model_tier:tier2_builder_slq")
+                elif has_fb("paired_lan_offload"):
+                    active_fallbacks.append("tier2_builder_slq->paired_lan_offload")
+                else:
+                    blockers.append(
+                        f"`tier2_builder_slq` requires live-measured >= 11000 MiB RAM (device {dev.slug} has {dev.ram_mib} MiB, verified_live={dev.verified_live}, measured={ram_measured_live}); declare `paired_lan_offload` fallback"
+                    )
+
+        if blockers or global_errors:
+            status = "blocked"
+        elif active_fallbacks:
+            status = "compatible_via_fallback"
+        elif dev.verified_live:
+            status = "supported_native"
+        else:
+            status = "unverified_reference"
+
+        device_verdicts.append(
+            {
+                "slug": dev.slug,
+                "display_name": dev.display_name,
+                "platform": dev.platform,
+                "verified_live": dev.verified_live,
+                "measurement_source": dev.measurement_source,
+                "status": status,
+                "active_services": active_services,
+                "active_fallbacks": active_fallbacks,
+                "blockers": blockers,
+            }
+        )
+
+    supported_native_count = sum(1 for v in device_verdicts if v["status"] == "supported_native")
+    compatible_via_fallback_count = sum(1 for v in device_verdicts if v["status"] == "compatible_via_fallback")
+    blocked_device_count = sum(1 for v in device_verdicts if v["status"] == "blocked")
+    verified_live_device_count = sum(1 for v in device_verdicts if v["verified_live"])
+    unprobed_device_count = len(device_verdicts) - verified_live_device_count
+
+    return {
+        "app_id": app_id,
+        "overall_ok": (len(global_errors) == 0 and blocked_device_count == 0),
+        "global_errors": global_errors,
+        "device_count": len(device_verdicts),
+        "supported_native_count": supported_native_count,
+        "compatible_via_fallback_count": compatible_via_fallback_count,
+        "blocked_device_count": blocked_device_count,
+        "verified_live_device_count": verified_live_device_count,
+        "unprobed_device_count": unprobed_device_count,
+        "device_verdicts": device_verdicts,
+    }
+
+
+def build_native_alignment_bundle(
+    engine_port: int = 8787,
+    phi_port: int = 7777,
+    model_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build zero-slack native inference + stdio MCP alignment bundle (1:1 parity with Rust)."""
+    if not (1 <= engine_port <= 65535) or not (1 <= phi_port <= 65535):
+        raise ValueError("engine_port and phi_port must be non-zero (1..=65535)")
+    selfware_exe = "selfware"
+    model_display = model_path if model_path else "<PATH_TO_COHORT_MODEL.gguf>"
+    endpoint_v1 = f"http://127.0.0.1:{engine_port}/v1"
+
+    selfware_toml_snippet = (
+        "# Zero-slack native local inference profile (shared KV prefix cache)\n"
+        f'endpoint = "{endpoint_v1}"\n'
+        'model = "local-native"\n'
+        "max_tokens = 4096\n"
+        "temperature = 0.2\n\n"
+        "[agent]\n"
+        "streaming = true\n"
+        "native_function_calling = true\n"
+    )
+    mcp_client_config = {
+        "mcpServers": {
+            "selfware": {
+                "command": selfware_exe,
+                "args": ["mcp-server"],
+                "description": "Zero-middleware stdio JSON-RPC bridge exposing mobile_capability_matrix, mobile_app_compat_audit, and prompts/get(mobile_substrate_capabilities)",
+            }
+        }
+    }
+    return {
+        "ok": True,
+        "architecture": "zero_middleware_native_rust_stack",
+        "engine_endpoint": endpoint_v1,
+        "phi_companion_url": f"http://127.0.0.1:{phi_port}/phi/",
+        "commands": {
+            "1_host_native_gguf_server": f'{selfware_exe} engine serve "{model_display}" --host 127.0.0.1 --port {engine_port} --device metal --kv q8_0 --prefix-cache',
+            "2_cli_mobile_profile_run": f'{selfware_exe} --profile mobile -p "<MOBILE_TASK>"',
+            "3_seeker_usb_reverse_tunnel": f"{selfware_exe} mobile tunnel --engine-port {engine_port} --phi-port {phi_port}",
+            "4_seeker_on_device_pair_call": f'pair_lan_node("{endpoint_v1}")',
+        },
+        "neon_and_peer_mcp_config": mcp_client_config,
+        "selfware_toml_snippet": selfware_toml_snippet,
     }
 
 
@@ -1443,7 +3136,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_prompt = sub.add_parser("prompt", help="Render token-measured mobile tool & service system prompt")
     p_prompt.add_argument("--device", action="append", dest="devices", help="Include specific device slug(s)")
     p_prompt.add_argument("--max-tokens", type=int, default=None, help="Hard token budget ceiling (fails closed if exceeded)")
+    p_prompt.add_argument("--include-live-adb", action="store_true", help="Merge live read-only `adb` telemetry from an attached Android / Solana Seeker")
+    p_prompt.add_argument("--serial", default=None, help="Optional ADB device serial when --include-live-adb is set")
     p_prompt.add_argument("--json", action="store_true", help="Emit JSON metadata envelope instead of raw markdown")
+
+    p_check = sub.add_parser("check-app", help="Audit a MobileAppAuditSpec JSON file (`-` for stdin) across devices")
+    p_check.add_argument("spec_path", help="Path to MobileAppAuditSpec JSON file, or `-` for stdin")
+    p_check.add_argument("--device", action="append", dest="devices", help="Filter by device slug (repeatable)")
+    p_check.add_argument("--json", action="store_true", help="Output machine-readable MobileAppCompatReport JSON")
+
+    p_ingest = sub.add_parser("ingest-browserstack", help="Validate BrowserStack session receipts JSON array (`-` for stdin)")
+    p_ingest.add_argument("receipts_path", help="Path to JSON array of BrowserStackSessionReceipt objects, or `-` for stdin")
+    p_ingest.add_argument(
+        "--require-artifact-sha256",
+        action="store_true",
+        help="Require measured 64-hex SHA-256 digests (`artifacts` / `artifact_sha256`) on every app_automate receipt",
+    )
+    p_ingest.add_argument(
+        "--expected-artifact-sha256",
+        action="append",
+        dest="expected_artifact_sha256",
+        default=[],
+        metavar="KEY=SHA256",
+        help="Pin expected 64-hex SHA-256 for artifact key (e.g. apk=<sha>, android_test_apk=<sha>, ipa=<sha>, xcframework=<sha>)",
+    )
+    p_ingest.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
+    p_hash = sub.add_parser("hash-artifact", help="Measure fail-closed SHA-256 digest of an APK, IPA, or XCFramework directory")
+    p_hash.add_argument("artifact_path", help="Path to regular artifact file or directory bundle")
+
+    p_align = sub.add_parser("align", help="Emit zero-slack native inference & stdio MCP config snippets")
+    p_align.add_argument("--engine-port", type=int, default=8787)
+    p_align.add_argument("--phi-port", type=int, default=7777)
+    p_align.add_argument("--model-path", default=None)
+    p_align.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
     args = parser.parse_args(argv)
     fleet = default_mobile_fleet()
@@ -1481,6 +3207,48 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.subcommand == "prompt":
+        if args.include_live_adb:
+            live = probe_android_device_via_adb(serial=args.serial)
+            prof_dict = live.get("profile")
+            if not live.get("ok") or not isinstance(prof_dict, dict):
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "error": f"--include-live-adb requested, but ADB probe failed ({live.get('measurement_source', 'unknown')}): {live.get('error', 'no authorized device')}",
+                        }
+                    ),
+                    file=sys.stderr,
+                )
+                return 1
+            live_prof = MobileDeviceProfile(
+                slug=prof_dict["slug"],
+                display_name=prof_dict["display_name"],
+                platform=prof_dict["platform"],
+                os_version=prof_dict["os_version"],
+                browserstack_device_name=prof_dict.get("browserstack_device_name"),
+                browserstack_os_version=prof_dict.get("browserstack_os_version"),
+                soc=prof_dict["soc"],
+                cpu_simd=list(prof_dict["cpu_simd"]),
+                gpu_backend=prof_dict["gpu_backend"],
+                ram_mib=prof_dict["ram_mib"],
+                recommended_model_tier=prof_dict["recommended_model_tier"],
+                biometric_modality=prof_dict["biometric_modality"],
+                strongbox_or_secure_enclave=bool(prof_dict["strongbox_or_secure_enclave"]),
+                usb_host_supported=bool(prof_dict["usb_host_supported"]),
+                cameras=dict(prof_dict["cameras"]),
+                interfaces=dict(prof_dict["interfaces"]),
+                solana=SolanaMobileCapabilities(**prof_dict["solana"]),
+                web=WebCompanionCapabilities(**prof_dict["web"]),
+                verified_live=bool(prof_dict.get("verified_live", True)),
+                measurement_source=str(prof_dict.get("measurement_source", "adb_live_probe")),
+                probed_at_ms=prof_dict.get("probed_at_ms"),
+                ram_measured=bool(prof_dict.get("ram_measured", False)),
+                airgap_verified=bool(prof_dict.get("airgap_verified", False)),
+                hardware_biometric_enrolled=bool(prof_dict.get("hardware_biometric_enrolled", False)),
+                notes=list(prof_dict.get("notes") or []),
+            )
+            fleet[live_prof.slug] = live_prof
         try:
             rendered = render_mobile_agent_prompt(
                 fleet=fleet,
@@ -1497,6 +3265,116 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps({"ok": True, **rendered}, indent=2))
         else:
             sys.stdout.write(rendered["prompt"])
+        return 0
+
+    if args.subcommand == "check-app":
+        try:
+            raw = _read_cli_json_input(args.spec_path)
+            spec = json.loads(raw)
+        except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+            print(json.dumps({"ok": False, "error": f"invalid MobileAppAuditSpec JSON: {exc}"}), file=sys.stderr)
+            return 2
+        if not isinstance(spec, dict):
+            print(json.dumps({"ok": False, "error": "MobileAppAuditSpec must be a JSON object"}), file=sys.stderr)
+            return 2
+        if args.devices:
+            selected: List[MobileDeviceProfile] = []
+            for s in args.devices:
+                if s not in fleet:
+                    print(json.dumps({"ok": False, "error": f"unknown mobile device slug '{s}'"}), file=sys.stderr)
+                    return 2
+                selected.append(fleet[s])
+        else:
+            selected = list(fleet.values())
+        report = audit_mobile_app_spec(spec, selected)
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(
+                f"Mobile App Compatibility Audit for '{report['app_id']}' — overall_ok={report['overall_ok']} "
+                f"(native={report['supported_native_count']}, fallback={report['compatible_via_fallback_count']}, blocked={report['blocked_device_count']})"
+            )
+            for ge in report["global_errors"]:
+                print(f"  [GLOBAL BLOCK] {ge}", file=sys.stderr)
+            for v in report["device_verdicts"]:
+                print(
+                    f"  - {v['slug']:<24} [{v['status']:<23}] services={len(v['active_services'])} fallbacks={len(v['active_fallbacks'])} blockers={len(v['blockers'])}"
+                )
+        return 0 if report["overall_ok"] else 1
+
+    if args.subcommand == "ingest-browserstack":
+        try:
+            raw = _read_cli_json_input(args.receipts_path)
+            receipts = json.loads(raw)
+        except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+            print(json.dumps({"ok": False, "error": f"invalid BrowserStackSessionReceipt JSON array: {exc}"}), file=sys.stderr)
+            return 2
+        if not isinstance(receipts, list):
+            print(json.dumps({"ok": False, "error": "receipts payload must be a JSON array"}), file=sys.stderr)
+            return 2
+        expected_hashes: Dict[str, str] = {}
+        for item in args.expected_artifact_sha256 or []:
+            if "=" not in item:
+                print(json.dumps({"ok": False, "error": f"expected KEY=SHA256 in --expected-artifact-sha256, got '{item}'"}), file=sys.stderr)
+                return 2
+            k, v = item.split("=", 1)
+            k_clean = k.strip()
+            v_norm = _is_valid_sha256_digest(v)
+            if not k_clean or v_norm is None:
+                print(json.dumps({"ok": False, "error": f"invalid KEY=SHA256 pair '{item}'"}), file=sys.stderr)
+                return 2
+            expected_hashes[k_clean] = v_norm
+        ingestion = ingest_browserstack_receipts(
+            fleet,
+            receipts,
+            require_artifact_hashes=bool(args.require_artifact_sha256),
+            expected_artifact_hashes=expected_hashes or None,
+        )
+        devices_map = {
+            slug: fleet[slug].to_peripheral_inventory_json()
+            for slug in ingestion["accepted_slugs"]
+            if slug in fleet
+        }
+        out = {
+            "ok": ingestion["rejected_count"] == 0 and ingestion["accepted_count"] > 0,
+            "ingestion": ingestion,
+            "verified_devices": devices_map,
+        }
+        if args.json:
+            print(json.dumps(out, indent=2))
+        else:
+            print(f"BrowserStack receipt ingestion: accepted={ingestion['accepted_count']}, rejected={ingestion['rejected_count']}")
+            for r in ingestion["rejections"]:
+                print(f"  [REJECTED] {r['slug']} (session '{r['session_id']}'): {r['reason']}", file=sys.stderr)
+        return 0 if (ingestion["rejected_count"] == 0 and ingestion["accepted_count"] > 0) else 1
+
+    if args.subcommand == "hash-artifact":
+        try:
+            info = compute_artifact_sha256(args.artifact_path)
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+            return 1
+        print(json.dumps({"ok": True, **info}, indent=2))
+        return 0
+
+    if args.subcommand == "align":
+        try:
+            bundle = build_native_alignment_bundle(
+                engine_port=args.engine_port,
+                phi_port=args.phi_port,
+                model_path=args.model_path,
+            )
+        except ValueError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(bundle, indent=2))
+        else:
+            print("# Zero-Slack Native Alignment (Selfware CLI + Neon + Solana Seeker)\n")
+            print(f"1. Host Native Engine:\n   {bundle['commands']['1_host_native_gguf_server']}\n")
+            print(f"2. CLI Mobile Profile Run:\n   {bundle['commands']['2_cli_mobile_profile_run']}\n")
+            print(f"3. Solana Seeker Tunnel:\n   {bundle['commands']['3_seeker_usb_reverse_tunnel']}\n")
+            print(f"4. Pair Call:\n   {bundle['commands']['4_seeker_on_device_pair_call']}\n")
         return 0
 
     return 2

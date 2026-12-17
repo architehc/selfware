@@ -10,17 +10,19 @@
 //!   flow through a bounded [`std::sync::mpsc::sync_channel`] queue
 //!   ([`NATIVE_QUEUE_CAPACITY`] = 16); saturation returns HTTP `503` with a
 //!   structured OpenAI error payload rather than growing memory unboundedly.
-//! - Low-RAM hygiene & optional multi-turn KV prefix reuse:
-//!   - By default ([`NativeServerConfig::default`]), [`NativeCausalModel::reset_kv`]
-//!     runs after every completed, errored, or cancelled request so KV
-//!     allocations do not leak across thousands of requests.
-//!   - When [`NativeServerConfig::prefix_cache`] is enabled on a model where
-//!     [`NativeCausalModel::supports_prefix_cache`] is `true`, shared prompt
-//!     prefixes are reused across turns via
-//!     [`NativeCausalModel::generate_streaming_with_prefix_reuse`], errors and
-//!     client disconnects still always invoke [`NativeCausalModel::reset_kv`],
-//!     and automatic idle eviction reclaims KV memory after
-//!     [`NativeServerConfig::prefix_cache_idle_timeout`].
+//! - Low-RAM hygiene & multi-turn KV prefix reuse:
+//!   - By default ([`NativeServerConfig::default`]),
+//!     [`NativeServerConfig::prefix_cache`] is `true` on models where
+//!     [`NativeCausalModel::supports_prefix_cache`] is `true`, so shared
+//!     prompt prefixes are reused across turns via
+//!     [`NativeCausalModel::generate_streaming_with_prefix_reuse`] and
+//!     [`NativeCausalModel::generate_streaming_with_grammar_mask`].
+//!   - Errors and client disconnects still always invoke
+//!     [`NativeCausalModel::reset_kv`], and automatic idle eviction reclaims
+//!     KV memory after [`NativeServerConfig::prefix_cache_idle_timeout`].
+//!   - Setting `prefix_cache: false` or `SELFWARE_NATIVE_PREFIX_CACHE=0`
+//!     restores deterministic per-request [`NativeCausalModel::reset_kv`]
+//!     cleanup after every completed request.
 //!   - Dropping an SSE client aborts generation on the very next token via
 //!     `on_piece -> false`.
 //! - OpenAI-compatible endpoints:
@@ -54,8 +56,10 @@ use chrono::Utc;
 use futures::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::process::Command;
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle as TaskJoinHandle;
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -64,6 +68,7 @@ use super::compute_backend::ComputeBackendKind;
 use super::kv_cache::KvCacheStats;
 use super::quant_kernels::CpuIsa;
 use super::EngineKind;
+use crate::safety::process_env::SanitizedEnvExt;
 use crate::tool_parser::parse_tool_calls;
 
 /// Canonical engine identifier reported in `/health` and `/v1/models`.
@@ -72,6 +77,29 @@ pub const NATIVE_ENGINE_LABEL: &str = "selfware-rust-native";
 /// Bounded queue capacity between Axum HTTP handlers and the dedicated
 /// `selfware-native-infer` OS thread.
 pub const NATIVE_QUEUE_CAPACITY: usize = 16;
+
+/// Bounded per-stream SSE token event channel capacity (`64..=256` chunks)
+/// enforcing backpressure between inference generation and slow HTTP clients.
+pub const NATIVE_SSE_CHANNEL_CAPACITY: usize = 128;
+
+/// Bounded output channel capacity (`64..=256` chunks) between a spawned
+/// subprocess inference reader and the streaming consumer.
+pub const NATIVE_SUBPROCESS_CHANNEL_CAPACITY: usize = 128;
+
+/// Maximum bytes allowed per subprocess stdout line before failing closed.
+pub const MAX_SUBPROCESS_STDOUT_LINE_BYTES: usize = 64 * 1024;
+
+/// Maximum stdout lines accepted from a single subprocess inference invocation.
+pub const MAX_SUBPROCESS_STDOUT_LINES: usize = 4096;
+
+/// Maximum diagnostic stderr bytes buffered from a subprocess inference worker.
+pub const MAX_SUBPROCESS_STDERR_BYTES: usize = 64 * 1024;
+
+/// Maximum buffered stderr lines retained from a subprocess inference worker.
+pub const MAX_SUBPROCESS_STDERR_LINES: usize = 256;
+
+/// Prompt token chunk size between mid-prefill cancellation checks on long prompts.
+pub const PREFILL_CANCEL_CHUNK_TOKENS: usize = 32;
 
 /// Default maximum completion tokens when neither `max_completion_tokens` nor
 /// `max_tokens` is provided by the caller.
@@ -96,8 +124,10 @@ pub struct NativeServerConfig {
     /// Retain KV-cache prefix state across turns when supported by the model
     /// ([`NativeCausalModel::supports_prefix_cache`] returns `true`).
     ///
-    /// Defaults to `false` so [`spawn_native_openai_server`] preserves
-    /// deterministic per-request [`NativeCausalModel::reset_kv`] cleanup.
+    /// Defaults to `true` so [`spawn_native_openai_server`] retains and reuses
+    /// shared prompt prefixes across turns by default. Set `prefix_cache: false`
+    /// or `SELFWARE_NATIVE_PREFIX_CACHE=0` to invoke [`NativeCausalModel::reset_kv`]
+    /// after every completed request.
     pub prefix_cache: bool,
     /// Automatically call [`NativeCausalModel::reset_kv`] after this duration
     /// of inactivity while a prefix is retained in KV cache.
@@ -110,7 +140,7 @@ pub struct NativeServerConfig {
 impl Default for NativeServerConfig {
     fn default() -> Self {
         Self {
-            prefix_cache: false,
+            prefix_cache: true,
             prefix_cache_idle_timeout: Duration::from_secs(DEFAULT_PREFIX_CACHE_IDLE_SECS),
         }
     }
@@ -119,7 +149,9 @@ impl Default for NativeServerConfig {
 impl NativeServerConfig {
     /// Construct a [`NativeServerConfig`] from environment variables:
     /// - `SELFWARE_NATIVE_PREFIX_CACHE`: `1`, `true`, `yes`, or `on`
-    ///   (case-insensitive) enables multi-turn KV prefix reuse.
+    ///   (case-insensitive) enables multi-turn KV prefix reuse; any other
+    ///   value (e.g. `0`, `false`, `off`, `no`) disables it (overriding the
+    ///   `true` default).
     /// - `SELFWARE_NATIVE_PREFIX_CACHE_IDLE_SECS`: idle eviction timeout in
     ///   seconds (`u64`, default `300`; `0` disables automatic idle eviction).
     pub fn from_env() -> Self {
@@ -228,6 +260,226 @@ pub enum NativeToolChoice {
     Function(String),
 }
 
+/// Explicit failure reason recorded when constrained grammar / tool-schema
+/// logit masking fails closed (`AGENTS.md` Rule 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GrammarMaskError {
+    /// Grammar automaton was already desynced or rejected an invalid token/prefix transition.
+    Desynced {
+        /// 1-based decode step index (or `0` during prompt-prefix priming).
+        step: usize,
+        /// Human-readable reason for the desynchronization.
+        detail: String,
+    },
+    /// Input logits slice was empty or had zero active vocabulary entries.
+    EmptyLogits {
+        /// 1-based decode step index.
+        step: usize,
+    },
+    /// Model emitted non-finite logits (`NaN`, `+inf`, or all `-inf`) prior to masking.
+    NonFiniteLogits {
+        /// 1-based decode step index.
+        step: usize,
+    },
+    /// Grammar constraint eliminated every finite candidate token (including EOG when forced).
+    EmptyAllowedSet {
+        /// 1-based decode step index.
+        step: usize,
+    },
+}
+
+impl fmt::Display for GrammarMaskError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Desynced { step, detail } => {
+                write!(f, "grammar mask desynced at step {step}: {detail}")
+            }
+            Self::EmptyLogits { step } => {
+                write!(f, "grammar mask received empty logits at step {step}")
+            }
+            Self::NonFiniteLogits { step } => {
+                write!(
+                    f,
+                    "grammar mask received non-finite model logits at step {step}"
+                )
+            }
+            Self::EmptyAllowedSet { step } => {
+                write!(
+                    f,
+                    "grammar mask produced an empty allowed finite token set at step {step}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for GrammarMaskError {}
+
+/// Typed failure modes for native in-process and subprocess inference (`AGENTS.md` Rule 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NativeInferenceError {
+    /// Constrained grammar / tool-schema masking failed closed (`HTTP 422`).
+    GrammarMaskFailed(GrammarMaskError),
+    /// Required `tool_choice` (`"required"` or named function) was not satisfied (`HTTP 422`).
+    ToolChoiceUnsatisfied {
+        /// Description of the required tool or mode.
+        expected: String,
+        /// Why the generated output failed validation.
+        detail: String,
+    },
+    /// Prompt or requested generation exceeded model context length (`HTTP 400`).
+    ContextLengthExceeded(String),
+    /// Generation aborted due to request drop, disconnect, timeout, or server shutdown (`HTTP 408`).
+    Cancelled(String),
+    /// Subprocess inference child exited non-zero, failed protocol, or breached output caps (`HTTP 502`).
+    SubprocessFailed {
+        /// Optional child process exit status code.
+        exit_code: Option<i32>,
+        /// Diagnostic failure detail (including capped stderr excerpt when available).
+        detail: String,
+    },
+    /// Inference worker thread panicked, faulted, or dropped its response channel (`HTTP 500`).
+    WorkerFaulted(String),
+    /// Internal model execution failure (`HTTP 500`).
+    ExecutionFailed(String),
+}
+
+impl NativeInferenceError {
+    /// Canonical HTTP status code for unary responses.
+    pub const fn http_status(&self) -> StatusCode {
+        match self {
+            Self::GrammarMaskFailed(_) | Self::ToolChoiceUnsatisfied { .. } => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+            Self::ContextLengthExceeded(_) => StatusCode::BAD_REQUEST,
+            Self::Cancelled(_) => StatusCode::REQUEST_TIMEOUT,
+            Self::SubprocessFailed { .. } => StatusCode::BAD_GATEWAY,
+            Self::WorkerFaulted(_) | Self::ExecutionFailed(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    /// Canonical OpenAI-compatible `error.type` string.
+    pub const fn error_type(&self) -> &'static str {
+        match self {
+            Self::GrammarMaskFailed(_) => "grammar_mask_failed",
+            Self::ToolChoiceUnsatisfied { .. } => "tool_choice_unsatisfied",
+            Self::ContextLengthExceeded(_) => "invalid_request_error",
+            Self::Cancelled(_) => "request_cancelled",
+            Self::SubprocessFailed { .. } => "subprocess_error",
+            Self::WorkerFaulted(_) => "worker_error",
+            Self::ExecutionFailed(_) => "server_error",
+        }
+    }
+
+    /// Canonical OpenAI-compatible `error.code` string.
+    pub const fn error_code(&self) -> &'static str {
+        match self {
+            Self::GrammarMaskFailed(_) => "grammar_mask_failed",
+            Self::ToolChoiceUnsatisfied { .. } => "tool_choice_unsatisfied",
+            Self::ContextLengthExceeded(_) => "context_length_exceeded",
+            Self::Cancelled(_) => "cancelled",
+            Self::SubprocessFailed { .. } => "subprocess_failed",
+            Self::WorkerFaulted(_) => "worker_faulted",
+            Self::ExecutionFailed(_) => "inference_error",
+        }
+    }
+
+    /// Classify an `anyhow::Error` into a structured [`NativeInferenceError`],
+    /// preserving any embedded typed [`NativeInferenceError`] or [`GrammarMaskError`].
+    pub fn from_anyhow(err: anyhow::Error) -> Self {
+        let err = match err.downcast::<Self>() {
+            Ok(typed) => return typed,
+            Err(other) => other,
+        };
+        let err = match err.downcast::<GrammarMaskError>() {
+            Ok(gerr) => return Self::GrammarMaskFailed(gerr),
+            Err(other) => other,
+        };
+        let msg = err.to_string();
+        if msg.contains("exceeds engine max_context") {
+            Self::ContextLengthExceeded(msg)
+        } else {
+            Self::ExecutionFailed(msg)
+        }
+    }
+}
+
+impl fmt::Display for NativeInferenceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::GrammarMaskFailed(err) => write!(f, "constrained grammar masking failed: {err}"),
+            Self::ToolChoiceUnsatisfied { expected, detail } => {
+                write!(f, "tool_choice unsatisfied (expected {expected}): {detail}")
+            }
+            Self::ContextLengthExceeded(msg) => f.write_str(msg),
+            Self::Cancelled(msg) => write!(f, "inference cancelled: {msg}"),
+            Self::SubprocessFailed { exit_code, detail } => match exit_code {
+                Some(code) => write!(f, "inference subprocess exited with code {code}: {detail}"),
+                None => write!(f, "inference subprocess failed: {detail}"),
+            },
+            Self::WorkerFaulted(msg) => f.write_str(msg),
+            Self::ExecutionFailed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for NativeInferenceError {}
+
+/// Race-free cooperative cancellation token backed by an [`AtomicBool`] for
+/// zero-cost synchronous polling in prefill/decode hot loops plus a
+/// [`tokio::sync::Notify`] for immediate wakeup in async backpressure waits.
+#[derive(Debug, Clone)]
+pub struct NativeCancellationToken {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl Default for NativeCancellationToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NativeCancellationToken {
+    /// Create a fresh uncancelled token.
+    pub fn new() -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Signal cancellation and wake all awaiting tasks immediately.
+    pub fn cancel(&self) {
+        if !self.flag.swap(true, Ordering::AcqRel) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    /// Non-blocking check suitable for tight prefill/decode compute loops.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    /// Underlying atomic flag for sharing with synchronous callbacks.
+    #[inline]
+    pub fn as_atomic(&self) -> &Arc<AtomicBool> {
+        &self.flag
+    }
+
+    /// Wait asynchronously until [`Self::cancel`] is invoked.
+    pub async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// Measured output and telemetry returned by
 /// [`NativeCausalModel::generate_streaming`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -274,6 +526,12 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
 
     /// Maximum supported context window in tokens.
     fn max_context(&self) -> usize;
+
+    /// Measured maximum context window backed by explicit GGUF `*.context_length`
+    /// metadata (`None` when GGUF metadata omitted or zeroed `*.context_length`).
+    fn measured_max_context(&self) -> Option<usize> {
+        None
+    }
 
     /// Current measured KV-cache and recurrent-state memory telemetry.
     fn kv_stats(&self) -> KvCacheStats;
@@ -367,6 +625,88 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
         _grammar_mask: &mut FunctionGemmaCallGrammarMask,
         _on_piece: &mut dyn FnMut(&str) -> bool,
     ) -> Option<Result<(NativeStreamResult, usize)>> {
+        None
+    }
+
+    /// Whether this engine natively checks `cancel` inside its internal prompt
+    /// prefill micro-batch loop (avoiding outer prefix-chunk re-tokenization).
+    fn supports_native_prefill_cancellation(&self) -> bool {
+        false
+    }
+
+    /// Cancellable generation entry point threading `cancel` into BOTH prefill
+    /// and decode loops so dropped or timed-out HTTP requests stop compute
+    /// promptly without waiting for full prompt prefill to complete.
+    #[allow(clippy::too_many_arguments)]
+    fn generate_streaming_cancellable(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        reuse_prefix: bool,
+        cancel: &AtomicBool,
+        grammar_mask: Option<&mut FunctionGemmaCallGrammarMask>,
+        on_piece: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(NativeStreamResult, usize)> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(
+                NativeInferenceError::Cancelled("cancelled before prefill".to_string()).into(),
+            );
+        }
+        let mut wrapped_on_piece = |piece: &str| {
+            if cancel.load(Ordering::Acquire) {
+                return false;
+            }
+            on_piece(piece)
+        };
+        if let Some(mask) = grammar_mask {
+            if let Some(custom) = self.generate_streaming_with_grammar_mask(
+                prompt,
+                max_tokens,
+                temperature,
+                top_k,
+                top_p,
+                seed,
+                reuse_prefix,
+                mask,
+                &mut wrapped_on_piece,
+            ) {
+                if let Some(mask_err) = mask.mask_error() {
+                    return Err(NativeInferenceError::GrammarMaskFailed(mask_err.clone()).into());
+                }
+                return custom;
+            }
+        }
+        if reuse_prefix {
+            self.generate_streaming_with_prefix_reuse(
+                prompt,
+                max_tokens,
+                temperature,
+                top_k,
+                top_p,
+                seed,
+                &mut wrapped_on_piece,
+            )
+        } else {
+            self.generate_streaming(
+                prompt,
+                max_tokens,
+                temperature,
+                top_k,
+                top_p,
+                seed,
+                &mut wrapped_on_piece,
+            )
+            .map(|res| (res, 0usize))
+        }
+    }
+
+    /// Report any unrecoverable worker/subprocess fault detected by this model
+    /// so `/health` immediately degrades to `503 Service Unavailable`.
+    fn worker_fatal_error(&self) -> Option<String> {
         None
     }
 
@@ -774,6 +1114,259 @@ fn format_lfm3_prompt(messages: &[NativeChatMessage], tools: Option<&Value>) -> 
     out
 }
 
+const LFM3_LATENT_REGISTER_TOKENS: [&str; 16] = [
+    "<|latent_0|>",
+    "<|latent_1|>",
+    "<|latent_2|>",
+    "<|latent_3|>",
+    "<|latent_4|>",
+    "<|latent_5|>",
+    "<|latent_6|>",
+    "<|latent_7|>",
+    "<|latent_8|>",
+    "<|latent_9|>",
+    "<|latent_10|>",
+    "<|latent_11|>",
+    "<|latent_12|>",
+    "<|latent_13|>",
+    "<|latent_14|>",
+    "<|latent_15|>",
+];
+
+/// Returns `true` when `tokenizer` contains `<think>`, `</think>`, and all 16
+/// Looped-Latent prefill register tokens (`<|latent_0|>`..`<|latent_15|>`).
+pub fn tokenizer_has_lfm3_latent_registers(tokenizer: &super::gguf_loader::GgufTokenizer) -> bool {
+    let mut has_think_open = false;
+    let mut has_think_close = false;
+    let mut latent_mask: u16 = 0;
+    for tok in &tokenizer.tokens {
+        match tok.as_str() {
+            "<think>" => has_think_open = true,
+            "</think>" => has_think_close = true,
+            s if s.starts_with("<|latent_") => {
+                if let Some(idx) = LFM3_LATENT_REGISTER_TOKENS.iter().position(|&t| t == s) {
+                    latent_mask |= 1u16 << idx;
+                }
+            }
+            _ => {}
+        }
+        if has_think_open && has_think_close && latent_mask == u16::MAX {
+            return true;
+        }
+    }
+    false
+}
+
+/// Format an LFM3-Omni-2B-Looped-Latent-v2.1 prompt with `<tools>\n...\n</tools>`,
+/// `<tool_response>\n...\n</tool_response>`, and the 16-register parallel latent
+/// prefill header `<|im_start|>assistant\n<think><|latent_0|>...<|latent_15|></think>`.
+pub fn format_lfm3_looped_latent_prompt(
+    messages: &[NativeChatMessage],
+    tools: Option<&Value>,
+) -> String {
+    let mut out = String::from("<|startoftext|>");
+    let (system_text, rest) = split_leading_system_messages(messages);
+    let tool_items = collect_tool_items(tools);
+
+    let mut tool_lines = Vec::with_capacity(tool_items.len());
+    for tool in &tool_items {
+        let func = tool.get("function").unwrap_or(tool);
+        if tool.get("defer_loading").and_then(Value::as_bool) == Some(true)
+            || func.get("defer_loading").and_then(Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        if let Some(obj) = func.as_object() {
+            let mut cleaned = obj.clone();
+            cleaned.remove("defer_loading");
+            if let Ok(line) = serde_json::to_string(&Value::Object(cleaned)) {
+                tool_lines.push(line);
+            }
+        } else if let Ok(line) = serde_json::to_string(func) {
+            tool_lines.push(line);
+        }
+    }
+
+    if !system_text.is_empty() || !tool_lines.is_empty() {
+        out.push_str("<|im_start|>system\n");
+        if !system_text.is_empty() {
+            out.push_str(&system_text);
+        }
+        if !tool_lines.is_empty() {
+            if !system_text.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str("<tools>\n");
+            out.push_str(&tool_lines.join("\n"));
+            out.push_str("\n</tools>");
+        }
+        out.push_str("<|im_end|>\n");
+    }
+
+    for msg in rest {
+        let role = msg.role.trim().to_ascii_lowercase();
+        let canonical = match role.as_str() {
+            "system" | "developer" => "system",
+            "user" => "user",
+            "assistant" | "model" => "assistant",
+            "tool" => "tool",
+            other => other,
+        };
+        out.push_str("<|im_start|>");
+        out.push_str(canonical);
+        out.push('\n');
+        if canonical == "tool" {
+            if msg.content.contains("<tool_response>") {
+                out.push_str(&msg.content);
+            } else {
+                out.push_str("<tool_response>\n");
+                out.push_str(&msg.content);
+                out.push_str("\n</tool_response>");
+            }
+        } else {
+            out.push_str(&msg.content);
+        }
+        out.push_str("<|im_end|>\n");
+    }
+
+    out.push_str(
+        "<|im_start|>assistant\n<think><|latent_0|><|latent_1|><|latent_2|><|latent_3|><|latent_4|><|latent_5|><|latent_6|><|latent_7|><|latent_8|><|latent_9|><|latent_10|><|latent_11|><|latent_12|><|latent_13|><|latent_14|><|latent_15|></think>",
+    );
+    out
+}
+
+fn strip_lfm3_latent_tokens_streaming(
+    buf: &mut String,
+    at_eof: bool,
+    stripped_any: &mut bool,
+) -> usize {
+    let mut out = String::with_capacity(buf.len());
+    let mut cursor = 0usize;
+
+    while let Some(rel) = buf[cursor..].find("<|latent_") {
+        let abs = cursor + rel;
+        let after = &buf[abs + "<|latent_".len()..];
+        let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let after_digits = &after[digits_len..];
+
+        if digits_len > 0 && after_digits.starts_with("|>") {
+            out.push_str(&buf[cursor..abs]);
+            cursor = abs + "<|latent_".len() + digits_len + "|>".len();
+            *stripped_any = true;
+            continue;
+        }
+
+        if !at_eof
+            && ((digits_len == 0 && after.is_empty())
+                || (digits_len > 0 && (after_digits.is_empty() || after_digits == "|")))
+        {
+            out.push_str(&buf[cursor..abs]);
+            let hold_from = out.len();
+            out.push_str(&buf[abs..]);
+            *buf = out;
+            return hold_from;
+        }
+
+        let keep_end = abs + "<|latent_".len();
+        out.push_str(&buf[cursor..keep_end]);
+        cursor = keep_end;
+    }
+
+    out.push_str(&buf[cursor..]);
+    let mut hold_from = out.len();
+
+    if !at_eof {
+        let tail_start = out.floor_char_boundary(out.len().saturating_sub("<|latent_".len()));
+        for (rel, _) in out[tail_start..].match_indices('<') {
+            let abs = tail_start + rel;
+            let suffix = &out[abs..];
+            if "<|latent_".starts_with(suffix) {
+                hold_from = hold_from.min(abs);
+                break;
+            }
+        }
+    }
+
+    *buf = out;
+    hold_from
+}
+
+fn sanitize_lfm3_stream_buffer(buf: &mut String, at_eof: bool, stripped_any: &mut bool) -> usize {
+    let mut hold_from = strip_lfm3_latent_tokens_streaming(buf, at_eof, stripped_any);
+
+    let mut scan = 0usize;
+    while scan < hold_from {
+        let Some(rel) = buf[scan..hold_from].find("<think>") else {
+            break;
+        };
+        let t_start = scan + rel;
+        let after_open = t_start + "<think>".len();
+        let after = &buf[after_open..hold_from];
+        let ws_len = after.len() - after.trim_start().len();
+        let rest = &after[ws_len..];
+
+        if rest.is_empty() {
+            if hold_from < buf.len() || !at_eof {
+                hold_from = hold_from.min(t_start);
+                break;
+            }
+            scan = after_open;
+            continue;
+        }
+
+        if rest.starts_with("</think>") {
+            let close_end = after_open + ws_len + "</think>".len();
+            let removed = close_end - t_start;
+            buf.drain(t_start..close_end);
+            hold_from -= removed;
+            *stripped_any = true;
+            scan = t_start;
+            continue;
+        }
+
+        if hold_from == buf.len() && !at_eof && "</think>".starts_with(rest) {
+            hold_from = hold_from.min(t_start);
+            break;
+        }
+
+        scan = after_open;
+    }
+
+    if !at_eof {
+        let tail_start = buf.floor_char_boundary(hold_from.saturating_sub("<think>".len()));
+        for (rel, _) in buf[tail_start..hold_from].match_indices('<') {
+            let abs = tail_start + rel;
+            let suffix = &buf[abs..hold_from];
+            if "<think>".starts_with(suffix) {
+                hold_from = hold_from.min(abs);
+                break;
+            }
+        }
+    }
+
+    hold_from
+}
+
+fn trim_leading_ws_adjust_len(buf: &mut String, safe_len: usize) -> usize {
+    let ws_bytes = buf.len() - buf.trim_start().len();
+    let drain_len = ws_bytes.min(safe_len);
+    if drain_len > 0 {
+        buf.drain(..drain_len);
+    }
+    safe_len - drain_len
+}
+
+fn strip_lfm3_latent_and_empty_think(text: &str) -> String {
+    let mut buf = text.to_string();
+    let mut stripped = false;
+    let _ = sanitize_lfm3_stream_buffer(&mut buf, true, &mut stripped);
+    if stripped {
+        buf.trim().to_string()
+    } else {
+        buf
+    }
+}
+
 fn write_chatml_tool_declarations(out: &mut String, tool_items: &[&Value]) {
     out.push_str("# Tools\n\n");
     out.push_str("You may call one or more functions to assist with the user query.\n\n");
@@ -964,23 +1557,138 @@ fn format_chatml_prompt(messages: &[NativeChatMessage], tools: Option<&Value>) -
 // Dedicated Inference Worker Thread & Bounded Queue Protocol
 // ============================================================================
 
-struct CancelOnDrop(Arc<AtomicBool>);
+struct CancelOnDrop {
+    token: NativeCancellationToken,
+    timeout_task: Option<TaskJoinHandle<()>>,
+}
+
+impl CancelOnDrop {
+    fn new(token: NativeCancellationToken, timeout: Option<Duration>) -> Self {
+        let timeout_task = timeout.filter(|d| !d.is_zero()).map(|dur| {
+            let tok = token.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(dur).await;
+                tok.cancel();
+            })
+        });
+        Self {
+            token,
+            timeout_task,
+        }
+    }
+}
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        self.token.cancel();
+        if let Some(task) = self.timeout_task.take() {
+            task.abort();
+        }
+    }
+}
+
+#[derive(Debug)]
+struct WorkerHealthTracker {
+    alive: AtomicBool,
+    degraded: AtomicBool,
+    last_fatal_error: RwLock<Option<String>>,
+}
+
+impl WorkerHealthTracker {
+    fn new() -> Self {
+        Self {
+            alive: AtomicBool::new(true),
+            degraded: AtomicBool::new(false),
+            last_fatal_error: RwLock::new(None),
+        }
+    }
+
+    fn record_degraded(&self, reason: impl Into<String>) {
+        let msg = reason.into();
+        self.degraded.store(true, Ordering::Release);
+        let mut guard = self
+            .last_fatal_error
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(msg);
+    }
+
+    fn record_worker_dead(&self, reason: impl Into<String>) {
+        let msg = reason.into();
+        self.alive.store(false, Ordering::Release);
+        self.degraded.store(true, Ordering::Release);
+        let mut guard = self
+            .last_fatal_error
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() || !msg.is_empty() {
+            *guard = Some(msg);
+        }
+    }
+
+    fn mark_clean_shutdown(&self) {
+        self.alive.store(false, Ordering::Release);
+    }
+
+    fn snapshot(&self, shutdown: &NativeCancellationToken) -> (bool, Option<String>) {
+        let alive = self.alive.load(Ordering::Acquire);
+        let degraded =
+            self.degraded.load(Ordering::Acquire) || (!alive && !shutdown.is_cancelled());
+        let err = self
+            .last_fatal_error
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .or_else(|| {
+                degraded.then(|| "native inference worker thread is not running".to_string())
+            });
+        (degraded, err)
+    }
+}
+
+struct WorkerLifecycleGuard {
+    health: Arc<WorkerHealthTracker>,
+    shutdown: NativeCancellationToken,
+}
+
+impl Drop for WorkerLifecycleGuard {
+    fn drop(&mut self) {
+        if self.shutdown.is_cancelled() {
+            self.health.mark_clean_shutdown();
+        } else {
+            let existing = self
+                .health
+                .last_fatal_error
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let reason = existing.unwrap_or_else(|| {
+                "native inference worker thread exited unexpectedly".to_string()
+            });
+            self.health.record_worker_dead(reason);
+        }
+    }
+}
+
+fn panic_payload_to_string(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
     }
 }
 
 enum StreamTokenEvent {
     Piece(String),
     Finished(NativeStreamResult, usize),
-    Error(String),
+    Error(NativeInferenceError),
 }
 
 enum JobSink {
-    Unary(oneshot::Sender<std::result::Result<(NativeStreamResult, usize), String>>),
-    Stream(mpsc::UnboundedSender<StreamTokenEvent>),
+    Unary(oneshot::Sender<std::result::Result<(NativeStreamResult, usize), NativeInferenceError>>),
+    Stream(mpsc::Sender<StreamTokenEvent>),
 }
 
 struct InferenceJob {
@@ -994,7 +1702,7 @@ struct InferenceJob {
     top_k: usize,
     top_p: f32,
     seed: u64,
-    cancel: Arc<AtomicBool>,
+    cancel: NativeCancellationToken,
     sink: JobSink,
 }
 
@@ -1189,7 +1897,7 @@ fn build_prompt_for_job(
 }
 
 fn apply_envelope_completion(
-    outcome: &mut Result<(NativeStreamResult, usize)>,
+    outcome: &mut std::result::Result<(NativeStreamResult, usize), NativeInferenceError>,
     envelope_mode: &PromptEnvelopeMode,
     was_cancelled: bool,
 ) {
@@ -1221,6 +1929,11 @@ fn prepare_job_prompt_and_mask(
     Option<FunctionGemmaCallGrammarMask>,
     usize,
 ) {
+    if matches!(job.tool_choice, NativeToolChoice::None) {
+        let (prompt, _) = build_prompt_for_job(model, job);
+        return (prompt, PromptEnvelopeMode::None, None, job.max_tokens);
+    }
+
     if job.fast_chip_active {
         let clamped_max = job.max_tokens.clamp(1, FAST_CHIP_MAX_TOKENS);
         if let Some(plan) = resolve_fast_chip_spec(
@@ -1336,226 +2049,107 @@ fn prepare_job_prompt_and_mask(
     (prompt, mode, mask, job.max_tokens)
 }
 
-fn emit_utf8_stream_chunks(
-    raw_bytes: &[u8],
-    emitted: &mut usize,
-    flush_incomplete: bool,
-    on_piece: &mut dyn FnMut(&str) -> bool,
-) -> bool {
-    while *emitted < raw_bytes.len() {
-        let pending = &raw_bytes[*emitted..];
-        match std::str::from_utf8(pending) {
-            Ok(valid) => {
-                *emitted = raw_bytes.len();
-                if !valid.is_empty() && !on_piece(valid) {
-                    return false;
-                }
-                break;
-            }
-            Err(err) => {
-                let valid_len = err.valid_up_to();
-                if valid_len > 0 {
-                    let valid = std::str::from_utf8(&pending[..valid_len])
-                        .expect("valid UTF-8 prefix from Utf8Error::valid_up_to");
-                    *emitted += valid_len;
-                    if !on_piece(valid) {
-                        return false;
-                    }
-                }
-                match err.error_len() {
-                    Some(bad_len) => {
-                        *emitted += bad_len;
-                        if !on_piece("\u{FFFD}") {
-                            return false;
-                        }
-                    }
-                    None => {
-                        if flush_incomplete {
-                            *emitted = raw_bytes.len();
-                            if !on_piece("\u{FFFD}") {
-                                return false;
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-        }
+fn extract_gguf_tokenizer(
+    model: &dyn NativeCausalModel,
+) -> Option<&super::gguf_loader::GgufTokenizer> {
+    let any = model as &dyn std::any::Any;
+    if let Some(m) = any.downcast_ref::<super::native_gemma3::NativeGemma3Engine>() {
+        return Some(m.tokenizer());
     }
-    true
+    if let Some(m) = any.downcast_ref::<super::native_lfm3::NativeLfm3Engine>() {
+        return Some(m.tokenizer());
+    }
+    if let Some(m) = any.downcast_ref::<super::native_llama::NativeLlamaEngine>() {
+        return Some(m.tokenizer());
+    }
+    if let Some(m) = any.downcast_ref::<super::native_bonsai::NativeBonsaiEngine>() {
+        return Some(m.tokenizer());
+    }
+    if let Some(m) = any.downcast_ref::<super::native_inkling2::NativeInkling2Engine>() {
+        return Some(m.tokenizer());
+    }
+    None
 }
 
-#[allow(clippy::too_many_arguments)]
-fn generate_gemma3_engine_with_grammar_mask(
-    gemma: &mut super::native_gemma3::NativeGemma3Engine,
+/// Compute BPE-verified UTF-8 prefix byte boundaries so long prompts can be
+/// prefilled incrementally in chunks with cooperative cancellation checks
+/// between chunks while preserving bit-exact tokenization.
+#[cfg(test)]
+fn compute_verified_prefill_chunk_ends(
     prompt: &str,
-    max_tokens: usize,
-    temperature: f32,
-    top_k: usize,
-    top_p: f32,
-    seed: u64,
-    grammar_mask: &mut FunctionGemmaCallGrammarMask,
-    on_piece: &mut dyn FnMut(&str) -> bool,
-) -> Result<(NativeStreamResult, usize)> {
-    use super::gguf_loader::{sample_logits_with_scratch, SamplingScratch, SplitMix64};
+    tok: &super::gguf_loader::GgufTokenizer,
+    already_cached_tokens: usize,
+    chunk_tokens: usize,
+) -> Vec<usize> {
+    compute_verified_prefill_chunk_ends_bounded(
+        prompt,
+        tok,
+        already_cached_tokens,
+        chunk_tokens,
+        None,
+    )
+}
 
-    let prompt_ids = gemma.tokenizer().encode(prompt);
-    anyhow::ensure!(!prompt_ids.is_empty(), "prompt encoded to zero tokens");
-    anyhow::ensure!(
-        prompt_ids.len() <= gemma.max_context(),
-        "prompt length {} exceeds engine max_context {}",
-        prompt_ids.len(),
-        gemma.max_context()
-    );
+fn compute_verified_prefill_chunk_ends_bounded(
+    prompt: &str,
+    tok: &super::gguf_loader::GgufTokenizer,
+    already_cached_tokens: usize,
+    chunk_tokens: usize,
+    max_context: Option<usize>,
+) -> Vec<usize> {
+    if chunk_tokens == 0 || prompt.len() < 128 {
+        return Vec::new();
+    }
+    let full_ids = tok.encode(prompt);
+    if max_context.is_some_and(|max_ctx| full_ids.len() > max_ctx) {
+        return Vec::new();
+    }
+    if full_ids.len() <= already_cached_tokens.saturating_add(chunk_tokens) {
+        return Vec::new();
+    }
 
-    let prompt_tokens = prompt_ids.len();
-    let prefill_start = Instant::now();
-    let mut logits_buf: Vec<f32> = Vec::new();
-    for (pos, &tok_id) in prompt_ids.iter().enumerate() {
-        match gemma.forward_logits(tok_id, pos) {
-            Ok(logits) => {
-                if pos + 1 == prompt_tokens {
-                    logits_buf.extend_from_slice(logits);
-                }
+    let mut candidate_bytes: Vec<usize> = prompt
+        .char_indices()
+        .filter_map(|(idx, ch)| {
+            if matches!(ch, '\n' | ' ' | '\t' | '>' | '}' | '.') {
+                let end = idx + ch.len_utf8();
+                (end > 0 && end < prompt.len()).then_some(end)
+            } else {
+                None
             }
-            Err(err) => {
-                gemma.reset_kv();
-                return Err(err);
-            }
+        })
+        .collect();
+    if candidate_bytes.is_empty() {
+        return Vec::new();
+    }
+    candidate_bytes.dedup();
+
+    let mut ends = Vec::new();
+    let mut last_tok_count = already_cached_tokens;
+    let approx_chars_per_chunk = (chunk_tokens * 4).max(32);
+    let mut next_min_byte = 0usize;
+
+    for &byte_end in &candidate_bytes {
+        if byte_end < next_min_byte {
+            continue;
         }
-    }
-    let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
-    let prompt_tps = if prefill_ms > 0.0 {
-        (prompt_tokens as f64) / (prefill_ms / 1000.0)
-    } else {
-        0.0
-    };
-
-    if max_tokens == 0 {
-        let kv_stats = gemma.kv_stats();
-        return Ok((
-            NativeStreamResult {
-                text: String::new(),
-                token_ids: Vec::new(),
-                prompt_tokens,
-                prefill_ms,
-                decode_ms: 0.0,
-                prompt_tps,
-                decode_tps: 0.0,
-                finish_reason: "length".to_string(),
-                kv_stats,
-            },
-            0,
-        ));
-    }
-
-    let mut rng = SplitMix64::new(seed);
-    let mut sampling_scratch = SamplingScratch::new();
-    grammar_mask.apply_logits(&mut logits_buf, None);
-    let mut next_tok = sample_logits_with_scratch(
-        &logits_buf,
-        temperature,
-        top_k,
-        top_p,
-        &mut rng,
-        &mut sampling_scratch,
-    );
-
-    let mut generated_ids: Vec<u32> = Vec::with_capacity(max_tokens);
-    let mut decoded_bytes: Vec<u8> = Vec::with_capacity(max_tokens * 4);
-    let mut emitted_bytes = 0usize;
-    let mut callback_stopped = false;
-    let mut hit_stop_token = false;
-    let mut pos = prompt_tokens;
-    let decode_start = Instant::now();
-    let mut decode_steps = 0usize;
-
-    while generated_ids.len() < max_tokens {
-        if gemma.tokenizer().is_eog(next_tok) {
-            hit_stop_token = true;
+        let sub_ids = tok.encode(&prompt[..byte_end]);
+        if sub_ids.len() >= full_ids.len() {
             break;
         }
-        generated_ids.push(next_tok);
-        let is_fg_wire_special = gemma
-            .tokenizer()
-            .tokens
-            .get(next_tok as usize)
-            .is_some_and(|s| {
-                matches!(
-                    s.as_str(),
-                    "<start_function_call>" | "<end_function_call>" | "<escape>"
-                )
-            });
-        gemma
-            .tokenizer()
-            .decode_token_bytes(next_tok, is_fg_wire_special, &mut decoded_bytes);
-        if !emit_utf8_stream_chunks(&decoded_bytes, &mut emitted_bytes, false, on_piece) {
-            callback_stopped = true;
-            break;
-        }
-        if generated_ids.len() >= max_tokens || pos >= gemma.max_context() {
-            break;
-        }
-        let logits = match gemma.forward_logits(next_tok, pos) {
-            Ok(l) => l,
-            Err(err) => {
-                gemma.reset_kv();
-                return Err(err);
+        if sub_ids.len() >= last_tok_count.saturating_add(chunk_tokens)
+            && full_ids.starts_with(&sub_ids)
+        {
+            ends.push(byte_end);
+            last_tok_count = sub_ids.len();
+            next_min_byte = byte_end.saturating_add(approx_chars_per_chunk / 2);
+            if last_tok_count.saturating_add(chunk_tokens) >= full_ids.len() {
+                break;
             }
-        };
-        logits_buf.clear();
-        logits_buf.extend_from_slice(logits);
-        decode_steps += 1;
-        pos += 1;
-        let prev_tok = next_tok;
-        grammar_mask.apply_logits(&mut logits_buf, Some(prev_tok));
-        next_tok = sample_logits_with_scratch(
-            &logits_buf,
-            temperature,
-            top_k,
-            top_p,
-            &mut rng,
-            &mut sampling_scratch,
-        );
+        }
     }
 
-    if !callback_stopped
-        && emitted_bytes < decoded_bytes.len()
-        && !emit_utf8_stream_chunks(&decoded_bytes, &mut emitted_bytes, true, on_piece)
-    {
-        callback_stopped = true;
-    }
-
-    let finish_reason = if callback_stopped {
-        "cancelled"
-    } else if hit_stop_token {
-        "stop"
-    } else {
-        "length"
-    };
-    let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
-    let decode_tps = if decode_steps > 0 && decode_ms > 0.0 {
-        (decode_steps as f64) / (decode_ms / 1000.0)
-    } else {
-        0.0
-    };
-    let text = String::from_utf8_lossy(&decoded_bytes).into_owned();
-    let kv_stats = gemma.kv_stats();
-
-    Ok((
-        NativeStreamResult {
-            text,
-            token_ids: generated_ids,
-            prompt_tokens,
-            prefill_ms,
-            decode_ms,
-            prompt_tps,
-            decode_tps,
-            finish_reason: finish_reason.to_string(),
-            kv_stats,
-        },
-        0,
-    ))
+    ends
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1569,70 +2163,194 @@ fn execute_model_generation(
     seed: u64,
     prefix_cache_active: bool,
     mut grammar_mask: Option<FunctionGemmaCallGrammarMask>,
+    cancel: &NativeCancellationToken,
+    shutdown: &NativeCancellationToken,
     on_piece: &mut dyn FnMut(&str) -> bool,
-) -> (Result<(NativeStreamResult, usize)>, bool) {
-    if let Some(ref mut mask) = grammar_mask {
-        if let Some(custom) = model.generate_streaming_with_grammar_mask(
-            prompt,
-            max_tokens,
-            temperature,
-            top_k,
-            top_p,
-            seed,
+) -> (
+    std::result::Result<(NativeStreamResult, usize), NativeInferenceError>,
+    bool,
+) {
+    if cancel.is_cancelled() || shutdown.is_cancelled() {
+        return (
+            Err(NativeInferenceError::Cancelled(
+                "request cancelled before prefill".to_string(),
+            )),
             prefix_cache_active,
-            mask,
-            on_piece,
-        ) {
-            return (custom, prefix_cache_active);
-        }
-        if let Some(gemma) = (model as &mut dyn std::any::Any)
-            .downcast_mut::<super::native_gemma3::NativeGemma3Engine>()
-        {
-            let res = generate_gemma3_engine_with_grammar_mask(
-                gemma,
-                prompt,
-                max_tokens,
-                temperature,
-                top_k,
-                top_p,
-                seed,
-                mask,
-                on_piece,
+        );
+    }
+
+    if let Some(ref mask) = grammar_mask {
+        if let Some(err) = mask.mask_error() {
+            return (
+                Err(NativeInferenceError::GrammarMaskFailed(err.clone())),
+                prefix_cache_active,
             );
-            // Direct `forward_logits` clears `cached_prompt_tokens`, so reset KV
-            // after turn completion to keep `cached_prompt_tokens.len() == live_seq_len()`.
-            return (res, false);
         }
     }
 
-    if prefix_cache_active {
-        (
-            model.generate_streaming_with_prefix_reuse(
-                prompt,
-                max_tokens,
+    // Incremental chunked prefill cancellation for concrete GGUF engines that do not
+    // natively check `cancel` inside their internal prefill micro-batch loop.
+    let chunk_ends =
+        if model.supports_prefix_cache() && !model.supports_native_prefill_cancellation() {
+            let start_cached = if prefix_cache_active {
+                model.cached_prefix_len()
+            } else {
+                0
+            };
+            let max_ctx = model.measured_max_context();
+            extract_gguf_tokenizer(model)
+                .map(|tok| {
+                    compute_verified_prefill_chunk_ends_bounded(
+                        prompt,
+                        tok,
+                        start_cached,
+                        PREFILL_CANCEL_CHUNK_TOKENS,
+                        max_ctx,
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+    let mut chunked_prefill_active = false;
+    let mut prior_turn_reused: Option<usize> = None;
+    let mut accum_prefill_ms = 0.0f64;
+
+    if !chunk_ends.is_empty() {
+        chunked_prefill_active = true;
+        if !prefix_cache_active {
+            model.reset_kv();
+        }
+        for (idx, &end_byte) in chunk_ends.iter().enumerate() {
+            if cancel.is_cancelled() || shutdown.is_cancelled() {
+                return (
+                    Err(NativeInferenceError::Cancelled(
+                        "request cancelled during prompt prefill".to_string(),
+                    )),
+                    prefix_cache_active,
+                );
+            }
+            let mut noop_piece = |_s: &str| !(cancel.is_cancelled() || shutdown.is_cancelled());
+            match model.generate_streaming_with_prefix_reuse(
+                &prompt[..end_byte],
+                0,
                 temperature,
                 top_k,
                 top_p,
                 seed,
-                on_piece,
-            ),
-            true,
-        )
-    } else {
-        (
-            model
-                .generate_streaming(
-                    prompt,
-                    max_tokens,
-                    temperature,
-                    top_k,
-                    top_p,
-                    seed,
-                    on_piece,
-                )
-                .map(|res| (res, 0usize)),
-            false,
-        )
+                &mut noop_piece,
+            ) {
+                Ok((chunk_res, reused)) => {
+                    if idx == 0 {
+                        prior_turn_reused = Some(if prefix_cache_active { reused } else { 0 });
+                    }
+                    accum_prefill_ms += finite_or_zero(chunk_res.prefill_ms);
+                }
+                Err(err) => {
+                    return (
+                        Err(NativeInferenceError::from_anyhow(err)),
+                        prefix_cache_active,
+                    );
+                }
+            }
+        }
+        if cancel.is_cancelled() || shutdown.is_cancelled() {
+            return (
+                Err(NativeInferenceError::Cancelled(
+                    "request cancelled during prompt prefill".to_string(),
+                )),
+                prefix_cache_active,
+            );
+        }
+    }
+
+    let reuse_for_final_call = prefix_cache_active || chunked_prefill_active;
+    let raw_outcome = model.generate_streaming_cancellable(
+        prompt,
+        max_tokens,
+        temperature,
+        top_k,
+        top_p,
+        seed,
+        reuse_for_final_call,
+        cancel.as_atomic(),
+        grammar_mask.as_mut(),
+        on_piece,
+    );
+
+    if let Some(ref mask) = grammar_mask {
+        if let Some(mask_err) = mask.mask_error() {
+            return (
+                Err(NativeInferenceError::GrammarMaskFailed(mask_err.clone())),
+                prefix_cache_active,
+            );
+        }
+    }
+
+    let mapped = match raw_outcome {
+        Ok((mut res, final_reused)) => {
+            if chunked_prefill_active {
+                res.prefill_ms = finite_or_zero(res.prefill_ms) + accum_prefill_ms;
+                if res.prefill_ms > 0.0 && res.prompt_tokens > 0 {
+                    let prefilled = res
+                        .prompt_tokens
+                        .saturating_sub(prior_turn_reused.unwrap_or(0));
+                    res.prompt_tps = (prefilled as f64) / (res.prefill_ms / 1000.0);
+                }
+                Ok((res, prior_turn_reused.unwrap_or(0)))
+            } else {
+                Ok((res, if prefix_cache_active { final_reused } else { 0 }))
+            }
+        }
+        Err(err) => Err(NativeInferenceError::from_anyhow(err)),
+    };
+
+    (mapped, prefix_cache_active)
+}
+
+fn send_stream_event_bounded(
+    rt_handle: Option<&tokio::runtime::Handle>,
+    event_tx: &mpsc::Sender<StreamTokenEvent>,
+    event: StreamTokenEvent,
+    cancel: &NativeCancellationToken,
+    shutdown: &NativeCancellationToken,
+) -> bool {
+    match event_tx.try_send(event) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+        Err(mpsc::error::TrySendError::Full(pending)) => {
+            if cancel.is_cancelled() || shutdown.is_cancelled() {
+                return false;
+            }
+            if let Some(handle) =
+                rt_handle.filter(|_| tokio::runtime::Handle::try_current().is_err())
+            {
+                handle.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => false,
+                        _ = shutdown.cancelled() => false,
+                        res = event_tx.send(pending) => res.is_ok(),
+                    }
+                })
+            } else {
+                let mut item = pending;
+                loop {
+                    if cancel.is_cancelled() || shutdown.is_cancelled() {
+                        return false;
+                    }
+                    match event_tx.try_send(item) {
+                        Ok(()) => return true,
+                        Err(mpsc::error::TrySendError::Closed(_)) => return false,
+                        Err(mpsc::error::TrySendError::Full(returned)) => {
+                            item = returned;
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1711,7 +2429,7 @@ fn evict_idle_prefix(
 fn finalize_turn_kv_and_telemetry(
     model: &mut dyn NativeCausalModel,
     prefix_cache_active: bool,
-    outcome: &Result<(NativeStreamResult, usize)>,
+    outcome: &std::result::Result<(NativeStreamResult, usize), NativeInferenceError>,
     was_cancelled: bool,
     live_compute_backend: &AtomicU8,
     latest_kv_stats: &Arc<RwLock<KvCacheStats>>,
@@ -1765,15 +2483,23 @@ fn finalize_turn_kv_and_telemetry(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_inference_worker(
     mut model: Box<dyn NativeCausalModel>,
     job_rx: std_mpsc::Receiver<InferenceJob>,
     live_compute_backend: Arc<AtomicU8>,
     latest_kv_stats: Arc<RwLock<KvCacheStats>>,
     prefix_telemetry: Arc<RwLock<PrefixCacheTelemetry>>,
-    global_shutdown: Arc<AtomicBool>,
+    worker_health: Arc<WorkerHealthTracker>,
+    active_job_cancel: Arc<std::sync::Mutex<Option<NativeCancellationToken>>>,
+    global_shutdown: NativeCancellationToken,
+    rt_handle: Option<tokio::runtime::Handle>,
     config: NativeServerConfig,
 ) {
+    let _lifecycle_guard = WorkerLifecycleGuard {
+        health: Arc::clone(&worker_health),
+        shutdown: global_shutdown.clone(),
+    };
     let prefix_cache_active = config.prefix_cache && model.supports_prefix_cache();
     let idle_timeout = config.prefix_cache_idle_timeout;
     let fg_vocab: Option<Arc<FunctionGemmaGrammarVocab>> =
@@ -1805,7 +2531,7 @@ fn run_inference_worker(
             match job_rx.recv_timeout(remaining) {
                 Ok(job) => job,
                 Err(std_mpsc::RecvTimeoutError::Timeout) => {
-                    if global_shutdown.load(Ordering::Acquire) {
+                    if global_shutdown.is_cancelled() {
                         break;
                     }
                     evict_idle_prefix(
@@ -1826,10 +2552,10 @@ fn run_inference_worker(
             }
         };
 
-        if global_shutdown.load(Ordering::Acquire) {
+        if global_shutdown.is_cancelled() {
             break;
         }
-        if job.cancel.load(Ordering::Acquire) {
+        if job.cancel.is_cancelled() {
             continue;
         }
 
@@ -1840,36 +2566,62 @@ fn run_inference_worker(
                 job.tool_choice,
                 NativeToolChoice::Required | NativeToolChoice::Function(_)
             ) || matches!(envelope_mode, PromptEnvelopeMode::FastChipPreseeded(_));
-        let job_cancel = Arc::clone(&job.cancel);
-        let shutdown_flag = Arc::clone(&global_shutdown);
+        let job_cancel = job.cancel.clone();
+        *active_job_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(job_cancel.clone());
+        let shutdown_tok = global_shutdown.clone();
 
         match job.sink {
             JobSink::Unary(reply_tx) => {
                 let mut aborted = false;
-                let mut on_piece = |_piece: &str| {
-                    if job_cancel.load(Ordering::Acquire) || shutdown_flag.load(Ordering::Acquire) {
-                        aborted = true;
-                        return false;
+                let exec_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut on_piece = |_piece: &str| {
+                        if job_cancel.is_cancelled()
+                            || shutdown_tok.is_cancelled()
+                            || reply_tx.is_closed()
+                        {
+                            aborted = true;
+                            return false;
+                        }
+                        true
+                    };
+                    execute_model_generation(
+                        model.as_mut(),
+                        &prompt,
+                        effective_max_tokens,
+                        job.temperature,
+                        job.top_k,
+                        job.top_p,
+                        job.seed,
+                        prefix_cache_active,
+                        grammar_mask,
+                        &job_cancel,
+                        &shutdown_tok,
+                        &mut on_piece,
+                    )
+                }));
+
+                let (mut outcome, retain_kv) = match exec_result {
+                    Ok(pair) => pair,
+                    Err(panic_payload) => {
+                        let panic_msg = format!(
+                            "native inference worker panicked: {}",
+                            panic_payload_to_string(&panic_payload)
+                        );
+                        worker_health.record_worker_dead(panic_msg.clone());
+                        let _ = reply_tx.send(Err(NativeInferenceError::WorkerFaulted(panic_msg)));
+                        break;
                     }
-                    true
                 };
-                let (mut outcome, retain_kv) = execute_model_generation(
-                    model.as_mut(),
-                    &prompt,
-                    effective_max_tokens,
-                    job.temperature,
-                    job.top_k,
-                    job.top_p,
-                    job.seed,
-                    prefix_cache_active,
-                    grammar_mask,
-                    &mut on_piece,
-                );
+
+                if let Some(fatal) = model.worker_fatal_error() {
+                    worker_health.record_degraded(fatal);
+                }
 
                 let was_cancelled = aborted
-                    || job_cancel.load(Ordering::Acquire)
-                    || shutdown_flag.load(Ordering::Acquire)
+                    || job_cancel.is_cancelled()
+                    || shutdown_tok.is_cancelled()
                     || reply_tx.is_closed()
+                    || matches!(&outcome, Err(NativeInferenceError::Cancelled(_)))
                     || matches!(&outcome, Ok((res, _)) if res.finish_reason == "cancelled");
 
                 finalize_turn_kv_and_telemetry(
@@ -1885,46 +2637,78 @@ fn run_inference_worker(
                 );
 
                 apply_envelope_completion(&mut outcome, &envelope_mode, was_cancelled);
-                let payload = outcome.map_err(|err| err.to_string());
-                let _ = reply_tx.send(payload);
+                let _ = reply_tx.send(outcome);
             }
             JobSink::Stream(event_tx) => {
                 let mut aborted = false;
-                let mut on_piece = |piece: &str| {
-                    if job_cancel.load(Ordering::Acquire)
-                        || shutdown_flag.load(Ordering::Acquire)
-                        || event_tx.is_closed()
-                    {
-                        aborted = true;
-                        return false;
+                let rt_ref = rt_handle.as_ref();
+                let exec_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut on_piece = |piece: &str| {
+                        if job_cancel.is_cancelled()
+                            || shutdown_tok.is_cancelled()
+                            || event_tx.is_closed()
+                        {
+                            aborted = true;
+                            return false;
+                        }
+                        if !buffer_for_tool_extraction
+                            && !send_stream_event_bounded(
+                                rt_ref,
+                                &event_tx,
+                                StreamTokenEvent::Piece(piece.to_owned()),
+                                &job_cancel,
+                                &shutdown_tok,
+                            )
+                        {
+                            aborted = true;
+                            return false;
+                        }
+                        true
+                    };
+                    execute_model_generation(
+                        model.as_mut(),
+                        &prompt,
+                        effective_max_tokens,
+                        job.temperature,
+                        job.top_k,
+                        job.top_p,
+                        job.seed,
+                        prefix_cache_active,
+                        grammar_mask,
+                        &job_cancel,
+                        &shutdown_tok,
+                        &mut on_piece,
+                    )
+                }));
+
+                let (mut outcome, retain_kv) = match exec_result {
+                    Ok(pair) => pair,
+                    Err(panic_payload) => {
+                        let panic_msg = format!(
+                            "native inference worker panicked: {}",
+                            panic_payload_to_string(&panic_payload)
+                        );
+                        worker_health.record_worker_dead(panic_msg.clone());
+                        let _ = send_stream_event_bounded(
+                            rt_ref,
+                            &event_tx,
+                            StreamTokenEvent::Error(NativeInferenceError::WorkerFaulted(panic_msg)),
+                            &job_cancel,
+                            &shutdown_tok,
+                        );
+                        break;
                     }
-                    if !buffer_for_tool_extraction
-                        && event_tx
-                            .send(StreamTokenEvent::Piece(piece.to_owned()))
-                            .is_err()
-                    {
-                        aborted = true;
-                        return false;
-                    }
-                    true
                 };
-                let (mut outcome, retain_kv) = execute_model_generation(
-                    model.as_mut(),
-                    &prompt,
-                    effective_max_tokens,
-                    job.temperature,
-                    job.top_k,
-                    job.top_p,
-                    job.seed,
-                    prefix_cache_active,
-                    grammar_mask,
-                    &mut on_piece,
-                );
+
+                if let Some(fatal) = model.worker_fatal_error() {
+                    worker_health.record_degraded(fatal);
+                }
 
                 let was_cancelled = aborted
-                    || job_cancel.load(Ordering::Acquire)
-                    || shutdown_flag.load(Ordering::Acquire)
+                    || job_cancel.is_cancelled()
+                    || shutdown_tok.is_cancelled()
                     || event_tx.is_closed()
+                    || matches!(&outcome, Err(NativeInferenceError::Cancelled(_)))
                     || matches!(&outcome, Ok((res, _)) if res.finish_reason == "cancelled");
 
                 finalize_turn_kv_and_telemetry(
@@ -1940,19 +2724,24 @@ fn run_inference_worker(
                 );
 
                 apply_envelope_completion(&mut outcome, &envelope_mode, was_cancelled);
-                match outcome {
-                    Ok((res, hit_tokens)) => {
-                        let _ = event_tx.send(StreamTokenEvent::Finished(res, hit_tokens));
-                    }
-                    Err(err) => {
-                        let _ = event_tx.send(StreamTokenEvent::Error(err.to_string()));
-                    }
+                if !was_cancelled {
+                    let terminal_event = match outcome {
+                        Ok((res, hit_tokens)) => StreamTokenEvent::Finished(res, hit_tokens),
+                        Err(err) => StreamTokenEvent::Error(err),
+                    };
+                    let _ = send_stream_event_bounded(
+                        rt_ref,
+                        &event_tx,
+                        terminal_event,
+                        &job_cancel,
+                        &shutdown_tok,
+                    );
                 }
             }
         }
     }
 
-    debug!("selfware-native-infer worker thread exiting cleanly");
+    debug!("selfware-native-infer worker thread exiting");
 }
 
 // ============================================================================
@@ -1965,6 +2754,7 @@ struct ModelMetadata {
     architecture: String,
     cpu_isa: CpuIsa,
     max_context: usize,
+    reported_max_context: Option<usize>,
     created_ts: u64,
     prefix_cache_enabled: bool,
 }
@@ -1975,6 +2765,8 @@ struct ServerState {
     live_compute_backend: Arc<AtomicU8>,
     latest_kv_stats: Arc<RwLock<KvCacheStats>>,
     prefix_telemetry: Arc<RwLock<PrefixCacheTelemetry>>,
+    worker_health: Arc<WorkerHealthTracker>,
+    worker_shutdown: NativeCancellationToken,
     job_tx: std_mpsc::SyncSender<InferenceJob>,
 }
 
@@ -2009,6 +2801,8 @@ struct ChatCompletionRequest {
     seed: Option<u64>,
     #[serde(default)]
     stream: Option<bool>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2035,7 +2829,10 @@ struct HealthResponse {
     model: String,
     cpu_isa: &'static str,
     compute_backend: &'static str,
-    max_context: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_context: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker_error: Option<String>,
     kv_cache: KvCacheStats,
     prefix_cache: PrefixCacheTelemetry,
 }
@@ -2052,7 +2849,8 @@ struct ModelCard {
     object: &'static str,
     created: u64,
     owned_by: &'static str,
-    max_model_len: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_model_len: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2145,6 +2943,37 @@ fn error_response(
     (status, Json(body)).into_response()
 }
 
+fn native_error_response(err: &NativeInferenceError) -> Response {
+    let msg = err.to_string();
+    error_response(
+        err.http_status(),
+        &msg,
+        err.error_type(),
+        Some(err.error_code()),
+    )
+}
+
+fn make_sse_error_event(err: &NativeInferenceError) -> Event {
+    let payload = json!({
+        "error": {
+            "message": err.to_string(),
+            "type": err.error_type(),
+            "code": err.error_code(),
+        }
+    });
+    Event::default().event("error").data(payload.to_string())
+}
+
+fn resolve_request_timeout(explicit_ms: Option<u64>) -> Option<Duration> {
+    if let Some(ms) = explicit_ms.filter(|&v| v > 0) {
+        return Some(Duration::from_millis(ms));
+    }
+    std::env::var("SELFWARE_NATIVE_REQUEST_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+}
 fn unix_timestamp_now() -> u64 {
     Utc::now().timestamp().max(0) as u64
 }
@@ -2383,6 +3212,11 @@ fn parse_tool_choice(
                     "malformed tool_choice object: expected non-empty function.name".to_string(),
                 );
             };
+            if declared_names.is_empty() {
+                return Err(format!(
+                    "tool_choice function `{fn_name}` requires a non-empty tools array"
+                ));
+            }
             if !declared_names.iter().any(|n| n == fn_name) {
                 return Err(format!(
                     "tool_choice function `{fn_name}` is not present in the supplied tools array"
@@ -2397,17 +3231,94 @@ fn parse_tool_choice(
     }
 }
 
+/// Validate across ALL native & subprocess models that required or named-function
+/// `tool_choice` produced at least one valid declared tool call with JSON-object arguments.
+fn validate_tool_choice_satisfaction(
+    tool_choice: &NativeToolChoice,
+    declared_tool_names: &[String],
+    extracted_calls: Option<&[OpenAiToolCall]>,
+) -> std::result::Result<(), NativeInferenceError> {
+    match tool_choice {
+        NativeToolChoice::None | NativeToolChoice::Auto => Ok(()),
+        NativeToolChoice::Required => {
+            let Some(calls) = extracted_calls.filter(|c| !c.is_empty()) else {
+                return Err(NativeInferenceError::ToolChoiceUnsatisfied {
+                    expected: "at least one declared tool call".to_string(),
+                    detail: "model completed without emitting a valid tool call".to_string(),
+                });
+            };
+            for call in calls {
+                if !declared_tool_names.iter().any(|d| d == &call.function.name) {
+                    return Err(NativeInferenceError::ToolChoiceUnsatisfied {
+                        expected: format!("declared tools {:?}", declared_tool_names),
+                        detail: format!("model invoked undeclared tool `{}`", call.function.name),
+                    });
+                }
+                let valid_obj = serde_json::from_str::<Value>(&call.function.arguments)
+                    .is_ok_and(|v| v.is_object());
+                if !valid_obj {
+                    return Err(NativeInferenceError::ToolChoiceUnsatisfied {
+                        expected: format!(
+                            "valid JSON argument object for `{}`",
+                            call.function.name
+                        ),
+                        detail: "extracted tool arguments were not a JSON object".to_string(),
+                    });
+                }
+            }
+            Ok(())
+        }
+        NativeToolChoice::Function(required_name) => {
+            let Some(calls) = extracted_calls.filter(|c| !c.is_empty()) else {
+                return Err(NativeInferenceError::ToolChoiceUnsatisfied {
+                    expected: format!("function `{required_name}`"),
+                    detail: format!(
+                        "model completed without invoking required tool `{required_name}`"
+                    ),
+                });
+            };
+            if !declared_tool_names.iter().any(|d| d == required_name) {
+                return Err(NativeInferenceError::ToolChoiceUnsatisfied {
+                    expected: format!("declared function `{required_name}`"),
+                    detail: format!("tool `{required_name}` was not declared in tools"),
+                });
+            }
+            for call in calls {
+                if call.function.name != *required_name {
+                    return Err(NativeInferenceError::ToolChoiceUnsatisfied {
+                        expected: format!("function `{required_name}`"),
+                        detail: format!(
+                            "model invoked `{}` instead of required `{required_name}`",
+                            call.function.name
+                        ),
+                    });
+                }
+                let valid_obj = serde_json::from_str::<Value>(&call.function.arguments)
+                    .is_ok_and(|v| v.is_object());
+                if !valid_obj {
+                    return Err(NativeInferenceError::ToolChoiceUnsatisfied {
+                        expected: format!("valid JSON argument object for `{required_name}`"),
+                        detail: "extracted tool arguments were not a JSON object".to_string(),
+                    });
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 fn extract_openai_tool_calls(
     raw_text: &str,
     tools_supplied: bool,
 ) -> (String, Option<Vec<OpenAiToolCall>>) {
-    if !tools_supplied && !contains_tool_call_marker(raw_text) {
-        return (raw_text.to_string(), None);
+    let cleaned = strip_lfm3_latent_and_empty_think(raw_text);
+    if !tools_supplied && !contains_tool_call_marker(&cleaned) {
+        return (cleaned, None);
     }
 
-    let parsed = parse_tool_calls(raw_text);
+    let parsed = parse_tool_calls(&cleaned);
     if parsed.tool_calls.is_empty() {
-        return (raw_text.to_string(), None);
+        return (cleaned, None);
     }
 
     let calls = parsed
@@ -2425,7 +3336,10 @@ fn extract_openai_tool_calls(
         })
         .collect();
 
-    (parsed.text_content, Some(calls))
+    (
+        strip_lfm3_latent_and_empty_think(&parsed.text_content),
+        Some(calls),
+    )
 }
 
 // ============================================================================
@@ -2445,22 +3359,30 @@ async fn health_handler(State(state): State<ServerState>) -> impl IntoResponse {
         .clone();
 
     let live_backend = decode_compute_backend(state.live_compute_backend.load(Ordering::Acquire));
+    let (degraded, worker_error) = state.worker_health.snapshot(&state.worker_shutdown);
+
+    let (http_status, status_str, neural_live) = if degraded {
+        (StatusCode::SERVICE_UNAVAILABLE, "degraded", false)
+    } else {
+        (StatusCode::OK, "ok", true)
+    };
 
     let payload = HealthResponse {
-        status: "ok",
+        status: status_str,
         engine: NATIVE_ENGINE_LABEL,
         engine_kind: EngineKind::InProcessRust.as_str(),
-        neural_inference: true,
+        neural_inference: neural_live,
         is_stub: false,
         architecture: state.meta.architecture.clone(),
         model: state.meta.model_id.clone(),
         cpu_isa: state.meta.cpu_isa.label(),
         compute_backend: live_backend.as_str(),
-        max_context: state.meta.max_context,
+        max_context: state.meta.reported_max_context,
+        worker_error: if degraded { worker_error } else { None },
         kv_cache,
         prefix_cache,
     };
-    (StatusCode::OK, Json(payload))
+    (http_status, Json(payload))
 }
 
 async fn models_handler(State(state): State<ServerState>) -> impl IntoResponse {
@@ -2471,7 +3393,7 @@ async fn models_handler(State(state): State<ServerState>) -> impl IntoResponse {
             object: "model",
             created: state.meta.created_ts,
             owned_by: NATIVE_ENGINE_LABEL,
-            max_model_len: state.meta.max_context,
+            max_model_len: state.meta.reported_max_context,
         }],
     };
     (StatusCode::OK, Json(payload))
@@ -2516,9 +3438,17 @@ async fn chat_completions_handler(
     };
 
     let messages = normalize_input_messages(&state.meta.architecture, &req.messages);
-    let tools_supplied =
-        !matches!(tool_choice, NativeToolChoice::None) && has_non_empty_tools(req.tools.as_ref());
-    let fast_chip_active = req.fast_chip.unwrap_or(false) || req.chip_mode.unwrap_or(false);
+    let is_tool_none = matches!(tool_choice, NativeToolChoice::None);
+    let effective_tools = if is_tool_none { None } else { req.tools };
+    let effective_allowed_chips = if is_tool_none {
+        None
+    } else {
+        req.allowed_chips
+    };
+    let declared_tool_names = collect_declared_tool_names(effective_tools.as_ref());
+    let tools_supplied = !is_tool_none && !declared_tool_names.is_empty();
+    let fast_chip_active =
+        !is_tool_none && (req.fast_chip.unwrap_or(false) || req.chip_mode.unwrap_or(false));
     let sse_mode = match &tool_choice {
         NativeToolChoice::None => SseToolExtractionMode::Skip,
         NativeToolChoice::Required | NativeToolChoice::Function(_) => {
@@ -2556,6 +3486,7 @@ async fn chat_completions_handler(
         .unwrap_or(0.95);
     let seed = req.seed.unwrap_or(42);
     let stream_requested = req.stream.unwrap_or(false);
+    let request_timeout = resolve_request_timeout(req.timeout_ms);
     let response_model = req
         .model
         .as_deref()
@@ -2566,22 +3497,23 @@ async fn chat_completions_handler(
     let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     let created = unix_timestamp_now();
 
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = NativeCancellationToken::new();
 
     if stream_requested {
-        let (event_tx, event_rx) = mpsc::unbounded_channel::<StreamTokenEvent>();
+        let (event_tx, event_rx) = mpsc::channel::<StreamTokenEvent>(NATIVE_SSE_CHANNEL_CAPACITY);
+        let sse_tool_choice = tool_choice.clone();
         let job = InferenceJob {
             messages,
-            tools: req.tools,
+            tools: effective_tools,
             tool_choice,
             fast_chip_active,
-            allowed_chips: req.allowed_chips,
+            allowed_chips: effective_allowed_chips,
             max_tokens,
             temperature,
             top_k,
             top_p,
             seed,
-            cancel: Arc::clone(&cancel),
+            cancel: cancel.clone(),
             sink: JobSink::Stream(event_tx),
         };
 
@@ -2596,10 +3528,13 @@ async fn chat_completions_handler(
                 );
             }
             Err(std_mpsc::TrySendError::Disconnected(_)) => {
+                state
+                    .worker_health
+                    .record_worker_dead("native inference worker queue is disconnected");
                 return error_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "native inference worker unavailable",
-                    "server_error",
+                    "worker_error",
                     Some("worker_closed"),
                 );
             }
@@ -2607,11 +3542,15 @@ async fn chat_completions_handler(
 
         let sse_stream = build_sse_stream(
             event_rx,
-            CancelOnDrop(cancel),
+            CancelOnDrop::new(cancel, request_timeout),
             completion_id,
             created,
             response_model,
             sse_mode,
+            sse_tool_choice,
+            declared_tool_names,
+            Arc::clone(&state.worker_health),
+            state.worker_shutdown.clone(),
         );
         return Sse::new(sse_stream)
             .keep_alive(KeepAlive::default())
@@ -2619,19 +3558,20 @@ async fn chat_completions_handler(
     }
 
     let (reply_tx, reply_rx) = oneshot::channel();
-    let skip_tool_extraction = matches!(tool_choice, NativeToolChoice::None);
+    let skip_tool_extraction = is_tool_none;
+    let expected_tool_choice = tool_choice.clone();
     let job = InferenceJob {
         messages,
-        tools: req.tools,
+        tools: effective_tools,
         tool_choice,
         fast_chip_active,
-        allowed_chips: req.allowed_chips,
+        allowed_chips: effective_allowed_chips,
         max_tokens,
         temperature,
         top_k,
         top_p,
         seed,
-        cancel: Arc::clone(&cancel),
+        cancel: cancel.clone(),
         sink: JobSink::Unary(reply_tx),
     };
 
@@ -2646,50 +3586,48 @@ async fn chat_completions_handler(
             );
         }
         Err(std_mpsc::TrySendError::Disconnected(_)) => {
+            state
+                .worker_health
+                .record_worker_dead("native inference worker queue is disconnected");
             return error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "native inference worker unavailable",
-                "server_error",
+                "worker_error",
                 Some("worker_closed"),
             );
         }
     }
 
-    let _cancel_guard = CancelOnDrop(cancel);
+    let _cancel_guard = CancelOnDrop::new(cancel, request_timeout);
     let (result, prefix_cache_hit_tokens) = match reply_rx.await {
         Ok(Ok(pair)) => pair,
-        Ok(Err(err_msg)) => {
-            if err_msg.contains("exceeds engine max_context") {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    &err_msg,
-                    "invalid_request_error",
-                    Some("context_length_exceeded"),
-                );
-            }
-            warn!(error = %err_msg, "native inference generation failed");
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &err_msg,
-                "server_error",
-                Some("inference_error"),
-            );
+        Ok(Err(native_err)) => {
+            warn!(error = %native_err, "native inference generation failed");
+            return native_error_response(&native_err);
         }
         Err(_) => {
-            return error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "native inference worker terminated before completing request",
-                "server_error",
-                Some("worker_closed"),
-            );
+            let (_, recorded) = state.worker_health.snapshot(&state.worker_shutdown);
+            let msg = recorded.unwrap_or_else(|| {
+                "native inference worker terminated before completing request".to_string()
+            });
+            state.worker_health.record_worker_dead(msg.clone());
+            let fault = NativeInferenceError::WorkerFaulted(msg);
+            return native_error_response(&fault);
         }
     };
 
     let (content, tool_calls) = if skip_tool_extraction {
-        (result.text.clone(), None)
+        (strip_lfm3_latent_and_empty_think(&result.text), None)
     } else {
         extract_openai_tool_calls(&result.text, tools_supplied)
     };
+    if let Err(unsatisfied) = validate_tool_choice_satisfaction(
+        &expected_tool_choice,
+        &declared_tool_names,
+        tool_calls.as_deref(),
+    ) {
+        return native_error_response(&unsatisfied);
+    }
     let finish_reason = if tool_calls.is_some() {
         "tool_calls".to_string()
     } else if result.finish_reason.trim().is_empty() {
@@ -3215,17 +4153,23 @@ fn step_auto_lookahead(
 }
 
 struct SseStreamState {
-    rx: mpsc::UnboundedReceiver<StreamTokenEvent>,
+    rx: mpsc::Receiver<StreamTokenEvent>,
     _cancel_guard: CancelOnDrop,
     id: String,
     created: u64,
     model: String,
     mode: SseToolExtractionMode,
+    tool_choice: NativeToolChoice,
+    declared_tool_names: Vec<String>,
+    worker_health: Arc<WorkerHealthTracker>,
+    worker_shutdown: NativeCancellationToken,
     pending_buf: String,
     prev_char_is_ident: bool,
     at_line_indent: bool,
     in_fence: Option<MarkdownFenceKind>,
     in_tool_capture: bool,
+    emitted_content: bool,
+    stripped_lfm3_artifact: bool,
     sent_role: bool,
     pending_events: VecDeque<Event>,
     finished: bool,
@@ -3245,13 +4189,12 @@ fn make_sse_content_chunk(st: &SseStreamState, content: &str) -> Value {
     })
 }
 
-fn queue_extracted_sse_chunks(
+fn queue_extracted_sse_chunks_from_parsed(
     st: &mut SseStreamState,
-    raw_text: &str,
-    tools_supplied: bool,
+    content: String,
+    tool_calls: Option<Vec<OpenAiToolCall>>,
     finish_reason: &mut String,
 ) {
-    let (content, tool_calls) = extract_openai_tool_calls(raw_text, tools_supplied);
     if !content.is_empty() {
         let content_chunk = make_sse_content_chunk(st, &content);
         st.pending_events
@@ -3290,13 +4233,28 @@ fn queue_extracted_sse_chunks(
     }
 }
 
+fn queue_extracted_sse_chunks(
+    st: &mut SseStreamState,
+    raw_text: &str,
+    tools_supplied: bool,
+    finish_reason: &mut String,
+) {
+    let (content, tool_calls) = extract_openai_tool_calls(raw_text, tools_supplied);
+    queue_extracted_sse_chunks_from_parsed(st, content, tool_calls, finish_reason);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_sse_stream(
-    rx: mpsc::UnboundedReceiver<StreamTokenEvent>,
+    rx: mpsc::Receiver<StreamTokenEvent>,
     cancel_guard: CancelOnDrop,
     id: String,
     created: u64,
     model: String,
     mode: SseToolExtractionMode,
+    tool_choice: NativeToolChoice,
+    declared_tool_names: Vec<String>,
+    worker_health: Arc<WorkerHealthTracker>,
+    worker_shutdown: NativeCancellationToken,
 ) -> impl Stream<Item = std::result::Result<Event, Infallible>> + Send + 'static {
     let initial = SseStreamState {
         rx,
@@ -3305,11 +4263,17 @@ fn build_sse_stream(
         created,
         model,
         mode,
+        tool_choice,
+        declared_tool_names,
+        worker_health,
+        worker_shutdown,
         pending_buf: String::new(),
         prev_char_is_ident: false,
         at_line_indent: true,
         in_fence: None,
         in_tool_capture: false,
+        emitted_content: false,
+        stripped_lfm3_artifact: false,
         sent_role: false,
         pending_events: VecDeque::new(),
         finished: false,
@@ -3344,8 +4308,24 @@ fn build_sse_stream(
             match st.rx.recv().await {
                 Some(StreamTokenEvent::Piece(piece)) => match st.mode {
                     SseToolExtractionMode::Skip => {
-                        let chunk = make_sse_content_chunk(&st, &piece);
-                        return Some((Ok(Event::default().data(chunk.to_string())), st));
+                        st.pending_buf.push_str(&piece);
+                        let safe_len = sanitize_lfm3_stream_buffer(
+                            &mut st.pending_buf,
+                            false,
+                            &mut st.stripped_lfm3_artifact,
+                        );
+                        let safe_len = if !st.emitted_content && st.stripped_lfm3_artifact {
+                            trim_leading_ws_adjust_len(&mut st.pending_buf, safe_len)
+                        } else {
+                            safe_len
+                        };
+                        if safe_len > 0 {
+                            let flush: String = st.pending_buf.drain(..safe_len).collect();
+                            st.emitted_content = true;
+                            let chunk = make_sse_content_chunk(&st, &flush);
+                            return Some((Ok(Event::default().data(chunk.to_string())), st));
+                        }
+                        continue;
                     }
                     SseToolExtractionMode::FullBuffer => {
                         continue;
@@ -3355,8 +4335,21 @@ fn build_sse_stream(
                         if st.in_tool_capture {
                             continue;
                         }
+                        let safe_len = sanitize_lfm3_stream_buffer(
+                            &mut st.pending_buf,
+                            false,
+                            &mut st.stripped_lfm3_artifact,
+                        );
+                        let safe_len = if !st.emitted_content && st.stripped_lfm3_artifact {
+                            trim_leading_ws_adjust_len(&mut st.pending_buf, safe_len)
+                        } else {
+                            safe_len
+                        };
+                        if safe_len == 0 {
+                            continue;
+                        }
                         let step = step_auto_lookahead(
-                            &st.pending_buf,
+                            &st.pending_buf[..safe_len],
                             st.prev_char_is_ident,
                             st.at_line_indent,
                             st.in_fence,
@@ -3370,6 +4363,7 @@ fn build_sse_stream(
                         }
                         if step.flush_len > 0 {
                             let flush: String = st.pending_buf.drain(..step.flush_len).collect();
+                            st.emitted_content = true;
                             let chunk = make_sse_content_chunk(&st, &flush);
                             return Some((Ok(Event::default().data(chunk.to_string())), st));
                         }
@@ -3384,37 +4378,86 @@ fn build_sse_stream(
                     };
 
                     match st.mode {
-                        SseToolExtractionMode::Skip => {}
+                        SseToolExtractionMode::Skip => {
+                            if !st.pending_buf.is_empty() {
+                                let _ = sanitize_lfm3_stream_buffer(
+                                    &mut st.pending_buf,
+                                    true,
+                                    &mut st.stripped_lfm3_artifact,
+                                );
+                                if !st.emitted_content && st.stripped_lfm3_artifact {
+                                    let trimmed = st.pending_buf.trim_start().len();
+                                    let drain_len = st.pending_buf.len() - trimmed;
+                                    if drain_len > 0 {
+                                        st.pending_buf.drain(..drain_len);
+                                    }
+                                }
+                                let tail = std::mem::take(&mut st.pending_buf);
+                                let cleaned = if st.stripped_lfm3_artifact {
+                                    tail.trim_end().to_string()
+                                } else {
+                                    tail
+                                };
+                                if !cleaned.is_empty() {
+                                    let content_chunk = make_sse_content_chunk(&st, &cleaned);
+                                    st.pending_events.push_back(
+                                        Event::default().data(content_chunk.to_string()),
+                                    );
+                                }
+                            }
+                        }
                         SseToolExtractionMode::FullBuffer => {
-                            queue_extracted_sse_chunks(
+                            let (content, tool_calls) = extract_openai_tool_calls(&res.text, true);
+                            if let Err(unsatisfied) = validate_tool_choice_satisfaction(
+                                &st.tool_choice,
+                                &st.declared_tool_names,
+                                tool_calls.as_deref(),
+                            ) {
+                                st.finished = true;
+                                return Some((Ok(make_sse_error_event(&unsatisfied)), st));
+                            }
+                            queue_extracted_sse_chunks_from_parsed(
                                 &mut st,
-                                &res.text,
-                                true,
+                                content,
+                                tool_calls,
                                 &mut finish_reason,
                             );
                         }
                         SseToolExtractionMode::AutoLookahead { tools_supplied } => {
                             if !st.in_tool_capture && !st.pending_buf.is_empty() {
-                                let step = step_auto_lookahead(
-                                    &st.pending_buf,
-                                    st.prev_char_is_ident,
-                                    st.at_line_indent,
-                                    st.in_fence,
+                                let safe_len = sanitize_lfm3_stream_buffer(
+                                    &mut st.pending_buf,
                                     true,
+                                    &mut st.stripped_lfm3_artifact,
                                 );
-                                st.prev_char_is_ident = step.prev_char_is_ident;
-                                st.at_line_indent = step.at_line_indent;
-                                st.in_fence = step.in_fence;
-                                if step.enter_tool_capture {
-                                    st.in_tool_capture = true;
-                                }
-                                if step.flush_len > 0 {
-                                    let flush: String =
-                                        st.pending_buf.drain(..step.flush_len).collect();
-                                    let content_chunk = make_sse_content_chunk(&st, &flush);
-                                    st.pending_events.push_back(
-                                        Event::default().data(content_chunk.to_string()),
+                                let safe_len = if !st.emitted_content && st.stripped_lfm3_artifact {
+                                    trim_leading_ws_adjust_len(&mut st.pending_buf, safe_len)
+                                } else {
+                                    safe_len
+                                };
+                                if safe_len > 0 {
+                                    let step = step_auto_lookahead(
+                                        &st.pending_buf[..safe_len],
+                                        st.prev_char_is_ident,
+                                        st.at_line_indent,
+                                        st.in_fence,
+                                        true,
                                     );
+                                    st.prev_char_is_ident = step.prev_char_is_ident;
+                                    st.at_line_indent = step.at_line_indent;
+                                    st.in_fence = step.in_fence;
+                                    if step.enter_tool_capture {
+                                        st.in_tool_capture = true;
+                                    }
+                                    if step.flush_len > 0 {
+                                        let flush: String =
+                                            st.pending_buf.drain(..step.flush_len).collect();
+                                        st.emitted_content = true;
+                                        let content_chunk = make_sse_content_chunk(&st, &flush);
+                                        st.pending_events.push_back(
+                                            Event::default().data(content_chunk.to_string()),
+                                        );
+                                    }
                                 }
                             }
                             let buffered = std::mem::take(&mut st.pending_buf);
@@ -3426,9 +4469,17 @@ fn build_sse_stream(
                                     &mut finish_reason,
                                 );
                             } else if !buffered.is_empty() {
-                                let content_chunk = make_sse_content_chunk(&st, &buffered);
-                                st.pending_events
-                                    .push_back(Event::default().data(content_chunk.to_string()));
+                                let cleaned = if st.stripped_lfm3_artifact {
+                                    buffered.trim_end().to_string()
+                                } else {
+                                    buffered
+                                };
+                                if !cleaned.is_empty() {
+                                    let content_chunk = make_sse_content_chunk(&st, &cleaned);
+                                    st.pending_events.push_back(
+                                        Event::default().data(content_chunk.to_string()),
+                                    );
+                                }
                             }
                         }
                     }
@@ -3453,21 +4504,24 @@ fn build_sse_stream(
                     let first = st.pending_events.pop_front().expect("queued SSE event");
                     return Some((Ok(first), st));
                 }
-                Some(StreamTokenEvent::Error(err_msg)) => {
-                    let err_chunk = json!({
-                        "error": {
-                            "message": err_msg,
-                            "type": "server_error",
-                            "code": "inference_error",
-                        }
-                    });
-                    st.pending_events.push_back(Event::default().data("[DONE]"));
+                Some(StreamTokenEvent::Error(native_err)) => {
+                    // Never emit a clean `finish_reason: "stop"` or terminal `[DONE]`
+                    // after a generation, grammar-mask, subprocess, or worker error.
                     st.finished = true;
-                    return Some((Ok(Event::default().data(err_chunk.to_string())), st));
+                    return Some((Ok(make_sse_error_event(&native_err)), st));
                 }
                 None => {
+                    // Worker channel dropped unexpectedly before `Finished`: never treat
+                    // worker death/channel drop as clean EOF `[DONE]`.
+                    let (_, recorded) = st.worker_health.snapshot(&st.worker_shutdown);
+                    let msg = recorded.unwrap_or_else(|| {
+                        "native inference worker channel closed unexpectedly before completion"
+                            .to_string()
+                    });
+                    st.worker_health.record_worker_dead(msg.clone());
+                    let fault = NativeInferenceError::WorkerFaulted(msg);
                     st.finished = true;
-                    return Some((Ok(Event::default().data("[DONE]")), st));
+                    return Some((Ok(make_sse_error_event(&fault)), st));
                 }
             }
         }
@@ -3496,12 +4550,18 @@ pub struct NativeServerHandle {
     port: u16,
     meta: Arc<ModelMetadata>,
     live_compute_backend: Arc<AtomicU8>,
+    worker_health: Arc<WorkerHealthTracker>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     server_task: Option<TaskJoinHandle<Result<()>>>,
     worker_thread: Option<ThreadJoinHandle<()>>,
     job_tx: Option<std_mpsc::SyncSender<InferenceJob>>,
-    worker_shutdown: Arc<AtomicBool>,
+    worker_shutdown: NativeCancellationToken,
+    active_job_cancel: Arc<std::sync::Mutex<Option<NativeCancellationToken>>>,
 }
+
+/// Hard timeout when joining the dedicated OS inference worker thread during
+/// [`NativeServerHandle::shutdown`] so a wedged worker can never hang shutdown.
+pub const NATIVE_WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl fmt::Debug for NativeServerHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -3560,21 +4620,43 @@ impl NativeServerHandle {
         self.meta.prefix_cache_enabled
     }
 
+    /// Whether the dedicated inference worker is currently healthy (`true`) or
+    /// degraded/faulted (`false`).
+    pub fn is_worker_healthy(&self) -> bool {
+        let (degraded, _) = self.worker_health.snapshot(&self.worker_shutdown);
+        !degraded
+    }
+
     /// Gracefully shut down the HTTP listener, abort any in-flight generation,
     /// and join both the Axum server task and the dedicated OS inference worker
-    /// thread.
-    pub async fn shutdown(mut self) {
-        self.worker_shutdown.store(true, Ordering::Release);
+    /// thread within [`NATIVE_WORKER_SHUTDOWN_TIMEOUT`].
+    pub async fn shutdown(self) {
+        self.shutdown_with_timeout(NATIVE_WORKER_SHUTDOWN_TIMEOUT)
+            .await;
+    }
+
+    /// Bounded shutdown variant allowing callers/tests to specify an explicit
+    /// worker-join ceiling.
+    pub async fn shutdown_with_timeout(mut self, worker_timeout: Duration) {
+        self.worker_shutdown.cancel();
+        if let Some(active_cancel) = self
+            .active_job_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            active_cancel.cancel();
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
         if let Some(mut task) = self.server_task.take() {
-            if tokio::time::timeout(std::time::Duration::from_secs(2), &mut task)
+            if tokio::time::timeout(Duration::from_secs(2), &mut task)
                 .await
                 .is_err()
             {
                 task.abort();
-                let _ = task.await;
+                let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
             }
         }
         // Dropping the remaining sender closes the channel after the router has
@@ -3582,17 +4664,34 @@ impl NativeServerHandle {
         // to return `Disconnected` immediately and exit cleanly.
         self.job_tx = None;
         if let Some(handle) = self.worker_thread.take() {
-            let _ = tokio::task::spawn_blocking(move || {
+            let mut join_task = tokio::task::spawn_blocking(move || {
                 let _ = handle.join();
-            })
-            .await;
+            });
+            if tokio::time::timeout(worker_timeout, &mut join_task)
+                .await
+                .is_err()
+            {
+                join_task.abort();
+                tracing::warn!(
+                    timeout_ms = worker_timeout.as_millis() as u64,
+                    "native inference worker thread did not exit within bounded shutdown timeout; detaching"
+                );
+            }
         }
     }
 }
 
 impl Drop for NativeServerHandle {
     fn drop(&mut self) {
-        self.worker_shutdown.store(true, Ordering::Release);
+        self.worker_shutdown.cancel();
+        if let Some(active_cancel) = self
+            .active_job_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            active_cancel.cancel();
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -3622,7 +4721,8 @@ fn format_client_host(host: &str) -> String {
 
 /// Spawn an in-process pure-Rust OpenAI-compatible HTTP server backed by
 /// `model` on `host:port` using [`NativeServerConfig::default`] (prefix
-/// caching disabled; `reset_kv()` runs after every request).
+/// caching enabled by default when [`NativeCausalModel::supports_prefix_cache`]
+/// returns `true`).
 ///
 /// Passing `port = 0` binds an OS-assigned ephemeral port discoverable via
 /// [`NativeServerHandle::port`], [`NativeServerHandle::base_url`], and
@@ -3666,6 +4766,7 @@ pub async fn spawn_native_openai_server_with_config(
         architecture: model.architecture().to_string(),
         cpu_isa: model.cpu_isa(),
         max_context: model.max_context(),
+        reported_max_context: model.measured_max_context(),
         created_ts: unix_timestamp_now(),
         prefix_cache_enabled,
     });
@@ -3678,13 +4779,19 @@ pub async fn spawn_native_openai_server_with_config(
         saved_prefill_tokens: 0,
         cached_tokens: model.cached_prefix_len(),
     }));
-    let worker_shutdown = Arc::new(AtomicBool::new(false));
+    let worker_shutdown = NativeCancellationToken::new();
+    let active_job_cancel: Arc<std::sync::Mutex<Option<NativeCancellationToken>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let worker_health = Arc::new(WorkerHealthTracker::new());
     let (job_tx, job_rx) = std_mpsc::sync_channel::<InferenceJob>(NATIVE_QUEUE_CAPACITY);
+    let rt_handle = tokio::runtime::Handle::try_current().ok();
 
     let worker_backend = Arc::clone(&live_compute_backend);
     let worker_kv = Arc::clone(&latest_kv_stats);
     let worker_prefix = Arc::clone(&prefix_telemetry);
-    let worker_flag = Arc::clone(&worker_shutdown);
+    let worker_health_cl = Arc::clone(&worker_health);
+    let worker_active_cancel = Arc::clone(&active_job_cancel);
+    let worker_flag = worker_shutdown.clone();
     let worker_thread = thread::Builder::new()
         .name("selfware-native-infer".to_string())
         .spawn(move || {
@@ -3694,7 +4801,10 @@ pub async fn spawn_native_openai_server_with_config(
                 worker_backend,
                 worker_kv,
                 worker_prefix,
+                worker_health_cl,
+                worker_active_cancel,
                 worker_flag,
+                rt_handle,
                 config,
             );
         })
@@ -3705,6 +4815,8 @@ pub async fn spawn_native_openai_server_with_config(
         live_compute_backend: Arc::clone(&live_compute_backend),
         latest_kv_stats,
         prefix_telemetry,
+        worker_health: Arc::clone(&worker_health),
+        worker_shutdown: worker_shutdown.clone(),
         job_tx: job_tx.clone(),
     };
     let router = build_router(state);
@@ -3724,12 +4836,527 @@ pub async fn spawn_native_openai_server_with_config(
         port: bound_port,
         meta,
         live_compute_backend,
+        worker_health,
         shutdown_tx: Some(shutdown_tx),
         server_task: Some(server_task),
         worker_thread: Some(worker_thread),
         job_tx: Some(job_tx),
         worker_shutdown,
+        active_job_cancel,
     })
+}
+
+// ============================================================================
+// Bounded, Cancellable Subprocess Inference Adapter
+// ============================================================================
+
+/// Configuration for [`SubprocessCausalModel`], enforcing bounded `tokio::sync::mpsc`
+/// backpressure and hard stdout/stderr line & byte caps so a runaway child process
+/// cannot OOM the server (`AGENTS.md` Rules 3 & 5).
+#[derive(Debug, Clone)]
+pub struct SubprocessModelConfig {
+    /// Model identifier reported via `/health` and `/v1/models`.
+    pub model_id: String,
+    /// Architecture family used for prompt formatting (e.g. `"llama"`, `"qwen3"`, `"gemma3"`).
+    pub architecture: String,
+    /// Maximum context length in tokens.
+    pub max_context: usize,
+    /// Executable path for the subprocess worker.
+    pub program: std::path::PathBuf,
+    /// Static CLI arguments passed to the subprocess worker.
+    pub args: Vec<String>,
+    /// Bounded output channel capacity (`1..=256`, default [`NATIVE_SUBPROCESS_CHANNEL_CAPACITY`]).
+    pub channel_capacity: usize,
+    /// Maximum bytes per stdout line before killing the child and failing closed.
+    pub max_stdout_line_bytes: usize,
+    /// Maximum stdout lines per request before killing the child and failing closed.
+    pub max_stdout_lines: usize,
+    /// Maximum stderr bytes retained for crash diagnostics.
+    pub max_stderr_bytes: usize,
+    /// Maximum stderr lines retained for crash diagnostics.
+    pub max_stderr_lines: usize,
+    /// Whether non-zero subprocess exit or protocol crash marks `/health` degraded.
+    pub mark_degraded_on_failure: bool,
+}
+
+impl SubprocessModelConfig {
+    /// Build a bounded subprocess model configuration with safe production defaults.
+    pub fn new(
+        model_id: impl Into<String>,
+        architecture: impl Into<String>,
+        program: impl Into<std::path::PathBuf>,
+        args: Vec<String>,
+    ) -> Self {
+        Self {
+            model_id: model_id.into(),
+            architecture: architecture.into(),
+            max_context: 4096,
+            program: program.into(),
+            args,
+            channel_capacity: NATIVE_SUBPROCESS_CHANNEL_CAPACITY,
+            max_stdout_line_bytes: MAX_SUBPROCESS_STDOUT_LINE_BYTES,
+            max_stdout_lines: MAX_SUBPROCESS_STDOUT_LINES,
+            max_stderr_bytes: MAX_SUBPROCESS_STDERR_BYTES,
+            max_stderr_lines: MAX_SUBPROCESS_STDERR_LINES,
+            mark_degraded_on_failure: true,
+        }
+    }
+}
+
+/// Read a single newline-delimited line from `reader`, failing closed immediately
+/// once `max_line_bytes` is exceeded without waiting for `\n` (preventing OOM).
+async fn read_capped_subprocess_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_line_bytes: usize,
+) -> std::result::Result<Option<String>, NativeInferenceError> {
+    let mut line_bytes = Vec::new();
+    loop {
+        let available =
+            reader
+                .fill_buf()
+                .await
+                .map_err(|e| NativeInferenceError::SubprocessFailed {
+                    exit_code: None,
+                    detail: format!("failed reading subprocess stream: {e}"),
+                })?;
+        if available.is_empty() {
+            if line_bytes.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(String::from_utf8_lossy(&line_bytes).into_owned()));
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let take_len = nl_pos + 1;
+            if line_bytes.len().saturating_add(take_len) > max_line_bytes {
+                return Err(NativeInferenceError::SubprocessFailed {
+                    exit_code: None,
+                    detail: format!("subprocess stdout line exceeded {max_line_bytes}-byte cap"),
+                });
+            }
+            line_bytes.extend_from_slice(&available[..take_len]);
+            reader.consume(take_len);
+            return Ok(Some(String::from_utf8_lossy(&line_bytes).into_owned()));
+        }
+        let avail_len = available.len();
+        if line_bytes.len().saturating_add(avail_len) > max_line_bytes {
+            return Err(NativeInferenceError::SubprocessFailed {
+                exit_code: None,
+                detail: format!(
+                    "subprocess stdout line exceeded {max_line_bytes}-byte cap without newline"
+                ),
+            });
+        }
+        line_bytes.extend_from_slice(available);
+        reader.consume(avail_len);
+    }
+}
+
+/// Drain subprocess stderr while retaining at most `max_bytes` and `max_lines`
+/// so noisy or runaway child diagnostics never deadlock pipes or exhaust RAM.
+async fn drain_capped_subprocess_stderr<R: AsyncRead + Unpin>(
+    reader: R,
+    max_bytes: usize,
+    max_lines: usize,
+) -> String {
+    let mut buf_reader = BufReader::new(reader);
+    let mut retained = String::new();
+    let mut retained_lines = 0usize;
+    let mut chunk = [0u8; 4096];
+
+    loop {
+        match buf_reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if retained.len() < max_bytes && retained_lines < max_lines {
+                    let text = String::from_utf8_lossy(&chunk[..n]);
+                    for seg in text.split_inclusive('\n') {
+                        if retained.len() >= max_bytes || retained_lines >= max_lines {
+                            break;
+                        }
+                        let rem = max_bytes - retained.len();
+                        let take_end = seg.floor_char_boundary(seg.len().min(rem));
+                        retained.push_str(&seg[..take_end]);
+                        if seg.ends_with('\n') {
+                            retained_lines += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    retained.trim().to_string()
+}
+
+/// Subprocess-backed [`NativeCausalModel`] using sanitized GPU env, bounded
+/// `tokio::sync::mpsc::channel` backpressure, capped stdout/stderr buffering,
+/// cooperative cancellation, and fail-closed non-zero exit propagation.
+pub struct SubprocessCausalModel {
+    cfg: SubprocessModelConfig,
+    rt: tokio::runtime::Runtime,
+    last_fatal_error: Arc<RwLock<Option<String>>>,
+}
+
+impl SubprocessCausalModel {
+    /// Construct a bounded subprocess causal model adapter.
+    pub fn new(cfg: SubprocessModelConfig) -> Result<Self> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("failed to initialize subprocess async I/O runtime")?;
+        Ok(Self {
+            cfg,
+            rt,
+            last_fatal_error: Arc::new(RwLock::new(None)),
+        })
+    }
+
+    fn record_failure_if_configured(&self, msg: &str) {
+        if self.cfg.mark_degraded_on_failure {
+            let mut guard = self
+                .last_fatal_error
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(msg.to_string());
+        }
+    }
+
+    fn empty_kv_stats(&self) -> KvCacheStats {
+        KvCacheStats {
+            precision: super::kv_cache::KvPrecision::F16,
+            seq_len: 0,
+            max_context: self.cfg.max_context,
+            allocated_bytes: 0,
+            logical_f32_bytes: 0,
+            swa_saved_bytes: 0,
+            compression_ratio: 1.0,
+            pages_allocated: 0,
+            recurrent_state_bytes: 0,
+        }
+    }
+}
+
+impl NativeCausalModel for SubprocessCausalModel {
+    fn model_id(&self) -> &str {
+        &self.cfg.model_id
+    }
+
+    fn architecture(&self) -> &str {
+        &self.cfg.architecture
+    }
+
+    fn cpu_isa(&self) -> CpuIsa {
+        super::quant_kernels::detect_cpu_isa()
+    }
+
+    fn max_context(&self) -> usize {
+        self.cfg.max_context
+    }
+
+    fn kv_stats(&self) -> KvCacheStats {
+        self.empty_kv_stats()
+    }
+
+    fn generate_streaming(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        on_piece: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<NativeStreamResult> {
+        let uncancelled = AtomicBool::new(false);
+        let (res, _) = self.generate_streaming_cancellable(
+            prompt,
+            max_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            false,
+            &uncancelled,
+            None,
+            on_piece,
+        )?;
+        Ok(res)
+    }
+
+    fn generate_streaming_cancellable(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        _temperature: f32,
+        _top_k: usize,
+        _top_p: f32,
+        _seed: u64,
+        _reuse_prefix: bool,
+        cancel: &AtomicBool,
+        _grammar_mask: Option<&mut FunctionGemmaCallGrammarMask>,
+        on_piece: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(NativeStreamResult, usize)> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(NativeInferenceError::Cancelled(
+                "cancelled before subprocess spawn".into(),
+            )
+            .into());
+        }
+
+        let cfg = self.cfg.clone();
+        let prompt_owned = prompt.to_string();
+        let prompt_tokens = prompt.split_whitespace().count().max(1);
+        let kv_snapshot = self.empty_kv_stats();
+        let start = Instant::now();
+
+        let outcome: std::result::Result<(String, Vec<u32>, String), NativeInferenceError> =
+            self.rt.block_on(async {
+                let mut cmd = Command::new(&cfg.program);
+                cmd.sanitized_gpu_env();
+                cmd.args(&cfg.args)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .kill_on_drop(true);
+                #[cfg(unix)]
+                cmd.process_group(0);
+
+                let mut child = crate::tools::process_guard::spawn_tokio_retry_etxtbsy(&mut cmd)
+                    .await
+                    .map_err(|e| NativeInferenceError::SubprocessFailed {
+                        exit_code: None,
+                        detail: format!(
+                            "failed to spawn subprocess `{}`: {e}",
+                            cfg.program.display()
+                        ),
+                    })?;
+                let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::new(child.id());
+
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(prompt_owned.as_bytes()).await;
+                    let _ = stdin.shutdown().await;
+                }
+
+                let stdout =
+                    child
+                        .stdout
+                        .take()
+                        .ok_or_else(|| NativeInferenceError::SubprocessFailed {
+                            exit_code: None,
+                            detail: "subprocess stdout pipe unavailable".to_string(),
+                        })?;
+                let stderr =
+                    child
+                        .stderr
+                        .take()
+                        .ok_or_else(|| NativeInferenceError::SubprocessFailed {
+                            exit_code: None,
+                            detail: "subprocess stderr pipe unavailable".to_string(),
+                        })?;
+
+                let mut stderr_task = tokio::spawn(drain_capped_subprocess_stderr(
+                    stderr,
+                    cfg.max_stderr_bytes.max(256),
+                    cfg.max_stderr_lines.max(8),
+                ));
+
+                let cap = cfg.channel_capacity.clamp(1, 256);
+                let max_line_bytes = cfg.max_stdout_line_bytes.max(64);
+                let max_lines = cfg.max_stdout_lines.max(1);
+                let (out_tx, mut out_rx) =
+                    mpsc::channel::<std::result::Result<String, NativeInferenceError>>(cap);
+
+                let stdout_task = tokio::spawn(async move {
+                    let mut reader = BufReader::new(stdout);
+                    let mut lines_read = 0usize;
+                    loop {
+                        match read_capped_subprocess_line(&mut reader, max_line_bytes).await {
+                            Ok(Some(line)) => {
+                                lines_read += 1;
+                                if lines_read > max_lines {
+                                    let _ = out_tx
+                                        .send(Err(NativeInferenceError::SubprocessFailed {
+                                            exit_code: None,
+                                            detail: format!(
+                                                "subprocess exceeded {max_lines}-line stdout cap"
+                                            ),
+                                        }))
+                                        .await;
+                                    break;
+                                }
+                                // Bounded `send().await` enforces backpressure against runaway output.
+                                if out_tx.send(Ok(line)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(cap_err) => {
+                                let _ = out_tx.send(Err(cap_err)).await;
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                let mut full_text = String::new();
+                let mut token_ids = Vec::new();
+                let mut finish_reason = "stop".to_string();
+                let mut cancelled = false;
+                let mut stream_err: Option<NativeInferenceError> = None;
+
+                while token_ids.len() < max_tokens {
+                    if cancel.load(Ordering::Acquire) {
+                        cancelled = true;
+                        break;
+                    }
+                    let next_item = tokio::select! {
+                        biased;
+                        item = out_rx.recv() => item,
+                        _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                            if cancel.load(Ordering::Acquire) {
+                                cancelled = true;
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    match next_item {
+                        Some(Ok(piece)) => {
+                            full_text.push_str(&piece);
+                            token_ids.push(token_ids.len() as u32 + 1);
+                            if !on_piece(&piece) || cancel.load(Ordering::Acquire) {
+                                cancelled = true;
+                                break;
+                            }
+                            if token_ids.len() >= max_tokens {
+                                finish_reason = "length".to_string();
+                                break;
+                            }
+                        }
+                        Some(Err(err)) => {
+                            stream_err = Some(err);
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+
+                drop(out_rx);
+                stdout_task.abort();
+
+                let mut killed_for_length = false;
+                if cancelled || stream_err.is_some() {
+                    pg_guard.kill();
+                    let _ = child.kill().await;
+                } else if finish_reason == "length" {
+                    match child.try_wait() {
+                        Ok(Some(_)) => {}
+                        _ => {
+                            killed_for_length = true;
+                            pg_guard.kill();
+                            let _ = child.kill().await;
+                        }
+                    }
+                }
+
+                let status = match tokio::time::timeout(Duration::from_secs(2), child.wait()).await
+                {
+                    Ok(res) => res.map_err(|e| NativeInferenceError::SubprocessFailed {
+                        exit_code: None,
+                        detail: format!("failed waiting on subprocess exit: {e}"),
+                    })?,
+                    Err(_) => {
+                        pg_guard.kill();
+                        let _ = child.kill().await;
+                        match tokio::time::timeout(Duration::from_millis(500), child.wait()).await {
+                            Ok(Ok(st)) => st,
+                            _ => {
+                                stderr_task.abort();
+                                return Err(NativeInferenceError::SubprocessFailed {
+                                    exit_code: None,
+                                    detail: "timed out waiting for subprocess exit after kill"
+                                        .to_string(),
+                                });
+                            }
+                        }
+                    }
+                };
+                let stderr_summary = match tokio::time::timeout(
+                    Duration::from_millis(500),
+                    &mut stderr_task,
+                )
+                .await
+                {
+                    Ok(res) => res.unwrap_or_default(),
+                    Err(_) => {
+                        stderr_task.abort();
+                        String::new()
+                    }
+                };
+                pg_guard.disarm();
+
+                if let Some(err) = stream_err {
+                    return Err(err);
+                }
+                if cancelled {
+                    return Err(NativeInferenceError::Cancelled(
+                        "request cancelled during subprocess inference".to_string(),
+                    ));
+                }
+                if !killed_for_length && !status.success() {
+                    let detail = if stderr_summary.is_empty() {
+                        "subprocess terminated with non-zero status".to_string()
+                    } else {
+                        stderr_summary
+                    };
+                    return Err(NativeInferenceError::SubprocessFailed {
+                        exit_code: status.code(),
+                        detail,
+                    });
+                }
+
+                Ok((full_text, token_ids, finish_reason))
+            });
+
+        match outcome {
+            Ok((text, token_ids, finish_reason)) => {
+                let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                let decode_tps = if !token_ids.is_empty() && elapsed_ms > 0.0 {
+                    (token_ids.len() as f64) / (elapsed_ms / 1000.0)
+                } else {
+                    0.0
+                };
+                Ok((
+                    NativeStreamResult {
+                        text,
+                        token_ids,
+                        prompt_tokens,
+                        prefill_ms: 0.0,
+                        decode_ms: elapsed_ms,
+                        prompt_tps: 0.0,
+                        decode_tps,
+                        finish_reason,
+                        kv_stats: kv_snapshot,
+                    },
+                    0,
+                ))
+            }
+            Err(err) => {
+                if matches!(err, NativeInferenceError::SubprocessFailed { .. }) {
+                    self.record_failure_if_configured(&err.to_string());
+                }
+                Err(err.into())
+            }
+        }
+    }
+
+    fn worker_fatal_error(&self) -> Option<String> {
+        self.last_fatal_error
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn reset_kv(&mut self) {}
 }
 
 // ============================================================================
@@ -5084,6 +6711,7 @@ pub struct FunctionGemmaCallGrammarMask {
     state: FgCallGrammarState,
     allowed_bits: Vec<u64>,
     desynced: bool,
+    mask_error: Option<GrammarMaskError>,
     stats: FunctionGemmaGrammarStats,
 }
 
@@ -5132,6 +6760,7 @@ impl FunctionGemmaCallGrammarMask {
             state: FgCallGrammarState::new_standard(),
             allowed_bits: vec![0u64; words],
             desynced: false,
+            mask_error: None,
             stats: FunctionGemmaGrammarStats::default(),
         }
     }
@@ -5172,6 +6801,7 @@ impl FunctionGemmaCallGrammarMask {
             state: FgCallGrammarState::new_fast_chip(),
             allowed_bits: vec![0u64; words],
             desynced: false,
+            mask_error: None,
             stats: FunctionGemmaGrammarStats::default(),
         }
     }
@@ -5193,6 +6823,7 @@ impl FunctionGemmaCallGrammarMask {
             FgCallGrammarState::new_standard()
         };
         self.desynced = false;
+        self.mask_error = None;
         self.stats = FunctionGemmaGrammarStats::default();
     }
 
@@ -5245,10 +6876,16 @@ impl FunctionGemmaCallGrammarMask {
         !self.desynced && self.state.is_eog_allowed(&self.policy())
     }
 
-    /// Returns `true` if a fail-open step emitted bytes outside the grammar.
+    /// Returns `true` if grammar masking failed or encountered an out-of-grammar transition.
     #[inline]
     pub fn is_desynced(&self) -> bool {
         self.desynced
+    }
+
+    /// Explicit fail-closed error reason recorded when grammar masking failed or desynced.
+    #[inline]
+    pub fn mask_error(&self) -> Option<&GrammarMaskError> {
+        self.mask_error.as_ref()
     }
 
     /// Snapshot of measured grammar-mask telemetry.
@@ -5322,19 +6959,37 @@ impl FunctionGemmaCallGrammarMask {
         }
     }
 
+    fn record_desync(&mut self, detail: impl Into<String>) {
+        self.desynced = true;
+        if self.mask_error.is_none() {
+            self.mask_error = Some(GrammarMaskError::Desynced {
+                step: self.stats.total_steps,
+                detail: detail.into(),
+            });
+        }
+    }
+
     /// Advance the grammar automaton by a sampled vocabulary token ID.
     pub fn advance_token(&mut self, token_id: u32) -> bool {
         if self.desynced {
+            self.record_desync("grammar mask already desynced");
             return false;
         }
         let idx = token_id as usize;
         if idx >= self.vocab.meta.len() {
-            self.desynced = true;
+            self.record_desync(format!(
+                "sampled token_id {token_id} out of vocabulary range {}",
+                self.vocab.meta.len()
+            ));
             return false;
         }
         let m = self.vocab.meta[idx];
         if (m.flags & FG_FLAG_EOG) != 0 {
-            return self.is_complete();
+            if self.is_complete() {
+                return true;
+            }
+            self.record_desync("sampled EOG token before grammar reached a valid terminal state");
+            return false;
         }
         let bytes = self.vocab.token_bytes(token_id);
         let policy = self.policy();
@@ -5357,7 +7012,10 @@ impl FunctionGemmaCallGrammarMask {
             self.state = next;
             true
         } else {
-            self.desynced = true;
+            self.record_desync(format!(
+                "token_id {token_id} ({:?}) violated constrained grammar",
+                String::from_utf8_lossy(bytes)
+            ));
             false
         }
     }
@@ -5366,6 +7024,7 @@ impl FunctionGemmaCallGrammarMask {
     /// `` `<start_function_call>call:` `` prompt prefix).
     pub fn advance_bytes(&mut self, bytes: &[u8]) -> bool {
         if self.desynced {
+            self.record_desync("grammar mask already desynced");
             return false;
         }
         let policy = self.policy();
@@ -5374,44 +7033,117 @@ impl FunctionGemmaCallGrammarMask {
             self.state = next;
             true
         } else {
-            self.desynced = true;
+            self.record_desync(format!(
+                "primed byte prefix ({:?}) violated constrained grammar",
+                String::from_utf8_lossy(bytes)
+            ));
             false
         }
     }
 
-    /// Per-step logit-mask hook: advances parser state with `last_sampled` (when `Some`),
-    /// then masks `logits` in place for the current state.
-    pub fn apply_logits(&mut self, logits: &mut [f32], last_sampled: Option<u32>) {
+    /// Fail-closed per-step logit-mask hook: advances parser state with `last_sampled`
+    /// (when `Some`), then masks `logits` in place, returning `Err(GrammarMaskError)`
+    /// and zeroing all finite logits (`-inf`) on any desync, non-finite input logits,
+    /// or empty allowed token set.
+    pub fn apply_logits_checked(
+        &mut self,
+        logits: &mut [f32],
+        last_sampled: Option<u32>,
+    ) -> std::result::Result<(), GrammarMaskError> {
         if let Some(prev_tok) = last_sampled {
-            let _ = self.advance_token(prev_tok);
+            if !self.advance_token(prev_tok) {
+                logits.fill(f32::NEG_INFINITY);
+                let err = self
+                    .mask_error
+                    .clone()
+                    .unwrap_or_else(|| GrammarMaskError::Desynced {
+                        step: self.stats.total_steps,
+                        detail: format!("failed advancing grammar on token {prev_tok}"),
+                    });
+                self.mask_error = Some(err.clone());
+                return Err(err);
+            }
         }
-        self.mask_logits_for_current_state(logits);
+        self.mask_logits_for_current_state_checked(logits)
     }
 
-    /// Mask `logits` in place for the current grammar state, setting forbidden token
-    /// logits to `f32::NEG_INFINITY` with an automatic fail-open guard.
+    /// Per-step logit-mask hook compatible with infallible engine callbacks.
+    ///
+    /// Fails closed (never leaves unconstrained content tokens finite!): on mask
+    /// failure, records [`Self::mask_error`], masks all content tokens to `-inf`,
+    /// and leaves only an EOG sentinel token finite so external decode loops halt
+    /// immediately on the failing step before `execute_model_generation` surfaces
+    /// [`NativeInferenceError::GrammarMaskFailed`].
+    pub fn apply_logits(&mut self, logits: &mut [f32], last_sampled: Option<u32>) {
+        if self.apply_logits_checked(logits, last_sampled).is_err() {
+            if let Some(&eog) = self
+                .vocab
+                .eog_ids
+                .first()
+                .filter(|&&id| (id as usize) < logits.len())
+            {
+                logits[eog as usize] = 0.0;
+            }
+        }
+    }
+
+    /// Mask `logits` in place for the current grammar state, failing closed on any
+    /// desync, non-finite logits, or empty allowed token set.
     pub fn mask_logits_for_current_state(&mut self, logits: &mut [f32]) {
+        let _ = self.mask_logits_for_current_state_checked(logits);
+    }
+
+    /// Fail-closed logit masking for the current grammar state: sets all forbidden
+    /// token logits to `f32::NEG_INFINITY` and returns `Err(GrammarMaskError)`
+    /// (with `logits` filled with `-inf`) instead of ever failing open.
+    pub fn mask_logits_for_current_state_checked(
+        &mut self,
+        logits: &mut [f32],
+    ) -> std::result::Result<(), GrammarMaskError> {
         self.stats.total_steps += 1;
-        if self.desynced || logits.is_empty() {
-            return;
+        let step = self.stats.total_steps;
+
+        if self.desynced {
+            let err = self
+                .mask_error
+                .clone()
+                .unwrap_or_else(|| GrammarMaskError::Desynced {
+                    step,
+                    detail: "grammar mask already desynced".to_string(),
+                });
+            self.mask_error = Some(err.clone());
+            logits.fill(f32::NEG_INFINITY);
+            return Err(err);
         }
 
         let vocab_len = logits.len().min(self.vocab.vocab_size());
-        if vocab_len == 0 {
-            return;
+        if logits.is_empty() || vocab_len == 0 {
+            let err = GrammarMaskError::EmptyLogits { step };
+            self.desynced = true;
+            self.mask_error = Some(err.clone());
+            logits.fill(f32::NEG_INFINITY);
+            return Err(err);
         }
 
         let mut top1_idx = 0usize;
         let mut top1_val = f32::NEG_INFINITY;
+        let mut saw_invalid_nonfinite = false;
         for (i, &v) in logits[..vocab_len].iter().enumerate() {
+            if v.is_nan() || v == f32::INFINITY {
+                saw_invalid_nonfinite = true;
+                break;
+            }
             if v > top1_val {
                 top1_val = v;
                 top1_idx = i;
             }
         }
-        if !top1_val.is_finite() {
-            self.stats.fail_open_steps += 1;
-            return;
+        if saw_invalid_nonfinite || !top1_val.is_finite() {
+            let err = GrammarMaskError::NonFiniteLogits { step };
+            self.desynced = true;
+            self.mask_error = Some(err.clone());
+            logits.fill(f32::NEG_INFINITY);
+            return Err(err);
         }
 
         if matches!(self.state.phase, FgPhase::InToolName { .. }) {
@@ -5434,8 +7166,11 @@ impl FunctionGemmaCallGrammarMask {
                 idx < vocab_len && logits[idx].is_finite()
             });
             if !any_eog_finite {
-                self.stats.fail_open_steps += 1;
-                return;
+                let err = GrammarMaskError::EmptyAllowedSet { step };
+                self.desynced = true;
+                self.mask_error = Some(err.clone());
+                logits.fill(f32::NEG_INFINITY);
+                return Err(err);
             }
             let padded_beat_top1 = logits[vocab_len..].iter().any(|&v| v > top1_val);
             let top1_is_eog = self.vocab.eog_ids.contains(&(top1_idx as u32));
@@ -5459,7 +7194,7 @@ impl FunctionGemmaCallGrammarMask {
             if !top1_is_eog || padded_beat_top1 {
                 self.stats.top1_overrides += 1;
             }
-            return;
+            return Ok(());
         }
 
         let words_needed = vocab_len.div_ceil(64);
@@ -5470,18 +7205,28 @@ impl FunctionGemmaCallGrammarMask {
 
         {
             let policy = self.policy();
-            let require_terminal_chip_step = match self.state.phase {
+            let remaining_chip_steps_after = match self.state.phase {
                 FgPhase::FastChip { tokens_used, .. } => {
                     let max_tok = policy.fast_chip_max_tokens.unwrap_or(2);
-                    tokens_used.saturating_add(1) >= max_tok
+                    Some(max_tok.saturating_sub(tokens_used.saturating_add(1)))
                 }
-                _ => false,
+                _ => None,
             };
 
             let token_is_valid = |tid: u32| -> bool {
                 let mut next = self.state;
-                next.feed_bytes(self.vocab.token_bytes(tid), &policy)
-                    && (!require_terminal_chip_step || next.is_eog_allowed(&policy))
+                if !next.feed_bytes(self.vocab.token_bytes(tid), &policy) {
+                    return false;
+                }
+                match remaining_chip_steps_after {
+                    None => true,
+                    Some(0) => next.is_eog_allowed(&policy),
+                    Some(1) => {
+                        next.is_eog_allowed(&policy)
+                            || self.fast_chip_has_one_token_completion(&next, vocab_len, &policy)
+                    }
+                    Some(_) => true,
+                }
             };
 
             if self.state.is_plain_escape_body_ready() {
@@ -5545,8 +7290,11 @@ impl FunctionGemmaCallGrammarMask {
         }
 
         if !any_finite_allowed {
-            self.stats.fail_open_steps += 1;
-            return;
+            let err = GrammarMaskError::EmptyAllowedSet { step };
+            self.desynced = true;
+            self.mask_error = Some(err.clone());
+            logits.fill(f32::NEG_INFINITY);
+            return Err(err);
         }
 
         let padded_had_finite = logits[vocab_len..].iter().any(|v| v.is_finite());
@@ -5566,6 +7314,7 @@ impl FunctionGemmaCallGrammarMask {
         if !top1_kept || padded_beat_top1 {
             self.stats.top1_overrides += 1;
         }
+        Ok(())
     }
 
     fn narrow_candidate_first_bytes(&self, policy: &FgGrammarPolicy<'_>) -> Option<Vec<u8>> {
@@ -5628,6 +7377,70 @@ impl FunctionGemmaCallGrammarMask {
             _ => None,
         }
     }
+
+    /// Check whether a non-terminal `FastChip` prefix state can reach a valid
+    /// terminal chip state (`is_eog_allowed`) in a single additional token, preventing
+    /// step-0 subword prefixes from dead-ending on step 1 of a 2-token budget.
+    fn fast_chip_has_one_token_completion(
+        &self,
+        after_first: &FgCallGrammarState,
+        vocab_len: usize,
+        policy: &FgGrammarPolicy<'_>,
+    ) -> bool {
+        let FgPhase::FastChip {
+            len,
+            escape_close_pos,
+            finished,
+            ..
+        } = after_first.phase
+        else {
+            return false;
+        };
+        if finished || after_first.is_eog_allowed(policy) {
+            return true;
+        }
+        if escape_close_pos > 0 {
+            let idx = escape_close_pos as usize;
+            if idx >= FG_ESCAPE_TAG.len() {
+                return false;
+            }
+            let needed = &FG_ESCAPE_TAG[idx..];
+            return self.vocab.tokens_by_first_byte[needed[0] as usize]
+                .iter()
+                .any(|&tid| {
+                    (tid as usize) < vocab_len && self.vocab.token_bytes(tid) == needed && {
+                        let mut s2 = *after_first;
+                        s2.feed_bytes(needed, policy) && s2.is_eog_allowed(policy)
+                    }
+                });
+        }
+        let cur = &after_first.ident_buf[..len as usize];
+        for allowed in policy.allowed_names {
+            if allowed.len() > cur.len() && allowed.starts_with(cur) {
+                let rem = &allowed[cur.len()..];
+                let mut rem_with_esc = Vec::with_capacity(rem.len() + FG_ESCAPE_TAG.len());
+                rem_with_esc.extend_from_slice(rem);
+                rem_with_esc.extend_from_slice(FG_ESCAPE_TAG);
+                let found = self.vocab.tokens_by_first_byte[rem[0] as usize]
+                    .iter()
+                    .any(|&tid| {
+                        if (tid as usize) >= vocab_len {
+                            return false;
+                        }
+                        let tb = self.vocab.token_bytes(tid);
+                        if tb != rem && tb != rem_with_esc.as_slice() {
+                            return false;
+                        }
+                        let mut s2 = *after_first;
+                        s2.feed_bytes(tb, policy) && s2.is_eog_allowed(policy)
+                    });
+                if found {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 // ============================================================================
@@ -5662,6 +7475,9 @@ mod tests {
         max_context: usize,
         pieces: Vec<String>,
         per_token_delay: Duration,
+        prefill_chunks: usize,
+        per_prefill_chunk_delay: Duration,
+        prefilled_chunks: Arc<AtomicUsize>,
         kv_stats: KvCacheStats,
         resets: Arc<AtomicUsize>,
         generated_tokens: Arc<AtomicUsize>,
@@ -5670,8 +7486,11 @@ mod tests {
         block_gate: Option<(Arc<Mutex<bool>>, Arc<Condvar>, Arc<AtomicBool>)>,
         fail_with: Option<String>,
         fail_next: Arc<Mutex<Option<String>>>,
+        panic_with: Option<String>,
+        panic_after_tokens: Option<usize>,
         supports_prefix: bool,
         cached_prompt: Vec<String>,
+        measured_max_context_override: Option<Option<usize>>,
     }
 
     impl MockNativeModel {
@@ -5683,6 +7502,9 @@ mod tests {
                 max_context: 4096,
                 pieces: pieces.into_iter().map(str::to_string).collect(),
                 per_token_delay: Duration::ZERO,
+                prefill_chunks: 0,
+                per_prefill_chunk_delay: Duration::ZERO,
+                prefilled_chunks: Arc::new(AtomicUsize::new(0)),
                 kv_stats: sample_kv_stats(0, 0),
                 resets: Arc::new(AtomicUsize::new(0)),
                 generated_tokens: Arc::new(AtomicUsize::new(0)),
@@ -5691,8 +7513,11 @@ mod tests {
                 block_gate: None,
                 fail_with: None,
                 fail_next: Arc::new(Mutex::new(None)),
+                panic_with: None,
+                panic_after_tokens: None,
                 supports_prefix: false,
                 cached_prompt: Vec::new(),
+                measured_max_context_override: None,
             }
         }
     }
@@ -5712,6 +7537,10 @@ mod tests {
 
         fn max_context(&self) -> usize {
             self.max_context
+        }
+
+        fn measured_max_context(&self) -> Option<usize> {
+            self.measured_max_context_override.unwrap_or(None)
         }
 
         fn kv_stats(&self) -> KvCacheStats {
@@ -5746,6 +7575,11 @@ mod tests {
                 }
             }
 
+            if self.panic_after_tokens.is_none() {
+                if let Some(ref panic_msg) = self.panic_with {
+                    panic!("{panic_msg}");
+                }
+            }
             if let Some(msg) = &self.fail_with {
                 anyhow::bail!("{msg}");
             }
@@ -5768,6 +7602,11 @@ mod tests {
                     self.aborted.store(true, Ordering::Release);
                     finish_reason = "cancelled".to_string();
                     break;
+                }
+                if self.panic_after_tokens == Some(idx + 1) {
+                    if let Some(ref panic_msg) = self.panic_with {
+                        panic!("{panic_msg}");
+                    }
                 }
             }
 
@@ -5842,6 +7681,100 @@ mod tests {
             Ok((res, reused))
         }
 
+        fn generate_streaming_cancellable(
+            &mut self,
+            prompt: &str,
+            max_tokens: usize,
+            temperature: f32,
+            top_k: usize,
+            top_p: f32,
+            seed: u64,
+            reuse_prefix: bool,
+            cancel: &AtomicBool,
+            grammar_mask: Option<&mut FunctionGemmaCallGrammarMask>,
+            on_piece: &mut dyn FnMut(&str) -> bool,
+        ) -> Result<(NativeStreamResult, usize)> {
+            if cancel.load(Ordering::Acquire) {
+                self.aborted.store(true, Ordering::Release);
+                return Err(NativeInferenceError::Cancelled(
+                    "cancelled before prefill".to_string(),
+                )
+                .into());
+            }
+            if self.prefill_chunks > 0 {
+                for _ in 0..self.prefill_chunks {
+                    if cancel.load(Ordering::Acquire) {
+                        self.aborted.store(true, Ordering::Release);
+                        return Err(NativeInferenceError::Cancelled(
+                            "cancelled during prefill".to_string(),
+                        )
+                        .into());
+                    }
+                    if !self.per_prefill_chunk_delay.is_zero() {
+                        thread::sleep(self.per_prefill_chunk_delay);
+                    }
+                    if cancel.load(Ordering::Acquire) {
+                        self.aborted.store(true, Ordering::Release);
+                        return Err(NativeInferenceError::Cancelled(
+                            "cancelled during prefill".to_string(),
+                        )
+                        .into());
+                    }
+                    self.prefilled_chunks.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+            let aborted_flag = Arc::clone(&self.aborted);
+            let mut wrapped_on_piece = |piece: &str| {
+                if cancel.load(Ordering::Acquire) {
+                    aborted_flag.store(true, Ordering::Release);
+                    return false;
+                }
+                on_piece(piece)
+            };
+            if let Some(mask) = grammar_mask {
+                if let Some(custom) = self.generate_streaming_with_grammar_mask(
+                    prompt,
+                    max_tokens,
+                    temperature,
+                    top_k,
+                    top_p,
+                    seed,
+                    reuse_prefix,
+                    mask,
+                    &mut wrapped_on_piece,
+                ) {
+                    if let Some(mask_err) = mask.mask_error() {
+                        return Err(
+                            NativeInferenceError::GrammarMaskFailed(mask_err.clone()).into()
+                        );
+                    }
+                    return custom;
+                }
+            }
+            if reuse_prefix {
+                self.generate_streaming_with_prefix_reuse(
+                    prompt,
+                    max_tokens,
+                    temperature,
+                    top_k,
+                    top_p,
+                    seed,
+                    &mut wrapped_on_piece,
+                )
+            } else {
+                self.generate_streaming(
+                    prompt,
+                    max_tokens,
+                    temperature,
+                    top_k,
+                    top_p,
+                    seed,
+                    &mut wrapped_on_piece,
+                )
+                .map(|res| (res, 0usize))
+            }
+        }
+
         fn reset_kv(&mut self) {
             self.resets.fetch_add(1, Ordering::AcqRel);
             self.cached_prompt.clear();
@@ -5880,7 +7813,10 @@ mod tests {
         assert_eq!(health_json["architecture"], "gemma3");
         assert_eq!(health_json["model"], "mock-functiongemma-270m");
         assert_eq!(health_json["cpu_isa"], "scalar");
-        assert_eq!(health_json["max_context"], 4096);
+        assert!(
+            health_json.get("max_context").is_none(),
+            "unmeasured mock must omit /health max_context: {health_json}"
+        );
         assert_eq!(health_json["kv_cache"]["max_context"], 4096);
 
         let models_resp = client
@@ -5894,6 +7830,10 @@ mod tests {
         assert_eq!(models_json["data"][0]["id"], "mock-functiongemma-270m");
         assert_eq!(models_json["data"][0]["object"], "model");
         assert_eq!(models_json["data"][0]["owned_by"], "selfware-rust-native");
+        assert!(
+            models_json["data"][0].get("max_model_len").is_none(),
+            "unmeasured mock must omit /v1/models max_model_len: {models_json}"
+        );
 
         let legacy_models = client
             .get(format!("http://127.0.0.1:{}/models", handle.port()))
@@ -5903,6 +7843,31 @@ mod tests {
         assert_eq!(legacy_models.status(), reqwest::StatusCode::OK);
 
         handle.shutdown().await;
+
+        let mut measured_model = MockNativeModel::new(vec!["hello"]);
+        measured_model.measured_max_context_override = Some(Some(4096));
+        let measured_handle = spawn_native_openai_server(Box::new(measured_model), "127.0.0.1", 0)
+            .await
+            .expect("spawn native server with measured context");
+        let measured_health: Value = client
+            .get(measured_handle.health_url())
+            .send()
+            .await
+            .expect("GET /health measured")
+            .json()
+            .await
+            .expect("parse measured health JSON");
+        assert_eq!(measured_health["max_context"], 4096);
+        let measured_models: Value = client
+            .get(format!("{}/models", measured_handle.base_url()))
+            .send()
+            .await
+            .expect("GET /v1/models measured")
+            .json()
+            .await
+            .expect("parse measured models JSON");
+        assert_eq!(measured_models["data"][0]["max_model_len"], 4096);
+        measured_handle.shutdown().await;
     }
 
     #[tokio::test]
@@ -6797,7 +8762,7 @@ mod tests {
     async fn native_server_config_env_parsing_and_unsupported_model_fallback() {
         // Env parsing helper covers truthy/falsy flags and idle timeout parsing.
         let default_cfg = NativeServerConfig::from_env_lookup(|_| None);
-        assert!(!default_cfg.prefix_cache);
+        assert!(default_cfg.prefix_cache);
         assert_eq!(
             default_cfg.prefix_cache_idle_timeout,
             Duration::from_secs(300)
@@ -9243,6 +11208,11 @@ mod tests {
         assert!(step0[idx["allow"] as usize].is_finite());
         assert!(step0[idx["clean_cache"] as usize].is_finite());
         assert_eq!(step0[idx["unlisted_chip"] as usize], f32::NEG_INFINITY);
+        assert_eq!(
+            step0[idx["a"] as usize],
+            f32::NEG_INFINITY,
+            "dead-end 1-char prefix without single-token suffix completion must be masked at step 0"
+        );
 
         // Step 2 of 2 after sampling `"allow"`: only `"_folder"` (exact completion) is allowed!
         let mut step1 = vec![1.0f32; vocab_len];
@@ -9328,11 +11298,18 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum GrammarMockFailMode {
+        NanAtStep(usize),
+        EmptyAllowedSetAtStep(usize),
+    }
+
     struct GrammarDrivenMockModel {
         vocab: Arc<FunctionGemmaGrammarVocab>,
         tok_idx: HashMap<String, u32>,
         eog_id: u32,
         step_biases: Vec<Vec<(String, f32)>>,
+        fail_mode: Option<GrammarMockFailMode>,
         last_prompt: Arc<Mutex<Option<String>>>,
         kv_stats: KvCacheStats,
     }
@@ -9420,7 +11397,24 @@ mod tests {
                         }
                     }
                 }
-                grammar_mask.apply_logits(&mut logits, prev_sampled);
+                match self.fail_mode {
+                    Some(GrammarMockFailMode::NanAtStep(target)) if target == step => {
+                        logits[0] = f32::NAN;
+                    }
+                    Some(GrammarMockFailMode::EmptyAllowedSetAtStep(target)) if target == step => {
+                        logits[..vocab_len].fill(f32::NEG_INFINITY);
+                        if let Some(&forbidden_id) = self.tok_idx.get("</escape>") {
+                            logits[forbidden_id as usize] = 42.0;
+                        }
+                    }
+                    _ => {}
+                }
+                if let Err(mask_err) = grammar_mask.apply_logits_checked(&mut logits, prev_sampled)
+                {
+                    return Some(Err(anyhow::Error::new(
+                        NativeInferenceError::GrammarMaskFailed(mask_err),
+                    )));
+                }
 
                 let (best_idx, &best_val) = logits
                     .iter()
@@ -9496,6 +11490,7 @@ mod tests {
                 ],
                 vec![("_bad".to_string(), 90.0), ("_folder".to_string(), 20.0)],
             ],
+            fail_mode: None,
             last_prompt: Arc::clone(&captured_prompt),
             kv_stats: sample_kv_stats(0, 0),
         };
@@ -9602,5 +11597,1668 @@ mod tests {
         );
 
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn gemma3_grammar_masked_streaming_and_unary_retain_kv_prefix_cache_and_reuse_across_turns(
+    ) {
+        use super::super::gguf_loader::GgufModelFile;
+        use super::super::kv_cache::KvPrecision;
+        use super::super::native_gemma3::{
+            tests::build_micro_functiongemma_bytes_for_test, NativeGemma3Engine,
+        };
+
+        let raw = build_micro_functiongemma_bytes_for_test();
+        let engine = NativeGemma3Engine::from_gguf_with_kv(
+            GgufModelFile::from_bytes(raw).expect("open micro functiongemma"),
+            512,
+            Some(KvPrecision::F32),
+        )
+        .expect("init gemma3 engine");
+
+        // Uses NativeServerConfig::default() where prefix_cache == true.
+        let handle = spawn_native_openai_server(Box::new(engine), "127.0.0.1", 0)
+            .await
+            .expect("spawn native gemma3 server");
+        assert!(handle.prefix_cache_enabled());
+        let client = test_http_client();
+
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "ping",
+                "description": "Ping endpoint",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "enum": ["ping", "query"]
+                        }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }]);
+
+        // Turn 1 (unary, tool_choice: "required" -> grammar mask active + complete tool call)
+        let t1_resp = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "alpha"}],
+                "tools": tools,
+                "tool_choice": "required",
+                "fast_chip": true,
+                "max_tokens": 16,
+                "temperature": 0.0,
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("turn 1 unary");
+        assert_eq!(t1_resp.status(), reqwest::StatusCode::OK);
+        let t1_json: Value = t1_resp.json().await.expect("turn 1 JSON");
+        assert_eq!(t1_json["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(
+            t1_json["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "ping"
+        );
+        assert_eq!(t1_json["timings"]["prefix_cache_hit_tokens"], 0);
+
+        let health_t1: Value = client
+            .get(handle.health_url())
+            .send()
+            .await
+            .expect("GET /health after turn 1")
+            .json()
+            .await
+            .expect("health JSON");
+        assert_eq!(health_t1["prefix_cache"]["enabled"], true);
+        assert!(health_t1["prefix_cache"]["cached_tokens"].as_u64().unwrap() > 0);
+        assert!(health_t1["kv_cache"]["allocated_bytes"].as_u64().unwrap() > 0);
+
+        // Turn 2 (streaming SSE, tool_choice: "required" -> grammar mask active + multi-turn prefix cache hit)
+        let t2_resp = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "messages": [
+                    {"role": "user", "content": "alpha"},
+                    {
+                        "role": "assistant",
+                        "content": "<start_function_call>call:ping{query:<escape>alpha<escape>}<end_function_call>"
+                    },
+                    {"role": "tool", "content": "pong"},
+                    {"role": "user", "content": "beta"}
+                ],
+                "tools": tools,
+                "tool_choice": "required",
+                "fast_chip": true,
+                "max_tokens": 16,
+                "temperature": 0.0,
+                "stream": true
+            }))
+            .send()
+            .await
+            .expect("turn 2 stream");
+        assert_eq!(t2_resp.status(), reqwest::StatusCode::OK);
+        let events = collect_sse_events(t2_resp).await;
+        assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+        let mut saw_hit = false;
+        for line in &events[..events.len() - 1] {
+            let chunk: Value = serde_json::from_str(line).expect("SSE chunk JSON");
+            if let Some(hit) = chunk["timings"]["prefix_cache_hit_tokens"].as_u64() {
+                if hit > 0 {
+                    saw_hit = true;
+                }
+            }
+        }
+        assert!(
+            saw_hit,
+            "expected terminal SSE chunk to report prefix_cache_hit_tokens > 0 across grammar-masked turns"
+        );
+
+        let health_t2: Value = client
+            .get(handle.health_url())
+            .send()
+            .await
+            .expect("GET /health after turn 2")
+            .json()
+            .await
+            .expect("health JSON");
+        assert!(health_t2["prefix_cache"]["total_hits"].as_u64().unwrap() >= 1);
+        assert!(
+            health_t2["prefix_cache"]["saved_prefill_tokens"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+
+        // Turn 3: truncated generation without `fast_chip` (`max_tokens: 2` cannot close
+        // `}<end_function_call>`) MUST fail closed with 422 `tool_choice_unsatisfied` rather
+        // than returning an incomplete 200 OK under `tool_choice: "required"`.
+        let t3_resp = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "alpha"}],
+                "tools": tools,
+                "tool_choice": "required",
+                "max_tokens": 2,
+                "temperature": 0.0,
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("turn 3 truncated required");
+        assert_eq!(t3_resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let t3_err: Value = t3_resp.json().await.expect("turn 3 422 JSON");
+        assert_eq!(t3_err["error"]["type"], "tool_choice_unsatisfied");
+
+        handle.shutdown().await;
+    }
+
+    #[test]
+    fn lfm3_looped_latent_prompt_and_tokenizer_detection() {
+        use super::super::gguf_loader::{
+            GgufTokenizer, TOKEN_TYPE_CONTROL, TOKEN_TYPE_USER_DEFINED,
+        };
+
+        let mut tokens = vec![
+            "<|startoftext|>".to_string(),
+            "<|im_end|>".to_string(),
+            "<think>".to_string(),
+            "</think>".to_string(),
+        ];
+        for idx in 0..15 {
+            tokens.push(format!("<|latent_{idx}|>"));
+        }
+        let types_missing = vec![TOKEN_TYPE_CONTROL; tokens.len()];
+        let tok_missing = GgufTokenizer::from_gpt2_parts(
+            tokens.clone(),
+            types_missing,
+            &[],
+            "lfm2",
+            0,
+            1,
+            Some(1),
+            false,
+        )
+        .expect("partial latent tokenizer");
+        assert!(!tokenizer_has_lfm3_latent_registers(&tok_missing));
+
+        tokens.push("<|latent_15|>".to_string());
+        let mut types_full = vec![TOKEN_TYPE_CONTROL; tokens.len()];
+        types_full[2] = TOKEN_TYPE_USER_DEFINED;
+        types_full[3] = TOKEN_TYPE_USER_DEFINED;
+        let tok_full =
+            GgufTokenizer::from_gpt2_parts(tokens, types_full, &[], "lfm2", 0, 1, Some(1), false)
+                .expect("full latent tokenizer");
+        assert!(tokenizer_has_lfm3_latent_registers(&tok_full));
+
+        let messages = vec![
+            NativeChatMessage::new("system", "Be concise."),
+            NativeChatMessage::new("user", "Inspect Cargo.toml"),
+            NativeChatMessage::new("tool", "ok"),
+            NativeChatMessage::new("tool", "<tool_response>\npassthrough\n</tool_response>"),
+        ];
+        let tools = json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "file_read",
+                    "description": "Read a file",
+                    "parameters": {"type": "object"},
+                    "defer_loading": false
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "deferred_tool",
+                    "description": "Should be excluded while defer_loading is true",
+                    "parameters": {"type": "object"},
+                    "defer_loading": true
+                }
+            }
+        ]);
+        let prompt = format_lfm3_looped_latent_prompt(&messages, Some(&tools));
+        assert!(prompt.starts_with("<|startoftext|><|im_start|>system\nBe concise.\n\n<tools>\n"));
+        assert!(prompt.contains("\"name\":\"file_read\""));
+        assert!(!prompt.contains("deferred_tool"));
+        assert!(!prompt.contains("defer_loading"));
+        assert!(
+            prompt.contains("<|im_start|>tool\n<tool_response>\nok\n</tool_response><|im_end|>\n")
+        );
+        assert!(prompt.contains(
+            "<|im_start|>tool\n<tool_response>\npassthrough\n</tool_response><|im_end|>\n"
+        ));
+        assert!(prompt.ends_with(
+            "<|im_start|>assistant\n<think><|latent_0|><|latent_1|><|latent_2|><|latent_3|><|latent_4|><|latent_5|><|latent_6|><|latent_7|><|latent_8|><|latent_9|><|latent_10|><|latent_11|><|latent_12|><|latent_13|><|latent_14|><|latent_15|></think>"
+        ));
+
+        // When all tools are deferred, `<tools>` must be omitted entirely.
+        let all_deferred = json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "deferred_fn",
+                    "description": "Deferred on function",
+                    "parameters": {"type": "object"},
+                    "defer_loading": true
+                }
+            },
+            {
+                "type": "function",
+                "defer_loading": true,
+                "function": {
+                    "name": "deferred_top",
+                    "description": "Deferred on tool wrapper",
+                    "parameters": {"type": "object"}
+                }
+            }
+        ]);
+        let omitted_prompt = format_lfm3_looped_latent_prompt(&messages[..2], Some(&all_deferred));
+        assert!(!omitted_prompt.contains("<tools>"));
+        assert!(!omitted_prompt.contains("deferred_fn"));
+        assert!(!omitted_prompt.contains("deferred_top"));
+        assert!(omitted_prompt.contains("<|im_start|>system\nBe concise.<|im_end|>\n"));
+
+        // Stock LFM3-1.7B prompt remains untouched.
+        let stock = format_chat_prompt_for_arch("lfm3", &messages[..2], Some(&tools));
+        assert!(stock.contains("List of tools: "));
+        assert!(stock.ends_with("<|im_start|>assistant\n"));
+    }
+
+    #[test]
+    fn strip_lfm3_latent_and_empty_think_preserves_non_empty_thoughts() {
+        assert_eq!(
+            strip_lfm3_latent_and_empty_think("plain text"),
+            "plain text"
+        );
+        assert_eq!(
+            strip_lfm3_latent_and_empty_think(
+                "<think><|latent_0|><|latent_15|></think>\nClean answer"
+            ),
+            "Clean answer"
+        );
+        assert_eq!(
+            strip_lfm3_latent_and_empty_think("<think>  \n\t </think>Done"),
+            "Done"
+        );
+        assert_eq!(
+            strip_lfm3_latent_and_empty_think("<think>reasoning</think>\nAnswer"),
+            "<think>reasoning</think>\nAnswer"
+        );
+        assert_eq!(
+            strip_lfm3_latent_and_empty_think("<think><|latent_1|>step 1</think>Answer"),
+            "<think>step 1</think>Answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn lfm3_latent_and_empty_think_stripped_in_unary_and_sse_modes() {
+        // 1. Unary `tool_choice: "none"` (skip_tool_extraction)
+        let model = MockNativeModel::new(vec![
+            "<think><|latent_0|>",
+            "<|latent_15|></think>\n",
+            "Clean unary reply",
+        ]);
+        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+            .await
+            .expect("spawn server 1");
+        let client = test_http_client();
+        let resp: Value = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "tool_choice": "none",
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp["choices"][0]["message"]["content"],
+            "Clean unary reply"
+        );
+        handle.shutdown().await;
+
+        // 2. Unary `tool_choice: "auto"` with `<tool_call>`
+        let model = MockNativeModel::new(vec![
+            "<think><|latent_0|></think>",
+            "<tool_call>\n<function=file_read>\n<parameter=path>\nCargo.toml\n</parameter>\n</function>\n</tool_call>",
+        ]);
+        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+            .await
+            .expect("spawn server 2");
+        let resp: Value = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "read"}],
+                "tools": [{"type": "function", "function": {"name": "file_read", "parameters": {"type": "object"}}}],
+                "tool_choice": "auto",
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(resp["choices"][0]["message"]["content"], "");
+        assert_eq!(
+            resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "file_read"
+        );
+        handle.shutdown().await;
+
+        // 3. SSE `Skip` (`tool_choice: "none"`) across split `<think>` / `<|latent_12|>` / UTF-8 boundaries
+        let model = MockNativeModel::new(vec![
+            "<thi",
+            "nk><|late",
+            "nt_12|>",
+            "</think>\n",
+            "Hello ",
+            "<|latent_0|>",
+            "world 🌍",
+        ]);
+        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+            .await
+            .expect("spawn server 3");
+        let resp = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "tool_choice": "none",
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        let events = collect_sse_events(resp).await;
+        let mut content = String::new();
+        for line in &events[..events.len() - 1] {
+            let chunk: Value = serde_json::from_str(line).unwrap();
+            if let Some(piece) = chunk["choices"][0]["delta"]["content"].as_str() {
+                content.push_str(piece);
+            }
+        }
+        assert_eq!(content, "Hello world 🌍");
+        handle.shutdown().await;
+
+        // 4. SSE `Skip` preserves non-empty `<think>real thought</think>` across split chunks
+        let model = MockNativeModel::new(vec!["<thi", "nk>real thought", "</think>Answer"]);
+        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+            .await
+            .expect("spawn server 4");
+        let resp = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "think"}],
+                "tool_choice": "none",
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        let events = collect_sse_events(resp).await;
+        let mut content = String::new();
+        for line in &events[..events.len() - 1] {
+            let chunk: Value = serde_json::from_str(line).unwrap();
+            if let Some(piece) = chunk["choices"][0]["delta"]["content"].as_str() {
+                content.push_str(piece);
+            }
+        }
+        assert_eq!(content, "<think>real thought</think>Answer");
+        handle.shutdown().await;
+
+        // 5. SSE `AutoLookahead` strips split `<think><|latent_0|></think>` before `<tool_call>`
+        let model = MockNativeModel::new(vec![
+            "<think><|late",
+            "nt_0|></think>\n",
+            "<tool_call>\n<function=file_read>\n",
+            "<parameter=path>\nCargo.toml\n</parameter>\n</function>\n</tool_call>",
+        ]);
+        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+            .await
+            .expect("spawn server 5");
+        let resp = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "read"}],
+                "tools": [{"type": "function", "function": {"name": "file_read", "parameters": {"type": "object"}}}],
+                "tool_choice": "auto",
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        let events = collect_sse_events(resp).await;
+        let mut content = String::new();
+        let mut saw_tool_call = false;
+        for line in &events[..events.len() - 1] {
+            let chunk: Value = serde_json::from_str(line).unwrap();
+            if let Some(piece) = chunk["choices"][0]["delta"]["content"].as_str() {
+                content.push_str(piece);
+            }
+            if let Some(tcs) = chunk["choices"][0]["delta"]["tool_calls"].as_array() {
+                if !tcs.is_empty() {
+                    saw_tool_call = true;
+                }
+            }
+        }
+        assert_eq!(content, "");
+        assert!(saw_tool_call);
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unmeasured_context_length_is_omitted_from_health_and_models_endpoints() {
+        let mut model = MockNativeModel::new(vec!["ok"]);
+        model.max_context = 128;
+        model.measured_max_context_override = Some(None);
+        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+            .await
+            .expect("spawn unmeasured ctx server");
+        let client = test_http_client();
+
+        let health: Value = client
+            .get(handle.health_url())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            health.get("max_context").is_none(),
+            "/health must omit max_context when unmeasured, got {health}"
+        );
+
+        let models: Value = client
+            .get(format!("{}/models", handle.base_url()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            models["data"][0].get("max_model_len").is_none(),
+            "/v1/models must omit max_model_len when unmeasured, got {models}"
+        );
+
+        // Internal max_tokens clamping still works using model.max_context().
+        let resp = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 8
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        handle.shutdown().await;
+    }
+
+    fn parse_sse_frames(raw_sse: &str) -> Vec<(Option<String>, String)> {
+        let mut frames = Vec::new();
+        let mut cur_event: Option<String> = None;
+        let mut cur_data: Vec<String> = Vec::new();
+
+        for line in raw_sse.lines() {
+            let trimmed_cr = line.strip_suffix('\r').unwrap_or(line);
+            if trimmed_cr.is_empty() {
+                if cur_event.is_some() || !cur_data.is_empty() {
+                    frames.push((cur_event.take(), cur_data.join("\n")));
+                    cur_data.clear();
+                }
+                continue;
+            }
+            if let Some(ev) = trimmed_cr.strip_prefix("event:") {
+                cur_event = Some(ev.trim().to_string());
+            } else if let Some(d) = trimmed_cr.strip_prefix("data:") {
+                cur_data.push(d.strip_prefix(' ').unwrap_or(d).to_string());
+            }
+        }
+        if cur_event.is_some() || !cur_data.is_empty() {
+            frames.push((cur_event, cur_data.join("\n")));
+        }
+        frames
+    }
+
+    #[test]
+    fn grammar_mask_fails_closed_on_desync_non_finite_and_empty_allowed_set() {
+        let (vocab, idx, eog_id) = build_fg_test_vocab(&["file_read", "path:", "Cargo.toml"]);
+        let vocab_len = vocab.vocab_size();
+
+        // 1. Empty logits slice -> EmptyLogits, fail_open_steps == 0.
+        {
+            let mut mask = FunctionGemmaCallGrammarMask::new(
+                Arc::clone(&vocab),
+                vec!["file_read".to_string()],
+                NativeToolChoice::Required,
+            );
+            let mut empty: [f32; 0] = [];
+            let err = mask
+                .apply_logits_checked(&mut empty, None)
+                .expect_err("empty logits must fail closed");
+            assert_eq!(err, GrammarMaskError::EmptyLogits { step: 1 });
+            assert_eq!(mask.mask_error(), Some(&err));
+            assert!(mask.is_desynced());
+            assert_eq!(mask.stats().fail_open_steps, 0);
+        }
+
+        // 2. Non-finite logits (NaN, +inf, all -inf) -> NonFiniteLogits, all logits -inf.
+        for bad_case in ["nan", "pos_inf", "all_neg_inf"] {
+            let mut mask = FunctionGemmaCallGrammarMask::new(
+                Arc::clone(&vocab),
+                vec!["file_read".to_string()],
+                NativeToolChoice::Required,
+            );
+            let mut logits = match bad_case {
+                "nan" => {
+                    let mut v = vec![1.0f32; vocab_len];
+                    v[0] = f32::NAN;
+                    v
+                }
+                "pos_inf" => {
+                    let mut v = vec![1.0f32; vocab_len];
+                    v[0] = f32::INFINITY;
+                    v
+                }
+                _ => vec![f32::NEG_INFINITY; vocab_len],
+            };
+            let err = mask
+                .apply_logits_checked(&mut logits, None)
+                .expect_err("non-finite logits must fail closed");
+            assert_eq!(
+                err,
+                GrammarMaskError::NonFiniteLogits { step: 1 },
+                "case={bad_case}"
+            );
+            assert_eq!(mask.mask_error(), Some(&err));
+            assert_eq!(mask.stats().fail_open_steps, 0);
+            assert!(
+                logits.iter().all(|&x| x == f32::NEG_INFINITY),
+                "all logits must be masked to -inf on {bad_case}"
+            );
+        }
+
+        // 3. Empty allowed token set in normal phase (only forbidden `</escape>` is finite).
+        {
+            let mut mask = FunctionGemmaCallGrammarMask::new(
+                Arc::clone(&vocab),
+                vec!["file_read".to_string()],
+                NativeToolChoice::Required,
+            );
+            let mut logits = vec![f32::NEG_INFINITY; vocab_len];
+            logits[idx["</escape>"] as usize] = 25.0;
+            let err = mask
+                .apply_logits_checked(&mut logits, None)
+                .expect_err("empty allowed set must fail closed");
+            assert_eq!(err, GrammarMaskError::EmptyAllowedSet { step: 1 });
+            assert_eq!(mask.mask_error(), Some(&err));
+            assert_eq!(mask.stats().fail_open_steps, 0);
+            assert!(logits.iter().all(|&x| x == f32::NEG_INFINITY));
+        }
+
+        // 4. Empty allowed token set in `force_eog` phase (EOG is -inf while content token is finite).
+        {
+            let mut mask = FunctionGemmaCallGrammarMask::new_fast_chip(
+                Arc::clone(&vocab),
+                vec!["file_read".to_string()],
+                2,
+            );
+            let mut logits = vec![1.0f32; vocab_len];
+            logits[eog_id as usize] = f32::NEG_INFINITY;
+            let err = mask
+                .apply_logits_checked(&mut logits, Some(idx["file_read"]))
+                .expect_err("force_eog with non-finite EOG must fail closed");
+            assert_eq!(err, GrammarMaskError::EmptyAllowedSet { step: 1 });
+            assert_eq!(mask.mask_error(), Some(&err));
+            assert_eq!(mask.stats().fail_open_steps, 0);
+            assert!(logits.iter().all(|&x| x == f32::NEG_INFINITY));
+        }
+
+        // 5. Out-of-grammar transition -> Desynced error tracked on mask.
+        {
+            let mut mask = FunctionGemmaCallGrammarMask::new(
+                Arc::clone(&vocab),
+                vec!["file_read".to_string()],
+                NativeToolChoice::Required,
+            );
+            let mut logits = vec![1.0f32; vocab_len];
+            let err = mask
+                .apply_logits_checked(&mut logits, Some(idx["</escape>"]))
+                .expect_err("illegal token transition must fail closed");
+            assert!(matches!(err, GrammarMaskError::Desynced { .. }), "{err:?}");
+            assert_eq!(mask.mask_error(), Some(&err));
+            assert_eq!(mask.stats().fail_open_steps, 0);
+            assert!(logits.iter().all(|&x| x == f32::NEG_INFINITY));
+        }
+    }
+
+    #[tokio::test]
+    async fn live_http_and_sse_fail_closed_on_grammar_mask_failure_with_422_and_sse_error() {
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "propose_fix_chip",
+                "description": "Select a single remediation chip",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "chip": {
+                            "type": "string",
+                            "enum": ["compact", "allow_folder"]
+                        }
+                    },
+                    "required": ["chip"]
+                }
+            }
+        }]);
+        let client = test_http_client();
+
+        for (label, fail_mode) in [
+            ("nan_step_0", GrammarMockFailMode::NanAtStep(0)),
+            (
+                "empty_allowed_step_1",
+                GrammarMockFailMode::EmptyAllowedSetAtStep(1),
+            ),
+        ] {
+            let (vocab, tok_idx, eog_id) =
+                build_fg_test_vocab(&["compact", "allow", "_folder", "unlisted_chip"]);
+            let model = GrammarDrivenMockModel {
+                vocab,
+                tok_idx,
+                eog_id,
+                step_biases: vec![vec![("allow".to_string(), 50.0)]],
+                fail_mode: Some(fail_mode),
+                last_prompt: Arc::new(Mutex::new(None)),
+                kv_stats: sample_kv_stats(0, 0),
+            };
+            let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                .await
+                .expect("spawn grammar fail-closed test server");
+
+            // 1. Unary request MUST fail closed with HTTP 422 `grammar_mask_failed` (never 200 OK).
+            let unary_resp = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "Trigger grammar mask failure"}],
+                    "tools": tools,
+                    "fast_chip": true,
+                    "stream": false
+                }))
+                .send()
+                .await
+                .expect("POST unary grammar failure");
+            assert_eq!(
+                unary_resp.status(),
+                reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+                "{label}: expected 422 on grammar mask failure"
+            );
+            let err_json: Value = unary_resp.json().await.expect("parse 422 JSON");
+            assert_eq!(err_json["error"]["type"], "grammar_mask_failed", "{label}");
+            assert_eq!(err_json["error"]["code"], "grammar_mask_failed", "{label}");
+
+            // 2. Streaming SSE request MUST emit structured `event: error` without `[DONE]` or `stop`.
+            let sse_resp = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "Trigger SSE grammar mask failure"}],
+                    "tools": tools,
+                    "fast_chip": true,
+                    "stream": true
+                }))
+                .send()
+                .await
+                .expect("POST SSE grammar failure");
+            assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+            let raw_sse = sse_resp.text().await.expect("read SSE grammar failure");
+            assert!(
+                !raw_sse.contains("[DONE]"),
+                "{label}: failed grammar stream must never emit [DONE]: {raw_sse}"
+            );
+            assert!(
+                !raw_sse.contains("\"finish_reason\":\"stop\""),
+                "{label}: failed grammar stream must never emit clean stop: {raw_sse}"
+            );
+            let frames = parse_sse_frames(&raw_sse);
+            let err_frame = frames
+                .iter()
+                .find(|(ev, _)| ev.as_deref() == Some("error"))
+                .unwrap_or_else(|| panic!("{label}: expected SSE event: error frame in {raw_sse}"));
+            let err_payload: Value =
+                serde_json::from_str(&err_frame.1).expect("parse SSE error JSON");
+            assert_eq!(
+                err_payload["error"]["type"], "grammar_mask_failed",
+                "{label}: {err_payload}"
+            );
+            assert_eq!(
+                err_payload["error"]["code"], "grammar_mask_failed",
+                "{label}: {err_payload}"
+            );
+
+            handle.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn non_gemma_models_enforce_required_and_named_tool_choice_and_none_strips_tools() {
+        let tools = json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "file_read",
+                    "description": "Read a file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "shell_exec",
+                    "description": "Run a shell command",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"cmd": {"type": "string"}},
+                        "required": ["cmd"]
+                    }
+                }
+            }
+        ]);
+        let client = test_http_client();
+
+        // 1. Non-Gemma architectures (`bonsai`, `lfm3`, `inkling2_loop`, `llama`) abstaining with prose
+        //    under `tool_choice: "required"` -> HTTP 422 + SSE `error` (no `[DONE]`).
+        for arch in ["bonsai", "lfm3", "inkling2_loop", "llama"] {
+            let mut model = MockNativeModel::new(vec!["I prefer to answer with plain prose."]);
+            model.architecture = arch.to_string();
+            model.model_id = format!("mock-{arch}");
+            let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                .await
+                .expect("spawn non-gemma abstaining server");
+
+            let unary = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "Read Cargo.toml"}],
+                    "tools": tools,
+                    "tool_choice": "required",
+                    "stream": false
+                }))
+                .send()
+                .await
+                .expect("POST non-gemma required abstention");
+            assert_eq!(
+                unary.status(),
+                reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+                "arch={arch} must reject prose under tool_choice=required"
+            );
+            let unary_err: Value = unary.json().await.unwrap();
+            assert_eq!(unary_err["error"]["type"], "tool_choice_unsatisfied");
+            assert_eq!(unary_err["error"]["code"], "tool_choice_unsatisfied");
+
+            let sse = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "Read Cargo.toml"}],
+                    "tools": tools,
+                    "tool_choice": "required",
+                    "stream": true
+                }))
+                .send()
+                .await
+                .expect("POST non-gemma SSE required abstention");
+            assert_eq!(sse.status(), reqwest::StatusCode::OK);
+            let raw_sse = sse.text().await.unwrap();
+            assert!(
+                !raw_sse.contains("[DONE]"),
+                "arch={arch}: unsatisfied tool_choice SSE must not emit [DONE]: {raw_sse}"
+            );
+            assert!(
+                !raw_sse.contains("plain prose"),
+                "arch={arch}: unsatisfied tool_choice SSE must not stream prose chunks: {raw_sse}"
+            );
+            let frames = parse_sse_frames(&raw_sse);
+            let err_frame = frames
+                .iter()
+                .find(|(ev, _)| ev.as_deref() == Some("error"))
+                .unwrap_or_else(|| panic!("arch={arch}: expected SSE error frame in {raw_sse}"));
+            let err_val: Value = serde_json::from_str(&err_frame.1).unwrap();
+            assert_eq!(err_val["error"]["type"], "tool_choice_unsatisfied");
+
+            handle.shutdown().await;
+        }
+
+        // 2. Named function `tool_choice` rejects wrong tool (`shell_exec`) or undeclared tool (`rogue_tool`)
+        //    with 422 `tool_choice_unsatisfied`, and accepts matching `file_read` on non-Gemma (`bonsai`).
+        for (wrong_call, tc_spec) in [
+            (
+                "<tool_call>{\"name\":\"shell_exec\",\"arguments\":{\"cmd\":\"ls\"}}</tool_call>",
+                json!({"type": "function", "function": {"name": "file_read"}}),
+            ),
+            (
+                "<tool_call>{\"name\":\"rogue_tool\",\"arguments\":{\"x\":1}}</tool_call>",
+                json!("required"),
+            ),
+        ] {
+            let mut model = MockNativeModel::new(vec![wrong_call]);
+            model.architecture = "bonsai".to_string();
+            model.model_id = "mock-bonsai".to_string();
+            let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                .await
+                .unwrap();
+
+            let resp = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "Read Cargo.toml"}],
+                    "tools": tools,
+                    "tool_choice": tc_spec,
+                    "stream": false
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+            let err_body: Value = resp.json().await.unwrap();
+            assert_eq!(err_body["error"]["type"], "tool_choice_unsatisfied");
+
+            let sse_resp = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "Read Cargo.toml"}],
+                    "tools": tools,
+                    "tool_choice": tc_spec,
+                    "stream": true
+                }))
+                .send()
+                .await
+                .unwrap();
+            let raw_sse = sse_resp.text().await.unwrap();
+            assert!(!raw_sse.contains("[DONE]"));
+            let frames = parse_sse_frames(&raw_sse);
+            assert!(frames.iter().any(|(ev, d)| {
+                ev.as_deref() == Some("error") && d.contains("tool_choice_unsatisfied")
+            }));
+
+            handle.shutdown().await;
+        }
+
+        // Valid matching named function on `lfm3` succeeds in both unary and SSE,
+        // and rejects named function with omitted/empty `tools` (HTTP 400) + strips on `"none"`.
+        {
+            let mut ok_model = MockNativeModel::new(vec![
+                "<tool_call>{\"name\":\"file_read\",\"arguments\":{\"path\":\"Cargo.toml\"}}</tool_call>",
+            ]);
+            ok_model.architecture = "lfm3".to_string();
+            ok_model.model_id = "mock-lfm3".to_string();
+            let last_prompt = Arc::clone(&ok_model.last_prompt);
+            let handle = spawn_native_openai_server(Box::new(ok_model), "127.0.0.1", 0)
+                .await
+                .unwrap();
+
+            // Named function without `tools` -> 400 Bad Request
+            for bad_payload in [
+                json!({
+                    "messages": [{"role": "user", "content": "Read"}],
+                    "tool_choice": {"type": "function", "function": {"name": "file_read"}}
+                }),
+                json!({
+                    "messages": [{"role": "user", "content": "Read"}],
+                    "tools": [],
+                    "tool_choice": {"type": "function", "function": {"name": "file_read"}}
+                }),
+            ] {
+                let bad_resp = client
+                    .post(format!("{}/chat/completions", handle.base_url()))
+                    .json(&bad_payload)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+            }
+
+            // Valid named function -> 200 OK & SSE `[DONE]`
+            let ok_unary = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "Read Cargo.toml"}],
+                    "tools": tools,
+                    "tool_choice": {"type": "function", "function": {"name": "file_read"}},
+                    "stream": false
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(ok_unary.status(), reqwest::StatusCode::OK);
+            let ok_body: Value = ok_unary.json().await.unwrap();
+            assert_eq!(ok_body["choices"][0]["finish_reason"], "tool_calls");
+            assert_eq!(
+                ok_body["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+                "file_read"
+            );
+
+            let ok_sse = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "Read Cargo.toml"}],
+                    "tools": tools,
+                    "tool_choice": {"type": "function", "function": {"name": "file_read"}},
+                    "stream": true
+                }))
+                .send()
+                .await
+                .unwrap();
+            let sse_events = collect_sse_events(ok_sse).await;
+            assert_eq!(sse_events.last().map(String::as_str), Some("[DONE]"));
+
+            // `tool_choice: "none"` strips tool schema & fast_chip constraints and skips tool parsing
+            let none_resp = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "Just echo"}],
+                    "tools": tools,
+                    "tool_choice": "none",
+                    "fast_chip": true,
+                    "allowed_chips": ["file_read"],
+                    "stream": false
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(none_resp.status(), reqwest::StatusCode::OK);
+            let none_body: Value = none_resp.json().await.unwrap();
+            assert_eq!(none_body["choices"][0]["finish_reason"], "stop");
+            assert!(none_body["choices"][0]["message"]
+                .get("tool_calls")
+                .is_none());
+            let seen_prompt = last_prompt.lock().unwrap().clone().unwrap();
+            assert!(
+                !seen_prompt.contains("List of tools:"),
+                "tool_choice=none must strip tools from lfm3 prompt: {seen_prompt}"
+            );
+
+            handle.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_crash_and_subprocess_failures_propagate_errors_and_degrade_health_503() {
+        let client = test_http_client();
+
+        // 1. Mid-stream worker panic -> SSE `event: error` (never clean `[DONE]` / `stop`)
+        //    and `/health` immediately degrades to `503 Service Unavailable` (`"status": "degraded"`).
+        {
+            let mut model = MockNativeModel::new(vec!["partial ", "unreachable"]);
+            model.panic_with = Some("simulated worker thread panic".to_string());
+            model.panic_after_tokens = Some(1);
+            let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                .await
+                .expect("spawn panicking SSE worker server");
+            assert!(handle.is_worker_healthy());
+
+            let sse_resp = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "Crash mid-stream"}],
+                    "stream": true
+                }))
+                .send()
+                .await
+                .expect("POST panicking SSE");
+            assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+            let raw_sse = sse_resp.text().await.expect("read panicking SSE");
+            assert!(
+                !raw_sse.contains("[DONE]"),
+                "worker crash must never emit clean [DONE]: {raw_sse}"
+            );
+            assert!(
+                !raw_sse.contains("\"finish_reason\":\"stop\""),
+                "worker crash must never emit finish_reason=stop: {raw_sse}"
+            );
+            let frames = parse_sse_frames(&raw_sse);
+            let err_frame = frames
+                .iter()
+                .find(|(ev, _)| ev.as_deref() == Some("error"))
+                .unwrap_or_else(|| panic!("expected SSE error event on worker panic: {raw_sse}"));
+            let err_json: Value = serde_json::from_str(&err_frame.1).unwrap();
+            assert_eq!(err_json["error"]["type"], "worker_error");
+            assert_eq!(err_json["error"]["code"], "worker_faulted");
+            assert!(err_json["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("simulated worker thread panic"));
+
+            assert!(!handle.is_worker_healthy());
+            let health_resp = client
+                .get(handle.health_url())
+                .send()
+                .await
+                .expect("GET /health after worker panic");
+            assert_eq!(
+                health_resp.status(),
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                "/health must return 503 after worker death"
+            );
+            let health_json: Value = health_resp.json().await.unwrap();
+            assert_eq!(health_json["status"], "degraded");
+            assert_eq!(health_json["neural_inference"], false);
+            assert!(health_json["worker_error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("simulated worker thread panic"));
+
+            // Subsequent request against dead worker fails immediately with 503 `worker_error`.
+            let post_crash = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "After crash"}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                post_crash.status(),
+                reqwest::StatusCode::SERVICE_UNAVAILABLE
+            );
+
+            handle.shutdown().await;
+        }
+
+        // 2. Unary worker panic -> HTTP 500 `worker_error` + `/health` 503 `degraded`.
+        {
+            let mut model = MockNativeModel::new(vec!["never"]);
+            model.panic_with = Some("unary worker panic".to_string());
+            let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                .await
+                .unwrap();
+
+            let resp = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "Crash unary"}],
+                    "stream": false
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+            let err_body: Value = resp.json().await.unwrap();
+            assert_eq!(err_body["error"]["type"], "worker_error");
+
+            let health = client.get(handle.health_url()).send().await.unwrap();
+            assert_eq!(health.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+            let health_body: Value = health.json().await.unwrap();
+            assert_eq!(health_body["status"], "degraded");
+
+            handle.shutdown().await;
+        }
+
+        // 3. SubprocessCausalModel non-zero exit (502 + SSE error + degraded `/health`),
+        //    runaway stdout OOM line cap (502), and required tool_choice enforcement.
+        #[cfg(unix)]
+        {
+            // (a) Non-zero subprocess exit -> HTTP 502 & SSE error (never EOF/[DONE]) + `/health` 503
+            let crash_cfg = SubprocessModelConfig::new(
+                "subproc-llama-crash",
+                "llama",
+                "/bin/sh",
+                vec![
+                    "-c".to_string(),
+                    "cat >/dev/null; printf 'partial_tok\\n'; printf 'child segfaulted\\n' >&2; exit 7"
+                        .to_string(),
+                ],
+            );
+            let crash_subproc = SubprocessCausalModel::new(crash_cfg).unwrap();
+            let crash_handle = spawn_native_openai_server(Box::new(crash_subproc), "127.0.0.1", 0)
+                .await
+                .unwrap();
+
+            let sub_unary = client
+                .post(format!("{}/chat/completions", crash_handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": false
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(sub_unary.status(), reqwest::StatusCode::BAD_GATEWAY);
+            let sub_err: Value = sub_unary.json().await.unwrap();
+            assert_eq!(sub_err["error"]["type"], "subprocess_error");
+            assert!(sub_err["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("code 7"));
+            assert!(sub_err["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("child segfaulted"));
+
+            let sub_sse = client
+                .post(format!("{}/chat/completions", crash_handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": true
+                }))
+                .send()
+                .await
+                .unwrap();
+            let sub_raw_sse = sub_sse.text().await.unwrap();
+            assert!(!sub_raw_sse.contains("[DONE]"));
+            let sub_frames = parse_sse_frames(&sub_raw_sse);
+            assert!(sub_frames.iter().any(|(ev, d)| {
+                ev.as_deref() == Some("error") && d.contains("subprocess_error")
+            }));
+
+            let sub_health = client.get(crash_handle.health_url()).send().await.unwrap();
+            assert_eq!(
+                sub_health.status(),
+                reqwest::StatusCode::SERVICE_UNAVAILABLE
+            );
+            let sub_health_json: Value = sub_health.json().await.unwrap();
+            assert_eq!(sub_health_json["status"], "degraded");
+            crash_handle.shutdown().await;
+
+            // (b) Runaway stdout breaching `max_stdout_lines` is killed and fails closed with 502
+            let mut runaway_cfg = SubprocessModelConfig::new(
+                "subproc-runaway",
+                "llama",
+                "/bin/sh",
+                vec![
+                    "-c".to_string(),
+                    "while :; do printf 'flood_line\\n'; done".to_string(),
+                ],
+            );
+            runaway_cfg.channel_capacity = 4;
+            runaway_cfg.max_stdout_lines = 8;
+            let runaway_model = SubprocessCausalModel::new(runaway_cfg).unwrap();
+            let runaway_handle =
+                spawn_native_openai_server(Box::new(runaway_model), "127.0.0.1", 0)
+                    .await
+                    .unwrap();
+            let runaway_resp = client
+                .post(format!("{}/chat/completions", runaway_handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "flood"}],
+                    "max_tokens": 512,
+                    "stream": false
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(runaway_resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+            let runaway_json: Value = runaway_resp.json().await.unwrap();
+            assert!(runaway_json["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("stdout cap"));
+            runaway_handle.shutdown().await;
+
+            // (c) Healthy subprocess satisfies `tool_choice: "required"` and keeps `/health` 200 OK
+            let ok_cfg = SubprocessModelConfig::new(
+                "subproc-llama-tools",
+                "llama",
+                "/bin/sh",
+                vec![
+                    "-c".to_string(),
+                    "cat >/dev/null; printf '<tool_call>{\"name\":\"file_read\",\"arguments\":{\"path\":\"Cargo.toml\"}}</tool_call>\\n'"
+                        .to_string(),
+                ],
+            );
+            let ok_sub = SubprocessCausalModel::new(ok_cfg).unwrap();
+            let ok_handle = spawn_native_openai_server(Box::new(ok_sub), "127.0.0.1", 0)
+                .await
+                .unwrap();
+            let ok_resp = client
+                .post(format!("{}/chat/completions", ok_handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "Read Cargo.toml"}],
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "file_read",
+                            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+                        }
+                    }],
+                    "tool_choice": "required",
+                    "stream": false
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+            let ok_health = client.get(ok_handle.health_url()).send().await.unwrap();
+            assert_eq!(ok_health.status(), reqwest::StatusCode::OK);
+            ok_handle.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn prefill_cancellation_aborts_compute_before_decode_on_disconnect_and_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let client = test_http_client();
+
+        // 1. Request `timeout_ms` fires mid-prefill -> aborts prefill promptly (`generated_tokens == 0`).
+        {
+            let mut model = MockNativeModel::new(vec!["decode_tok "; 32]);
+            model.prefill_chunks = 40;
+            model.per_prefill_chunk_delay = Duration::from_millis(15);
+            let prefilled = Arc::clone(&model.prefilled_chunks);
+            let generated = Arc::clone(&model.generated_tokens);
+            let aborted = Arc::clone(&model.aborted);
+            let resets = Arc::clone(&model.resets);
+
+            let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                .await
+                .unwrap();
+
+            let resp = client
+                .post(format!("{}/chat/completions", handle.base_url()))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "Long prompt prefill"}],
+                    "timeout_ms": 45,
+                    "stream": false
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::REQUEST_TIMEOUT);
+            let err_json: Value = resp.json().await.unwrap();
+            assert_eq!(err_json["error"]["type"], "request_cancelled");
+            assert!(aborted.load(Ordering::Acquire));
+            assert!(
+                prefilled.load(Ordering::Acquire) < 25,
+                "prefill must abort early on timeout, prefilled={} / 40",
+                prefilled.load(Ordering::Acquire)
+            );
+            assert_eq!(
+                generated.load(Ordering::Acquire),
+                0,
+                "decode must never start after prefill cancellation"
+            );
+            assert_eq!(resets.load(Ordering::Acquire), 1);
+
+            handle.shutdown().await;
+        }
+
+        // 2. Client TCP disconnect mid-prefill on streaming SSE -> aborts prefill before decode starts.
+        {
+            let mut model = MockNativeModel::new(vec!["decode_tok "; 32]);
+            model.prefill_chunks = 40;
+            model.per_prefill_chunk_delay = Duration::from_millis(15);
+            let prefilled = Arc::clone(&model.prefilled_chunks);
+            let generated = Arc::clone(&model.generated_tokens);
+            let aborted = Arc::clone(&model.aborted);
+            let resets = Arc::clone(&model.resets);
+
+            let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                .await
+                .unwrap();
+
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", handle.port()))
+                .await
+                .unwrap();
+            let body = serde_json::to_string(&json!({
+                "messages": [{"role": "user", "content": "Disconnect mid-prefill"}],
+                "stream": true
+            }))
+            .unwrap();
+            let raw_req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                handle.port(),
+                body.len(),
+                body
+            );
+            stream.write_all(raw_req.as_bytes()).await.unwrap();
+
+            let mut hdr_buf = [0u8; 512];
+            let n = stream.read(&mut hdr_buf).await.unwrap();
+            assert!(n > 0);
+
+            for _ in 0..50 {
+                if prefilled.load(Ordering::Acquire) >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            drop(stream);
+
+            for _ in 0..100 {
+                if aborted.load(Ordering::Acquire) && resets.load(Ordering::Acquire) >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                aborted.load(Ordering::Acquire),
+                "expected mid-prefill disconnect to set cancel token"
+            );
+            assert!(
+                prefilled.load(Ordering::Acquire) < 25,
+                "expected mid-prefill abort well before 40 chunks, got {}",
+                prefilled.load(Ordering::Acquire)
+            );
+            assert_eq!(
+                generated.load(Ordering::Acquire),
+                0,
+                "decode must never run after mid-prefill disconnect"
+            );
+            assert_eq!(resets.load(Ordering::Acquire), 1);
+
+            let health = client.get(handle.health_url()).send().await.unwrap();
+            assert_eq!(health.status(), reqwest::StatusCode::OK);
+            handle.shutdown().await;
+        }
+
+        // 3. Verify BPE-exact chunked prefill boundaries & prefill cancellation on micro NativeGemma3Engine.
+        {
+            use super::super::gguf_loader::GgufModelFile;
+            use super::super::native_gemma3::{
+                tests::build_micro_functiongemma_bytes_for_test, NativeGemma3Engine,
+            };
+
+            let raw = build_micro_functiongemma_bytes_for_test();
+            let mut engine = NativeGemma3Engine::from_gguf_with_kv(
+                GgufModelFile::from_bytes(raw).unwrap(),
+                512,
+                Some(KvPrecision::F32),
+            )
+            .unwrap();
+            let long_prompt = "alpha beta gamma delta.\n".repeat(16);
+            let full_ids = engine.tokenizer().encode(&long_prompt);
+            let ends = compute_verified_prefill_chunk_ends(&long_prompt, engine.tokenizer(), 0, 16);
+            assert!(
+                !ends.is_empty(),
+                "expected verified BPE prefill chunk boundaries for {}-token prompt",
+                full_ids.len()
+            );
+            for &end in &ends {
+                let prefix_ids = engine.tokenizer().encode(&long_prompt[..end]);
+                assert!(full_ids.starts_with(&prefix_ids));
+            }
+
+            let cancel = NativeCancellationToken::new();
+            cancel.cancel();
+            let shutdown = NativeCancellationToken::new();
+            let (outcome, _) = execute_model_generation(
+                &mut engine,
+                &long_prompt,
+                8,
+                0.0,
+                40,
+                0.95,
+                42,
+                true,
+                None,
+                &cancel,
+                &shutdown,
+                &mut |_s| true,
+            );
+            assert!(matches!(outcome, Err(NativeInferenceError::Cancelled(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_sse_channel_applies_backpressure_and_cancels_promptly_on_disconnect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Direct deterministic bounded channel backpressure & cancellation wakeup verification:
+        //    an unpolled receiver MUST stall the sender at exactly NATIVE_SSE_CHANNEL_CAPACITY (128)
+        //    and unblock immediately returning `false` when `cancel.cancel()` fires.
+        {
+            let rt_handle = tokio::runtime::Handle::current();
+            let (tx, mut rx) = mpsc::channel::<StreamTokenEvent>(NATIVE_SSE_CHANNEL_CAPACITY);
+            let cancel = NativeCancellationToken::new();
+            let shutdown = NativeCancellationToken::new();
+            let sent_count = Arc::new(AtomicUsize::new(0));
+
+            let sent_cl = Arc::clone(&sent_count);
+            let cancel_cl = cancel.clone();
+            let shutdown_cl = shutdown.clone();
+            let producer = thread::spawn(move || {
+                for i in 0..(NATIVE_SSE_CHANNEL_CAPACITY * 3) {
+                    if !send_stream_event_bounded(
+                        Some(&rt_handle),
+                        &tx,
+                        StreamTokenEvent::Piece(format!("tok-{i}")),
+                        &cancel_cl,
+                        &shutdown_cl,
+                    ) {
+                        return false;
+                    }
+                    sent_cl.fetch_add(1, Ordering::AcqRel);
+                }
+                true
+            });
+
+            for _ in 0..100 {
+                if sent_count.load(Ordering::Acquire) == NATIVE_SSE_CHANNEL_CAPACITY {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Give the producer extra time to prove it remains blocked by backpressure at capacity.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(
+                sent_count.load(Ordering::Acquire),
+                NATIVE_SSE_CHANNEL_CAPACITY,
+                "bounded SSE channel must block producer at exact capacity {NATIVE_SSE_CHANNEL_CAPACITY}"
+            );
+
+            // Drain 1 item -> producer advances by exactly 1 item and blocks again.
+            let first = rx.recv().await;
+            assert!(matches!(first, Some(StreamTokenEvent::Piece(_))));
+            for _ in 0..100 {
+                if sent_count.load(Ordering::Acquire) == NATIVE_SSE_CHANNEL_CAPACITY + 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                sent_count.load(Ordering::Acquire),
+                NATIVE_SSE_CHANNEL_CAPACITY + 1
+            );
+
+            // Firing request cancellation wakes the backpressured producer immediately.
+            cancel.cancel();
+            let finished_all = tokio::task::spawn_blocking(move || producer.join().unwrap())
+                .await
+                .unwrap();
+            assert!(!finished_all, "cancelled producer must abort early");
+        }
+
+        // 2. Live HTTP/TCP paused SSE reader + disconnect: large chunks saturate TCP + bounded
+        //    SSE channel, stalling generation well before 800 chunks, and socket drop aborts
+        //    generation cleanly and reclaims KV cache.
+        {
+            let big_chunk = "x".repeat(4096);
+            let pieces: Vec<&str> = std::iter::repeat_n(big_chunk.as_str(), 800).collect();
+            let model = MockNativeModel::new(pieces);
+            let generated = Arc::clone(&model.generated_tokens);
+            let aborted = Arc::clone(&model.aborted);
+            let resets = Arc::clone(&model.resets);
+
+            let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                .await
+                .unwrap();
+
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", handle.port()))
+                .await
+                .unwrap();
+            let body = serde_json::to_string(&json!({
+                "messages": [{"role": "user", "content": "Backpressure stream"}],
+                "tool_choice": "none",
+                "max_tokens": 800,
+                "stream": true
+            }))
+            .unwrap();
+            let raw_req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                handle.port(),
+                body.len(),
+                body
+            );
+            stream.write_all(raw_req.as_bytes()).await.unwrap();
+
+            let mut first_buf = [0u8; 1024];
+            let n = stream.read(&mut first_buf).await.unwrap();
+            assert!(n > 0);
+
+            // Pause reading so TCP window + bounded SSE channel apply backpressure.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let stalled_at = generated.load(Ordering::Acquire);
+            assert!(
+                stalled_at < 750,
+                "bounded SSE backpressure must prevent generating all 800 4KiB chunks into RAM, stalled_at={stalled_at}"
+            );
+
+            // Disconnect paused TCP client -> worker unblocks, aborts generation, and resets KV.
+            drop(stream);
+            for _ in 0..200 {
+                if aborted.load(Ordering::Acquire) && resets.load(Ordering::Acquire) >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                aborted.load(Ordering::Acquire),
+                "disconnect on backpressured SSE stream must abort generation (generated={})",
+                generated.load(Ordering::Acquire)
+            );
+            assert!(generated.load(Ordering::Acquire) < 800);
+            assert_eq!(resets.load(Ordering::Acquire), 1);
+
+            let client = test_http_client();
+            let health = client.get(handle.health_url()).send().await.unwrap();
+            assert_eq!(health.status(), reqwest::StatusCode::OK);
+
+            handle.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_with_timeout_bounds_wedged_worker_join() {
+        struct WedgedWorkerModel {
+            entered: Arc<AtomicBool>,
+            unblock: Arc<AtomicBool>,
+        }
+
+        impl NativeCausalModel for WedgedWorkerModel {
+            fn model_id(&self) -> &str {
+                "wedged-mock"
+            }
+            fn architecture(&self) -> &str {
+                "llama"
+            }
+            fn cpu_isa(&self) -> CpuIsa {
+                CpuIsa::Scalar
+            }
+            fn max_context(&self) -> usize {
+                1024
+            }
+            fn kv_stats(&self) -> KvCacheStats {
+                sample_kv_stats(0, 0)
+            }
+            fn format_chat_prompt(
+                &self,
+                messages: &[NativeChatMessage],
+                _tools: Option<&serde_json::Value>,
+            ) -> String {
+                messages
+                    .iter()
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            fn generate_streaming(
+                &mut self,
+                _prompt: &str,
+                _max_tokens: usize,
+                _temperature: f32,
+                _top_k: usize,
+                _top_p: f32,
+                _seed: u64,
+                _on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<NativeStreamResult> {
+                self.entered.store(true, Ordering::Release);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !self.unblock.load(Ordering::Acquire) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Ok(NativeStreamResult {
+                    text: "done".to_string(),
+                    token_ids: vec![1],
+                    prompt_tokens: 1,
+                    prefill_ms: 1.0,
+                    decode_ms: 1.0,
+                    prompt_tps: 1000.0,
+                    decode_tps: 1000.0,
+                    finish_reason: "stop".to_string(),
+                    kv_stats: self.kv_stats(),
+                })
+            }
+            fn reset_kv(&mut self) {}
+        }
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let unblock = Arc::new(AtomicBool::new(false));
+        let handle = spawn_native_openai_server(
+            Box::new(WedgedWorkerModel {
+                entered: Arc::clone(&entered),
+                unblock: Arc::clone(&unblock),
+            }),
+            "127.0.0.1",
+            0,
+        )
+        .await
+        .unwrap();
+
+        let url = format!("{}/chat/completions", handle.base_url());
+        let req_task = tokio::spawn(async move {
+            let _ = test_http_client()
+                .post(&url)
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "wedge"}],
+                    "max_tokens": 4,
+                    "stream": false
+                }))
+                .send()
+                .await;
+        });
+
+        for _ in 0..100 {
+            if entered.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(entered.load(Ordering::Acquire));
+
+        let shutdown_start = Instant::now();
+        handle
+            .shutdown_with_timeout(Duration::from_millis(150))
+            .await;
+        let elapsed = shutdown_start.elapsed();
+        unblock.store(true, Ordering::Release);
+        req_task.abort();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "bounded shutdown must return promptly even when worker thread is wedged, took {elapsed:?}"
+        );
     }
 }

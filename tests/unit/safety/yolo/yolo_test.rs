@@ -1511,11 +1511,30 @@ fn sandbox_and_destructive_yolo_tiers_preserve_hard_safety_floors() {
             "sandbox YOLO should auto-approve workspace cleanup `{allowed_cleanup}`"
         );
     }
-    assert_eq!(
-        sandbox_mgr
-            .should_auto_approve("file_delete", &serde_json::json!({ "path": "src/old.rs" })),
-        YoloDecision::AutoApprove
-    );
+    // Host-side destructive tools do NOT run inside the `shell_exec` container sandbox
+    // and must still require confirmation when `allow_destructive_shell` is false,
+    // even under `with_sandbox_destructive(true)` (explicit human sign-off granted).
+    for (host_tool, host_args) in [
+        ("file_delete", serde_json::json!({ "path": "src/old.rs" })),
+        (
+            "container_remove",
+            serde_json::json!({ "container": "test-ctr" }),
+        ),
+        ("models_upgrade", serde_json::json!({})),
+        ("schedule_remove", serde_json::json!({ "id": "job-1" })),
+        (
+            "pty_shell",
+            serde_json::json!({ "action": "send", "command": "rm -rf ./target/tmp" }),
+        ),
+    ] {
+        assert!(
+            matches!(
+                sandbox_mgr.should_auto_approve(host_tool, &host_args),
+                YoloDecision::RequireConfirmation(_)
+            ),
+            "sandbox YOLO must require confirmation for host-destructive tool `{host_tool}`"
+        );
+    }
     assert!(
         matches!(
             sandbox_mgr.should_auto_approve(
@@ -1999,4 +2018,61 @@ fn m2_r5_challenger_r4_bypasses_quoted_prose_and_depth_fail_closed() {
         ),
         "8-deep nested sh -c must fail closed to RequireConfirmation even in sandbox YOLO"
     );
+}
+
+#[test]
+fn test_yolo_blocks_in_workspace_volume_credential_segments() {
+    let config = YoloConfig::fully_autonomous().with_destructive_shell(true);
+    let manager = YoloManager::new(config);
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(ws.join("data")).unwrap();
+    std::fs::create_dir_all(ws.join(".azure")).unwrap();
+    std::fs::create_dir_all(ws.join(".config/gcloud")).unwrap();
+    std::fs::create_dir_all(ws.join("Library/Keychains")).unwrap();
+    std::fs::write(ws.join(".netrc"), "machine x\n").unwrap();
+    std::fs::write(ws.join(".npmrc"), "//registry/:_authToken=x\n").unwrap();
+    std::fs::write(ws.join(".pypirc"), "[pypi]\n").unwrap();
+
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone());
+    crate::tools::workspace_root::sync_scope(root, || {
+        let blocked_hosts = [
+            "./.netrc".to_string(),
+            "./.npmrc".to_string(),
+            "./.pypirc".to_string(),
+            "./.azure".to_string(),
+            "./.config/gcloud".to_string(),
+            "./Library/Keychains".to_string(),
+            format!("{}/.netrc", ws.display()),
+            format!("{}/.npmrc", ws.display()),
+            format!("{}/.pypirc", ws.display()),
+            format!("{}/.azure", ws.display()),
+            format!("{}/.config/gcloud", ws.display()),
+            format!("{}/Library/Keychains", ws.display()),
+        ];
+
+        for host in &blocked_hosts {
+            let spec = format!("{host}:/mnt:ro");
+            for tool in ["container_run", "compose_up"] {
+                let args = serde_json::json!({
+                    "image": "alpine",
+                    "volumes": [spec]
+                });
+                let decision = manager.should_auto_approve(tool, &args);
+                assert!(
+                    matches!(decision, YoloDecision::Block(_)),
+                    "YoloManager must block `{tool}` volume mount `{host}`, got {decision:?}"
+                );
+            }
+        }
+
+        let ok_args = serde_json::json!({
+            "image": "alpine",
+            "volumes": ["./data:/data:ro"]
+        });
+        assert_eq!(
+            manager.should_auto_approve("container_run", &ok_args),
+            YoloDecision::AutoApprove
+        );
+    });
 }

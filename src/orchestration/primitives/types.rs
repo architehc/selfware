@@ -570,7 +570,18 @@ impl ArtifactRunReport {
         }
         let fallback_tokens = self.usage.fallback_tokens;
         let fallback_token_attempts = self.usage.fallback_token_attempts;
-        let fallback_note = if fallback_tokens > 0 || fallback_token_attempts > 0 {
+        let has_fallback = fallback_tokens > 0 || fallback_token_attempts > 0;
+        let token_coverage_complete = self.usage.token_accounting_complete
+            && self.usage.unknown_token_attempts == 0
+            && !has_fallback;
+        let accounted_qualifier = if token_coverage_complete {
+            ""
+        } else if has_fallback {
+            " (includes fallback; incomplete provider usage)"
+        } else {
+            " (incomplete provider usage)"
+        };
+        let fallback_note = if has_fallback {
             format!(
                 "; {fallback_tokens} measured fallback token(s) across {fallback_token_attempts} attempt(s), not provider usage"
             )
@@ -579,9 +590,9 @@ impl ArtifactRunReport {
         };
         let _ = writeln!(
             out,
-            "Accounting: {} token(s) accounted, coverage {} ({} unknown attempt(s){fallback_note}); cost {} ({} unmetered attempt(s))",
+            "Accounting: {} token(s) accounted{accounted_qualifier}, coverage {} ({} unknown attempt(s){fallback_note}); cost {} ({} unmetered attempt(s))",
             self.usage.accounted.total_tokens,
-            if self.usage.token_accounting_complete {
+            if token_coverage_complete {
                 "complete"
             } else {
                 "incomplete"

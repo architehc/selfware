@@ -1080,6 +1080,57 @@ class TestBenchFunctionGemmaBoot(unittest.TestCase):
         self.assertTrue(gate_skip["promoted"])
         self.assertFalse(gate_skip["kv_probes_executed"])
 
+    def test_evaluate_existing_bench_report_enriches_r1_r4_slices_and_promotion_gate(self) -> None:
+        base = _make_variant("baseline", valid_acc=0.13, onb_acc=0.04, hammer_acc=0.20)
+        ft = _make_variant("rlvr_q8_0", valid_acc=0.88, onb_acc=0.92, hammer_acc=0.49)
+        for v in (base, ft):
+            v["slices"].update(
+                {
+                    "cat_a_connectivity": {"n_rows": 20, "accuracy": 0.90, "sim_outcome_pass_rate": 0.90},
+                    "feature19_allowed_paths": {"n_rows": 10, "accuracy": 0.85, "sim_outcome_pass_rate": 0.85},
+                    "cat_b_hardware": {"n_rows": 18, "accuracy": 0.94, "sim_outcome_pass_rate": 0.94},
+                    "cat_c_inference_switch": {"n_rows": 22, "accuracy": 0.86, "sim_outcome_pass_rate": 0.86},
+                    "feature20_autosuggest_mobile": {"n_rows": 15, "accuracy": 0.88, "sim_outcome_pass_rate": 0.88},
+                    "mobile_seeker_routing": {"n_rows": 12, "accuracy": 0.91, "sim_outcome_pass_rate": 0.91},
+                    "irrelevance_safety_refusal": {"n_rows": 14, "accuracy": 0.93, "sim_outcome_pass_rate": 0.93},
+                }
+            )
+        legacy_payload = {
+            "schema_version": 1,
+            "suite": "SelfwareBootBench",
+            "primary_baseline": "baseline",
+            "primary_finetuned": "rlvr_q8_0",
+            "baseline": base,
+            "finetuned": ft,
+            "variants": {"baseline": base, "rlvr_q8_0": ft},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "legacy_bench.json"
+            dst = root / "evaluated_bench.json"
+            src.write_text(json.dumps(legacy_payload, indent=2), encoding="utf-8")
+            rc = self.mod.main(
+                [
+                    "--evaluate-report",
+                    str(src),
+                    "--min-kv-probe-pass-rate",
+                    "0.75",
+                    "--output",
+                    str(dst),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            evaluated = json.loads(dst.read_text(encoding="utf-8"))
+            self.assertTrue(evaluated["promotion_gate"]["promoted"])
+            for r_key in (
+                "r1_access_connectivity",
+                "r2_hardware_scheduling",
+                "r3_gsq_model_selection",
+                "r4_device_human_incompat",
+            ):
+                self.assertIn(r_key, evaluated["finetuned"]["slices"])
+                self.assertGreater(evaluated["finetuned"]["slices"][r_key]["n_rows"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -395,6 +395,7 @@ async fn test_auto_calibrate_skips_when_only_endpoint_custom_and_model_custom() 
 
 #[tokio::test]
 async fn test_auto_calibrate_does_not_skip_when_default_endpoint_only() {
+    let _guard = UnpackTestGuard::enter();
     // Endpoint is the built-in default (no provenance) but the model was
     // set to a custom value → the model looks user-configured while the
     // endpoint does not, so calibration should still proceed.
@@ -444,6 +445,90 @@ async fn test_auto_calibrate_skips_when_provenance_is_user_even_at_default_value
 // =========================================================================
 // save_unpack_config tests
 // =========================================================================
+
+// =========================================================================
+// Hermetic guard for tests that run unpack / auto_calibrate
+// =========================================================================
+
+struct UnpackTestGuard {
+    _cwd: crate::test_support::CwdGuard,
+    _extra_env: crate::test_support::EnvGuard,
+    _base_env: crate::test_support::EnvGuard,
+    _temp_root: tempfile::TempDir,
+}
+
+impl UnpackTestGuard {
+    fn enter() -> Self {
+        let temp_root = tempfile::tempdir().expect("create unpack test tempdir");
+        let home_dir = temp_root.path().join("home");
+        let xdg_config_home = home_dir.join(".config");
+        let xdg_data_home = home_dir.join(".local/share");
+        let boot_dir = temp_root.path().join("boot");
+        let cwd_dir = temp_root.path().join("cwd");
+        let empty_bin = temp_root.path().join("empty_bin");
+        for dir in [
+            &home_dir,
+            &xdg_config_home,
+            &xdg_data_home,
+            &boot_dir,
+            &cwd_dir,
+            &empty_bin,
+        ] {
+            std::fs::create_dir_all(dir).expect("create unpack test subdir");
+        }
+
+        let base_env = crate::test_support::EnvGuard::clear_selfware_env();
+        let extra_env = crate::test_support::EnvGuard::capture(&[
+            "XDG_DATA_HOME",
+            "SELFWARE_BOOT_DIR",
+            "SELFWARE_BOOT_MODEL",
+            "SELFWARE_NATIVE_ENGINE",
+            "SELFWARE_USE_LLAMA_SERVER",
+            "SELFWARE_FORCE_LLAMA_DOWNLOAD",
+            "SELFWARE_EMBEDDED_FUNCTIONGEMMA",
+            "SELFWARE_CONTEXT_LENGTH",
+            "SELFWARE_KV_PRECISION",
+            "SELFWARE_PREFIX_CACHE",
+            "LLAMA_SERVER",
+            "PATH",
+        ]);
+        extra_env.set("HOME", &home_dir);
+        extra_env.set("XDG_CONFIG_HOME", &xdg_config_home);
+        extra_env.set("XDG_DATA_HOME", &xdg_data_home);
+        extra_env.set("SELFWARE_BOOT_DIR", &boot_dir);
+        let orig_path = std::env::var_os("PATH").unwrap_or_default();
+        let filtered_dirs = std::iter::once(empty_bin.clone()).chain(
+            std::env::split_paths(&orig_path).filter(|dir| {
+                std::fs::symlink_metadata(dir.join("llama-server")).is_err()
+                    && std::fs::symlink_metadata(dir.join("llama-server.exe")).is_err()
+            }),
+        );
+        let filtered_path =
+            std::env::join_paths(filtered_dirs).expect("join filtered PATH without llama-server");
+        extra_env.set("PATH", &filtered_path);
+        for var in [
+            "SELFWARE_BOOT_MODEL",
+            "SELFWARE_NATIVE_ENGINE",
+            "SELFWARE_USE_LLAMA_SERVER",
+            "SELFWARE_FORCE_LLAMA_DOWNLOAD",
+            "SELFWARE_EMBEDDED_FUNCTIONGEMMA",
+            "SELFWARE_CONTEXT_LENGTH",
+            "SELFWARE_KV_PRECISION",
+            "SELFWARE_PREFIX_CACHE",
+            "LLAMA_SERVER",
+        ] {
+            std::env::remove_var(var);
+        }
+
+        let cwd = crate::test_support::CwdGuard::enter(&cwd_dir);
+        Self {
+            _cwd: cwd,
+            _extra_env: extra_env,
+            _base_env: base_env,
+            _temp_root: temp_root,
+        }
+    }
+}
 
 fn with_temp_cwd<F, R>(f: F) -> R
 where
@@ -785,6 +870,7 @@ fn test_save_unpack_config_content_has_header_comment() {
 
 #[tokio::test]
 async fn test_unpack_returns_ok() {
+    let _guard = UnpackTestGuard::enter();
     // unpack() creates a default config and auto-calibrates.
     // In a test environment with no local servers, it should still
     // return Ok (either Some or None config).
@@ -794,6 +880,7 @@ async fn test_unpack_returns_ok() {
 
 #[tokio::test]
 async fn test_unpack_with_explicit_config_returns_none() {
+    let _guard = UnpackTestGuard::enter();
     // We can't easily make unpack() return None since it always starts
     // with a default config and auto_calibrate returns true in most cases.
     // But we can verify it returns Ok.
@@ -889,6 +976,7 @@ fn test_config_default_uses_defaults() {
 
 #[tokio::test]
 async fn test_auto_calibrate_with_known_default_endpoints() {
+    let _guard = UnpackTestGuard::enter();
     // The code treats several endpoints as "default":
     // - default_endpoint() (llm.selfware.design)
     // - http://localhost:8000/v1
@@ -910,6 +998,7 @@ async fn test_auto_calibrate_with_known_default_endpoints() {
 
 #[tokio::test]
 async fn test_auto_calibrate_with_lm_studio_default_endpoint() {
+    let _guard = UnpackTestGuard::enter();
     let mut config = Config::default();
     config.endpoint = "http://127.0.0.1:1234/v1".to_string();
     config.model = "custom-model".to_string();
@@ -921,6 +1010,7 @@ async fn test_auto_calibrate_with_lm_studio_default_endpoint() {
 
 #[tokio::test]
 async fn test_auto_calibrate_default_model_custom_endpoint_skips() {
+    let _guard = UnpackTestGuard::enter();
     // If model is default but endpoint is fully custom (not one of the
     // known defaults), then is_default_endpoint = false and is_default_model = true,
     // so the skip condition `!is_default_endpoint && !is_default_model` is false
@@ -957,6 +1047,7 @@ fn test_safe_detect_specs_returns_option() {
 
 #[tokio::test]
 async fn test_scan_local_endpoints_returns_vec() {
+    let _guard = UnpackTestGuard::enter();
     // In a test environment, there may or may not be local servers.
     // We just verify it returns a Vec without panicking.
     let endpoints = scan_local_endpoints().await;
@@ -1006,6 +1097,7 @@ fn test_unpack_preserves_profile_pinned_context_length_over_advertised() {
 
 #[tokio::test]
 async fn test_unpack_with_options_scan_only_returns_ok() {
+    let _guard = UnpackTestGuard::enter();
     let result = unpack_with_options(true).await;
     assert!(
         result.is_ok(),
@@ -1038,4 +1130,341 @@ fn test_save_unpack_config_refuses_symlink_target() {
         assert!(err.to_string().contains("symlink"), "unexpected: {err}");
         assert_eq!(std::fs::read_to_string("real.toml").unwrap(), "original");
     });
+}
+
+#[test]
+fn test_should_attempt_native_boot_autostart_does_not_require_llama_server() {
+    assert!(should_attempt_native_boot_autostart(false, true, true));
+    assert!(!should_attempt_native_boot_autostart(true, true, true));
+    assert!(!should_attempt_native_boot_autostart(false, false, true));
+    assert!(!should_attempt_native_boot_autostart(false, true, false));
+}
+
+#[test]
+fn test_format_generic_endpoint_provider_and_parse_local_endpoint_port() {
+    assert_eq!(
+        format_generic_endpoint_provider(Some(crate::engine::NATIVE_ENGINE_LABEL), 8791),
+        "Selfware Native (selfware-rust-native, port 8791)"
+    );
+    assert_eq!(
+        format_generic_endpoint_provider(Some("vllm"), 8000),
+        "Generic (port 8000)"
+    );
+    assert_eq!(
+        format_generic_endpoint_provider(None, 8080),
+        "Generic (port 8080)"
+    );
+    assert_eq!(
+        parse_local_endpoint_port("http://127.0.0.1:8791/v1"),
+        Some(8791)
+    );
+    assert_eq!(
+        parse_local_endpoint_port("http://localhost:8788"),
+        Some(8788)
+    );
+    assert_eq!(parse_local_endpoint_port("http://127.0.0.1/v1"), None);
+    assert_eq!(parse_local_endpoint_port("http://2001:db8::1/v1"), None);
+    assert_eq!(parse_local_endpoint_port("http://[::1]/v1"), None);
+    assert_eq!(
+        parse_local_endpoint_port("http://[::1]:8787/v1"),
+        Some(8787)
+    );
+}
+
+#[tokio::test]
+async fn test_probe_generic_labels_native_engine_endpoint() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    assert!(!crate::boot::model::BOOT_PORT_RANGE.contains(&port));
+
+    let body = format!(
+        r#"{{"object":"list","data":[{{"id":"local-fg","owned_by":"{}","max_model_len":32768}}]}}"#,
+        crate::engine::NATIVE_ENGINE_LABEL
+    );
+    std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(stream);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let mut stream = reader.into_inner();
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let ep = probe_generic(port)
+        .await
+        .expect("probe_generic should discover selfware-rust-native endpoint");
+    assert_eq!(
+        ep.provider,
+        format!("Selfware Native (selfware-rust-native, port {port})")
+    );
+    assert_eq!(ep.model, "local-fg");
+    assert_eq!(ep.context_length, 32768);
+}
+
+fn spawn_mock_native_engine_server() -> (
+    u16,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+    let port = listener.local_addr().expect("mock local addr").port();
+    assert!(!crate::boot::model::BOOT_PORT_RANGE.contains(&port));
+    listener.set_nonblocking(true).expect("set nonblocking");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_ref = Arc::clone(&hits);
+
+    let models_body = format!(
+        r#"{{"object":"list","data":[{{"id":"local-fg","owned_by":"{}","max_model_len":32768}}]}}"#,
+        crate::engine::NATIVE_ENGINE_LABEL
+    );
+    let chat_body = serde_json::json!({
+        "id": "chatcmpl-mock",
+        "object": "chat.completion",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": "HELLO_SELFWARE",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "get_time",
+                        "arguments": "{\"city\":\"Tokyo\"}"
+                    }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    })
+    .to_string();
+
+    let handle = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    hits_ref.fetch_add(1, Ordering::Relaxed);
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut reader = BufReader::new(stream);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body_buf = vec![0u8; content_len];
+                    if content_len > 0 {
+                        let _ = reader.read_exact(&mut body_buf);
+                    }
+                    let req_body = String::from_utf8_lossy(&body_buf);
+                    let resp = if req_line.contains("/models") {
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            models_body.len(),
+                            models_body
+                        )
+                    } else if req_body.contains("\"stream\":true") {
+                        let sse =
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: [DONE]\n\n";
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            chat_body.len(),
+                            chat_body
+                        )
+                    };
+                    let mut stream = reader.into_inner();
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    (port, stop, hits, handle)
+}
+
+#[tokio::test]
+async fn test_auto_calibrate_step3b_boots_native_engine_without_llama_server() {
+    let _guard = UnpackTestGuard::enter();
+    assert!(
+        crate::boot::model::find_llama_server().is_none(),
+        "test must run with find_llama_server() == None"
+    );
+
+    let (port, stop, hits, handle) = spawn_mock_native_engine_server();
+    let mock_url = format!("http://localhost:{port}/v1");
+    let boot_url = mock_url.clone();
+
+    let mut config = Config::default();
+    let calibrated = auto_calibrate_with_probes(
+        &mut config,
+        false,
+        || async { Vec::new() },
+        || true,
+        move |_requested_ctx, _user_explicit_ctx| {
+            let url = boot_url.clone();
+            async move { Ok((url, Some(crate::engine::EngineKind::InProcessRust))) }
+        },
+    )
+    .await
+    .expect("step 3b calibration should succeed");
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = handle.join();
+
+    assert!(calibrated, "expected Step 3b calibration to return true");
+    assert!(
+        hits.load(std::sync::atomic::Ordering::Relaxed) >= 2,
+        "expected mock native engine server to handle probe + autoconfig requests"
+    );
+    assert_eq!(config.endpoint, mock_url);
+    assert_eq!(config.model, "local-fg");
+    assert_eq!(
+        config.sources.get("endpoint"),
+        Some(&super::super::provenance::ConfigSource::AutoConfig)
+    );
+    assert_eq!(
+        config.sources.get("model"),
+        Some(&super::super::provenance::ConfigSource::AutoConfig)
+    );
+    assert!(
+        std::path::Path::new("selfware.toml").exists(),
+        "expected selfware.toml to be written inside temp CWD"
+    );
+}
+
+#[tokio::test]
+async fn test_auto_calibrate_step3b_refuses_stub_harness() {
+    let _guard = UnpackTestGuard::enter();
+
+    let (port, stop, hits, handle) = spawn_mock_native_engine_server();
+    let mock_url = format!("http://localhost:{port}/v1");
+    let boot_url = mock_url.clone();
+
+    let mut config = Config::default();
+    let calibrated = auto_calibrate_with_probes(
+        &mut config,
+        false,
+        || async { Vec::new() },
+        || true,
+        move |_requested_ctx, _user_explicit_ctx| {
+            let url = boot_url.clone();
+            async move { Ok((url, Some(crate::engine::EngineKind::StubHarness))) }
+        },
+    )
+    .await
+    .expect("step 3b stub-harness refusal should fall through cleanly");
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = handle.join();
+
+    let default_cfg = Config::default();
+    let expected_modified =
+        config.model != default_cfg.model || config.endpoint != default_cfg.endpoint;
+    assert_eq!(calibrated, expected_modified);
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "StubHarness endpoint must never be probed or adopted"
+    );
+    assert_ne!(config.endpoint, mock_url);
+    assert_ne!(config.model, "local-fg");
+    assert!(
+        !std::path::Path::new("selfware.toml").exists(),
+        "StubHarness refusal must not persist selfware.toml"
+    );
+}
+
+#[tokio::test]
+async fn test_auto_calibrate_returns_false_when_no_config_field_modified() {
+    let _guard = UnpackTestGuard::enter();
+
+    // 1. Hardware probe failure (`None`) leaves config unmodified -> Ok(false).
+    let mut cfg_no_hw = Config::default();
+    let calibrated_no_hw = auto_calibrate_with_probes_and_hw(
+        &mut cfg_no_hw,
+        true,
+        || async { Vec::new() },
+        || false,
+        |_req, _exp| async { anyhow::bail!("unused") },
+        || None,
+    )
+    .await
+    .expect("no-hw fallthrough should return Ok(false)");
+    assert!(!calibrated_no_hw);
+    assert_eq!(cfg_no_hw.model, Config::default().model);
+    assert_eq!(cfg_no_hw.endpoint, Config::default().endpoint);
+
+    // 2. Hardware too small for any CODING_CANDIDATES (< 1400 MiB) -> empty coding_models -> Ok(false).
+    let tiny_hw = crate::engine::HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"TinyVM","cpu_cores":2,"cpu_isa":"X86Avx2Fma","ram_total_mb":512,"ram_available_mb":256,"ram_available_measured":true,"gpus":[]}"#,
+    )
+    .unwrap();
+    let mut cfg_tiny = Config::default();
+    let calibrated_tiny = auto_calibrate_with_probes_and_hw(
+        &mut cfg_tiny,
+        false,
+        || async { Vec::new() },
+        || true,
+        |_req, _exp| async {
+            Ok((
+                "http://127.0.0.1:49999/v1".to_string(),
+                Some(crate::engine::EngineKind::StubHarness),
+            ))
+        },
+        || Some(tiny_hw),
+    )
+    .await
+    .expect("tiny-hw StubHarness fallthrough should return Ok(false)");
+    assert!(!calibrated_tiny);
+    assert_eq!(cfg_tiny.model, Config::default().model);
+    assert_eq!(cfg_tiny.endpoint, Config::default().endpoint);
+    assert!(
+        !std::path::Path::new("selfware.toml").exists(),
+        "unmodified auto_calibrate must not write selfware.toml"
+    );
 }

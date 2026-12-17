@@ -2300,7 +2300,9 @@ fn walk_error_in_bare_name_index_reports_unverifiable_instead_of_missing_file() 
 
     let mut resolver = CitationResolver::new(dir.path());
     let hidden_verdict = resolver.check(&cite("hidden.rs", 1, 1, Some("hidden_fn")));
-    let visible_verdict = resolver.check(&cite("visible.rs", 1, 1, Some("visible_fn")));
+    let bare_visible_verdict = resolver.check(&cite("visible.rs", 1, 1, Some("visible_fn")));
+    let direct_visible_verdict =
+        resolver.check(&cite("src/open/visible.rs", 1, 1, Some("visible_fn")));
 
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -2308,10 +2310,160 @@ fn walk_error_in_bare_name_index_reports_unverifiable_instead_of_missing_file() 
         matches!(hidden_verdict, CitationVerdict::Unverifiable { .. }),
         "bare name behind unreadable directory must be Unverifiable, not MissingFile: {hidden_verdict:?}"
     );
+    assert!(
+        matches!(bare_visible_verdict, CitationVerdict::Unverifiable { .. }),
+        "bare name with 1 survivor beside unreadable directory must be Unverifiable, not Verified: {bare_visible_verdict:?}"
+    );
     assert_eq!(
-        visible_verdict,
+        direct_visible_verdict,
         CitationVerdict::Verified {
             file: "src/open/visible.rs".to_string()
+        }
+    );
+}
+
+#[test]
+fn single_line_quote_return_x_across_newline_at_line_1_is_not_verified() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("file.rs"), "return\nx\n").unwrap();
+
+    let mut resolver = CitationResolver::new(dir.path());
+    let report = resolver.verify_text("file.rs:1 `return x`", ANSWER_SOURCE);
+    assert_eq!(report.total, 1);
+    assert_eq!(
+        report.verified, 0,
+        "cross-line `return\\nx` must never verify one-line quote `return x`: {report:?}"
+    );
+    let c = parse_citations("file.rs:1 `return x`").remove(0);
+    assert!(
+        !matches!(resolver.check(&c), CitationVerdict::Verified { .. }),
+        "file.rs:1 `return x` across `return\\nx\\n` must not be Verified"
+    );
+
+    // Wildcard multi-line match (`14` and `18`) cited only at `14` must not verify,
+    // while citing the full `14-18` range containing every matched line verifies.
+    let slug_ws = slugify_workspace();
+    let mut slug_r = CitationResolver::new(slug_ws.path());
+    let partial_cite = parse_citations(
+        "slugify/special.py:14 `insertions.append(upper_dict) .. char_list.insert(0, upper_dict)`",
+    )
+    .remove(0);
+    assert!(
+        matches!(
+            slug_r.check(&partial_cite),
+            CitationVerdict::LocationVerified { .. }
+        ),
+        "citing only one endpoint of a multi-line wildcard quote must not be Verified"
+    );
+    let full_cite = parse_citations(
+        "slugify/special.py:14-18 `insertions.append(upper_dict) .. char_list.insert(0, upper_dict)`",
+    )
+    .remove(0);
+    assert!(
+        matches!(slug_r.check(&full_cite), CitationVerdict::Verified { .. }),
+        "citing the full range covering all matched lines must be Verified"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bare_name_with_in_repo_symlink_or_basename_twin_beside_omitted_entries_is_unverifiable() {
+    use std::os::unix::fs::symlink;
+
+    // 1. In-repo symlink (`src/alias.rs` -> `src/real.rs`): bare `alias.rs:1`
+    // must report `Unverifiable`, never `MissingFile`.
+    let dir1 = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir1.path().join("src")).unwrap();
+    fs::write(dir1.path().join("src/real.rs"), "pub fn real_fn() {}\n").unwrap();
+    symlink(
+        dir1.path().join("src/real.rs"),
+        dir1.path().join("src/alias.rs"),
+    )
+    .unwrap();
+    let mut r1 = CitationResolver::new(dir1.path());
+    let alias_verdict = r1.check(&cite("alias.rs", 1, 1, Some("real_fn")));
+    assert!(
+        matches!(alias_verdict, CitationVerdict::Unverifiable { .. }),
+        "bare name of in-repo symlink must be Unverifiable, never MissingFile: {alias_verdict:?}"
+    );
+    assert_eq!(
+        r1.check(&cite("src/real.rs", 1, 1, Some("real_fn"))),
+        CitationVerdict::Verified {
+            file: "src/real.rs".to_string()
+        }
+    );
+
+    // 2. Basename twin beside a dropped symlink (`src/twin.rs` + `other/twin.rs` symlink):
+    // bare `twin.rs:1` must be `Unverifiable`, never `Verified`.
+    let dir2 = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir2.path().join("src")).unwrap();
+    fs::create_dir_all(dir2.path().join("other")).unwrap();
+    fs::write(dir2.path().join("src/twin.rs"), "pub fn twin_fn() {}\n").unwrap();
+    fs::write(
+        dir2.path().join("src/target_other.rs"),
+        "pub fn other_fn() {}\n",
+    )
+    .unwrap();
+    symlink(
+        dir2.path().join("src/target_other.rs"),
+        dir2.path().join("other/twin.rs"),
+    )
+    .unwrap();
+    let mut r2 = CitationResolver::new(dir2.path());
+    let symlink_twin_verdict = r2.check(&cite("twin.rs", 1, 1, Some("twin_fn")));
+    assert!(
+        matches!(symlink_twin_verdict, CitationVerdict::Unverifiable { .. }),
+        "basename twin beside dropped symlink must be Unverifiable, not Verified: {symlink_twin_verdict:?}"
+    );
+    assert_eq!(
+        r2.check(&cite("src/twin.rs", 1, 1, Some("twin_fn"))),
+        CitationVerdict::Verified {
+            file: "src/twin.rs".to_string()
+        }
+    );
+
+    // 3. Basename twin beside a pruned private/dot directory (`src/twin.rs` + `.private/twin.rs`):
+    // bare `twin.rs:1` must be `Unverifiable`, never `Verified`.
+    let dir3 = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir3.path().join("src")).unwrap();
+    fs::create_dir_all(dir3.path().join(".private")).unwrap();
+    fs::write(dir3.path().join("src/twin.rs"), "pub fn twin_fn() {}\n").unwrap();
+    fs::write(
+        dir3.path().join(".private/twin.rs"),
+        "pub fn private_twin_fn() {}\n",
+    )
+    .unwrap();
+    let mut r3 = CitationResolver::new(dir3.path());
+    let dot_twin_verdict = r3.check(&cite("twin.rs", 1, 1, Some("twin_fn")));
+    assert!(
+        matches!(dot_twin_verdict, CitationVerdict::Unverifiable { .. }),
+        "basename twin beside pruned private/dot dir must be Unverifiable, not Verified: {dot_twin_verdict:?}"
+    );
+    assert_eq!(
+        r3.check(&cite("src/twin.rs", 1, 1, Some("twin_fn"))),
+        CitationVerdict::Verified {
+            file: "src/twin.rs".to_string()
+        }
+    );
+
+    // 4. Exempt depth-1 `.git`, `target`, `node_modules` directories do NOT
+    // mark a clean repo's bare-name index incomplete.
+    let dir4 = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir4.path().join("src")).unwrap();
+    fs::create_dir_all(dir4.path().join("target")).unwrap();
+    fs::create_dir_all(dir4.path().join("node_modules")).unwrap();
+    fs::write(dir4.path().join("src/clean.rs"), "pub fn clean_fn() {}\n").unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir4.path())
+        .status()
+        .expect("git init")
+        .success());
+    let mut r4 = CitationResolver::new(dir4.path());
+    assert_eq!(
+        r4.check(&cite("clean.rs", 1, 1, Some("clean_fn"))),
+        CitationVerdict::Verified {
+            file: "src/clean.rs".to_string()
         }
     );
 }

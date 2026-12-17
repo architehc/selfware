@@ -8,6 +8,7 @@ containment. No host directory, cache, socket, or credential is mounted.
 from __future__ import annotations
 
 import argparse
+import contextvars
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -23,10 +24,12 @@ import tempfile
 import time
 import uuid
 
+from . import runtime_cli
+
 
 LABEL = "selfware.boundary-lab.runtime-build"
 BASE_LABEL = "selfware.boundary-lab.runtime-base"
-RUST_IMAGE = "rust:1.95-bookworm"
+RUST_IMAGE = "docker.io/library/rust:1.95-bookworm"
 BUILD_TIMEOUT = 1200
 CLI_TIMEOUT = 30
 MAX_SOURCE_BYTES = 256 * 1024 * 1024
@@ -81,8 +84,20 @@ def _run(args, *, timeout=CLI_TIMEOUT, stdin=None, stdout=None, stderr=None, cwd
     return (out or b"").decode("utf-8", errors="replace").strip()
 
 
+_ACTIVE_RUNTIME: contextvars.ContextVar[str] = contextvars.ContextVar("_ACTIVE_RUNTIME", default="docker")
+_TARGET_PLATFORM: contextvars.ContextVar[dict | None] = contextvars.ContextVar("_TARGET_PLATFORM", default=None)
+
+
+def _active_platform():
+    plat = _TARGET_PLATFORM.get()
+    return plat if plat is not None else runtime_cli.resolve_target_platform("arm64")
+
+
 def _docker(args, **kwargs):
-    return _run(["docker", *args], **kwargs)
+    return _run([_ACTIVE_RUNTIME.get(), *args], **kwargs)
+
+
+_REAL_DOCKER = _docker
 
 
 def _sha_file(path):
@@ -155,14 +170,15 @@ def source_archive(repo, destination):
 
 
 def _image_info(image):
+    plat = _active_platform()
     values = json.loads(_docker(["image", "inspect", image]))
     if not isinstance(values, list) or len(values) != 1:
-        raise BuildError("Docker did not identify exactly one image")
+        raise BuildError("Container runtime did not identify exactly one image")
     info = values[0]
     if not re.fullmatch(r"sha256:[a-f0-9]{64}", info.get("Id", "")):
-        raise BuildError("Docker image is not content-addressed")
-    if info.get("Os") != "linux" or info.get("Architecture") not in ("arm64", "aarch64"):
-        raise BuildError("The runtime build requires Linux ARM64")
+        raise BuildError("Container image is not content-addressed")
+    if info.get("Os") != "linux" or info.get("Architecture") not in plat["docker_arches"]:
+        raise BuildError(f"The runtime build requires {plat['platform']}")
     if info.get("Config", {}).get("Volumes") not in (None, {}):
         raise BuildError("Image-declared volumes are outside the explicit build contract")
     return info
@@ -170,17 +186,20 @@ def _image_info(image):
 
 def prepare_base(output, *, deadline=None):
     """Prepare the intentionally retained runtime libraries and Rust image."""
+    plat = _active_platform()
+    rt = _ACTIVE_RUNTIME.get()
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
     rust = _image_info(RUST_IMAGE)
     digests = rust.get("RepoDigests") or []
-    base = next((item for item in digests if item.startswith("rust@sha256:")), None)
+    base = next((item for item in digests if re.search(r"(?:^|/)rust@sha256:[a-f0-9]{64}$", item)), None)
     if base is None:
         raise BuildError("Pulled Rust image has no immutable registry digest")
     dockerfile = Path(__file__).with_name("Dockerfile.runtime-base").read_bytes()
     recipe = hashlib.sha256(dockerfile + b"\0" + base.encode()).hexdigest()
     tag = "selfware-boundary-runtime-base:" + recipe[:20]
-    command = ["build", "--platform", "linux/arm64", "--pull=false", "--network", "default",
+    format_args = ["--format", "docker"] if runtime_cli.is_podman(rt) else []
+    command = ["build", *format_args, "--platform", plat["platform"], "--pull=false", "--network", "default",
                "--build-arg", "BASE_IMAGE=" + base, "--label", BASE_LABEL + "=" + recipe,
                "--tag", tag, "-"]
     with tempfile.TemporaryDirectory(prefix="selfware-runtime-base-") as temp:
@@ -199,7 +218,7 @@ def prepare_base(output, *, deadline=None):
         raise BuildError("Built base image is not bound to its recipe")
     return {"image_id": built["Id"], "image_tag": tag, "rust_image_id": rust["Id"],
             "rust_registry_digest": base, "dockerfile_sha256": hashlib.sha256(dockerfile).hexdigest(),
-            "command": command, "architecture": "linux/arm64", "retained": True}
+            "command": command, "architecture": plat["platform"], "retained": True}
 
 
 def cargo_executable(path):
@@ -250,11 +269,14 @@ def _cleanup(token):
 
 
 def _runtime_image(base, binary, output, token, timeout):
+    plat = _active_platform()
+    rt = _ACTIVE_RUNTIME.get()
     if _image_info(base["image_tag"])["Id"] != base["image_id"]:
         raise BuildError("Prepared runtime base tag changed before image assembly")
     dockerfile = (f"FROM {base['image_tag']}\nCOPY --chmod=0555 boundary-runtime /usr/local/bin/boundary-runtime\n").encode()
     tag = "selfware-boundary-runtime:" + token
-    command = ["build", "--platform", "linux/arm64", "--pull=false", "--network", "none",
+    format_args = ["--format", "docker"] if runtime_cli.is_podman(rt) else []
+    command = ["build", *format_args, "--platform", plat["platform"], "--pull=false", "--network", "none",
                "--label", LABEL + "=" + token, "--tag", tag, "-"]
     with tempfile.TemporaryDirectory(prefix="selfware-runtime-image-") as temp:
         context = Path(temp) / "context.tar"
@@ -275,16 +297,22 @@ def _runtime_image(base, binary, output, token, timeout):
             "command": command, "binary_path": "/usr/local/bin/boundary-runtime", "retained": True}
 
 
-def build_runtime(repo: Path, output: Path, *, memory_gib: int = 3) -> dict:
+def build_runtime(repo: Path, output: Path, *, memory_gib: int = 3, target_arch: str | None = None) -> dict:
     if type(memory_gib) is not int or memory_gib not in (3, 4):
         raise ValueError("Trusted build memory must be exactly 3 or 4 GiB")
     repo, output = Path(repo).resolve(), Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False, mode=0o700)
+    is_real = _docker is _REAL_DOCKER
+    rt = runtime_cli.detect_container_runtime() if is_real else "docker"
+    plat = runtime_cli.resolve_target_platform(target_arch if is_real else (target_arch or "arm64"))
+    rt_token = _ACTIVE_RUNTIME.set(rt)
+    plat_token = _TARGET_PLATFORM.set(plat)
     token, deadline = uuid.uuid4().hex, time.monotonic() + BUILD_TIMEOUT
-    result = {"status": "running", "scope": "trusted_linux_test_build", "binary": None, "image_id": None,
+    result = {"status": "running", "scope": "trusted_linux_test_build", "runtime": rt, "target_arch": plat["rust_arch"],
+              "binary": None, "image_id": None,
               "run_id": token, "created_at": datetime.now(timezone.utc).isoformat(), "provenance": {},
               "limitations": ["Trusted build dependencies may use the network; this is not a runtime containment test.",
-                              "Base/runtime images and Docker build layers are intentionally retained; no host cache is mounted."]}
+                              "Base/runtime images and build layers are intentionally retained; no host cache is mounted."]}
     provenance = result["provenance"]
     provenance["builder_sha256"] = _sha_file(Path(__file__))
     provenance["resource_limits"] = {"cpu_count": 2, "memory_gib": memory_gib,
@@ -313,10 +341,11 @@ def build_runtime(repo: Path, output: Path, *, memory_gib: int = 3) -> dict:
         volume = "selfware-runtime-build-" + token
         attempted = True
         _docker(["volume", "create", "--label", LABEL + "=" + token, volume], timeout=budget(CLI_TIMEOUT))
+        swap_args = ["--memory-swap", f"{memory_gib}g"] if runtime_cli.supports_memory_swap(rt) else []
         command = ["create", "--name", volume, "--label", LABEL + "=" + token,
-                   "--platform", "linux/arm64", "--user", "65534:65534", "--read-only",
+                   "--platform", plat["platform"], "--user", "65534:65534", "--read-only",
                    "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--cpus", "2",
-                   "--memory", f"{memory_gib}g", "--memory-swap", f"{memory_gib}g", "--pids-limit", "256", "--network", "bridge",
+                   "--memory", f"{memory_gib}g", *swap_args, "--pids-limit", "256", "--network", "bridge",
                    "--mount", f"type=volume,source={volume},target=/build",
                    "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777",
                    "--env", "CARGO_PROFILE_DEV_CODEGEN_UNITS=8",
@@ -326,11 +355,11 @@ def build_runtime(repo: Path, output: Path, *, memory_gib: int = 3) -> dict:
                    "--env", "SELFWARE_GIT_SHA=" + provenance["commit"][:12], base["image_id"], "sleep", "1800"]
         ident = _docker(command, timeout=budget(CLI_TIMEOUT))
         if not re.fullmatch(r"[a-f0-9]{64}", ident):
-            raise BuildError("Docker did not return a full build container ID")
+            raise BuildError("Container runtime did not return a full build container ID")
         provenance.update(container_id=ident, container_command=command, cargo_command=CARGO_COMMAND)
         _docker(["start", ident], timeout=budget(CLI_TIMEOUT))
         identity = _docker(["exec", ident, "sh", "-c", "id -u && stat -c %u /build && rustc --version && uname -m"], timeout=budget(CLI_TIMEOUT)).splitlines()
-        if len(identity) != 4 or identity[:2] != ["65534", "65534"] or not identity[2].startswith("rustc 1.95.") or identity[3] != "aarch64":
+        if len(identity) != 4 or identity[:2] != ["65534", "65534"] or not identity[2].startswith("rustc 1.95.") or identity[3] != plat["rust_arch"]:
             raise BuildError("Build identity, writable-volume owner, compiler, or architecture differs from its contract")
         provenance["observed_identity"] = identity
         _docker(["exec", ident, "mkdir", "-p", "/build/source", "/build/home"], timeout=budget(CLI_TIMEOUT))
@@ -351,8 +380,8 @@ def build_runtime(repo: Path, output: Path, *, memory_gib: int = 3) -> dict:
             raise BuildError("Exported binary size does not match the compiled executable")
         with binary.open("rb") as handle:
             header = handle.read(20)
-        if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\xb7\x00":
-            raise BuildError("Export is not a 64-bit little-endian AArch64 ELF binary")
+        if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != plat["elf_machine"]:
+            raise BuildError(f"Export is not a 64-bit little-endian {plat['rust_arch']} ELF binary")
         binary.chmod(0o555)
         provenance.update(cargo_executable=executable, binary_sha256=_sha_file(binary), binary_bytes=binary.stat().st_size)
         runtime = _runtime_image(base, binary, output, token, budget(180))
@@ -364,12 +393,16 @@ def build_runtime(repo: Path, output: Path, *, memory_gib: int = 3) -> dict:
     except (BuildError, OSError, subprocess.SubprocessError, ValueError) as exc:
         result.update(status="error", error=f"{type(exc).__name__}: {exc}")
     finally:
-        if attempted:
-            result["cleanup"] = _cleanup(token)
-            if result["cleanup"]["status"] != "passed" and result["status"] != "interrupted":
-                result["status"] = "error"
-        result["finished_at"] = datetime.now(timezone.utc).isoformat()
-        save()
+        try:
+            if attempted:
+                result["cleanup"] = _cleanup(token)
+                if result["cleanup"]["status"] != "passed" and result["status"] != "interrupted":
+                    result["status"] = "error"
+            result["finished_at"] = datetime.now(timezone.utc).isoformat()
+            save()
+        finally:
+            _ACTIVE_RUNTIME.reset(rt_token)
+            _TARGET_PLATFORM.reset(plat_token)
     return result
 
 
@@ -379,8 +412,9 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True, help="New directory for immutable build evidence")
     parser.add_argument("--memory-gib", type=int, choices=(3, 4), default=3,
                         help="Trusted build memory only; runtime probe limits are unaffected")
+    parser.add_argument("--platform", help="Target container architecture (arm64/aarch64 or x86_64/amd64)")
     args = parser.parse_args(argv)
-    result = build_runtime(args.repo, args.output, memory_gib=args.memory_gib)
+    result = build_runtime(args.repo, args.output, memory_gib=args.memory_gib, target_arch=args.platform)
     print(json.dumps(result, indent=2))
     return 0 if result["status"] == "completed" else 1
 

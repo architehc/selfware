@@ -6,22 +6,35 @@ set -euo pipefail
 
 DEFAULT_REPO="architehc/selfware"
 DEFAULT_API_URL="https://api.github.com"
+DEFAULT_COSIGN_OIDC_ISSUER="https://token.actions.githubusercontent.com"
 
-REPO="${SELFWARE_REPO:-$DEFAULT_REPO}"
+REPO="${SELFWARE_GITHUB_REPO:-${SELFWARE_REPO:-$DEFAULT_REPO}}"
 VERSION="${SELFWARE_VERSION:-latest}"
 INSTALL_DIR="${SELFWARE_INSTALL_DIR:-$HOME/.local/share/selfware}"
 BIN_DIR="${SELFWARE_BIN_DIR:-$HOME/.local/bin}"
 CHECKSUMS_URL="${SELFWARE_CHECKSUMS_URL:-}"
 EXPECTED_SHA256="${SELFWARE_SHA256:-}"
+CALLER_PINNED_SHA256=0
+if [ -n "$EXPECTED_SHA256" ]; then
+  CALLER_PINNED_SHA256=1
+fi
+FROM_ARCHIVE="${SELFWARE_FROM_ARCHIVE:-}"
 BASE_URL="${SELFWARE_BASE_URL:-}"
 API_URL="${SELFWARE_API_URL:-$DEFAULT_API_URL}"
 API_URL_EXPLICIT=0
 if [ -n "${SELFWARE_API_URL:-}" ]; then
   API_URL_EXPLICIT=1
 fi
+COSIGN_BIN="${SELFWARE_COSIGN_BIN:-cosign}"
+COSIGN_OIDC_ISSUER="${SELFWARE_COSIGN_OIDC_ISSUER:-$DEFAULT_COSIGN_OIDC_ISSUER}"
+COSIGN_IDENTITY_REGEXP_OVERRIDE="${SELFWARE_COSIGN_IDENTITY_REGEXP:-}"
 DRY_RUN=0
 NO_MODIFY_PATH=0
 ALLOW_UNVERIFIED=0
+ALLOW_UNVERIFIED_COSIGN=0
+if [ "${SELFWARE_ALLOW_UNVERIFIED_COSIGN:-0}" = "1" ]; then
+  ALLOW_UNVERIFIED_COSIGN=1
+fi
 
 usage() {
   cat <<'EOF'
@@ -32,7 +45,7 @@ Verifies archive SHA-256 before extraction and preserves the bundled
 bin/llama-server runtime and models/ weights beside the selfware binary.
 
 Options:
-  --version <TAG|latest>     Release tag (e.g. v0.9.18) or 'latest'
+  --version <TAG|latest>     Release tag (e.g. v0.9.19) or 'latest'
                              (env: SELFWARE_VERSION, default: latest)
   --install-dir <DIR>        Bundle installation directory
                              (env: SELFWARE_INSTALL_DIR, default: ~/.local/share/selfware)
@@ -40,6 +53,8 @@ Options:
                              (env: SELFWARE_BIN_DIR, default: ~/.local/bin)
   --sha256 <HEX>             Expected 64-char hex SHA-256 digest (highest precedence)
                              (env: SELFWARE_SHA256)
+  --from-archive <FILE>      Install offline from a pre-staged local release archive
+                             (env: SELFWARE_FROM_ARCHIVE)
   --checksums-url <URL>      URL to SHA256SUMS or .sha256 manifest
   --checksum-url <URL>       Alias for --checksums-url
                              (env: SELFWARE_CHECKSUMS_URL)
@@ -52,6 +67,8 @@ Options:
   --no-modify-path           Do not modify shell profile files (installer never edits profiles)
   --allow-unverified         Allow install ONLY when no checksum source exists
                              (a mismatched checksum ALWAYS fails closed)
+  --allow-unverified-cosign  Skip cosign signature check ONLY when paired with an
+                             explicit caller-pinned --sha256 <64-hex>
   -h, --help                 Show this help message and exit
 EOF
 }
@@ -405,10 +422,21 @@ while [ "$#" -gt 0 ]; do
     --sha256)
       [ "$#" -ge 2 ] || { err "--sha256 requires a value"; exit 1; }
       EXPECTED_SHA256="$2"
+      CALLER_PINNED_SHA256=1
       shift 2
       ;;
     --sha256=*)
       EXPECTED_SHA256="${1#*=}"
+      CALLER_PINNED_SHA256=1
+      shift
+      ;;
+    --from-archive)
+      [ "$#" -ge 2 ] || { err "--from-archive requires a value"; exit 1; }
+      FROM_ARCHIVE="$2"
+      shift 2
+      ;;
+    --from-archive=*)
+      FROM_ARCHIVE="${1#*=}"
       shift
       ;;
     --base-url)
@@ -443,6 +471,10 @@ while [ "$#" -gt 0 ]; do
       ALLOW_UNVERIFIED=1
       shift
       ;;
+    --allow-unverified-cosign)
+      ALLOW_UNVERIFIED_COSIGN=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -458,12 +490,30 @@ done
 BASE_URL="$(strip_trailing_slash "$BASE_URL")"
 API_URL="$(strip_trailing_slash "$API_URL")"
 
+if ! printf '%s' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+  err "Invalid GitHub repository slug '${REPO}' (expected <owner>/<repo>)."
+  exit 1
+fi
+ESCAPED_REPO="$(printf '%s' "$REPO" | sed 's/\./\\./g')"
+if [ -n "$COSIGN_IDENTITY_REGEXP_OVERRIDE" ]; then
+  COSIGN_IDENTITY_REGEXP="$COSIGN_IDENTITY_REGEXP_OVERRIDE"
+else
+  COSIGN_IDENTITY_REGEXP="^https://github\\.com/${ESCAPED_REPO}/\\.github/workflows/release\\.yml@refs/(tags/v.+|heads/main)$"
+fi
+
 if [ -n "$EXPECTED_SHA256" ]; then
   EXPECTED_SHA256="$(to_lower "$EXPECTED_SHA256")"
   if ! is_valid_sha256 "$EXPECTED_SHA256"; then
     err "Invalid --sha256 value (expected 64 hex characters): $EXPECTED_SHA256"
     exit 1
   fi
+else
+  CALLER_PINNED_SHA256=0
+fi
+
+if [ "$ALLOW_UNVERIFIED_COSIGN" -eq 1 ] && [ -z "$FROM_ARCHIVE" ] && [ "$CALLER_PINNED_SHA256" -ne 1 ]; then
+  err "--allow-unverified-cosign requires an explicit caller-pinned --sha256 <64-hex> digest."
+  exit 1
 fi
 
 RAW_OS="$(uname -s)"
@@ -500,7 +550,15 @@ case "${RAW_OS}:${RAW_ARCH}" in
     ;;
 esac
 
-if [ -n "$BASE_URL" ]; then
+if [ -n "$FROM_ARCHIVE" ]; then
+  ASSET="$(basename "$FROM_ARCHIVE")"
+  case "$ASSET" in
+    *.tar.gz|*.tgz) ARCHIVE_EXT="tar.gz" ;;
+    *.zip) ARCHIVE_EXT="zip" ;;
+  esac
+  RELEASE_BASE="local"
+  ASSET_URL="file://${FROM_ARCHIVE}"
+elif [ -n "$BASE_URL" ]; then
   RELEASE_BASE="$BASE_URL"
   ASSET_URL="${BASE_URL}/${ASSET}"
 elif [ "$VERSION" = "latest" ]; then
@@ -514,6 +572,8 @@ fi
 if [ "$DRY_RUN" -eq 1 ]; then
   if [ -n "$EXPECTED_SHA256" ]; then
     CHECKSUM_SOURCE="explicit --sha256 (${EXPECTED_SHA256})"
+  elif [ -n "$FROM_ARCHIVE" ]; then
+    CHECKSUM_SOURCE="local --from-archive (${FROM_ARCHIVE})"
   elif [ -n "$CHECKSUMS_URL" ]; then
     CHECKSUM_SOURCE="explicit --checksums-url (${CHECKSUMS_URL})"
   else
@@ -528,13 +588,16 @@ if [ "$DRY_RUN" -eq 1 ]; then
   printf '  Asset:           %s\n' "$ASSET"
   printf '  Download URL:    %s\n' "$ASSET_URL"
   printf '  Checksum source: %s\n' "$CHECKSUM_SOURCE"
+  printf '  Cosign identity: %s\n' "$COSIGN_IDENTITY_REGEXP"
   printf '  Install dir:     %s\n' "$INSTALL_DIR"
   printf '  Bin dir:         %s\n' "$BIN_DIR"
   printf '  No modify PATH:  %s\n' "$NO_MODIFY_PATH"
   exit 0
 fi
 
-require_cmd curl
+if [ -z "$FROM_ARCHIVE" ] || [ -n "$CHECKSUMS_URL" ]; then
+  require_cmd curl
+fi
 if [ "$ARCHIVE_EXT" = "tar.gz" ]; then
   require_cmd tar
 else
@@ -547,9 +610,11 @@ fi
 
 TMP_DIR="$(mktemp -d)"
 BACKUP_DIR=""
+DEST_STAGE_DIR=""
 BACKUP_MANIFEST=""
 CREATED_MANIFEST=""
 WRAPPER_PATH=""
+WRAPPER_STAGE=""
 WRAPPER_BACKUP=""
 WRAPPER_HAD_EXISTING=0
 WRAPPER_TOUCHED=0
@@ -566,11 +631,317 @@ chmod_nosymlink_tree() {
   fi
 }
 
+fsync_tree() {
+  local root="$1"
+  local anchor_dir="${2:-${INSTALL_DIR:-}}"
+  if [ -L "$root" ] || [ ! -e "$root" ]; then
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$root" "$anchor_dir" <<'PY' 2>/dev/null || sync
+import errno, fcntl, os, stat, sys
+
+F_FULLFSYNC = getattr(fcntl, "F_FULLFSYNC", 51)
+NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+ODIR = getattr(os, "O_DIRECTORY", 0)
+
+def flush_fd(fd, is_dir=False):
+    if sys.platform == "darwin":
+        try:
+            fcntl.fcntl(fd, F_FULLFSYNC)
+        except OSError as exc:
+            if not (
+                is_dir
+                and exc.errno in (
+                    errno.ENOTSUP,
+                    getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+                    errno.EINVAL,
+                )
+            ):
+                raise
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if not (
+            is_dir
+            and exc.errno in (
+                errno.EINVAL,
+                errno.EBADF,
+                errno.ENOTSUP,
+                getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+            )
+        ):
+            raise
+
+def sync_file(p):
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return
+    orig_mode = stat.S_IMODE(st.st_mode)
+    mode_changed = False
+    fd = -1
+    try:
+        fd = os.open(p, os.O_RDWR | NOFOLLOW)
+    except PermissionError:
+        if (orig_mode & stat.S_IWUSR) == 0:
+            try:
+                os.chmod(p, orig_mode | stat.S_IWUSR)
+                mode_changed = True
+                fd = os.open(p, os.O_RDWR | NOFOLLOW)
+            except OSError:
+                fd = os.open(p, os.O_RDONLY | NOFOLLOW)
+        else:
+            fd = os.open(p, os.O_RDONLY | NOFOLLOW)
+    try:
+        fst = os.fstat(fd)
+        if stat.S_ISREG(fst.st_mode):
+            flush_fd(fd, is_dir=False)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if mode_changed:
+            try:
+                os.chmod(p, orig_mode)
+            except OSError:
+                pass
+
+def sync_dir(p, allow_perm_skip=False):
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        if allow_perm_skip:
+            return
+        raise
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return
+    try:
+        fd = os.open(p, os.O_RDONLY | ODIR | NOFOLLOW)
+    except PermissionError:
+        if allow_perm_skip:
+            return
+        raise
+    try:
+        flush_fd(fd, is_dir=True)
+    finally:
+        os.close(fd)
+
+top = sys.argv[1]
+anchor = sys.argv[2] if len(sys.argv) > 2 else ""
+synced_dirs = set()
+
+def record_sync_dir(d, allow_perm_skip=False):
+    ad = os.path.abspath(d)
+    if ad in synced_dirs:
+        return
+    synced_dirs.add(ad)
+    sync_dir(ad, allow_perm_skip=allow_perm_skip)
+
+if os.path.isdir(top) and not os.path.islink(top):
+    for dirpath, _dirnames, filenames in os.walk(top, topdown=False, followlinks=False):
+        for fn in filenames:
+            sync_file(os.path.join(dirpath, fn))
+        record_sync_dir(dirpath)
+    record_sync_dir(top)
+else:
+    sync_file(top)
+
+abs_top = os.path.abspath(top)
+parent_dir = os.path.dirname(abs_top)
+if parent_dir:
+    record_sync_dir(parent_dir, allow_perm_skip=True)
+
+if anchor:
+    abs_anchor = os.path.abspath(anchor)
+    install_parent = os.path.dirname(abs_anchor)
+    cur = parent_dir
+    while cur:
+        above_anchor = (cur != abs_anchor and not cur.startswith(abs_anchor + os.sep))
+        record_sync_dir(cur, allow_perm_skip=above_anchor)
+        if cur == install_parent:
+            break
+        nxt = os.path.dirname(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+PY
+  else
+    sync
+  fi
+}
+
+fsync_path() {
+  fsync_tree "$1" "${2:-${INSTALL_DIR:-}}"
+}
+
+try_atomic_exchange() {
+  local src_path="$1"
+  local dst_path="$2"
+  if ! command -v python3 >/dev/null 2>&1; then
+    return 1
+  fi
+  python3 - "$src_path" "$dst_path" <<'PY' 2>/dev/null
+import ctypes, ctypes.util, os, sys
+
+src = os.fsencode(sys.argv[1])
+dst = os.fsencode(sys.argv[2])
+
+def load_libc():
+    try:
+        return ctypes.CDLL(None, use_errno=True)
+    except OSError:
+        lib_name = ctypes.util.find_library("c") or "libc.so.6"
+        return ctypes.CDLL(lib_name, use_errno=True)
+
+libc = load_libc()
+if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+    fn = libc.renamex_np
+    fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    if fn(src, dst, 0x00000002) == 0:
+        sys.exit(0)
+    sys.exit(1)
+
+if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+    fn = libc.renameat2
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    if fn(-100, src, -100, dst, 2) == 0:
+        sys.exit(0)
+    sys.exit(1)
+
+sys.exit(2)
+PY
+}
+
+# Snapshot an existing file, symlink, or directory tree into $BACKUP_DIR via hard links
+# WITHOUT moving the live entry off its installed path (`AGENTS.md` Rule 3 / Issue 5).
+snapshot_backup_entry() {
+  local src="$1"
+  local dst="$2"
+  local dst_parent
+  dst_parent="$(dirname "$dst")"
+  mkdir -p "$dst_parent"
+  if [ -L "$src" ]; then
+    local link_target
+    link_target="$(readlink "$src")"
+    ln -s "$link_target" "$dst"
+    return 0
+  fi
+  if [ -f "$src" ]; then
+    if ! ln "$src" "$dst" 2>/dev/null; then
+      cp -p "$src" "$dst"
+      fsync_path "$dst"
+    fi
+    return 0
+  fi
+  if [ -d "$src" ]; then
+    mkdir -p "$dst"
+    local sub_rel sub_src sub_dst
+    while IFS= read -r sub_rel; do
+      sub_rel="${sub_rel#./}"
+      [ -n "$sub_rel" ] || continue
+      sub_src="${src}/${sub_rel}"
+      sub_dst="${dst}/${sub_rel}"
+      if [ -L "$sub_src" ]; then
+        mkdir -p "$(dirname "$sub_dst")"
+        ln -s "$(readlink "$sub_src")" "$sub_dst"
+      elif [ -d "$sub_src" ]; then
+        mkdir -p "$sub_dst"
+      elif [ -f "$sub_src" ]; then
+        mkdir -p "$(dirname "$sub_dst")"
+        if ! ln "$sub_src" "$sub_dst" 2>/dev/null; then
+          cp -p "$sub_src" "$sub_dst"
+          fsync_path "$sub_dst"
+        fi
+      fi
+    done <<EOF_SNAP
+$(cd "$src" && find . -mindepth 1)
+EOF_SNAP
+    fsync_tree "$dst"
+    return 0
+  fi
+  cp -RPp "$src" "$dst"
+  fsync_tree "$dst"
+}
+
+RESTORE_DIR_IDX=0
+restore_backup_dir_in_place() {
+  local bdir="$1"
+  local rdir="$2"
+  local child bsub rsub expected_manifest
+  RESTORE_DIR_IDX=$((RESTORE_DIR_IDX + 1))
+  expected_manifest="${TMP_DIR}/restore_expected_${RESTORE_DIR_IDX}.lst"
+  : > "$expected_manifest"
+  mkdir -p "$rdir" 2>/dev/null || return 1
+  chmod u+rwx "$rdir" 2>/dev/null || true
+  while IFS= read -r child; do
+    child="${child#./}"
+    [ -n "$child" ] || continue
+    printf '%s\n' "$child" >> "$expected_manifest"
+    bsub="${bdir}/${child}"
+    rsub="${rdir}/${child}"
+    if [ -d "$bsub" ] && [ ! -L "$bsub" ]; then
+      if [ ! -L "$rsub" ] && [ ! -e "$rsub" ]; then
+        if ! mv "$bsub" "$rsub" 2>/dev/null; then
+          cp -RPp "$bsub" "$rsub" 2>/dev/null || return 1
+        fi
+      elif [ -d "$rsub" ] && [ ! -L "$rsub" ]; then
+        restore_backup_dir_in_place "$bsub" "$rsub" || return 1
+      elif try_atomic_exchange "$bsub" "$rsub"; then
+        :
+      else
+        return 1
+      fi
+    else
+      if [ -d "$rsub" ]; then
+        if ! try_atomic_exchange "$bsub" "$rsub"; then
+          return 1
+        fi
+      else
+        if [ -f "$rsub" ] && [ ! -L "$rsub" ]; then
+          chmod u+w "$rsub" 2>/dev/null || true
+        fi
+        if ! mv "$bsub" "$rsub" 2>/dev/null; then
+          cp -RPp "$bsub" "$rsub" 2>/dev/null || return 1
+        fi
+      fi
+    fi
+  done <<EOF_RESTORE_DIR
+$(cd "$bdir" && find . -mindepth 1 -maxdepth 1)
+EOF_RESTORE_DIR
+
+  while IFS= read -r child; do
+    child="${child#./}"
+    [ -n "$child" ] || continue
+    if ! grep -Fxq "$child" "$expected_manifest" 2>/dev/null; then
+      rsub="${rdir}/${child}"
+      if [ -L "$rsub" ]; then
+        rm -f "$rsub" 2>/dev/null || true
+      elif [ -e "$rsub" ]; then
+        chmod_nosymlink_tree "$rsub"
+        rm -rf "$rsub" 2>/dev/null || true
+      fi
+    fi
+  done <<EOF_PRUNE_RESTORE
+$(cd "$rdir" && find . -mindepth 1 -maxdepth 1)
+EOF_PRUNE_RESTORE
+  rm -f "$expected_manifest" 2>/dev/null || true
+  return 0
+}
+
 INSTALL_OK=0
 cleanup() {
   local exit_code=$?
   set +e
   local restore_failed=0
+  if [ -n "$WRAPPER_STAGE" ] && [ ! -L "$WRAPPER_STAGE" ] && [ -e "$WRAPPER_STAGE" ]; then
+    rm -f "$WRAPPER_STAGE" 2>/dev/null || true
+  fi
   if [ "$INSTALL_OK" -eq 0 ] && [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
     if [ -n "$CREATED_MANIFEST" ] && [ -f "$CREATED_MANIFEST" ]; then
       local created_rel created_path
@@ -603,24 +974,34 @@ cleanup() {
             continue
           fi
         fi
-        if [ -L "$restore_target" ]; then
-          if ! rm -f "$restore_target" 2>/dev/null; then
-            restore_failed=1
-            continue
+        if { [ ! -d "$backup_item" ] || [ -L "$backup_item" ]; } && [ ! -d "$restore_target" ]; then
+          if [ -f "$restore_target" ] && [ ! -L "$restore_target" ]; then
+            chmod u+w "$restore_target" 2>/dev/null || true
           fi
-        elif [ -e "$restore_target" ]; then
+          if ! mv -f "$backup_item" "$restore_target" 2>/dev/null; then
+            if ! cp -RPp "$backup_item" "$restore_target" 2>/dev/null; then
+              restore_failed=1
+              continue
+            fi
+          fi
+        elif [ -d "$backup_item" ] && [ ! -L "$backup_item" ] && [ -d "$restore_target" ] && [ ! -L "$restore_target" ]; then
           chmod_nosymlink_tree "$restore_target"
-          if ! rm -rf "$restore_target" 2>/dev/null; then
+          if ! restore_backup_dir_in_place "$backup_item" "$restore_target"; then
             restore_failed=1
             continue
           fi
-        fi
-        if [ -e "$restore_target" ] || [ -L "$restore_target" ]; then
-          restore_failed=1
-          continue
-        fi
-        if ! mv "$backup_item" "$restore_target" 2>/dev/null; then
-          if ! cp -Rp "$backup_item" "$restore_target" 2>/dev/null; then
+        elif [ ! -L "$restore_target" ] && [ ! -e "$restore_target" ]; then
+          if ! mv "$backup_item" "$restore_target" 2>/dev/null; then
+            if ! cp -RPp "$backup_item" "$restore_target" 2>/dev/null; then
+              restore_failed=1
+              continue
+            fi
+          fi
+        else
+          if [ ! -L "$restore_target" ] && [ -e "$restore_target" ]; then
+            chmod_nosymlink_tree "$restore_target"
+          fi
+          if ! try_atomic_exchange "$backup_item" "$restore_target"; then
             restore_failed=1
             continue
           fi
@@ -636,9 +1017,10 @@ cleanup() {
     fi
 
     if [ "$WRAPPER_TOUCHED" -eq 1 ] && [ -n "$WRAPPER_PATH" ]; then
-      rm -f "$WRAPPER_PATH" 2>/dev/null || true
       if [ "$WRAPPER_HAD_EXISTING" -eq 1 ] && { [ -e "$WRAPPER_BACKUP" ] || [ -L "$WRAPPER_BACKUP" ]; }; then
-        mv "$WRAPPER_BACKUP" "$WRAPPER_PATH" 2>/dev/null || cp -Rp "$WRAPPER_BACKUP" "$WRAPPER_PATH" 2>/dev/null || true
+        mv -f "$WRAPPER_BACKUP" "$WRAPPER_PATH" 2>/dev/null || cp -RPp "$WRAPPER_BACKUP" "$WRAPPER_PATH" 2>/dev/null || true
+      else
+        rm -f "$WRAPPER_PATH" 2>/dev/null || true
       fi
     fi
 
@@ -650,9 +1032,14 @@ cleanup() {
       fi
       exit 1
     fi
+    fsync_path "$INSTALL_DIR"
   fi
 
-  if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ] && [ "$restore_failed" -eq 0 ]; then
+  if [ -n "$DEST_STAGE_DIR" ] && [ ! -L "$DEST_STAGE_DIR" ] && [ -d "$DEST_STAGE_DIR" ] && [ "$restore_failed" -eq 0 ]; then
+    chmod_nosymlink_tree "$DEST_STAGE_DIR"
+    rm -rf "$DEST_STAGE_DIR" 2>/dev/null || true
+  fi
+  if [ -n "$BACKUP_DIR" ] && [ ! -L "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ] && [ "$restore_failed" -eq 0 ]; then
     chmod_nosymlink_tree "$BACKUP_DIR"
     rm -rf "$BACKUP_DIR" 2>/dev/null || true
   fi
@@ -705,88 +1092,166 @@ fetch_release_api() {
   return 1
 }
 
-# If BASE_URL is not set and VERSION is latest (or we may need API digest/URL), query API first
-if [ -z "$BASE_URL" ]; then
-  fetch_release_api || true
-fi
-
-CHECKSUM_SOURCE=""
-if [ -n "$EXPECTED_SHA256" ]; then
-  CHECKSUM_SOURCE="explicit --sha256"
-elif [ -n "$CHECKSUMS_URL" ]; then
-  CHECKSUMS_FILE="$TMP_DIR/explicit_checksums.txt"
-  if ! curl -fsSL "$CHECKSUMS_URL" -o "$CHECKSUMS_FILE"; then
-    err "Failed to download checksums from --checksums-url: $CHECKSUMS_URL"
+# If installing from a local offline --from-archive file, skip remote API lookup and cosign download.
+if [ -n "$FROM_ARCHIVE" ]; then
+  if [ -L "$FROM_ARCHIVE" ]; then
+    err "--from-archive must not be a symbolic link: $FROM_ARCHIVE"
     exit 1
   fi
-  allow_bare=0
-  case "$CHECKSUMS_URL" in
-    *.sha256) allow_bare=1 ;;
-  esac
-  if ! EXPECTED_SHA256="$(parse_checksum_file "$CHECKSUMS_FILE" "$ASSET" "$allow_bare")"; then
-    # Fallback: allow single bare 64-hex line even if URL didn't end in .sha256
+  if [ ! -f "$FROM_ARCHIVE" ]; then
+    err "--from-archive file does not exist or is not a regular file: $FROM_ARCHIVE"
+    exit 1
+  fi
+  CHECKSUM_SOURCE=""
+  if [ -n "$EXPECTED_SHA256" ]; then
+    CHECKSUM_SOURCE="explicit --sha256"
+  elif [ -n "$CHECKSUMS_URL" ]; then
+    CHECKSUMS_FILE="$TMP_DIR/explicit_checksums.txt"
+    if ! curl -fsSL "$CHECKSUMS_URL" -o "$CHECKSUMS_FILE"; then
+      err "Failed to download checksums from --checksums-url: $CHECKSUMS_URL"
+      exit 1
+    fi
     if ! EXPECTED_SHA256="$(parse_checksum_file "$CHECKSUMS_FILE" "$ASSET" 1)"; then
       err "Could not find valid SHA-256 entry for '${ASSET}' in ${CHECKSUMS_URL}"
       exit 1
     fi
+    CHECKSUM_SOURCE="explicit --checksums-url (${CHECKSUMS_URL})"
+  elif [ -f "${FROM_ARCHIVE}.sha256" ]; then
+    if EXPECTED_SHA256="$(parse_checksum_file "${FROM_ARCHIVE}.sha256" "$ASSET" 1)"; then
+      CHECKSUM_SOURCE="local sidecar (${FROM_ARCHIVE}.sha256)"
+    fi
   fi
-  CHECKSUM_SOURCE="explicit --checksums-url (${CHECKSUMS_URL})"
+
+  ARCHIVE_PATH="$TMP_DIR/${ASSET}"
+  cp "$FROM_ARCHIVE" "$ARCHIVE_PATH"
+  ACTUAL_SHA256="$(compute_sha256 "$ARCHIVE_PATH")"
+  if [ -n "$EXPECTED_SHA256" ]; then
+    if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+      err "SHA-256 checksum mismatch for ${ASSET} (source: ${CHECKSUM_SOURCE}):"
+      err "  expected: ${EXPECTED_SHA256}"
+      err "  actual:   ${ACTUAL_SHA256}"
+      exit 1
+    fi
+    printf 'Verified SHA-256 (%s): %s\n' "$CHECKSUM_SOURCE" "$ACTUAL_SHA256"
+  fi
 else
-  # Precedence 3: Sidecar <asset_url>.sha256, then SHA256SUMS, then SHA256SUMS.txt
-  SIDECAR_FILE="$TMP_DIR/sidecar.txt"
-  if curl -fsSL "${ASSET_URL}.sha256" -o "$SIDECAR_FILE" 2>/dev/null; then
-    if EXPECTED_SHA256="$(parse_checksum_file "$SIDECAR_FILE" "$ASSET" 1)"; then
-      CHECKSUM_SOURCE="sidecar (${ASSET_URL}.sha256)"
-    fi
+  # Remote release install: query API if BASE_URL is not set
+  if [ -z "$BASE_URL" ]; then
+    fetch_release_api || true
   fi
-  if [ -z "$EXPECTED_SHA256" ]; then
-    for manifest_name in SHA256SUMS SHA256SUMS.txt; do
-      MANIFEST_FILE="$TMP_DIR/${manifest_name}"
-      if curl -fsSL "${RELEASE_BASE}/${manifest_name}" -o "$MANIFEST_FILE" 2>/dev/null; then
-        if EXPECTED_SHA256="$(parse_checksum_file "$MANIFEST_FILE" "$ASSET" 0)"; then
-          CHECKSUM_SOURCE="manifest (${RELEASE_BASE}/${manifest_name})"
-          break
-        fi
+
+  CHECKSUM_SOURCE=""
+  if [ -n "$EXPECTED_SHA256" ]; then
+    CHECKSUM_SOURCE="explicit --sha256"
+  elif [ -n "$CHECKSUMS_URL" ]; then
+    CHECKSUMS_FILE="$TMP_DIR/explicit_checksums.txt"
+    if ! curl -fsSL "$CHECKSUMS_URL" -o "$CHECKSUMS_FILE"; then
+      err "Failed to download checksums from --checksums-url: $CHECKSUMS_URL"
+      exit 1
+    fi
+    allow_bare=0
+    case "$CHECKSUMS_URL" in
+      *.sha256) allow_bare=1 ;;
+    esac
+    if ! EXPECTED_SHA256="$(parse_checksum_file "$CHECKSUMS_FILE" "$ASSET" "$allow_bare")"; then
+      # Fallback: allow single bare 64-hex line even if URL didn't end in .sha256
+      if ! EXPECTED_SHA256="$(parse_checksum_file "$CHECKSUMS_FILE" "$ASSET" 1)"; then
+        err "Could not find valid SHA-256 entry for '${ASSET}' in ${CHECKSUMS_URL}"
+        exit 1
       fi
-    done
-  fi
-  # Precedence 4: GitHub Release API assets[].digest
-  if [ -z "$EXPECTED_SHA256" ]; then
-    if [ -z "$API_DIGEST" ] && [ -n "$BASE_URL" ] && [ "$API_URL_EXPLICIT" -eq 1 ]; then
-      fetch_release_api || true
     fi
-    if [ -n "$API_DIGEST" ]; then
-      EXPECTED_SHA256="$API_DIGEST"
-      CHECKSUM_SOURCE="GitHub Releases API (${API_URL})"
-    fi
-  fi
-fi
-
-if [ -z "$EXPECTED_SHA256" ]; then
-  if [ "$ALLOW_UNVERIFIED" -eq 1 ]; then
-    warn "No SHA-256 checksum source found for ${ASSET}; proceeding only because --allow-unverified was passed."
+    CHECKSUM_SOURCE="explicit --checksums-url (${CHECKSUMS_URL})"
   else
-    err "No SHA-256 checksum found for ${ASSET} (checked --sha256, --checksums-url, sidecar/SHA256SUMS, and GitHub API digest). Refusing to install unverified archive; pass --sha256, --checksums-url, or --allow-unverified."
+    # Precedence 3: Sidecar <asset_url>.sha256, then SHA256SUMS, then SHA256SUMS.txt
+    SIDECAR_FILE="$TMP_DIR/sidecar.txt"
+    if curl -fsSL "${ASSET_URL}.sha256" -o "$SIDECAR_FILE" 2>/dev/null; then
+      if EXPECTED_SHA256="$(parse_checksum_file "$SIDECAR_FILE" "$ASSET" 1)"; then
+        CHECKSUM_SOURCE="sidecar (${ASSET_URL}.sha256)"
+      fi
+    fi
+    if [ -z "$EXPECTED_SHA256" ]; then
+      for manifest_name in SHA256SUMS SHA256SUMS.txt; do
+        MANIFEST_FILE="$TMP_DIR/${manifest_name}"
+        if curl -fsSL "${RELEASE_BASE}/${manifest_name}" -o "$MANIFEST_FILE" 2>/dev/null; then
+          if EXPECTED_SHA256="$(parse_checksum_file "$MANIFEST_FILE" "$ASSET" 0)"; then
+            CHECKSUM_SOURCE="manifest (${RELEASE_BASE}/${manifest_name})"
+            break
+          fi
+        fi
+      done
+    fi
+    # Precedence 4: GitHub Release API assets[].digest
+    if [ -z "$EXPECTED_SHA256" ]; then
+      if [ -z "$API_DIGEST" ] && [ -n "$BASE_URL" ] && [ "$API_URL_EXPLICIT" -eq 1 ]; then
+        fetch_release_api || true
+      fi
+      if [ -n "$API_DIGEST" ]; then
+        EXPECTED_SHA256="$API_DIGEST"
+        CHECKSUM_SOURCE="GitHub Releases API (${API_URL})"
+      fi
+    fi
+  fi
+
+  if [ -z "$EXPECTED_SHA256" ]; then
+    if [ "$ALLOW_UNVERIFIED" -eq 1 ]; then
+      warn "No SHA-256 checksum source found for ${ASSET}; proceeding only because --allow-unverified was passed."
+    else
+      err "No SHA-256 checksum found for ${ASSET} (checked --sha256, --checksums-url, sidecar/SHA256SUMS, and GitHub API digest). Refusing to install unverified archive; pass --sha256, --checksums-url, or --allow-unverified."
+      exit 1
+    fi
+  fi
+
+  ARCHIVE_PATH="$TMP_DIR/${ASSET}"
+  printf 'Downloading %s...\n' "$ASSET_URL"
+  if ! curl -fsSL "$ASSET_URL" -o "$ARCHIVE_PATH"; then
+    err "Failed to download archive from: $ASSET_URL"
     exit 1
   fi
-fi
 
-ARCHIVE_PATH="$TMP_DIR/${ASSET}"
-printf 'Downloading %s...\n' "$ASSET_URL"
-if ! curl -fsSL "$ASSET_URL" -o "$ARCHIVE_PATH"; then
-  err "Failed to download archive from: $ASSET_URL"
-  exit 1
-fi
+  ACTUAL_SHA256="$(compute_sha256 "$ARCHIVE_PATH")"
+  if [ -n "$EXPECTED_SHA256" ]; then
+    if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+      err "SHA-256 checksum mismatch for ${ASSET} (source: ${CHECKSUM_SOURCE}):"
+      err "  expected: ${EXPECTED_SHA256}"
+      err "  actual:   ${ACTUAL_SHA256}"
+      exit 1
+    fi
+    printf 'Verified SHA-256 (%s): %s\n' "$CHECKSUM_SOURCE" "$ACTUAL_SHA256"
+  fi
 
-ACTUAL_SHA256="$(compute_sha256 "$ARCHIVE_PATH")"
-if [ -n "$EXPECTED_SHA256" ]; then
-  if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
-    err "SHA-256 checksum mismatch for ${ASSET} (source: ${CHECKSUM_SOURCE}):"
-    err "  expected: ${EXPECTED_SHA256}"
-    err "  actual:   ${ACTUAL_SHA256}"
+  # Cryptographic keyless cosign verification before extracting any remote archive.
+  if [ "$ALLOW_UNVERIFIED_COSIGN" -eq 1 ]; then
+    warn "Skipping cosign signature verification because --allow-unverified-cosign was paired with explicit --sha256 (${EXPECTED_SHA256})."
+  elif command -v "$COSIGN_BIN" >/dev/null 2>&1; then
+    SIG_URL="${ASSET_URL}.sig"
+    PEM_URL="${ASSET_URL}.pem"
+    SIG_PATH="$TMP_DIR/${ASSET}.sig"
+    PEM_PATH="$TMP_DIR/${ASSET}.pem"
+    if ! curl -fsSL "$SIG_URL" -o "$SIG_PATH" || [ ! -s "$SIG_PATH" ]; then
+      err "Missing or empty cosign signature bundle (${SIG_URL}); refusing to extract unverified release archive."
+      exit 1
+    fi
+    if ! curl -fsSL "$PEM_URL" -o "$PEM_PATH" || [ ! -s "$PEM_PATH" ]; then
+      err "Missing or empty cosign keyless certificate (${PEM_URL}); refusing to extract unverified release archive."
+      exit 1
+    fi
+    if ! COSIGN_OUT="$("$COSIGN_BIN" verify-blob \
+      --signature "$SIG_PATH" \
+      --certificate "$PEM_PATH" \
+      --certificate-oidc-issuer "$COSIGN_OIDC_ISSUER" \
+      --certificate-identity-regexp "$COSIGN_IDENTITY_REGEXP" \
+      "$ARCHIVE_PATH" 2>&1)"; then
+      err "Cosign cryptographic signature verification failed for ${ASSET} (expected OIDC issuer '${COSIGN_OIDC_ISSUER}', identity '${COSIGN_IDENTITY_REGEXP}'): ${COSIGN_OUT}"
+      exit 1
+    fi
+    printf 'Verified cosign keyless signature (%s)\n' "$REPO"
+  elif [ "$CALLER_PINNED_SHA256" -eq 1 ]; then
+    warn "'${COSIGN_BIN}' is not installed; relying on explicit caller-pinned --sha256 (${EXPECTED_SHA256}). Install sigstore cosign for keyless OIDC signature verification."
+  else
+    err "Cannot cryptographically verify remote release archive '${ASSET}': '${COSIGN_BIN}' is not installed and no explicit --sha256 <64-hex> pin was supplied."
+    err "Remediation: install sigstore cosign (https://docs.sigstore.dev/cosign/system_config/installation/) or pass an explicit --sha256 <64-hex> digest."
     exit 1
   fi
-  printf 'Verified SHA-256 (%s): %s\n' "$CHECKSUM_SOURCE" "$ACTUAL_SHA256"
 fi
 
 STAGE_DIR="$TMP_DIR/stage"
@@ -797,8 +1262,8 @@ else
   unzip -q "$ARCHIVE_PATH" -d "$STAGE_DIR"
 fi
 
-if [ -L "$STAGE_DIR/selfware" ] || [ -L "$STAGE_DIR/bin" ] || [ -L "$STAGE_DIR/bin/llama-server" ]; then
-  err "Extracted archive contains an unsafe symbolic link for 'selfware', 'bin', or 'bin/llama-server'."
+if [ -L "$STAGE_DIR/selfware" ] || [ -L "$STAGE_DIR/bin" ] || [ -L "$STAGE_DIR/bin/llama-server" ] || [ -n "$(find "$STAGE_DIR" -type l 2>/dev/null)" ]; then
+  err "Extracted archive contains an unsafe symbolic link."
   exit 1
 fi
 
@@ -807,37 +1272,49 @@ if [ ! -f "$STAGE_DIR/selfware" ]; then
   exit 1
 fi
 
-if [ ! -L "$STAGE_DIR/selfware" ] && [ -f "$STAGE_DIR/selfware" ]; then
-  chmod 0755 "$STAGE_DIR/selfware"
+if [ -L "$INSTALL_DIR" ]; then
+  err "Refusing to install into symbolic link destination: $INSTALL_DIR"
+  exit 1
 fi
-if [ ! -L "$STAGE_DIR/bin" ] && [ ! -L "$STAGE_DIR/bin/llama-server" ] && [ -f "$STAGE_DIR/bin/llama-server" ]; then
-  chmod 0755 "$STAGE_DIR/bin/llama-server"
-fi
-
 mkdir -p "$INSTALL_DIR"
-if [ ! -L "$INSTALL_DIR" ]; then
-  chmod u+rwx "$INSTALL_DIR" 2>/dev/null || true
+if [ ! -d "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
+  err "Install destination is not a regular directory: $INSTALL_DIR"
+  exit 1
 fi
+chmod u+rwx "$INSTALL_DIR" 2>/dev/null || true
 
-# Preserve existing bundle entries in a rollback-safe backup directory before replacement,
-# moving `bin` or `models` aside ONLY when the staged archive actually contains that entry,
-# and ensure read-only (0444) files or symlinks in $INSTALL_DIR do not abort upgrades
-# while NEVER running chmod on symlinked entries or traversing across symlinks.
+# Stage-fsync-swap transaction without any empty-path window:
+# 1. Snapshot existing live entries into .selfware-install-backup.$$ via hard links (leaving
+#    every live binary/dir continuously populated at its installed path).
+# 2. Copy new bundle into .selfware-install-stage.$$ inside $INSTALL_DIR, refuse symlinks,
+#    chmod staged executables, and fsync all staged files/directories.
+# 3. Atomically rename (`mv -f`) staged regular files directly over live files in one call
+#    and swap pre-staged sibling directories (`bin`, `models`) without running `cp -R` across
+#    an empty path.
+# 4. Verify installed entries, fsync $INSTALL_DIR, and only then remove .selfware-install-backup.$$.
 HAS_STAGED_BIN=0
-if [ -e "$STAGE_DIR/bin" ] || [ -L "$STAGE_DIR/bin" ]; then
+if [ -e "$STAGE_DIR/bin" ]; then
   HAS_STAGED_BIN=1
 fi
 HAS_STAGED_MODELS=0
-if [ -e "$STAGE_DIR/models" ] || [ -L "$STAGE_DIR/models" ]; then
+if [ -e "$STAGE_DIR/models" ]; then
   HAS_STAGED_MODELS=1
 fi
 
 BACKUP_DIR="${INSTALL_DIR}/.selfware-install-backup.$$"
+DEST_STAGE_DIR="${INSTALL_DIR}/.selfware-install-stage.$$"
+if [ -L "$BACKUP_DIR" ] || [ -e "$BACKUP_DIR" ] || [ -L "$DEST_STAGE_DIR" ] || [ -e "$DEST_STAGE_DIR" ]; then
+  err "Refusing pre-existing install staging or backup path inside '${INSTALL_DIR}'."
+  BACKUP_DIR=""
+  DEST_STAGE_DIR=""
+  exit 1
+fi
 BACKUP_MANIFEST="${TMP_DIR}/backup_manifest.lst"
 CREATED_MANIFEST="${TMP_DIR}/created_manifest.lst"
 : > "$BACKUP_MANIFEST"
 : > "$CREATED_MANIFEST"
 mkdir -p "$BACKUP_DIR"
+mkdir -p "$DEST_STAGE_DIR"
 
 MOVED_BIN=0
 MOVED_MODELS=0
@@ -849,14 +1326,8 @@ for bundle_entry in bin models selfware; do
     continue
   fi
   existing_entry="${INSTALL_DIR}/${bundle_entry}"
-  if [ -L "$existing_entry" ]; then
-    mv "$existing_entry" "${BACKUP_DIR}/${bundle_entry}"
-    printf '%s\n' "$bundle_entry" >> "$BACKUP_MANIFEST"
-    if [ "$bundle_entry" = "bin" ]; then MOVED_BIN=1; fi
-    if [ "$bundle_entry" = "models" ]; then MOVED_MODELS=1; fi
-  elif [ -e "$existing_entry" ]; then
-    chmod_nosymlink_tree "$existing_entry"
-    mv "$existing_entry" "${BACKUP_DIR}/${bundle_entry}"
+  if [ -L "$existing_entry" ] || [ -e "$existing_entry" ]; then
+    snapshot_backup_entry "$existing_entry" "${BACKUP_DIR}/${bundle_entry}"
     printf '%s\n' "$bundle_entry" >> "$BACKUP_MANIFEST"
     if [ "$bundle_entry" = "bin" ]; then MOVED_BIN=1; fi
     if [ "$bundle_entry" = "models" ]; then MOVED_MODELS=1; fi
@@ -869,46 +1340,215 @@ while IFS= read -r rel_entry; do
   rel_entry="${rel_entry#./}"
   [ -n "$rel_entry" ] || continue
   case "$rel_entry" in
-    selfware|bin|bin/*|models|models/*)
+    selfware|bin|models)
       continue
       ;;
   esac
   target_entry="${INSTALL_DIR}/${rel_entry}"
-  if [ -d "$STAGE_DIR/$rel_entry" ] && [ ! -L "$STAGE_DIR/$rel_entry" ]; then
-    if [ -L "$target_entry" ]; then
-      mkdir -p "${BACKUP_DIR}/$(dirname "$rel_entry")"
-      mv "$target_entry" "${BACKUP_DIR}/${rel_entry}"
-      printf '%s\n' "$rel_entry" >> "$BACKUP_MANIFEST"
-    elif [ -d "$target_entry" ]; then
-      chmod u+rwx "$target_entry" 2>/dev/null || true
-    else
-      printf '%s\n' "$rel_entry" >> "$CREATED_MANIFEST"
-    fi
-  elif [ -L "$target_entry" ]; then
-    mkdir -p "${BACKUP_DIR}/$(dirname "$rel_entry")"
-    mv "$target_entry" "${BACKUP_DIR}/${rel_entry}"
-    printf '%s\n' "$rel_entry" >> "$BACKUP_MANIFEST"
-  elif [ -e "$target_entry" ]; then
-    mkdir -p "${BACKUP_DIR}/$(dirname "$rel_entry")"
-    chmod_nosymlink_tree "$target_entry"
-    mv "$target_entry" "${BACKUP_DIR}/${rel_entry}"
+  if [ -L "$target_entry" ] || [ -e "$target_entry" ]; then
+    snapshot_backup_entry "$target_entry" "${BACKUP_DIR}/${rel_entry}"
     printf '%s\n' "$rel_entry" >> "$BACKUP_MANIFEST"
   else
     printf '%s\n' "$rel_entry" >> "$CREATED_MANIFEST"
   fi
 done <<EOF
-$(cd "$STAGE_DIR" && find . -mindepth 1)
+$(cd "$STAGE_DIR" && find . -mindepth 1 -maxdepth 1)
+EOF
+fsync_tree "$BACKUP_DIR"
+
+# Stage inside $INSTALL_DIR on the target filesystem, chmod, and fsync BEFORE touching live paths.
+cp -R "$STAGE_DIR"/. "$DEST_STAGE_DIR"/
+if [ -n "$(find "$DEST_STAGE_DIR" -type l 2>/dev/null)" ]; then
+  err "Staged install bundle contains an unsafe symbolic link."
+  exit 1
+fi
+chmod 0755 "$DEST_STAGE_DIR/selfware"
+if [ -f "$DEST_STAGE_DIR/bin/llama-server" ]; then
+  chmod 0755 "$DEST_STAGE_DIR/bin/llama-server"
+fi
+fsync_tree "$DEST_STAGE_DIR"
+
+# Swap staged entries into place on the same filesystem without any empty-path window.
+if [ -d "$INSTALL_DIR/selfware" ]; then
+  if [ ! -L "$INSTALL_DIR/selfware" ]; then
+    chmod_nosymlink_tree "$INSTALL_DIR/selfware"
+  fi
+  if try_atomic_exchange "$DEST_STAGE_DIR/selfware" "$INSTALL_DIR/selfware"; then
+    mv "$DEST_STAGE_DIR/selfware" "${DEST_STAGE_DIR}/.old_selfware"
+  else
+    err "Cannot atomically replace directory '${INSTALL_DIR}/selfware' with regular file without atomic exchange support; leaving existing entry untouched."
+    exit 1
+  fi
+else
+  if [ -f "$INSTALL_DIR/selfware" ] && [ ! -L "$INSTALL_DIR/selfware" ]; then
+    chmod u+w "$INSTALL_DIR/selfware" 2>/dev/null || true
+  fi
+  mv -f "$DEST_STAGE_DIR/selfware" "$INSTALL_DIR/selfware"
+fi
+
+SWAP_EXTRA_IDX=0
+SWAP_HOLD_IDX=0
+merge_staged_dir_in_place() {
+  local staged_dir="$1"
+  local live_dir="$2"
+  local ref_dir="$3"
+  local swap_old="$4"
+  local child_name staged_sub live_sub ref_sub hold_sub
+  mkdir -p "$swap_old"
+  mkdir -p "$live_dir"
+  chmod u+rwx "$live_dir" 2>/dev/null || true
+
+  while IFS= read -r child_name; do
+    child_name="${child_name#./}"
+    [ -n "$child_name" ] || continue
+    staged_sub="${staged_dir}/${child_name}"
+    live_sub="${live_dir}/${child_name}"
+    ref_sub="${ref_dir}/${child_name}"
+    if [ -d "$staged_sub" ] && [ ! -L "$staged_sub" ]; then
+      if [ ! -L "$live_sub" ] && [ ! -e "$live_sub" ]; then
+        mv "$staged_sub" "$live_sub"
+      elif [ -d "$live_sub" ] && [ ! -L "$live_sub" ]; then
+        chmod_nosymlink_tree "$live_sub"
+        if try_atomic_exchange "$staged_sub" "$live_sub"; then
+          SWAP_HOLD_IDX=$((SWAP_HOLD_IDX + 1))
+          hold_sub="${swap_old}/displaced_${SWAP_HOLD_IDX}"
+          mv "$staged_sub" "$hold_sub"
+        else
+          merge_staged_dir_in_place "$staged_sub" "$live_sub" "$ref_sub" "$swap_old"
+        fi
+      else
+        if [ ! -L "$live_sub" ] && [ -e "$live_sub" ]; then
+          chmod_nosymlink_tree "$live_sub"
+        fi
+        if try_atomic_exchange "$staged_sub" "$live_sub"; then
+          SWAP_HOLD_IDX=$((SWAP_HOLD_IDX + 1))
+          hold_sub="${swap_old}/displaced_${SWAP_HOLD_IDX}"
+          mv "$staged_sub" "$hold_sub"
+        else
+          err "Cannot atomically replace non-directory '${live_sub}' with directory without atomic exchange support; leaving existing entry untouched."
+          exit 1
+        fi
+      fi
+    elif [ -f "$staged_sub" ] && [ ! -L "$staged_sub" ]; then
+      if [ -d "$live_sub" ]; then
+        if [ ! -L "$live_sub" ]; then
+          chmod_nosymlink_tree "$live_sub"
+        fi
+        if try_atomic_exchange "$staged_sub" "$live_sub"; then
+          SWAP_HOLD_IDX=$((SWAP_HOLD_IDX + 1))
+          hold_sub="${swap_old}/displaced_${SWAP_HOLD_IDX}"
+          mv "$staged_sub" "$hold_sub"
+        else
+          err "Cannot atomically replace directory '${live_sub}' with regular file without atomic exchange support; leaving existing entry untouched."
+          exit 1
+        fi
+      else
+        if [ -f "$live_sub" ] && [ ! -L "$live_sub" ]; then
+          chmod u+w "$live_sub" 2>/dev/null || true
+        fi
+        mv -f "$staged_sub" "$live_sub"
+      fi
+    fi
+  done <<EOF_MERGE
+$(cd "$staged_dir" && find . -mindepth 1 -maxdepth 1)
+EOF_MERGE
+
+  while IFS= read -r child_name; do
+    child_name="${child_name#./}"
+    [ -n "$child_name" ] || continue
+    if [ ! -e "${ref_dir}/${child_name}" ] && [ ! -L "${ref_dir}/${child_name}" ]; then
+      live_sub="${live_dir}/${child_name}"
+      if [ -L "$live_sub" ] || [ -e "$live_sub" ]; then
+        if [ -d "$live_sub" ] && [ ! -L "$live_sub" ]; then
+          chmod_nosymlink_tree "$live_sub"
+        fi
+        SWAP_HOLD_IDX=$((SWAP_HOLD_IDX + 1))
+        hold_sub="${swap_old}/stale_${SWAP_HOLD_IDX}"
+        mv "$live_sub" "$hold_sub"
+      fi
+    fi
+  done <<EOF_PRUNE
+$(cd "$live_dir" && find . -mindepth 1 -maxdepth 1)
+EOF_PRUNE
+}
+
+swap_staged_dir() {
+  local dir_name="$1"
+  local live_dir="${INSTALL_DIR}/${dir_name}"
+  local staged_dir="${DEST_STAGE_DIR}/${dir_name}"
+  local safe_tag=""
+  local swap_old=""
+  SWAP_EXTRA_IDX=$((SWAP_EXTRA_IDX + 1))
+  safe_tag="$(printf '%s' "$dir_name" | tr '/' '_')"
+  swap_old="${DEST_STAGE_DIR}/.old_dir_${SWAP_EXTRA_IDX}_${safe_tag}"
+  if [ ! -L "$live_dir" ] && [ ! -e "$live_dir" ]; then
+    mv "$staged_dir" "$live_dir"
+    return 0
+  fi
+  if [ ! -L "$live_dir" ] && [ -e "$live_dir" ]; then
+    chmod_nosymlink_tree "$live_dir"
+  fi
+  if try_atomic_exchange "$staged_dir" "$live_dir"; then
+    mv "$staged_dir" "$swap_old"
+    return 0
+  fi
+  if [ -d "$live_dir" ] && [ ! -L "$live_dir" ]; then
+    merge_staged_dir_in_place "$staged_dir" "$live_dir" "${STAGE_DIR}/${dir_name}" "$swap_old"
+    return 0
+  fi
+  err "Cannot atomically replace non-directory '${live_dir}' with directory '${dir_name}' without atomic exchange support; leaving existing entry untouched."
+  exit 1
+}
+
+if [ "$HAS_STAGED_BIN" -eq 1 ]; then
+  swap_staged_dir "bin"
+fi
+if [ "$HAS_STAGED_MODELS" -eq 1 ]; then
+  swap_staged_dir "models"
+fi
+
+while IFS= read -r rel_entry; do
+  rel_entry="${rel_entry#./}"
+  [ -n "$rel_entry" ] || continue
+  case "$rel_entry" in
+    selfware|bin|models)
+      continue
+      ;;
+  esac
+  staged_item="${DEST_STAGE_DIR}/${rel_entry}"
+  target_entry="${INSTALL_DIR}/${rel_entry}"
+  target_parent="$(dirname "$target_entry")"
+  if [ -L "$target_parent" ]; then
+    err "Refusing to install through symbolic link parent directory: $target_parent"
+    exit 1
+  fi
+  if [ -d "$STAGE_DIR/$rel_entry" ]; then
+    swap_staged_dir "$rel_entry"
+  else
+    mkdir -p "$target_parent"
+    if [ -d "$target_entry" ]; then
+      if [ ! -L "$target_entry" ]; then
+        chmod_nosymlink_tree "$target_entry"
+      fi
+      SWAP_EXTRA_IDX=$((SWAP_EXTRA_IDX + 1))
+      if try_atomic_exchange "$staged_item" "$target_entry"; then
+        mv "$staged_item" "${DEST_STAGE_DIR}/.old_extra_${SWAP_EXTRA_IDX}"
+      else
+        err "Cannot atomically replace directory '${target_entry}' with regular file '${rel_entry}' without atomic exchange support; leaving existing entry untouched."
+        exit 1
+      fi
+    else
+      if [ -f "$target_entry" ] && [ ! -L "$target_entry" ]; then
+        chmod u+w "$target_entry" 2>/dev/null || true
+      fi
+      mv -f "$staged_item" "$target_entry"
+    fi
+  fi
+done <<EOF
+$(cd "$STAGE_DIR" && find . -mindepth 1 -maxdepth 1)
 EOF
 
-cp -R "$STAGE_DIR"/. "$INSTALL_DIR"/
-if [ ! -L "$INSTALL_DIR/selfware" ]; then
-  chmod 0755 "$INSTALL_DIR/selfware"
-fi
-if [ -f "$INSTALL_DIR/bin/llama-server" ] && [ ! -L "$INSTALL_DIR/bin/llama-server" ]; then
-  chmod 0755 "$INSTALL_DIR/bin/llama-server"
-fi
-
-# Verify installed binary and every staged/replaced bundle entry before committing.
+# Verify installed binary and every staged/replaced bundle entry BEFORE removing displaced .old_* or committing.
 if [ -L "$INSTALL_DIR/selfware" ] || [ ! -f "$INSTALL_DIR/selfware" ] || [ ! -s "$INSTALL_DIR/selfware" ] || [ ! -x "$INSTALL_DIR/selfware" ]; then
   err "Post-install verification failed: '${INSTALL_DIR}/selfware' is missing, empty, or not an executable regular file."
   exit 1
@@ -931,6 +1571,46 @@ if [ "$HAS_STAGED_MODELS" -eq 1 ] || [ "$MOVED_MODELS" -eq 1 ]; then
     exit 1
   fi
 fi
+while IFS= read -r staged_rel; do
+  staged_rel="${staged_rel#./}"
+  [ -n "$staged_rel" ] || continue
+  staged_src="${STAGE_DIR}/${staged_rel}"
+  installed_dst="${INSTALL_DIR}/${staged_rel}"
+  if [ -L "$installed_dst" ]; then
+    err "Post-install verification failed: '${installed_dst}' is an unexpected symbolic link."
+    exit 1
+  fi
+  if [ -d "$staged_src" ]; then
+    if [ ! -d "$installed_dst" ]; then
+      err "Post-install verification failed: directory '${installed_dst}' is missing."
+      exit 1
+    fi
+    if [ -n "$(ls -A "$staged_src" 2>/dev/null)" ] && [ -z "$(ls -A "$installed_dst" 2>/dev/null)" ]; then
+      err "Post-install verification failed: directory '${installed_dst}' is empty."
+      exit 1
+    fi
+  elif [ -f "$staged_src" ]; then
+    if [ ! -f "$installed_dst" ]; then
+      err "Post-install verification failed: file '${installed_dst}' is missing."
+      exit 1
+    fi
+    if [ -s "$staged_src" ] && [ ! -s "$installed_dst" ]; then
+      err "Post-install verification failed: file '${installed_dst}' is empty."
+      exit 1
+    fi
+    if command -v cmp >/dev/null 2>&1; then
+      if ! cmp -s "$staged_src" "$installed_dst"; then
+        err "Post-install verification failed: '${installed_dst}' does not match staged contents."
+        exit 1
+      fi
+    elif [ "$(compute_sha256 "$staged_src")" != "$(compute_sha256 "$installed_dst")" ]; then
+      err "Post-install verification failed: '${installed_dst}' checksum does not match staged contents."
+      exit 1
+    fi
+  fi
+done <<EOF
+$(cd "$STAGE_DIR" && find . -mindepth 1)
+EOF
 while IFS= read -r backed_entry || [ -n "$backed_entry" ]; do
   [ -n "$backed_entry" ] || continue
   if [ ! -e "${INSTALL_DIR}/${backed_entry}" ] && [ ! -L "${INSTALL_DIR}/${backed_entry}" ]; then
@@ -943,30 +1623,67 @@ while IFS= read -r backed_entry || [ -n "$backed_entry" ]; do
   fi
 done < "$BACKUP_MANIFEST"
 
+fsync_path "$INSTALL_DIR"
+
 ABS_INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd -P)"
+if [ -L "$BIN_DIR" ]; then
+  err "Refusing symbolic link --bin-dir destination: $BIN_DIR"
+  exit 1
+fi
 mkdir -p "$BIN_DIR"
 ABS_BIN_DIR="$(cd "$BIN_DIR" && pwd -P)"
 
 if [ "$ABS_BIN_DIR" != "$ABS_INSTALL_DIR" ]; then
   QUOTED_TARGET="$(sh_single_quote "${ABS_INSTALL_DIR}/selfware")"
   WRAPPER_PATH="${ABS_BIN_DIR}/selfware"
-  WRAPPER_TMP="${TMP_DIR}/selfware.wrapper"
-  cat > "$WRAPPER_TMP" <<EOF
+  if [ -e "$WRAPPER_PATH" ] || [ -L "$WRAPPER_PATH" ]; then
+    WRAPPER_BACKUP="${TMP_DIR}/selfware.wrapper.bak"
+    snapshot_backup_entry "$WRAPPER_PATH" "$WRAPPER_BACKUP"
+    WRAPPER_HAD_EXISTING=1
+  fi
+  WRAPPER_STAGE="${ABS_BIN_DIR}/.selfware.wrapper.$$"
+  if [ -L "$WRAPPER_STAGE" ] || [ -e "$WRAPPER_STAGE" ]; then
+    err "Refusing pre-existing wrapper staging file: $WRAPPER_STAGE"
+    WRAPPER_STAGE=""
+    exit 1
+  fi
+  cat > "$WRAPPER_STAGE" <<EOF
 #!/bin/sh
 exec ${QUOTED_TARGET} "\$@"
 EOF
-  chmod 0755 "$WRAPPER_TMP"
-  if [ -e "$WRAPPER_PATH" ] || [ -L "$WRAPPER_PATH" ]; then
-    WRAPPER_BACKUP="${TMP_DIR}/selfware.wrapper.bak"
-    mv "$WRAPPER_PATH" "$WRAPPER_BACKUP"
-    WRAPPER_HAD_EXISTING=1
-  fi
+  chmod 0755 "$WRAPPER_STAGE"
+  fsync_path "$WRAPPER_STAGE" "$ABS_BIN_DIR"
   WRAPPER_TOUCHED=1
-  cp "$WRAPPER_TMP" "$WRAPPER_PATH"
-  chmod 0755 "$WRAPPER_PATH"
+  if [ -d "$WRAPPER_PATH" ]; then
+    if [ ! -L "$WRAPPER_PATH" ]; then
+      chmod_nosymlink_tree "$WRAPPER_PATH"
+    fi
+    if ! try_atomic_exchange "$WRAPPER_STAGE" "$WRAPPER_PATH"; then
+      err "Cannot atomically replace directory '${WRAPPER_PATH}' with wrapper executable without atomic exchange support; leaving existing entry untouched."
+      exit 1
+    fi
+    rm -rf "$WRAPPER_STAGE" 2>/dev/null || true
+  else
+    if [ -f "$WRAPPER_PATH" ] && [ ! -L "$WRAPPER_PATH" ]; then
+      chmod u+w "$WRAPPER_PATH" 2>/dev/null || true
+    fi
+    mv -f "$WRAPPER_STAGE" "$WRAPPER_PATH"
+  fi
+  WRAPPER_STAGE=""
+  if [ -L "$WRAPPER_PATH" ] || [ ! -f "$WRAPPER_PATH" ] || [ ! -x "$WRAPPER_PATH" ]; then
+    err "Post-install verification failed: wrapper '${WRAPPER_PATH}' is missing or not executable."
+    exit 1
+  fi
+  fsync_path "$ABS_BIN_DIR" "$ABS_BIN_DIR"
 fi
 
+fsync_path "$INSTALL_DIR"
 INSTALL_OK=1
+if [ -n "$DEST_STAGE_DIR" ] && [ ! -L "$DEST_STAGE_DIR" ] && [ -d "$DEST_STAGE_DIR" ]; then
+  chmod_nosymlink_tree "$DEST_STAGE_DIR"
+  rm -rf "$DEST_STAGE_DIR"
+fi
+DEST_STAGE_DIR=""
 chmod_nosymlink_tree "$BACKUP_DIR"
 rm -rf "$BACKUP_DIR"
 BACKUP_DIR=""

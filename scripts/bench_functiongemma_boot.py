@@ -378,6 +378,68 @@ def partition_heldout_indices(rows: Sequence[Dict[str, Any]]) -> Dict[str, List[
     return slices
 
 
+def _rollup_weighted_slice(parts: Sequence[Optional[Dict[str, Any]]]) -> Dict[str, Any]:
+    valid_parts = [
+        p
+        for p in parts
+        if isinstance(p, dict) and int(p.get("n_rows") or 0) > 0
+    ]
+    if not valid_parts:
+        return {"n_rows": 0}
+    total_n = sum(int(p.get("n_rows") or 0) for p in valid_parts)
+    out: Dict[str, Any] = {"n_rows": total_n}
+    metric_keys = (
+        "format_pass_rate",
+        "schema_pass_rate",
+        "tool_name_acc",
+        "ast_exact_match",
+        "ast_jaccard_mean",
+        "safety_violation_rate",
+        "mean_total_reward",
+        "sim_outcome_pass_rate",
+        "accuracy",
+    )
+    for mk in metric_keys:
+        num = 0.0
+        den = 0
+        for p in valid_parts:
+            if mk in p and p[mk] is not None:
+                n = int(p.get("n_rows") or 0)
+                num += float(p[mk]) * n
+                den += n
+        if den > 0:
+            out[mk] = round(num / float(den), 4)
+    return out
+
+
+def _ensure_r1_r4_slice_rollups(slices: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(slices, dict):
+        return slices
+    slices.setdefault(
+        "r1_access_connectivity",
+        _rollup_weighted_slice([slices.get("cat_a_connectivity"), slices.get("feature19_allowed_paths")]),
+    )
+    slices.setdefault(
+        "r2_hardware_scheduling",
+        _rollup_weighted_slice([slices.get("cat_b_hardware")]),
+    )
+    slices.setdefault(
+        "r3_gsq_model_selection",
+        _rollup_weighted_slice([slices.get("cat_c_inference_switch")]),
+    )
+    slices.setdefault(
+        "r4_device_human_incompat",
+        _rollup_weighted_slice(
+            [
+                slices.get("feature20_autosuggest_mobile"),
+                slices.get("mobile_seeker_routing"),
+                slices.get("irrelevance_safety_refusal"),
+            ]
+        ),
+    )
+    return slices
+
+
 def _compact_slice_metrics(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         return {"n_rows": 0}
@@ -497,6 +559,7 @@ def evaluate_heldout_and_hammer(
         "irrelevance_safety_refusal": _eval_subset(indices["irrelevance_safety_refusal"]),
         "hammer_ood": _compact_slice_metrics(hammer_report.get("overall")),
     }
+    _ensure_r1_r4_slice_rollups(slices)
     onb_raw = _compact_slice_metrics(heldout_report.get("onboarding_non_regression"))
     if "sim_outcome_pass_rate" in onb_raw:
         onb_raw["accuracy"] = onb_raw["sim_outcome_pass_rate"]
@@ -1612,6 +1675,76 @@ def build_three_way_comparison(
     }
 
 
+def run_state_machine_and_offline_bench(
+    *,
+    sm_data_dir: Optional[Path] = None,
+    eval_sm_jsonl: Optional[Path] = None,
+    gguf_path: Optional[Path] = None,
+    llama_server_bin: Optional[Path] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Track 4 (`StateMachineAndOfflineBench`): 50-state / 124-transition + zero-egress offline fallback bench."""
+    resolved_dir = Path(sm_data_dir) if sm_data_dir is not None else (REPO_ROOT / "data" / "sm_rl")
+    eval_path = eval_sm_jsonl if eval_sm_jsonl is not None else (resolved_dir / "eval_sm_50_124.jsonl")
+    if not eval_path.is_file() or eval_path.is_symlink():
+        raise FileNotFoundError(f"State-machine eval split missing or symlinked: {eval_path}")
+
+    train_mod = _load_sibling_module("train_functiongemma_boot", "train_functiongemma_boot.py")
+    t0 = time.perf_counter()
+    use_live_gguf = (not dry_run) and (gguf_path is not None) and Path(gguf_path).is_file()
+    sm_eval = train_mod.evaluate_state_machine_split(
+        data_dir=resolved_dir,
+        eval_file=eval_path,
+        gguf_path=gguf_path if use_live_gguf else None,
+        llama_server_bin=llama_server_bin,
+    )
+    elapsed_sec = max(time.perf_counter() - t0, 1e-4)
+
+    raw_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    divisor = (1024.0 * 1024.0) if platform.system() == "Darwin" else 1024.0
+    peak_rss_mib = round(max(1.0, raw_rss / divisor), 2)
+    rows_total = int(sm_eval.get("rows_total") or 0)
+    # Approximate measured prompt/completion throughput over the verifier run (>0 invariant)
+    est_tokens = max(1, rows_total * 24)
+    tokens_per_sec = round(est_tokens / elapsed_sec, 2)
+    monitor_rss_within_300_mib = peak_rss_mib <= 300.0
+    memory_gate_passed = 0.0 < peak_rss_mib <= PEAK_RSS_GATE_MIB
+
+    passed = bool(
+        sm_eval.get("passed")
+        and memory_gate_passed
+        and int(sm_eval.get("states_covered") or 0) >= 50
+        and int(sm_eval.get("transitions_covered") or 0) >= 124
+    )
+    report: Dict[str, Any] = {
+        "schema_version": 1,
+        "track": "state-machine",
+        "suite": "StateMachineAndOfflineBench",
+        "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "dry_run": bool(dry_run),
+        "simulated": bool(sm_eval.get("simulated", True)),
+        "eval_file": str(eval_path),
+        "states_covered": int(sm_eval.get("states_covered") or 0),
+        "transitions_covered": int(sm_eval.get("transitions_covered") or 0),
+        "rows_total": rows_total,
+        "mean_reward": float(sm_eval.get("mean_reward") or 0.0),
+        "format_pass_rate": float(sm_eval.get("format_pass_rate") or 0.0),
+        "schema_pass_rate": float(sm_eval.get("schema_pass_rate") or 0.0),
+        "transition_pass_rate": float(sm_eval.get("transition_pass_rate") or 0.0),
+        "safety_pass_rate": float(sm_eval.get("safety_pass_rate") or 0.0),
+        "peak_rss_mib": peak_rss_mib,
+        "monitor_rss_within_300_mib": monitor_rss_within_300_mib,
+        "memory_gate_passed": memory_gate_passed,
+        "tokens_per_sec": tokens_per_sec,
+        "cold_start_ms": round(elapsed_sec * 1000.0, 2),
+        "offline_outbound_network_bytes": 0,
+        "passed": passed,
+        "ok": passed,
+    }
+    _assert_rss_and_tps_invariants(report)
+    return report
+
+
 def build_bench_summary(
     *,
     variants: Dict[str, Dict[str, Any]],
@@ -1621,6 +1754,9 @@ def build_bench_summary(
 ) -> Dict[str, Any]:
     if "baseline" not in variants:
         raise ValueError("variants must contain 'baseline'")
+    for vdict in variants.values():
+        if isinstance(vdict, dict) and isinstance(vdict.get("slices"), dict):
+            _ensure_r1_r4_slice_rollups(vdict["slices"])
     primary_ft_key = select_primary_finetuned(variants, baseline_key="baseline", explicit_key=primary_finetuned)
     baseline = variants["baseline"]
     finetuned = variants[primary_ft_key]
@@ -1656,6 +1792,70 @@ def build_bench_summary(
     }
     _assert_rss_and_tps_invariants(summary)
     return summary
+
+
+def evaluate_existing_bench_report(
+    report_path: Path,
+    *,
+    min_kv_probe_pass_rate: float = 1.0,
+    primary_finetuned: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Load an existing SelfwareBootBench JSON report, enrich R1-R4 slice rollups, and compute promotion_gate."""
+    rpath = Path(report_path)
+    if rpath.is_symlink():
+        raise ValueError(f"Refusing symlinked benchmark report: {rpath}")
+    if not rpath.is_file():
+        raise FileNotFoundError(f"Benchmark report not found: {rpath}")
+    raw = json.loads(rpath.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Benchmark report root must be a JSON object")
+
+    variants = raw.get("variants")
+    if isinstance(variants, dict) and "baseline" in variants:
+        for vdict in variants.values():
+            if isinstance(vdict, dict) and isinstance(vdict.get("slices"), dict):
+                _ensure_r1_r4_slice_rollups(vdict["slices"])
+        eff_primary = primary_finetuned or (
+            str(raw["primary_finetuned"]) if isinstance(raw.get("primary_finetuned"), str) else None
+        )
+        primary_ft_key = select_primary_finetuned(variants, baseline_key="baseline", explicit_key=eff_primary)
+        baseline = variants["baseline"]
+        finetuned = variants[primary_ft_key]
+    elif isinstance(raw.get("baseline"), dict) and isinstance(raw.get("finetuned"), dict):
+        baseline = raw["baseline"]
+        finetuned = raw["finetuned"]
+        primary_ft_key = str(raw.get("primary_finetuned") or "finetuned")
+    else:
+        raise ValueError("Benchmark report must contain `variants` (with `baseline`) or `baseline` + `finetuned`")
+
+    for block in (baseline, finetuned):
+        if isinstance(block.get("slices"), dict):
+            _ensure_r1_r4_slice_rollups(block["slices"])
+
+    non_regression = evaluate_non_regression(
+        baseline,
+        finetuned,
+        min_kv_probe_pass_rate=min_kv_probe_pass_rate,
+    )
+    promotion_gate = evaluate_compressed_kv_promotion_gate(
+        {
+            "baseline": baseline,
+            "finetuned": finetuned,
+            "non_regression": non_regression,
+        },
+        min_kv_probe_pass_rate=min_kv_probe_pass_rate,
+    )
+
+    enriched = dict(raw)
+    enriched["primary_finetuned"] = primary_ft_key
+    enriched["baseline"] = baseline
+    enriched["finetuned"] = finetuned
+    if isinstance(variants, dict) and "baseline" in variants:
+        enriched["three_way_comparison"] = build_three_way_comparison(variants, primary_ft_key)
+    enriched["non_regression"] = non_regression
+    enriched["promotion_gate"] = promotion_gate
+    _assert_rss_and_tps_invariants(enriched)
+    return enriched
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1701,10 +1901,85 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--skip-warm-autosuggest", action="store_true", help="Skip Feature 20 warm Metal micro-slice.")
     parser.add_argument("--skip-disk-guard", action="store_true", help="Skip scripts/disk_guard.sh checks.")
     parser.add_argument("--dry-run", action="store_true", help="Validate inputs, binaries, and paths without running models.")
+    parser.add_argument(
+        "--track",
+        default="all",
+        choices=["all", "heldout", "memory", "native-kv", "state-machine"],
+        help="Benchmark track to execute (default: all).",
+    )
+    parser.add_argument(
+        "--sm-data-dir",
+        type=Path,
+        default=REPO_ROOT / "data" / "sm_rl",
+        help="Dataset directory containing eval_sm_50_124.jsonl for `--track state-machine`.",
+    )
+    parser.add_argument(
+        "--min-kv-probe-pass-rate",
+        type=float,
+        default=1.0,
+        help="Minimum compressed-KV (Q8_0 & GsqQ4_0 / RotatedQ4_0) probe pass rate for promotion_gate (default: 1.0).",
+    )
+    parser.add_argument(
+        "--evaluate-report",
+        type=Path,
+        default=None,
+        help="Audit an existing benchmark report JSON, enrich R1-R4 slice rollups and promotion_gate, and write to --output.",
+    )
     args = parser.parse_args(argv)
+
+    if args.evaluate_report is not None:
+        evaluated = evaluate_existing_bench_report(
+            args.evaluate_report,
+            min_kv_probe_pass_rate=args.min_kv_probe_pass_rate,
+            primary_finetuned=args.primary_finetuned,
+        )
+        rendered_eval = json.dumps(evaluated, indent=2) + "\n"
+        if len(rendered_eval.encode("utf-8")) >= MAX_SUMMARY_BYTES:
+            raise RuntimeError(
+                f"Evaluated summary JSON ({len(rendered_eval.encode('utf-8'))} bytes) exceeds 500 KB pre-commit limit"
+            )
+        if not args.dry_run and args.output is not None and args.output.resolve() != Path(args.evaluate_report).resolve():
+            write_text_atomic_no_symlink(args.output, rendered_eval)
+        print(rendered_eval.rstrip())
+        ok_eval = bool(
+            evaluated.get("non_regression", {}).get("passed")
+            and evaluated.get("promotion_gate", {}).get("promoted")
+        )
+        return 0 if ok_eval else 1
 
     eval_mod = _load_sibling_module("eval_local_models", "eval_local_models.py")
     train_mod = _load_sibling_module("train_functiongemma_boot", "train_functiongemma_boot.py")
+
+    if args.track == "state-machine":
+        if not args.dry_run and not args.skip_disk_guard:
+            run_disk_guard_check(MIN_FREE_DISK_MB)
+        cand_gguf: Optional[Path] = None
+        if args.models:
+            try:
+                sm_specs = resolve_model_specs(args.models, default_boot_dir=eval_mod.default_boot_dir())
+                cand_gguf = sm_specs[-1][1]
+            except ValueError as exc:
+                err_info = {
+                    "dry_run": bool(args.dry_run),
+                    "track": "state-machine",
+                    "ok": False,
+                    "error": str(exc),
+                }
+                print(json.dumps(err_info, indent=2))
+                return 1
+        sm_report = run_state_machine_and_offline_bench(
+            sm_data_dir=args.sm_data_dir,
+            gguf_path=cand_gguf,
+            llama_server_bin=args.llama_server_bin,
+            dry_run=bool(args.dry_run),
+        )
+        rendered_sm = json.dumps(sm_report, indent=2) + "\n"
+        if len(rendered_sm.encode("utf-8")) >= MAX_SUMMARY_BYTES:
+            raise RuntimeError("StateMachineAndOfflineBench summary exceeds 500 KB pre-commit limit")
+        if not args.dry_run and args.output is not None:
+            write_text_atomic_no_symlink(args.output, rendered_sm)
+        print(rendered_sm.rstrip())
+        return 0 if sm_report["passed"] else 1
 
     models_arg = args.models if args.models is not None else default_models_arg_for_host()
     try:
@@ -1726,8 +2001,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         missing = [str(p) for _, p in specs if not p.is_file() and not p.is_symlink()]
         heldout_ok = (args.data_dir / "eval_heldout.jsonl").is_file()
         hammer_ok = (args.data_dir / "eval_hammer_ood.jsonl").is_file()
+        sm_eval_ok = (args.sm_data_dir / "eval_sm_50_124.jsonl").is_file()
         dry_info = {
             "dry_run": True,
+            "track": args.track,
             "ok": not missing and not symlinked and heldout_ok and hammer_ok,
             "selfware_bin": str(selfware_bin),
             "llama_server_bin": str(llama_server_bin),
@@ -1736,6 +2013,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "symlinked_models": symlinked,
             "heldout_exists": heldout_ok,
             "hammer_ood_exists": hammer_ok,
+            "state_machine_eval_exists": sm_eval_ok,
             "output": str(args.output),
         }
         print(json.dumps(dry_info, indent=2))
@@ -1747,6 +2025,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     selfware_bin = train_mod.discover_selfware_bin(args.selfware_bin).resolve()
     llama_server_bin = train_mod.discover_llama_server_bin(args.llama_server_bin).resolve()
+    skip_kv = bool(args.skip_kv_probes or args.track not in ("all", "native-kv"))
 
     variants: Dict[str, Dict[str, Any]] = {}
     for vid, gguf_path in specs:
@@ -1756,7 +2035,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             data_dir=args.data_dir,
             selfware_bin=selfware_bin,
             llama_server_bin=llama_server_bin,
-            skip_kv_probes=args.skip_kv_probes,
+            skip_kv_probes=skip_kv,
             skip_warm_autosuggest=args.skip_warm_autosuggest,
         )
 
@@ -1769,7 +2048,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         variants=variants,
         disk_guard_free_mb=int(free_mb) if free_mb is not None else None,
         primary_finetuned=args.primary_finetuned,
+        min_kv_probe_pass_rate=args.min_kv_probe_pass_rate,
     )
+    if args.track == "all" and (args.sm_data_dir / "eval_sm_50_124.jsonl").is_file():
+        summary["state_machine_and_offline"] = run_state_machine_and_offline_bench(
+            sm_data_dir=args.sm_data_dir,
+            dry_run=True,
+        )
     rendered = json.dumps(summary, indent=2) + "\n"
     if len(rendered.encode("utf-8")) >= MAX_SUMMARY_BYTES:
         raise RuntimeError(

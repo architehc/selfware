@@ -108,6 +108,51 @@ pub fn parse_task_file(contents: &str) -> Vec<String> {
         .collect()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BatchTaskStatus {
+    Pass,
+    Caveat(String),
+    Fail(String),
+}
+
+impl BatchTaskStatus {
+    pub(crate) fn is_clean_pass(&self) -> bool {
+        matches!(self, Self::Pass)
+    }
+
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Caveat(_) => "CAVEAT",
+            Self::Fail(_) => "FAIL",
+        }
+    }
+
+    pub(crate) fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Pass => None,
+            Self::Caveat(reason) | Self::Fail(reason) => Some(reason.as_str()),
+        }
+    }
+}
+
+pub(crate) fn classify_batch_task_outcome(
+    run_result: &Result<()>,
+    failure_mode: Option<&crate::agent::failure_mode::FailureMode>,
+) -> BatchTaskStatus {
+    match run_result {
+        Err(e) => BatchTaskStatus::Fail(format!("{e:#}")),
+        Ok(()) => match failure_mode {
+            Some(fm) if fm.is_clean_success() => BatchTaskStatus::Pass,
+            Some(fm) => BatchTaskStatus::Caveat(
+                fm.clean_success_caveat()
+                    .unwrap_or_else(|| fm.evidence.clone()),
+            ),
+            None => BatchTaskStatus::Caveat("outcome not classified".to_string()),
+        },
+    }
+}
+
 pub(crate) async fn handle_batch_command(
     config: &Config,
     ctx: &WorkshopContext,
@@ -118,6 +163,22 @@ pub(crate) async fn handle_batch_command(
     output: String,
     aggregate: bool,
 ) -> Result<()> {
+    if workers == 0 {
+        return Err(anyhow::Error::new(
+            crate::config::BudgetValidationError::new(
+                "workers",
+                "batch `--workers` must be greater than 0",
+            ),
+        ));
+    }
+    if timeout == 0 {
+        return Err(anyhow::Error::new(
+            crate::config::BudgetValidationError::new(
+                "timeout",
+                "batch `--timeout` must be greater than 0 seconds",
+            ),
+        ));
+    }
     if !quiet {
         println!("{}", render_header(ctx));
     }
@@ -165,8 +226,7 @@ pub(crate) async fn handle_batch_command(
     struct TaskResult {
         index: usize,
         task: String,
-        ok: bool,
-        error: Option<String>,
+        status: BatchTaskStatus,
     }
 
     let mut results: Vec<TaskResult> = Vec::with_capacity(tasks.len());
@@ -193,73 +253,86 @@ pub(crate) async fn handle_batch_command(
         let mut agent = crate::agent::Agent::new(config.clone())
             .await?
             .with_confirmation_timeout(ONE_SHOT_CONFIRM_TIMEOUT);
-        let run_result = if timeout > 0 {
-            match tokio::time::timeout(
+        let run_result = agent
+            .run_task_bounded(
+                task,
                 std::time::Duration::from_secs(timeout),
-                agent.run_task(task),
+                format!("Task timed out after {}s", timeout),
+                true,
             )
-            .await
-            {
-                Ok(res) => res,
-                Err(_) => Err(anyhow::anyhow!("Task timed out after {}s", timeout)),
-            }
-        } else {
-            agent.run_task(task).await
-        };
+            .await;
         let duration = start.elapsed();
 
-        let (ok, error) = match &run_result {
-            Ok(()) => (true, None),
-            Err(e) => (false, Some(format!("{:#}", e))),
-        };
+        let status = classify_batch_task_outcome(&run_result, agent.last_run_failure_mode());
 
         if !quiet {
             let snippet = journal_title(task, 60);
-            let status = if ok { "PASS" } else { "FAIL" };
-            if ok {
-                println!("  ✓ {} · {} ({}s)", status, snippet, duration.as_secs());
-            } else {
-                println!(
-                    "  ✗ {} · {} ({}s) — {}",
-                    status,
-                    snippet,
-                    duration.as_secs(),
-                    error.as_deref().unwrap_or("unknown error")
-                );
+            match &status {
+                BatchTaskStatus::Pass => {
+                    println!("  ✓ PASS · {} ({}s)", snippet, duration.as_secs());
+                }
+                BatchTaskStatus::Caveat(reason) => {
+                    println!(
+                        "  ⚠ CAVEAT · {} ({}s) — {}",
+                        snippet,
+                        duration.as_secs(),
+                        reason
+                    );
+                }
+                BatchTaskStatus::Fail(reason) => {
+                    println!(
+                        "  ✗ FAIL · {} ({}s) — {}",
+                        snippet,
+                        duration.as_secs(),
+                        reason
+                    );
+                }
             }
         }
 
         results.push(TaskResult {
             index: i,
             task: task.clone(),
-            ok,
-            error,
+            status,
         });
     }
 
     // ── Summary ──
     let total = results.len();
-    let passed = results.iter().filter(|r| r.ok).count();
-    let failed = total - passed;
+    let passed = results.iter().filter(|r| r.status.is_clean_pass()).count();
+    let caveated = results
+        .iter()
+        .filter(|r| matches!(r.status, BatchTaskStatus::Caveat(_)))
+        .count();
+    let failed = results
+        .iter()
+        .filter(|r| matches!(r.status, BatchTaskStatus::Fail(_)))
+        .count();
 
     println!("\n{}", "─".repeat(60));
-    println!(
-        "Batch Summary: {} total, {} passed, {} failed",
-        total, passed, failed
-    );
+    if caveated > 0 {
+        println!(
+            "Batch Summary: {} total, {} passed, {} caveated, {} failed",
+            total, passed, caveated, failed
+        );
+    } else {
+        println!(
+            "Batch Summary: {} total, {} passed, {} failed",
+            total, passed, failed
+        );
+    }
     for r in &results {
         let snippet = journal_title(&r.task, 50);
-        let status = if r.ok { "PASS" } else { "FAIL" };
-        if r.ok {
-            println!("  {} · {} · {}", r.index + 1, status, snippet);
-        } else {
-            println!(
-                "  {} · {} · {} — {}",
-                r.index + 1,
-                status,
-                snippet,
-                r.error.as_deref().unwrap_or("unknown error")
-            );
+        match &r.status {
+            BatchTaskStatus::Pass => {
+                println!("  {} · PASS · {}", r.index + 1, snippet);
+            }
+            BatchTaskStatus::Caveat(reason) => {
+                println!("  {} · ⚠ CAVEAT · {} — {}", r.index + 1, snippet, reason);
+            }
+            BatchTaskStatus::Fail(reason) => {
+                println!("  {} · FAIL · {} — {}", r.index + 1, snippet, reason);
+            }
         }
     }
     println!("{}", "─".repeat(60));
@@ -268,15 +341,26 @@ pub(crate) async fn handle_batch_command(
     let output_path = std::path::Path::new(&output);
     prepare_batch_output_dir(output_path)?;
     let summary_path = output_path.join("batch_summary.txt");
-    let mut summary = format!(
-        "Batch Summary: {} total, {} passed, {} failed\n\n",
-        total, passed, failed
-    );
+    let mut summary = if caveated > 0 {
+        format!(
+            "Batch Summary: {} total, {} passed, {} caveated, {} failed\n\n",
+            total, passed, caveated, failed
+        )
+    } else {
+        format!(
+            "Batch Summary: {} total, {} passed, {} failed\n\n",
+            total, passed, failed
+        )
+    };
     for r in &results {
-        let status = if r.ok { "PASS" } else { "FAIL" };
-        summary.push_str(&format!("{} · {} · {}", r.index + 1, status, r.task));
-        if let Some(ref err) = r.error {
-            summary.push_str(&format!(" — {}", err));
+        summary.push_str(&format!(
+            "{} · {} · {}",
+            r.index + 1,
+            r.status.label(),
+            r.task
+        ));
+        if let Some(detail) = r.status.detail() {
+            summary.push_str(&format!(" — {}", detail));
         }
         summary.push('\n');
     }
@@ -295,12 +379,21 @@ pub(crate) async fn handle_batch_command(
         let payload = serde_json::json!({
             "total": total,
             "passed": passed,
+            "caveated": caveated,
             "failed": failed,
             "results": results.iter().map(|r| serde_json::json!({
                 "index": r.index + 1,
                 "task": r.task,
-                "ok": r.ok,
-                "error": r.error,
+                "ok": r.status.is_clean_pass(),
+                "status": r.status.label(),
+                "caveat": match &r.status {
+                    BatchTaskStatus::Caveat(c) => Some(c.as_str()),
+                    _ => None,
+                },
+                "error": match &r.status {
+                    BatchTaskStatus::Fail(e) => Some(e.as_str()),
+                    _ => None,
+                },
             })).collect::<Vec<_>>(),
         });
         write_cli_file_no_symlink(&aggregate_path, serde_json::to_vec_pretty(&payload)?)
@@ -315,12 +408,27 @@ pub(crate) async fn handle_batch_command(
         }
     }
 
-    if failed > 0 {
-        anyhow::bail!(
-            "Batch completed with {} failed task(s) out of {}",
-            failed,
-            total
-        );
+    if failed > 0 || caveated > 0 {
+        if failed > 0 && caveated > 0 {
+            anyhow::bail!(
+                "Batch completed with {} failed and {} caveated task(s) out of {}",
+                failed,
+                caveated,
+                total
+            );
+        } else if caveated > 0 {
+            anyhow::bail!(
+                "Batch completed with {} caveated task(s) out of {}",
+                caveated,
+                total
+            );
+        } else {
+            anyhow::bail!(
+                "Batch completed with {} failed task(s) out of {}",
+                failed,
+                total
+            );
+        }
     }
 
     Ok(())
@@ -500,6 +608,456 @@ pub(crate) fn run_demo_scenario(scenario: DemoScenarioKind, fast: bool, quiet: b
     Ok(())
 }
 
+// ============================================================================
+// Phi Policy & Project Subcommand Handlers (`selfware phi policy|project`)
+// ============================================================================
+
+/// Structured action for `selfware phi policy show|set`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhiPolicyAction {
+    Show {
+        json: bool,
+    },
+    Set {
+        default_task_timebox_mins: Option<u64>,
+        checkpoint_50: Option<u8>,
+        checkpoint_80: Option<u8>,
+        stall_replan_mins: Option<u64>,
+        focus_mode: Option<crate::phi::project_policy::PhiFocusMode>,
+        p0_tier: Option<crate::supervision::run_supervisor::CascadeTier>,
+        normal_tier: Option<crate::supervision::run_supervisor::CascadeTier>,
+        triage_tier: Option<crate::supervision::run_supervisor::CascadeTier>,
+        max_parallel_agents: Option<usize>,
+        battery_max_parallel_agents: Option<usize>,
+        require_clean_success: Option<bool>,
+        require_test_pass: Option<bool>,
+        auto_verify_caveats: Option<bool>,
+        forbid_unmetered_tokens: Option<bool>,
+        block_on_taint: Option<bool>,
+        offline_fallback_fg270m: Option<bool>,
+        digest_cron: Option<String>,
+        clear_digest_cron: bool,
+        persist_path: Option<std::path::PathBuf>,
+        json: bool,
+    },
+}
+
+/// Structured action for `selfware phi project status|add|milestone|task|tick`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhiProjectAction {
+    Status {
+        project_id: Option<String>,
+        store_path: Option<std::path::PathBuf>,
+        json: bool,
+    },
+    Add {
+        id: Option<String>,
+        name: String,
+        description: Option<String>,
+        store_path: Option<std::path::PathBuf>,
+        json: bool,
+    },
+    Milestone {
+        project_id: String,
+        id: Option<String>,
+        title: String,
+        deadline_utc: Option<String>,
+        store_path: Option<std::path::PathBuf>,
+        json: bool,
+    },
+    AddTask {
+        project_id: String,
+        milestone_id: String,
+        id: Option<String>,
+        title: String,
+        priority: crate::phi::project_tracker::TaskPriority,
+        timebox_mins: Option<u64>,
+        store_path: Option<std::path::PathBuf>,
+        json: bool,
+    },
+    Tick {
+        project_id: Option<String>,
+        on_battery: bool,
+        now_ms: Option<u64>,
+        store_path: Option<std::path::PathBuf>,
+        json: bool,
+    },
+}
+
+#[allow(dead_code)]
+fn slugify_phi_id(raw: &str, prefix: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        format!("{prefix}-{}", chrono::Utc::now().timestamp())
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+#[allow(dead_code)]
+fn persist_phi_policy_to_toml(
+    path: &std::path::Path,
+    policy: &crate::phi::project_policy::PhiProjectPolicy,
+) -> Result<()> {
+    let existing = match std::fs::symlink_metadata(path) {
+        Ok(_) => read_bounded_cli_file(path, MAX_STATE_IMPORT_BYTES, "config file")?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("Cannot inspect '{}'", path.display())),
+    };
+
+    let mut root_table: toml::value::Table = if existing.trim().is_empty() {
+        toml::value::Table::new()
+    } else {
+        toml::from_str(&existing)
+            .with_context(|| format!("Failed to parse existing TOML '{}'", path.display()))?
+    };
+
+    let policy_value =
+        toml::Value::try_from(policy).context("Failed to serialize [phi.policy] as TOML value")?;
+    match root_table.get_mut("phi") {
+        Some(toml::Value::Table(phi_tbl)) => {
+            phi_tbl.insert("policy".to_string(), policy_value);
+        }
+        _ => {
+            let mut phi_tbl = toml::value::Table::new();
+            phi_tbl.insert("policy".to_string(), policy_value);
+            root_table.insert("phi".to_string(), toml::Value::Table(phi_tbl));
+        }
+    }
+
+    let rendered =
+        toml::to_string_pretty(&root_table).context("Failed to render updated TOML config")?;
+    write_cli_file_no_symlink(path, rendered.as_bytes())
+}
+
+/// Execute `selfware phi policy show|set`.
+#[allow(dead_code)]
+pub fn handle_phi_policy_action(config: &mut Config, action: PhiPolicyAction) -> Result<String> {
+    match action {
+        PhiPolicyAction::Show { json } => {
+            if json {
+                Ok(serde_json::to_string_pretty(&config.phi.policy)?)
+            } else {
+                Ok(config.phi.policy.format_summary())
+            }
+        }
+        PhiPolicyAction::Set {
+            default_task_timebox_mins,
+            checkpoint_50,
+            checkpoint_80,
+            stall_replan_mins,
+            focus_mode,
+            p0_tier,
+            normal_tier,
+            triage_tier,
+            max_parallel_agents,
+            battery_max_parallel_agents,
+            require_clean_success,
+            require_test_pass,
+            auto_verify_caveats,
+            forbid_unmetered_tokens,
+            block_on_taint,
+            offline_fallback_fg270m,
+            digest_cron,
+            clear_digest_cron,
+            persist_path,
+            json,
+        } => {
+            let mut candidate = config.phi.policy.clone();
+            if let Some(mins) = default_task_timebox_mins {
+                candidate.default_task_timebox_mins = mins;
+            }
+            if let Some(c50) = checkpoint_50 {
+                candidate.checkpoint_pcts[0] = c50;
+            }
+            if let Some(c80) = checkpoint_80 {
+                candidate.checkpoint_pcts[1] = c80;
+            }
+            if let Some(replan) = stall_replan_mins {
+                candidate.stall_replan_mins = replan;
+            }
+            if let Some(mode) = focus_mode {
+                candidate.focus_mode = mode;
+            }
+            if let Some(tier) = p0_tier {
+                candidate.p0_tier = tier;
+            }
+            if let Some(tier) = normal_tier {
+                candidate.normal_tier = tier;
+            }
+            if let Some(tier) = triage_tier {
+                candidate.triage_tier = tier;
+            }
+            if let Some(n) = max_parallel_agents {
+                candidate.max_parallel_agents = n;
+            }
+            if let Some(n) = battery_max_parallel_agents {
+                candidate.battery_max_parallel_agents = n;
+            }
+            if let Some(v) = require_clean_success {
+                candidate.require_clean_success = v;
+            }
+            if let Some(v) = require_test_pass {
+                candidate.require_test_pass = v;
+            }
+            if let Some(v) = auto_verify_caveats {
+                candidate.auto_verify_caveats = v;
+            }
+            if let Some(v) = forbid_unmetered_tokens {
+                candidate.forbid_unmetered_tokens = v;
+            }
+            if let Some(v) = block_on_taint {
+                candidate.block_on_taint = v;
+            }
+            if let Some(v) = offline_fallback_fg270m {
+                candidate.offline_fallback_fg270m = v;
+            }
+            if clear_digest_cron {
+                candidate.digest_cron = None;
+            } else if let Some(cron) = digest_cron {
+                candidate.digest_cron = Some(cron);
+            }
+
+            candidate
+                .validate()
+                .map_err(|e| anyhow::anyhow!("Invalid phi policy: {e}"))?;
+            config.phi.policy = candidate;
+
+            if let Some(ref path) = persist_path {
+                persist_phi_policy_to_toml(path, &config.phi.policy)?;
+            }
+
+            if json {
+                Ok(serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "persisted": persist_path.as_ref().map(|p| p.display().to_string()),
+                    "policy": config.phi.policy,
+                }))?)
+            } else {
+                let mut out = config.phi.policy.format_summary();
+                if let Some(ref path) = persist_path {
+                    out.push_str(&format!("\nPersisted [phi.policy] to {}", path.display()));
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+/// Execute `selfware phi project status|add|milestone|task|tick`.
+#[allow(dead_code)]
+pub fn handle_phi_project_action(
+    workspace_root: &std::path::Path,
+    policy: &crate::phi::project_policy::PhiProjectPolicy,
+    action: PhiProjectAction,
+) -> Result<String> {
+    use crate::phi::policy::{PhiPolicy, PhiPresence};
+    use crate::phi::project_policy::{PhiPolicyEnforcer, TickContext};
+    use crate::phi::project_tracker::{ProjectTracker, TrackedTask};
+
+    let resolve_store = |explicit: Option<&std::path::PathBuf>| -> std::path::PathBuf {
+        explicit
+            .cloned()
+            .unwrap_or_else(|| ProjectTracker::default_store_path(workspace_root))
+    };
+
+    match action {
+        PhiProjectAction::Status {
+            project_id,
+            store_path,
+            json,
+        } => {
+            let path = resolve_store(store_path.as_ref());
+            let tracker = ProjectTracker::load_from_path(&path)?;
+            if json {
+                let breakdown = match project_id.as_deref() {
+                    Some(id) => tracker.project_breakdown(id),
+                    None => Some(tracker.overall_breakdown()),
+                };
+                Ok(serde_json::to_string_pretty(&serde_json::json!({
+                    "store_path": path.display().to_string(),
+                    "non_p0_spawns_frozen": tracker.non_p0_spawns_frozen,
+                    "breakdown": breakdown,
+                    "projects": tracker.projects,
+                }))?)
+            } else {
+                Ok(tracker.format_status(project_id.as_deref()))
+            }
+        }
+        PhiProjectAction::Add {
+            id,
+            name,
+            description,
+            store_path,
+            json,
+        } => {
+            let path = resolve_store(store_path.as_ref());
+            let mut tracker = ProjectTracker::load_from_path(&path)?;
+            let proj_id = id.unwrap_or_else(|| slugify_phi_id(&name, "proj"));
+            tracker
+                .create_project(
+                    proj_id.clone(),
+                    name.clone(),
+                    description,
+                    Some(workspace_root.to_path_buf()),
+                )
+                .map_err(anyhow::Error::msg)?;
+            tracker.save_to_path(&path)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "project_id": proj_id,
+                    "name": name,
+                    "store_path": path.display().to_string(),
+                }))?)
+            } else {
+                Ok(format!(
+                    "Created Phi project '{name}' (id: {proj_id}) in {}.",
+                    path.display()
+                ))
+            }
+        }
+        PhiProjectAction::Milestone {
+            project_id,
+            id,
+            title,
+            deadline_utc,
+            store_path,
+            json,
+        } => {
+            let path = resolve_store(store_path.as_ref());
+            let mut tracker = ProjectTracker::load_from_path(&path)?;
+            let ms_id = id.unwrap_or_else(|| slugify_phi_id(&title, "ms"));
+            let parsed_deadline = match deadline_utc {
+                Some(raw) => Some(
+                    chrono::DateTime::parse_from_rfc3339(raw.trim())
+                        .with_context(|| format!("Invalid RFC3339 deadline '{raw}'"))?
+                        .with_timezone(&chrono::Utc),
+                ),
+                None => None,
+            };
+            tracker
+                .add_milestone(&project_id, ms_id.clone(), title.clone(), parsed_deadline)
+                .map_err(anyhow::Error::msg)?;
+            tracker.save_to_path(&path)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "project_id": project_id,
+                    "milestone_id": ms_id,
+                    "title": title,
+                }))?)
+            } else {
+                Ok(format!(
+                    "Added milestone '{title}' (id: {ms_id}) to project '{project_id}'."
+                ))
+            }
+        }
+        PhiProjectAction::AddTask {
+            project_id,
+            milestone_id,
+            id,
+            title,
+            priority,
+            timebox_mins,
+            store_path,
+            json,
+        } => {
+            let path = resolve_store(store_path.as_ref());
+            let mut tracker = ProjectTracker::load_from_path(&path)?;
+            let task_id = id.unwrap_or_else(|| slugify_phi_id(&title, "task"));
+            let effective_mins = timebox_mins.unwrap_or(policy.default_task_timebox_mins);
+            let task = TrackedTask::new(task_id.clone(), title.clone(), priority)
+                .with_timebox_secs(effective_mins.saturating_mul(60));
+            tracker
+                .add_task(&project_id, &milestone_id, task)
+                .map_err(anyhow::Error::msg)?;
+            tracker.save_to_path(&path)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "project_id": project_id,
+                    "milestone_id": milestone_id,
+                    "task_id": task_id,
+                    "priority": priority,
+                    "routed_tier": policy.tier_for_priority(priority),
+                    "timebox_secs": effective_mins.saturating_mul(60),
+                }))?)
+            } else {
+                Ok(format!(
+                    "Added task '{title}' (id: {task_id}, priority: {priority}, tier: {}, timebox: {effective_mins}m) to {project_id}/{milestone_id}.",
+                    policy.tier_for_priority(priority)
+                ))
+            }
+        }
+        PhiProjectAction::Tick {
+            project_id,
+            on_battery,
+            now_ms,
+            store_path,
+            json,
+        } => {
+            let path = resolve_store(store_path.as_ref());
+            let mut tracker = ProjectTracker::load_from_path(&path)?;
+            let mut enforcer = PhiPolicyEnforcer::new(policy.clone());
+            let mut presence = PhiPresence::new(&PhiPolicy::default());
+            let resolved_ms = now_ms.unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64
+            });
+            let eval = enforcer.evaluate_tick(
+                &mut tracker,
+                &mut presence,
+                &TickContext {
+                    now_ms: resolved_ms,
+                    now_utc: chrono::Utc::now(),
+                    on_battery,
+                    ..Default::default()
+                },
+            );
+            tracker.save_to_path(&path)?;
+            if json {
+                Ok(serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "project_id": project_id,
+                    "evaluation": eval,
+                    "breakdown": match project_id.as_deref() {
+                        Some(id) => tracker.project_breakdown(id),
+                        None => Some(tracker.overall_breakdown()),
+                    },
+                }))?)
+            } else {
+                let mut lines = vec![format!(
+                    "Phi Project Tick: max_parallel={} · non_p0_frozen={} · directives={}",
+                    eval.effective_max_parallel_agents,
+                    eval.non_p0_spawns_frozen,
+                    eval.directives.len()
+                )];
+                for dir in &eval.directives {
+                    lines.push(format!("  - {dir:?}"));
+                }
+                lines.push(tracker.format_status(project_id.as_deref()));
+                Ok(lines.join("\n"))
+            }
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod symlink_safety_tests {
     use super::{prepare_batch_output_dir, write_cli_file_no_symlink};
@@ -546,6 +1104,189 @@ mod symlink_safety_tests {
         assert_eq!(
             std::fs::read(clean_out.join("batch_summary.txt")).unwrap(),
             b"ok\n"
+        );
+    }
+}
+
+#[cfg(test)]
+mod phi_subcommand_tests {
+    use super::*;
+    use crate::phi::project_policy::{PhiFocusMode, PhiProjectPolicy};
+    use crate::phi::project_tracker::TaskPriority;
+
+    #[test]
+    fn phi_policy_show_set_and_persist_toml_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("selfware.toml");
+        std::fs::write(&cfg_path, "endpoint = \"http://localhost:8000/v1\"\n").unwrap();
+
+        let mut cfg = Config::default();
+        let shown =
+            handle_phi_policy_action(&mut cfg, PhiPolicyAction::Show { json: false }).unwrap();
+        assert!(shown.contains("Phi Project Policy:"));
+
+        let set_out = handle_phi_policy_action(
+            &mut cfg,
+            PhiPolicyAction::Set {
+                default_task_timebox_mins: Some(45),
+                checkpoint_50: None,
+                checkpoint_80: None,
+                stall_replan_mins: None,
+                focus_mode: Some(PhiFocusMode::DeepWork),
+                p0_tier: None,
+                normal_tier: None,
+                triage_tier: None,
+                max_parallel_agents: Some(6),
+                battery_max_parallel_agents: None,
+                require_clean_success: None,
+                require_test_pass: None,
+                auto_verify_caveats: None,
+                forbid_unmetered_tokens: None,
+                block_on_taint: None,
+                offline_fallback_fg270m: None,
+                digest_cron: None,
+                clear_digest_cron: false,
+                persist_path: Some(cfg_path.clone()),
+                json: false,
+            },
+        )
+        .unwrap();
+        assert!(set_out.contains("default=45m"));
+        assert!(set_out.contains("focus_mode=deep_work"));
+
+        let saved_toml = std::fs::read_to_string(&cfg_path).unwrap();
+        let reparsed: Config = toml::from_str(&saved_toml).unwrap();
+        assert_eq!(reparsed.endpoint, "http://localhost:8000/v1");
+        assert_eq!(reparsed.phi.policy.default_task_timebox_mins, 45);
+        assert_eq!(reparsed.phi.policy.focus_mode, PhiFocusMode::DeepWork);
+        assert_eq!(reparsed.phi.policy.max_parallel_agents, 6);
+    }
+
+    #[test]
+    fn phi_project_add_milestone_task_status_and_tick() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join(".selfware/phi_projects.json");
+        let policy = PhiProjectPolicy::default();
+
+        handle_phi_project_action(
+            tmp.path(),
+            &policy,
+            PhiProjectAction::Add {
+                id: Some("p1".into()),
+                name: "Selfware v0.9.20".into(),
+                description: None,
+                store_path: Some(store.clone()),
+                json: false,
+            },
+        )
+        .unwrap();
+        handle_phi_project_action(
+            tmp.path(),
+            &policy,
+            PhiProjectAction::Milestone {
+                project_id: "p1".into(),
+                id: Some("m3".into()),
+                title: "Phi Tracker".into(),
+                deadline_utc: None,
+                store_path: Some(store.clone()),
+                json: false,
+            },
+        )
+        .unwrap();
+        let task_msg = handle_phi_project_action(
+            tmp.path(),
+            &policy,
+            PhiProjectAction::AddTask {
+                project_id: "p1".into(),
+                milestone_id: "m3".into(),
+                id: Some("t1".into()),
+                title: "Implement ledger".into(),
+                priority: TaskPriority::P0,
+                timebox_mins: Some(20),
+                store_path: Some(store.clone()),
+                json: false,
+            },
+        )
+        .unwrap();
+        assert!(task_msg.contains("tier: deep"));
+
+        let status = handle_phi_project_action(
+            tmp.path(),
+            &policy,
+            PhiProjectAction::Status {
+                project_id: Some("p1".into()),
+                store_path: Some(store.clone()),
+                json: false,
+            },
+        )
+        .unwrap();
+        assert!(status.contains("ETA=unmeasured"));
+        assert!(status.contains("Implement ledger"));
+
+        let tick_out = handle_phi_project_action(
+            tmp.path(),
+            &policy,
+            PhiProjectAction::Tick {
+                project_id: Some("p1".into()),
+                on_battery: true,
+                now_ms: Some(10_000),
+                store_path: Some(store),
+                json: false,
+            },
+        )
+        .unwrap();
+        assert!(tick_out.contains("max_parallel=2"));
+    }
+
+    #[test]
+    fn batch_outcome_classification_gates_pass_strictly_on_clean_success() {
+        use crate::agent::failure_mode::{
+            FailureKind, FailureMode, VERIFICATION_NOT_PERFORMED_NOTE,
+        };
+
+        // 1. Clean `FailureMode` (`is_clean_success() == true`) -> `BatchTaskStatus::Pass`
+        let clean = FailureMode {
+            kind: FailureKind::NoChange,
+            evidence: "0 mutating tool calls".to_string(),
+            advice: "none".to_string(),
+            restored_files: Vec::new(),
+        };
+        assert!(clean.is_clean_success());
+        assert_eq!(
+            classify_batch_task_outcome(&Ok(()), Some(&clean)),
+            BatchTaskStatus::Pass
+        );
+
+        // 2. Caveated `Ok(())` (`is_nonfailure() == true`, `is_clean_success() == false`) -> `Caveat`
+        let caveated = FailureMode {
+            kind: FailureKind::Success,
+            evidence: format!("1 mutating tool call; {VERIFICATION_NOT_PERFORMED_NOTE}"),
+            advice: "run tests".to_string(),
+            restored_files: Vec::new(),
+        };
+        assert!(caveated.kind.is_nonfailure());
+        assert!(!caveated.is_clean_success());
+        let got_caveat = classify_batch_task_outcome(&Ok(()), Some(&caveated));
+        assert!(!got_caveat.is_clean_pass());
+        assert_eq!(got_caveat.label(), "CAVEAT");
+        assert!(
+            got_caveat
+                .detail()
+                .is_some_and(|d| d.contains("verification NOT PERFORMED")),
+            "{got_caveat:?}"
+        );
+
+        // 3. Unclassified `Ok(())` (`None`) -> `Caveat("outcome not classified")`
+        assert_eq!(
+            classify_batch_task_outcome(&Ok(()), None),
+            BatchTaskStatus::Caveat("outcome not classified".to_string())
+        );
+
+        // 4. `Err(...)` -> `Fail`
+        let err_res: Result<()> = Err(anyhow::anyhow!("Task timed out after 5s"));
+        assert_eq!(
+            classify_batch_task_outcome(&err_res, Some(&clean)),
+            BatchTaskStatus::Fail("Task timed out after 5s".to_string())
         );
     }
 }

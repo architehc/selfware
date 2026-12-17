@@ -21,6 +21,8 @@ pub enum TuiEvent {
     AgentStarted,
     /// Agent completed successfully
     AgentCompleted { message: String },
+    /// Agent completed with a non-clean caveat (exit 0, not verified clean)
+    AgentCompletedWithCaveat { message: String, caveat: String },
     /// Agent encountered an error
     AgentError { message: String },
     /// Tool execution started
@@ -33,6 +35,17 @@ pub enum TuiEvent {
     },
     /// Token usage update
     TokenUsage {
+        prompt_tokens: u64,
+        completion_tokens: u64,
+    },
+    /// Complete provider-reported token usage update carrying explicit `total_tokens`
+    TokenUsageWithTotal {
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        total_tokens: u64,
+    },
+    /// Token usage update containing omitted, partial, or fallback-estimated counts
+    TokenUsageIncomplete {
         prompt_tokens: u64,
         completion_tokens: u64,
     },
@@ -355,6 +368,15 @@ impl DashboardState {
                 self.status_message = "Ready".to_string();
                 self.log(LogLevel::Success, &format!("Completed: {}", message));
             }
+            TuiEvent::AgentCompletedWithCaveat { message, caveat } => {
+                self.connected = true;
+                self.active_tools.clear();
+                self.status_message = "Ready (caveated)".to_string();
+                self.log(
+                    LogLevel::Warning,
+                    &format!("Completed with caveat ({}): {}", caveat, message),
+                );
+            }
             TuiEvent::AgentError { message } => {
                 self.connected = false;
                 self.active_tools.clear();
@@ -396,6 +418,39 @@ impl DashboardState {
                     LogLevel::Debug,
                     &format!(
                         "+{} tokens ({} prompt + {} completion)",
+                        prompt_tokens + completion_tokens,
+                        prompt_tokens,
+                        completion_tokens
+                    ),
+                );
+            }
+            TuiEvent::TokenUsageWithTotal {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+            } => {
+                self.connected = true;
+                let effective_total =
+                    total_tokens.max(prompt_tokens.saturating_add(completion_tokens));
+                self.tokens_used += effective_total;
+                self.log(
+                    LogLevel::Debug,
+                    &format!(
+                        "+{} tokens ({} prompt + {} completion)",
+                        effective_total, prompt_tokens, completion_tokens
+                    ),
+                );
+            }
+            TuiEvent::TokenUsageIncomplete {
+                prompt_tokens,
+                completion_tokens,
+            } => {
+                self.connected = true;
+                self.tokens_used += prompt_tokens + completion_tokens;
+                self.log(
+                    LogLevel::Debug,
+                    &format!(
+                        "+~{} tokens ({} prompt + {} completion, incomplete/estimated)",
                         prompt_tokens + completion_tokens,
                         prompt_tokens,
                         completion_tokens

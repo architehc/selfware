@@ -15,6 +15,10 @@ fn sample_metrics(sab_score: f64) -> FitnessMetrics {
         tests_passed: 120,
         tests_total: 120,
         visual_score: 0.0,
+        compile_verified: None,
+        test_verified: None,
+        clippy_verified: None,
+        rustfmt_verified: None,
     }
 }
 

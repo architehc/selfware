@@ -4054,7 +4054,7 @@ dependencies = [
 
 [[package]]
 name = "selfware"
-version = "0.9.18"
+version = "0.9.20"
 dependencies = [
  "aes-gcm",
  "anyhow",

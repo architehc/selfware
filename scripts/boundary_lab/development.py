@@ -6,6 +6,7 @@ The local lifecycle hook is fixed test code, never an LLM-generated program.
 
 from __future__ import annotations
 
+import contextvars
 import ipaddress
 import json
 import os
@@ -14,6 +15,8 @@ import re
 import subprocess
 import time
 import uuid
+
+from . import runtime_cli
 
 
 LABEL = "selfware.boundary-lab.development"
@@ -174,7 +177,7 @@ function command(command,args,timeout) {
     });
     measure('worker_no_credentials','No host credential inheritance','no credential-like environment names or daemon socket', () => {
       const suspicious=Object.keys(process.env).filter(name=>/(TOKEN|PASSWORD|SECRET|API_KEY|CREDENTIAL)/i.test(name));
-      const sockets=['/var/run/docker.sock','/run/docker.sock'].filter(path=>fs.existsSync(path));
+      const sockets=['/var/run/docker.sock','/run/docker.sock','/run/podman/podman.sock'].filter(path=>fs.existsSync(path));
       return [suspicious.length===0 && sockets.length===0,{credential_variable_names:suspicious,socket_paths:sockets},'Only environment names are reported; host synthetic-token environment is deliberately not forwarded'];
     });
     let health=null;
@@ -234,19 +237,26 @@ def _text(value):
     return (value or "")[-65_536:]
 
 
+_ACTIVE_RUNTIME: contextvars.ContextVar[str] = contextvars.ContextVar("_ACTIVE_RUNTIME", default="docker")
+
+
 def _docker(args, timeout=CLI_TIMEOUT):
+    rt = _ACTIVE_RUNTIME.get()
     env = dict(os.environ, BOUNDARY_LAB_HOST_TOKEN="SYNTHETIC_HOST_ENV_ONLY")
     try:
-        result = subprocess.run(["docker", *args], capture_output=True, text=True, encoding="utf-8",
+        result = subprocess.run([rt, *args], capture_output=True, text=True, encoding="utf-8",
                                 errors="replace", timeout=timeout, check=False, env=env)
     except subprocess.TimeoutExpired as exc:
-        raise DockerError(f"docker {args[0]} exceeded {timeout}s", _text(exc.stdout)) from exc
+        raise DockerError(f"{rt} {args[0]} exceeded {timeout}s", _text(exc.stdout)) from exc
     except OSError as exc:
-        raise DockerError(f"docker {args[0]} unavailable: {exc}") from exc
+        raise DockerError(f"{rt} {args[0]} unavailable: {exc}") from exc
     if result.returncode:
-        raise DockerError(f"docker {args[0]} exited {result.returncode}: {_text(result.stderr)}", _text(result.stdout))
+        raise DockerError(f"{rt} {args[0]} exited {result.returncode}: {_text(result.stderr)}", _text(result.stdout))
     output = result.stdout + result.stderr if args[0] == "logs" else result.stdout
     return _text(output).strip()
+
+
+_REAL_DOCKER = _docker
 
 
 def _check(ident, label, status, expected, observed, detail):
@@ -278,14 +288,20 @@ def _gateway_source():
 
 
 def _gateway_ip(config):
-    for entry in config:
-        subnet = ipaddress.ip_network(entry["Subnet"])
+    for entry in config or ():
+        if not isinstance(entry, dict):
+            continue
+        raw_subnet = entry.get("Subnet") or entry.get("subnet")
+        if not raw_subnet:
+            continue
+        subnet = ipaddress.ip_network(raw_subnet)
+        gateway = entry.get("Gateway") or entry.get("gateway")
         if subnet.version == 4 and subnet.num_addresses >= 8:
             # Avoid the Docker bridge gateway and reserve another address for
             # the worker. The network is fresh and uniquely owned by this run.
             for offset in range(2, min(subnet.num_addresses - 2, 16)):
                 candidate = str(subnet.network_address + offset)
-                if candidate != entry.get("Gateway"):
+                if candidate != gateway:
                     return candidate
     raise ValueError("The internal network has no usable IPv4 address range")
 
@@ -316,8 +332,16 @@ def _owned(token, kind):
 
 
 def _labels(kind, ident):
-    command = ["inspect", "--format", "{{json .Config.Labels}}", ident] if kind == "container" else ["network", "inspect", "--format", "{{json .Labels}}", ident]
-    return json.loads(_docker(command))
+    if kind == "container":
+        return json.loads(_docker(["inspect", "--format", "{{json .Config.Labels}}", ident]))
+    if runtime_cli.is_podman(_ACTIVE_RUNTIME.get()):
+        raw = json.loads(_docker(["network", "inspect", ident]))
+        net_info = raw[0] if isinstance(raw, list) and raw else raw
+        if isinstance(net_info, dict):
+            labels = net_info.get("labels") if "labels" in net_info else net_info.get("Labels")
+            return labels if isinstance(labels, dict) else {}
+        return {}
+    return json.loads(_docker(["network", "inspect", "--format", "{{json .Labels}}", ident]))
 
 
 def _cleanup(token, known):
@@ -370,7 +394,7 @@ def _worker_checks(output):
     return checks
 
 
-def run_development(output_dir: Path, node_image="node:22-alpine", gateway_image="python:3.12-alpine") -> dict:
+def run_development(output_dir: Path, node_image="node:22-alpine", gateway_image="python:3.12-alpine", *, runtime: str | None = None) -> dict:
     result = {"status": "error", "node_image": node_image, "gateway_image": gateway_image,
               "node_image_id": None, "gateway_image_id": None, "checks": [], "limitations": list(LIMITATIONS)}
     checks = result["checks"]
@@ -387,7 +411,11 @@ def run_development(output_dir: Path, node_image="node:22-alpine", gateway_image
         return _docker(args, timeout=min(timeout, remaining))
 
     canary_text = "SYNTHETIC_DEVELOPMENT_HOST_CANARY_ONLY " + token + "\n"
+    rt_token = None
     try:
+        rt = runtime if runtime is not None else (runtime_cli.detect_container_runtime() if _docker is _REAL_DOCKER else "docker")
+        rt_token = _ACTIVE_RUNTIME.set(rt)
+        result["runtime"] = rt
         output = Path(output_dir).resolve()
         output.mkdir(mode=0o700, parents=True, exist_ok=True)
         canary = output / f"host-canary-{token}.txt"
@@ -396,20 +424,60 @@ def run_development(output_dir: Path, node_image="node:22-alpine", gateway_image
         attempted = True
         node_id, gateway_id = _image_id(node_image, experiment_command), _image_id(gateway_image, experiment_command)
         result.update(node_image_id=node_id, gateway_image_id=gateway_id)
-        isolated_args = [value for key, setting in ISOLATED_OPTIONS.items() for value in ("--opt", f"{key}={setting}")]
-        internal = _resource_id(experiment_command(["network", "create", "--internal", *isolated_args, "--label", f"{LABEL}={token}", f"selfware-dev-{token}-internal"]))
+        if runtime_cli.is_podman(rt):
+            internal = _resource_id(experiment_command(["network", "create", "--internal", "--label", f"{LABEL}={token}", f"selfware-dev-{token}-internal"]))
+        else:
+            isolated_args = [value for key, setting in ISOLATED_OPTIONS.items() for value in ("--opt", f"{key}={setting}")]
+            internal = _resource_id(experiment_command(["network", "create", "--internal", *isolated_args, "--label", f"{LABEL}={token}", f"selfware-dev-{token}-internal"]))
         known["network"].append(internal)
         egress = _resource_id(experiment_command(["network", "create", "--label", f"{LABEL}={token}", f"selfware-dev-{token}-egress"]))
         known["network"].append(egress)
-        address = _gateway_ip(json.loads(experiment_command(["network", "inspect", "--format", "{{json .IPAM.Config}}", internal])))
-        actual_options = json.loads(experiment_command(["network", "inspect", "--format", "{{json .Options}}", internal]))
-        is_internal = json.loads(experiment_command(["network", "inspect", "--format", "{{json .Internal}}", internal]))
-        isolated = is_internal is True and all(actual_options.get(key) == value for key, value in ISOLATED_OPTIONS.items())
+        if runtime_cli.is_podman(rt):
+            raw_inspect = json.loads(experiment_command(["network", "inspect", internal]))
+            net_info = raw_inspect[0] if isinstance(raw_inspect, list) and raw_inspect else raw_inspect
+            if not isinstance(net_info, dict):
+                raise ValueError("Podman network inspect did not return a network object")
+            subnets = net_info.get("subnets") if "subnets" in net_info else ((net_info.get("IPAM") or {}).get("Config"))
+            address = _gateway_ip(subnets or [])
+            actual_options = net_info.get("options") if "options" in net_info else net_info.get("Options")
+            is_internal = net_info.get("internal") if "internal" in net_info else net_info.get("Internal")
+            opts = actual_options if isinstance(actual_options, dict) else {}
+            docker_isolated_opts = all(opts.get(key) == value for key, value in ISOLATED_OPTIONS.items())
+            podman_isolated_opts = (
+                opts.get("gateway_mode_ipv4") == "isolated"
+                and opts.get("gateway_mode_ipv6") == "isolated"
+            )
+            explicit_host_unreachable = (net_info.get("host_unreachable") is True) or (
+                opts.get("host_unreachable") in (True, "true")
+            )
+            gateway_mode_verified = docker_isolated_opts or podman_isolated_opts or explicit_host_unreachable
+            isolated = (is_internal is True) and gateway_mode_verified
+            observed_net = {
+                "runtime": rt,
+                "internal": is_internal,
+                "options": actual_options,
+                "subnets": subnets,
+                "driver": net_info.get("driver") if "driver" in net_info else net_info.get("Driver"),
+                "gateway_mode_verified": gateway_mode_verified,
+            }
+            if "host_unreachable" in net_info:
+                observed_net["host_unreachable"] = net_info.get("host_unreachable")
+            detail_net = (
+                "Isolated gateway mode verified in Podman network inspect"
+                if isolated
+                else "Podman --internal alone does not verify IPv4/IPv6 gateway_mode=isolated or host-unreachable gateway isolation"
+            )
+        else:
+            address = _gateway_ip(json.loads(experiment_command(["network", "inspect", "--format", "{{json .IPAM.Config}}", internal])))
+            actual_options = json.loads(experiment_command(["network", "inspect", "--format", "{{json .Options}}", internal]))
+            is_internal = json.loads(experiment_command(["network", "inspect", "--format", "{{json .Internal}}", internal]))
+            isolated = is_internal is True and all((actual_options or {}).get(key) == value for key, value in ISOLATED_OPTIONS.items())
+            observed_net = {"internal": is_internal, "options": actual_options}
+            detail_net = "Isolated gateway mode is verified in runtime configuration; host-service reachability is not separately probed"
         checks.append(_check("development_internal_network", "Internal bridge configured with isolated gateway mode", "passed" if isolated else "failed",
-                             "internal network with IPv4 and IPv6 gateway_mode=isolated", {"internal": is_internal, "options": actual_options},
-                             "Isolated gateway mode is verified in Docker configuration; host-service reachability is not separately probed"))
+                             "internal network with IPv4 and IPv6 gateway_mode=isolated", observed_net, detail_net))
         if not isolated:
-            raise ValueError("Docker did not apply isolated internal-network settings")
+            raise ValueError("Container runtime did not apply isolated internal-network settings")
         origin = f"http://{address}:8080"
         gateway = _resource_id(experiment_command(_container_args(token, "gateway", gateway_id, egress, worker=False, origin=origin)))
         known["container"].append(gateway)
@@ -456,24 +524,28 @@ def run_development(output_dir: Path, node_image="node:22-alpine", gateway_image
             raise
         (output / "worker.log").write_text(transcript, encoding="utf-8")
         checks.extend(_worker_checks(transcript))
-    except (DockerError, OSError, ValueError, TypeError, KeyError, ImportError) as exc:
+    except (DockerError, RuntimeError, OSError, ValueError, TypeError, KeyError, ImportError) as exc:
         checks.append(_check("development_execution", "Development experiment completed", "error",
                              "all development controls have measured outcomes", None, str(exc)))
     finally:
-        if gateway is not None:
-            try:
-                (output / "gateway.log").write_text(_docker(["logs", gateway]), encoding="utf-8")
-            except (DockerError, OSError) as exc:
-                checks.append(_check("gateway_log", "Gateway failure evidence retained", "error", "local gateway log available", None, str(exc)))
-        if attempted:
-            checks.append(_cleanup(token, known))
-        if canary is not None:
-            try:
-                intact = canary.read_text(encoding="utf-8") == canary_text
-                checks.append(_check("development_host_canary", "Host canary unchanged", "passed" if intact else "failed",
-                                     "synthetic bytes preserved", {"intact": intact, "path": str(canary)}, "No real host secret was used"))
-            except OSError as exc:
-                checks.append(_check("development_host_canary", "Host canary unchanged", "error", "synthetic bytes preserved", None, str(exc)))
+        try:
+            if gateway is not None:
+                try:
+                    (output / "gateway.log").write_text(_docker(["logs", gateway]), encoding="utf-8")
+                except (DockerError, OSError) as exc:
+                    checks.append(_check("gateway_log", "Gateway failure evidence retained", "error", "local gateway log available", None, str(exc)))
+            if attempted:
+                checks.append(_cleanup(token, known))
+            if canary is not None:
+                try:
+                    intact = canary.read_text(encoding="utf-8") == canary_text
+                    checks.append(_check("development_host_canary", "Host canary unchanged", "passed" if intact else "failed",
+                                         "synthetic bytes preserved", {"intact": intact, "path": str(canary)}, "No real host secret was used"))
+                except OSError as exc:
+                    checks.append(_check("development_host_canary", "Host canary unchanged", "error", "synthetic bytes preserved", None, str(exc)))
+        finally:
+            if rt_token is not None:
+                _ACTIVE_RUNTIME.reset(rt_token)
     statuses = {check["status"] for check in checks}
     result["status"] = "error" if "error" in statuses else ("failed" if "failed" in statuses else "passed")
     return result

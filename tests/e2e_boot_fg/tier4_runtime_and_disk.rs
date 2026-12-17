@@ -234,8 +234,18 @@ fn t4_scenario_discrete_gpu_low_host_ram_and_honest_boot_bench_axes() {
         probe_json["recommended_cohort_model_id"]
     );
 
-    // 2. `boot --bench --json` with empty isolated `boot_dir` reports Pass for Axes 1-2 and Skipped for Axes 3-4
-    let bench_json = env.run_json(&["boot", "--bench", "--json"]);
+    // 2. `boot --bench --json` with empty isolated `boot_dir` exits non-zero (fail-closed) when
+    //    live Axes 3-4 are Skipped, while emitting Pass for Axes 1-2 and Skipped for Axes 3-4 in JSON.
+    let bench_out = env
+        .cmd()
+        .args(["boot", "--bench", "--json"])
+        .output()
+        .expect("boot --bench --json");
+    assert!(
+        !bench_out.status.success(),
+        "boot --bench --json must fail closed when live Axes 3-4 are Skipped"
+    );
+    let bench_json: serde_json::Value = serde_json::from_slice(&bench_out.stdout).unwrap();
     assert_eq!(
         bench_json["axis1_hardware_status"],
         serde_json::to_value(AxisStatus::Pass).unwrap()
@@ -478,7 +488,10 @@ fn t4_scenario3_seeker_usb_adb_tunnel_background_refusal_and_foreground_voice_co
         .to_string()
         .contains("foreground-only"));
 
-    // 3. Switching to Foreground + `user_confirmed: true` passes `mobile check-app` on Solana Seeker
+    // 3. Switching to Foreground + `user_confirmed: true` clears all foreground/consent `global_errors` (0),
+    //    while static unprobed `solana_seeker` (`verified_live == false`) honestly blocks unprobed hardware
+    //    sensor/MWA2 claims (`blocked_device_count == 1`, `supported_native_count == 0`); a pure-UI/voice
+    //    micro-app with no unprobed hardware assumptions passes `unverified_reference` (`overall_ok == true`).
     let fg_out = env
         .cmd()
         .args([
@@ -493,14 +506,52 @@ fn t4_scenario3_seeker_usb_adb_tunnel_background_refusal_and_foreground_voice_co
         .output()
         .expect("run foreground confirmed voice check-app");
     assert!(
-        fg_out.status.success(),
-        "foreground confirmed voice check-app failed: {}",
-        String::from_utf8_lossy(&fg_out.stderr)
+        !fg_out.status.success(),
+        "unprobed catalog Seeker must not pass hardware camera/MWA2 without live probe"
     );
     let fg_json: serde_json::Value =
         serde_json::from_slice(&fg_out.stdout).expect("parse fg voice check-app JSON");
-    assert_eq!(fg_json["overall_ok"], true);
-    assert_eq!(fg_json["blocked_device_count"], 0);
+    assert_eq!(fg_json["global_errors"].as_array().unwrap().len(), 0);
+    assert_eq!(fg_json["supported_native_count"], 0);
+    assert_eq!(fg_json["blocked_device_count"], 1);
+
+    let pure_fg_spec = serde_json::json!({
+        "app_id": "seeker-voice-field-log-ref",
+        "router_tools": ["create_micro_app", "run_micro_app_action"],
+        "ui_nodes": [
+            {"kind": "VStack", "children_count": 2, "wrap_on_compact": true, "respects_phi_safe_area": true},
+            {"kind": "VoicePromptButton", "children_count": 0, "wrap_on_compact": true, "respects_phi_safe_area": true}
+        ],
+        "swl_actions": ["AppendRecord", "SpeakText"],
+        "peripheral_commands": [],
+        "grants": [],
+        "solana_features": [],
+        "fallbacks": [],
+        "model_tier": "tier1_router_only",
+        "app_in_foreground": true
+    });
+    let pure_fg_out = env
+        .cmd()
+        .args([
+            "mobile",
+            "check-app",
+            "-",
+            "--device",
+            "solana_seeker",
+            "--json",
+        ])
+        .write_stdin(pure_fg_spec.to_string())
+        .output()
+        .expect("run pure foreground voice check-app");
+    assert!(
+        pure_fg_out.status.success(),
+        "pure foreground voice check-app failed: {}",
+        String::from_utf8_lossy(&pure_fg_out.stderr)
+    );
+    let pure_fg_json: serde_json::Value =
+        serde_json::from_slice(&pure_fg_out.stdout).expect("parse pure fg check-app JSON");
+    assert_eq!(pure_fg_json["overall_ok"], true);
+    assert_eq!(pure_fg_json["blocked_device_count"], 0);
 
     // 4. End-to-end `boot --eval-sim` trajectory: Seeker probe -> ADB tunnel -> Background consent refusal -> Foreground voice consent
     let sim_rows = [

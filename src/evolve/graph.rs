@@ -47,6 +47,10 @@ pub struct GraphScanOmissions {
     #[serde(default)]
     pub invalid_utf8_files: usize,
     #[serde(default)]
+    pub nested_git_repositories_omitted: usize,
+    #[serde(default)]
+    pub pruned_private_dirs: usize,
+    #[serde(default)]
     pub private_root_refused: bool,
     #[serde(default)]
     pub git_probe_failed: bool,
@@ -60,6 +64,8 @@ impl GraphScanOmissions {
             || self.unsafe_or_hardlink_skipped > 0
             || self.unreadable_files > 0
             || self.invalid_utf8_files > 0
+            || self.nested_git_repositories_omitted > 0
+            || self.pruned_private_dirs > 0
             || self.private_root_refused
             || self.git_probe_failed
             || self.gitignore_bypassed_for_ignored_root
@@ -74,6 +80,12 @@ impl GraphScanOmissions {
         self.invalid_utf8_files = self
             .invalid_utf8_files
             .saturating_add(other.invalid_utf8_files);
+        self.nested_git_repositories_omitted = self
+            .nested_git_repositories_omitted
+            .saturating_add(other.nested_git_repositories_omitted);
+        self.pruned_private_dirs = self
+            .pruned_private_dirs
+            .saturating_add(other.pruned_private_dirs);
         self.private_root_refused |= other.private_root_refused;
         self.git_probe_failed |= other.git_probe_failed;
         self.gitignore_bypassed_for_ignored_root |= other.gitignore_bypassed_for_ignored_root;
@@ -93,6 +105,9 @@ pub struct RepositoryCensusWalk {
     pub walk_errors: usize,
     pub skipped_symlinks: usize,
     pub symlink_paths: Vec<PathBuf>,
+    pub unsafe_private_paths: Vec<PathBuf>,
+    pub pruned_private_dirs: Vec<String>,
+    pub omitted_nested_git_roots: Vec<String>,
     pub private_root_refused: bool,
     pub git_probe_failed: bool,
     pub gitignore_bypassed_for_ignored_root: bool,
@@ -100,6 +115,521 @@ pub struct RepositoryCensusWalk {
 }
 
 pub(crate) const SCAN_OMISSIONS_STRUCTURE_ID: &str = "structure::scan_omissions";
+
+/// Canonical `codegraph.json` schema version exported by `selfware graph --format json`
+/// and [`Graph::to_codegraph_export`].
+pub const CODEGRAPH_SCHEMA_VERSION: u32 = 2;
+
+/// Summary metrics embedded in a [`CodeGraphJsonExport`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CodeGraphSummaryStats {
+    pub node_count: usize,
+    pub edge_count: usize,
+    pub file_count: usize,
+    pub function_count: usize,
+    pub type_count: usize,
+    pub import_edges: usize,
+    pub dependency_edges: usize,
+    pub contains_edges: usize,
+    pub total_tokens: usize,
+}
+
+/// Canonical node record in `codegraph.json` (schema v2), aligned across
+/// `selfware graph --format json`, VS Code, JetBrains, Neovim, Sublime, and Zed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CodeGraphExportNode {
+    pub id: String,
+    pub label: String,
+    pub name: String,
+    pub kind: String,
+    /// Measured token count via [`crate::token_count::estimate_content_tokens`].
+    pub tokens: usize,
+    pub lines: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_number: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_range: Option<(usize, usize)>,
+    #[serde(default)]
+    pub children: Vec<String>,
+    #[serde(default)]
+    pub deps: Vec<String>,
+}
+
+/// Canonical edge record in `codegraph.json` (schema v2).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CodeGraphExportEdge {
+    pub source: String,
+    pub target: String,
+    pub kind: String,
+    pub weight: u32,
+}
+
+/// Canonical `codegraph.json` document (schema v2) with explicit completeness
+/// and truncation honesty flags (`AGENTS.md` Rules 3 & 4).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CodeGraphJsonExport {
+    pub schema_version: u32,
+    pub root: String,
+    pub name: String,
+    pub incomplete: bool,
+    pub truncated: bool,
+    pub omitted_nodes: usize,
+    pub cycles_partial: bool,
+    pub cycle_count: usize,
+    pub cycles_display: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus: Option<String>,
+    pub focus_matched: bool,
+    pub scan_omissions: GraphScanOmissions,
+    pub summary: CodeGraphSummaryStats,
+    pub nodes: Vec<CodeGraphExportNode>,
+    pub edges: Vec<CodeGraphExportEdge>,
+}
+
+fn measure_item_span_lines_and_tokens(
+    lines: &[&str],
+    one_based_start: usize,
+) -> ((usize, usize), usize) {
+    if lines.is_empty() || one_based_start == 0 || one_based_start > lines.len() {
+        return ((one_based_start, one_based_start), 0);
+    }
+    let start_idx = one_based_start - 1;
+    let mut brace_depth: isize = 0;
+    let mut saw_open_brace = false;
+    let mut end_idx = start_idx;
+    let max_scan = lines.len().min(start_idx.saturating_add(2000));
+
+    for (idx, line) in lines.iter().enumerate().take(max_scan).skip(start_idx) {
+        end_idx = idx;
+        let code_part = line.split("//").next().unwrap_or(line);
+        for ch in code_part.chars() {
+            match ch {
+                '{' => {
+                    saw_open_brace = true;
+                    brace_depth += 1;
+                }
+                '}' => {
+                    brace_depth -= 1;
+                }
+                ';' if !saw_open_brace => {
+                    let span = lines[start_idx..=end_idx].join("\n");
+                    let tokens = crate::token_count::estimate_content_tokens(&span);
+                    return ((start_idx + 1, end_idx + 1), tokens);
+                }
+                _ => {}
+            }
+        }
+        if saw_open_brace && brace_depth <= 0 {
+            break;
+        }
+    }
+
+    let span = lines[start_idx..=end_idx].join("\n");
+    let tokens = crate::token_count::estimate_content_tokens(&span);
+    ((start_idx + 1, end_idx + 1), tokens)
+}
+
+/// Export a CLI [`crate::analysis::code_graph::CodeGraph`] + [`crate::analysis::workspace_graph::WorkspaceGraphSummary`]
+/// into the canonical `codegraph.json` v2 schema with measured token counts and honesty flags.
+pub fn export_workspace_codegraph_json(
+    root: &Path,
+    graph: &crate::analysis::code_graph::CodeGraph,
+    summary: &crate::analysis::workspace_graph::WorkspaceGraphSummary,
+    focus: Option<&str>,
+) -> Result<CodeGraphJsonExport> {
+    use crate::analysis::code_graph::{EdgeType as CgEdgeType, NodeType as CgNodeType};
+
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root_display = path_string(root);
+    let scan_omissions = repository_source_inventory_with_omissions(&canonical_root)
+        .map(|inv| inv.omissions)
+        .unwrap_or_default();
+
+    let mut file_cache: HashMap<String, Option<String>> = HashMap::new();
+    let normalize_rel_path = |raw: &str| -> String {
+        let p = Path::new(raw);
+        if let Ok(stripped) = p.strip_prefix(&canonical_root) {
+            return path_string(stripped);
+        }
+        if let Ok(stripped) = p.strip_prefix(root) {
+            return path_string(stripped);
+        }
+        path_string(p)
+    };
+
+    let mut children_map: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut deps_map: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut edges: Vec<CodeGraphExportEdge> = Vec::with_capacity(graph.edges.len());
+
+    for edge in &graph.edges {
+        let kind = match edge.edge_type {
+            CgEdgeType::Contains => {
+                children_map
+                    .entry(edge.source.clone())
+                    .or_default()
+                    .insert(edge.target.clone());
+                "contains"
+            }
+            CgEdgeType::Imports => {
+                deps_map
+                    .entry(edge.source.clone())
+                    .or_default()
+                    .insert(edge.target.clone());
+                "imports"
+            }
+            CgEdgeType::Calls => {
+                deps_map
+                    .entry(edge.source.clone())
+                    .or_default()
+                    .insert(edge.target.clone());
+                "calls"
+            }
+            CgEdgeType::Implements => {
+                deps_map
+                    .entry(edge.source.clone())
+                    .or_default()
+                    .insert(edge.target.clone());
+                "implements"
+            }
+            CgEdgeType::Extends => {
+                deps_map
+                    .entry(edge.source.clone())
+                    .or_default()
+                    .insert(edge.target.clone());
+                "extends"
+            }
+            CgEdgeType::TypeDependency | CgEdgeType::Uses | CgEdgeType::References => {
+                deps_map
+                    .entry(edge.source.clone())
+                    .or_default()
+                    .insert(edge.target.clone());
+                "depends"
+            }
+        };
+        let weight = if edge.weight.is_finite() && edge.weight >= 1.0 {
+            edge.weight.round() as u32
+        } else {
+            1
+        };
+        edges.push(CodeGraphExportEdge {
+            source: edge.source.clone(),
+            target: edge.target.clone(),
+            kind: kind.to_string(),
+            weight,
+        });
+    }
+    edges.sort_by(|a, b| (&a.source, &a.target, &a.kind).cmp(&(&b.source, &b.target, &b.kind)));
+
+    let mut sorted_nodes: Vec<_> = graph.nodes.values().collect();
+    sorted_nodes.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let mut export_nodes = Vec::with_capacity(sorted_nodes.len());
+    let mut total_file_tokens = 0usize;
+
+    for node in sorted_nodes {
+        let rel_path = node.file_path.as_deref().map(&normalize_rel_path);
+        let content_opt: Option<&str> = if let Some(ref raw_fp) = node.file_path {
+            if !file_cache.contains_key(raw_fp) {
+                let candidate = {
+                    let p = Path::new(raw_fp);
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        canonical_root.join(p)
+                    }
+                };
+                let loaded = std::fs::symlink_metadata(&candidate)
+                    .ok()
+                    .filter(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+                    .and_then(|_| std::fs::read_to_string(&candidate).ok());
+                file_cache.insert(raw_fp.clone(), loaded);
+            }
+            file_cache.get(raw_fp).and_then(|v| v.as_deref())
+        } else {
+            None
+        };
+
+        let line_num = node.line_number.map(|n| n as usize);
+        let (tokens, lines_count, line_range) = match (node.node_type, content_opt, line_num) {
+            (CgNodeType::File | CgNodeType::Module | CgNodeType::Package, Some(content), _) => {
+                let tok = crate::token_count::estimate_content_tokens(content);
+                let ln = content.lines().count();
+                if node.node_type == CgNodeType::File {
+                    total_file_tokens = total_file_tokens.saturating_add(tok);
+                }
+                (tok, ln, (ln > 0).then_some((1, ln)))
+            }
+            (_, Some(content), Some(start_line)) if start_line > 0 => {
+                let all_lines: Vec<&str> = content.lines().collect();
+                let (range, tok) = measure_item_span_lines_and_tokens(&all_lines, start_line);
+                let span_lines = range.1.saturating_sub(range.0).saturating_add(1);
+                (tok, span_lines, Some(range))
+            }
+            (_, _, Some(start_line)) if start_line > 0 => {
+                let tok = crate::token_count::estimate_content_tokens(&node.qualified_name);
+                (tok, 1, Some((start_line, start_line)))
+            }
+            _ => (0, 0, None),
+        };
+
+        let children = children_map
+            .remove(&node.id)
+            .map(|s| s.into_iter().collect())
+            .unwrap_or_default();
+        let deps = deps_map
+            .remove(&node.id)
+            .map(|s| s.into_iter().collect())
+            .unwrap_or_default();
+
+        export_nodes.push(CodeGraphExportNode {
+            id: node.id.clone(),
+            label: node.label(),
+            name: node.name.clone(),
+            kind: node.node_type.as_str().to_string(),
+            tokens,
+            lines: lines_count,
+            path: rel_path.clone(),
+            file: rel_path,
+            line_number: line_num,
+            line_range,
+            children,
+            deps,
+        });
+    }
+
+    if total_file_tokens == 0 {
+        total_file_tokens = export_nodes.iter().map(|n| n.tokens).sum();
+    }
+
+    let clean_focus = focus
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let is_truncated = summary.truncated || summary.omitted_nodes > 0;
+    let focus_unmatched = clean_focus.is_some() && !summary.focus_matched;
+    let incomplete =
+        is_truncated || summary.cycles_partial || scan_omissions.has_omissions() || focus_unmatched;
+    let cycles_display = if summary.cycles_partial {
+        format!(">={} (partial, cycle cap reached)", summary.cycle_count)
+    } else if is_truncated {
+        format!(">={} (partial, graph truncated)", summary.cycle_count)
+    } else {
+        summary.cycle_count.to_string()
+    };
+
+    Ok(CodeGraphJsonExport {
+        schema_version: CODEGRAPH_SCHEMA_VERSION,
+        root: root_display,
+        name: graph.name.clone(),
+        incomplete,
+        truncated: is_truncated,
+        omitted_nodes: summary.omitted_nodes,
+        cycles_partial: summary.cycles_partial,
+        cycle_count: summary.cycle_count,
+        cycles_display,
+        focus: clean_focus,
+        focus_matched: summary.focus_matched,
+        scan_omissions,
+        summary: CodeGraphSummaryStats {
+            node_count: export_nodes.len(),
+            edge_count: edges.len(),
+            file_count: summary.file_count,
+            function_count: summary.function_count,
+            type_count: summary.type_count,
+            import_edges: summary.import_edges,
+            dependency_edges: summary.dependency_edges,
+            contains_edges: summary.contains_edges,
+            total_tokens: total_file_tokens,
+        },
+        nodes: export_nodes,
+        edges,
+    })
+}
+
+impl Graph {
+    /// Export the canonical evolve [`Graph`] to the documented `codegraph.json` v2 schema.
+    pub fn to_codegraph_export(&self, project_root: &Path) -> CodeGraphJsonExport {
+        let scan_omissions = graph_scan_omissions(self);
+        let mut children_map: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let mut deps_map: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let mut edges = Vec::with_capacity(self.edges.len());
+        let mut contains_edges = 0usize;
+        let mut dependency_edges = 0usize;
+
+        for edge in &self.edges {
+            if edge.to == SCAN_OMISSIONS_STRUCTURE_ID || edge.from == SCAN_OMISSIONS_STRUCTURE_ID {
+                continue;
+            }
+            let kind = match edge.edge_type {
+                EdgeType::Contains => {
+                    contains_edges += 1;
+                    children_map
+                        .entry(edge.from.clone())
+                        .or_default()
+                        .insert(edge.to.clone());
+                    "contains"
+                }
+                EdgeType::DependsOn => {
+                    dependency_edges += 1;
+                    deps_map
+                        .entry(edge.from.clone())
+                        .or_default()
+                        .insert(edge.to.clone());
+                    "depends"
+                }
+                EdgeType::Influences => "influences",
+                EdgeType::Feedback => "feedback",
+                EdgeType::ContextIncluded => "context_included",
+                EdgeType::DuplicateOf => "duplicate_of",
+                EdgeType::SimilarTo => "similar_to",
+            };
+            edges.push(CodeGraphExportEdge {
+                source: edge.from.clone(),
+                target: edge.to.clone(),
+                kind: kind.to_string(),
+                weight: 1,
+            });
+        }
+        edges.sort_by(|a, b| (&a.source, &a.target, &a.kind).cmp(&(&b.source, &b.target, &b.kind)));
+
+        let mut nodes = Vec::new();
+        let mut file_count = 0usize;
+        let mut function_count = 0usize;
+        let mut type_count = 0usize;
+        let mut total_tokens = 0usize;
+
+        for node in &self.nodes {
+            if node.id == SCAN_OMISSIONS_STRUCTURE_ID {
+                continue;
+            }
+            let kind = match node.layer {
+                super::NodeLayer::Code => {
+                    file_count += 1;
+                    total_tokens = total_tokens.saturating_add(node.tokens);
+                    "file".to_string()
+                }
+                super::NodeLayer::Test => {
+                    file_count += 1;
+                    total_tokens = total_tokens.saturating_add(node.tokens);
+                    "test".to_string()
+                }
+                super::NodeLayer::Auxiliary => {
+                    file_count += 1;
+                    total_tokens = total_tokens.saturating_add(node.tokens);
+                    "file".to_string()
+                }
+                super::NodeLayer::Symbol => {
+                    let sym = node.symbol_kind.as_deref().unwrap_or("symbol");
+                    let mapped = match sym {
+                        "fn" | "function" => {
+                            function_count += 1;
+                            "function"
+                        }
+                        "struct" => {
+                            type_count += 1;
+                            "struct"
+                        }
+                        "enum" => {
+                            type_count += 1;
+                            "enum"
+                        }
+                        "trait" => {
+                            type_count += 1;
+                            "trait"
+                        }
+                        "type" => {
+                            type_count += 1;
+                            "type"
+                        }
+                        "const" | "static" => "const",
+                        "macro" => "macro",
+                        other => other,
+                    };
+                    mapped.to_string()
+                }
+                super::NodeLayer::Structure => "module".to_string(),
+                super::NodeLayer::Concept => "concept".to_string(),
+                super::NodeLayer::Preset => "preset".to_string(),
+            };
+            let short_name = node.id.rsplit("::").next().unwrap_or(&node.id).to_string();
+            let line_range = node
+                .line_range
+                .or_else(|| (node.lines > 0 && node.path.is_some()).then_some((1, node.lines)));
+            let line_number = line_range.map(|(s, _)| s);
+            let children = children_map
+                .remove(&node.id)
+                .map(|s| s.into_iter().collect())
+                .unwrap_or_default();
+            let deps = deps_map
+                .remove(&node.id)
+                .map(|s| s.into_iter().collect())
+                .unwrap_or_default();
+
+            nodes.push(CodeGraphExportNode {
+                id: node.id.clone(),
+                label: node.id.clone(),
+                name: short_name,
+                kind,
+                tokens: node.tokens,
+                lines: node.lines,
+                path: node.path.clone(),
+                file: node.path.clone(),
+                line_number,
+                line_range,
+                children,
+                deps,
+            });
+        }
+        nodes.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let name = project_root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("workspace")
+            .to_string();
+        let incomplete = scan_omissions.has_omissions();
+
+        CodeGraphJsonExport {
+            schema_version: CODEGRAPH_SCHEMA_VERSION,
+            root: path_string(project_root),
+            name,
+            incomplete,
+            truncated: false,
+            omitted_nodes: 0,
+            cycles_partial: false,
+            cycle_count: 0,
+            cycles_display: "0".to_string(),
+            focus: None,
+            focus_matched: true,
+            scan_omissions,
+            summary: CodeGraphSummaryStats {
+                node_count: nodes.len(),
+                edge_count: edges.len(),
+                file_count,
+                function_count,
+                type_count,
+                import_edges: 0,
+                dependency_edges,
+                contains_edges,
+                total_tokens,
+            },
+            nodes,
+            edges,
+        }
+    }
+
+    /// Render the canonical `codegraph.json` v2 export as pretty-printed JSON.
+    pub fn to_codegraph_json_pretty(&self, project_root: &Path) -> Result<String> {
+        Ok(serde_json::to_string_pretty(
+            &self.to_codegraph_export(project_root),
+        )?)
+    }
+}
 
 /// Extract persisted [`GraphScanOmissions`] from a built or loaded [`Graph`].
 pub(crate) fn graph_scan_omissions(graph: &Graph) -> GraphScanOmissions {
@@ -521,6 +1051,32 @@ fn classify_root_access(project_root: &Path) -> (bool, usize) {
     }
 }
 
+fn is_exempt_active_root_gitdir(
+    depth: usize,
+    has_git_visibility: bool,
+    file_type: std::fs::FileType,
+    dir_name: &std::ffi::OsStr,
+) -> bool {
+    depth == 1
+        && has_git_visibility
+        && file_type.is_dir()
+        && dir_name == std::ffi::OsStr::new(".git")
+}
+
+/// Return whether a directory or entry name begins with `'.'` (including
+/// non-UTF-8 byte sequences on Unix).
+pub(crate) fn is_dot_directory_name(name: &std::ffi::OsStr) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        name.as_bytes().starts_with(b".")
+    }
+    #[cfg(not(unix))]
+    {
+        name.to_string_lossy().starts_with('.')
+    }
+}
+
 pub(crate) fn repository_source_inventory_with_omissions(
     project_root: &Path,
 ) -> Result<RepositorySourceInventory> {
@@ -547,17 +1103,69 @@ pub(crate) fn repository_source_inventory_with_omissions(
         GitVisibleRepository::for_root(project_root);
     omissions.git_probe_failed = git_probe_failed;
     omissions.gitignore_bypassed_for_ignored_root = ignored_root_bypassed;
+    let pruned_private = std::cell::RefCell::new(BTreeSet::new());
+    let omitted_nested = std::cell::RefCell::new(
+        visibility
+            .as_ref()
+            .map(|v| v.omitted_nested_roots.clone())
+            .unwrap_or_default(),
+    );
     let mut paths = Vec::new();
     let mut walk_non_utf8 = 0usize;
     let walker = walkdir::WalkDir::new(project_root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
-            !entry.file_type().is_dir()
-                || (retain_repository_entry(entry)
-                    && visibility
-                        .as_ref()
-                        .is_none_or(|visible| visible.retains(entry, project_root)))
+            if !entry.file_type().is_dir() {
+                return true;
+            }
+            if entry.depth() > 0
+                && (crate::safety::source_context::is_private_discovery_dir_name(entry.file_name())
+                    || is_dot_directory_name(entry.file_name()))
+            {
+                let is_active_root_gitdir = is_exempt_active_root_gitdir(
+                    entry.depth(),
+                    visibility.is_some(),
+                    entry.file_type(),
+                    entry.file_name(),
+                );
+                if !is_active_root_gitdir {
+                    if let Ok(rel) = entry.path().strip_prefix(project_root) {
+                        match crate::analysis::repo_inventory::strict_slash_path(rel) {
+                            Ok(slashed) => {
+                                pruned_private.borrow_mut().insert(slashed);
+                            }
+                            Err(escaped) => {
+                                pruned_private.borrow_mut().insert(escaped);
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+            if !retain_repository_entry(entry) {
+                return false;
+            }
+            if entry.depth() > 0 {
+                let rel_res = entry
+                    .path()
+                    .strip_prefix(project_root)
+                    .ok()
+                    .map(crate::analysis::repo_inventory::strict_slash_path);
+                let listed_nested = match (&visibility, &rel_res) {
+                    (Some(visible), Some(Ok(rel))) => visible.omitted_nested_roots.contains(rel),
+                    _ => false,
+                };
+                if listed_nested || std::fs::symlink_metadata(entry.path().join(".git")).is_ok() {
+                    let key = match rel_res {
+                        Some(Ok(rel)) | Some(Err(rel)) => rel,
+                        None => entry.path().display().to_string(),
+                    };
+                    omitted_nested.borrow_mut().insert(key);
+                    return false;
+                }
+            }
+            true
         });
     for entry in walker {
         let Ok(entry) = entry else {
@@ -565,6 +1173,11 @@ pub(crate) fn repository_source_inventory_with_omissions(
             continue;
         };
         if entry.depth() == 0 || entry.file_type().is_dir() {
+            continue;
+        }
+        if entry.file_type().is_symlink() {
+            omissions.unsafe_or_hardlink_skipped =
+                omissions.unsafe_or_hardlink_skipped.saturating_add(1);
             continue;
         }
         let relative = entry.path().strip_prefix(project_root)?;
@@ -575,32 +1188,28 @@ pub(crate) fn repository_source_inventory_with_omissions(
             }
             continue;
         };
-        if let Some(ref visible) = visibility {
-            if !visible.files.contains(&rel_slash) {
-                continue;
-            }
-        }
-        if entry.file_type().is_symlink() {
-            let is_dir_or_dangling = std::fs::metadata(entry.path())
-                .map(|m| m.is_dir())
-                .unwrap_or(true);
-            if !is_excluded_repository_directory(entry.file_name())
-                && (repository_relative_path_supported(relative)
-                    || entry.path().extension().is_none()
-                    || is_dir_or_dangling
-                    || entry.file_name() == "Cargo.toml")
-            {
-                omissions.unsafe_or_hardlink_skipped =
-                    omissions.unsafe_or_hardlink_skipped.saturating_add(1);
-            }
-            continue;
-        }
-        if !repository_relative_path_supported(relative) {
-            continue;
-        }
         if !entry.file_type().is_file() {
             omissions.unsafe_or_hardlink_skipped =
                 omissions.unsafe_or_hardlink_skipped.saturating_add(1);
+            continue;
+        }
+        if let Some(ref visible) = visibility {
+            if !visible.files.contains(&rel_slash) {
+                if let Some(nested_root) = visible.is_under_omitted_nested_root(&rel_slash) {
+                    omitted_nested.borrow_mut().insert(nested_root.to_string());
+                } else if !crate::safety::source_context::broad_discovery_file_is_safe(entry.path())
+                {
+                    omissions.unsafe_or_hardlink_skipped =
+                        omissions.unsafe_or_hardlink_skipped.saturating_add(1);
+                }
+                continue;
+            }
+        }
+        if !repository_relative_path_supported(relative) {
+            if !crate::safety::source_context::broad_discovery_file_is_safe(entry.path()) {
+                omissions.unsafe_or_hardlink_skipped =
+                    omissions.unsafe_or_hardlink_skipped.saturating_add(1);
+            }
             continue;
         }
         match check_broad_discovery_utf8_source(entry.path()) {
@@ -623,6 +1232,19 @@ pub(crate) fn repository_source_inventory_with_omissions(
                 .invalid_utf8_files
                 .saturating_add(visible.invalid_utf8_paths);
         }
+    }
+    let pruned_private_count = pruned_private.into_inner().len();
+    if pruned_private_count > 0 {
+        omissions.pruned_private_dirs = omissions
+            .pruned_private_dirs
+            .saturating_add(pruned_private_count);
+    }
+    let nested_omitted = omitted_nested.into_inner().len();
+    if nested_omitted > 0 {
+        omissions.nested_git_repositories_omitted = omissions
+            .nested_git_repositories_omitted
+            .saturating_add(nested_omitted);
+        omissions.walk_errors = omissions.walk_errors.saturating_add(nested_omitted);
     }
     paths.sort();
 
@@ -696,6 +1318,9 @@ fn repository_file_walk_impl(
             walk_errors: root_walk_errors,
             skipped_symlinks: 0,
             symlink_paths: Vec::new(),
+            unsafe_private_paths: Vec::new(),
+            pruned_private_dirs: Vec::new(),
+            omitted_nested_git_roots: Vec::new(),
             private_root_refused,
             git_probe_failed: false,
             gitignore_bypassed_for_ignored_root: false,
@@ -704,28 +1329,76 @@ fn repository_file_walk_impl(
     }
     let (visibility, git_probe_failed, gitignore_bypassed_for_ignored_root) =
         GitVisibleRepository::for_root(project_root);
+    let pruned_private = std::cell::RefCell::new(BTreeSet::new());
+    let omitted_nested = std::cell::RefCell::new(
+        visibility
+            .as_ref()
+            .map(|v| v.omitted_nested_roots.clone())
+            .unwrap_or_default(),
+    );
     let mut paths = Vec::new();
     let mut walk_errors = 0usize;
     let mut skipped_symlinks = 0usize;
     let mut symlink_paths = Vec::new();
+    let mut unsafe_private_paths = Vec::new();
     let mut non_utf8_seen = visibility
         .as_ref()
         .is_some_and(|visible| visible.invalid_utf8_paths > 0);
+    let mut unsafe_ignored_seen = false;
     let walker = walkdir::WalkDir::new(project_root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
-            (keep_rejected_file_candidates
-                && (entry.file_type().is_file() || entry.file_type().is_symlink())
-                || retain_repository_entry(entry))
-                && visibility.as_ref().is_none_or(|visible| {
-                    (keep_rejected_file_candidates
-                        && (entry.file_type().is_file() || entry.file_type().is_symlink())
-                        && entry.path().strip_prefix(project_root).is_ok_and(|rel| {
-                            crate::analysis::repo_inventory::strict_slash_path(rel).is_err()
-                        }))
-                        || visible.retains(entry, project_root)
-                })
+            if entry.depth() > 0 && entry.file_type().is_dir() {
+                if crate::safety::source_context::is_private_discovery_dir_name(entry.file_name())
+                    || is_dot_directory_name(entry.file_name())
+                {
+                    let is_active_root_gitdir = is_exempt_active_root_gitdir(
+                        entry.depth(),
+                        visibility.is_some(),
+                        entry.file_type(),
+                        entry.file_name(),
+                    );
+                    if !is_active_root_gitdir {
+                        if let Ok(rel) = entry.path().strip_prefix(project_root) {
+                            match crate::analysis::repo_inventory::strict_slash_path(rel) {
+                                Ok(slashed) => {
+                                    pruned_private.borrow_mut().insert(slashed);
+                                }
+                                Err(escaped) => {
+                                    pruned_private.borrow_mut().insert(escaped);
+                                }
+                            }
+                        }
+                    }
+                    return false;
+                }
+                if !retain_repository_entry(entry) {
+                    return false;
+                }
+                let rel_res = entry
+                    .path()
+                    .strip_prefix(project_root)
+                    .ok()
+                    .map(crate::analysis::repo_inventory::strict_slash_path);
+                let listed_nested = match (&visibility, &rel_res) {
+                    (Some(visible), Some(Ok(rel))) => visible.omitted_nested_roots.contains(rel),
+                    _ => false,
+                };
+                if listed_nested || std::fs::symlink_metadata(entry.path().join(".git")).is_ok() {
+                    let key = match rel_res {
+                        Some(Ok(rel)) | Some(Err(rel)) => rel,
+                        None => entry.path().display().to_string(),
+                    };
+                    omitted_nested.borrow_mut().insert(key);
+                    return false;
+                }
+                return true;
+            }
+            if entry.depth() > 0 && !entry.file_type().is_dir() {
+                return true;
+            }
+            retain_repository_entry(entry)
         });
     for entry in walker {
         let Ok(entry) = entry else {
@@ -735,44 +1408,82 @@ fn repository_file_walk_impl(
         if entry.depth() == 0 || entry.file_type().is_dir() {
             continue;
         }
-        if entry
+        let rel_slash_res = entry
             .path()
             .strip_prefix(project_root)
-            .is_ok_and(|rel| crate::analysis::repo_inventory::strict_slash_path(rel).is_err())
+            .ok()
+            .map(crate::analysis::repo_inventory::strict_slash_path);
+        if matches!(rel_slash_res, Some(Err(_)))
             && !crate::safety::source_context::path_contains_private_discovery_state(entry.path())
         {
             non_utf8_seen = true;
         }
         let file_name = entry.file_name().to_str().unwrap_or_default();
         if entry.file_type().is_symlink() || !entry.file_type().is_file() {
-            if !is_excluded_repository_directory(entry.file_name())
-                && !is_private_repository_file(entry.path(), file_name)
-                && !crate::safety::source_context::path_contains_private_discovery_state(
-                    entry.path(),
-                )
-            {
+            let is_non_dot_excluded_build = is_excluded_repository_directory(entry.file_name())
+                && !is_dot_directory_name(entry.file_name());
+            if !is_non_dot_excluded_build {
                 skipped_symlinks = skipped_symlinks.saturating_add(1);
                 symlink_paths.push(entry.into_path());
             }
             continue;
         }
-        if is_private_repository_file(entry.path(), file_name) {
+        let is_unsafe_file =
+            !crate::safety::source_context::broad_discovery_file_is_safe(entry.path());
+        if is_unsafe_file {
+            unsafe_ignored_seen = true;
+        }
+        if is_private_repository_file(entry.path(), file_name)
+            || crate::safety::source_context::is_private_discovery_dir_name(entry.file_name())
+        {
+            if is_unsafe_file && keep_rejected_file_candidates {
+                unsafe_private_paths.push(entry.into_path());
+            }
+            continue;
+        }
+        if let Some(ref visible) = visibility {
+            let is_git_visible = match &rel_slash_res {
+                Some(Ok(slashed)) => visible.files.contains(slashed),
+                Some(Err(_)) => keep_rejected_file_candidates,
+                None => false,
+            };
+            if !is_git_visible {
+                if let Some(Ok(ref slashed)) = rel_slash_res {
+                    if let Some(nested_root) = visible.is_under_omitted_nested_root(slashed) {
+                        omitted_nested.borrow_mut().insert(nested_root.to_string());
+                    }
+                }
+                if !(keep_rejected_file_candidates && is_unsafe_file) {
+                    continue;
+                }
+            }
+        }
+        if !keep_rejected_file_candidates && is_unsafe_file {
             continue;
         }
         paths.push(entry.into_path());
     }
     paths.sort();
     symlink_paths.sort();
+    unsafe_private_paths.sort();
+    let pruned_private_dirs: Vec<String> = pruned_private.into_inner().into_iter().collect();
+    let omitted_nested_git_roots: Vec<String> = omitted_nested.into_inner().into_iter().collect();
     let truncated = walk_errors > 0
         || skipped_symlinks > 0
+        || !pruned_private_dirs.is_empty()
+        || !omitted_nested_git_roots.is_empty()
         || git_probe_failed
         || gitignore_bypassed_for_ignored_root
-        || non_utf8_seen;
+        || non_utf8_seen
+        || unsafe_ignored_seen;
     Ok(RepositoryCensusWalk {
         paths,
         walk_errors,
         skipped_symlinks,
         symlink_paths,
+        unsafe_private_paths,
+        pruned_private_dirs,
+        omitted_nested_git_roots,
         private_root_refused: false,
         git_probe_failed,
         gitignore_bypassed_for_ignored_root,
@@ -855,7 +1566,9 @@ pub(crate) fn repository_relative_path_supported(path: &Path) -> bool {
         || components
             .iter()
             .take(components.len().saturating_sub(1))
-            .any(|component| is_excluded_repository_directory(component))
+            .any(|component| {
+                is_excluded_repository_directory(component) || is_dot_directory_name(component)
+            })
     {
         return false;
     }
@@ -885,6 +1598,7 @@ pub(crate) fn retain_repository_entry(entry: &walkdir::DirEntry) -> bool {
     }
     !entry.file_type().is_dir()
         || (!is_excluded_repository_directory(entry.file_name())
+            && !is_dot_directory_name(entry.file_name())
             && !entry.path().join("pyvenv.cfg").is_file())
 }
 
@@ -902,15 +1616,62 @@ pub(crate) fn read_broad_discovery_utf8(path: &Path) -> std::io::Result<String> 
     Ok(buf)
 }
 
-/// Files and ancestor directories that Git considers visible (tracked or
-/// untracked-and-not-ignored). Keeping the ancestor set lets WalkDir reject an
-/// ignored tree before descent instead of walking it and filtering its files
-/// afterward. Outside a Git work tree callers fall back to the normal
-/// repository exclusion policy.
+/// Files that Git considers visible (tracked or untracked-and-not-ignored),
+/// alongside any omitted nested repositories/gitlinks. Outside a Git work tree
+/// callers fall back to the normal repository exclusion policy.
 struct GitVisibleRepository {
     files: HashSet<String>,
-    directories: HashSet<String>,
     invalid_utf8_paths: usize,
+    omitted_nested_roots: BTreeSet<String>,
+}
+
+fn extract_check_ignore_pattern(rule_meta: &str) -> Option<&str> {
+    let bytes = rule_meta.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':' {
+            let rest = &rule_meta[idx + 1..];
+            let digit_len = rest.bytes().take_while(|c| c.is_ascii_digit()).count();
+            if digit_len > 0 && rest.as_bytes().get(digit_len) == Some(&b':') {
+                return Some(&rest[digit_len + 1..]);
+            }
+        }
+    }
+    None
+}
+
+fn is_blanket_wildcard_gitignore_pattern(pattern: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() || trimmed.starts_with('!') {
+        return true;
+    }
+    let core = trimmed.trim_matches('/');
+    core.is_empty() || core.chars().all(|ch| matches!(ch, '*' | '?' | '/'))
+}
+
+fn resolve_enclosing_git_worktree_root(canon_root: &Path) -> Option<PathBuf> {
+    use crate::safety::git_exec::{GitScope, SanitizedGitExt};
+
+    if let Some(ancestor) = canon_root
+        .ancestors()
+        .skip(1)
+        .find(|ancestor| std::fs::symlink_metadata(ancestor.join(".git")).is_ok())
+    {
+        return Some(ancestor.to_path_buf());
+    }
+    let output = std::process::Command::new("git")
+        .sanitized_git(canon_root, GitScope::Internal)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(canon_root)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let toplevel = String::from_utf8(output.stdout).ok()?;
+    let canon_top = Path::new(toplevel.trim()).canonicalize().ok()?;
+    (canon_top != canon_root && canon_root.starts_with(&canon_top)).then_some(canon_top)
 }
 
 fn root_is_explicit_gitignored_subdir(root: &Path) -> bool {
@@ -919,46 +1680,116 @@ fn root_is_explicit_gitignored_subdir(root: &Path) -> bool {
     if std::fs::symlink_metadata(root.join(".git")).is_ok() {
         return false;
     }
-    if let Some(worktree_root) = root
-        .ancestors()
-        .skip(1)
-        .find(|ancestor| std::fs::symlink_metadata(ancestor.join(".git")).is_ok())
-    {
-        match crate::analysis::repo_inventory::probe_git_visible_files(worktree_root) {
-            crate::analysis::repo_inventory::GitVisibleProbe::Visible {
-                files,
-                invalid_utf8_paths,
-            } if files.is_empty() && invalid_utf8_paths.is_empty() => {
-                return false;
-            }
-            crate::analysis::repo_inventory::GitVisibleProbe::GitCommandFailed(_) => {
-                return false;
-            }
-            _ => {}
-        }
+    let Ok(canon_root) = root.canonicalize() else {
+        return false;
+    };
+    if std::fs::symlink_metadata(canon_root.join(".git")).is_ok() {
+        return false;
     }
-    std::process::Command::new("git")
-        .sanitized_git(root, GitScope::Internal)
+    let Some(worktree_root) = resolve_enclosing_git_worktree_root(&canon_root) else {
+        return false;
+    };
+    match crate::analysis::repo_inventory::probe_git_visible_files_detailed(&worktree_root) {
+        crate::analysis::repo_inventory::GitVisibleDetailedProbe::Visible {
+            files,
+            invalid_utf8_paths,
+            omitted_nested_roots,
+        } if files.is_empty()
+            && invalid_utf8_paths.is_empty()
+            && omitted_nested_roots.is_empty() =>
+        {
+            return false;
+        }
+        crate::analysis::repo_inventory::GitVisibleDetailedProbe::NotAGitRepository
+        | crate::analysis::repo_inventory::GitVisibleDetailedProbe::GitCommandFailed(_) => {
+            return false;
+        }
+        crate::analysis::repo_inventory::GitVisibleDetailedProbe::Visible { .. } => {}
+    }
+
+    let Ok(rel) = canon_root.strip_prefix(&worktree_root) else {
+        return false;
+    };
+    let Ok(rel_slash) = crate::analysis::repo_inventory::strict_slash_path(rel) else {
+        return false;
+    };
+    if rel_slash.is_empty() {
+        return false;
+    }
+    let target_arg = format!("{rel_slash}/");
+    let probe_alpha_dir = "selfware_gitignore_probe_9f3a7c1e_dir/";
+    let probe_under_dir = "__selfware_gitignore_probe_9f3a7c1e_dir__/";
+    let probe_root_file = "selfware_gitignore_probe_9f3a7c1e_file";
+    let parent_sibling_probe = rel_slash
+        .rsplit_once('/')
+        .map(|(parent, _)| format!("{parent}/selfware_gitignore_probe_9f3a7c1e_dir/"));
+
+    let mut cmd = std::process::Command::new("git");
+    cmd.sanitized_git(&worktree_root, GitScope::Internal)
         .env("LC_ALL", "C")
         .env("LANG", "C")
-        .args(["check-ignore", "--no-index", "-q", "."])
-        .current_dir(root)
-        .status()
-        .is_ok_and(|s| s.success())
+        .args([
+            "-c",
+            "core.quotepath=off",
+            "check-ignore",
+            "-v",
+            "--no-index",
+            target_arg.as_str(),
+            probe_alpha_dir,
+            probe_under_dir,
+            probe_root_file,
+        ]);
+    if let Some(ref sib) = parent_sibling_probe {
+        cmd.arg(sib.as_str());
+    }
+    let Ok(output) = cmd.current_dir(&worktree_root).output() else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let Ok(stdout) = std::str::from_utf8(&output.stdout) else {
+        return false;
+    };
+
+    let mut matched_target_with_specific_rule = false;
+    for line in stdout.lines().filter(|line| !line.is_empty()) {
+        let Some((rule_meta, matched_path)) = line.split_once('\t') else {
+            return false;
+        };
+        if matched_path != target_arg {
+            return false;
+        }
+        let Some(pattern) = extract_check_ignore_pattern(rule_meta) else {
+            return false;
+        };
+        if is_blanket_wildcard_gitignore_pattern(pattern) {
+            return false;
+        }
+        matched_target_with_specific_rule = true;
+    }
+    matched_target_with_specific_rule
 }
 
 impl GitVisibleRepository {
     fn for_root(root: &Path) -> (Option<Self>, bool, bool) {
-        let (files, invalid_utf8_paths) =
-            match crate::analysis::repo_inventory::probe_git_visible_files(root) {
-                crate::analysis::repo_inventory::GitVisibleProbe::Visible {
+        let (files, invalid_utf8_paths, omitted_nested_roots) =
+            match crate::analysis::repo_inventory::probe_git_visible_files_detailed(root) {
+                crate::analysis::repo_inventory::GitVisibleDetailedProbe::Visible {
                     files,
                     invalid_utf8_paths,
-                } => (files, invalid_utf8_paths.len()),
-                crate::analysis::repo_inventory::GitVisibleProbe::NotAGitRepository => {
+                    omitted_nested_roots,
+                } => (
+                    files,
+                    invalid_utf8_paths.len(),
+                    omitted_nested_roots.into_iter().collect::<BTreeSet<_>>(),
+                ),
+                crate::analysis::repo_inventory::GitVisibleDetailedProbe::NotAGitRepository => {
                     return (None, false, false)
                 }
-                crate::analysis::repo_inventory::GitVisibleProbe::GitCommandFailed(reason) => {
+                crate::analysis::repo_inventory::GitVisibleDetailedProbe::GitCommandFailed(
+                    reason,
+                ) => {
                     tracing::warn!(
                         root = %root.display(),
                         reason = %reason,
@@ -967,50 +1798,34 @@ impl GitVisibleRepository {
                     return (None, true, false);
                 }
             };
-        if files.is_empty() && invalid_utf8_paths == 0 && root_is_explicit_gitignored_subdir(root) {
+        if files.is_empty()
+            && invalid_utf8_paths == 0
+            && omitted_nested_roots.is_empty()
+            && root_is_explicit_gitignored_subdir(root)
+        {
             return (None, false, true);
-        }
-        let mut directories = HashSet::new();
-        for file in &files {
-            let mut ancestor = String::new();
-            let components = file.split('/').collect::<Vec<_>>();
-            for component in components.iter().take(components.len().saturating_sub(1)) {
-                if component.is_empty() {
-                    continue;
-                }
-                if !ancestor.is_empty() {
-                    ancestor.push('/');
-                }
-                ancestor.push_str(component);
-                directories.insert(ancestor.clone());
-            }
         }
         (
             Some(Self {
                 files,
-                directories,
                 invalid_utf8_paths,
+                omitted_nested_roots,
             }),
             false,
             false,
         )
     }
 
-    fn retains(&self, entry: &walkdir::DirEntry, root: &Path) -> bool {
-        if entry.depth() == 0 {
-            return true;
-        }
-        let Ok(relative) = entry.path().strip_prefix(root) else {
-            return false;
-        };
-        let Ok(relative) = crate::analysis::repo_inventory::strict_slash_path(relative) else {
-            return false;
-        };
-        if entry.file_type().is_dir() {
-            self.directories.contains(&relative)
-        } else {
-            self.files.contains(&relative)
-        }
+    fn is_under_omitted_nested_root(&self, rel_slash: &str) -> Option<&str> {
+        self.omitted_nested_roots
+            .iter()
+            .find(|prefix| {
+                rel_slash == prefix.as_str()
+                    || rel_slash
+                        .strip_prefix(prefix.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .map(String::as_str)
     }
 }
 
@@ -2051,5 +2866,740 @@ mod tests {
         assert!(subdir_listing.files.is_empty(), "{subdir_listing:?}");
         assert!(!subdir_listing.truncated);
         assert!(!subdir_listing.omissions.gitignore_bypassed_for_ignored_root);
+    }
+
+    #[test]
+    fn wildcard_gitignored_repo_with_tracked_root_file_does_not_bypass_on_subdir_scan() {
+        let repo = tempfile::tempdir().unwrap();
+        let git_ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !git_ok {
+            return;
+        }
+        std::fs::write(repo.path().join(".gitignore"), "*\n").unwrap();
+        std::fs::write(repo.path().join("README.md"), "# Tracked root file\n").unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(
+            repo.path().join("src/ignored.rs"),
+            "pub fn wildcard_ignored_leak() {}\n",
+        )
+        .unwrap();
+
+        let add_ok = std::process::Command::new("git")
+            .args(["add", "-f", ".gitignore", "README.md"])
+            .current_dir(repo.path())
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(add_ok, "git add -f must succeed");
+
+        let subdir_root = repo.path().join("src");
+        let repo_inv = crate::analysis::repo_inventory::RepoInventory::scan(&subdir_root).unwrap();
+        assert!(repo_inv.files.is_empty(), "{repo_inv:?}");
+
+        let subdir_inv = super::repository_source_inventory_with_omissions(&subdir_root).unwrap();
+        assert!(
+            subdir_inv.files.is_empty(),
+            "wildcard `*` .gitignore with tracked root files must keep subdir scan empty: {subdir_inv:?}"
+        );
+        assert!(!subdir_inv.omissions.gitignore_bypassed_for_ignored_root);
+        assert!(!subdir_inv.omissions.has_omissions());
+
+        let subdir_census = super::repository_file_census_walk(&subdir_root).unwrap();
+        assert!(subdir_census.paths.is_empty(), "{subdir_census:?}");
+        assert!(!subdir_census.gitignore_bypassed_for_ignored_root);
+        assert!(!subdir_census.truncated);
+
+        std::fs::create_dir_all(subdir_root.join("src")).unwrap();
+        std::fs::write(
+            subdir_root.join("src/nested_ignored.rs"),
+            "pub fn nested_ignored() {}\n",
+        )
+        .unwrap();
+        let graph = super::GraphBuilder::new(subdir_root.join("src"))
+            .scan_src()
+            .unwrap();
+        assert!(
+            graph.nodes.iter().all(|n| n.path.is_none()),
+            "GraphBuilder on subdir must match RepoInventory::scan and omit ignored files: {:?}",
+            graph.nodes
+        );
+        assert!(!super::graph_scan_omissions(&graph).gitignore_bypassed_for_ignored_root);
+
+        let subdir_ide = crate::evolve::ide::IdeEngine::new(&subdir_root);
+        let subdir_listing = subdir_ide.list_files_with_omissions().unwrap();
+        assert!(subdir_listing.files.is_empty(), "{subdir_listing:?}");
+        assert!(!subdir_listing.truncated);
+        assert!(!subdir_listing.omissions.gitignore_bypassed_for_ignored_root);
+    }
+
+    #[tokio::test]
+    async fn pruned_child_private_dirs_mark_source_inventory_graph_tools_and_ide_truncated() {
+        use crate::tools::Tool;
+
+        // 1. Clean git repo (`src/lib.rs` + `.git/` + `target/`) has zero omissions.
+        let clean = tempfile::tempdir().unwrap();
+        let git_ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(clean.path())
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if git_ok {
+            std::fs::create_dir_all(clean.path().join("src")).unwrap();
+            std::fs::write(clean.path().join("src/lib.rs"), "pub fn clean_fn() {}\n").unwrap();
+            std::fs::create_dir_all(clean.path().join("target")).unwrap();
+            std::fs::write(clean.path().join("target/gen.rs"), "pub fn gen_fn() {}\n").unwrap();
+
+            let clean_inv =
+                super::repository_source_inventory_with_omissions(clean.path()).unwrap();
+            assert_eq!(clean_inv.omissions.pruned_private_dirs, 0);
+            assert!(!clean_inv.omissions.has_omissions(), "{clean_inv:?}");
+
+            let clean_ide = crate::evolve::ide::IdeEngine::for_project(clean.path());
+            let clean_listing = clean_ide.list_files_with_omissions().unwrap();
+            assert!(!clean_listing.truncated, "{clean_listing:?}");
+        }
+
+        // 2. Project with `src/lib.rs` + `.claude/notes.rs` records `pruned_private_dirs` across
+        // source inventory, persisted graph, IDE listing, and graph tool honesty envelope.
+        let proj = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(proj.path().join("src")).unwrap();
+        std::fs::write(proj.path().join("src/lib.rs"), "pub fn public_entry() {}\n").unwrap();
+        std::fs::create_dir_all(proj.path().join(".claude")).unwrap();
+        std::fs::write(proj.path().join(".claude/notes.rs"), "pub fn note() {}\n").unwrap();
+
+        let inv = super::repository_source_inventory_with_omissions(proj.path()).unwrap();
+        assert_eq!(inv.files.len(), 1);
+        assert_eq!(inv.omissions.pruned_private_dirs, 1);
+        assert!(inv.omissions.has_omissions(), "{inv:?}");
+
+        let ide = crate::evolve::ide::IdeEngine::for_project(proj.path());
+        let listing = ide.list_files_with_omissions().unwrap();
+        assert!(listing.truncated, "{listing:?}");
+        assert_eq!(listing.omissions.pruned_private_dirs, 1);
+        assert!(listing.files.iter().all(|f| !f.path.contains(".claude")));
+
+        let graph = super::GraphBuilder::new(proj.path().join("src"))
+            .scan_src()
+            .unwrap();
+        let persisted = super::graph_scan_omissions(&graph);
+        assert_eq!(persisted.pruned_private_dirs, 1);
+        assert!(persisted.has_omissions());
+
+        crate::evolve::OntologyStore::new(proj.path().join(".selfware/evolve-graph.yaml"))
+            .save(&graph)
+            .unwrap();
+        let summary = crate::tools::graph::GraphSummaryTool::new(proj.path().to_path_buf())
+            .execute(serde_json::json!({"budget": 10000}))
+            .await
+            .unwrap();
+        assert_eq!(summary["truncated"], true, "{summary}");
+        assert_eq!(summary["dropped"]["pruned_private_dirs"], 1, "{summary}");
+    }
+
+    #[test]
+    fn depth_one_case_variant_dot_git_is_recorded_in_pruned_private_while_exact_git_is_exempt() {
+        use std::ffi::OsStr;
+
+        let outer = tempfile::tempdir().unwrap();
+        let dir_ft = std::fs::symlink_metadata(outer.path()).unwrap().file_type();
+        let probe_file_dir = tempfile::tempdir().unwrap();
+        let probe_file = probe_file_dir.path().join("probe");
+        std::fs::write(&probe_file, "x\n").unwrap();
+        let file_ft = std::fs::symlink_metadata(&probe_file).unwrap().file_type();
+
+        // 1. Direct predicate coverage across all platforms and filesystem case modes.
+        assert!(super::is_exempt_active_root_gitdir(
+            1,
+            true,
+            dir_ft,
+            OsStr::new(".git")
+        ));
+        assert!(!super::is_exempt_active_root_gitdir(
+            1,
+            true,
+            file_ft,
+            OsStr::new(".git")
+        ));
+        assert!(!super::is_exempt_active_root_gitdir(
+            1,
+            true,
+            dir_ft,
+            OsStr::new(".GIT")
+        ));
+        assert!(!super::is_exempt_active_root_gitdir(
+            1,
+            true,
+            dir_ft,
+            OsStr::new(".Git")
+        ));
+        assert!(!super::is_exempt_active_root_gitdir(
+            1,
+            false,
+            dir_ft,
+            OsStr::new(".git")
+        ));
+        assert!(!super::is_exempt_active_root_gitdir(
+            2,
+            true,
+            dir_ft,
+            OsStr::new(".git")
+        ));
+        assert!(!super::is_exempt_active_root_gitdir(
+            1,
+            true,
+            dir_ft,
+            OsStr::new(".claude")
+        ));
+        let git_ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(outer.path())
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !git_ok {
+            return;
+        }
+        let _ = std::process::Command::new("git")
+            .args(["config", "core.ignorecase", "false"])
+            .current_dir(outer.path())
+            .output();
+
+        // 2. Exact lowercase `.git` at depth 1 of the active git worktree remains exempt.
+        std::fs::create_dir_all(outer.path().join("src")).unwrap();
+        std::fs::write(outer.path().join("src/lib.rs"), "pub fn root_ok() {}\n").unwrap();
+        let clean_census = super::repository_file_census_walk(outer.path()).unwrap();
+        assert!(
+            clean_census.pruned_private_dirs.is_empty(),
+            "{clean_census:?}"
+        );
+        assert!(!clean_census.truncated, "{clean_census:?}");
+        let clean_inv = super::repository_source_inventory_with_omissions(outer.path()).unwrap();
+        assert_eq!(clean_inv.omissions.pruned_private_dirs, 0);
+        assert!(!clean_inv.omissions.has_omissions(), "{clean_inv:?}");
+
+        // 3. Depth-1 `.GIT` inside a git-visible scanned root (`outer/sub`, where `.git` does not
+        // collide even on case-insensitive macOS APFS once `core.ignorecase=false`) must NOT be
+        // exempted: it is pruned, recorded in `pruned_private_dirs`, and marks walks truncated.
+        let sub = outer.path().join("sub");
+        std::fs::create_dir_all(sub.join("src")).unwrap();
+        std::fs::write(sub.join("src/lib.rs"), "pub fn sub_ok() {}\n").unwrap();
+        std::fs::create_dir_all(sub.join(".GIT")).unwrap();
+        std::fs::write(
+            sub.join(".GIT/hidden.rs"),
+            "pub fn hidden_in_upper_git() {}\n",
+        )
+        .unwrap();
+
+        let sub_census = super::repository_file_census_walk(&sub).unwrap();
+        assert!(
+            sub_census
+                .paths
+                .iter()
+                .all(|p| !p.to_string_lossy().contains(".GIT")),
+            "must not descend into .GIT: {sub_census:?}"
+        );
+        assert_eq!(
+            sub_census.pruned_private_dirs,
+            vec![".GIT".to_string()],
+            "{sub_census:?}"
+        );
+        assert!(sub_census.truncated, "{sub_census:?}");
+
+        let sub_inv = super::repository_source_inventory_with_omissions(&sub).unwrap();
+        assert_eq!(sub_inv.files.len(), 1);
+        assert_eq!(sub_inv.omissions.pruned_private_dirs, 1, "{sub_inv:?}");
+        assert!(sub_inv.omissions.has_omissions(), "{sub_inv:?}");
+
+        let sub_repo_inv = crate::analysis::repo_inventory::RepoInventory::scan(&sub).unwrap();
+        assert!(sub_repo_inv.truncated(), "{sub_repo_inv:?}");
+
+        // 4. On case-sensitive filesystems where `.git` and `.GIT` can coexist at the repo root,
+        // verify sibling depth-1 `.GIT` is pruned and recorded while `.git` remains exempt.
+        if !outer.path().join(".GIT").exists() {
+            std::fs::create_dir_all(outer.path().join(".GIT")).unwrap();
+            std::fs::write(
+                outer.path().join(".GIT/root_hidden.rs"),
+                "pub fn root_hidden() {}\n",
+            )
+            .unwrap();
+
+            let root_census = super::repository_file_census_walk(outer.path()).unwrap();
+            assert_eq!(
+                root_census.pruned_private_dirs,
+                vec![".GIT".to_string()],
+                "{root_census:?}"
+            );
+            assert!(root_census.truncated, "{root_census:?}");
+
+            let root_inv = super::repository_source_inventory_with_omissions(outer.path()).unwrap();
+            assert_eq!(root_inv.omissions.pruned_private_dirs, 1, "{root_inv:?}");
+            assert!(root_inv.omissions.has_omissions(), "{root_inv:?}");
+
+            let root_repo_inv =
+                crate::analysis::repo_inventory::RepoInventory::scan(outer.path()).unwrap();
+            assert!(root_repo_inv.truncated(), "{root_repo_inv:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn gitignored_private_dirs_nested_repos_gitfiles_dot_dirs_and_non_source_symlinks_mark_omissions(
+    ) {
+        use crate::analysis::repo_inventory::{RepoInventory, ReviewScope};
+        use crate::tools::Tool;
+
+        // 1. Gitignored `.claude/` inside an initialized git repo is counted in `pruned_private`
+        // across source inventory, census, RepoInventory, ReviewPlan, and GraphSummaryTool.
+        let repo_priv = tempfile::tempdir().unwrap();
+        let git_ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo_priv.path())
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !git_ok {
+            return;
+        }
+        std::fs::write(repo_priv.path().join(".gitignore"), ".claude/\n").unwrap();
+        std::fs::create_dir_all(repo_priv.path().join("src")).unwrap();
+        std::fs::write(repo_priv.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::create_dir_all(repo_priv.path().join(".claude")).unwrap();
+        std::fs::write(
+            repo_priv.path().join(".claude/secret.rs"),
+            "pub fn claude_ignored() {}\n",
+        )
+        .unwrap();
+
+        let census_priv = super::repository_file_census_walk(repo_priv.path()).unwrap();
+        assert_eq!(
+            census_priv.pruned_private_dirs,
+            vec![".claude".to_string()],
+            "{census_priv:?}"
+        );
+        assert!(census_priv.truncated, "{census_priv:?}");
+
+        let inv_priv = super::repository_source_inventory_with_omissions(repo_priv.path()).unwrap();
+        assert_eq!(inv_priv.omissions.pruned_private_dirs, 1, "{inv_priv:?}");
+        assert!(inv_priv.omissions.has_omissions(), "{inv_priv:?}");
+
+        let repo_inv_priv = RepoInventory::scan(repo_priv.path()).unwrap();
+        assert!(repo_inv_priv.truncated(), "{repo_inv_priv:?}");
+        assert!(repo_inv_priv
+            .refused_files()
+            .iter()
+            .any(|r| r == ".claude (private discovery directory pruned)"));
+        let plan_priv = repo_inv_priv.review_plan(ReviewScope::whole_repository());
+        assert!(plan_priv.discovery_incomplete(), "{plan_priv:?}");
+
+        let graph_priv = super::GraphBuilder::new(repo_priv.path().join("src"))
+            .scan_src()
+            .unwrap();
+        let tmp_graph_dir = tempfile::tempdir().unwrap();
+        let graph_store_root = tmp_graph_dir.path();
+        std::fs::create_dir_all(graph_store_root.join("src")).unwrap();
+        std::fs::write(graph_store_root.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        crate::evolve::OntologyStore::new(graph_store_root.join(".selfware/evolve-graph.yaml"))
+            .save(&graph_priv)
+            .unwrap();
+        let summary = crate::tools::graph::GraphSummaryTool::new(graph_store_root.to_path_buf())
+            .execute(serde_json::json!({"budget": 10000}))
+            .await
+            .unwrap();
+        assert_eq!(summary["truncated"], true, "{summary}");
+        assert_eq!(summary["dropped"]["pruned_private_dirs"], 1, "{summary}");
+
+        // 2. Gitignored nested git repo (`ignored_nested/.git/`) AND nested `.git` gitfile
+        // (`gitfile_nested/.git`) are both recorded in `omitted_nested_roots` / `nested_git_repositories_omitted`.
+        let repo_nested = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo_nested.path())
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(
+            repo_nested.path().join(".gitignore"),
+            "ignored_nested/\ngitfile_nested/\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo_nested.path().join("src")).unwrap();
+        std::fs::write(
+            repo_nested.path().join("src/lib.rs"),
+            "pub fn main_ok() {}\n",
+        )
+        .unwrap();
+
+        let ignored_nested = repo_nested.path().join("ignored_nested");
+        std::fs::create_dir_all(&ignored_nested).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&ignored_nested)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(ignored_nested.join("sub.rs"), "pub fn sub_a() {}\n").unwrap();
+
+        let gitfile_nested = repo_nested.path().join("gitfile_nested");
+        std::fs::create_dir_all(&gitfile_nested).unwrap();
+        std::fs::write(gitfile_nested.join(".git"), "gitdir: ../.git/modules/gf\n").unwrap();
+        std::fs::write(gitfile_nested.join("sub.rs"), "pub fn sub_b() {}\n").unwrap();
+
+        let census_nested = super::repository_file_census_walk(repo_nested.path()).unwrap();
+        assert!(census_nested.truncated, "{census_nested:?}");
+        assert_eq!(
+            census_nested.omitted_nested_git_roots,
+            vec!["gitfile_nested".to_string(), "ignored_nested".to_string()],
+            "{census_nested:?}"
+        );
+
+        let inv_nested =
+            super::repository_source_inventory_with_omissions(repo_nested.path()).unwrap();
+        assert_eq!(
+            inv_nested.omissions.nested_git_repositories_omitted, 2,
+            "{inv_nested:?}"
+        );
+        assert!(inv_nested.omissions.has_omissions());
+
+        let repo_inv_nested = RepoInventory::scan(repo_nested.path()).unwrap();
+        assert!(repo_inv_nested.truncated());
+        for expected in [
+            "gitfile_nested (nested git repository / gitlink omitted)",
+            "ignored_nested (nested git repository / gitlink omitted)",
+        ] {
+            assert!(
+                repo_inv_nested
+                    .refused_files()
+                    .iter()
+                    .any(|item| item == expected),
+                "missing {expected} in {:?}",
+                repo_inv_nested.refused_files()
+            );
+        }
+
+        // 3. Dot-directories (`.venv`, `.worktrees`, `src/.hidden`) prune descent and record omissions,
+        // while `target/`, `node_modules/`, and non-dot `pyvenv.cfg` stay clean.
+        let clean_build = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(clean_build.path())
+            .status()
+            .unwrap()
+            .success());
+        std::fs::create_dir_all(clean_build.path().join("src")).unwrap();
+        std::fs::write(clean_build.path().join("src/lib.rs"), "pub fn clean() {}\n").unwrap();
+        std::fs::create_dir_all(clean_build.path().join("target")).unwrap();
+        std::fs::write(clean_build.path().join("target/gen.rs"), "pub fn g() {}\n").unwrap();
+        std::fs::create_dir_all(clean_build.path().join("node_modules/pkg")).unwrap();
+        std::fs::write(
+            clean_build.path().join("node_modules/pkg/index.js"),
+            "export const x = 1;\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(clean_build.path().join("plain_venv")).unwrap();
+        std::fs::write(
+            clean_build.path().join("plain_venv/pyvenv.cfg"),
+            "home = /usr/bin\n",
+        )
+        .unwrap();
+        std::fs::write(
+            clean_build.path().join("plain_venv/mod.py"),
+            "def f(): pass\n",
+        )
+        .unwrap();
+
+        let clean_inv =
+            super::repository_source_inventory_with_omissions(clean_build.path()).unwrap();
+        assert!(!clean_inv.omissions.has_omissions(), "{clean_inv:?}");
+        let clean_census = super::repository_file_census_walk(clean_build.path()).unwrap();
+        assert!(!clean_census.truncated, "{clean_census:?}");
+
+        for dot_rel in [".venv", ".worktrees", "src/.hidden"] {
+            let dot_repo = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dot_repo.path().join("src")).unwrap();
+            std::fs::write(dot_repo.path().join("src/lib.rs"), "pub fn vis() {}\n").unwrap();
+            std::fs::create_dir_all(dot_repo.path().join(dot_rel)).unwrap();
+            std::fs::write(
+                dot_repo.path().join(dot_rel).join("hidden.rs"),
+                "pub fn hid() {}\n",
+            )
+            .unwrap();
+
+            let d_inv = super::repository_source_inventory_with_omissions(dot_repo.path()).unwrap();
+            assert_eq!(d_inv.files.len(), 1, "{dot_rel}: {d_inv:?}");
+            assert_eq!(
+                d_inv.omissions.pruned_private_dirs, 1,
+                "{dot_rel}: {d_inv:?}"
+            );
+            assert!(d_inv.omissions.has_omissions(), "{dot_rel}: {d_inv:?}");
+
+            let d_census = super::repository_file_census_walk(dot_repo.path()).unwrap();
+            assert!(d_census.truncated, "{dot_rel}: {d_census:?}");
+            assert_eq!(
+                d_census.pruned_private_dirs,
+                vec![dot_rel.to_string()],
+                "{dot_rel}: {d_census:?}"
+            );
+        }
+
+        // 4. Live non-source symlink (`notes.xyz`) increments `unsafe_or_hardlink_skipped`.
+        #[cfg(unix)]
+        {
+            let sym_repo = tempfile::tempdir().unwrap();
+            assert!(std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(sym_repo.path())
+                .status()
+                .unwrap()
+                .success());
+            std::fs::create_dir_all(sym_repo.path().join("src")).unwrap();
+            std::fs::write(sym_repo.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let ext_blob = outside.path().join("blob.xyz");
+            std::fs::write(&ext_blob, "non-source payload\n").unwrap();
+            std::os::unix::fs::symlink(&ext_blob, sym_repo.path().join("notes.xyz")).unwrap();
+
+            let sym_inv =
+                super::repository_source_inventory_with_omissions(sym_repo.path()).unwrap();
+            assert_eq!(
+                sym_inv.omissions.unsafe_or_hardlink_skipped, 1,
+                "{sym_inv:?}"
+            );
+            assert!(sym_inv.omissions.has_omissions(), "{sym_inv:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_named_hardlinks_mark_census_and_source_inventory_incomplete_while_single_link_private_files_stay_clean(
+    ) {
+        // 1. Single-link private files (`.env`, `secrets.json`, `selfware.toml`) stay excluded
+        // without setting `truncated` or `unsafe_or_hardlink_skipped`.
+        let clean = tempfile::tempdir().unwrap();
+        if !std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(clean.path())
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        std::fs::write(
+            clean.path().join(".gitignore"),
+            ".env\nsecrets.json\nselfware.toml\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(clean.path().join("src")).unwrap();
+        std::fs::write(clean.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(clean.path().join(".env"), "API_KEY=plain\n").unwrap();
+        std::fs::write(clean.path().join("secrets.json"), "{\"k\":\"v\"}\n").unwrap();
+        std::fs::write(clean.path().join("selfware.toml"), "endpoint = \"x\"\n").unwrap();
+
+        let clean_census = super::repository_file_census_walk(clean.path()).unwrap();
+        assert!(!clean_census.truncated, "{clean_census:?}");
+        assert!(clean_census.unsafe_private_paths.is_empty());
+        let clean_inv = super::repository_source_inventory_with_omissions(clean.path()).unwrap();
+        assert!(!clean_inv.omissions.has_omissions(), "{clean_inv:?}");
+        assert_eq!(clean_inv.omissions.unsafe_or_hardlink_skipped, 0);
+
+        // 2. Gitignored AND git-visible hard-linked private files (`.env`, `secrets.json`,
+        // `selfware.toml`) set `census.truncated = true` and increment `unsafe_or_hardlink_skipped`.
+        let repo = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(repo.path().join(".gitignore"), ".env\nsecrets.json\n").unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(repo.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let outside = tempfile::tempdir().unwrap();
+        let ext_env = outside.path().join("ext.env");
+        let ext_sec = outside.path().join("ext_secrets.json");
+        let ext_toml = outside.path().join("ext_selfware.toml");
+        std::fs::write(&ext_env, "SECRET=1\n").unwrap();
+        std::fs::write(&ext_sec, "{\"secret\":1}\n").unwrap();
+        std::fs::write(&ext_toml, "api_key = \"secret\"\n").unwrap();
+
+        std::fs::hard_link(&ext_env, repo.path().join(".env")).unwrap();
+        std::fs::hard_link(&ext_sec, repo.path().join("secrets.json")).unwrap();
+        std::fs::hard_link(&ext_toml, repo.path().join("selfware.toml")).unwrap();
+
+        let census = super::repository_file_census_walk(repo.path()).unwrap();
+        assert!(census.truncated, "{census:?}");
+        assert_eq!(census.unsafe_private_paths.len(), 3, "{census:?}");
+        assert!(census.paths.iter().all(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            !matches!(name, ".env" | "secrets.json" | "selfware.toml")
+        }));
+
+        let inv = super::repository_source_inventory_with_omissions(repo.path()).unwrap();
+        assert_eq!(inv.omissions.unsafe_or_hardlink_skipped, 3, "{inv:?}");
+        assert!(inv.omissions.has_omissions(), "{inv:?}");
+    }
+
+    #[test]
+    fn depth_one_gitfile_and_git_symlink_mark_omissions_and_census_truncated_even_when_git_visible()
+    {
+        use crate::analysis::repo_inventory::RepoInventory;
+
+        // 1. Depth-1 `.git` regular file (valid `--separate-git-dir` worktree gitfile where
+        // `git ls-files` succeeds and `visibility.is_some() == true`) must NOT be silently exempted.
+        let sep_store = tempfile::tempdir().unwrap();
+        let wt_gitfile = tempfile::tempdir().unwrap();
+        let git_sep_ok = std::process::Command::new("git")
+            .args([
+                "init",
+                "-q",
+                "--separate-git-dir",
+                sep_store.path().join("gitdir").to_str().unwrap(),
+            ])
+            .current_dir(wt_gitfile.path())
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !git_sep_ok {
+            return;
+        }
+        std::fs::create_dir_all(wt_gitfile.path().join("src")).unwrap();
+        std::fs::write(wt_gitfile.path().join("src/lib.rs"), "pub fn wt_ok() {}\n").unwrap();
+        assert!(
+            std::fs::symlink_metadata(wt_gitfile.path().join(".git"))
+                .unwrap()
+                .file_type()
+                .is_file(),
+            "expected depth-1 .git gitfile"
+        );
+
+        let gf_inv = super::repository_source_inventory_with_omissions(wt_gitfile.path()).unwrap();
+        assert_eq!(gf_inv.files.len(), 1, "{gf_inv:?}");
+        assert_eq!(gf_inv.omissions.unsafe_or_hardlink_skipped, 1, "{gf_inv:?}");
+        assert!(gf_inv.omissions.has_omissions(), "{gf_inv:?}");
+
+        let gf_census = super::repository_file_census_walk(wt_gitfile.path()).unwrap();
+        assert!(gf_census.truncated, "{gf_census:?}");
+        assert_eq!(
+            gf_census.unsafe_private_paths,
+            vec![wt_gitfile.path().join(".git")],
+            "{gf_census:?}"
+        );
+        assert!(
+            gf_census
+                .paths
+                .iter()
+                .all(|p| p.file_name() != Some(std::ffi::OsStr::new(".git"))),
+            "depth-1 .git gitfile must not enter census.paths: {gf_census:?}"
+        );
+
+        let gf_repo_inv = RepoInventory::scan(wt_gitfile.path()).unwrap();
+        assert!(gf_repo_inv.truncated(), "{gf_repo_inv:?}");
+        assert_eq!(gf_repo_inv.totals.files, 1, "{gf_repo_inv:?}");
+
+        // 2. Depth-1 `.git` symlink pointing to an active gitdir must count in
+        // `unsafe_or_hardlink_skipped` / `skipped_symlinks` and mark census + RepoInventory truncated.
+        #[cfg(unix)]
+        {
+            let wt_symlink = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(wt_symlink.path().join("src")).unwrap();
+            std::fs::write(
+                wt_symlink.path().join("src/lib.rs"),
+                "pub fn sym_wt_ok() {}\n",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                sep_store.path().join("gitdir"),
+                wt_symlink.path().join(".git"),
+            )
+            .unwrap();
+
+            let sym_inv =
+                super::repository_source_inventory_with_omissions(wt_symlink.path()).unwrap();
+            assert_eq!(sym_inv.files.len(), 1, "{sym_inv:?}");
+            assert_eq!(
+                sym_inv.omissions.unsafe_or_hardlink_skipped, 1,
+                "{sym_inv:?}"
+            );
+            assert!(sym_inv.omissions.has_omissions(), "{sym_inv:?}");
+
+            let sym_census = super::repository_file_census_walk(wt_symlink.path()).unwrap();
+            assert!(sym_census.truncated, "{sym_census:?}");
+            assert_eq!(sym_census.skipped_symlinks, 1, "{sym_census:?}");
+            assert_eq!(
+                sym_census.symlink_paths,
+                vec![wt_symlink.path().join(".git")],
+                "{sym_census:?}"
+            );
+
+            let sym_repo_inv = RepoInventory::scan(wt_symlink.path()).unwrap();
+            assert!(sym_repo_inv.truncated(), "{sym_repo_inv:?}");
+            assert_eq!(sym_repo_inv.skipped_symlinks(), 1, "{sym_repo_inv:?}");
+        }
+    }
+
+    #[test]
+    fn codegraph_json_export_emits_schema_v2_measured_tokens_and_honesty_flags() {
+        let ws = tempfile::tempdir().unwrap();
+        let src_dir = ws.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(
+            src_dir.join("lib.rs"),
+            "pub mod helper;\npub fn run_demo(x: i32) -> i32 { helper::double_val(x) }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src_dir.join("helper.rs"),
+            "pub struct Factor { pub k: i32 }\npub fn double_val(v: i32) -> i32 {\n    v * 2\n}\n",
+        )
+        .unwrap();
+
+        // 1. Canonical evolve::Graph -> CodeGraphJsonExport
+        let evolve_graph = super::GraphBuilder::new(&src_dir).scan_src().unwrap();
+        let evolve_export = evolve_graph.to_codegraph_export(ws.path());
+        assert_eq!(
+            evolve_export.schema_version,
+            super::CODEGRAPH_SCHEMA_VERSION
+        );
+        assert!(!evolve_export.incomplete);
+        assert!(!evolve_export.truncated);
+        assert!(evolve_export.nodes.iter().any(|n| {
+            n.file.as_deref() == Some("src/helper.rs")
+                && n.path.as_deref() == Some("src/helper.rs")
+                && n.tokens > 0
+                && !n.children.is_empty()
+        }));
+        assert!(evolve_export
+            .edges
+            .iter()
+            .any(|e| e.kind == "contains" || e.kind == "depends"));
+
+        // 2. CLI WorkspaceGraph -> export_workspace_codegraph_json (with truncation honesty)
+        let mut opts = crate::analysis::workspace_graph::WorkspaceGraphOptions::new(ws.path());
+        opts.focus = Some("double_val".to_string());
+        opts.max_nodes = 2;
+        let cli_graph = crate::analysis::workspace_graph::build_workspace_graph(&opts).unwrap();
+        let cli_summary = crate::analysis::workspace_graph::summarize_graph(&cli_graph);
+        let cli_export = super::export_workspace_codegraph_json(
+            ws.path(),
+            &cli_graph,
+            &cli_summary,
+            opts.focus.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(cli_export.schema_version, 2);
+        assert_eq!(cli_export.focus.as_deref(), Some("double_val"));
+        assert!(cli_export.focus_matched);
+        assert_eq!(
+            cli_export.truncated,
+            cli_summary.truncated || cli_summary.omitted_nodes > 0
+        );
+        assert_eq!(
+            cli_export.incomplete,
+            cli_export.truncated || cli_export.cycles_partial
+        );
+        assert!(cli_export
+            .nodes
+            .iter()
+            .all(|n| !n.id.is_empty() && !n.kind.is_empty()));
+        assert!(cli_export.nodes.iter().any(|n| n.tokens > 0));
     }
 }

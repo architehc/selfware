@@ -201,7 +201,7 @@ impl SideCall {
             thinking_off: false,
             max_attempts: 2,
             retry_gateway_timeout: true,
-            response_byte_limit: None,
+            response_byte_limit: Some(super::streaming::DEFAULT_MAIN_STREAM_RESPONSE_BYTE_LIMIT),
             degrade_on_prompt_floor_violation: false,
             require_unclamped_max_tokens: false,
         }
@@ -497,7 +497,7 @@ struct StreamSendOpts {
     call_cap_secs: Option<u64>,
     max_attempts: u32,
     side_call: bool,
-    response_byte_limit: Option<usize>,
+    response_byte_limit: usize,
     degrade_on_prompt_floor_violation: bool,
     requested_max_tokens: Option<usize>,
 }
@@ -565,11 +565,53 @@ fn measured_chat_tokens(body: &serde_json::Value, response: &ChatResponse) -> (u
 /// the tool-mode-400 retry / latched paths, where native FC was on so the
 /// field is still present. The definitions are embedded into the XML-protocol
 /// system prompt and are removed from the final wire body.
+fn record_verified_image_projections(
+    messages: &[Message],
+    store: &std::sync::Mutex<std::collections::HashMap<String, usize>>,
+) {
+    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+    for msg in messages {
+        if let MessageContent::Blocks(blocks) = &msg.content {
+            for block in blocks {
+                if let ContentBlock::ImageUrl { image_url } = block {
+                    if let Some(n) = image_url.measured_tokens.filter(|n| *n > 0) {
+                        guard.insert(image_url.url.clone(), n);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn restore_verified_image_projections(
+    messages: &mut [Message],
+    store: &std::sync::Mutex<std::collections::HashMap<String, usize>>,
+) {
+    let guard = store.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_empty() {
+        return;
+    }
+    for msg in messages {
+        if let MessageContent::Blocks(blocks) = &mut msg.content {
+            for block in blocks {
+                if let ContentBlock::ImageUrl { image_url } = block {
+                    if image_url.measured_tokens.is_none() {
+                        if let Some(&n) = guard.get(&image_url.url) {
+                            image_url.measured_tokens = Some(n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn convert_body_to_xml(
     body: &mut serde_json::Value,
     tools: &Option<Vec<ToolDefinition>>,
     context_limit: usize,
     guard_assistant_prefill: bool,
+    verified_image_projections: &std::sync::Mutex<std::collections::HashMap<String, usize>>,
 ) -> Result<()> {
     let tools = if tools.is_some() {
         tools.clone()
@@ -578,6 +620,7 @@ fn convert_body_to_xml(
             .and_then(|v| serde_json::from_value(v.clone()).ok())
     };
     let mut messages: Vec<Message> = serde_json::from_value(body["messages"].clone())?;
+    restore_verified_image_projections(&mut messages, verified_image_projections);
     if tools.is_none()
         && !messages
             .iter()
@@ -625,12 +668,13 @@ fn convert_body_to_xml(
         )));
     }
     canonicalize_message_order_with_options(&mut messages, guard_assistant_prefill);
-    let (raw_input, cal_input) = estimate_raw_and_calibrated_input_tokens(&messages, None);
+    let (raw_fit, cal_fit) =
+        crate::token_count::measure_raw_and_calibrated_input_tokens_for_fit(&messages, None);
     let requested_output = body["max_tokens"].as_u64().unwrap_or(512) as usize;
-    let budget = resolve_output_token_budget(
+    let budget = resolve_output_token_budget_for_fit(
         requested_output,
-        raw_input,
-        cal_input,
+        raw_fit,
+        cal_fit,
         context_limit,
         512,
         "XML tool protocol",
@@ -652,23 +696,41 @@ pub(crate) struct OutputTokenBudget {
     pub clamped: bool,
 }
 
-/// Estimate `(raw_uncalibrated_tokens, calibrated_tokens)` for messages + tool
-/// definitions via direct uncalibrated BPE measurement (`AGENTS.md` Rule 4) so
-/// `resolve_output_token_budget` checks true raw counts before triggering
-/// `ApiError::ContextOverflow` while still reserving calibrated room when it fits.
-pub(crate) fn estimate_raw_and_calibrated_input_tokens(
-    messages: &[Message],
-    tools: Option<&[ToolDefinition]>,
-) -> (usize, usize) {
-    let raw_messages = crate::token_count::estimate_raw_messages_tokens(messages);
-    let cal_messages = crate::token_count::estimate_messages_tokens(messages);
-    let raw_tools = tools
-        .map(crate::token_count::estimate_raw_tool_definitions_tokens)
-        .unwrap_or(0);
-    let cal_tools = tools.map(estimate_tool_definitions_tokens).unwrap_or(0);
-    (
-        raw_messages.saturating_add(raw_tools),
-        cal_messages.saturating_add(cal_tools),
+/// Checked output-token context-window fitter that rejects unmeasured images or
+/// `chars/N` heuristic tokenizer fallback before admitting a request (`AGENTS.md` Rule 4).
+pub(crate) fn resolve_output_token_budget_for_fit(
+    requested_max_tokens: usize,
+    raw_fit: crate::token_count::TokenFitMeasurement,
+    calibrated_fit: crate::token_count::TokenFitMeasurement,
+    context_length: usize,
+    min_output: usize,
+    context_label: &str,
+) -> Result<OutputTokenBudget> {
+    if raw_fit.used_heuristic_fallback || calibrated_fit.used_heuristic_fallback {
+        let msg = format!(
+            "input_tokens ({} raw, {} calibrated) used chars/N heuristic tokenizer fallback for context_length ({context_length}) ({context_label}). Refusing unmeasured context-window fit.",
+            raw_fit.tokens, calibrated_fit.tokens
+        );
+        tracing::error!("CONTEXT OVERFLOW: {}", msg);
+        return Err(ApiError::ContextOverflow(msg).into());
+    }
+    let unmeasured_images = raw_fit
+        .unmeasured_images
+        .max(calibrated_fit.unmeasured_images);
+    if unmeasured_images > 0 {
+        let msg = format!(
+            "request contains {unmeasured_images} image(s) without a measured image-token projection (vision tile formulas cannot admit context fit) for context_length ({context_length}) ({context_label}). Refusing unmeasured context-window fit."
+        );
+        tracing::error!("CONTEXT OVERFLOW: {}", msg);
+        return Err(ApiError::ContextOverflow(msg).into());
+    }
+    resolve_output_token_budget(
+        requested_max_tokens,
+        raw_fit.tokens,
+        calibrated_fit.tokens,
+        context_length,
+        min_output,
+        context_label,
     )
 }
 
@@ -834,6 +896,7 @@ pub struct ApiClient {
     /// Endpoints/models that returned an HTTP 400 assistant-prefill rejection
     /// and latched the `"Continue with the task."` tail guard for the session.
     prefill_guard_latched: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
+    verified_image_projections: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
     usage_ledger: super::usage::UsageLedger,
     /// Rolling estimate of the endpoint's effective generation speed
     /// (completion tokens / wall seconds of the whole call, EMA). Drives the
@@ -1136,6 +1199,9 @@ impl ApiClient {
             prefill_guard_latched: Arc::new(
                 std::sync::Mutex::new(std::collections::HashSet::new()),
             ),
+            verified_image_projections: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             usage_ledger: super::usage::UsageLedger::default(),
             speed_tracker: Arc::new(std::sync::Mutex::new(ServerSpeedTracker::new())),
             single_physical_request,
@@ -1250,7 +1316,7 @@ impl ApiClient {
     /// and later iterations consume the SAME budget window instead of each
     /// getting a fresh one.
     fn run_wall_deadline(&self) -> Option<Instant> {
-        let limit = self.config.agent.max_wall_secs?.max(1);
+        let limit = self.config.agent.max_wall_secs.filter(|&s| s > 0)?;
         let mut anchor = self
             .wall_budget_start
             .lock()
@@ -1309,7 +1375,7 @@ impl ApiClient {
     /// (and before every retry) so no request is issued after expiry — the
     /// stop is then classified as a budget stop, not a network error.
     fn wall_budget_stop(&self) -> Option<anyhow::Error> {
-        let limit = self.config.agent.max_wall_secs?.max(1);
+        let limit = self.config.agent.max_wall_secs.filter(|&s| s > 0)?;
         let deadline = self.run_wall_deadline()?;
         if Instant::now() < deadline {
             return None;
@@ -1452,6 +1518,10 @@ impl ApiClient {
         stop: Option<Vec<String>>,
     ) -> Result<CompletionResponse> {
         crate::safety::killswitch::check_killswitch(None)?;
+        crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+            &self.base_url,
+            self.config.agent.offline_mode,
+        )?;
         let _call_timing =
             self.usage_ledger
                 .timing_guard(&self.config.model, "completion", Instant::now());
@@ -1514,17 +1584,23 @@ impl ApiClient {
             match result {
                 Ok(response) if response.status().is_success() => {
                     attempt_usage.status(response.status().as_u16());
+                    let redact_urls = [url.as_str(), self.base_url.as_str()];
                     let body = tokio::select! {
                         biased;
                         _ = crate::shutdown_requested() => return Err(ApiError::ShutdownRequested("Shutdown requested during completion body".into()).into()),
-                        result = tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), response.text()) => result,
+                        result = tokio::time::timeout(
+                            deadline.saturating_duration_since(Instant::now()),
+                            Self::read_response_text_bounded(
+                                response,
+                                super::streaming::DEFAULT_MAIN_STREAM_RESPONSE_BYTE_LIMIT,
+                                &redact_urls,
+                            ),
+                        ) => result,
                     };
                     let body = match body {
                         Ok(Ok(text)) => text,
-                        Ok(Err(e)) => {
-                            let err_text =
-                                Self::sanitize_reqwest_error(&e, &[&url, &self.base_url]);
-                            return Err(ApiError::Network(err_text).into());
+                        Ok(Err(err)) => {
+                            return Err(err.into());
                         }
                         Err(_) => {
                             if let Some(stop) = self.budget_stop() {
@@ -1935,8 +2011,12 @@ impl ApiClient {
             suppress_disabled_thinking_system_msg,
         );
 
-        let (raw_input_tokens, calibrated_input_tokens) =
-            estimate_raw_and_calibrated_input_tokens(&messages, tools.as_deref());
+        record_verified_image_projections(&messages, &self.verified_image_projections);
+        let (raw_fit, calibrated_fit) =
+            crate::token_count::measure_raw_and_calibrated_input_tokens_for_fit(
+                &messages,
+                tools.as_deref(),
+            );
         let hard_limit = self.config.context_length;
         let min_output = 512_usize;
         let quota = match thinking {
@@ -1966,10 +2046,10 @@ impl ApiClient {
             _ => crate::config::WorkloadQuota::default(),
         };
         let requested_max_tokens = quota.max_tokens.unwrap_or(self.config.max_tokens);
-        let mut out_budget = resolve_output_token_budget(
+        let mut out_budget = resolve_output_token_budget_for_fit(
             requested_max_tokens,
-            raw_input_tokens,
-            calibrated_input_tokens,
+            raw_fit,
+            calibrated_fit,
             hard_limit,
             min_output,
             if stream {
@@ -2052,6 +2132,7 @@ impl ApiClient {
                 &tools,
                 self.config.context_length,
                 self.should_guard_assistant_prefill(&self.base_url, &self.config.model),
+                &self.verified_image_projections,
             )?;
             if let Some(eff) = body.get("max_tokens").and_then(|v| v.as_u64()) {
                 out_budget.effective_max_tokens = eff as usize;
@@ -2304,7 +2385,10 @@ impl ApiClient {
                 call_cap_secs: Some(remaining.as_secs().max(1)),
                 max_attempts: spec.max_attempts,
                 side_call: true,
-                response_byte_limit: spec.response_byte_limit,
+                response_byte_limit: spec
+                    .response_byte_limit
+                    .unwrap_or(super::streaming::DEFAULT_MAIN_STREAM_RESPONSE_BYTE_LIMIT)
+                    .max(1),
                 degrade_on_prompt_floor_violation: spec.degrade_on_prompt_floor_violation,
                 requested_max_tokens: Some(max_tokens),
             };
@@ -2427,7 +2511,7 @@ impl ApiClient {
             // chat_with_profile, leaving the knob inert on the streaming path.
             max_attempts: self.effective_max_retries() + 1,
             side_call: false,
-            response_byte_limit: None,
+            response_byte_limit: super::streaming::DEFAULT_MAIN_STREAM_RESPONSE_BYTE_LIMIT,
             degrade_on_prompt_floor_violation: false,
             requested_max_tokens: Some(self.config.max_tokens),
         }
@@ -2438,6 +2522,10 @@ impl ApiClient {
         mut body: serde_json::Value,
         opts: StreamSendOpts,
     ) -> Result<(StreamingResponse, serde_json::Value)> {
+        crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+            &self.base_url,
+            self.config.agent.offline_mode,
+        )?;
         let url = format!("{}/chat/completions", self.base_url);
         debug!(
             "Starting streaming request to {}",
@@ -2662,6 +2750,7 @@ impl ApiClient {
                                         &self.base_url,
                                         &self.config.model,
                                     ),
+                                    &self.verified_image_projections,
                                 )?;
                                 tool_mode_retry = true;
                                 continue;
@@ -2900,6 +2989,7 @@ impl ApiClient {
         client.usage_ledger = self.usage_ledger.clone();
         client.native_fc_disabled = Arc::clone(&self.native_fc_disabled);
         client.prefill_guard_latched = Arc::clone(&self.prefill_guard_latched);
+        client.verified_image_projections = Arc::clone(&self.verified_image_projections);
         client.progress_emitter = Arc::clone(&self.progress_emitter);
         #[cfg(test)]
         {
@@ -2999,7 +3089,7 @@ impl ApiClient {
     /// All billable routes (including audits, profiles and retries) share these caps.
     pub(crate) fn budget_stop(&self) -> Option<anyhow::Error> {
         let usage = self.usage_ledger.total();
-        if let Some(limit) = self.config.agent.max_budget_tokens {
+        if let Some(limit) = self.config.agent.max_budget_tokens.filter(|&b| b > 0) {
             if usage.total_tokens >= limit {
                 return Some(
                     UsageBudgetExceeded(format!(
@@ -3010,7 +3100,7 @@ impl ApiClient {
                 );
             }
         }
-        if let Some(limit) = self.config.agent.max_cost_usd {
+        if let Some(limit) = self.config.agent.max_cost_usd.filter(|&c| c > 0.0) {
             if usage.cost.unwrap_or(0.0) >= limit {
                 return Some(
                     UsageBudgetExceeded(format!(
@@ -3135,6 +3225,45 @@ impl ApiClient {
         }
     }
 
+    /// Read a non-streaming success response body with a hard byte ceiling so a
+    /// runaway or malicious upstream cannot OOM the client via `response.text()`.
+    async fn read_response_text_bounded(
+        mut response: reqwest::Response,
+        max_bytes: usize,
+        redact_urls: &[&str],
+    ) -> std::result::Result<String, ApiError> {
+        let max_bytes = max_bytes.max(1);
+        if let Some(len) = response.content_length() {
+            if len > max_bytes as u64 {
+                return Err(ApiError::Parse(format!(
+                    "provider response exceeded the {max_bytes}-byte response limit"
+                )));
+            }
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if buf.len().saturating_add(chunk.len()) > max_bytes {
+                        return Err(ApiError::Parse(format!(
+                            "provider response exceeded the {max_bytes}-byte response limit"
+                        )));
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let err_text = Self::sanitize_reqwest_error(&e, redact_urls);
+                    return Err(ApiError::Network(format!(
+                        "Failed to read response body: {}",
+                        err_text
+                    )));
+                }
+            }
+        }
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+
     async fn read_error_body(response: reqwest::Response) -> String {
         /// Time bound for the whole error-body read.
         const TIMEOUT: Duration = Duration::from_secs(10);
@@ -3227,6 +3356,10 @@ impl ApiClient {
         api_key: Option<&crate::config::RedactedString>,
         timeout_overrides: Option<&crate::config::ModelProfile>,
     ) -> Result<ChatCallResult> {
+        crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+            endpoint,
+            self.config.agent.offline_mode,
+        )?;
         crate::config::api_key::assert_credential_endpoint_safe(endpoint, api_key.is_some())?;
 
         // Per-profile overrides (None fields fall back to the parent's
@@ -3246,6 +3379,7 @@ impl ApiClient {
                 &None,
                 timeout_overrides.map_or(self.config.context_length, |p| p.context_length),
                 self.should_guard_assistant_prefill(endpoint, &req_model),
+                &self.verified_image_projections,
             )?;
         }
         let mut receipts = Vec::new();
@@ -3413,6 +3547,7 @@ impl ApiClient {
                         // SIGTERM interrupts a stalled body read promptly instead
                         // of blocking for up to response_timeout_secs. An elapse
                         // is treated as a retryable network error.
+                        let redact_urls = [url.as_str(), endpoint];
                         let read_result = tokio::select! {
                             biased;
                             _ = crate::shutdown_requested() => {
@@ -3424,18 +3559,17 @@ impl ApiClient {
                             }
                             r = tokio::time::timeout(
                                 response_deadline.saturating_duration_since(Instant::now()),
-                                response.text(),
+                                Self::read_response_text_bounded(
+                                    response,
+                                    super::streaming::DEFAULT_MAIN_STREAM_RESPONSE_BYTE_LIMIT,
+                                    &redact_urls,
+                                ),
                             ) => r,
                         };
                         let body_text = match read_result {
                             Ok(Ok(text)) => text,
-                            Ok(Err(e)) => {
-                                let err_text = Self::sanitize_reqwest_error(&e, &[&url, endpoint]);
-                                return Err(ApiError::Network(format!(
-                                    "Failed to read response body: {}",
-                                    err_text
-                                ))
-                                .into());
+                            Ok(Err(err)) => {
+                                return Err(err.into());
                             }
                             Err(_elapsed) => {
                                 if let Some(stop) = self.budget_stop() {
@@ -3481,15 +3615,6 @@ impl ApiClient {
                         let _ = attempt_usage.record_json(&body_text);
                         let mut chat_response: ChatResponse = serde_json::from_str(&body_text)
                             .context("Failed to parse response JSON")?;
-                        if chat_response.usage.total_tokens == 0
-                            && (chat_response.usage.prompt_tokens > 0
-                                || chat_response.usage.completion_tokens > 0)
-                        {
-                            chat_response.usage.total_tokens = chat_response
-                                .usage
-                                .prompt_tokens
-                                .saturating_add(chat_response.usage.completion_tokens);
-                        }
                         if chat_response.usage.total_tokens != 0
                             && !chat_response.usage.is_reconciled()
                         {
@@ -3524,10 +3649,12 @@ impl ApiClient {
                         if reasoning_budget_exhausted(&chat_response).is_none() {
                             attempt_usage.complete();
                         }
-                        let winning_usage = attempt_usage
-                            .receipt()
-                            .usage()
-                            .unwrap_or_else(|| chat_response.usage.clone());
+                        let winning_receipt = [attempt_usage.receipt()];
+                        let winning_usage = if winning_receipt[0].usage().is_some() {
+                            super::usage::aggregate_receipts(&winning_receipt)
+                        } else {
+                            chat_response.usage.clone()
+                        };
                         chat_response.usage = super::usage::aggregate_receipts(&receipts);
                         let has_reasoning_content = chat_response.choices.iter().any(|c| {
                             c.reasoning_content
@@ -3675,6 +3802,7 @@ impl ApiClient {
                             timeout_overrides
                                 .map_or(self.config.context_length, |p| p.context_length),
                             self.should_guard_assistant_prefill(endpoint, &model),
+                            &self.verified_image_projections,
                         )?;
                         tool_mode_retry = true;
                         continue;
@@ -3779,14 +3907,18 @@ impl ApiClient {
         // Context budgeting: cap output tokens to what the profile can produce.
         let estimated_tokens = estimate_messages_tokens(&messages)
             + estimate_tool_definitions_tokens_opt(tools.as_ref());
-        let (raw_input_tokens, calibrated_input_tokens) =
-            estimate_raw_and_calibrated_input_tokens(&messages, tools.as_deref());
+        record_verified_image_projections(&messages, &self.verified_image_projections);
+        let (raw_fit, calibrated_fit) =
+            crate::token_count::measure_raw_and_calibrated_input_tokens_for_fit(
+                &messages,
+                tools.as_deref(),
+            );
         let hard_limit = profile.context_length;
         let min_output = 512_usize;
-        let out_budget = resolve_output_token_budget(
+        let out_budget = resolve_output_token_budget_for_fit(
             profile.max_tokens,
-            raw_input_tokens,
-            calibrated_input_tokens,
+            raw_fit,
+            calibrated_fit,
             hard_limit,
             min_output,
             &format!("profile '{}'", profile.model),
@@ -3846,6 +3978,7 @@ impl ApiClient {
                 &tools,
                 profile.context_length,
                 self.should_guard_assistant_prefill(&profile.endpoint, &profile.model),
+                &self.verified_image_projections,
             )?;
         }
         if crate::config::is_openrouter_endpoint(&profile.endpoint) {
@@ -4207,6 +4340,8 @@ fn counts_toward_circuit_breaker(err: &anyhow::Error) -> bool {
                 || c.downcast_ref::<UsageBudgetExceeded>().is_some()
                 || c.downcast_ref::<CallTimeBudgetExceeded>().is_some()
                 || c.downcast_ref::<SideCallTimeout>().is_some()
+                || c.downcast_ref::<crate::boot::offline_fallback::OfflineEgressBlockedError>()
+                    .is_some()
         }),
     }
 }
@@ -4216,6 +4351,7 @@ pub fn detect_backend(endpoint: &str) -> Result<String> {
     if crate::config::endpoint_has_userinfo(trimmed) {
         anyhow::bail!("Refusing to probe endpoint with embedded userinfo");
     }
+    crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(trimmed)?;
     let mut parsed = url::Url::parse(trimmed).context("Invalid endpoint URL")?;
     if !matches!(parsed.scheme(), "http" | "https") {
         anyhow::bail!("Endpoint URL must use http:// or https://");
@@ -4313,3 +4449,120 @@ pub(crate) mod review_regressions;
 #[cfg(test)]
 #[path = "../../tests/unit/api/client/call_governor.rs"]
 pub(crate) mod call_governor;
+
+#[cfg(test)]
+mod offline_egress_tests {
+    use super::*;
+    use crate::api::types::Message;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn api_client_blocks_non_loopback_egress_in_offline_mode_and_allows_loopback() {
+        let _env = crate::test_support::EnvGuard::capture(&["SELFWARE_OFFLINE"]);
+        std::env::remove_var("SELFWARE_OFFLINE");
+        let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+
+        let mut remote_cfg = crate::test_support::mock_agent_config("https://api.openai.com/v1");
+        remote_cfg.api_key = Some(crate::config::RedactedString::new("sk-test-dummy"));
+        let remote_client = ApiClient::new(&remote_cfg).unwrap();
+
+        let chat_err = remote_client
+            .chat(vec![Message::user("ping")], None, ThinkingMode::Disabled)
+            .await
+            .expect_err("offline latch must block non-loopback ApiClient::chat");
+        assert!(
+            chat_err.to_string().contains("offline_egress_blocked"),
+            "expected offline_egress_blocked, got: {chat_err}"
+        );
+        assert!(chat_err
+            .downcast_ref::<crate::boot::offline_fallback::OfflineEgressBlockedError>()
+            .is_some());
+
+        let comp_err = remote_client
+            .completion("fn main() {", Some(16), None)
+            .await
+            .expect_err("offline latch must block non-loopback ApiClient::completion");
+        assert!(comp_err.to_string().contains("offline_egress_blocked"));
+
+        let detect_err = detect_backend("https://api.openai.com/v1")
+            .expect_err("offline latch must block non-loopback detect_backend");
+        assert!(detect_err.to_string().contains("offline_egress_blocked"));
+
+        // Positive control: local loopback http://127.0.0.1:<port>/v1 succeeds in offline mode.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"id":"cmpl-1","object":"chat.completion","created":1,"model":"mock-model","choices":[{"index":0,"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let local_cfg =
+            crate::test_support::mock_agent_config(&format!("http://127.0.0.1:{port}/v1"));
+        let local_client = ApiClient::new(&local_cfg).unwrap();
+        let resp = local_client
+            .chat(vec![Message::user("ping")], None, ThinkingMode::Disabled)
+            .await
+            .expect("127.0.0.1 loopback server must remain permitted in offline mode");
+        assert_eq!(resp.choices[0].message.content.text(), "pong");
+        srv.await.unwrap();
+    }
+
+    #[test]
+    fn main_and_side_stream_send_opts_enforce_hard_default_response_byte_limit() {
+        let cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9999/v1");
+        let client = ApiClient::new(&cfg).expect("build test ApiClient");
+        let main_opts = client.main_stream_send_opts();
+        assert_eq!(
+            main_opts.response_byte_limit,
+            super::super::streaming::DEFAULT_MAIN_STREAM_RESPONSE_BYTE_LIMIT
+        );
+        assert_eq!(main_opts.response_byte_limit, 64 * 1024 * 1024);
+
+        let side_default = SideCall::new("audit");
+        assert_eq!(
+            side_default.response_byte_limit,
+            Some(super::super::streaming::DEFAULT_MAIN_STREAM_RESPONSE_BYTE_LIMIT)
+        );
+    }
+
+    #[tokio::test]
+    async fn read_response_text_bounded_rejects_oversized_body_fail_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let payload = "x".repeat(256);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:X}\r\n{}\r\n0\r\n\r\n",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let response = reqwest::get(format!("http://{addr}")).await.unwrap();
+        let err = ApiClient::read_response_text_bounded(response, 128, &[])
+            .await
+            .expect_err("oversized chunked body must fail closed");
+        assert!(
+            matches!(
+                &err,
+                ApiError::Parse(msg)
+                    if msg == "provider response exceeded the 128-byte response limit"
+            ),
+            "unexpected error: {err:?}"
+        );
+        srv.await.unwrap();
+    }
+}

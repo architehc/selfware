@@ -1322,19 +1322,35 @@ impl Tool for FileDelete {
         let args = crate::tools::workspace_root::anchor_json(args, &["path"]);
         let args: Args = serde_json::from_value(args)?;
         let safety = resolve_safety_config(self.safety_config.as_ref());
-        validate_tool_path_for_write(&args.path, &safety)?;
         let path = PathBuf::from(&args.path);
-
-        if !path.exists() {
-            clear_file_snapshot(&args.path);
-            return Ok(serde_json::json!({
-                "deleted": true,
-                "already_absent": true,
-                "path": args.path,
-                "message": format!("File already absent: {}", args.path)
-            }));
-        }
-        if path.is_dir() {
+        let sym_meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    tool_path_validator(&safety)
+                        .validate_for_unlink(&args.path)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                } else {
+                    validate_tool_path_for_write(&args.path, &safety)?;
+                }
+                meta
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                validate_tool_path_for_write(&args.path, &safety)?;
+                clear_file_snapshot(&args.path);
+                return Ok(serde_json::json!({
+                    "deleted": true,
+                    "already_absent": true,
+                    "path": args.path,
+                    "message": format!("File already absent: {}", args.path)
+                }));
+            }
+            Err(e) => {
+                validate_tool_path_for_write(&args.path, &safety)?;
+                return Err(anyhow::Error::new(e)
+                    .context(format!("Failed to inspect file metadata: {}", args.path)));
+            }
+        };
+        if sym_meta.file_type().is_dir() {
             return Err(ToolError::PathIsDirectory {
                 path: args.path.clone(),
             }
@@ -1357,6 +1373,7 @@ impl Tool for FileDelete {
 
         Ok(serde_json::json!({
             "deleted": true,
+            "already_absent": false,
             "path": args.path
         }))
     }
@@ -2490,7 +2507,7 @@ async fn remove_file_checked(path: &str, config: &SafetyConfig) -> Result<()> {
             use std::os::unix::ffi::OsStrExt;
             use std::os::unix::io::AsRawFd;
             let (dir, name) = tool_path_validator(&config)
-                .open_parent_dir(&path, false)
+                .open_parent_dir_for_unlink(&path)
                 .map_err(|e| anyhow::anyhow!(e))?;
             let c_name = std::ffi::CString::new(name.as_bytes())?;
             // SAFETY: single NUL-terminated component, live directory fd.
@@ -2502,7 +2519,9 @@ async fn remove_file_checked(path: &str, config: &SafetyConfig) -> Result<()> {
         }
         #[cfg(not(unix))]
         {
-            let _ = &config;
+            tool_path_validator(&config)
+                .validate_for_unlink(&path)
+                .map_err(|e| anyhow::anyhow!(e))?;
             std::fs::remove_file(&path)?;
             Ok(())
         }

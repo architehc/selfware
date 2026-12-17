@@ -1665,6 +1665,7 @@ impl super::Agent {
                 .max_tokens(DONE_CHECK_MAX_TOKENS)
                 .time_cap_secs(DONE_CHECK_CAP_SECS)
                 .thinking_from(crate::config::TurnWorkload::Planning);
+            let attempts_before = self.client.usage_attempts().len();
             let response = self.cancelable_side_chat(messages.clone(), spec).await;
             self.sync_api_usage();
             let response = response.map_err(|e| DoneCheckError::Call(e.to_string()))?;
@@ -1672,10 +1673,53 @@ impl super::Agent {
                 response.usage.prompt_tokens as u64,
                 response.usage.completion_tokens as u64,
             );
-            self.emit_event(super::AgentEvent::TokenUsage {
-                prompt_tokens: response.usage.prompt_tokens as u64,
-                completion_tokens: response.usage.completion_tokens as u64,
-            });
+            let all_attempts = self.client.usage_attempts();
+            let side_attempts = all_attempts.get(attempts_before..).unwrap_or(&[]);
+            let usage_complete = !side_attempts.is_empty()
+                && side_attempts
+                    .iter()
+                    .all(|a| a.reported_fields.is_complete() && a.estimated_usage.is_none())
+                && response.usage.total_tokens > 0
+                && response.usage.is_complete_for_budget();
+            if usage_complete {
+                let prompt = response.usage.prompt_tokens as u64;
+                let completion = response.usage.completion_tokens as u64;
+                let total =
+                    (response.usage.total_tokens as u64).max(prompt.saturating_add(completion));
+                self.emit_event(super::AgentEvent::TokenUsageWithTotal {
+                    prompt_tokens: prompt,
+                    completion_tokens: completion,
+                    total_tokens: total,
+                });
+            } else {
+                let (acct_prompt, acct_completion) = if side_attempts.is_empty() {
+                    (
+                        response.usage.prompt_tokens as u64,
+                        response.usage.completion_tokens as u64,
+                    )
+                } else {
+                    side_attempts.iter().fold((0u64, 0u64), |(p, c), a| {
+                        let rep_p = a.usage.as_ref().map_or(0, |u| u.prompt_tokens as u64);
+                        let rep_c = a.usage.as_ref().map_or(0, |u| u.completion_tokens as u64);
+                        let est_p = a
+                            .estimated_usage
+                            .as_ref()
+                            .map_or(0, |u| u.prompt_tokens as u64);
+                        let est_c = a
+                            .estimated_usage
+                            .as_ref()
+                            .map_or(0, |u| u.completion_tokens as u64);
+                        (
+                            p.saturating_add(rep_p).saturating_add(est_p),
+                            c.saturating_add(rep_c).saturating_add(est_c),
+                        )
+                    })
+                };
+                self.emit_event(super::AgentEvent::TokenUsageIncomplete {
+                    prompt_tokens: acct_prompt,
+                    completion_tokens: acct_completion,
+                });
+            }
             let text = response
                 .choices
                 .first()

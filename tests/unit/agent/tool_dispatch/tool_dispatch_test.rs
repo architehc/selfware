@@ -8963,8 +8963,16 @@ async fn c24_an_unchanged_whole_reread_that_does_not_fit_gets_the_outline() {
         agent.max_context_tokens
     );
 
-    // Unchanged whole re-read: the outline, and it says no content came back.
+    // Unchanged whole re-read immediately after the chunk (nearly zero free room):
+    // honest outline stub naming the chunk span, omitting symbols to fit free room,
+    // and never claiming "every item" or "whole-file read".
     agent.messages.push(native_read_call("r2", args));
+    let room_before_r2 =
+        agent
+            .max_context_tokens
+            .saturating_sub(crate::token_count::estimate_messages_tokens(
+                &agent.messages,
+            ));
     agent
         .push_tool_result_message(true, "r2", "file_read", args, true, &result)
         .await;
@@ -8978,18 +8986,46 @@ async fn c24_an_unchanged_whole_reread_that_does_not_fit_gets_the_outline() {
     assert_eq!(v["content_returned"], false);
     assert!(v.get("content").is_none(), "no content field: {v}");
     assert!(!text.contains(C24_FIXTURE_MARKER));
-    assert!(
-        v["note"].as_str().unwrap().contains("NO file content"),
-        "{v}"
-    );
-    assert!(v["note"].as_str().unwrap().contains("line_range"), "{v}");
+    let tight_note = v["note"].as_str().unwrap();
+    assert!(tight_note.contains("NO file content"), "{v}");
+    assert!(tight_note.contains("which showed chunk lines 1-"), "{v}");
+    assert!(!tight_note.contains("whole-file read"), "{v}");
+    assert!(!tight_note.contains("every item"), "{v}");
+    assert!(tight_note.contains("line_range"), "{v}");
     assert_eq!(v["total_lines"], source.lines().count());
-    assert!(v.get("symbols_omitted").is_none(), "complete: {v}");
-    assert_text_outlines_every_pub_fn(&text, &source);
     assert!(
-        crate::token_count::estimate_content_tokens(&text)
-            <= super::super::result_compaction::OUTLINE_STUB_MAX_TOKENS,
-        "{text}"
+        room_before_r2 < 250 && v["symbols_omitted"].as_u64().unwrap_or(0) > 0,
+        "tight free room ({room_before_r2}) must record omitted symbols instead of claiming complete outline: {v}"
+    );
+
+    // Once free context room (~500 tokens) can hold the complete outline (still far
+    // smaller than the ~7k-token file), every item fits `room` without `symbols_omitted`,
+    // and the note still names the prior chunk span rather than a whole-file read.
+    let history_now = crate::token_count::estimate_messages_tokens(&agent.messages);
+    agent.max_context_tokens = history_now + 520;
+    agent.messages.push(native_read_call("r2_roomy", args));
+    let measured_room =
+        agent
+            .max_context_tokens
+            .saturating_sub(crate::token_count::estimate_messages_tokens(
+                &agent.messages,
+            ));
+    agent
+        .push_tool_result_message(true, "r2_roomy", "file_read", args, true, &result)
+        .await;
+    let roomy_text = last_text(&agent);
+    let rv: serde_json::Value = serde_json::from_str(&roomy_text).unwrap();
+    let roomy_note = rv["note"].as_str().unwrap();
+    assert!(roomy_note.contains("which showed chunk lines 1-"), "{rv}");
+    assert!(!roomy_note.contains("whole-file read"), "{rv}");
+    assert!(
+        rv.get("symbols_omitted").is_none(),
+        "complete within room: {rv}"
+    );
+    assert_text_outlines_every_pub_fn(&roomy_text, &source);
+    assert!(
+        crate::token_count::estimate_content_tokens(&roomy_text) <= measured_room,
+        "complete outline exceeded measured free room {measured_room}: {roomy_text}"
     );
 
     // The ledger does not take the note for a (partial) read.
@@ -9038,6 +9074,59 @@ async fn c24_an_unchanged_whole_reread_that_does_not_fit_gets_the_outline() {
         )
         .await;
     assert!(last_text(&agent).contains(C24_FIXTURE_MARKER));
+}
+
+#[tokio::test]
+async fn outline_reread_note_distinguishes_true_whole_read_and_fits_partial_room() {
+    let mut agent = reread_agent().await;
+    let source = c24_outline_fixture();
+    let result = c24_read_result(&source);
+    let args = r#"{"path":"src/agent/context.rs"}"#;
+
+    // 1. First read fits whole (`max_context_tokens = 30_000`), so the full file is placed in the message.
+    agent.max_context_tokens = 30_000;
+    agent.messages.push(native_read_call("w1", args));
+    agent
+        .push_tool_result_message(true, "w1", "file_read", args, true, &result)
+        .await;
+    let first = last_text(&agent);
+    assert!(first.contains(C24_FIXTURE_MARKER));
+    assert!(!first.contains("whole_file_chunked"), "{first}");
+
+    // Simulate compaction evicting `w1` so `unchanged_reread_note` (still-in-context check) does not intercept.
+    let stub = super::super::result_compaction::slim_stub("file_read", args, false);
+    let last_idx = agent.messages.len() - 1;
+    agent.messages[last_idx] = crate::api::types::Message::tool(stub, "w1");
+    agent.delivered_read_results.clear();
+
+    // 2. Partial room (~210 tokens): strictly fits `room`, omits tail symbols, and uses whole-file wording
+    //    (because `w1` genuinely placed the entire file in the message), without claiming "every item".
+    agent.messages.push(native_read_call("w2", args));
+    let history = crate::token_count::estimate_messages_tokens(&agent.messages);
+    let partial_room = 210usize;
+    agent.max_context_tokens = history + partial_room;
+    let note_str = agent
+        .outline_reread_note(args, &result)
+        .expect("partial outline note");
+    let measured = crate::token_count::estimate_content_tokens(&note_str);
+    assert!(
+        measured <= partial_room,
+        "partial outline note ({measured}) must fit measured room ({partial_room}): {note_str}"
+    );
+    let pv: serde_json::Value = serde_json::from_str(&note_str).unwrap();
+    let pnote = pv["note"].as_str().unwrap();
+    assert!(
+        pnote.contains("unchanged since your whole-file read"),
+        "{pnote}"
+    );
+    assert!(!pnote.contains("every item"), "{pnote}");
+    assert!(pv.get("prior_shown_line_range").is_none(), "{pv}");
+    let kept_syms = pv["symbols"].as_array().unwrap().len();
+    let omitted_syms = pv["symbols_omitted"].as_u64().unwrap() as usize;
+    assert!(
+        kept_syms > 0 && omitted_syms > 0,
+        "kept={kept_syms}, omitted={omitted_syms}"
+    );
 }
 
 #[tokio::test]
@@ -10258,6 +10347,39 @@ async fn s3_2_env_skip_flags_and_addopts_do_not_earn_verification_or_proof_credi
         agent.fresh_authoritative_pass().is_none(),
         "zero-test run must not satisfy fresh_authoritative_pass"
     );
+
+    // Null, empty, and 1,000-char truncated preview bodies must fail closed on unmasked tools too.
+    for (tool, args) in [
+        ("cargo_test", "{}"),
+        ("cargo_check", "{}"),
+        ("cargo_clippy", "{}"),
+        ("shell_exec", r#"{"command":"cargo test"}"#),
+    ] {
+        assert!(
+            !agent.logged_call_proves_in_scope_verification_pass(tool, args, true, None),
+            "null body on `{tool}` must not prove verification pass"
+        );
+        assert!(
+            !agent.logged_call_proves_in_scope_verification_pass(tool, args, true, Some("   ")),
+            "empty body on `{tool}` must not prove verification pass"
+        );
+        let mut padded_1000 =
+            "running 1 test\ntest a ... ok\ntest result: ok. 1 passed; 0 failed\n".to_string();
+        while padded_1000.chars().count() < 1_000 {
+            padded_1000.push('x');
+        }
+        let preview_1000: String = padded_1000.chars().take(1_000).collect();
+        assert_eq!(preview_1000.chars().count(), 1_000);
+        assert!(
+            !agent.logged_call_proves_in_scope_verification_pass(
+                tool,
+                args,
+                true,
+                Some(&preview_1000)
+            ),
+            "1,000-char session-log preview cap on `{tool}` must fail closed"
+        );
+    }
 }
 
 #[tokio::test]

@@ -8,7 +8,7 @@
 # -----------------------------------------------------------------------------
 # Stage 1: Builder
 # -----------------------------------------------------------------------------
-FROM rust:1.95-bookworm AS builder
+FROM docker.io/library/rust:1.95-bookworm AS builder
 
 # Install build dependencies
 # - libssl-dev: Required for reqwest/native-tls
@@ -92,7 +92,7 @@ RUN strip /app/target/release/selfware
 # -----------------------------------------------------------------------------
 # Stage 2: Runtime
 # -----------------------------------------------------------------------------
-FROM debian:bookworm-slim AS runtime
+FROM docker.io/library/debian:bookworm-slim AS runtime
 
 # Install runtime dependencies
 # - ca-certificates: Required for HTTPS connections

@@ -513,6 +513,19 @@ fn test_answer_capture_ignores_errors_and_empty_messages() {
     assert!(capture.take().is_none());
 }
 
+#[test]
+fn test_answer_capture_emitter_records_completed_with_caveat_message() {
+    let capture = AnswerCapture::new();
+    capture.emitter().emit(AgentEvent::CompletedWithCaveat {
+        message: "  Edited src/lib.rs without running checks.  ".to_string(),
+        caveat: "edits landed, but verification NOT PERFORMED".to_string(),
+    });
+    assert_eq!(
+        capture.take().as_deref(),
+        Some("Edited src/lib.rs without running checks.")
+    );
+}
+
 // ── JsonlProgressEmitter ─────────────────────────────────────────────
 
 #[test]

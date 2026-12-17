@@ -2243,6 +2243,12 @@ pub(crate) struct BootToolExecutionContext<'a> {
     /// and always ignored when `env.hw.simulated` is `true`).
     pub user_confirmed_trust: bool,
     pub global_toml_content: Option<String>,
+    /// Optional isolated `trusted_repos` file override used by hermetic simulator/tests
+    /// so config trust is always verified via real SHA-256 digest lookup without
+    /// mutating `~/.selfware/trusted_repos`.
+    pub trust_store_path: Option<PathBuf>,
+    /// Optional fail-closed veto (`Some(false)`); `Some(true)` NEVER bypasses
+    /// SHA-256 trust-store digest verification (`AGENTS.md` Rule 3).
     pub trusted_digest_match: Option<bool>,
     pub symlink_targets: BTreeMap<String, String>,
     pub cwd: Option<PathBuf>,
@@ -2269,6 +2275,7 @@ impl<'a> BootToolExecutionContext<'a> {
             io: None,
             user_confirmed_trust: false,
             global_toml_content: None,
+            trust_store_path: None,
             trusted_digest_match: None,
             symlink_targets: BTreeMap::new(),
             cwd: None,
@@ -3340,9 +3347,16 @@ pub(crate) async fn execute_boot_tool_call_async(
             }
             let local_exists = local_toml_str.is_some();
             if local_exists {
-                let trusted = ctx.trusted_digest_match.unwrap_or_else(|| {
-                    !ctx.env.hw.simulated && crate::config::trust::is_config_trusted(&local_cfg)
-                });
+                let digest_trusted = match ctx.trust_store_path.as_deref() {
+                    Some(trust_file) => {
+                        crate::config::trust::inspect_config_trust_in(trust_file, &local_cfg)
+                            == crate::config::trust::TrustState::Trusted
+                    }
+                    None => {
+                        !ctx.env.hw.simulated && crate::config::trust::is_config_trusted(&local_cfg)
+                    }
+                };
+                let trusted = ctx.trusted_digest_match != Some(false) && digest_trusted;
                 if !trusted {
                     root_causes.push("untrusted_local_config");
                     notes.push(format!(

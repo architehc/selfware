@@ -1,0 +1,74 @@
+browserstackLocal: true
+projectName: Selfware-Pillar1-Web
+buildName: selfware-m2-3-pillar1-web
+platforms:
+  - os: Windows
+    osVersion: "11"
+    browserName: chrome
+    browserVersion: latest
+    resolution: 1920x1080
+  - os: Windows
+    osVersion: "11"
+    browserName: edge
+    browserVersion: latest
+    resolution: 1920x1080
+  - os: Windows
+    osVersion: "11"
+    browserName: firefox
+    browserVersion: latest
+    resolution: 1920x1080
+  - os: Windows
+    osVersion: "10"
+    browserName: chrome
+    browserVersion: latest
+    resolution: 1920x1080
+  - os: Windows
+    osVersion: "10"
+    browserName: edge
+    browserVersion: latest
+    resolution: 1920x1080
+  - os: Windows
+    osVersion: "10"
+    browserName: firefox
+    browserVersion: latest
+    resolution: 1920x1080
+  - os: OS X
+    osVersion: Sequoia
+    browserName: safari
+    browserVersion: latest
+    resolution: 1920x1080
+  - os: OS X
+    osVersion: Sequoia
+    browserName: chrome
+    browserVersion: latest
+    resolution: 1920x1080
+  - os: OS X
+    osVersion: Sonoma
+    browserName: safari
+    browserVersion: latest
+    resolution: 1920x1080
+  - os: OS X
+    osVersion: Sonoma
+    browserName: chrome
+    browserVersion: latest
+    resolution: 1920x1080
+  - deviceName: iPhone 16 Pro
+    osVersion: "18"
+    browserName: iphone
+    realMobile: "true"
+  - deviceName: iPhone SE 2022
+    osVersion: "15"
+    browserName: iphone
+    realMobile: "true"
+  - deviceName: Samsung Galaxy S24 Ultra
+    osVersion: "14.0"
+    browserName: android
+    realMobile: "true"
+  - deviceName: Google Pixel 9 Pro
+    osVersion: "15.0"
+    browserName: android
+    realMobile: "true"
+parallelsPerPlatform: 1
+testObservability: true
+consoleLogs: errors
+networkLogs: true

@@ -3,6 +3,19 @@
 
 use super::{Effect, EventLog, InvalidTransition, Label, Machine, RecordedUsage, TransitionRecord};
 
+/// Failure returned by [`Tracked::apply`] when either the state machine refuses
+/// the event or an enabled [`EventLog`] fails to persist the transition record.
+#[derive(Debug, thiserror::Error)]
+pub enum ApplyError {
+    /// The lifecycle machine refused `event` in the current state.
+    #[error("{0}")]
+    Invalid(#[from] InvalidTransition),
+    /// Writing or fsyncing the transition record to an enabled [`EventLog`]
+    /// failed; the entity's in-memory state was left unchanged.
+    #[error("failed to persist lifecycle transition record: {0}")]
+    Log(#[source] std::io::Error),
+}
+
 /// A live entity of machine `M`. [`Tracked::apply`] is the only way its state
 /// changes: it computes the next state, checks the machine's invariants as a
 /// runtime oracle, records the transition and returns the effects entering
@@ -73,10 +86,23 @@ impl<M: Machine> Tracked<M> {
     }
 
     /// Record that the entity (or a new segment of it) now exists in its
-    /// current state (`from: null`).
+    /// current state (`from: null`), returning any I/O failure directly.
+    pub fn try_record_created(&self, cause: &str) -> std::io::Result<()> {
+        let rec = self.record(None, None, cause);
+        self.log.try_append(&rec, false)
+    }
+
+    /// Record that the entity (or a new segment of it) now exists in its
+    /// current state (`from: null`). On failure, logs an error and latches
+    /// [`EventLog::is_persistence_degraded`] on `self.log()`.
     pub fn record_created(&self, cause: &str) {
         let rec = self.record(None, None, cause);
         self.log.append(&rec, false);
+    }
+
+    /// Whether this entity's lifecycle event log has experienced a write failure.
+    pub fn is_persistence_degraded(&self) -> bool {
+        self.log.is_persistence_degraded()
     }
 
     /// The entity id.
@@ -99,21 +125,18 @@ impl<M: Machine> Tracked<M> {
         &self.log
     }
 
-    /// Apply `event`. On success the state changes, one record is appended
-    /// (fsynced when the new state is terminal) and the effects of entering
-    /// the new state are returned. A refused event returns the typed error
-    /// and changes nothing (and records nothing).
+    /// Apply `event`. On success the transition record is persisted to any
+    /// enabled [`EventLog`] (fsynced when the new state is terminal), the state
+    /// advances, and the effects of entering the new state are returned. A
+    /// refused event or failed log write returns a typed [`ApplyError`] and
+    /// leaves `self.state` (and any attached usage) unchanged.
     ///
     /// Runtime oracle: the machine's proved invariants
     /// ([`Machine::check_step`]) are checked on every accepted transition —
     /// a violation panics in debug/test builds and is logged as an error in
     /// release builds (the transition still happens there: the table, not
     /// the oracle, is authoritative).
-    pub fn apply(
-        &mut self,
-        event: M::Event,
-        cause: &str,
-    ) -> Result<Vec<Effect>, InvalidTransition> {
+    pub fn apply(&mut self, event: M::Event, cause: &str) -> Result<Vec<Effect>, ApplyError> {
         let next = M::next(&self.state, &event)?;
         if let Err(violation) = M::check_step(&self.state, &event, &next) {
             debug_assert!(
@@ -125,8 +148,10 @@ impl<M: Machine> Tracked<M> {
             tracing::error!("lifecycle oracle: {violation} ({} {})", M::ENTITY, self.id);
         }
         let rec = self.record(Some(&next), Some(event.label()), cause);
+        self.log
+            .try_append(&rec, M::is_terminal(&next))
+            .map_err(ApplyError::Log)?;
         self.usage = None;
-        self.log.append(&rec, M::is_terminal(&next));
         self.state = next;
         Ok(M::on_enter(&self.state))
     }

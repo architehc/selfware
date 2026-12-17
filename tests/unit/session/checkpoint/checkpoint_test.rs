@@ -3653,3 +3653,64 @@ fn hmac_key_persistence_verifies_durable_read_back_and_rejects_mismatch_or_symli
         );
     }
 }
+
+#[test]
+fn workspace_fingerprint_never_equates_unreadable_symlinks_gitlinks_or_read_errors() {
+    let dir = tempdir().unwrap();
+
+    // 1. Gitlink / submodule directory whose interior file changes while paused.
+    let submod = dir.path().join("submod_gitlink");
+    std::fs::create_dir_all(&submod).unwrap();
+    std::fs::write(submod.join("inner.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    let gitlink_written = vec!["submod_gitlink".to_string()];
+    let fp_gitlink_before = WorkspaceFingerprint::capture(dir.path(), &gitlink_written);
+    assert_eq!(
+        fp_gitlink_before.files[0].1,
+        WorkspaceFingerprint::UNREADABLE
+    );
+
+    std::fs::write(submod.join("inner.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+    let fp_gitlink_after = WorkspaceFingerprint::capture(dir.path(), &gitlink_written);
+    assert!(
+        !fp_gitlink_before.differences(&fp_gitlink_after).is_empty(),
+        "directory/gitlink UNREADABLE digests must never compare equal in differences()"
+    );
+
+    // 2. Unreadable digest on both sides (read error / permission error) must never compare equal.
+    let unreadable_a = WorkspaceFingerprint {
+        head: None,
+        files: vec![(
+            "secret.rs".to_string(),
+            WorkspaceFingerprint::UNREADABLE.to_string(),
+        )],
+    };
+    let unreadable_b = unreadable_a.clone();
+    assert!(
+        !unreadable_a.differences(&unreadable_b).is_empty(),
+        "UNREADABLE == UNREADABLE must report a difference so restored verification credit is revoked"
+    );
+
+    // 3. Swapped symlink target (Unix).
+    #[cfg(unix)]
+    {
+        let target_a = dir.path().join("target_a.rs");
+        let target_b = dir.path().join("target_b.rs");
+        std::fs::write(&target_a, "pub fn ok() -> bool { true }\n").unwrap();
+        std::fs::write(&target_b, "pub fn ok() -> bool { false }\n").unwrap();
+        let link = dir.path().join("linked.rs");
+        std::os::unix::fs::symlink(&target_a, &link).unwrap();
+
+        let link_written = vec!["linked.rs".to_string()];
+        let fp_link_before = WorkspaceFingerprint::capture(dir.path(), &link_written);
+        assert_eq!(fp_link_before.files[0].1, WorkspaceFingerprint::UNREADABLE);
+
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&target_b, &link).unwrap();
+        let fp_link_after = WorkspaceFingerprint::capture(dir.path(), &link_written);
+        let diffs = fp_link_before.differences(&fp_link_after);
+        assert!(
+            !diffs.is_empty() && diffs[0].contains("linked.rs"),
+            "swapped symlink must produce fingerprint difference, got: {diffs:?}"
+        );
+    }
+}

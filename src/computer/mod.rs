@@ -13,13 +13,17 @@
 
 pub mod keyboard;
 pub mod mouse;
+pub mod notifications;
 pub mod screen;
+pub mod ui_tree;
 pub mod window;
 pub(crate) mod xdotool;
 
 pub use keyboard::*;
 pub use mouse::*;
+pub use notifications::*;
 pub use screen::*;
+pub use ui_tree::*;
 pub use window::*;
 
 /// Display-session variables that computer-control child processes

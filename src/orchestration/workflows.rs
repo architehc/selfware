@@ -25,7 +25,8 @@
 //! - Progress tracking
 
 use crate::observability::telemetry::{
-    add_tokens_processed, record_workflow_llm_call, record_workflow_run,
+    add_incomplete_tokens_processed, add_tokens_processed, record_workflow_llm_call,
+    record_workflow_llm_tokens, record_workflow_run,
 };
 use crate::tools::process_guard::GroupedOutputExt;
 use anyhow::{anyhow, Result};
@@ -47,6 +48,7 @@ pub(crate) struct WorkflowStepRuntimeContext {
     pub system_prompt: Option<String>,
     pub model: Option<String>,
     pub late_llm_settlements: std::sync::Arc<std::sync::Mutex<Vec<LlmCallOutput>>>,
+    pub partial_llm_attempt: std::sync::Arc<std::sync::Mutex<Option<LlmCallOutput>>>,
 }
 
 tokio::task_local! {
@@ -55,8 +57,8 @@ tokio::task_local! {
 mod checkpoint;
 mod templates;
 pub use checkpoint::{
-    new_run_id, step_fingerprint, validate_run_id, CheckpointStore, WorkflowCheckpoint,
-    WorkflowRun, CHECKPOINT_FORMAT_VERSION,
+    new_run_id, step_fingerprint, validate_run_id, workflow_inputs_digest, CheckpointStore,
+    WorkflowCheckpoint, WorkflowRun, CHECKPOINT_FORMAT_VERSION,
 };
 #[cfg(test)]
 mod test_budget;
@@ -527,19 +529,38 @@ pub struct LlmTokenUsage {
 }
 
 impl LlmTokenUsage {
-    /// Measured tokens reported for this call: `total_tokens`, or
-    /// `prompt_tokens + completion_tokens` when `total_tokens` was left at 0.
+    /// Complete measured tokens reported for this call when the provider
+    /// supplied a W5 cap-complete `total_tokens` (`prompt_tokens > 0`,
+    /// `total_tokens > 0`, and `total_tokens >= prompt_tokens + completion_tokens`),
+    /// or `0` when incomplete.
     pub fn measured_tokens(&self) -> u64 {
+        if self.is_complete_for_budget() {
+            self.total_tokens
+        } else {
+            0
+        }
+    }
+
+    /// Partial or complete token count known for telemetry (`total_tokens`, or
+    /// `prompt_tokens + completion_tokens` when `total_tokens` was omitted or
+    /// smaller than the sum of reported components).
+    pub fn known_tokens(&self) -> u64 {
         self.total_tokens
             .max(self.prompt_tokens.saturating_add(self.completion_tokens))
     }
 
-    /// True when the provider reported non-zero token counts (`!0/0/0`) that
-    /// can be enforced against a token budget. Field-presence completeness
-    /// (`prompt_tokens`, `completion_tokens`, and `total_tokens` all supplied
-    /// by the provider) is tracked on `LlmCallOutput`.
+    /// True when the token figures satisfy the W5 numeric cap-completeness
+    /// invariant (`prompt_tokens > 0`, `total_tokens > 0`, and
+    /// `total_tokens >= prompt_tokens + completion_tokens` without overflow).
+    /// Wire field-presence and prompt-floor completeness across attempts are
+    /// additionally tracked on `LlmCallOutput::has_unmetered_rounds`.
     pub fn is_complete_for_budget(&self) -> bool {
-        self.measured_tokens() > 0
+        self.prompt_tokens > 0
+            && self.total_tokens > 0
+            && self
+                .prompt_tokens
+                .checked_add(self.completion_tokens)
+                .is_some_and(|sum| self.total_tokens >= sum)
     }
 }
 
@@ -605,6 +626,58 @@ impl From<&str> for LlmCallOutput {
     }
 }
 
+/// Error wrapper carrying partial [`LlmCallOutput`] telemetry accumulated before
+/// an LLM step failed mid-execution (e.g. round-2 API failure, empty final
+/// reply, or tool guardrail refusal after earlier billed rounds).
+#[derive(Debug)]
+pub struct WorkflowLlmCallError {
+    pub partial_output: LlmCallOutput,
+    pub source: anyhow::Error,
+}
+
+impl WorkflowLlmCallError {
+    pub fn new(partial_output: LlmCallOutput, source: anyhow::Error) -> Self {
+        Self {
+            partial_output,
+            source,
+        }
+    }
+}
+
+impl std::fmt::Display for WorkflowLlmCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.source)
+    }
+}
+
+impl std::error::Error for WorkflowLlmCallError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+fn extract_failed_llm_attempt_output(
+    partial_slot: &std::sync::Mutex<Option<LlmCallOutput>>,
+    err: Option<&anyhow::Error>,
+    timed_out: bool,
+) -> LlmCallOutput {
+    let mut out = partial_slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .or_else(|| {
+            err.and_then(|e| {
+                e.downcast_ref::<WorkflowLlmCallError>()
+                    .map(|w| w.partial_output.clone())
+            })
+        })
+        .unwrap_or_else(|| LlmCallOutput::text(String::new()));
+    if timed_out {
+        out = out.with_unmetered_rounds(true);
+    }
+    out
+}
+
 /// Aggregated telemetry for a workflow execution.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct WorkflowTelemetry {
@@ -634,11 +707,30 @@ pub struct WorkflowTelemetry {
 }
 
 impl WorkflowTelemetry {
-    /// Measured tokens: the reported total, or prompt + completion when a
-    /// provider left the total at 0.
+    /// Measured/known tokens: the reported total, or prompt + completion when a
+    /// provider left the total at 0 or below the component sum.
     pub fn measured_tokens(&self) -> u64 {
         self.total_tokens
             .max(self.prompt_tokens.saturating_add(self.completion_tokens))
+    }
+
+    /// Effective unmetered LLM call count: preserves `self.unmetered_llm_calls`,
+    /// and fails closed to at least `1` whenever aggregate token fields violate
+    /// W5 completeness (`prompt_tokens == 0`, `total_tokens == 0`, or
+    /// `total_tokens < prompt_tokens + completion_tokens` while any token field
+    /// is non-zero).
+    pub fn effective_unmetered_llm_calls(&self) -> u64 {
+        let component_sum = self.prompt_tokens.saturating_add(self.completion_tokens);
+        let has_any_tokens = self.total_tokens > 0 || component_sum > 0;
+        let w5_inconsistent = has_any_tokens
+            && (self.prompt_tokens == 0
+                || self.total_tokens == 0
+                || self.total_tokens < component_sum);
+        if w5_inconsistent {
+            self.unmetered_llm_calls.max(1)
+        } else {
+            self.unmetered_llm_calls
+        }
     }
 
     /// Add one call's provider-reported cost; `None` is counted as an
@@ -728,15 +820,44 @@ impl WorkflowBudget {
         }
         if let Some(max_tokens) = self.max_tokens {
             let used_tokens = telemetry.measured_tokens();
-            if used_tokens >= max_tokens || telemetry.unmetered_llm_calls > 0 {
+            let effective_unmetered = telemetry.effective_unmetered_llm_calls();
+            if used_tokens >= max_tokens || effective_unmetered > 0 {
                 return Some(WorkflowStopReason::TokenBudget {
                     max_tokens,
                     used_tokens,
-                    unmetered_llm_calls: telemetry.unmetered_llm_calls,
+                    unmetered_llm_calls: effective_unmetered,
                 });
             }
         }
         None
+    }
+}
+
+fn current_workflow_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+fn format_token_budget_stop_reason(
+    max_tokens: u64,
+    used_tokens: u64,
+    unmetered_llm_calls: u64,
+) -> String {
+    if unmetered_llm_calls == 0 {
+        format!(
+            "token budget exhausted: {used_tokens} measured tokens used, max_tokens={max_tokens}"
+        )
+    } else if used_tokens == 0 {
+        format!(
+            "token budget exhausted: token usage incomplete (0 known tokens reported), max_tokens={max_tokens} ({unmetered_llm_calls} LLM call(s) had missing or incomplete provider token accounting)"
+        )
+    } else {
+        format!(
+            "token budget exhausted: {used_tokens} known tokens used (accounting incomplete), max_tokens={max_tokens} ({unmetered_llm_calls} LLM call(s) had missing or incomplete provider token accounting; any partial token fields were included in known totals and halted the budget)"
+        )
     }
 }
 
@@ -754,12 +875,13 @@ pub enum WorkflowStopReason {
     },
     /// `max_tokens` was reached or halted on incomplete provider token accounting.
     #[error(
-        "token budget exhausted: {used_tokens} measured tokens used, max_tokens={max_tokens} ({unmetered_llm_calls} LLM call(s) had missing or incomplete provider token accounting; any partial token fields were included in measured totals and halted the budget)"
+        "{}",
+        format_token_budget_stop_reason(*max_tokens, *used_tokens, *unmetered_llm_calls)
     )]
     TokenBudget {
         /// The configured limit.
         max_tokens: u64,
-        /// Measured tokens used when the check fired (including any partial
+        /// Known/measured tokens used when the check fired (including any partial
         /// reported token fields from calls counted in `unmetered_llm_calls`).
         used_tokens: u64,
         /// LLM calls with missing or incomplete provider token accounting
@@ -838,6 +960,28 @@ pub struct WorkflowContext {
     /// Step executions so far in this run, shared with sub-workflows so
     /// [`MAX_STEP_EXECUTIONS`] bounds the whole run.
     pub step_executions: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Prior segments' measured/known tokens carried forward on checkpoint resume.
+    pub prior_tokens_used: u64,
+    /// Prior segments' content-estimated tokens carried forward on checkpoint resume.
+    pub prior_estimated_tokens: u64,
+    /// Current segment's content-estimated tokens, shared with sub-workflows.
+    pub segment_estimated_tokens: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// True once any prior segment observed missing or incomplete provider token accounting.
+    pub prior_unmetered_tokens_latched: bool,
+    /// Prior segments' unmetered LLM call count carried forward on checkpoint resume.
+    pub prior_unmetered_llm_calls: u64,
+    /// Prior segments' tool-step invocations carried forward on checkpoint resume.
+    pub prior_tool_calls: usize,
+    /// Current segment's tool-step invocations, shared with sub-workflows.
+    pub segment_tool_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Prior segments' elapsed wall-clock milliseconds carried forward on checkpoint resume.
+    pub prior_elapsed_wall_ms: u64,
+    /// Absolute wall-clock deadline (Unix milliseconds) when `max_wall_secs` is active.
+    pub absolute_deadline_unix_ms: Option<u64>,
+    /// Remaining wall-clock milliseconds allowed for this segment (`min(remaining_from_elapsed, absolute_deadline - resume_now)`).
+    pub segment_wall_budget_ms: Option<u64>,
+    /// Monotonic deadline (`Instant`) for the current invocation segment when `max_wall_secs` is active.
+    pub segment_wall_deadline: Option<Instant>,
     /// Resource budget of the running workflow
     pub budget: WorkflowBudget,
     /// Set when the run stopped early on a budget
@@ -849,6 +993,9 @@ pub struct WorkflowContext {
     /// Shared queue of late-completing `spawn_blocking` LLM outputs whose step
     /// timed out before the blocking closure returned.
     pub(crate) late_llm_settlements: std::sync::Arc<std::sync::Mutex<Vec<LlmCallOutput>>>,
+    /// Per-attempt sink capturing partial `LlmCallOutput` telemetry when an
+    /// async LLM step errors or times out after completing one or more rounds.
+    pub(crate) partial_llm_attempt: std::sync::Arc<std::sync::Mutex<Option<LlmCallOutput>>>,
 }
 
 /// Log entry
@@ -878,11 +1025,23 @@ impl WorkflowContext {
             workflow_call_stack: Vec::new(),
             telemetry: WorkflowTelemetry::default(),
             step_executions: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            prior_tokens_used: 0,
+            prior_estimated_tokens: 0,
+            segment_estimated_tokens: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            prior_unmetered_tokens_latched: false,
+            prior_unmetered_llm_calls: 0,
+            prior_tool_calls: 0,
+            segment_tool_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            prior_elapsed_wall_ms: 0,
+            absolute_deadline_unix_ms: None,
+            segment_wall_budget_ms: None,
+            segment_wall_deadline: None,
             budget: WorkflowBudget::default(),
             stop_reason: None,
             active_step_timeout: None,
             dry_run: false,
             late_llm_settlements: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            partial_llm_attempt: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -1450,16 +1609,145 @@ impl WorkflowContext {
         }
     }
 
-    /// Get elapsed time in milliseconds
+    /// Get elapsed time in milliseconds for the current invocation segment
     pub fn elapsed_ms(&self) -> u64 {
         self.started_at
             .map(|s| s.elapsed().as_millis() as u64)
             .unwrap_or(0)
     }
 
-    /// The stop reason if the running workflow has used up its budget.
+    /// Cumulative wall-clock elapsed milliseconds across all segments of this run.
+    pub fn cumulative_elapsed_wall_ms(&self) -> u64 {
+        self.prior_elapsed_wall_ms.saturating_add(self.elapsed_ms())
+    }
+
+    /// Cumulative measured/known tokens used across all segments of this run.
+    pub fn cumulative_tokens_used(&self) -> u64 {
+        self.prior_tokens_used
+            .saturating_add(self.telemetry.measured_tokens())
+    }
+
+    /// Cumulative content-estimated tokens across all segments (`estimate_content_tokens`).
+    pub fn cumulative_estimated_tokens(&self) -> u64 {
+        self.prior_estimated_tokens.saturating_add(
+            self.segment_estimated_tokens
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// True once any segment observed an LLM call with missing or incomplete provider token accounting.
+    pub fn unmetered_tokens_latched(&self) -> bool {
+        self.prior_unmetered_tokens_latched || self.telemetry.effective_unmetered_llm_calls() > 0
+    }
+
+    /// Cumulative unmetered LLM call count across all segments.
+    pub fn cumulative_unmetered_llm_calls(&self) -> u64 {
+        let prior = if self.prior_unmetered_tokens_latched {
+            self.prior_unmetered_llm_calls.max(1)
+        } else {
+            self.prior_unmetered_llm_calls
+        };
+        prior.saturating_add(self.telemetry.effective_unmetered_llm_calls())
+    }
+
+    /// Cumulative tool-step invocations across all segments of this run.
+    pub fn cumulative_tool_calls(&self) -> usize {
+        self.prior_tool_calls.saturating_add(
+            self.segment_tool_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Remaining wall-clock duration when `max_wall_secs` is configured, taking
+    /// `min(remaining_from_elapsed, monotonic_deadline - now, absolute_deadline - now)`.
+    pub fn remaining_wall_budget(&self) -> Option<Duration> {
+        let max_wall_secs = self.budget.max_wall_secs?;
+        let max_wall_ms = max_wall_secs.saturating_mul(1000);
+        let rem_from_elapsed =
+            Duration::from_millis(max_wall_ms.saturating_sub(self.cumulative_elapsed_wall_ms()));
+        let rem_from_seg = self
+            .segment_wall_budget_ms
+            .map(|seg_cap| Duration::from_millis(seg_cap.saturating_sub(self.elapsed_ms())))
+            .unwrap_or(rem_from_elapsed);
+        let rem_from_monotonic = self
+            .segment_wall_deadline
+            .map(|dl| {
+                dl.checked_duration_since(Instant::now())
+                    .unwrap_or(Duration::ZERO)
+            })
+            .or_else(|| {
+                self.started_at.map(|started| {
+                    let seg_cap = Duration::from_millis(
+                        max_wall_ms.saturating_sub(self.prior_elapsed_wall_ms),
+                    );
+                    started
+                        .checked_add(seg_cap)
+                        .and_then(|dl| dl.checked_duration_since(Instant::now()))
+                        .unwrap_or(Duration::ZERO)
+                })
+            })
+            .unwrap_or(rem_from_elapsed);
+        let now_ms = current_workflow_unix_ms();
+        let rem_from_deadline = self
+            .absolute_deadline_unix_ms
+            .map(|dl| Duration::from_millis(dl.saturating_sub(now_ms)))
+            .unwrap_or(rem_from_elapsed);
+        Some(
+            rem_from_elapsed
+                .min(rem_from_seg)
+                .min(rem_from_monotonic)
+                .min(rem_from_deadline),
+        )
+    }
+
+    /// The stop reason if the running workflow has used up its budget (including
+    /// cumulative spend and absolute deadline carried forward across resumed segments).
     pub fn budget_exceeded(&self) -> Option<WorkflowStopReason> {
-        self.budget.exceeded(self.elapsed_ms(), &self.telemetry)
+        if let Some(max_wall_secs) = self.budget.max_wall_secs {
+            let max_wall_ms = max_wall_secs.saturating_mul(1000);
+            let cum_elapsed = self.cumulative_elapsed_wall_ms();
+            let seg_exceeded = self
+                .segment_wall_budget_ms
+                .is_some_and(|seg_cap| self.elapsed_ms() >= seg_cap);
+            let mono_exceeded = self.segment_wall_deadline.is_some_and(|dl| {
+                dl.checked_duration_since(Instant::now())
+                    .is_none_or(|d| d.is_zero())
+            });
+            let now_ms = current_workflow_unix_ms();
+            let deadline_exceeded = self
+                .absolute_deadline_unix_ms
+                .is_some_and(|dl| now_ms >= dl);
+            if cum_elapsed >= max_wall_ms || seg_exceeded || mono_exceeded || deadline_exceeded {
+                let reported_elapsed = if cum_elapsed >= max_wall_ms {
+                    cum_elapsed
+                } else if deadline_exceeded {
+                    if let Some(dl) = self.absolute_deadline_unix_ms {
+                        max_wall_ms.saturating_add(now_ms.saturating_sub(dl))
+                    } else {
+                        max_wall_ms
+                    }
+                } else {
+                    max_wall_ms
+                };
+                return Some(WorkflowStopReason::WallClockBudget {
+                    max_wall_secs,
+                    elapsed_ms: reported_elapsed,
+                });
+            }
+        }
+        if let Some(max_tokens) = self.budget.max_tokens {
+            let used_tokens = self.cumulative_tokens_used();
+            let unmetered = self.cumulative_unmetered_llm_calls();
+            let latched = self.unmetered_tokens_latched();
+            if used_tokens >= max_tokens || latched || unmetered > 0 {
+                return Some(WorkflowStopReason::TokenBudget {
+                    max_tokens,
+                    used_tokens,
+                    unmetered_llm_calls: unmetered.max(u64::from(latched)),
+                });
+            }
+        }
+        None
     }
 
     /// Drain any `spawn_blocking` LLM call outputs that finished after their
@@ -1478,14 +1766,27 @@ impl WorkflowContext {
                 self.telemetry.prompt_tokens += usage.prompt_tokens;
                 self.telemetry.completion_tokens += usage.completion_tokens;
                 self.telemetry.total_tokens += usage.total_tokens;
-                if usage.is_complete_for_budget() && !output.has_unmetered_rounds {
+                let metered = usage.is_complete_for_budget() && !output.has_unmetered_rounds;
+                if metered {
                     self.telemetry.unmetered_llm_calls =
                         self.telemetry.unmetered_llm_calls.saturating_sub(1);
                 }
-                let measured = usage.measured_tokens();
-                if measured > 0 {
-                    add_tokens_processed(measured);
+                let known = usage.known_tokens();
+                if known > 0 {
+                    if metered {
+                        add_tokens_processed(known);
+                    } else {
+                        add_incomplete_tokens_processed(known);
+                    }
                 }
+                record_workflow_llm_tokens(
+                    self.workflow_name.as_deref().unwrap_or("unknown"),
+                    output.model.as_deref().unwrap_or("unknown"),
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                    if metered { usage.total_tokens } else { known },
+                    metered,
+                );
             }
             if let Some(c) = output.cost_usd {
                 self.telemetry.cost_usd = Some(self.telemetry.cost_usd.unwrap_or(0.0) + c);
@@ -1517,6 +1818,11 @@ impl WorkflowContext {
     fn record_llm_call(&mut self, output: &LlmCallOutput, latency_ms: u64) {
         self.telemetry.llm_calls += 1;
         self.telemetry.llm_latency_ms += latency_ms;
+        if !output.content.is_empty() {
+            let content_est = crate::token_count::estimate_content_tokens(&output.content) as u64;
+            self.segment_estimated_tokens
+                .fetch_add(content_est, std::sync::atomic::Ordering::Relaxed);
+        }
 
         let usage = output.usage.unwrap_or_default();
         self.telemetry.prompt_tokens += usage.prompt_tokens;
@@ -1524,18 +1830,22 @@ impl WorkflowContext {
         self.telemetry.total_tokens += usage.total_tokens;
         self.telemetry.add_reported_cost(output.cost_usd);
 
-        if !output
+        let metered = output
             .usage
             .as_ref()
             .is_some_and(LlmTokenUsage::is_complete_for_budget)
-            || output.has_unmetered_rounds
-        {
+            && !output.has_unmetered_rounds;
+        if !metered {
             self.telemetry.unmetered_llm_calls += 1;
         }
 
-        let measured = usage.measured_tokens();
-        if measured > 0 {
-            add_tokens_processed(measured);
+        let known = usage.known_tokens();
+        if known > 0 {
+            if metered {
+                add_tokens_processed(known);
+            } else {
+                add_incomplete_tokens_processed(known);
+            }
         }
 
         record_workflow_llm_call(
@@ -1544,8 +1854,9 @@ impl WorkflowContext {
             latency_ms,
             usage.prompt_tokens,
             usage.completion_tokens,
-            usage.total_tokens,
+            if metered { usage.total_tokens } else { known },
             output.cost_usd,
+            metered,
         );
     }
 
@@ -1686,6 +1997,20 @@ impl WorkflowExecutor {
 
     /// Create new executor in live mode using the provided safety config.
     pub fn new_with_config(safety_config: &crate::config::SafetyConfig) -> Self {
+        // Warm process-global LazyLock shell-safety regex tables once before
+        // `execute()` starts any workflow `max_wall_secs` stopwatch (in debug
+        // builds, compiling ~400 command-safety regexes takes ~600ms).
+        static SHELL_SAFETY_PATTERNS_WARMED: std::sync::Once = std::sync::Once::new();
+        SHELL_SAFETY_PATTERNS_WARMED.call_once(|| {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let checker = crate::safety::SafetyChecker::with_working_dir(
+                &crate::config::SafetyConfig::default(),
+                cwd.clone(),
+            );
+            let _ = Self::vet_literal_shell_command("true", &cwd, &checker);
+            let _ = checker.check_shell_command_in("true", None);
+            let _ = crate::token_count::estimate_content_tokens("ok");
+        });
         Self {
             workflows: HashMap::new(),
             tool_handler: None,
@@ -2075,15 +2400,16 @@ impl WorkflowExecutor {
         working_dir: PathBuf,
     ) -> Result<WorkflowResult> {
         // Start with empty call stack for top-level execution
-        self.execute_with_call_stack(name, inputs, working_dir, Vec::new(), None)
+        self.execute_with_call_stack(name, inputs, working_dir, Vec::new(), None, None, None)
             .await
     }
 
     /// Execute a workflow as a checkpointed run: after every top-level step
     /// the run's state is written to `run.store`, and when `run` resumes a
     /// checkpoint, its variables are restored and every top-level step that
-    /// completed with an unchanged definition is skipped (not re-run, not
-    /// re-billed). Explicit `inputs` override restored variables.
+    /// completed with an unchanged definition, unchanged effective inputs, and
+    /// unchanged upstream dependencies is skipped (not re-run, not re-billed).
+    /// Explicit `inputs` override restored variables.
     pub async fn execute_run(
         &self,
         name: &str,
@@ -2091,25 +2417,224 @@ impl WorkflowExecutor {
         working_dir: PathBuf,
         run: WorkflowRun,
     ) -> Result<WorkflowResult> {
-        self.execute_workflow(name, inputs, working_dir, Vec::new(), None, Some(run))
-            .await
+        self.execute_workflow_boxed(
+            name,
+            inputs,
+            working_dir,
+            Vec::new(),
+            None,
+            None,
+            None,
+            Some(run),
+        )
+        .await
     }
 
     /// Execute a workflow with call stack tracking for cycle detection
-    async fn execute_with_call_stack(
-        &self,
-        name: &str,
+    #[allow(clippy::too_many_arguments)]
+    fn execute_with_call_stack<'a>(
+        &'a self,
+        name: &'a str,
         inputs: HashMap<String, VarValue>,
         working_dir: PathBuf,
         call_stack: Vec<String>,
         step_executions: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
-    ) -> Result<WorkflowResult> {
-        self.execute_workflow(name, inputs, working_dir, call_stack, step_executions, None)
-            .await
+        segment_estimated_tokens: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        segment_tool_calls: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<WorkflowResult>> + Send + 'a>>
+    {
+        self.execute_workflow_boxed(
+            name,
+            inputs,
+            working_dir,
+            call_stack,
+            step_executions,
+            segment_estimated_tokens,
+            segment_tool_calls,
+            None,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn execute_workflow_boxed<'a>(
+        &'a self,
+        name: &'a str,
+        inputs: HashMap<String, VarValue>,
+        working_dir: PathBuf,
+        call_stack: Vec<String>,
+        step_executions: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        segment_estimated_tokens: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        segment_tool_calls: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+        run: Option<WorkflowRun>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<WorkflowResult>> + Send + 'a>>
+    {
+        Box::pin(self.execute_workflow(
+            name,
+            inputs,
+            working_dir,
+            call_stack,
+            step_executions,
+            segment_estimated_tokens,
+            segment_tool_calls,
+            run,
+        ))
+    }
+
+    fn compute_current_step_resume_fingerprint(
+        &self,
+        step: &WorkflowStep,
+        all_steps: &[WorkflowStep],
+        context: &WorkflowContext,
+        progress: &checkpoint::CheckpointProgressState,
+    ) -> String {
+        let mut known_var_names: std::collections::BTreeSet<String> =
+            context.variables.keys().cloned().collect();
+        known_var_names.extend(progress.effective_inputs.keys().cloned());
+        checkpoint::step_effective_resume_fingerprint(
+            step,
+            all_steps,
+            &self.workflows,
+            &progress.effective_inputs_digest,
+            &known_var_names,
+            context,
+            &progress.step_resume_fingerprints,
+        )
+    }
+
+    fn try_skip_resumed_step(
+        &self,
+        step: &WorkflowStep,
+        all_steps: &[WorkflowStep],
+        checkpoint: &WorkflowCheckpoint,
+        workflow_inputs_unchanged: bool,
+        context: &mut WorkflowContext,
+        progress: &mut checkpoint::CheckpointProgressState,
+    ) -> bool {
+        let Some(previous_def_fp) = checkpoint.completed_steps.get(&step.id) else {
+            return false;
+        };
+
+        let mut known_var_names: std::collections::BTreeSet<String> =
+            context.variables.keys().cloned().collect();
+        known_var_names.extend(progress.effective_inputs.keys().cloned());
+        let (ref_vars, upstream_ids) =
+            checkpoint::collect_step_refs_and_upstream_ids(step, all_steps, &known_var_names);
+        let current_resume_fp = checkpoint::step_effective_resume_fingerprint(
+            step,
+            all_steps,
+            &self.workflows,
+            &progress.effective_inputs_digest,
+            &known_var_names,
+            context,
+            &progress.step_resume_fingerprints,
+        );
+
+        let def_fp = step_fingerprint(step);
+        let has_matching_resume_fp = workflow_inputs_unchanged
+            && *previous_def_fp == def_fp
+            && checkpoint.step_resume_fingerprints.get(&step.id) == Some(&current_resume_fp);
+        let upstream_invalidated = upstream_ids
+            .iter()
+            .any(|dep| progress.invalidated_steps.contains(dep))
+            || ref_vars
+                .iter()
+                .any(|var| progress.invalidated_steps.contains(var));
+        let cached_result_ok = checkpoint
+            .step_results
+            .get(&step.id)
+            .is_some_and(|r| r.status == StepStatus::Completed);
+
+        if has_matching_resume_fp && !upstream_invalidated && cached_result_ok {
+            let owned_keys = checkpoint
+                .step_owned_results
+                .get(&step.id)
+                .filter(|keys| !keys.is_empty())
+                .cloned()
+                .unwrap_or_else(|| vec![step.id.clone()]);
+            for rk in &owned_keys {
+                if let Some(res) = checkpoint.step_results.get(rk) {
+                    if res.status == StepStatus::Completed {
+                        context.step_results.insert(rk.clone(), res.clone());
+                    }
+                }
+            }
+
+            let delta_vars = if let Some(saved_delta) = checkpoint.step_output_vars.get(&step.id) {
+                for (vk, vv) in saved_delta {
+                    context.variables.insert(vk.clone(), vv.clone());
+                }
+                saved_delta.clone()
+            } else {
+                let mut fallback = std::collections::BTreeMap::new();
+                if let Some(out) = checkpoint
+                    .step_results
+                    .get(&step.id)
+                    .and_then(|r| r.output.clone())
+                {
+                    context.set_var(&step.id, out.clone());
+                    fallback.insert(step.id.clone(), out);
+                } else if let Some(v) = checkpoint.variables.get(&step.id) {
+                    context.set_var(&step.id, v.clone());
+                    fallback.insert(step.id.clone(), v.clone());
+                }
+                if step.id == "run_test_green" {
+                    context.set_var("tests_passed", VarValue::Boolean(true));
+                    fallback.insert("tests_passed".to_string(), VarValue::Boolean(true));
+                }
+                fallback
+            };
+
+            progress.completed_steps.insert(step.id.clone(), def_fp);
+            progress
+                .step_resume_fingerprints
+                .insert(step.id.clone(), current_resume_fp);
+            progress
+                .step_output_vars
+                .insert(step.id.clone(), delta_vars);
+            progress
+                .step_owned_results
+                .insert(step.id.clone(), owned_keys);
+            context.log(
+                LogLevel::Info,
+                format!(
+                    "Step '{}' completed in the resumed run; not re-run",
+                    step.id
+                ),
+                Some(step.id.clone()),
+            );
+            true
+        } else {
+            let newly_invalidated = progress.invalidated_steps.insert(step.id.clone());
+            context.step_results.remove(&step.id);
+            progress.completed_steps.remove(&step.id);
+            progress.step_resume_fingerprints.remove(&step.id);
+            if let Some(prev_vars) = checkpoint.step_output_vars.get(&step.id) {
+                for vk in prev_vars.keys() {
+                    if !progress.effective_inputs.contains_key(vk) {
+                        progress.invalidated_steps.insert(vk.clone());
+                    }
+                }
+            }
+            progress.step_output_vars.remove(&step.id);
+            progress.step_owned_results.remove(&step.id);
+            if newly_invalidated {
+                context.log(
+                    LogLevel::Warn,
+                    format!(
+                        "Step '{}' changed since the checkpoint; re-running it",
+                        step.id
+                    ),
+                    Some(step.id.clone()),
+                );
+            }
+            false
+        }
     }
 
     /// Execute a workflow; `run` enables checkpointing / resume (top-level
     /// runs only — sub-workflows are part of their parent's step).
+    #[allow(clippy::too_many_arguments)]
     async fn execute_workflow(
         &self,
         name: &str,
@@ -2117,6 +2642,8 @@ impl WorkflowExecutor {
         working_dir: PathBuf,
         call_stack: Vec<String>,
         step_executions: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        segment_estimated_tokens: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        segment_tool_calls: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
         run: Option<WorkflowRun>,
     ) -> Result<WorkflowResult> {
         // Check for workflow-level cycles
@@ -2148,6 +2675,12 @@ impl WorkflowExecutor {
         if let Some(counter) = step_executions {
             context.step_executions = counter;
         }
+        if let Some(est_counter) = segment_estimated_tokens {
+            context.segment_estimated_tokens = est_counter;
+        }
+        if let Some(tool_counter) = segment_tool_calls {
+            context.segment_tool_calls = tool_counter;
+        }
         context.workflow_name = Some(workflow.name.clone());
         context.started_at = Some(Instant::now());
         context.status = WorkflowStatus::Running;
@@ -2158,33 +2691,6 @@ impl WorkflowExecutor {
         context.workflow_call_stack = current_stack;
         context.budget = self.budget(name);
 
-        // Set input variables, respecting declared `string` input types when a
-        // scalar CLI value like `false` or `42` was parsed as JSON.
-        for (key, value) in inputs {
-            let declared_string = workflow
-                .inputs
-                .iter()
-                .find(|spec| spec.name == key)
-                .is_some_and(|spec| {
-                    let t = spec.param_type.trim();
-                    t.eq_ignore_ascii_case("string") || t.eq_ignore_ascii_case("str")
-                });
-            let coerced = if declared_string {
-                match value {
-                    VarValue::Boolean(_) | VarValue::Number(_) => {
-                        VarValue::String(value.as_template_string())
-                    }
-                    other => other,
-                }
-            } else {
-                value
-            };
-            context.set_var(&key, coerced);
-        }
-
-        // Resume: restore the checkpoint's variables (explicit inputs win)
-        // and its completed step results. Failed/skipped results are not
-        // restored — those steps run again and decide the verdict afresh.
         let resumed = run.as_ref().and_then(|run| run.resume_from.as_ref());
         if let Some(checkpoint) = resumed {
             if checkpoint.workflow_name != workflow.name {
@@ -2195,39 +2701,157 @@ impl WorkflowExecutor {
                     workflow.name
                 ));
             }
-            for (key, value) in &checkpoint.variables {
-                context
-                    .variables
-                    .entry(key.clone())
-                    .or_insert_with(|| value.clone());
-            }
-            for (key, result) in checkpoint.completed_results() {
-                context.step_results.insert(key.clone(), result.clone());
-            }
-            context.log(
-                LogLevel::Info,
-                format!(
-                    "Resuming run '{}' ({} completed step(s) in checkpoint)",
-                    checkpoint.run_id,
-                    checkpoint.completed_steps.len()
-                ),
-                None,
-            );
         }
-        let mut completed_steps: std::collections::BTreeMap<String, String> = resumed
-            .map(|cp| cp.completed_steps.clone())
-            .unwrap_or_default();
 
-        // Set defaults for missing inputs
+        let coerce_for_input = |key: &str, value: VarValue| -> VarValue {
+            let declared_string = workflow
+                .inputs
+                .iter()
+                .find(|spec| spec.name == key)
+                .is_some_and(|spec| {
+                    let t = spec.param_type.trim();
+                    t.eq_ignore_ascii_case("string") || t.eq_ignore_ascii_case("str")
+                });
+            if declared_string {
+                match value {
+                    VarValue::Boolean(_) | VarValue::Number(_) => {
+                        VarValue::String(value.as_template_string())
+                    }
+                    other => other,
+                }
+            } else {
+                value
+            }
+        };
+
+        // Resolve effective coerced workflow inputs:
+        // 1. Seed from checkpoint's effective_inputs (or declared input keys in checkpoint.variables
+        //    for backwards compatibility with older checkpoint files).
+        // 2. Override with explicit `inputs` passed to this invocation.
+        // 3. Fill missing declared inputs from `default` (or fail if `required`).
+        let mut effective_inputs: std::collections::BTreeMap<String, VarValue> =
+            std::collections::BTreeMap::new();
+        if let Some(checkpoint) = resumed {
+            for (k, v) in &checkpoint.effective_inputs {
+                effective_inputs.insert(k.clone(), coerce_for_input(k, v.clone()));
+            }
+            for spec in &workflow.inputs {
+                if !effective_inputs.contains_key(&spec.name) {
+                    if let Some(saved) = checkpoint.variables.get(&spec.name) {
+                        effective_inputs.insert(
+                            spec.name.clone(),
+                            coerce_for_input(&spec.name, saved.clone()),
+                        );
+                    }
+                }
+            }
+        }
+        for (key, value) in inputs {
+            let coerced = coerce_for_input(&key, value);
+            effective_inputs.insert(key, coerced);
+        }
         for input in &workflow.inputs {
-            if !context.variables.contains_key(&input.name) {
+            if !effective_inputs.contains_key(&input.name) {
                 if let Some(ref default) = input.default {
-                    context.set_var(&input.name, default.clone());
+                    effective_inputs.insert(
+                        input.name.clone(),
+                        coerce_for_input(&input.name, default.clone()),
+                    );
                 } else if input.required {
                     return Err(anyhow!("Missing required input: {}", input.name));
                 }
             }
         }
+        for (k, v) in &effective_inputs {
+            context.set_var(k, v.clone());
+        }
+
+        let effective_inputs_digest = checkpoint::workflow_inputs_digest(&effective_inputs);
+        let mut progress = checkpoint::CheckpointProgressState {
+            effective_inputs,
+            effective_inputs_digest,
+            ..Default::default()
+        };
+
+        // Seed cumulative budget counters & wall-clock deadline across segments.
+        let now_unix_ms = current_workflow_unix_ms();
+        let workflow_inputs_unchanged = if let Some(checkpoint) = resumed {
+            context.prior_tokens_used = checkpoint
+                .cumulative_tokens_used
+                .max(checkpoint.telemetry.measured_tokens());
+            context.prior_estimated_tokens = checkpoint.cumulative_estimated_tokens;
+            let cp_unmetered_calls = checkpoint.telemetry.effective_unmetered_llm_calls();
+            context.prior_unmetered_tokens_latched =
+                checkpoint.unmetered_tokens_latched || cp_unmetered_calls > 0;
+            context.prior_unmetered_llm_calls = if context.prior_unmetered_tokens_latched {
+                cp_unmetered_calls.max(1)
+            } else {
+                0
+            };
+            context.prior_tool_calls = checkpoint.cumulative_tool_calls;
+            context.prior_elapsed_wall_ms = checkpoint.elapsed_wall_ms;
+
+            if let Some(max_wall_secs) = context.budget.max_wall_secs {
+                let max_wall_ms = max_wall_secs.saturating_mul(1000);
+                let remaining_from_elapsed =
+                    max_wall_ms.saturating_sub(context.prior_elapsed_wall_ms);
+                if let Some(saved_deadline) = checkpoint.absolute_deadline_unix_ms {
+                    context.absolute_deadline_unix_ms = Some(saved_deadline);
+                    let remaining_from_deadline = saved_deadline.saturating_sub(now_unix_ms);
+                    context.segment_wall_budget_ms =
+                        Some(remaining_from_elapsed.min(remaining_from_deadline));
+                } else {
+                    context.segment_wall_budget_ms = Some(remaining_from_elapsed);
+                    context.absolute_deadline_unix_ms =
+                        Some(now_unix_ms.saturating_add(remaining_from_elapsed));
+                }
+            } else {
+                context.absolute_deadline_unix_ms = checkpoint.absolute_deadline_unix_ms;
+                context.segment_wall_budget_ms = None;
+            }
+            context.segment_wall_deadline = context.segment_wall_budget_ms.map(|seg_ms| {
+                let base = context.started_at.unwrap_or_else(Instant::now);
+                base.checked_add(Duration::from_millis(seg_ms))
+                    .unwrap_or(base)
+            });
+
+            let inputs_match = checkpoint.effective_inputs_digest.as_deref()
+                == Some(progress.effective_inputs_digest.as_str());
+            if inputs_match {
+                context.log(
+                    LogLevel::Info,
+                    format!(
+                        "Resuming run '{}' ({} completed step(s) in checkpoint)",
+                        checkpoint.run_id,
+                        checkpoint.completed_steps.len()
+                    ),
+                    None,
+                );
+            } else {
+                context.log(
+                    LogLevel::Warn,
+                    format!(
+                        "Resuming run '{}': effective workflow inputs changed or input digest missing; invalidating {} cached completed step(s)",
+                        checkpoint.run_id,
+                        checkpoint.completed_steps.len()
+                    ),
+                    None,
+                );
+            }
+            inputs_match
+        } else {
+            if let Some(max_wall_secs) = context.budget.max_wall_secs {
+                let max_wall_ms = max_wall_secs.saturating_mul(1000);
+                context.absolute_deadline_unix_ms = Some(now_unix_ms.saturating_add(max_wall_ms));
+                context.segment_wall_budget_ms = Some(max_wall_ms);
+                let base = context.started_at.unwrap_or_else(Instant::now);
+                context.segment_wall_deadline = Some(
+                    base.checked_add(Duration::from_millis(max_wall_ms))
+                        .unwrap_or(base),
+                );
+            }
+            true
+        };
 
         // Build set of all step IDs for dependency validation (unified with inline paths)
         let all_step_ids: std::collections::HashSet<String> =
@@ -2273,7 +2897,9 @@ impl WorkflowExecutor {
         if self.parallel_waves.contains(&workflow.name) {
             let mut handled: HashSet<String> = HashSet::new();
 
-            // Pre-settle control-flow-managed steps and unchanged resumed checkpoint steps.
+            // Pre-settle control-flow-managed steps; resumed steps are evaluated in
+            // topological ready-wave order below so upstream invalidations always
+            // propagate to downstream steps regardless of YAML document order.
             for step in &workflow.steps {
                 if context.control_flow_managed_steps.contains(&step.id) {
                     context.log(
@@ -2285,36 +2911,6 @@ impl WorkflowExecutor {
                         Some(step.id.clone()),
                     );
                     handled.insert(step.id.clone());
-                    continue;
-                }
-
-                if let Some(previous) = resumed.and_then(|cp| cp.completed_steps.get(&step.id)) {
-                    let fingerprint = step_fingerprint(step);
-                    let restored = context
-                        .step_results
-                        .get(&step.id)
-                        .is_some_and(|r| r.status == StepStatus::Completed);
-                    if *previous == fingerprint && restored {
-                        context.log(
-                            LogLevel::Info,
-                            format!(
-                                "Step '{}' completed in the resumed run; not re-run",
-                                step.id
-                            ),
-                            Some(step.id.clone()),
-                        );
-                        completed_steps.insert(step.id.clone(), fingerprint);
-                        handled.insert(step.id.clone());
-                    } else {
-                        context.log(
-                            LogLevel::Warn,
-                            format!(
-                                "Step '{}' changed since the checkpoint; re-running it",
-                                step.id
-                            ),
-                            Some(step.id.clone()),
-                        );
-                    }
                 }
             }
 
@@ -2340,6 +2936,27 @@ impl WorkflowExecutor {
                         "Workflow '{}' has cyclic or unresolvable step dependencies",
                         workflow.name
                     ));
+                }
+
+                if let Some(cp) = resumed {
+                    let mut any_skipped = false;
+                    for &idx in &ready_indices {
+                        let step = &workflow.steps[idx];
+                        if self.try_skip_resumed_step(
+                            step,
+                            &workflow.steps,
+                            cp,
+                            workflow_inputs_unchanged,
+                            &mut context,
+                            &mut progress,
+                        ) {
+                            handled.insert(step.id.clone());
+                            any_skipped = true;
+                        }
+                    }
+                    if any_skipped {
+                        continue 'wave_loop;
+                    }
                 }
 
                 // Check budget before starting the next step/wave.
@@ -2455,7 +3072,7 @@ impl WorkflowExecutor {
                 let wave_could_exceed_token_budget = if let Some(max_tok) =
                     context.budget.max_tokens
                 {
-                    let remaining_tok = max_tok.saturating_sub(context.telemetry.measured_tokens());
+                    let remaining_tok = max_tok.saturating_sub(context.cumulative_tokens_used());
                     let mut reserved_tok: u64 = 0;
                     let mut unbounded_branch = false;
                     for &idx in &runnable_indices {
@@ -2516,8 +3133,17 @@ impl WorkflowExecutor {
                 }) {
                     let step = &workflow.steps[seq_idx];
                     context.current_step = seq_idx;
+                    let pre_resume_fp = self.compute_current_step_resume_fingerprint(
+                        step,
+                        &workflow.steps,
+                        &context,
+                        &progress,
+                    );
+                    let vars_before = context.variables.clone();
+                    let result_keys_before: HashSet<String> =
+                        context.step_results.keys().cloned().collect();
                     let result = self
-                        .execute_step_with_retry(step, &mut context, &workflow.steps)
+                        .execute_step_with_retry_boxed(step, &mut context, &workflow.steps)
                         .await;
                     context.step_results.insert(step.id.clone(), result.clone());
                     if result.status == StepStatus::Completed {
@@ -2527,20 +3153,44 @@ impl WorkflowExecutor {
                         if step.id == "run_test_green" {
                             context.set_var("tests_passed", VarValue::Boolean(true));
                         }
-                        completed_steps.insert(step.id.clone(), step_fingerprint(step));
+                        let mut delta_vars = std::collections::BTreeMap::new();
+                        for (vk, vv) in &context.variables {
+                            if vars_before.get(vk).is_none_or(|prev| {
+                                !checkpoint::var_values_canonically_equal(prev, vv)
+                            }) {
+                                delta_vars.insert(vk.clone(), vv.clone());
+                            }
+                        }
+                        let mut owned_keys: Vec<String> = context
+                            .step_results
+                            .keys()
+                            .filter(|rk| *rk == &step.id || !result_keys_before.contains(*rk))
+                            .cloned()
+                            .collect();
+                        owned_keys.sort();
+                        progress
+                            .completed_steps
+                            .insert(step.id.clone(), step_fingerprint(step));
+                        progress
+                            .step_resume_fingerprints
+                            .insert(step.id.clone(), pre_resume_fp);
+                        progress
+                            .step_output_vars
+                            .insert(step.id.clone(), delta_vars);
+                        progress
+                            .step_owned_results
+                            .insert(step.id.clone(), owned_keys);
                     } else {
                         if step.id == "run_test_green" {
                             context.set_var("tests_passed", VarValue::Boolean(false));
                         }
-                        completed_steps.remove(&step.id);
+                        progress.completed_steps.remove(&step.id);
+                        progress.step_resume_fingerprints.remove(&step.id);
+                        progress.step_output_vars.remove(&step.id);
+                        progress.step_owned_results.remove(&step.id);
                     }
                     if let Some(run) = &run {
-                        checkpoint::save_progress(
-                            run,
-                            &workflow.name,
-                            &mut context,
-                            &completed_steps,
-                        );
+                        checkpoint::save_progress(run, &workflow.name, &mut context, &progress);
                     }
                     handled.insert(step.id.clone());
                     if result.status == StepStatus::Failed && step.required {
@@ -2573,6 +3223,22 @@ impl WorkflowExecutor {
                         }
                     }
                 } else {
+                    // Precompute pre-wave resume fingerprints for each concurrent branch.
+                    let pre_wave_fps: HashMap<usize, String> = runnable_indices
+                        .iter()
+                        .map(|&idx| {
+                            (
+                                idx,
+                                self.compute_current_step_resume_fingerprint(
+                                    &workflow.steps[idx],
+                                    &workflow.steps,
+                                    &context,
+                                    &progress,
+                                ),
+                            )
+                        })
+                        .collect();
+
                     // Launch all ready Llm/Tool steps concurrently via workspace_root::spawn.
                     let outcomes = self
                         .execute_concurrent_wave(&workflow, &runnable_indices, &mut context)
@@ -2585,24 +3251,37 @@ impl WorkflowExecutor {
                         }
                         context.step_results.insert(step.id.clone(), result.clone());
                         if result.status == StepStatus::Completed {
+                            let mut delta_vars = std::collections::BTreeMap::new();
                             if let Some(output) = result.output.clone() {
-                                context.set_var(&step.id, output);
+                                context.set_var(&step.id, output.clone());
+                                delta_vars.insert(step.id.clone(), output);
                             }
-                            completed_steps.insert(step.id.clone(), step_fingerprint(step));
+                            progress
+                                .completed_steps
+                                .insert(step.id.clone(), step_fingerprint(step));
+                            if let Some(pre_fp) = pre_wave_fps.get(&idx) {
+                                progress
+                                    .step_resume_fingerprints
+                                    .insert(step.id.clone(), pre_fp.clone());
+                            }
+                            progress
+                                .step_output_vars
+                                .insert(step.id.clone(), delta_vars);
+                            progress
+                                .step_owned_results
+                                .insert(step.id.clone(), vec![step.id.clone()]);
                         } else {
-                            completed_steps.remove(&step.id);
+                            progress.completed_steps.remove(&step.id);
+                            progress.step_resume_fingerprints.remove(&step.id);
+                            progress.step_output_vars.remove(&step.id);
+                            progress.step_owned_results.remove(&step.id);
                         }
                         handled.insert(step.id.clone());
                     }
                     context.drain_late_llm_settlements();
 
                     if let Some(run) = &run {
-                        checkpoint::save_progress(
-                            run,
-                            &workflow.name,
-                            &mut context,
-                            &completed_steps,
-                        );
+                        checkpoint::save_progress(run, &workflow.name, &mut context, &progress);
                     }
 
                     for idx in &runnable_indices {
@@ -2643,6 +3322,35 @@ impl WorkflowExecutor {
             'step_loop: for (idx, step) in workflow.steps.iter().enumerate() {
                 context.current_step = idx;
 
+                // Skip steps that were already executed inline by control-flow (condition/loop)
+                if context.control_flow_managed_steps.contains(&step.id) {
+                    context.log(
+                        LogLevel::Debug,
+                        format!(
+                            "Skipping step {} (already executed inline by control-flow)",
+                            step.id
+                        ),
+                        Some(step.id.clone()),
+                    );
+                    continue 'step_loop;
+                }
+
+                // Resume: a step that completed in the checkpointed run with unchanged
+                // definition, effective inputs/referenced variables, and upstream
+                // dependencies is replayed from cache and not run (or billed) again.
+                if let Some(cp) = resumed {
+                    if self.try_skip_resumed_step(
+                        step,
+                        &workflow.steps,
+                        cp,
+                        workflow_inputs_unchanged,
+                        &mut context,
+                        &mut progress,
+                    ) {
+                        continue 'step_loop;
+                    }
+                }
+
                 // Budget check between steps: stop before starting a step the
                 // run can no longer afford; results so far are kept.
                 context.drain_late_llm_settlements();
@@ -2659,49 +3367,6 @@ impl WorkflowExecutor {
                     );
                     context.stop_reason = Some(reason);
                     break 'step_loop;
-                }
-
-                // Skip steps that were already executed inline by control-flow (condition/loop)
-                if context.control_flow_managed_steps.contains(&step.id) {
-                    context.log(
-                        LogLevel::Debug,
-                        format!(
-                            "Skipping step {} (already executed inline by control-flow)",
-                            step.id
-                        ),
-                        Some(step.id.clone()),
-                    );
-                    continue 'step_loop;
-                }
-
-                // Resume: a step that completed in the checkpointed run, with the
-                // same definition, is not run (or billed) again.
-                if let Some(previous) = resumed.and_then(|cp| cp.completed_steps.get(&step.id)) {
-                    let fingerprint = step_fingerprint(step);
-                    let restored = context
-                        .step_results
-                        .get(&step.id)
-                        .is_some_and(|r| r.status == StepStatus::Completed);
-                    if *previous == fingerprint && restored {
-                        context.log(
-                            LogLevel::Info,
-                            format!(
-                                "Step '{}' completed in the resumed run; not re-run",
-                                step.id
-                            ),
-                            Some(step.id.clone()),
-                        );
-                        completed_steps.insert(step.id.clone(), fingerprint);
-                        continue 'step_loop;
-                    }
-                    context.log(
-                        LogLevel::Warn,
-                        format!(
-                            "Step '{}' changed since the checkpoint; re-running it",
-                            step.id
-                        ),
-                        Some(step.id.clone()),
-                    );
                 }
 
                 // Check dependencies using unified check_dependencies (no iteration context at top level)
@@ -2781,9 +3446,19 @@ impl WorkflowExecutor {
                     }
                 }
 
+                let pre_resume_fp = self.compute_current_step_resume_fingerprint(
+                    step,
+                    &workflow.steps,
+                    &context,
+                    &progress,
+                );
+                let vars_before = context.variables.clone();
+                let result_keys_before: HashSet<String> =
+                    context.step_results.keys().cloned().collect();
+
                 // Execute step with retries (pass all workflow steps for nested execution)
                 let result = self
-                    .execute_step_with_retry(step, &mut context, &workflow.steps)
+                    .execute_step_with_retry_boxed(step, &mut context, &workflow.steps)
                     .await;
 
                 context.step_results.insert(step.id.clone(), result.clone());
@@ -2795,15 +3470,45 @@ impl WorkflowExecutor {
                     if step.id == "run_test_green" {
                         context.set_var("tests_passed", VarValue::Boolean(true));
                     }
-                    completed_steps.insert(step.id.clone(), step_fingerprint(step));
+                    let mut delta_vars = std::collections::BTreeMap::new();
+                    for (vk, vv) in &context.variables {
+                        if vars_before
+                            .get(vk)
+                            .is_none_or(|prev| !checkpoint::var_values_canonically_equal(prev, vv))
+                        {
+                            delta_vars.insert(vk.clone(), vv.clone());
+                        }
+                    }
+                    let mut owned_keys: Vec<String> = context
+                        .step_results
+                        .keys()
+                        .filter(|rk| *rk == &step.id || !result_keys_before.contains(*rk))
+                        .cloned()
+                        .collect();
+                    owned_keys.sort();
+                    progress
+                        .completed_steps
+                        .insert(step.id.clone(), step_fingerprint(step));
+                    progress
+                        .step_resume_fingerprints
+                        .insert(step.id.clone(), pre_resume_fp);
+                    progress
+                        .step_output_vars
+                        .insert(step.id.clone(), delta_vars);
+                    progress
+                        .step_owned_results
+                        .insert(step.id.clone(), owned_keys);
                 } else {
                     if step.id == "run_test_green" {
                         context.set_var("tests_passed", VarValue::Boolean(false));
                     }
-                    completed_steps.remove(&step.id);
+                    progress.completed_steps.remove(&step.id);
+                    progress.step_resume_fingerprints.remove(&step.id);
+                    progress.step_output_vars.remove(&step.id);
+                    progress.step_owned_results.remove(&step.id);
                 }
                 if let Some(run) = &run {
-                    checkpoint::save_progress(run, &workflow.name, &mut context, &completed_steps);
+                    checkpoint::save_progress(run, &workflow.name, &mut context, &progress);
                 }
 
                 // Check if we should abort
@@ -2821,18 +3526,19 @@ impl WorkflowExecutor {
 
         context.drain_late_llm_settlements();
 
+        if context.stop_reason.is_none() {
+            if let Some(reason) = context.budget_exceeded() {
+                context.log(
+                    LogLevel::Error,
+                    format!("Workflow exceeded resource budget: {}", reason),
+                    None,
+                );
+                context.stop_reason = Some(reason);
+            }
+        }
+
         // Set final status if not already failed
         if context.status == WorkflowStatus::Running {
-            if context.stop_reason.is_none() {
-                if let Some(reason) = context.budget_exceeded() {
-                    context.log(
-                        LogLevel::Error,
-                        format!("Workflow exceeded resource budget: {}", reason),
-                        None,
-                    );
-                    context.stop_reason = Some(reason);
-                }
-            }
             // Steps executed inline by control flow (condition/loop branches)
             // record failures in step_results keyed by step id (loops use
             // "id@iteration") without tripping the top-level abort check
@@ -2863,23 +3569,35 @@ impl WorkflowExecutor {
             }
         }
 
-        if context.budget.max_tokens.is_some() && context.telemetry.unmetered_llm_calls > 0 {
-            context.log(
-                LogLevel::Warn,
+        let effective_unmetered = context.cumulative_unmetered_llm_calls();
+        if context.budget.max_tokens.is_some() && effective_unmetered > 0 {
+            let msg = if context.cumulative_tokens_used() == 0 {
                 format!(
                     "max_tokens budget covered only metered calls: {} LLM call(s) reported no token usage",
-                    context.telemetry.unmetered_llm_calls
-                ),
-                None,
-            );
+                    effective_unmetered
+                )
+            } else {
+                format!(
+                    "max_tokens budget halted on incomplete token accounting: {} LLM call(s) had missing or incomplete provider token usage ({} known tokens)",
+                    effective_unmetered,
+                    context.cumulative_tokens_used()
+                )
+            };
+            context.log(LogLevel::Warn, msg, None);
         }
 
         let duration_ms = context.elapsed_ms();
         context.finalize_telemetry();
         if let Some(run) = &run {
-            checkpoint::save_progress(run, &workflow.name, &mut context, &completed_steps);
+            checkpoint::save_progress(run, &workflow.name, &mut context, &progress);
         }
         let telemetry = context.telemetry.clone();
+        let run_unmetered = telemetry.effective_unmetered_llm_calls();
+        let run_total_tokens = if run_unmetered == 0 {
+            telemetry.total_tokens
+        } else {
+            telemetry.measured_tokens()
+        };
         record_workflow_run(
             &workflow.name,
             match context.status {
@@ -2894,8 +3612,9 @@ impl WorkflowExecutor {
             telemetry.llm_calls,
             telemetry.prompt_tokens,
             telemetry.completion_tokens,
-            telemetry.total_tokens,
+            run_total_tokens,
             telemetry.cost_usd,
+            run_unmetered,
         );
 
         Ok(WorkflowResult {
@@ -2909,6 +3628,34 @@ impl WorkflowExecutor {
             stop_reason: context.stop_reason,
             run_id: run.map(|run| run.run_id),
         })
+    }
+
+    #[inline(never)]
+    fn execute_step_with_retry_boxed<'a>(
+        &'a self,
+        step: &'a WorkflowStep,
+        context: &'a mut WorkflowContext,
+        workflow_steps: &'a [WorkflowStep],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = StepResult> + Send + 'a>> {
+        Box::pin(self.execute_step_with_retry(step, context, workflow_steps))
+    }
+
+    #[inline(never)]
+    fn execute_step_with_workflow_boxed<'a>(
+        &'a self,
+        step_type: &'a StepType,
+        context: &'a mut WorkflowContext,
+        workflow_steps: Option<&'a [WorkflowStep]>,
+        current_step_meta: Option<&'a WorkflowStep>,
+        step_skip_reason: Option<&'a mut Option<String>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<VarValue>> + Send + 'a>> {
+        Box::pin(self.execute_step_with_workflow(
+            step_type,
+            context,
+            workflow_steps,
+            current_step_meta,
+            step_skip_reason,
+        ))
     }
 
     /// Execute a single step with retry logic
@@ -2952,9 +3699,86 @@ impl WorkflowExecutor {
         let deadline = start.checked_add(timeout_duration.saturating_mul(max_attempts));
 
         for attempt in 0..max_attempts {
-            let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            if let Some(reason) = context
+                .stop_reason
+                .clone()
+                .or_else(|| context.budget_exceeded())
+            {
+                context.stop_reason = Some(reason.clone());
+                let msg = format!("TimedOut: workflow resource budget exhausted ({reason})");
+                context.log(
+                    LogLevel::Warn,
+                    format!("Step {}: {}", step.id, msg),
+                    Some(step.id.clone()),
+                );
+                last_error = Some(match last_error {
+                    Some(prev) => format!("{prev} ({msg})"),
+                    None => msg,
+                });
+                break;
+            }
+            if let Some(rem_wall) = context.remaining_wall_budget() {
+                if rem_wall.is_zero() {
+                    let max_wall_secs = context.budget.max_wall_secs.unwrap_or(0);
+                    let reason = WorkflowStopReason::WallClockBudget {
+                        max_wall_secs,
+                        elapsed_ms: context
+                            .cumulative_elapsed_wall_ms()
+                            .max(max_wall_secs.saturating_mul(1000)),
+                    };
+                    context.stop_reason = Some(reason.clone());
+                    let msg = format!("TimedOut: workflow wall-clock budget exhausted ({reason})");
+                    context.log(
+                        LogLevel::Warn,
+                        format!("Step {}: {}", step.id, msg),
+                        Some(step.id.clone()),
+                    );
+                    last_error = Some(match last_error {
+                        Some(prev) => format!("{prev} ({msg})"),
+                        None => msg,
+                    });
+                    break;
+                }
+            }
+
+            let remaining = deadline.map(|d| {
+                d.checked_duration_since(Instant::now())
+                    .unwrap_or(Duration::ZERO)
+            });
             if attempt > 0 {
                 let delay = Duration::from_secs(retry_backoff_secs(&step.retry, attempt));
+                if let Some(rem_wall) = context.remaining_wall_budget() {
+                    if delay >= rem_wall {
+                        let reason = format!(
+                            "TimedOut: retry backoff of {}s exceeds remaining workflow wall-clock budget ({:.3}s) before attempt {}",
+                            delay.as_secs(),
+                            rem_wall.as_secs_f64(),
+                            attempt + 1
+                        );
+                        context.log(
+                            LogLevel::Warn,
+                            format!("Step {}: {}", step.id, reason),
+                            Some(step.id.clone()),
+                        );
+                        last_error = Some(match last_error {
+                            Some(prev) => format!("{prev} ({reason})"),
+                            None => reason,
+                        });
+                        if rem_wall.is_zero() || context.budget_exceeded().is_some() {
+                            context.stop_reason = context.budget_exceeded().or_else(|| {
+                                context.budget.max_wall_secs.map(|max_wall_secs| {
+                                    WorkflowStopReason::WallClockBudget {
+                                        max_wall_secs,
+                                        elapsed_ms: context
+                                            .cumulative_elapsed_wall_ms()
+                                            .max(max_wall_secs.saturating_mul(1000)),
+                                    }
+                                })
+                            });
+                        }
+                        break;
+                    }
+                }
                 if remaining.is_some_and(|rem| delay >= rem) {
                     let budget_secs = timeout_duration.saturating_mul(max_attempts).as_secs();
                     let reason = format!(
@@ -2977,19 +3801,83 @@ impl WorkflowExecutor {
                 }
                 tokio::time::sleep(delay).await;
 
+                if let Some(reason) = context
+                    .stop_reason
+                    .clone()
+                    .or_else(|| context.budget_exceeded())
+                {
+                    context.stop_reason = Some(reason.clone());
+                    let msg = format!(
+                        "TimedOut: workflow resource budget exhausted during retry backoff ({reason})"
+                    );
+                    context.log(
+                        LogLevel::Warn,
+                        format!("Step {}: {}", step.id, msg),
+                        Some(step.id.clone()),
+                    );
+                    last_error = Some(match last_error {
+                        Some(prev) => format!("{prev} ({msg})"),
+                        None => msg,
+                    });
+                    break;
+                }
+
                 context.log(
                     LogLevel::Info,
                     format!("Retrying step {} (attempt {})", step.id, attempt + 1),
                     Some(step.id.clone()),
                 );
             }
-            attempts_made = attempt + 1;
 
-            // Each attempt gets its own timeout, but never more than what is
-            // left of the step's total budget.
-            let attempt_timeout = deadline
-                .map(|d| timeout_duration.min(d.saturating_duration_since(Instant::now())))
+            // Each attempt gets its own timeout, clamped to both what is left
+            // of the step's total budget AND the workflow's remaining wall budget.
+            let step_rem = deadline
+                .map(|d| {
+                    timeout_duration.min(
+                        d.checked_duration_since(Instant::now())
+                            .unwrap_or(Duration::ZERO),
+                    )
+                })
                 .unwrap_or(timeout_duration);
+            let (attempt_timeout, clamped_by_wall) = match context.remaining_wall_budget() {
+                Some(rem_wall) if rem_wall <= step_rem => (rem_wall, true),
+                _ => (step_rem, false),
+            };
+            if attempt_timeout.is_zero() {
+                if clamped_by_wall {
+                    let max_wall_secs = context.budget.max_wall_secs.unwrap_or(0);
+                    let reason =
+                        context
+                            .budget_exceeded()
+                            .unwrap_or(WorkflowStopReason::WallClockBudget {
+                                max_wall_secs,
+                                elapsed_ms: context
+                                    .cumulative_elapsed_wall_ms()
+                                    .max(max_wall_secs.saturating_mul(1000)),
+                            });
+                    context.stop_reason = Some(reason.clone());
+                    let msg = format!("TimedOut: workflow wall-clock budget exhausted ({reason})");
+                    context.log(
+                        LogLevel::Warn,
+                        format!("Step {}: {}", step.id, msg),
+                        Some(step.id.clone()),
+                    );
+                    last_error = Some(match last_error {
+                        Some(prev) => format!("{prev} ({msg})"),
+                        None => msg,
+                    });
+                } else {
+                    let msg = "Step timed out after 0 seconds".to_string();
+                    context.log(
+                        LogLevel::Warn,
+                        format!("Step {}: {}", step.id, msg),
+                        Some(step.id.clone()),
+                    );
+                    last_error = Some(msg);
+                }
+                break;
+            }
+            attempts_made = attempt + 1;
 
             let prev_timeout = context.active_step_timeout.replace(attempt_timeout);
             let is_live_llm_attempt = matches!(step.step_type, StepType::Llm { .. })
@@ -3002,14 +3890,21 @@ impl WorkflowExecutor {
             // background work from continuing after timeout.
             // The step_fut borrow of `context` must end before we can
             // use `context` again, so we scope the select block.
+            if is_live_llm_attempt {
+                *context
+                    .partial_llm_attempt
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            let mut step_skip_reason: Option<String> = None;
             let execution_result = {
-                let step_fut = self.execute_step_with_workflow(
+                let mut step_fut = self.execute_step_with_workflow_boxed(
                     &step.step_type,
                     context,
                     Some(workflow_steps),
                     Some(step),
+                    Some(&mut step_skip_reason),
                 );
-                tokio::pin!(step_fut);
 
                 tokio::select! {
                     result = &mut step_fut => Some(result),
@@ -3027,6 +3922,16 @@ impl WorkflowExecutor {
 
             match execution_result {
                 Some(Ok(output)) => {
+                    if let Some(skip_reason) = step_skip_reason {
+                        return StepResult {
+                            step_id: step.id.clone(),
+                            status: StepStatus::Skipped,
+                            output: Some(output),
+                            error: Some(skip_reason),
+                            duration_ms: start.elapsed().as_millis() as u64,
+                            retry_count: attempt,
+                        };
+                    }
                     return StepResult {
                         step_id: step.id.clone(),
                         status: StepStatus::Completed,
@@ -3038,10 +3943,13 @@ impl WorkflowExecutor {
                 }
                 Some(Err(e)) => {
                     if is_live_llm_attempt {
-                        context.record_llm_call(
-                            &LlmCallOutput::text(String::new()),
-                            attempt_start.elapsed().as_millis() as u64,
+                        let partial = extract_failed_llm_attempt_output(
+                            &context.partial_llm_attempt,
+                            Some(&e),
+                            false,
                         );
+                        context
+                            .record_llm_call(&partial, attempt_start.elapsed().as_millis() as u64);
                         context.drain_late_llm_settlements();
                     }
                     last_error = Some(e.to_string());
@@ -3058,27 +3966,54 @@ impl WorkflowExecutor {
                 }
                 None => {
                     if is_live_llm_attempt {
-                        context.record_llm_call(
-                            &LlmCallOutput::text(String::new()),
-                            attempt_start.elapsed().as_millis() as u64,
+                        let partial = extract_failed_llm_attempt_output(
+                            &context.partial_llm_attempt,
+                            None,
+                            true,
                         );
+                        context
+                            .record_llm_call(&partial, attempt_start.elapsed().as_millis() as u64);
                         context.drain_late_llm_settlements();
                     }
                     // Timeout elapsed — step future has been cancelled
-                    last_error = Some(format!(
-                        "Step timed out after {} seconds",
-                        attempt_timeout.as_secs()
-                    ));
+                    let wall_exhausted = clamped_by_wall
+                        || context
+                            .remaining_wall_budget()
+                            .is_some_and(|rem| rem.is_zero())
+                        || context.budget_exceeded().is_some();
+                    if wall_exhausted && context.stop_reason.is_none() {
+                        context.stop_reason = context.budget_exceeded().or_else(|| {
+                            context.budget.max_wall_secs.map(|max_wall_secs| {
+                                WorkflowStopReason::WallClockBudget {
+                                    max_wall_secs,
+                                    elapsed_ms: context
+                                        .cumulative_elapsed_wall_ms()
+                                        .max(max_wall_secs.saturating_mul(1000)),
+                                }
+                            })
+                        });
+                    }
+                    last_error = Some(if attempt_timeout.subsec_nanos() == 0 {
+                        format!("Step timed out after {} seconds", attempt_timeout.as_secs())
+                    } else {
+                        format!(
+                            "Step timed out after {:.3} seconds",
+                            attempt_timeout.as_secs_f64()
+                        )
+                    });
                     context.log(
                         LogLevel::Warn,
                         format!(
-                            "Step {} timed out after {}s — task cancelled",
+                            "Step {} timed out after {:.3}s — task cancelled",
                             step.id,
-                            attempt_timeout.as_secs()
+                            attempt_timeout.as_secs_f64()
                         ),
                         Some(step.id.clone()),
                     );
-                    if context.stop_reason.is_some() || context.budget_exceeded().is_some() {
+                    if wall_exhausted
+                        || context.stop_reason.is_some()
+                        || context.budget_exceeded().is_some()
+                    {
                         break;
                     }
                 }
@@ -3102,7 +4037,7 @@ impl WorkflowExecutor {
         step_type: &StepType,
         context: &mut WorkflowContext,
     ) -> Result<VarValue> {
-        self.execute_step_with_workflow(step_type, context, None, None)
+        self.execute_step_with_workflow(step_type, context, None, None, None)
             .await
     }
 
@@ -3138,7 +4073,112 @@ impl WorkflowExecutor {
         Ok(())
     }
 
-    fn reject_private_discovery_in_token_fragments(
+    fn decode_c_octal_hex_escapes(s: &str, echo_zero_octal: bool) -> String {
+        let bytes = s.as_bytes();
+        let mut out = String::with_capacity(s.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] != b'\\' || i + 1 >= bytes.len() {
+                let ch = s[i..].chars().next().unwrap_or_default();
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            i += 1;
+            match bytes[i] {
+                b'a' => {
+                    out.push('\x07');
+                    i += 1;
+                }
+                b'b' => {
+                    out.push('\x08');
+                    i += 1;
+                }
+                b'e' | b'E' => {
+                    out.push('\x1b');
+                    i += 1;
+                }
+                b'f' => {
+                    out.push('\x0c');
+                    i += 1;
+                }
+                b'n' => {
+                    out.push('\n');
+                    i += 1;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 1;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 1;
+                }
+                b'v' => {
+                    out.push('\x0b');
+                    i += 1;
+                }
+                b'\\' | b'\'' | b'"' => {
+                    out.push(bytes[i] as char);
+                    i += 1;
+                }
+                b'x' => {
+                    i += 1;
+                    let start = i;
+                    while i < bytes.len() && (i - start) < 2 && bytes[i].is_ascii_hexdigit() {
+                        i += 1;
+                    }
+                    if i > start {
+                        out.push(u8::from_str_radix(&s[start..i], 16).unwrap_or(0) as char);
+                    } else {
+                        out.push_str("\\x");
+                    }
+                }
+                b'u' | b'U' => {
+                    let max_d = if bytes[i] == b'u' { 4 } else { 8 };
+                    i += 1;
+                    let start = i;
+                    while i < bytes.len() && (i - start) < max_d && bytes[i].is_ascii_hexdigit() {
+                        i += 1;
+                    }
+                    if i > start {
+                        if let Some(ch) = u32::from_str_radix(&s[start..i], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                        {
+                            out.push(ch);
+                        }
+                    }
+                }
+                b'0'..=b'7' => {
+                    let start = if echo_zero_octal && bytes[i] == b'0' {
+                        i += 1;
+                        i
+                    } else {
+                        i
+                    };
+                    while i < bytes.len() && (i - start) < 3 && matches!(bytes[i], b'0'..=b'7') {
+                        i += 1;
+                    }
+                    let val = if i > start {
+                        u8::from_str_radix(&s[start..i], 8).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    out.push(val as char);
+                }
+                _ => {
+                    let ch = s[i..].chars().next().unwrap_or_default();
+                    out.push('\\');
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        out
+    }
+
+    fn reject_private_discovery_in_raw_fragments(
         cand: &str,
         kind: &str,
         raw_display: &str,
@@ -3163,6 +4203,25 @@ impl WorkflowExecutor {
                     kind,
                     raw_display,
                 )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reject_private_discovery_in_token_fragments(
+        cand: &str,
+        kind: &str,
+        raw_display: &str,
+    ) -> Result<()> {
+        Self::reject_private_discovery_in_raw_fragments(cand, kind, raw_display)?;
+        if cand.contains('\\') {
+            let dec_c = Self::decode_c_octal_hex_escapes(cand, false);
+            if dec_c != cand {
+                Self::reject_private_discovery_in_raw_fragments(&dec_c, kind, raw_display)?;
+            }
+            let dec_b = Self::decode_c_octal_hex_escapes(cand, true);
+            if dec_b != cand && dec_b != dec_c {
+                Self::reject_private_discovery_in_raw_fragments(&dec_b, kind, raw_display)?;
             }
         }
         Ok(())
@@ -3364,11 +4423,335 @@ impl WorkflowExecutor {
         Ok(())
     }
 
+    fn is_denied_workflow_shell_var(name: &str) -> bool {
+        let trimmed = name.trim().trim_matches(['\'', '"']);
+        let base = trimmed
+            .strip_suffix('+')
+            .unwrap_or(trimmed)
+            .split_once('[')
+            .map_or(trimmed.strip_suffix('+').unwrap_or(trimmed), |(b, _)| b)
+            .trim_matches(['\'', '"']);
+        if base.is_empty() {
+            return false;
+        }
+        if crate::safety::checker::validation::DENIED_ENV_VARS
+            .iter()
+            .any(|d| base.eq_ignore_ascii_case(d))
+            || crate::safety::git_exec::is_git_config_env(base)
+        {
+            return true;
+        }
+        let upper = base.to_ascii_uppercase();
+        matches!(
+            upper.as_str(),
+            "ENV"
+                | "GLOBIGNORE"
+                | "FIGNORE"
+                | "EXECIGNORE"
+                | "SHELLOPTS"
+                | "BASHOPTS"
+                | "POSIXLY_CORRECT"
+                | "SHLIB_PATH"
+                | "LIBPATH"
+                | "LD_ORIGIN_PATH"
+                | "LD_PROFILE"
+                | "LD_DYNAMIC_WEAK"
+        ) || upper.starts_with("DYLD_")
+            || upper.starts_with("BASH_FUNC_")
+    }
+
+    fn reject_denied_workflow_shell_var(name: &str, raw_display: &str) -> Result<()> {
+        if Self::is_denied_workflow_shell_var(name) {
+            anyhow::bail!(
+                "Workflow shell environment variable '{}' in '{}' is refused for private discovery and execution safety",
+                name,
+                raw_display
+            );
+        }
+        Ok(())
+    }
+
+    fn substitute_workflow_positional_args(body: &str, args: &[&str]) -> Option<String> {
+        if args.is_empty() {
+            return None;
+        }
+        let mut out = body.to_string();
+        for idx in (1..=9).rev() {
+            let rep = args.get(idx - 1).copied().unwrap_or("");
+            if rep.contains(['$', '`', ';', '|', '&', '\n', '\r']) {
+                continue;
+            }
+            out = out.replace(&format!("${{{idx}}}"), rep);
+            out = out.replace(&format!("${idx}"), rep);
+        }
+        if args
+            .iter()
+            .all(|a| !a.contains(['$', '`', ';', '|', '&', '\n', '\r']))
+        {
+            let joined = args.join(" ");
+            out = out.replace("\"$@\"", &joined);
+            out = out.replace("${@}", &joined);
+            out = out.replace("$@", &joined);
+            out = out.replace("\"$*\"", &joined);
+            out = out.replace("${*}", &joined);
+            out = out.replace("$*", &joined);
+        }
+        (out != body).then_some(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_and_read_workflow_script(
+        script_text: &str,
+        has_unquoted_tilde: bool,
+        raw_display: &str,
+        require_slash: bool,
+        label: &str,
+        entry_states: &[ShellDirState],
+        mutated_paths: &std::collections::HashSet<PathBuf>,
+        workflow_root: &Path,
+        checker: &crate::safety::SafetyChecker,
+    ) -> Result<(PathBuf, String)> {
+        if script_text.is_empty() {
+            anyhow::bail!(
+                "Workflow shell '{}' requires a non-empty script path operand (refused for private discovery safety)",
+                label
+            );
+        }
+        if has_unquoted_tilde
+            && script_text != "~"
+            && !script_text.starts_with("~/")
+            && !script_text.starts_with("~\\")
+        {
+            anyhow::bail!(
+                "Workflow shell '{}' target '{}' uses unsupported tilde expansion (refused for private discovery safety)",
+                label,
+                raw_display
+            );
+        }
+
+        let validator = crate::safety::path_validator::PathValidator::new(
+            &checker.config,
+            checker.working_dir.clone(),
+        );
+        let mut unique_real_path: Option<PathBuf> = None;
+        let mut script_body_opt: Option<String> = None;
+
+        for st in entry_states {
+            if has_unquoted_tilde && st.home_unset {
+                anyhow::bail!(
+                    "Workflow shell '{}' target '{}' uses tilde expansion after 'unset HOME' (refused for private discovery safety)",
+                    label,
+                    raw_display
+                );
+            }
+            let expanded_target = if has_unquoted_tilde {
+                if let Some(custom_home) = &st.home {
+                    if script_text == "~" {
+                        custom_home.logical.to_string_lossy().into_owned()
+                    } else {
+                        let rest = script_text
+                            .strip_prefix("~/")
+                            .or_else(|| script_text.strip_prefix("~\\"))
+                            .unwrap_or("");
+                        if custom_home.logical != custom_home.physical {
+                            let phys_t = custom_home.physical.join(rest);
+                            Self::inspect_path_for_private_discovery(
+                                &phys_t,
+                                workflow_root,
+                                "script",
+                                raw_display,
+                                0,
+                            )?;
+                        }
+                        custom_home
+                            .logical
+                            .join(rest)
+                            .to_string_lossy()
+                            .into_owned()
+                    }
+                } else {
+                    Self::expand_workflow_tilde(script_text)
+                }
+            } else {
+                script_text.to_string()
+            };
+            if require_slash
+                && !expanded_target.contains('/')
+                && !(cfg!(windows) && expanded_target.contains('\\'))
+            {
+                anyhow::bail!(
+                    "Workflow shell '{}' bare filename '{}' searches PATH and is refused for private discovery safety; use an explicit path like './{}'",
+                    label,
+                    raw_display,
+                    raw_display
+                );
+            }
+            let script_rel = Path::new(&expanded_target);
+            Self::reject_private_discovery_components(script_rel, "script", raw_display)?;
+
+            let cwd = st.cwd();
+            Self::inspect_path_for_private_discovery(
+                script_rel,
+                &cwd.physical,
+                "script",
+                raw_display,
+                0,
+            )?;
+            if !script_rel.is_absolute() && cwd.logical != cwd.physical {
+                Self::inspect_path_for_private_discovery(
+                    script_rel,
+                    &cwd.logical,
+                    "script",
+                    raw_display,
+                    0,
+                )?;
+                let logical_cand = Self::normalize_logical_path(&cwd.logical.join(script_rel));
+                let phys_cand = cwd.physical.join(script_rel);
+                if logical_cand.canonicalize().ok() != phys_cand.canonicalize().ok() {
+                    anyhow::bail!(
+                        "Workflow shell '{}' target '{}' resolves ambiguously between logical and physical working directories (refused for private discovery safety)",
+                        label,
+                        raw_display
+                    );
+                }
+            }
+            let candidate = if script_rel.is_absolute() {
+                script_rel.to_path_buf()
+            } else {
+                cwd.physical.join(script_rel)
+            };
+            let norm_candidate = Self::normalize_logical_path(&candidate);
+            if mutated_paths.contains(&norm_candidate) {
+                anyhow::bail!(
+                    "Workflow shell '{}' refuses to execute script '{}' modified earlier in the same command (refused for private discovery safety)",
+                    label,
+                    raw_display
+                );
+            }
+            checker.check_path(&candidate.to_string_lossy())?;
+            let opened = validator
+                .open_regular_file(&candidate.to_string_lossy())
+                .map_err(|e| {
+                    anyhow!(
+                        "Workflow shell '{}' cannot safely open regular file '{}' (refused for private discovery safety): {}",
+                        label,
+                        raw_display,
+                        e
+                    )
+                })?;
+            if mutated_paths.contains(&opened.real_path) {
+                anyhow::bail!(
+                    "Workflow shell '{}' refuses to execute script '{}' modified earlier in the same command (refused for private discovery safety)",
+                    label,
+                    raw_display
+                );
+            }
+            if !opened.real_path.starts_with(workflow_root)
+                && !opened.real_path.starts_with(&checker.working_dir)
+            {
+                anyhow::bail!(
+                    "Workflow shell '{}' target '{}' resolved outside project scope (refused for private discovery safety)",
+                    label,
+                    raw_display
+                );
+            }
+            Self::reject_private_discovery_components(&opened.real_path, "script", raw_display)?;
+            if let Some(prev) = &unique_real_path {
+                if prev != &opened.real_path {
+                    anyhow::bail!(
+                        "Workflow shell '{}' target '{}' resolves to multiple distinct scripts across candidate working directories (refused for private discovery safety)",
+                        label,
+                        raw_display
+                    );
+                }
+            } else {
+                let content = crate::tools::file::read_handle_to_string_capped(
+                    opened.file,
+                    crate::tools::file::MAX_SOURCE_READ_SIZE,
+                )
+                .map_err(|e| {
+                    anyhow!(
+                        "Workflow shell '{}' cannot read '{}' (refused for private discovery safety): {}",
+                        label,
+                        raw_display,
+                        e
+                    )
+                })?;
+                unique_real_path = Some(opened.real_path);
+                script_body_opt = Some(content);
+            }
+        }
+
+        let (Some(real_path), Some(body)) = (unique_real_path, script_body_opt) else {
+            anyhow::bail!(
+                "Workflow shell '{}' target '{}' could not be resolved against active working directory state",
+                label,
+                raw_display
+            );
+        };
+        Ok((real_path, body))
+    }
+
     fn vet_direct_argv_tokens(
         argv: &[String],
         canonical_dir: &std::path::Path,
         checker: &crate::safety::SafetyChecker,
     ) -> Result<()> {
+        let mut cmd_idx = 0usize;
+        while cmd_idx < argv.len() {
+            let base = std::path::Path::new(&argv[cmd_idx])
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&argv[cmd_idx])
+                .to_ascii_lowercase();
+            if matches!(
+                base.as_str(),
+                "env" | "command" | "time" | "nice" | "nohup" | "stdbuf" | "builtin" | "exec"
+            ) {
+                cmd_idx += 1;
+                while cmd_idx < argv.len() {
+                    let t = &argv[cmd_idx];
+                    if t == "--" {
+                        cmd_idx += 1;
+                        break;
+                    }
+                    if t.starts_with('-') {
+                        if base == "env"
+                            && (t == "-C"
+                                || t.starts_with("-C")
+                                || t == "--chdir"
+                                || t.starts_with("--chdir="))
+                        {
+                            anyhow::bail!(
+                                "Workflow shell env chdir option '{}' is refused for private discovery safety",
+                                t
+                            );
+                        }
+                        cmd_idx += 1;
+                        continue;
+                    }
+                    if let Some((var_name, _)) = t.split_once('=') {
+                        Self::reject_denied_workflow_shell_var(var_name, t)?;
+                        let var_trimmed = var_name.trim().trim_matches(['\'', '"']);
+                        if var_trimmed.eq_ignore_ascii_case("OLDPWD")
+                            || var_trimmed.eq_ignore_ascii_case("HOME")
+                        {
+                            anyhow::bail!(
+                                "Workflow shell direct env '{}' override '{}' is refused for private discovery safety",
+                                var_trimmed,
+                                t
+                            );
+                        }
+                        cmd_idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
         for (idx, token) in argv.iter().enumerate() {
             let kind = if idx == 0 { "executable" } else { "operand" };
             let eq_value = (idx > 0)
@@ -3425,6 +4808,132 @@ impl WorkflowExecutor {
                         || probe.exists());
                 if is_explicit_exec_path || is_existing_or_slashed_operand {
                     checker.check_path(&probe.to_string_lossy())?;
+                }
+            }
+        }
+
+        if let Some(exec_tok) = argv.get(cmd_idx) {
+            let exec_base = std::path::Path::new(exec_tok)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(exec_tok)
+                .to_ascii_lowercase();
+            if matches!(
+                exec_base.as_str(),
+                "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "csh" | "tcsh"
+            ) {
+                let mut k = cmd_idx + 1;
+                let mut has_c = false;
+                let mut has_s = false;
+                let mut inline_c: Option<&str> = None;
+                while k < argv.len() {
+                    let t = argv[k].as_str();
+                    if t == "--" {
+                        k += 1;
+                        break;
+                    }
+                    if let Some(val) = t.strip_prefix("--command=") {
+                        has_c = true;
+                        inline_c = Some(val);
+                        k += 1;
+                        break;
+                    }
+                    if t == "--command" || t == "-c" {
+                        has_c = true;
+                        k += 1;
+                        break;
+                    }
+                    if matches!(t, "-o" | "+o") {
+                        k += 2;
+                        continue;
+                    }
+                    if t.starts_with("--") {
+                        if matches!(
+                            t,
+                            "--norc" | "--noprofile" | "--posix" | "--login" | "--noediting"
+                        ) {
+                            k += 1;
+                            continue;
+                        }
+                        anyhow::bail!(
+                            "Workflow shell '{}' option '{}' is unsupported (refused for private discovery safety)",
+                            exec_base,
+                            t
+                        );
+                    }
+                    if (t.starts_with('-') || t.starts_with('+')) && t.len() > 1 {
+                        if t[1..].contains('s') {
+                            has_s = true;
+                        }
+                        if t.starts_with('-') && t[1..].contains('c') {
+                            has_c = true;
+                            k += 1;
+                            break;
+                        }
+                        k += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if has_c {
+                    let (script_str, extra_start) = if let Some(s) = inline_c {
+                        (s, k)
+                    } else if let Some(s) = argv.get(k) {
+                        (s.as_str(), k + 1)
+                    } else {
+                        anyhow::bail!(
+                            "Workflow shell '{}' '-c' is missing script operand",
+                            exec_base
+                        );
+                    };
+                    checker.check_shell_command_in(
+                        script_str,
+                        Some(&canonical_dir.to_string_lossy()),
+                    )?;
+                    Self::vet_literal_shell_command(script_str, canonical_dir, checker)?;
+                    let extra: Vec<&str> = argv
+                        .get(extra_start + 1..)
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    if let Some(exp) = Self::substitute_workflow_positional_args(script_str, &extra)
+                    {
+                        checker
+                            .check_shell_command_in(&exp, Some(&canonical_dir.to_string_lossy()))?;
+                        Self::vet_literal_shell_command(&exp, canonical_dir, checker)?;
+                    }
+                } else if has_s || k >= argv.len() || argv[k] == "-" {
+                    anyhow::bail!(
+                        "Workflow shell '{}' reading standard input is refused for private discovery safety",
+                        exec_base
+                    );
+                } else {
+                    let script_arg = &argv[k];
+                    let init_state = ShellDirState::initial(TrackedDir {
+                        logical: canonical_dir.to_path_buf(),
+                        physical: canonical_dir.to_path_buf(),
+                    });
+                    let (_, body) = Self::open_and_read_workflow_script(
+                        script_arg,
+                        script_arg.starts_with('~'),
+                        script_arg,
+                        false,
+                        &exec_base,
+                        std::slice::from_ref(&init_state),
+                        &std::collections::HashSet::new(),
+                        canonical_dir,
+                        checker,
+                    )?;
+                    checker
+                        .check_shell_command_in(&body, Some(&canonical_dir.to_string_lossy()))?;
+                    Self::vet_literal_shell_command(&body, canonical_dir, checker)?;
+                    let extra: Vec<&str> = argv[k + 1..].iter().map(String::as_str).collect();
+                    if let Some(exp) = Self::substitute_workflow_positional_args(&body, &extra) {
+                        checker
+                            .check_shell_command_in(&exp, Some(&canonical_dir.to_string_lossy()))?;
+                        Self::vet_literal_shell_command(&exp, canonical_dir, checker)?;
+                    }
                 }
             }
         }
@@ -3828,11 +5337,11 @@ impl WorkflowExecutor {
         canonical_dir: &std::path::Path,
         checker: &crate::safety::SafetyChecker,
     ) -> Result<()> {
-        let initial = TrackedDir {
+        let initial = ShellDirState::initial(TrackedDir {
             logical: canonical_dir.to_path_buf(),
             physical: canonical_dir.to_path_buf(),
-        };
-        let _ = Self::vet_literal_shell_command_with_states(
+        });
+        let _ = Self::vet_literal_shell_command_from_states(
             cmd,
             std::slice::from_ref(&initial),
             canonical_dir,
@@ -3842,469 +5351,665 @@ impl WorkflowExecutor {
         Ok(())
     }
 
-    fn vet_literal_shell_command_with_states(
+    fn vet_literal_shell_command_from_states(
         cmd: &str,
-        initial_cwds: &[TrackedDir],
+        initial_states: &[ShellDirState],
         workflow_root: &std::path::Path,
         checker: &crate::safety::SafetyChecker,
         recursion_depth: usize,
     ) -> Result<Vec<ShellDirState>> {
-        if recursion_depth > 16 {
-            anyhow::bail!("Workflow shell command exceeded nested command depth limit");
-        }
+        let mut func_table = std::collections::BTreeMap::new();
+        let mut active_funcs = Vec::new();
+        let mut active_sources = Vec::new();
+        let mut mutated_paths = std::collections::HashSet::new();
+        let items = Self::parse_workflow_shell_items(cmd)?;
+        Self::vet_shell_items_with_full_state(
+            &items,
+            initial_states,
+            &mut func_table,
+            &mut active_funcs,
+            &mut active_sources,
+            &mut mutated_paths,
+            None,
+            workflow_root,
+            checker,
+            recursion_depth,
+            0,
+        )
+    }
 
-        #[derive(Clone, Debug)]
-        enum ExpansionKind {
-            Arithmetic,
-            CommandSub(String),
-            Parameter,
+    fn validate_workflow_shell_func_name(fn_word: &ShellWord) -> Result<String> {
+        if !fn_word.raw_text.is_empty() {
+            Self::reject_private_discovery_in_token_fragments(
+                &fn_word.raw_text,
+                "executable",
+                fn_word.display(),
+            )?;
         }
-
-        #[derive(Clone, Debug)]
-        struct WordExpansion {
-            kind: ExpansionKind,
-            quoted: bool,
+        if !fn_word.text.is_empty() {
+            Self::reject_private_discovery_in_token_fragments(
+                &fn_word.text,
+                "executable",
+                fn_word.display(),
+            )?;
         }
-
-        #[derive(Clone, Debug, Default)]
-        struct ShellWord {
-            text: String,
-            raw_text: String,
-            chars: Vec<ShellChar>,
-            was_quoted: bool,
-            has_literal_chars: bool,
-            expansions: Vec<WordExpansion>,
+        if fn_word.text.is_empty()
+            || fn_word.has_dynamic_expansion()
+            || Self::chars_have_unquoted_brace_or_glob(&fn_word.chars)
+        {
+            anyhow::bail!(
+                "Workflow shell function name '{}' uses dynamic expansion or globbing (refused for private discovery safety)",
+                fn_word.display()
+            );
         }
+        if fn_word.text.contains(['/', '\\', '\0']) {
+            anyhow::bail!(
+                "Workflow shell function name '{}' contains path separator or NUL (refused for private discovery safety)",
+                fn_word.display()
+            );
+        }
+        let lower = fn_word.text.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "cd" | "pushd"
+                | "popd"
+                | "."
+                | "source"
+                | "eval"
+                | "exec"
+                | "env"
+                | "command"
+                | "builtin"
+                | "export"
+                | "local"
+                | "declare"
+                | "typeset"
+                | "readonly"
+                | "unset"
+                | "read"
+                | "printf"
+                | "return"
+                | "break"
+                | "continue"
+                | "exit"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "dash"
+                | "ksh"
+                | "fish"
+                | "csh"
+                | "tcsh"
+                | "test"
+                | "["
+                | "[["
+                | "time"
+                | "nice"
+                | "nohup"
+                | "stdbuf"
+        ) {
+            anyhow::bail!(
+                "Workflow shell function '{}' redefines shell builtin or wrapper (refused for private discovery safety)",
+                fn_word.display()
+            );
+        }
+        Ok(fn_word.text.clone())
+    }
 
-        impl ShellWord {
-            fn display(&self) -> &str {
-                if self.raw_text.is_empty() {
-                    &self.text
-                } else {
-                    &self.raw_text
+    fn static_vet_func_body_items(items: &[ShellItem]) -> Result<()> {
+        for item in items {
+            if let ShellItem::Segment(seg) = item {
+                for nested in &seg.nested_cmds {
+                    Self::reject_private_discovery_in_token_fragments(
+                        nested,
+                        "command substitution",
+                        nested,
+                    )?;
+                }
+                for word in &seg.words {
+                    if !word.raw_text.is_empty() {
+                        Self::reject_private_discovery_in_token_fragments(
+                            &word.raw_text,
+                            "operand",
+                            word.display(),
+                        )?;
+                    }
+                    if !word.text.is_empty() {
+                        Self::reject_private_discovery_in_token_fragments(
+                            &word.text,
+                            "operand",
+                            word.display(),
+                        )?;
+                    }
+                    if let Some((var_name, _)) = word.text.split_once('=') {
+                        if !word.text.starts_with('-') {
+                            Self::reject_denied_workflow_shell_var(var_name, word.display())?;
+                        }
+                    }
+                }
+                for redir in &seg.redirects {
+                    if !redir.target.raw_text.is_empty() {
+                        Self::reject_private_discovery_in_token_fragments(
+                            &redir.target.raw_text,
+                            "redirection",
+                            redir.target.display(),
+                        )?;
+                    }
+                    if !redir.target.text.is_empty() {
+                        Self::reject_private_discovery_in_token_fragments(
+                            &redir.target.text,
+                            "redirection",
+                            redir.target.display(),
+                        )?;
+                    }
+                }
+                for body in &seg.heredoc_bodies {
+                    Self::reject_private_discovery_in_token_fragments(
+                        body,
+                        "heredoc",
+                        "<heredoc>",
+                    )?;
                 }
             }
+        }
+        Ok(())
+    }
 
-            fn has_dynamic_expansion(&self) -> bool {
-                !self.expansions.is_empty()
+    fn extract_func_body_items(
+        items: &[ShellItem],
+        body_start: usize,
+        fn_name: &str,
+    ) -> Result<(Vec<ShellItem>, SegTermOp, Vec<ShellRedirect>, usize)> {
+        let Some(first) = items.get(body_start) else {
+            anyhow::bail!("Workflow shell function '{}' has a missing body", fn_name);
+        };
+        match first {
+            ShellItem::EnterSubshell => {
+                let mut sub_depth = 0usize;
+                for (j, it) in items.iter().enumerate().skip(body_start) {
+                    match it {
+                        ShellItem::EnterSubshell => sub_depth += 1,
+                        ShellItem::ExitSubshell { term_op } => {
+                            if sub_depth == 0 {
+                                anyhow::bail!(
+                                    "Workflow shell function '{}' has unmatched ')'",
+                                    fn_name
+                                );
+                            }
+                            sub_depth -= 1;
+                            if sub_depth == 0 {
+                                let (mut body_end, mut def_op, mut redirs) =
+                                    (j, *term_op, Vec::new());
+                                if let Some(ShellItem::Segment(rseg)) = items.get(j + 1) {
+                                    if rseg.words.is_empty() && !rseg.redirects.is_empty() {
+                                        body_end = j + 1;
+                                        def_op = rseg.term_op;
+                                        redirs = rseg.redirects.clone();
+                                    }
+                                }
+                                let mut body = items[body_start..=body_end].to_vec();
+                                match body.last_mut() {
+                                    Some(ShellItem::ExitSubshell { term_op: op }) => {
+                                        *op = SegTermOp::Seq
+                                    }
+                                    Some(ShellItem::Segment(s)) => s.term_op = SegTermOp::Seq,
+                                    _ => {}
+                                }
+                                return Ok((body, def_op, redirs, body_end + 1));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                anyhow::bail!(
+                    "Workflow shell function '{}' has unclosed subshell body",
+                    fn_name
+                )
             }
-
-            fn has_concatenated_expansion(&self) -> bool {
-                !self.expansions.is_empty() && (self.has_literal_chars || self.expansions.len() > 1)
+            ShellItem::Segment(first_seg) => {
+                let valid_open = first_seg.words.first().is_some_and(|w| {
+                    !w.was_quoted
+                        && !w.has_dynamic_expansion()
+                        && matches!(
+                            w.text.as_str(),
+                            "{" | "if" | "while" | "until" | "for" | "select" | "case"
+                        )
+                });
+                if !valid_open {
+                    anyhow::bail!(
+                        "Workflow shell function '{}' must use a compound body ('{{ ... }}', '( ... )', 'if', 'while', 'for', or 'case')",
+                        fn_name
+                    );
+                }
+                let (mut compound_depth, mut sub_depth) = (0usize, 0usize);
+                for (j, it) in items.iter().enumerate().skip(body_start) {
+                    match it {
+                        ShellItem::EnterSubshell => sub_depth += 1,
+                        ShellItem::ExitSubshell { .. } => {
+                            if sub_depth == 0 {
+                                anyhow::bail!(
+                                    "Workflow shell function '{}' has unmatched ')'",
+                                    fn_name
+                                );
+                            }
+                            sub_depth -= 1;
+                        }
+                        ShellItem::Segment(s) if !s.is_case_pattern => {
+                            let mut idx = 0usize;
+                            while idx < s.words.len() {
+                                let w = &s.words[idx];
+                                if w.was_quoted || w.has_dynamic_expansion() {
+                                    break;
+                                }
+                                match w.text.as_str() {
+                                    "!" | "then" | "elif" | "else" | "do" => idx += 1,
+                                    "{" | "if" | "while" | "until" => {
+                                        compound_depth += 1;
+                                        idx += 1;
+                                    }
+                                    "for" | "select" | "case" => {
+                                        compound_depth += 1;
+                                        break;
+                                    }
+                                    "fi" | "done" | "esac" | "}" if idx + 1 >= s.words.len() => {
+                                        if compound_depth == 0 {
+                                            anyhow::bail!(
+                                                "Workflow shell function '{}' has unmatched '{}'",
+                                                fn_name,
+                                                w.text
+                                            );
+                                        }
+                                        compound_depth -= 1;
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            if sub_depth == 0 && compound_depth == 0 {
+                                let (def_op, redirs) = (s.term_op, s.redirects.clone());
+                                let mut body = items[body_start..=j].to_vec();
+                                if let Some(ShellItem::Segment(last_seg)) = body.last_mut() {
+                                    last_seg.term_op = SegTermOp::Seq;
+                                }
+                                return Ok((body, def_op, redirs, j + 1));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                anyhow::bail!(
+                    "Workflow shell function '{}' has unclosed compound body",
+                    fn_name
+                )
             }
-
-            fn has_unquoted_leading_tilde(&self) -> bool {
-                self.chars.first().is_some_and(|c| !c.quoted && c.ch == '~')
+            ShellItem::ExitSubshell { .. } => {
+                anyhow::bail!(
+                    "Workflow shell function '{}' starts with unexpected ')'",
+                    fn_name
+                )
+            }
+            ShellItem::FuncDefHeader { .. } => {
+                anyhow::bail!("Workflow shell function '{}' cannot wrap another function header without braces", fn_name)
             }
         }
+    }
 
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        enum RedirKind {
-            Input,
-            Output,
-            ReadWrite,
-            DupIn,
-            DupOut,
-            HereDoc { strip_tabs: bool },
-            HereString,
+    fn read_one_shell_word(
+        input: &str,
+        i: &mut usize,
+        nested_cmds: &mut Vec<String>,
+    ) -> Result<Option<ShellWord>> {
+        let bytes = input.as_bytes();
+        while *i < bytes.len() {
+            if matches!(bytes[*i], b' ' | b'\t') {
+                *i += 1;
+                continue;
+            }
+            if bytes[*i] == b'\\' && *i + 1 < bytes.len() && bytes[*i + 1] == b'\n' {
+                *i += 2;
+                continue;
+            }
+            break;
+        }
+        if *i >= bytes.len() {
+            return Ok(None);
         }
 
-        #[derive(Clone, Debug)]
-        struct ShellRedirect {
-            kind: RedirKind,
-            target: ShellWord,
-        }
+        let word_start = *i;
+        let mut word = ShellWord::default();
+        let mut active = false;
 
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-        enum SegTermOp {
-            #[default]
-            Seq,
-            And,
-            Or,
-            Pipe,
-            CaseArmEnd {
-                fallthrough: bool,
-            },
-        }
-
-        #[derive(Clone, Debug, Default)]
-        struct ShellSegment {
-            words: Vec<ShellWord>,
-            redirects: Vec<ShellRedirect>,
-            heredoc_bodies: Vec<String>,
-            nested_cmds: Vec<String>,
-            isolated_stage: bool,
-            starts_func_def: bool,
-            is_case_pattern: bool,
-            term_op: SegTermOp,
-        }
-
-        #[derive(Clone, Debug)]
-        enum ShellItem {
-            EnterSubshell,
-            ExitSubshell { term_op: SegTermOp },
-            Segment(ShellSegment),
-        }
-
-        fn read_one_shell_word(
-            input: &str,
-            i: &mut usize,
-            nested_cmds: &mut Vec<String>,
-        ) -> Result<Option<ShellWord>> {
-            let bytes = input.as_bytes();
-            while *i < bytes.len() {
-                if matches!(bytes[*i], b' ' | b'\t') {
+        while *i < bytes.len() {
+            let b = bytes[*i];
+            if matches!(
+                b,
+                b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>'
+            ) {
+                break;
+            }
+            if b == b'#' && !active {
+                while *i < bytes.len() && bytes[*i] != b'\n' {
                     *i += 1;
-                    continue;
-                }
-                if bytes[*i] == b'\\' && *i + 1 < bytes.len() && bytes[*i + 1] == b'\n' {
-                    *i += 2;
-                    continue;
                 }
                 break;
             }
-            if *i >= bytes.len() {
-                return Ok(None);
-            }
-
-            let word_start = *i;
-            let mut word = ShellWord::default();
-            let mut active = false;
-
-            while *i < bytes.len() {
-                let b = bytes[*i];
-                if matches!(
-                    b,
-                    b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>'
-                ) {
-                    break;
-                }
-                if b == b'#' && !active {
-                    while *i < bytes.len() && bytes[*i] != b'\n' {
+            if b == b'\\' {
+                *i += 1;
+                if *i < bytes.len() {
+                    if bytes[*i] == b'\n' {
                         *i += 1;
+                        continue;
                     }
-                    break;
+                    active = true;
+                    word.was_quoted = true;
+                    word.has_literal_chars = true;
+                    let ch = input[*i..].chars().next().unwrap_or_default();
+                    word.text.push(ch);
+                    word.chars.push(ShellChar { ch, quoted: true });
+                    *i += ch.len_utf8();
                 }
-                if b == b'\\' {
+                continue;
+            }
+            if b == b'$' {
+                let next_idx = WorkflowExecutor::skip_backslash_lf(bytes, *i + 1);
+                if next_idx < bytes.len() && bytes[next_idx] == b'\'' {
+                    active = true;
+                    word.was_quoted = true;
+                    let (decoded, used) =
+                        WorkflowExecutor::decode_ansi_c_shell_quote(&input[next_idx + 1..])?;
+                    if !decoded.is_empty() {
+                        word.has_literal_chars = true;
+                    }
+                    word.text.push_str(&decoded);
+                    for ch in decoded.chars() {
+                        word.chars.push(ShellChar { ch, quoted: true });
+                    }
+                    *i = next_idx + 1 + used;
+                    continue;
+                }
+            }
+            if b == b'\'' {
+                active = true;
+                word.was_quoted = true;
+                *i += 1;
+                let start = *i;
+                while *i < bytes.len() && bytes[*i] != b'\'' {
                     *i += 1;
-                    if *i < bytes.len() {
+                }
+                if *i >= bytes.len() {
+                    anyhow::bail!("Unclosed single quote in workflow shell command");
+                }
+                if *i > start {
+                    word.has_literal_chars = true;
+                }
+                let slice = &input[start..*i];
+                word.text.push_str(slice);
+                for ch in slice.chars() {
+                    word.chars.push(ShellChar { ch, quoted: true });
+                }
+                *i += 1;
+                continue;
+            }
+            let locale_quote_idx = (b == b'$')
+                .then(|| WorkflowExecutor::skip_backslash_lf(bytes, *i + 1))
+                .filter(|&idx| idx < bytes.len() && bytes[idx] == b'"');
+            if b == b'"' || locale_quote_idx.is_some() {
+                active = true;
+                word.was_quoted = true;
+                let is_locale_quote = locale_quote_idx.is_some();
+                let exp_is_quoted = !is_locale_quote;
+                if let Some(q_idx) = locale_quote_idx {
+                    *i = q_idx + 1;
+                } else {
+                    *i += 1;
+                }
+                let mut closed = false;
+                while *i < bytes.len() {
+                    let db = bytes[*i];
+                    if db == b'"' {
+                        *i += 1;
+                        closed = true;
+                        break;
+                    }
+                    if db == b'\\' {
+                        *i += 1;
+                        if *i >= bytes.len() {
+                            anyhow::bail!("Unclosed double quote in workflow shell command");
+                        }
                         if bytes[*i] == b'\n' {
                             *i += 1;
                             continue;
                         }
-                        active = true;
-                        word.was_quoted = true;
-                        word.has_literal_chars = true;
                         let ch = input[*i..].chars().next().unwrap_or_default();
+                        if !matches!(ch, '"' | '\\' | '$' | '`') {
+                            word.text.push('\\');
+                            word.chars.push(ShellChar {
+                                ch: '\\',
+                                quoted: true,
+                            });
+                        }
                         word.text.push(ch);
                         word.chars.push(ShellChar { ch, quoted: true });
+                        word.has_literal_chars = true;
                         *i += ch.len_utf8();
-                    }
-                    continue;
-                }
-                if b == b'$' {
-                    let next_idx = WorkflowExecutor::skip_backslash_lf(bytes, *i + 1);
-                    if next_idx < bytes.len() && bytes[next_idx] == b'\'' {
-                        active = true;
-                        word.was_quoted = true;
-                        let (decoded, used) =
-                            WorkflowExecutor::decode_ansi_c_shell_quote(&input[next_idx + 1..])?;
-                        if !decoded.is_empty() {
-                            word.has_literal_chars = true;
-                        }
-                        word.text.push_str(&decoded);
-                        for ch in decoded.chars() {
-                            word.chars.push(ShellChar { ch, quoted: true });
-                        }
-                        *i = next_idx + 1 + used;
                         continue;
                     }
-                }
-                if b == b'\'' {
-                    active = true;
-                    word.was_quoted = true;
-                    *i += 1;
-                    let start = *i;
-                    while *i < bytes.len() && bytes[*i] != b'\'' {
-                        *i += 1;
-                    }
-                    if *i >= bytes.len() {
-                        anyhow::bail!("Unclosed single quote in workflow shell command");
-                    }
-                    if *i > start {
-                        word.has_literal_chars = true;
-                    }
-                    let slice = &input[start..*i];
-                    word.text.push_str(slice);
-                    for ch in slice.chars() {
-                        word.chars.push(ShellChar { ch, quoted: true });
-                    }
-                    *i += 1;
-                    continue;
-                }
-                let locale_quote_idx = (b == b'$')
-                    .then(|| WorkflowExecutor::skip_backslash_lf(bytes, *i + 1))
-                    .filter(|&idx| idx < bytes.len() && bytes[idx] == b'"');
-                if b == b'"' || locale_quote_idx.is_some() {
-                    active = true;
-                    word.was_quoted = true;
-                    let is_locale_quote = locale_quote_idx.is_some();
-                    let exp_is_quoted = !is_locale_quote;
-                    if let Some(q_idx) = locale_quote_idx {
-                        *i = q_idx + 1;
-                    } else {
-                        *i += 1;
-                    }
-                    let mut closed = false;
-                    while *i < bytes.len() {
-                        let db = bytes[*i];
-                        if db == b'"' {
-                            *i += 1;
-                            closed = true;
-                            break;
-                        }
-                        if db == b'\\' {
-                            *i += 1;
-                            if *i >= bytes.len() {
-                                anyhow::bail!("Unclosed double quote in workflow shell command");
-                            }
-                            if bytes[*i] == b'\n' {
-                                *i += 1;
-                                continue;
-                            }
-                            let ch = input[*i..].chars().next().unwrap_or_default();
-                            if !matches!(ch, '"' | '\\' | '$' | '`') {
-                                word.text.push('\\');
-                                word.chars.push(ShellChar {
-                                    ch: '\\',
-                                    quoted: true,
+                    if db == b'$' {
+                        let next_idx = WorkflowExecutor::skip_backslash_lf(bytes, *i + 1);
+                        if next_idx < bytes.len() && bytes[next_idx] == b'(' {
+                            let (is_arith, inner, used) =
+                                WorkflowExecutor::extract_dollar_paren_shell(
+                                    &input[next_idx + 1..],
+                                )?;
+                            if is_arith {
+                                WorkflowExecutor::collect_cmdsubs_from_text(&inner, nested_cmds)?;
+                                word.text.push_str(&inner);
+                                word.expansions.push(WordExpansion {
+                                    kind: ExpansionKind::Arithmetic,
+                                    quoted: exp_is_quoted,
+                                });
+                            } else {
+                                nested_cmds.push(inner.clone());
+                                word.text.push_str("__selfware_cmdsub__");
+                                word.expansions.push(WordExpansion {
+                                    kind: ExpansionKind::CommandSub(inner),
+                                    quoted: exp_is_quoted,
                                 });
                             }
-                            word.text.push(ch);
-                            word.chars.push(ShellChar { ch, quoted: true });
-                            word.has_literal_chars = true;
-                            *i += ch.len_utf8();
+                            *i = next_idx + 1 + used;
                             continue;
                         }
-                        if db == b'$' {
-                            let next_idx = WorkflowExecutor::skip_backslash_lf(bytes, *i + 1);
-                            if next_idx < bytes.len() && bytes[next_idx] == b'(' {
-                                let (is_arith, inner, used) =
-                                    WorkflowExecutor::extract_dollar_paren_shell(
-                                        &input[next_idx + 1..],
-                                    )?;
-                                if is_arith {
-                                    WorkflowExecutor::collect_cmdsubs_from_text(
-                                        &inner,
-                                        nested_cmds,
-                                    )?;
-                                    word.text.push_str(&inner);
-                                    word.expansions.push(WordExpansion {
-                                        kind: ExpansionKind::Arithmetic,
-                                        quoted: exp_is_quoted,
-                                    });
-                                } else {
-                                    nested_cmds.push(inner.clone());
-                                    word.text.push_str("__selfware_cmdsub__");
-                                    word.expansions.push(WordExpansion {
-                                        kind: ExpansionKind::CommandSub(inner),
-                                        quoted: exp_is_quoted,
-                                    });
+                        if next_idx < bytes.len() && bytes[next_idx] == b'{' {
+                            let (param, used) = WorkflowExecutor::extract_braced_param_shell(
+                                &input[next_idx + 1..],
+                                nested_cmds,
+                            )?;
+                            word.text.push_str("${");
+                            word.text.push_str(&param);
+                            word.text.push('}');
+                            word.expansions.push(WordExpansion {
+                                kind: ExpansionKind::Parameter,
+                                quoted: exp_is_quoted,
+                            });
+                            *i = next_idx + 1 + used;
+                            continue;
+                        }
+                        if next_idx < bytes.len() {
+                            let next = bytes[next_idx];
+                            if next.is_ascii_alphabetic() || next == b'_' {
+                                let mut end = next_idx + 1;
+                                while end < bytes.len() {
+                                    if bytes[end] == b'\\'
+                                        && end + 1 < bytes.len()
+                                        && bytes[end + 1] == b'\n'
+                                    {
+                                        end += 2;
+                                        continue;
+                                    }
+                                    if bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' {
+                                        end += 1;
+                                    } else {
+                                        break;
+                                    }
                                 }
-                                *i = next_idx + 1 + used;
-                                continue;
-                            }
-                            if next_idx < bytes.len() && bytes[next_idx] == b'{' {
-                                let (param, used) = WorkflowExecutor::extract_braced_param_shell(
-                                    &input[next_idx + 1..],
-                                    nested_cmds,
-                                )?;
-                                word.text.push_str("${");
-                                word.text.push_str(&param);
-                                word.text.push('}');
+                                word.text.push_str(&input[*i..end]);
                                 word.expansions.push(WordExpansion {
                                     kind: ExpansionKind::Parameter,
                                     quoted: exp_is_quoted,
                                 });
-                                *i = next_idx + 1 + used;
+                                *i = end;
                                 continue;
                             }
-                            if next_idx < bytes.len() {
-                                let next = bytes[next_idx];
-                                if next.is_ascii_alphabetic() || next == b'_' {
-                                    let mut end = next_idx + 1;
-                                    while end < bytes.len() {
-                                        if bytes[end] == b'\\'
-                                            && end + 1 < bytes.len()
-                                            && bytes[end + 1] == b'\n'
-                                        {
-                                            end += 2;
-                                            continue;
-                                        }
-                                        if bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_'
-                                        {
-                                            end += 1;
-                                        } else {
-                                            break;
-                                        }
-                                    }
-                                    word.text.push_str(&input[*i..end]);
-                                    word.expansions.push(WordExpansion {
-                                        kind: ExpansionKind::Parameter,
-                                        quoted: exp_is_quoted,
-                                    });
-                                    *i = end;
-                                    continue;
-                                }
-                                if next.is_ascii_digit()
-                                    || matches!(
-                                        next,
-                                        b'@' | b'*' | b'#' | b'?' | b'-' | b'$' | b'!' | b'['
-                                    )
-                                {
-                                    word.text.push_str(&input[*i..next_idx + 1]);
-                                    word.expansions.push(WordExpansion {
-                                        kind: ExpansionKind::Parameter,
-                                        quoted: exp_is_quoted,
-                                    });
-                                    *i = next_idx + 1;
-                                    continue;
-                                }
+                            if next.is_ascii_digit()
+                                || matches!(
+                                    next,
+                                    b'@' | b'*' | b'#' | b'?' | b'-' | b'$' | b'!' | b'['
+                                )
+                            {
+                                word.text.push_str(&input[*i..next_idx + 1]);
+                                word.expansions.push(WordExpansion {
+                                    kind: ExpansionKind::Parameter,
+                                    quoted: exp_is_quoted,
+                                });
+                                *i = next_idx + 1;
+                                continue;
                             }
                         }
-                        if db == b'`' {
-                            let (inner, used) =
-                                WorkflowExecutor::extract_backtick_shell(&input[*i + 1..])?;
-                            nested_cmds.push(inner.clone());
-                            word.text.push_str("__selfware_cmdsub__");
-                            word.expansions.push(WordExpansion {
-                                kind: ExpansionKind::CommandSub(inner),
-                                quoted: exp_is_quoted,
-                            });
-                            *i += 1 + used;
-                            continue;
-                        }
-                        let ch = input[*i..].chars().next().unwrap_or_default();
-                        word.text.push(ch);
-                        word.chars.push(ShellChar { ch, quoted: true });
-                        word.has_literal_chars = true;
-                        *i += ch.len_utf8();
                     }
-                    if !closed {
-                        anyhow::bail!("Unclosed double quote in workflow shell command");
-                    }
-                    continue;
-                }
-                if b == b'$' {
-                    let next_idx = WorkflowExecutor::skip_backslash_lf(bytes, *i + 1);
-                    if next_idx < bytes.len() && bytes[next_idx] == b'(' {
-                        active = true;
-                        let (is_arith, inner, used) =
-                            WorkflowExecutor::extract_dollar_paren_shell(&input[next_idx + 1..])?;
-                        if is_arith {
-                            WorkflowExecutor::collect_cmdsubs_from_text(&inner, nested_cmds)?;
-                            word.text.push_str(&inner);
-                            word.expansions.push(WordExpansion {
-                                kind: ExpansionKind::Arithmetic,
-                                quoted: false,
-                            });
-                        } else {
-                            nested_cmds.push(inner.clone());
-                            word.text.push_str("__selfware_cmdsub__");
-                            word.expansions.push(WordExpansion {
-                                kind: ExpansionKind::CommandSub(inner),
-                                quoted: false,
-                            });
-                        }
-                        *i = next_idx + 1 + used;
+                    if db == b'`' {
+                        let (inner, used) =
+                            WorkflowExecutor::extract_backtick_shell(&input[*i + 1..])?;
+                        nested_cmds.push(inner.clone());
+                        word.text.push_str("__selfware_cmdsub__");
+                        word.expansions.push(WordExpansion {
+                            kind: ExpansionKind::CommandSub(inner),
+                            quoted: exp_is_quoted,
+                        });
+                        *i += 1 + used;
                         continue;
                     }
-                    if next_idx < bytes.len() && bytes[next_idx] == b'{' {
+                    let ch = input[*i..].chars().next().unwrap_or_default();
+                    word.text.push(ch);
+                    word.chars.push(ShellChar { ch, quoted: true });
+                    word.has_literal_chars = true;
+                    *i += ch.len_utf8();
+                }
+                if !closed {
+                    anyhow::bail!("Unclosed double quote in workflow shell command");
+                }
+                continue;
+            }
+            if b == b'$' {
+                let next_idx = WorkflowExecutor::skip_backslash_lf(bytes, *i + 1);
+                if next_idx < bytes.len() && bytes[next_idx] == b'(' {
+                    active = true;
+                    let (is_arith, inner, used) =
+                        WorkflowExecutor::extract_dollar_paren_shell(&input[next_idx + 1..])?;
+                    if is_arith {
+                        WorkflowExecutor::collect_cmdsubs_from_text(&inner, nested_cmds)?;
+                        word.text.push_str(&inner);
+                        word.expansions.push(WordExpansion {
+                            kind: ExpansionKind::Arithmetic,
+                            quoted: false,
+                        });
+                    } else {
+                        nested_cmds.push(inner.clone());
+                        word.text.push_str("__selfware_cmdsub__");
+                        word.expansions.push(WordExpansion {
+                            kind: ExpansionKind::CommandSub(inner),
+                            quoted: false,
+                        });
+                    }
+                    *i = next_idx + 1 + used;
+                    continue;
+                }
+                if next_idx < bytes.len() && bytes[next_idx] == b'{' {
+                    active = true;
+                    let (param, used) = WorkflowExecutor::extract_braced_param_shell(
+                        &input[next_idx + 1..],
+                        nested_cmds,
+                    )?;
+                    word.text.push_str("${");
+                    word.text.push_str(&param);
+                    word.text.push('}');
+                    word.expansions.push(WordExpansion {
+                        kind: ExpansionKind::Parameter,
+                        quoted: false,
+                    });
+                    *i = next_idx + 1 + used;
+                    continue;
+                }
+                if next_idx < bytes.len() {
+                    let next = bytes[next_idx];
+                    if next.is_ascii_alphabetic() || next == b'_' {
                         active = true;
-                        let (param, used) = WorkflowExecutor::extract_braced_param_shell(
-                            &input[next_idx + 1..],
-                            nested_cmds,
-                        )?;
-                        word.text.push_str("${");
-                        word.text.push_str(&param);
-                        word.text.push('}');
+                        let mut end = next_idx + 1;
+                        while end < bytes.len() {
+                            if bytes[end] == b'\\'
+                                && end + 1 < bytes.len()
+                                && bytes[end + 1] == b'\n'
+                            {
+                                end += 2;
+                                continue;
+                            }
+                            if bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' {
+                                end += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        word.text.push_str(&input[*i..end]);
                         word.expansions.push(WordExpansion {
                             kind: ExpansionKind::Parameter,
                             quoted: false,
                         });
-                        *i = next_idx + 1 + used;
+                        *i = end;
                         continue;
                     }
-                    if next_idx < bytes.len() {
-                        let next = bytes[next_idx];
-                        if next.is_ascii_alphabetic() || next == b'_' {
-                            active = true;
-                            let mut end = next_idx + 1;
-                            while end < bytes.len() {
-                                if bytes[end] == b'\\'
-                                    && end + 1 < bytes.len()
-                                    && bytes[end + 1] == b'\n'
-                                {
-                                    end += 2;
-                                    continue;
-                                }
-                                if bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' {
-                                    end += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                            word.text.push_str(&input[*i..end]);
-                            word.expansions.push(WordExpansion {
-                                kind: ExpansionKind::Parameter,
-                                quoted: false,
-                            });
-                            *i = end;
-                            continue;
-                        }
-                        if next.is_ascii_digit()
-                            || matches!(next, b'@' | b'*' | b'#' | b'?' | b'-' | b'$' | b'!' | b'[')
-                        {
-                            active = true;
-                            word.text.push_str(&input[*i..next_idx + 1]);
-                            word.expansions.push(WordExpansion {
-                                kind: ExpansionKind::Parameter,
-                                quoted: false,
-                            });
-                            *i = next_idx + 1;
-                            continue;
-                        }
+                    if next.is_ascii_digit()
+                        || matches!(next, b'@' | b'*' | b'#' | b'?' | b'-' | b'$' | b'!' | b'[')
+                    {
+                        active = true;
+                        word.text.push_str(&input[*i..next_idx + 1]);
+                        word.expansions.push(WordExpansion {
+                            kind: ExpansionKind::Parameter,
+                            quoted: false,
+                        });
+                        *i = next_idx + 1;
+                        continue;
                     }
                 }
-                if b == b'`' {
-                    active = true;
-                    let (inner, used) = WorkflowExecutor::extract_backtick_shell(&input[*i + 1..])?;
-                    nested_cmds.push(inner.clone());
-                    word.text.push_str("__selfware_cmdsub__");
-                    word.expansions.push(WordExpansion {
-                        kind: ExpansionKind::CommandSub(inner),
-                        quoted: false,
-                    });
-                    *i += 1 + used;
-                    continue;
-                }
-
+            }
+            if b == b'`' {
                 active = true;
-                let ch = input[*i..].chars().next().unwrap_or_default();
-                word.text.push(ch);
-                word.chars.push(ShellChar { ch, quoted: false });
-                word.has_literal_chars = true;
-                *i += ch.len_utf8();
+                let (inner, used) = WorkflowExecutor::extract_backtick_shell(&input[*i + 1..])?;
+                nested_cmds.push(inner.clone());
+                word.text.push_str("__selfware_cmdsub__");
+                word.expansions.push(WordExpansion {
+                    kind: ExpansionKind::CommandSub(inner),
+                    quoted: false,
+                });
+                *i += 1 + used;
+                continue;
             }
 
-            if active {
-                word.raw_text = input[word_start..*i].to_string();
-                Ok(Some(word))
-            } else {
-                Ok(None)
-            }
+            active = true;
+            let ch = input[*i..].chars().next().unwrap_or_default();
+            word.text.push(ch);
+            word.chars.push(ShellChar { ch, quoted: false });
+            word.has_literal_chars = true;
+            *i += ch.len_utf8();
         }
 
+        if active {
+            word.raw_text = input[word_start..*i].to_string();
+            Ok(Some(word))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn parse_workflow_shell_items(cmd: &str) -> Result<Vec<ShellItem>> {
         let bytes = cmd.as_bytes();
         let mut i = 0;
         let mut items: Vec<ShellItem> = Vec::new();
@@ -4312,7 +6017,6 @@ impl WorkflowExecutor {
         // `(target_item_idx, delim, strip_tabs, was_quoted)` — `None` means attached to `cur_seg`.
         let mut pending_heredocs: Vec<(Option<usize>, String, bool, bool)> = Vec::new();
         let mut next_in_pipeline = false;
-        let mut pending_func_def = false;
         // Stack of nested `case ... esac` blocks; `true` means we are currently reading patterns before `)`.
         let mut case_stack: Vec<bool> = Vec::new();
 
@@ -4320,7 +6024,6 @@ impl WorkflowExecutor {
                              cur_seg: &mut ShellSegment,
                              pending_heredocs: &mut Vec<(Option<usize>, String, bool, bool)>,
                              next_in_pipeline: &mut bool,
-                             pending_func_def: &mut bool,
                              term_op: SegTermOp| {
             if !cur_seg.words.is_empty()
                 || !cur_seg.redirects.is_empty()
@@ -4333,10 +6036,6 @@ impl WorkflowExecutor {
                 if *next_in_pipeline {
                     cur_seg.isolated_stage = true;
                     *next_in_pipeline = false;
-                }
-                if *pending_func_def {
-                    cur_seg.starts_func_def = true;
-                    *pending_func_def = false;
                 }
                 cur_seg.term_op = term_op;
                 let idx = items.len();
@@ -4398,7 +6097,6 @@ impl WorkflowExecutor {
                         &mut cur_seg,
                         &mut pending_heredocs,
                         &mut next_in_pipeline,
-                        &mut pending_func_def,
                         SegTermOp::Seq,
                     );
                 }
@@ -4468,7 +6166,6 @@ impl WorkflowExecutor {
                         &mut cur_seg,
                         &mut pending_heredocs,
                         &mut next_in_pipeline,
-                        &mut pending_func_def,
                         SegTermOp::CaseArmEnd { fallthrough },
                     );
                     if let Some(top) = case_stack.last_mut() {
@@ -4482,7 +6179,6 @@ impl WorkflowExecutor {
                     &mut cur_seg,
                     &mut pending_heredocs,
                     &mut next_in_pipeline,
-                    &mut pending_func_def,
                     SegTermOp::Seq,
                 );
                 continue;
@@ -4508,15 +6204,28 @@ impl WorkflowExecutor {
                         break;
                     }
                 }
+                let mut lead_kw = 0usize;
+                while lead_kw < cur_seg.words.len() {
+                    let kw = &cur_seg.words[lead_kw];
+                    if !kw.was_quoted
+                        && !kw.has_dynamic_expansion()
+                        && matches!(kw.text.as_str(), "then" | "else" | "do" | "{" | "!")
+                    {
+                        lead_kw += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let rem_words = &cur_seg.words[lead_kw..];
                 let is_func_header = look < bytes.len()
                     && bytes[look] == b')'
                     && cur_seg.redirects.is_empty()
-                    && (cur_seg.words.len() == 1
-                        || (cur_seg.words.len() == 2
-                            && !cur_seg.words[0].was_quoted
-                            && !cur_seg.words[0].has_dynamic_expansion()
-                            && cur_seg.words[0].text == "function"))
-                    && cur_seg.words.last().is_some_and(|w| {
+                    && (rem_words.len() == 1
+                        || (rem_words.len() == 2
+                            && !rem_words[0].was_quoted
+                            && !rem_words[0].has_dynamic_expansion()
+                            && rem_words[0].text == "function"))
+                    && rem_words.last().is_some_and(|w| {
                         w.was_quoted
                             || !matches!(
                                 w.text.as_str(),
@@ -4539,43 +6248,37 @@ impl WorkflowExecutor {
                             )
                     });
                 if is_func_header {
-                    let fn_word = cur_seg.words.last().expect("checked non-empty");
-                    if !fn_word.raw_text.is_empty() {
-                        Self::reject_private_discovery_in_token_fragments(
-                            &fn_word.raw_text,
-                            "executable",
-                            fn_word.display(),
-                        )?;
-                    }
-                    if !fn_word.text.is_empty() {
-                        Self::reject_private_discovery_in_token_fragments(
-                            &fn_word.text,
-                            "executable",
-                            fn_word.display(),
-                        )?;
-                    }
-                    if fn_word.has_dynamic_expansion()
-                        || Self::chars_have_unquoted_brace_or_glob(&fn_word.chars)
-                    {
-                        anyhow::bail!(
-                            "Workflow shell function name '{}' uses dynamic expansion or globbing (refused for private discovery safety)",
-                            fn_word.display()
+                    let fn_word = rem_words.last().expect("checked non-empty").clone();
+                    let fn_name = Self::validate_workflow_shell_func_name(&fn_word)?;
+                    let isolated_hdr = cur_seg.isolated_stage || next_in_pipeline;
+                    if lead_kw > 0 {
+                        cur_seg.words.truncate(lead_kw);
+                        flush_segment(
+                            &mut items,
+                            &mut cur_seg,
+                            &mut pending_heredocs,
+                            &mut next_in_pipeline,
+                            SegTermOp::Seq,
                         );
+                    } else {
+                        cur_seg.words.clear();
+                        cur_seg.isolated_stage = false;
+                        next_in_pipeline = false;
                     }
-                    cur_seg.words.clear();
-                    pending_func_def = true;
+                    items.push(ShellItem::FuncDefHeader {
+                        name: fn_name,
+                        isolated_stage: isolated_hdr,
+                    });
                     i = look + 1;
                     continue;
                 }
 
                 i += 1;
-                pending_func_def = false;
                 flush_segment(
                     &mut items,
                     &mut cur_seg,
                     &mut pending_heredocs,
                     &mut next_in_pipeline,
-                    &mut pending_func_def,
                     SegTermOp::Seq,
                 );
                 // A pipeline into `( ... )` isolates the subshell as a whole (modeled
@@ -4600,7 +6303,6 @@ impl WorkflowExecutor {
                         &mut cur_seg,
                         &mut pending_heredocs,
                         &mut next_in_pipeline,
-                        &mut pending_func_def,
                         SegTermOp::Seq,
                     );
                     if let Some(top) = case_stack.last_mut() {
@@ -4614,7 +6316,6 @@ impl WorkflowExecutor {
                     &mut cur_seg,
                     &mut pending_heredocs,
                     &mut next_in_pipeline,
-                    &mut pending_func_def,
                     SegTermOp::Seq,
                 );
                 next_in_pipeline = false;
@@ -4632,7 +6333,6 @@ impl WorkflowExecutor {
                         &mut cur_seg,
                         &mut pending_heredocs,
                         &mut next_in_pipeline,
-                        &mut pending_func_def,
                         SegTermOp::Or,
                     );
                 } else if case_stack.last() == Some(&true) {
@@ -4649,7 +6349,6 @@ impl WorkflowExecutor {
                         &mut cur_seg,
                         &mut pending_heredocs,
                         &mut next_in_pipeline,
-                        &mut pending_func_def,
                         SegTermOp::Pipe,
                     );
                     next_in_pipeline = true;
@@ -4665,7 +6364,7 @@ impl WorkflowExecutor {
                         i = after_gt + 1;
                     }
                     if let Some(target) =
-                        read_one_shell_word(cmd, &mut i, &mut cur_seg.nested_cmds)?
+                        Self::read_one_shell_word(cmd, &mut i, &mut cur_seg.nested_cmds)?
                     {
                         cur_seg.redirects.push(ShellRedirect {
                             kind: RedirKind::Output,
@@ -4681,7 +6380,6 @@ impl WorkflowExecutor {
                         &mut cur_seg,
                         &mut pending_heredocs,
                         &mut next_in_pipeline,
-                        &mut pending_func_def,
                         SegTermOp::And,
                     );
                 } else {
@@ -4692,7 +6390,6 @@ impl WorkflowExecutor {
                         &mut cur_seg,
                         &mut pending_heredocs,
                         &mut next_in_pipeline,
-                        &mut pending_func_def,
                         SegTermOp::Seq,
                     );
                 }
@@ -4740,7 +6437,9 @@ impl WorkflowExecutor {
                     RedirKind::Output
                 };
 
-                if let Some(target) = read_one_shell_word(cmd, &mut i, &mut cur_seg.nested_cmds)? {
+                if let Some(target) =
+                    Self::read_one_shell_word(cmd, &mut i, &mut cur_seg.nested_cmds)?
+                {
                     if let RedirKind::HereDoc { strip_tabs } = redir_kind {
                         pending_heredocs.push((
                             None,
@@ -4769,7 +6468,7 @@ impl WorkflowExecutor {
             }
             i = digit_start;
 
-            if let Some(word) = read_one_shell_word(cmd, &mut i, &mut cur_seg.nested_cmds)? {
+            if let Some(word) = Self::read_one_shell_word(cmd, &mut i, &mut cur_seg.nested_cmds)? {
                 if !word.was_quoted && !word.has_dynamic_expansion() {
                     match word.text.as_str() {
                         "case" => case_stack.push(false),
@@ -4792,20 +6491,434 @@ impl WorkflowExecutor {
             &mut cur_seg,
             &mut pending_heredocs,
             &mut next_in_pipeline,
-            &mut pending_func_def,
             SegTermOp::Seq,
         );
 
-        fn is_env_assignment(s: &str) -> bool {
-            let Some((name, _)) = s.split_once('=') else {
-                return false;
+        let mut normalized: Vec<ShellItem> = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                ShellItem::Segment(mut seg) if !seg.is_case_pattern => {
+                    let mut k = 0usize;
+                    while k < seg.words.len() {
+                        let w = &seg.words[k];
+                        if !w.was_quoted
+                            && !w.has_dynamic_expansion()
+                            && matches!(w.text.as_str(), "then" | "else" | "do" | "{" | "!")
+                        {
+                            k += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if seg.words.get(k).is_some_and(|w| {
+                        !w.was_quoted && !w.has_dynamic_expansion() && w.text == "function"
+                    }) {
+                        let Some(name_w) = seg
+                            .words
+                            .get(k + 1)
+                            .filter(|nw| nw.was_quoted || nw.text != "{")
+                        else {
+                            anyhow::bail!(
+                                "Workflow shell 'function' keyword is missing a literal function name (refused for private discovery safety)"
+                            );
+                        };
+                        let fn_name = Self::validate_workflow_shell_func_name(name_w)?;
+                        let rest_words = seg.words.split_off(k + 2);
+                        seg.words.truncate(k);
+                        let isolated_hdr = seg.isolated_stage;
+                        if k > 0 {
+                            normalized.push(ShellItem::Segment(ShellSegment {
+                                words: std::mem::take(&mut seg.words),
+                                isolated_stage: seg.isolated_stage,
+                                term_op: SegTermOp::Seq,
+                                ..ShellSegment::default()
+                            }));
+                        }
+                        normalized.push(ShellItem::FuncDefHeader {
+                            name: fn_name,
+                            isolated_stage: isolated_hdr,
+                        });
+                        if !rest_words.is_empty()
+                            || !seg.redirects.is_empty()
+                            || !seg.heredoc_bodies.is_empty()
+                            || !seg.nested_cmds.is_empty()
+                        {
+                            seg.words = rest_words;
+                            seg.isolated_stage = false;
+                            normalized.push(ShellItem::Segment(seg));
+                        }
+                    } else {
+                        normalized.push(ShellItem::Segment(seg));
+                    }
+                }
+                other => normalized.push(other),
+            }
+        }
+        Ok(normalized)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vet_child_shell_body(
+        verb_basename: &str,
+        body: &str,
+        extra_words: &[ShellWord],
+        cmd_active_states: &[ShellDirState],
+        active_sources: &mut Vec<PathBuf>,
+        mutated_paths: &std::collections::HashSet<PathBuf>,
+        workflow_root: &std::path::Path,
+        checker: &crate::safety::SafetyChecker,
+        recursion_depth: usize,
+        source_depth: usize,
+    ) -> Result<()> {
+        for st in cmd_active_states {
+            checker.check_shell_command_in(body, Some(&st.cwd().physical.to_string_lossy()))?;
+        }
+        let sub_items = Self::parse_workflow_shell_items(body)?;
+        Self::vet_shell_items_with_full_state(
+            &sub_items,
+            cmd_active_states,
+            &mut std::collections::BTreeMap::new(),
+            &mut Vec::new(),
+            active_sources,
+            &mut mutated_paths.clone(),
+            None,
+            workflow_root,
+            checker,
+            recursion_depth + 1,
+            source_depth + 1,
+        )?;
+        if !extra_words.is_empty() && body.contains('$') {
+            if extra_words.iter().any(|w| {
+                w.has_dynamic_expansion() || Self::chars_have_unquoted_brace_or_glob(&w.chars)
+            }) {
+                anyhow::bail!(
+                    "Workflow shell '{}' positional script argument uses dynamic expansion or globbing (refused for private discovery safety)",
+                    verb_basename
+                );
+            }
+            let extra: Vec<&str> = extra_words.iter().map(|w| w.text.as_str()).collect();
+            if let Some(exp) = Self::substitute_workflow_positional_args(body, &extra) {
+                for st in cmd_active_states {
+                    checker
+                        .check_shell_command_in(&exp, Some(&st.cwd().physical.to_string_lossy()))?;
+                }
+                let exp_items = Self::parse_workflow_shell_items(&exp)?;
+                Self::vet_shell_items_with_full_state(
+                    &exp_items,
+                    cmd_active_states,
+                    &mut std::collections::BTreeMap::new(),
+                    &mut Vec::new(),
+                    active_sources,
+                    &mut mutated_paths.clone(),
+                    None,
+                    workflow_root,
+                    checker,
+                    recursion_depth + 1,
+                    source_depth + 1,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vet_child_shell_stdin(
+        verb_basename: &str,
+        extra_args: &[ShellWord],
+        redirects: &[ShellRedirect],
+        has_heredocs: bool,
+        cmd_active_states: &[ShellDirState],
+        active_sources: &mut Vec<PathBuf>,
+        mutated_paths: &std::collections::HashSet<PathBuf>,
+        workflow_root: &std::path::Path,
+        checker: &crate::safety::SafetyChecker,
+        recursion_depth: usize,
+        source_depth: usize,
+    ) -> Result<()> {
+        let mut vetted_stdin = has_heredocs;
+        for r in redirects {
+            match r.kind {
+                RedirKind::Input | RedirKind::ReadWrite => {
+                    if r.target.has_dynamic_expansion()
+                        || Self::chars_have_unquoted_brace_or_glob(&r.target.chars)
+                    {
+                        anyhow::bail!(
+                            "Workflow shell '{}' dynamic stdin redirect is refused",
+                            verb_basename
+                        );
+                    }
+                    let (canon, body) = Self::open_and_read_workflow_script(
+                        &r.target.text,
+                        r.target.has_unquoted_leading_tilde(),
+                        r.target.display(),
+                        false,
+                        verb_basename,
+                        cmd_active_states,
+                        mutated_paths,
+                        workflow_root,
+                        checker,
+                    )?;
+                    if active_sources.contains(&canon) {
+                        anyhow::bail!(
+                            "Workflow shell recursive script inclusion '{}' is refused",
+                            canon.display()
+                        );
+                    }
+                    active_sources.push(canon);
+                    let res = Self::vet_child_shell_body(
+                        verb_basename,
+                        &body,
+                        extra_args,
+                        cmd_active_states,
+                        active_sources,
+                        mutated_paths,
+                        workflow_root,
+                        checker,
+                        recursion_depth,
+                        source_depth,
+                    );
+                    active_sources.pop();
+                    res?;
+                    vetted_stdin = true;
+                }
+                RedirKind::HereString => {
+                    if r.target.has_dynamic_expansion() {
+                        anyhow::bail!(
+                            "Workflow shell '{}' dynamic here-string is refused",
+                            verb_basename
+                        );
+                    }
+                    Self::vet_child_shell_body(
+                        verb_basename,
+                        &r.target.text,
+                        extra_args,
+                        cmd_active_states,
+                        active_sources,
+                        mutated_paths,
+                        workflow_root,
+                        checker,
+                        recursion_depth,
+                        source_depth,
+                    )?;
+                    vetted_stdin = true;
+                }
+                _ => {}
+            }
+        }
+        if !vetted_stdin {
+            anyhow::bail!(
+                "Workflow shell '{}' reading unvetted standard input is refused for private discovery safety",
+                verb_basename
+            );
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vet_child_shell_invocation(
+        verb_basename: &str,
+        args: &[ShellWord],
+        redirects: &[ShellRedirect],
+        has_heredocs: bool,
+        cmd_active_states: &[ShellDirState],
+        active_sources: &mut Vec<PathBuf>,
+        mutated_paths: &std::collections::HashSet<PathBuf>,
+        workflow_root: &std::path::Path,
+        checker: &crate::safety::SafetyChecker,
+        recursion_depth: usize,
+        source_depth: usize,
+    ) -> Result<()> {
+        let (mut k, mut has_c, mut has_s, mut has_info_exit) = (0usize, false, false, false);
+        let mut inline_c: Option<(&str, &ShellWord)> = None;
+        while k < args.len() {
+            let t = args[k].text.as_str();
+            if t == "--" {
+                k += 1;
+                break;
+            }
+            if let Some(val) = t.strip_prefix("--command=") {
+                has_c = true;
+                inline_c = Some((val, &args[k]));
+                k += 1;
+                break;
+            }
+            if t == "--command" || t == "-c" {
+                has_c = true;
+                k += 1;
+                break;
+            }
+            if matches!(t, "-o" | "+o") {
+                k += 2;
+                continue;
+            }
+            if t.starts_with("--") {
+                if matches!(t, "--version" | "--help") {
+                    has_info_exit = true;
+                    k += 1;
+                    continue;
+                }
+                if matches!(
+                    t,
+                    "--norc" | "--noprofile" | "--posix" | "--login" | "--noediting"
+                ) {
+                    k += 1;
+                    continue;
+                }
+                anyhow::bail!(
+                    "Workflow shell '{}' option '{}' is unsupported (refused for private discovery safety)",
+                    verb_basename,
+                    t
+                );
+            }
+            if (t.starts_with('-') || t.starts_with('+')) && t.len() > 1 {
+                if t[1..].contains('s') {
+                    has_s = true;
+                }
+                if t.starts_with('-') && t[1..].contains('c') {
+                    has_c = true;
+                    k += 1;
+                    break;
+                }
+                k += 1;
+                continue;
+            }
+            break;
+        }
+        if has_info_exit && !has_c {
+            return Ok(());
+        }
+        if has_c {
+            let (script_str, sw, extra_start) = if let Some((s, w)) = inline_c {
+                (s, w, k)
+            } else if let Some(w) = args.get(k) {
+                (w.text.as_str(), w, k + 1)
+            } else {
+                anyhow::bail!(
+                    "Workflow shell '{}' '-c' is missing script operand",
+                    verb_basename
+                );
+            };
+            if sw.has_dynamic_expansion() || Self::chars_have_unquoted_brace_or_glob(&sw.chars) {
+                anyhow::bail!(
+                    "Workflow shell '{}' '-c' script uses dynamic expansion or globbing (refused for private discovery safety)",
+                    verb_basename
+                );
+            }
+            return Self::vet_child_shell_body(
+                verb_basename,
+                script_str,
+                args.get(extra_start + 1..).unwrap_or(&[]),
+                cmd_active_states,
+                active_sources,
+                mutated_paths,
+                workflow_root,
+                checker,
+                recursion_depth,
+                source_depth,
+            );
+        }
+        if has_s || k >= args.len() || args[k].text == "-" {
+            return Self::vet_child_shell_stdin(
+                verb_basename,
+                args.get(k..).unwrap_or(&[]),
+                redirects,
+                has_heredocs,
+                cmd_active_states,
+                active_sources,
+                mutated_paths,
+                workflow_root,
+                checker,
+                recursion_depth,
+                source_depth,
+            );
+        }
+        let sw = &args[k];
+        if sw.has_dynamic_expansion() || Self::chars_have_unquoted_brace_or_glob(&sw.chars) {
+            anyhow::bail!(
+                "Workflow shell '{}' dynamic script operand '{}' is refused",
+                verb_basename,
+                sw.display()
+            );
+        }
+        let (canon, body) = Self::open_and_read_workflow_script(
+            &sw.text,
+            sw.has_unquoted_leading_tilde(),
+            sw.display(),
+            false,
+            verb_basename,
+            cmd_active_states,
+            mutated_paths,
+            workflow_root,
+            checker,
+        )?;
+        if active_sources.contains(&canon) {
+            anyhow::bail!(
+                "Workflow shell recursive script inclusion '{}' is refused",
+                canon.display()
+            );
+        }
+        active_sources.push(canon);
+        let res = Self::vet_child_shell_body(
+            verb_basename,
+            &body,
+            &args[k + 1..],
+            cmd_active_states,
+            active_sources,
+            mutated_paths,
+            workflow_root,
+            checker,
+            recursion_depth,
+            source_depth,
+        );
+        active_sources.pop();
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vet_shell_items_with_full_state(
+        items: &[ShellItem],
+        initial_states: &[ShellDirState],
+        func_table: &mut std::collections::BTreeMap<String, WorkflowShellFuncEntry>,
+        active_funcs: &mut Vec<String>,
+        active_sources: &mut Vec<PathBuf>,
+        mutated_paths: &mut std::collections::HashSet<PathBuf>,
+        mut top_return_states: Option<&mut Vec<ShellDirState>>,
+        workflow_root: &std::path::Path,
+        checker: &crate::safety::SafetyChecker,
+        recursion_depth: usize,
+        source_depth: usize,
+    ) -> Result<Vec<ShellDirState>> {
+        if recursion_depth > 16 {
+            anyhow::bail!("Workflow shell command exceeded nested command depth limit");
+        }
+        if source_depth > 4 {
+            anyhow::bail!(
+                "Workflow shell command exceeded '.'/'source'/script include depth limit (4) (refused for private discovery safety)"
+            );
+        }
+        if active_funcs.len() > 8 {
+            anyhow::bail!(
+                "Workflow shell command exceeded function call depth limit (8) (refused for private discovery safety)"
+            );
+        }
+
+        fn env_assignment_var_name(s: &str) -> Option<&str> {
+            let (lhs, _) = s.split_once('=')?;
+            let lhs = lhs.strip_suffix('+').unwrap_or(lhs);
+            let name = match lhs.split_once('[') {
+                Some((base, sub)) if sub.ends_with(']') => base,
+                Some(_) => return None,
+                None => lhs,
             };
             let mut chars = name.chars();
-            let Some(first) = chars.next() else {
-                return false;
-            };
-            (first.is_ascii_alphabetic() || first == '_')
-                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            let first = chars.next()?;
+            ((first.is_ascii_alphabetic() || first == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            .then_some(name)
+        }
+
+        fn is_env_assignment(s: &str) -> bool {
+            env_assignment_var_name(s).is_some()
         }
 
         let is_transparent_wrapper = |name: &str| -> bool {
@@ -4845,10 +6958,13 @@ impl WorkflowExecutor {
             AllowedNumericTestSlot,
         }
 
-        let vet_env_assignment_word = |word: &ShellWord, cwd: &TrackedDir| -> Result<()> {
+        let vet_env_assignment_word = |word: &ShellWord, st: &ShellDirState| -> Result<()> {
+            let cwd = st.cwd();
             let env = ShellVetEnv {
                 logical_cwd: &cwd.logical,
                 physical_cwd: &cwd.physical,
+                home_override: st.home.as_ref(),
+                home_unset: st.home_unset,
                 workflow_root,
                 checker,
             };
@@ -4864,6 +6980,9 @@ impl WorkflowExecutor {
                     "operand",
                     word.display(),
                 )?;
+                if let Some((lhs_name, _)) = v_str.split_once('=') {
+                    Self::reject_denied_workflow_shell_var(lhs_name, word.display())?;
+                }
                 if let Some(eq_idx) = variant.iter().position(|c| c.ch == '=') {
                     let val_slice = Self::trim_outer_quote_chars(&variant[eq_idx + 1..]);
                     Self::vet_expanded_pattern_chars(
@@ -4886,10 +7005,13 @@ impl WorkflowExecutor {
             Ok(())
         };
 
-        let vet_flag_word = |word: &ShellWord, cwd: &TrackedDir| -> Result<()> {
+        let vet_flag_word = |word: &ShellWord, st: &ShellDirState| -> Result<()> {
+            let cwd = st.cwd();
             let env = ShellVetEnv {
                 logical_cwd: &cwd.logical,
                 physical_cwd: &cwd.physical,
+                home_override: st.home.as_ref(),
+                home_unset: st.home_unset,
                 workflow_root,
                 checker,
             };
@@ -4928,7 +7050,7 @@ impl WorkflowExecutor {
         let vet_word_candidates = |word: &ShellWord,
                                    is_exec: bool,
                                    kind: &str,
-                                   cwd: &TrackedDir,
+                                   st: &ShellDirState,
                                    policy_mode: PathPolicyMode|
          -> Result<()> {
             if word.text.is_empty() && word.chars.is_empty() {
@@ -4954,9 +7076,12 @@ impl WorkflowExecutor {
                     );
                 }
             }
+            let cwd = st.cwd();
             let env = ShellVetEnv {
                 logical_cwd: &cwd.logical,
                 physical_cwd: &cwd.physical,
+                home_override: st.home.as_ref(),
+                home_unset: st.home_unset,
                 workflow_root,
                 checker,
             };
@@ -4984,7 +7109,9 @@ impl WorkflowExecutor {
             Ok(())
         };
 
-        let is_safe_numeric_wc_cmdsub = |inner_cmd: &str, cwds: &[TrackedDir]| -> Result<bool> {
+        let is_safe_numeric_wc_cmdsub = |inner_cmd: &str,
+                                         states: &[ShellDirState]|
+         -> Result<bool> {
             let inner_bytes = inner_cmd.as_bytes();
             let mut k = 0usize;
             let mut wc_words: Vec<ShellWord> = Vec::new();
@@ -5013,7 +7140,8 @@ impl WorkflowExecutor {
                         return Ok(false);
                     }
                     k += 1;
-                    let Ok(Some(target)) = read_one_shell_word(inner_cmd, &mut k, &mut sub_nested)
+                    let Ok(Some(target)) =
+                        Self::read_one_shell_word(inner_cmd, &mut k, &mut sub_nested)
                     else {
                         return Ok(false);
                     };
@@ -5024,12 +7152,12 @@ impl WorkflowExecutor {
                     {
                         return Ok(false);
                     }
-                    for cwd in cwds {
+                    for st in states {
                         vet_word_candidates(
                             &target,
                             false,
                             "redirection",
-                            cwd,
+                            st,
                             PathPolicyMode::InputRedirect,
                         )?;
                     }
@@ -5049,7 +7177,8 @@ impl WorkflowExecutor {
                 }
                 k = digit_start;
 
-                let Ok(Some(w)) = read_one_shell_word(inner_cmd, &mut k, &mut sub_nested) else {
+                let Ok(Some(w)) = Self::read_one_shell_word(inner_cmd, &mut k, &mut sub_nested)
+                else {
                     return Ok(false);
                 };
                 if !sub_nested.is_empty()
@@ -5091,7 +7220,7 @@ impl WorkflowExecutor {
         let vet_word_expansion = |word: &ShellWord,
                                   kind: &str,
                                   policy: WholeWordExpansionPolicy,
-                                  cwds: &[TrackedDir]|
+                                  states: &[ShellDirState]|
          -> Result<()> {
             let display = word.display();
             if !word.raw_text.is_empty() {
@@ -5125,7 +7254,7 @@ impl WorkflowExecutor {
                 ExpansionKind::Arithmetic => Ok(()),
                 ExpansionKind::CommandSub(inner)
                     if policy == WholeWordExpansionPolicy::AllowedNumericTestSlot
-                        && is_safe_numeric_wc_cmdsub(inner, cwds)? =>
+                        && is_safe_numeric_wc_cmdsub(inner, states)? =>
                 {
                     Ok(())
                 }
@@ -5139,17 +7268,22 @@ impl WorkflowExecutor {
             }
         };
 
-        let vet_env_assignment_all = |word: &ShellWord, cwds: &[TrackedDir]| -> Result<()> {
-            vet_word_expansion(word, "operand", WholeWordExpansionPolicy::Disallowed, cwds)?;
-            for cwd in cwds {
-                vet_env_assignment_word(word, cwd)?;
+        let vet_env_assignment_all = |word: &ShellWord, states: &[ShellDirState]| -> Result<()> {
+            vet_word_expansion(
+                word,
+                "operand",
+                WholeWordExpansionPolicy::Disallowed,
+                states,
+            )?;
+            for st in states {
+                vet_env_assignment_word(word, st)?;
             }
             Ok(())
         };
 
-        let vet_flag_all = |word: &ShellWord, cwds: &[TrackedDir]| -> Result<()> {
-            for cwd in cwds {
-                vet_flag_word(word, cwd)?;
+        let vet_flag_all = |word: &ShellWord, states: &[ShellDirState]| -> Result<()> {
+            for st in states {
+                vet_flag_word(word, st)?;
             }
             Ok(())
         };
@@ -5157,11 +7291,11 @@ impl WorkflowExecutor {
         let vet_candidates_all = |word: &ShellWord,
                                   is_exec: bool,
                                   kind: &str,
-                                  cwds: &[TrackedDir],
+                                  states: &[ShellDirState],
                                   policy_mode: PathPolicyMode|
          -> Result<()> {
-            for cwd in cwds {
-                vet_word_candidates(word, is_exec, kind, cwd, policy_mode)?;
+            for st in states {
+                vet_word_candidates(word, is_exec, kind, st, policy_mode)?;
             }
             Ok(())
         };
@@ -5197,16 +7331,101 @@ impl WorkflowExecutor {
             Ok(out)
         }
 
-        fn collect_cwds(states: &[ShellDirState]) -> Vec<TrackedDir> {
-            let mut out = Vec::with_capacity(states.len());
-            for st in states {
-                let dir = st.cwd();
-                if !out.contains(dir) {
-                    out.push(dir.clone());
+        let resolve_dir_var_word = |assign_word: &ShellWord,
+                                    var_upper: &str,
+                                    states: &mut [ShellDirState]|
+         -> Result<()> {
+            let Some((lhs, val_str)) = assign_word.text.split_once('=') else {
+                anyhow::bail!(
+                    "Workflow shell '{}' assignment '{}' is missing '=' (refused for private discovery safety)",
+                    var_upper,
+                    assign_word.display()
+                );
+            };
+            if lhs.ends_with('+') || lhs.contains('[') {
+                anyhow::bail!(
+                    "Workflow shell '{}' compound/indexed assignment '{}' is refused for private discovery safety",
+                    var_upper,
+                    assign_word.display()
+                );
+            }
+            if val_str.is_empty()
+                || assign_word.has_dynamic_expansion()
+                || Self::chars_have_unquoted_brace_or_glob(&assign_word.chars)
+            {
+                anyhow::bail!(
+                    "Workflow shell '{}' assignment '{}' uses empty, dynamic, or globbing value (refused for private discovery safety)",
+                    var_upper,
+                    assign_word.display()
+                );
+            }
+            let eq_char_pos = assign_word.chars.iter().position(|c| c.ch == '=');
+            let val_has_unquoted_tilde = eq_char_pos
+                .and_then(|pos| assign_word.chars.get(pos + 1))
+                .is_some_and(|c| !c.quoted && c.ch == '~');
+            for st in states.iter_mut() {
+                let cur_dir = st.cwd().clone();
+                let env = ShellVetEnv {
+                    logical_cwd: &cur_dir.logical,
+                    physical_cwd: &cur_dir.physical,
+                    home_override: st.home.as_ref(),
+                    home_unset: st.home_unset,
+                    workflow_root,
+                    checker,
+                };
+                let (resolved, certain) = Self::resolve_and_vet_cd_target(
+                    &env,
+                    val_str,
+                    val_has_unquoted_tilde,
+                    assign_word.display(),
+                    false,
+                )?;
+                let (Some(dir), true) = (resolved, certain) else {
+                    anyhow::bail!(
+                        "Workflow shell '{}' assignment '{}' does not resolve to an existing accessible workspace directory (refused for private discovery safety)",
+                        var_upper,
+                        assign_word.display()
+                    );
+                };
+                if var_upper == "OLDPWD" {
+                    st.oldpwd = Some(dir);
+                } else if var_upper == "HOME" {
+                    st.home = Some(dir);
+                    st.home_unset = false;
                 }
             }
-            out
-        }
+            Ok(())
+        };
+
+        let record_mutated_word =
+            |word: &ShellWord,
+             states: &[ShellDirState],
+             mutated: &mut std::collections::HashSet<PathBuf>| {
+                if word.text.is_empty() || word.text == "-" || word.text == "/dev/null" {
+                    return;
+                }
+                let p = Path::new(&word.text);
+                for st in states {
+                    let cwd = st.cwd();
+                    let cand = if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        cwd.physical.join(p)
+                    };
+                    let norm = Self::normalize_logical_path(&cand);
+                    if let Ok(canon) = cand.canonicalize() {
+                        mutated.insert(canon);
+                    }
+                    mutated.insert(norm);
+                    if !p.is_absolute() && cwd.logical != cwd.physical {
+                        let lcand = Self::normalize_logical_path(&cwd.logical.join(p));
+                        if let Ok(canon) = lcand.canonicalize() {
+                            mutated.insert(canon);
+                        }
+                        mutated.insert(lcand);
+                    }
+                }
+            };
 
         #[derive(Clone, Debug)]
         enum CompoundFrame {
@@ -5234,10 +7453,6 @@ impl WorkflowExecutor {
                 pre_states: Vec<ShellDirState>,
                 isolated_outer: Option<Vec<ShellDirState>>,
             },
-            FuncBrace {
-                pre_states: Vec<ShellDirState>,
-                return_states: Vec<ShellDirState>,
-            },
         }
 
         #[derive(Clone, Debug)]
@@ -5246,26 +7461,21 @@ impl WorkflowExecutor {
             acc_zero: Vec<ShellDirState>,
             acc_nonzero: Vec<ShellDirState>,
             compound_stack: Vec<CompoundFrame>,
-            pending_func_body: bool,
+            func_table: std::collections::BTreeMap<String, WorkflowShellFuncEntry>,
         }
 
-        let mut entry_states: Vec<ShellDirState> = if initial_cwds.is_empty() {
+        let mut entry_states: Vec<ShellDirState> = if initial_states.is_empty() {
             vec![ShellDirState::initial(TrackedDir {
                 logical: workflow_root.to_path_buf(),
                 physical: workflow_root.to_path_buf(),
             })]
         } else {
-            initial_cwds
-                .iter()
-                .cloned()
-                .map(ShellDirState::initial)
-                .collect()
+            initial_states.to_vec()
         };
         let mut acc_zero: Vec<ShellDirState> = Vec::new();
         let mut acc_nonzero: Vec<ShellDirState> = Vec::new();
         let mut compound_stack: Vec<CompoundFrame> = Vec::new();
         let mut subshell_stack: Vec<SavedSubshellState> = Vec::new();
-        let mut pending_func_body = false;
 
         let apply_term_op = |term_op: SegTermOp,
                              seg_zero: Vec<ShellDirState>,
@@ -5340,7 +7550,10 @@ impl WorkflowExecutor {
             Ok(())
         };
 
-        for item in &items {
+        let mut item_idx = 0usize;
+        while item_idx < items.len() {
+            let item = &items[item_idx];
+            item_idx += 1;
             let seg = match item {
                 ShellItem::EnterSubshell => {
                     subshell_stack.push(SavedSubshellState {
@@ -5348,9 +7561,8 @@ impl WorkflowExecutor {
                         acc_zero: std::mem::take(&mut acc_zero),
                         acc_nonzero: std::mem::take(&mut acc_nonzero),
                         compound_stack: compound_stack.clone(),
-                        pending_func_body: false,
+                        func_table: func_table.clone(),
                     });
-                    pending_func_body = false;
                     continue;
                 }
                 ShellItem::ExitSubshell { term_op } => {
@@ -5361,7 +7573,7 @@ impl WorkflowExecutor {
                         acc_zero = saved.acc_zero;
                         acc_nonzero = saved.acc_nonzero;
                         compound_stack = saved.compound_stack;
-                        pending_func_body = saved.pending_func_body;
+                        *func_table = saved.func_table;
                         apply_term_op(
                             *term_op,
                             sub_zero,
@@ -5374,15 +7586,67 @@ impl WorkflowExecutor {
                     }
                     continue;
                 }
+                ShellItem::FuncDefHeader {
+                    name,
+                    isolated_stage,
+                } => {
+                    let (body_items, def_term_op, def_redirects, next_idx) =
+                        Self::extract_func_body_items(items, item_idx, name)?;
+                    item_idx = next_idx;
+                    Self::static_vet_func_body_items(&body_items)?;
+                    for redir in &def_redirects {
+                        Self::reject_private_discovery_in_token_fragments(
+                            &redir.target.text,
+                            "redirection",
+                            redir.target.display(),
+                        )?;
+                    }
+                    if !*isolated_stage {
+                        let in_conditional = compound_stack.iter().any(|f| {
+                            !matches!(
+                                f,
+                                CompoundFrame::BraceGroup {
+                                    isolated_outer: None,
+                                    ..
+                                }
+                            )
+                        });
+                        let entry = if func_table.contains_key(name) {
+                            WorkflowShellFuncEntry::Ambiguous {
+                                reason: format!("function '{name}' is defined multiple times"),
+                            }
+                        } else if in_conditional {
+                            WorkflowShellFuncEntry::Ambiguous {
+                                reason: format!(
+                                    "function '{name}' is defined inside a conditional or loop block"
+                                ),
+                            }
+                        } else {
+                            WorkflowShellFuncEntry::Defined { body_items }
+                        };
+                        func_table.insert(name.clone(), entry);
+                    }
+                    let def_zero = entry_states.clone();
+                    let def_nonzero = entry_states.clone();
+                    apply_term_op(
+                        def_term_op,
+                        def_zero,
+                        def_nonzero,
+                        &mut entry_states,
+                        &mut acc_zero,
+                        &mut acc_nonzero,
+                        &mut compound_stack,
+                    )?;
+                    continue;
+                }
                 ShellItem::Segment(seg) => seg,
             };
 
             if seg.is_case_pattern {
-                let pattern_cwds = collect_cwds(&entry_states);
                 for nested in &seg.nested_cmds {
-                    let _ = Self::vet_literal_shell_command_with_states(
+                    let _ = Self::vet_literal_shell_command_from_states(
                         nested,
-                        &pattern_cwds,
+                        &entry_states,
                         workflow_root,
                         checker,
                         recursion_depth + 1,
@@ -5393,13 +7657,13 @@ impl WorkflowExecutor {
                         word,
                         "operand",
                         WholeWordExpansionPolicy::AllowedNonNumeric,
-                        &pattern_cwds,
+                        &entry_states,
                     )?;
                     vet_candidates_all(
                         word,
                         false,
                         "operand",
-                        &pattern_cwds,
+                        &entry_states,
                         PathPolicyMode::OperandRead,
                     )?;
                 }
@@ -5411,13 +7675,11 @@ impl WorkflowExecutor {
             // `esac` / `}` transition `entry_states` to the right branch state first.
             let mut cmd_idx = 0usize;
             let mut seg_has_bang = false;
-            if seg.starts_func_def {
-                pending_func_body = true;
-            }
             let mut seg_is_isolated = seg.isolated_stage;
             let mut closing_redirect_pre_states: Vec<ShellDirState> = Vec::new();
             let mut saw_external_wrapper = false;
             let mut saw_ambiguous_wrapper = false;
+            let mut saw_command_or_builtin_wrapper = false;
 
             while cmd_idx < seg.words.len() {
                 let w = &seg.words[cmd_idx];
@@ -5428,33 +7690,6 @@ impl WorkflowExecutor {
                     "!" => {
                         seg_has_bang = !seg_has_bang;
                         cmd_idx += 1;
-                    }
-                    "function" => {
-                        pending_func_body = true;
-                        cmd_idx += 1;
-                        if let Some(name_w) = seg
-                            .words
-                            .get(cmd_idx)
-                            .filter(|nw| nw.was_quoted || nw.text != "{")
-                        {
-                            if name_w.has_dynamic_expansion()
-                                || Self::chars_have_unquoted_brace_or_glob(&name_w.chars)
-                            {
-                                anyhow::bail!(
-                                    "Workflow shell function name '{}' uses dynamic expansion or globbing (refused for private discovery safety)",
-                                    name_w.display()
-                                );
-                            }
-                            let cur_cwds = collect_cwds(&entry_states);
-                            vet_candidates_all(
-                                name_w,
-                                true,
-                                "executable",
-                                &cur_cwds,
-                                PathPolicyMode::None,
-                            )?;
-                            cmd_idx += 1;
-                        }
                     }
                     "if" => {
                         let pre = union_all(&entry_states, &acc_zero, &acc_nonzero)?;
@@ -5746,50 +7981,25 @@ impl WorkflowExecutor {
                         acc_zero.clear();
                         acc_nonzero.clear();
                         entry_states = pre.clone();
-                        if pending_func_body {
-                            pending_func_body = false;
-                            compound_stack.push(CompoundFrame::FuncBrace {
-                                pre_states: pre,
-                                return_states: Vec::new(),
-                            });
-                        } else {
-                            let isolated_outer = seg_is_isolated.then(|| {
-                                seg_is_isolated = false;
-                                pre.clone()
-                            });
-                            compound_stack.push(CompoundFrame::BraceGroup {
-                                pre_states: pre,
-                                isolated_outer,
-                            });
-                        }
+                        let isolated_outer = seg_is_isolated.then(|| {
+                            seg_is_isolated = false;
+                            pre.clone()
+                        });
+                        compound_stack.push(CompoundFrame::BraceGroup {
+                            pre_states: pre,
+                            isolated_outer,
+                        });
                         cmd_idx += 1;
                     }
                     "}" if cmd_idx + 1 >= seg.words.len() => {
                         let block_end = union_all(&entry_states, &acc_zero, &acc_nonzero)?;
                         acc_zero.clear();
                         acc_nonzero.clear();
-                        if let Some(pos) = compound_stack.iter().rposition(|f| {
-                            matches!(
-                                f,
-                                CompoundFrame::FuncBrace { .. } | CompoundFrame::BraceGroup { .. }
-                            )
-                        }) {
+                        if let Some(pos) = compound_stack
+                            .iter()
+                            .rposition(|f| matches!(f, CompoundFrame::BraceGroup { .. }))
+                        {
                             match compound_stack.remove(pos) {
-                                CompoundFrame::FuncBrace {
-                                    pre_states,
-                                    return_states,
-                                } => {
-                                    merge_states(
-                                        &mut closing_redirect_pre_states,
-                                        pre_states.iter().cloned(),
-                                    )?;
-                                    let mut merged = pre_states;
-                                    merge_states(&mut merged, return_states)?;
-                                    merge_states(&mut merged, block_end)?;
-                                    if !merged.is_empty() {
-                                        entry_states = merged;
-                                    }
-                                }
                                 CompoundFrame::BraceGroup {
                                     pre_states,
                                     isolated_outer,
@@ -5815,21 +8025,20 @@ impl WorkflowExecutor {
                 }
             }
 
-            let entry_cwds = collect_cwds(&entry_states);
-            let redirect_cwds = if closing_redirect_pre_states.is_empty() {
-                entry_cwds.clone()
+            let redirect_states = if closing_redirect_pre_states.is_empty() {
+                entry_states.clone()
             } else {
                 let mut combined = entry_states.clone();
                 merge_states(&mut combined, closing_redirect_pre_states)?;
-                collect_cwds(&combined)
+                combined
             };
 
             // Vet every command/process substitution belonging to this segment against
-            // all active candidate `(logical, physical)` cwds + `workflow_root`.
+            // all active candidate states + `workflow_root`.
             for nested in &seg.nested_cmds {
-                let _ = Self::vet_literal_shell_command_with_states(
+                let _ = Self::vet_literal_shell_command_from_states(
                     nested,
-                    &redirect_cwds,
+                    &redirect_states,
                     workflow_root,
                     checker,
                     recursion_depth + 1,
@@ -5837,9 +8046,19 @@ impl WorkflowExecutor {
             }
 
             // Find command word index after leading VAR=val assignments and transparent wrappers.
+            let mut cmd_active_states = entry_states.clone();
+            let mut saw_leading_dir_var = false;
             loop {
                 while cmd_idx < seg.words.len() && is_env_assignment(&seg.words[cmd_idx].text) {
-                    vet_env_assignment_all(&seg.words[cmd_idx], &entry_cwds)?;
+                    let assign_w = &seg.words[cmd_idx];
+                    vet_env_assignment_all(assign_w, &entry_states)?;
+                    if let Some(vname) = env_assignment_var_name(&assign_w.text) {
+                        let var_upper = vname.to_ascii_uppercase();
+                        if matches!(var_upper.as_str(), "OLDPWD" | "HOME") {
+                            resolve_dir_var_word(assign_w, &var_upper, &mut cmd_active_states)?;
+                            saw_leading_dir_var = true;
+                        }
+                    }
                     cmd_idx += 1;
                 }
                 if cmd_idx >= seg.words.len() {
@@ -5864,6 +8083,9 @@ impl WorkflowExecutor {
                             break;
                         }
                     }
+                    if matches!(base_name, "command" | "builtin") {
+                        saw_command_or_builtin_wrapper = true;
+                    }
                     if matches!(base_name, "env" | "nice" | "nohup" | "stdbuf" | "exec") {
                         saw_external_wrapper = true;
                     } else if base_name == "time" {
@@ -5873,13 +8095,13 @@ impl WorkflowExecutor {
                         &seg.words[cmd_idx],
                         "executable",
                         WholeWordExpansionPolicy::Disallowed,
-                        &entry_cwds,
+                        &entry_states,
                     )?;
                     vet_candidates_all(
                         &seg.words[cmd_idx],
                         true,
                         "executable",
-                        &entry_cwds,
+                        &entry_states,
                         PathPolicyMode::None,
                     )?;
                     cmd_idx += 1;
@@ -5908,14 +8130,21 @@ impl WorkflowExecutor {
                                 w,
                                 "operand",
                                 WholeWordExpansionPolicy::Disallowed,
-                                &entry_cwds,
+                                &entry_states,
                             )?;
-                            vet_flag_all(w, &entry_cwds)?;
+                            vet_flag_all(w, &entry_states)?;
                             cmd_idx += 1;
                             continue;
                         }
                         if is_env_assignment(&w.text) {
-                            vet_env_assignment_all(w, &entry_cwds)?;
+                            vet_env_assignment_all(w, &entry_states)?;
+                            if let Some(vname) = env_assignment_var_name(&w.text) {
+                                let var_upper = vname.to_ascii_uppercase();
+                                if matches!(var_upper.as_str(), "OLDPWD" | "HOME") {
+                                    resolve_dir_var_word(w, &var_upper, &mut cmd_active_states)?;
+                                    saw_leading_dir_var = true;
+                                }
+                            }
                             cmd_idx += 1;
                             continue;
                         }
@@ -5925,6 +8154,10 @@ impl WorkflowExecutor {
                     break;
                 }
             }
+            let persist_leading_dir_vars = saw_leading_dir_var
+                && cmd_idx >= seg.words.len()
+                && !seg_is_isolated
+                && !saw_external_wrapper;
 
             let verb_basename = seg
                 .words
@@ -6031,10 +8264,10 @@ impl WorkflowExecutor {
                     WholeWordExpansionPolicy::AllowedNonNumeric
                 };
 
-                vet_word_expansion(word, kind, expansion_policy, &entry_cwds)?;
+                vet_word_expansion(word, kind, expansion_policy, &entry_states)?;
 
                 if !is_exec && !word.has_dynamic_expansion() && word.text.starts_with('-') {
-                    vet_flag_all(word, &entry_cwds)?;
+                    vet_flag_all(word, &entry_states)?;
                     continue;
                 }
 
@@ -6043,49 +8276,392 @@ impl WorkflowExecutor {
                 } else {
                     PathPolicyMode::OperandRead
                 };
-                vet_candidates_all(word, is_exec, kind, &entry_cwds, word_policy)?;
+                vet_candidates_all(word, is_exec, kind, &entry_states, word_policy)?;
+            }
+
+            let mut exact_call_out_states: Option<Vec<ShellDirState>> =
+                persist_leading_dir_vars.then(|| cmd_active_states.clone());
+
+            if matches!(verb_basename.as_str(), "printf" | "echo") {
+                let mut dec_c_parts: Vec<String> = Vec::new();
+                let mut dec_b_parts: Vec<String> = Vec::new();
+                let mut ai = cmd_idx + 1;
+                while ai < seg.words.len() {
+                    let aw = &seg.words[ai];
+                    if verb_basename == "printf" && aw.text == "-v" {
+                        if let Some(vw) = seg.words.get(ai + 1) {
+                            Self::reject_denied_workflow_shell_var(&vw.text, vw.display())?;
+                            if matches!(vw.text.to_ascii_uppercase().as_str(), "OLDPWD" | "HOME") {
+                                anyhow::bail!(
+                                    "Workflow shell 'printf -v {}' is refused for private discovery safety",
+                                    vw.display()
+                                );
+                            }
+                        }
+                        ai += 2;
+                        continue;
+                    }
+                    if ai == cmd_idx + 1 && aw.text.starts_with('-') && aw.text != "-" {
+                        ai += 1;
+                        continue;
+                    }
+                    dec_c_parts.push(Self::decode_c_octal_hex_escapes(&aw.text, false));
+                    dec_b_parts.push(Self::decode_c_octal_hex_escapes(&aw.text, true));
+                    ai += 1;
+                }
+                if !dec_c_parts.is_empty() {
+                    for candidate in [
+                        dec_c_parts.join(" "),
+                        dec_c_parts.concat(),
+                        dec_b_parts.join(" "),
+                        dec_b_parts.concat(),
+                    ] {
+                        Self::reject_private_discovery_in_token_fragments(
+                            &candidate,
+                            "operand",
+                            &verb_basename,
+                        )?;
+                    }
+                }
+            }
+
+            if matches!(
+                verb_basename.as_str(),
+                "local" | "declare" | "typeset" | "export" | "readonly"
+            ) {
+                let mut flags_ended = false;
+                let mut updated_dir_var = false;
+                for arg in seg.words.iter().skip(cmd_idx + 1) {
+                    if !flags_ended && arg.text == "--" {
+                        flags_ended = true;
+                        continue;
+                    }
+                    if !flags_ended
+                        && (arg.text.starts_with('-') || arg.text.starts_with('+'))
+                        && arg.text.len() > 1
+                        && !arg.text.contains('=')
+                    {
+                        if verb_basename == "export" && arg.text[1..].contains('f') {
+                            anyhow::bail!(
+                                "Workflow shell 'export -f' is refused for private discovery safety"
+                            );
+                        }
+                        continue;
+                    }
+                    flags_ended = true;
+                    let variants = Self::expand_brace_patterns(
+                        &arg.chars,
+                        MAX_WORKFLOW_BRACE_EXPANSIONS,
+                        arg.display(),
+                    )?;
+                    for variant in &variants {
+                        let v_str = Self::shell_chars_to_string(variant);
+                        let var_part = v_str.split_once('=').map_or(v_str.as_str(), |(l, _)| l);
+                        Self::reject_denied_workflow_shell_var(var_part, arg.display())?;
+                    }
+                    if arg.text.contains('=') {
+                        vet_env_assignment_all(arg, &entry_states)?;
+                        if let Some(vname) = env_assignment_var_name(&arg.text) {
+                            let var_upper = vname.to_ascii_uppercase();
+                            if matches!(var_upper.as_str(), "OLDPWD" | "HOME") {
+                                resolve_dir_var_word(arg, &var_upper, &mut cmd_active_states)?;
+                                updated_dir_var = true;
+                            }
+                        }
+                    } else if matches!(arg.text.to_ascii_uppercase().as_str(), "OLDPWD" | "HOME")
+                        && !matches!(verb_basename.as_str(), "export" | "readonly")
+                    {
+                        anyhow::bail!(
+                            "Workflow shell '{} {}' without literal directory value is refused for private discovery safety",
+                            verb_basename,
+                            arg.display()
+                        );
+                    }
+                }
+                if updated_dir_var && !seg_is_isolated && !saw_external_wrapper {
+                    exact_call_out_states = Some(cmd_active_states.clone());
+                }
+            } else if verb_basename == "read" {
+                let mut ri = cmd_idx + 1;
+                let mut flags_ended = false;
+                while ri < seg.words.len() {
+                    let rw = &seg.words[ri];
+                    if !flags_ended && rw.text == "--" {
+                        flags_ended = true;
+                        ri += 1;
+                        continue;
+                    }
+                    if !flags_ended && rw.text.starts_with('-') && rw.text.len() > 1 {
+                        let takes_arg = matches!(
+                            rw.text.as_str(),
+                            "-a" | "-d" | "-i" | "-n" | "-N" | "-p" | "-t" | "-u"
+                        );
+                        if rw.text == "-a" {
+                            if let Some(arr_w) = seg.words.get(ri + 1) {
+                                Self::reject_denied_workflow_shell_var(
+                                    &arr_w.text,
+                                    arr_w.display(),
+                                )?;
+                                if matches!(
+                                    arr_w.text.to_ascii_uppercase().as_str(),
+                                    "OLDPWD" | "HOME"
+                                ) {
+                                    anyhow::bail!(
+                                        "Workflow shell 'read -a {}' is refused for private discovery safety",
+                                        arr_w.display()
+                                    );
+                                }
+                            }
+                        }
+                        ri += if takes_arg { 2 } else { 1 };
+                        continue;
+                    }
+                    flags_ended = true;
+                    Self::reject_denied_workflow_shell_var(&rw.text, rw.display())?;
+                    if matches!(rw.text.to_ascii_uppercase().as_str(), "OLDPWD" | "HOME") {
+                        anyhow::bail!(
+                            "Workflow shell 'read {}' is refused for private discovery safety",
+                            rw.display()
+                        );
+                    }
+                    ri += 1;
+                }
+            } else if verb_basename == "unset" {
+                let mut unset_funcs = false;
+                let mut unset_vars = true;
+                let mut flags_ended = false;
+                let mut updated_dir_var = false;
+                for arg in seg.words.iter().skip(cmd_idx + 1) {
+                    if !flags_ended && arg.text == "--" {
+                        flags_ended = true;
+                        continue;
+                    }
+                    if !flags_ended && arg.text.starts_with('-') && arg.text.len() > 1 {
+                        if arg.text[1..].contains('f') {
+                            unset_funcs = true;
+                            if !arg.text[1..].contains('v') {
+                                unset_vars = false;
+                            }
+                        }
+                        if arg.text[1..].contains('v') {
+                            unset_vars = true;
+                        }
+                        continue;
+                    }
+                    flags_ended = true;
+                    if unset_funcs || !unset_vars || func_table.contains_key(&arg.text) {
+                        func_table.insert(
+                            arg.text.clone(),
+                            WorkflowShellFuncEntry::Ambiguous {
+                                reason: format!("identifier '{}' was passed to unset", arg.text),
+                            },
+                        );
+                    }
+                    if unset_vars {
+                        match arg.text.to_ascii_uppercase().as_str() {
+                            "OLDPWD" => {
+                                for st in &mut cmd_active_states {
+                                    st.oldpwd = None;
+                                }
+                                updated_dir_var = true;
+                            }
+                            "HOME" => {
+                                for st in &mut cmd_active_states {
+                                    st.home = None;
+                                    st.home_unset = true;
+                                }
+                                updated_dir_var = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if updated_dir_var && !seg_is_isolated && !saw_external_wrapper {
+                    exact_call_out_states = Some(cmd_active_states.clone());
+                }
             }
 
             // Inspect nested `sh -c '...'` or `eval ...` payloads recursively.
             let mut eval_out_states: Option<Vec<ShellDirState>> = None;
             if is_shell_binary(&verb_basename) {
-                let mut k = cmd_idx + 1;
-                while k < seg.words.len() {
-                    let tok = &seg.words[k].text;
-                    let is_c_flag = tok == "-c"
-                        || (tok.starts_with('-')
-                            && !tok.starts_with("--")
-                            && tok[1..].chars().all(|ch| ch.is_ascii_alphabetic())
-                            && tok[1..].contains('c'));
-                    if is_c_flag {
-                        if let Some(script_word) = seg.words.get(k + 1) {
-                            let _ = Self::vet_literal_shell_command_with_states(
-                                &script_word.text,
-                                &entry_cwds,
-                                workflow_root,
-                                checker,
-                                recursion_depth + 1,
-                            )?;
-                        }
-                        break;
-                    }
-                    k += 1;
-                }
+                Self::vet_child_shell_invocation(
+                    &verb_basename,
+                    &seg.words[cmd_idx + 1..],
+                    &seg.redirects,
+                    !seg.heredoc_bodies.is_empty(),
+                    &cmd_active_states,
+                    active_sources,
+                    mutated_paths,
+                    workflow_root,
+                    checker,
+                    recursion_depth,
+                    source_depth,
+                )?;
             } else if verb_basename == "eval" && cmd_idx + 1 < seg.words.len() {
                 let joined = seg.words[cmd_idx + 1..]
                     .iter()
                     .map(|w| w.text.as_str())
                     .collect::<Vec<_>>()
                     .join(" ");
-                let post_eval = Self::vet_literal_shell_command_with_states(
-                    &joined,
-                    &entry_cwds,
+                for st in &cmd_active_states {
+                    checker.check_shell_command_in(
+                        &joined,
+                        Some(&st.cwd().physical.to_string_lossy()),
+                    )?;
+                }
+                let eval_items = Self::parse_workflow_shell_items(&joined)?;
+                let mut eval_funcs = func_table.clone();
+                let post_eval = Self::vet_shell_items_with_full_state(
+                    &eval_items,
+                    &cmd_active_states,
+                    &mut eval_funcs,
+                    active_funcs,
+                    active_sources,
+                    mutated_paths,
+                    top_return_states.as_deref_mut(),
                     workflow_root,
                     checker,
                     recursion_depth + 1,
+                    source_depth,
                 )?;
                 if !seg_is_isolated && !saw_external_wrapper {
+                    *func_table = eval_funcs;
                     eval_out_states = Some(post_eval);
+                }
+            } else {
+                let raw_exec_name = seg
+                    .words
+                    .get(cmd_idx)
+                    .map(|w| w.text.as_str())
+                    .unwrap_or("");
+                if matches!(raw_exec_name, "." | "source") {
+                    let mut si = cmd_idx + 1;
+                    if seg.words.get(si).is_some_and(|w| w.text == "--") {
+                        si += 1;
+                    }
+                    let Some(sw) = seg.words.get(si) else {
+                        anyhow::bail!(
+                            "Workflow shell '{}' requires a literal script path operand",
+                            raw_exec_name
+                        );
+                    };
+                    if sw.has_dynamic_expansion()
+                        || Self::chars_have_unquoted_brace_or_glob(&sw.chars)
+                    {
+                        anyhow::bail!(
+                            "Workflow shell '{}' dynamic or globbed operand '{}' is refused",
+                            raw_exec_name,
+                            sw.display()
+                        );
+                    }
+                    let (canon, body) = Self::open_and_read_workflow_script(
+                        &sw.text,
+                        sw.has_unquoted_leading_tilde(),
+                        sw.display(),
+                        true,
+                        raw_exec_name,
+                        &cmd_active_states,
+                        mutated_paths,
+                        workflow_root,
+                        checker,
+                    )?;
+                    if active_sources.contains(&canon) {
+                        anyhow::bail!(
+                            "Workflow shell recursive '{}' of '{}' is refused",
+                            raw_exec_name,
+                            canon.display()
+                        );
+                    }
+                    for st in &cmd_active_states {
+                        checker.check_shell_command_in(
+                            &body,
+                            Some(&st.cwd().physical.to_string_lossy()),
+                        )?;
+                    }
+                    let src_items = Self::parse_workflow_shell_items(&body)?;
+                    active_sources.push(canon);
+                    let mut src_funcs = func_table.clone();
+                    let mut src_returns: Vec<ShellDirState> = Vec::new();
+                    let src_res = Self::vet_shell_items_with_full_state(
+                        &src_items,
+                        &cmd_active_states,
+                        &mut src_funcs,
+                        active_funcs,
+                        active_sources,
+                        mutated_paths,
+                        Some(&mut src_returns),
+                        workflow_root,
+                        checker,
+                        recursion_depth + 1,
+                        source_depth + 1,
+                    );
+                    if src_res.is_ok() && si + 1 < seg.words.len() && body.contains('$') {
+                        Self::vet_child_shell_body(
+                            raw_exec_name,
+                            &body,
+                            &seg.words[si + 1..],
+                            &cmd_active_states,
+                            active_sources,
+                            mutated_paths,
+                            workflow_root,
+                            checker,
+                            recursion_depth,
+                            source_depth,
+                        )?;
+                    }
+                    active_sources.pop();
+                    let mut post_src = src_res?;
+                    merge_states(&mut post_src, src_returns)?;
+                    if !seg_is_isolated && !saw_external_wrapper {
+                        *func_table = src_funcs;
+                        exact_call_out_states = Some(post_src);
+                    }
+                } else if !saw_external_wrapper
+                    && !saw_command_or_builtin_wrapper
+                    && !raw_exec_name.is_empty()
+                {
+                    if let Some(fn_entry) = func_table.get(raw_exec_name).cloned() {
+                        match fn_entry {
+                            WorkflowShellFuncEntry::Ambiguous { reason } => {
+                                anyhow::bail!(
+                                    "Workflow shell call to ambiguous function '{}' ({}) is refused for private discovery safety",
+                                    raw_exec_name,
+                                    reason
+                                );
+                            }
+                            WorkflowShellFuncEntry::Defined { body_items } => {
+                                if active_funcs.iter().any(|f| f == raw_exec_name) {
+                                    anyhow::bail!(
+                                        "Workflow shell recursive call to function '{}' is refused for private discovery safety",
+                                        raw_exec_name
+                                    );
+                                }
+                                active_funcs.push(raw_exec_name.to_string());
+                                let mut call_funcs = func_table.clone();
+                                let mut fn_returns: Vec<ShellDirState> = Vec::new();
+                                let call_res = Self::vet_shell_items_with_full_state(
+                                    &body_items,
+                                    &cmd_active_states,
+                                    &mut call_funcs,
+                                    active_funcs,
+                                    active_sources,
+                                    mutated_paths,
+                                    Some(&mut fn_returns),
+                                    workflow_root,
+                                    checker,
+                                    recursion_depth + 1,
+                                    source_depth,
+                                );
+                                active_funcs.pop();
+                                let mut post_fn = call_res?;
+                                merge_states(&mut post_fn, fn_returns)?;
+                                if !seg_is_isolated {
+                                    *func_table = call_funcs;
+                                    exact_call_out_states = Some(post_fn);
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -6105,7 +8681,7 @@ impl WorkflowExecutor {
                             &redir.target,
                             "redirection",
                             WholeWordExpansionPolicy::Disallowed,
-                            &redirect_cwds,
+                            &redirect_states,
                         )?;
                         let dup_mode = if redir.kind == RedirKind::DupOut {
                             PathPolicyMode::OutputRedirect
@@ -6116,22 +8692,25 @@ impl WorkflowExecutor {
                             &redir.target,
                             false,
                             "redirection",
-                            &redirect_cwds,
+                            &redirect_states,
                             dup_mode,
                         )?;
+                        if redir.kind == RedirKind::DupOut {
+                            record_mutated_word(&redir.target, &redirect_states, mutated_paths);
+                        }
                     }
                     RedirKind::Input => {
                         vet_word_expansion(
                             &redir.target,
                             "redirection",
                             WholeWordExpansionPolicy::Disallowed,
-                            &redirect_cwds,
+                            &redirect_states,
                         )?;
                         vet_candidates_all(
                             &redir.target,
                             false,
                             "redirection",
-                            &redirect_cwds,
+                            &redirect_states,
                             PathPolicyMode::InputRedirect,
                         )?;
                     }
@@ -6140,49 +8719,80 @@ impl WorkflowExecutor {
                             &redir.target,
                             "redirection",
                             WholeWordExpansionPolicy::Disallowed,
-                            &redirect_cwds,
+                            &redirect_states,
                         )?;
                         vet_candidates_all(
                             &redir.target,
                             false,
                             "redirection",
-                            &redirect_cwds,
+                            &redirect_states,
                             PathPolicyMode::OutputRedirect,
                         )?;
+                        record_mutated_word(&redir.target, &redirect_states, mutated_paths);
                     }
                     RedirKind::ReadWrite => {
                         vet_word_expansion(
                             &redir.target,
                             "redirection",
                             WholeWordExpansionPolicy::Disallowed,
-                            &redirect_cwds,
+                            &redirect_states,
                         )?;
                         vet_candidates_all(
                             &redir.target,
                             false,
                             "redirection",
-                            &redirect_cwds,
+                            &redirect_states,
                             PathPolicyMode::ReadWriteRedirect,
                         )?;
+                        record_mutated_word(&redir.target, &redirect_states, mutated_paths);
                     }
                     RedirKind::HereString => {
                         vet_word_expansion(
                             &redir.target,
                             "redirection",
                             WholeWordExpansionPolicy::Disallowed,
-                            &redirect_cwds,
+                            &redirect_states,
                         )?;
                     }
                     RedirKind::HereDoc { .. } => {}
                 }
             }
 
+            if matches!(
+                verb_basename.as_str(),
+                "tee" | "sponge" | "cp" | "mv" | "install" | "ln" | "touch" | "truncate" | "rm"
+            ) || (matches!(verb_basename.as_str(), "sed" | "perl" | "ruby")
+                && seg.words[cmd_idx + 1..]
+                    .iter()
+                    .any(|w| w.text.starts_with("-i")))
+            {
+                for arg in seg.words.iter().skip(cmd_idx + 1) {
+                    if !arg.text.starts_with('-') {
+                        record_mutated_word(arg, &cmd_active_states, mutated_paths);
+                    }
+                }
+            } else if verb_basename == "dd" {
+                for arg in seg.words.iter().skip(cmd_idx + 1) {
+                    if let Some(of_path) = arg.text.strip_prefix("of=") {
+                        let mut synth = arg.clone();
+                        synth.text = of_path.to_string();
+                        record_mutated_word(&synth, &cmd_active_states, mutated_paths);
+                    }
+                }
+            }
+
             // Vet heredoc bodies (recursively as shell if piped to a shell binary, and always for private-discovery fragments).
             for body in &seg.heredoc_bodies {
                 if is_shell_binary(&verb_basename) {
-                    let _ = Self::vet_literal_shell_command_with_states(
+                    for st in &cmd_active_states {
+                        checker.check_shell_command_in(
+                            body,
+                            Some(&st.cwd().physical.to_string_lossy()),
+                        )?;
+                    }
+                    let _ = Self::vet_literal_shell_command_from_states(
                         body,
-                        &redirect_cwds,
+                        &cmd_active_states,
                         workflow_root,
                         checker,
                         recursion_depth + 1,
@@ -6209,12 +8819,8 @@ impl WorkflowExecutor {
                     }
                 }
                 Some("return") => {
-                    if let Some(CompoundFrame::FuncBrace { return_states, .. }) = compound_stack
-                        .iter_mut()
-                        .rev()
-                        .find(|f| matches!(f, CompoundFrame::FuncBrace { .. }))
-                    {
-                        merge_states(return_states, entry_states.iter().cloned())?;
+                    if let Some(ret_acc) = top_return_states.as_deref_mut() {
+                        merge_states(ret_acc, entry_states.iter().cloned())?;
                     }
                 }
                 _ => {}
@@ -6312,44 +8918,51 @@ impl WorkflowExecutor {
                 let mut moved_states: Vec<ShellDirState> = Vec::new();
                 let mut fallible_states: Vec<ShellDirState> = Vec::new();
 
-                for st in &entry_states {
+                for st in &cmd_active_states {
                     let cur_dir = st.cwd();
                     let env = ShellVetEnv {
                         logical_cwd: &cur_dir.logical,
                         physical_cwd: &cur_dir.physical,
+                        home_override: st.home.as_ref(),
+                        home_unset: st.home_unset,
                         workflow_root,
                         checker,
                     };
                     match (verb_basename.as_str(), target_arg) {
                         ("cd", Some(arg)) if arg.text == "-" => {
-                            if let Some(prev) = &st.oldpwd {
-                                let next_dir = if physical_mode {
-                                    TrackedDir {
-                                        logical: prev.physical.clone(),
-                                        physical: prev.physical.clone(),
-                                    }
-                                } else {
-                                    prev.clone()
-                                };
-                                Self::reject_private_discovery_components(
-                                    &next_dir.logical,
-                                    "working_dir",
-                                    arg.display(),
-                                )?;
-                                Self::reject_private_discovery_components(
-                                    &next_dir.physical,
-                                    "working_dir",
-                                    arg.display(),
-                                )?;
-                                checker.check_path(&next_dir.logical.to_string_lossy())?;
-                                checker.check_path(&next_dir.physical.to_string_lossy())?;
-                                let mut next_st = st.clone();
-                                next_st.oldpwd = Some(cur_dir.clone());
-                                next_st.dirstack[0] = next_dir;
-                                merge_states(&mut moved_states, [next_st])?;
+                            let Some(prev) = &st.oldpwd else {
+                                anyhow::bail!(
+                                    "Workflow shell 'cd -' without a prior tracked working directory or literal OLDPWD assignment is refused for private discovery safety"
+                                );
+                            };
+                            let next_dir = if physical_mode {
+                                TrackedDir {
+                                    logical: prev.physical.clone(),
+                                    physical: prev.physical.clone(),
+                                }
                             } else {
-                                merge_states(&mut fallible_states, [st.clone()])?;
-                            }
+                                prev.clone()
+                            };
+                            Self::inspect_path_for_private_discovery(
+                                &next_dir.logical,
+                                workflow_root,
+                                "working_dir",
+                                arg.display(),
+                                0,
+                            )?;
+                            Self::inspect_path_for_private_discovery(
+                                &next_dir.physical,
+                                workflow_root,
+                                "working_dir",
+                                arg.display(),
+                                0,
+                            )?;
+                            checker.check_path(&next_dir.logical.to_string_lossy())?;
+                            checker.check_path(&next_dir.physical.to_string_lossy())?;
+                            let mut next_st = st.clone();
+                            next_st.oldpwd = Some(cur_dir.clone());
+                            next_st.dirstack[0] = next_dir;
+                            merge_states(&mut moved_states, [next_st])?;
                         }
                         ("cd", None) => {
                             let (resolved, certain) = Self::resolve_and_vet_cd_target(
@@ -6436,7 +9049,7 @@ impl WorkflowExecutor {
                 if seg_is_isolated || saw_external_wrapper {
                     seg_zero = entry_states.clone();
                     seg_nonzero = entry_states.clone();
-                } else if saw_ambiguous_wrapper || pending_func_body {
+                } else if saw_ambiguous_wrapper {
                     merge_states(&mut seg_zero, entry_states.iter().cloned())?;
                     merge_states(&mut seg_zero, moved_states)?;
                     seg_nonzero = seg_zero.clone();
@@ -6447,6 +9060,9 @@ impl WorkflowExecutor {
                     seg_zero = moved_states;
                     seg_nonzero = fallible_states;
                 }
+            } else if let Some(post_call) = exact_call_out_states {
+                seg_zero = post_call.clone();
+                seg_nonzero = post_call;
             } else if let Some(post_eval) = eval_out_states {
                 merge_states(&mut seg_zero, entry_states.iter().cloned())?;
                 merge_states(&mut seg_zero, post_eval)?;
@@ -6514,13 +9130,296 @@ impl WorkflowExecutor {
         false
     }
 
-    /// Execute a single step with optional workflow context for nested step execution
+    /// Vet a `StepType::Tool` call against `SafetyChecker::check_tool_call` and, for
+    /// `shell_exec`, the workflow literal-shell private-discovery walker.
+    fn vet_dry_run_tool_call(
+        safety_config: &crate::config::SafetyConfig,
+        working_dir: &Path,
+        tool_name: &str,
+        args: &HashMap<String, String>,
+    ) -> Result<()> {
+        let mut json_map = serde_json::Map::new();
+        for (k, v) in args {
+            let parsed = serde_json::from_str::<serde_json::Value>(v)
+                .unwrap_or_else(|_| serde_json::Value::String(v.clone()));
+            json_map.insert(k.clone(), parsed);
+        }
+        let input = serde_json::Value::Object(json_map);
+        let checker = crate::safety::SafetyChecker::with_working_dir(
+            safety_config,
+            working_dir.to_path_buf(),
+        );
+        let call = crate::api::types::ToolCall {
+            id: format!("workflow-{tool_name}"),
+            call_type: "function".to_string(),
+            function: crate::api::types::ToolFunction {
+                name: tool_name.to_string(),
+                arguments: input.to_string(),
+            },
+        };
+        checker.check_tool_call(&call)?;
+
+        if tool_name.trim() == "shell_exec" {
+            let cmd = match input.get("command").or_else(|| input.get("cmd")) {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(serde_json::Value::Array(items)) => {
+                    let strs: Vec<&str> = items.iter().filter_map(|v| v.as_str()).collect();
+                    if strs.len() == 1 {
+                        strs[0].to_string()
+                    } else {
+                        strs.into_iter()
+                            .map(WorkflowContext::shell_quote)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    }
+                }
+                _ => String::new(),
+            };
+            if cmd.trim().is_empty() {
+                anyhow::bail!("Tool 'shell_exec' requires a non-empty 'command' argument");
+            }
+
+            Self::reject_private_discovery_components(
+                working_dir,
+                "project scope",
+                &working_dir.to_string_lossy(),
+            )?;
+            let canonical_scope = working_dir.canonicalize().map_err(|e| {
+                anyhow!(
+                    "Workflow project scope '{}' cannot be canonicalized: {}",
+                    working_dir.display(),
+                    e
+                )
+            })?;
+            Self::reject_private_discovery_components(
+                &canonical_scope,
+                "project scope",
+                &working_dir.to_string_lossy(),
+            )?;
+
+            let canonical_dir = if let Some(cwd_raw) = input
+                .get("cwd")
+                .or_else(|| input.get("working_dir"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                let cwd_path = Path::new(cwd_raw);
+                if cwd_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    anyhow::bail!(
+                        "Workflow working_dir '{}' is outside project scope '{}'",
+                        cwd_raw,
+                        working_dir.display()
+                    );
+                }
+                Self::reject_private_discovery_components(cwd_path, "working_dir", cwd_raw)?;
+                let resolved_dir = if cwd_path.is_absolute() {
+                    cwd_path.to_path_buf()
+                } else {
+                    working_dir.join(cwd_path)
+                };
+                Self::reject_private_discovery_components(&resolved_dir, "working_dir", cwd_raw)?;
+                let canon = resolved_dir.canonicalize().map_err(|e| {
+                    anyhow!(
+                        "Workflow working_dir '{}' cannot be canonicalized (outside project scope '{}'): {}",
+                        cwd_raw,
+                        working_dir.display(),
+                        e
+                    )
+                })?;
+                if !canon.starts_with(&canonical_scope) {
+                    anyhow::bail!(
+                        "Workflow working_dir '{}' is outside project scope '{}'",
+                        cwd_raw,
+                        working_dir.display()
+                    );
+                }
+                Self::reject_private_discovery_components(&canon, "working_dir", cwd_raw)?;
+                canon
+            } else {
+                canonical_scope.clone()
+            };
+
+            let scoped_checker =
+                crate::safety::SafetyChecker::with_working_dir(safety_config, canonical_scope);
+            let canonical_dir_str = canonical_dir.to_string_lossy();
+            scoped_checker.check_shell_command_in(&cmd, Some(canonical_dir_str.as_ref()))?;
+            Self::vet_literal_shell_command(&cmd, &canonical_dir, &scoped_checker)?;
+
+            if let Some(env) = input.get("env").and_then(|v| v.as_object()) {
+                let mut expanded = cmd;
+                let mut referenced = false;
+                for (var_name, value) in env {
+                    if let Some(val) = value.as_str() {
+                        let braced = format!("${{{var_name}}}");
+                        let bare = format!("${var_name}");
+                        if expanded.contains(&braced) || expanded.contains(&bare) {
+                            referenced = true;
+                            expanded = expanded.replace(&braced, val).replace(&bare, val);
+                        }
+                    }
+                }
+                if referenced {
+                    scoped_checker
+                        .check_shell_command_in(&expanded, Some(canonical_dir_str.as_ref()))?;
+                    Self::vet_literal_shell_command(&expanded, &canonical_dir, &scoped_checker)?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Execute a single step with optional workflow context for nested step execution.
+    ///
+    /// Dispatches `StepType::SubWorkflow` directly before entering the heavy
+    /// `execute_step_with_workflow_body_boxed` frame so 10-deep sub-workflow
+    /// call chains keep minimal per-level poll frames on 2 MiB worker stacks.
     async fn execute_step_with_workflow(
         &self,
         step_type: &StepType,
         context: &mut WorkflowContext,
         workflow_steps: Option<&[WorkflowStep]>,
         current_step_meta: Option<&WorkflowStep>,
+        step_skip_reason: Option<&mut Option<String>>,
+    ) -> Result<VarValue> {
+        if let StepType::SubWorkflow {
+            workflow_name,
+            inputs,
+        } = step_type
+        {
+            return self
+                .execute_sub_workflow_step(workflow_name, inputs, context)
+                .await;
+        }
+        self.execute_step_with_workflow_body_boxed(
+            step_type,
+            context,
+            workflow_steps,
+            current_step_meta,
+            step_skip_reason,
+        )
+        .await
+    }
+
+    #[inline(never)]
+    fn execute_step_with_workflow_body_boxed<'a>(
+        &'a self,
+        step_type: &'a StepType,
+        context: &'a mut WorkflowContext,
+        workflow_steps: Option<&'a [WorkflowStep]>,
+        current_step_meta: Option<&'a WorkflowStep>,
+        step_skip_reason: Option<&'a mut Option<String>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<VarValue>> + Send + 'a>> {
+        Box::pin(self.execute_step_with_workflow_body(
+            step_type,
+            context,
+            workflow_steps,
+            current_step_meta,
+            step_skip_reason,
+        ))
+    }
+
+    async fn execute_sub_workflow_step(
+        &self,
+        workflow_name: &str,
+        inputs: &HashMap<String, String>,
+        context: &mut WorkflowContext,
+    ) -> Result<VarValue> {
+        let resolved_inputs: HashMap<String, VarValue> = inputs
+            .iter()
+            .map(|(k, v)| {
+                let val = if let Some(var_name) = Self::standalone_var_name(v) {
+                    context
+                        .variables
+                        .get(var_name)
+                        .cloned()
+                        .unwrap_or_else(|| VarValue::String(context.substitute(v)))
+                } else {
+                    VarValue::String(context.substitute(v))
+                };
+                (k.clone(), val)
+            })
+            .collect();
+
+        if self.workflows.contains_key(workflow_name) {
+            if self.dry_run {
+                context.log(
+                    LogLevel::Info,
+                    format!(
+                        "[DRY-RUN] Executing sub-workflow: {} with {:?}",
+                        workflow_name, resolved_inputs
+                    ),
+                    None,
+                );
+            } else {
+                context.log(
+                    LogLevel::Info,
+                    format!("Executing sub-workflow: {}", workflow_name),
+                    None,
+                );
+            }
+
+            let sub_result = self
+                .execute_with_call_stack(
+                    workflow_name,
+                    resolved_inputs,
+                    context.working_dir.clone(),
+                    context.workflow_call_stack.clone(),
+                    Some(std::sync::Arc::clone(&context.step_executions)),
+                    Some(std::sync::Arc::clone(&context.segment_estimated_tokens)),
+                    Some(std::sync::Arc::clone(&context.segment_tool_calls)),
+                )
+                .await?;
+
+            context.telemetry.absorb_llm_usage(&sub_result.telemetry);
+
+            for (key, value) in &sub_result.outputs {
+                context.set_var(key, value.clone());
+            }
+
+            context.log(
+                LogLevel::Info,
+                format!(
+                    "Sub-workflow '{}' completed with status: {:?}",
+                    workflow_name, sub_result.status
+                ),
+                None,
+            );
+
+            if sub_result.is_success() {
+                if self.dry_run {
+                    Ok(VarValue::String(format!(
+                        "(dry-run) sub-workflow: {}",
+                        workflow_name
+                    )))
+                } else {
+                    Ok(VarValue::String(format!(
+                        "sub-workflow {} completed successfully",
+                        workflow_name
+                    )))
+                }
+            } else {
+                Err(anyhow!(
+                    "Sub-workflow '{}' failed: {:?}",
+                    workflow_name,
+                    sub_result.failed_steps()
+                ))
+            }
+        } else {
+            Err(anyhow!("Sub-workflow '{}' not found", workflow_name))
+        }
+    }
+
+    async fn execute_step_with_workflow_body(
+        &self,
+        step_type: &StepType,
+        context: &mut WorkflowContext,
+        workflow_steps: Option<&[WorkflowStep]>,
+        current_step_meta: Option<&WorkflowStep>,
+        step_skip_reason: Option<&mut Option<String>>,
     ) -> Result<VarValue> {
         match step_type {
             StepType::SetVar { name, value } => {
@@ -6646,12 +9545,17 @@ impl WorkflowExecutor {
                                 Some(step_id.clone()),
                             );
 
+                            context.stop_if_over_budget(|| {
+                                format!("condition branch step '{}'", step_id)
+                            })?;
+
                             // Track recursion
                             context.enter_step(step_id);
 
                             // Execute through full step runner to get retry/timeout/step_results
-                            let step_result =
-                                Box::pin(self.execute_step_with_retry(step, context, steps)).await;
+                            let step_result = self
+                                .execute_step_with_retry_boxed(step, context, steps)
+                                .await;
 
                             context.exit_step();
 
@@ -6659,6 +9563,10 @@ impl WorkflowExecutor {
                             context
                                 .step_results
                                 .insert(step_id.clone(), step_result.clone());
+
+                            if let Some(reason) = context.stop_reason.clone() {
+                                return Err(reason.into());
+                            }
 
                             if step_result.status == StepStatus::Completed {
                                 let out_val = step_result.output.unwrap_or(VarValue::Null);
@@ -6821,28 +9729,10 @@ impl WorkflowExecutor {
                         .and_then(|v| v.as_string())
                         .unwrap_or_default();
 
-                    if self.dry_run {
-                        let preview = if raw_operator_cmd.is_empty() {
-                            command.clone()
-                        } else {
-                            raw_operator_cmd
-                        };
-                        context.log(
-                            LogLevel::Info,
-                            format!("[DRY-RUN] Would execute: {} in {}", preview, dir),
-                            None,
-                        );
-                        return Ok(VarValue::String(format!("(dry-run) {}", preview)));
-                    }
-
                     if raw_operator_cmd.trim().is_empty() {
                         anyhow::bail!("Operator command variable '{}' is empty or unset", var_name);
                     }
 
-                    step_safety_checker.check_shell_command_in(
-                        &raw_operator_cmd,
-                        Some(canonical_dir_str.as_ref()),
-                    )?;
                     if Self::has_unquoted_shell_control(&raw_operator_cmd) {
                         anyhow::bail!(
                             "Operator command in '${{{}}}' contains shell control operators or command substitutions; pass a single command and arguments",
@@ -6860,6 +9750,19 @@ impl WorkflowExecutor {
                         anyhow::bail!("Operator command in '${{{}}}' is empty", var_name);
                     }
                     Self::vet_direct_argv_tokens(&argv, &canonical_dir, &step_safety_checker)?;
+                    step_safety_checker.check_shell_command_in(
+                        &raw_operator_cmd,
+                        Some(canonical_dir_str.as_ref()),
+                    )?;
+
+                    if self.dry_run {
+                        context.log(
+                            LogLevel::Info,
+                            format!("[DRY-RUN] Would execute: {} in {}", raw_operator_cmd, dir),
+                            None,
+                        );
+                        return Ok(VarValue::String(format!("(dry-run) {}", raw_operator_cmd)));
+                    }
 
                     context.log(
                         LogLevel::Info,
@@ -6892,6 +9795,16 @@ impl WorkflowExecutor {
                 } else {
                     let resolved_cmd = context.try_substitute_shell_safe(command)?;
 
+                    // Safety and private-discovery check before execution or dry-run preview
+                    // against the exact directory `current_dir` uses.
+                    Self::vet_literal_shell_command(
+                        &resolved_cmd,
+                        &canonical_dir,
+                        &step_safety_checker,
+                    )?;
+                    step_safety_checker
+                        .check_shell_command_in(&resolved_cmd, Some(canonical_dir_str.as_ref()))?;
+
                     if self.dry_run {
                         context.log(
                             LogLevel::Info,
@@ -6900,15 +9813,6 @@ impl WorkflowExecutor {
                         );
                         return Ok(VarValue::String(format!("(dry-run) {}", resolved_cmd)));
                     }
-
-                    // Safety check before execution against the exact directory `current_dir` uses
-                    step_safety_checker
-                        .check_shell_command_in(&resolved_cmd, Some(canonical_dir_str.as_ref()))?;
-                    Self::vet_literal_shell_command(
-                        &resolved_cmd,
-                        &canonical_dir,
-                        &step_safety_checker,
-                    )?;
 
                     // Execute shell command for real
                     context.log(
@@ -6974,6 +9878,12 @@ impl WorkflowExecutor {
                     .collect();
 
                 if self.dry_run {
+                    Self::vet_dry_run_tool_call(
+                        &self.safety_config,
+                        &context.working_dir,
+                        name,
+                        &resolved_args,
+                    )?;
                     context.log(
                         LogLevel::Info,
                         format!(
@@ -6992,6 +9902,9 @@ impl WorkflowExecutor {
                         format!("Calling tool: {} with {:?}", name, resolved_args),
                         None,
                     );
+                    context
+                        .segment_tool_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let result = handler(name, &resolved_args).await?;
                     Ok(VarValue::String(result))
                 } else {
@@ -7039,6 +9952,19 @@ impl WorkflowExecutor {
                         format!("Prompting LLM: {}", resolved_prompt),
                         None,
                     );
+                    let prompt_est = crate::token_count::estimate_content_tokens(&resolved_prompt)
+                        as u64
+                        + resolved_context
+                            .iter()
+                            .map(|c| crate::token_count::estimate_content_tokens(c) as u64)
+                            .sum::<u64>()
+                        + resolved_system_prompt
+                            .as_deref()
+                            .map(|s| crate::token_count::estimate_content_tokens(s) as u64)
+                            .unwrap_or(0);
+                    context
+                        .segment_estimated_tokens
+                        .fetch_add(prompt_est, std::sync::atomic::Ordering::Relaxed);
                     let runtime_ctx = WorkflowStepRuntimeContext {
                         workflow_name: context.workflow_name.clone(),
                         step_id: current_step_meta
@@ -7051,6 +9977,7 @@ impl WorkflowExecutor {
                         system_prompt: resolved_system_prompt,
                         model: model.clone(),
                         late_llm_settlements: std::sync::Arc::clone(&context.late_llm_settlements),
+                        partial_llm_attempt: std::sync::Arc::clone(&context.partial_llm_attempt),
                     };
                     let handler = Arc::clone(handler);
                     let llm_start = Instant::now();
@@ -7059,6 +9986,10 @@ impl WorkflowExecutor {
                             handler(&resolved_prompt, &resolved_context).await
                         })
                         .await?;
+                    *context
+                        .partial_llm_attempt
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
                     context.record_llm_call(&result, llm_start.elapsed().as_millis() as u64);
                     Ok(VarValue::String(result.content))
                 } else {
@@ -7250,15 +10181,19 @@ impl WorkflowExecutor {
                                 context.enter_step(step_id);
 
                                 // Execute through full step runner to get retry/timeout/step_results
-                                let step_result =
-                                    Box::pin(self.execute_step_with_retry(step, context, steps))
-                                        .await;
+                                let step_result = self
+                                    .execute_step_with_retry_boxed(step, context, steps)
+                                    .await;
 
                                 context.exit_step();
 
                                 // Store per-iteration result only (step_id@iteration)
                                 let iter_key = format!("{}@{}", step_id, idx);
                                 context.step_results.insert(iter_key, step_result.clone());
+
+                                if let Some(reason) = context.stop_reason.clone() {
+                                    return Err(reason.into());
+                                }
 
                                 // Track aggregate
                                 let agg =
@@ -7291,12 +10226,22 @@ impl WorkflowExecutor {
                     }
                 }
 
+                let mut total_completed: u32 = 0;
+                let mut total_failed: u32 = 0;
+                let mut total_skipped: u32 = 0;
+                for (completed, failed, skipped) in step_aggregates.values() {
+                    total_completed += *completed;
+                    total_failed += *failed;
+                    total_skipped += *skipped;
+                }
+
                 // Store aggregated results for each loop step
                 for (step_id, (completed, failed, skipped)) in step_aggregates {
-                    // Determine overall status: Failed if any failed, Completed if all completed
+                    // Determine overall status: Completed ONLY when every executed iteration
+                    // completed cleanly (`failed == 0 && skipped == 0 && completed > 0`).
                     let status = if failed > 0 {
                         StepStatus::Failed
-                    } else if skipped > 0 && completed == 0 {
+                    } else if skipped > 0 || completed == 0 {
                         StepStatus::Skipped
                     } else {
                         StepStatus::Completed
@@ -7313,6 +10258,11 @@ impl WorkflowExecutor {
                             ))),
                             error: if failed > 0 {
                                 Some(format!("{} iterations failed", failed))
+                            } else if skipped > 0 {
+                                Some(format!(
+                                    "{} iterations skipped ({} completed)",
+                                    skipped, completed
+                                ))
                             } else {
                                 None
                             },
@@ -7322,11 +10272,41 @@ impl WorkflowExecutor {
                     );
                 }
 
-                context.log(
-                    LogLevel::Info,
-                    format!("Loop completed: {} iterations", iteration_count),
-                    None,
-                );
+                if total_skipped > 0 {
+                    let skip_summary = format!(
+                        "loop skipped {} iteration(s) ({} completed, {} failed, {} skipped across {} iterations)",
+                        total_skipped, total_completed, total_failed, total_skipped, iteration_count
+                    );
+                    context.log(
+                        LogLevel::Warn,
+                        format!(
+                            "Loop finished with skips ({} iterations: {} completed, {} failed, {} skipped)",
+                            iteration_count, total_completed, total_failed, total_skipped
+                        ),
+                        None,
+                    );
+                    if let Some(slot) = step_skip_reason {
+                        *slot = Some(skip_summary);
+                    }
+                } else if total_failed > 0 {
+                    context.log(
+                        LogLevel::Warn,
+                        format!(
+                            "Loop finished ({} iterations: {} completed, {} failed, 0 skipped)",
+                            iteration_count, total_completed, total_failed
+                        ),
+                        None,
+                    );
+                } else {
+                    context.log(
+                        LogLevel::Info,
+                        format!(
+                            "Loop completed: {} iterations ({} completed, 0 failed, 0 skipped)",
+                            iteration_count, total_completed
+                        ),
+                        None,
+                    );
+                }
 
                 Ok(last_result)
             }
@@ -7337,14 +10317,14 @@ impl WorkflowExecutor {
                 max_iterations,
                 on_exhausted,
             } => {
-                Box::pin(self.execute_until(
+                self.execute_until_boxed(
                     do_steps,
                     condition,
                     *max_iterations,
                     *on_exhausted,
                     context,
                     workflow_steps,
-                ))
+                )
                 .await
             }
 
@@ -7397,89 +10377,8 @@ impl WorkflowExecutor {
                 workflow_name,
                 inputs,
             } => {
-                let resolved_inputs: HashMap<String, VarValue> = inputs
-                    .iter()
-                    .map(|(k, v)| {
-                        let val = if let Some(var_name) = Self::standalone_var_name(v) {
-                            context
-                                .variables
-                                .get(var_name)
-                                .cloned()
-                                .unwrap_or_else(|| VarValue::String(context.substitute(v)))
-                        } else {
-                            VarValue::String(context.substitute(v))
-                        };
-                        (k.clone(), val)
-                    })
-                    .collect();
-
-                if self.dry_run {
-                    context.log(
-                        LogLevel::Info,
-                        format!(
-                            "[DRY-RUN] Would call sub-workflow: {} with {:?}",
-                            workflow_name, resolved_inputs
-                        ),
-                        None,
-                    );
-                    return Ok(VarValue::String(format!(
-                        "(dry-run) sub-workflow: {}",
-                        workflow_name
-                    )));
-                }
-
-                // Execute sub-workflow if registered
-                if self.workflows.contains_key(workflow_name) {
-                    context.log(
-                        LogLevel::Info,
-                        format!("Executing sub-workflow: {}", workflow_name),
-                        None,
-                    );
-
-                    // Use Box::pin to enable async recursion with call stack for cycle detection
-                    let sub_result = Box::pin(self.execute_with_call_stack(
-                        workflow_name,
-                        resolved_inputs,
-                        context.working_dir.clone(),
-                        context.workflow_call_stack.clone(),
-                        Some(std::sync::Arc::clone(&context.step_executions)),
-                    ))
-                    .await?;
-
-                    // The parent's telemetry (and so its token budget)
-                    // covers what the sub-workflow spent.
-                    context.telemetry.absorb_llm_usage(&sub_result.telemetry);
-
-                    // Merge sub-workflow outputs into current context
-                    for (key, value) in &sub_result.outputs {
-                        context.set_var(key, value.clone());
-                    }
-
-                    // Log sub-workflow completion
-                    context.log(
-                        LogLevel::Info,
-                        format!(
-                            "Sub-workflow '{}' completed with status: {:?}",
-                            workflow_name, sub_result.status
-                        ),
-                        None,
-                    );
-
-                    if sub_result.is_success() {
-                        Ok(VarValue::String(format!(
-                            "sub-workflow {} completed successfully",
-                            workflow_name
-                        )))
-                    } else {
-                        Err(anyhow!(
-                            "Sub-workflow '{}' failed: {:?}",
-                            workflow_name,
-                            sub_result.failed_steps()
-                        ))
-                    }
-                } else {
-                    Err(anyhow!("Sub-workflow '{}' not found", workflow_name))
-                }
+                self.execute_sub_workflow_step(workflow_name, inputs, context)
+                    .await
             }
 
             StepType::Guardrail {
@@ -7942,6 +10841,26 @@ impl WorkflowExecutor {
 }
 
 impl WorkflowExecutor {
+    #[inline(never)]
+    fn execute_until_boxed<'a>(
+        &'a self,
+        do_steps: &'a [String],
+        condition: &'a str,
+        max_iterations: u32,
+        on_exhausted: UntilExhausted,
+        context: &'a mut WorkflowContext,
+        workflow_steps: Option<&'a [WorkflowStep]>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<VarValue>> + Send + 'a>> {
+        Box::pin(self.execute_until(
+            do_steps,
+            condition,
+            max_iterations,
+            on_exhausted,
+            context,
+            workflow_steps,
+        ))
+    }
+
     /// Run an [`StepType::Until`] loop: body passes until the condition
     /// holds or the (clamped) iteration cap is hit.
     async fn execute_until(
@@ -8069,9 +10988,15 @@ impl WorkflowExecutor {
                 context.stop_if_over_budget(|| format!("until pass {pass} step '{step_id}'"))?;
 
                 context.enter_step(step_id);
-                let mut step_result =
-                    Box::pin(self.execute_step_with_retry(step, context, steps)).await;
+                let mut step_result = self
+                    .execute_step_with_retry_boxed(step, context, steps)
+                    .await;
                 context.exit_step();
+
+                if let Some(reason) = context.stop_reason.clone() {
+                    context.step_results.insert(step_id.clone(), step_result);
+                    return Err(reason.into());
+                }
 
                 if step_result.status == StepStatus::Completed {
                     if let Some(output) = step_result.output.clone() {
@@ -8232,6 +11157,7 @@ impl WorkflowExecutor {
                         system_prompt: system_prompt.as_deref().map(|s| context.substitute(s)),
                         model: model.clone(),
                         late_llm_settlements: std::sync::Arc::clone(&context.late_llm_settlements),
+                        partial_llm_attempt: std::sync::Arc::new(std::sync::Mutex::new(None)),
                     },
                 ),
                 StepType::Tool { name, args } => (
@@ -8260,22 +11186,27 @@ impl WorkflowExecutor {
                 .unwrap_or_else(|| {
                     default_step_timeout_with(&step.step_type, self.default_step_timeout_secs)
                 });
-            let timeout_duration = match (context.budget.max_wall_secs, context.started_at) {
-                (Some(max_secs), Some(started)) => {
-                    let rem = Duration::from_secs(max_secs).saturating_sub(started.elapsed());
-                    step_timeout.min(rem)
-                }
-                _ => step_timeout,
-            };
+            let wave_wall_deadline = context.remaining_wall_budget().map(|rem| {
+                let now = Instant::now();
+                now.checked_add(rem).unwrap_or(now)
+            });
             let has_token_budget = context.budget.max_tokens.is_some();
             let dry_run = self.dry_run;
+            let safety_config = self.safety_config.clone();
+            let working_dir = context.working_dir.clone();
             let llm_handler = self.llm_handler.as_ref().map(Arc::clone);
             let tool_handler = self.tool_handler.as_ref().map(Arc::clone);
+            let seg_estimated_tokens = std::sync::Arc::clone(&context.segment_estimated_tokens);
+            let seg_tool_calls = std::sync::Arc::clone(&context.segment_tool_calls);
 
             let handle = crate::tools::workspace_root::spawn(async move {
                 let start = Instant::now();
                 let max_attempts = retry.max_attempts.clamp(1, MAX_RETRY_ATTEMPTS);
-                let deadline = start.checked_add(timeout_duration.saturating_mul(max_attempts));
+                let step_deadline = start.checked_add(step_timeout.saturating_mul(max_attempts));
+                let deadline = match (step_deadline, wave_wall_deadline) {
+                    (Some(sd), Some(wd)) => Some(sd.min(wd)),
+                    (sd, wd) => sd.or(wd),
+                };
                 let mut last_error = None;
                 let mut attempts_made: u32 = 0;
                 let mut llm_records = Vec::new();
@@ -8285,16 +11216,54 @@ impl WorkflowExecutor {
                     && llm_handler.is_some();
 
                 for attempt in 0..max_attempts {
-                    let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+                    if let Some(wd) = wave_wall_deadline {
+                        if wd
+                            .checked_duration_since(Instant::now())
+                            .is_none_or(|rem| rem.is_zero())
+                        {
+                            let msg = "TimedOut: workflow wall-clock budget exhausted".to_string();
+                            logs.push((LogLevel::Warn, format!("Step {}: {}", step_id, msg)));
+                            last_error = Some(match last_error {
+                                Some(prev) => format!("{prev} ({msg})"),
+                                None => msg,
+                            });
+                            break;
+                        }
+                    }
+                    let remaining = deadline.map(|d| {
+                        d.checked_duration_since(Instant::now())
+                            .unwrap_or(Duration::ZERO)
+                    });
                     if attempt > 0 {
                         let delay = Duration::from_secs(retry_backoff_secs(&retry, attempt));
+                        if let Some(wd) = wave_wall_deadline {
+                            let rem_wall = wd
+                                .checked_duration_since(Instant::now())
+                                .unwrap_or(Duration::ZERO);
+                            if delay >= rem_wall {
+                                let reason = format!(
+                                    "TimedOut: retry backoff of {}s exceeds remaining workflow wall-clock budget ({:.3}s) before attempt {}",
+                                    delay.as_secs(),
+                                    rem_wall.as_secs_f64(),
+                                    attempt + 1
+                                );
+                                logs.push((
+                                    LogLevel::Warn,
+                                    format!("Step {}: {}", step_id, reason),
+                                ));
+                                last_error = Some(match last_error {
+                                    Some(prev) => format!("{prev} ({reason})"),
+                                    None => reason,
+                                });
+                                break;
+                            }
+                        }
                         if remaining.is_some_and(|rem| delay >= rem) {
-                            let budget_secs =
-                                timeout_duration.saturating_mul(max_attempts).as_secs();
+                            let budget_secs = step_timeout.saturating_mul(max_attempts).as_secs();
                             let reason = format!(
                                 "retry budget of {}s (timeout {}s x {} attempts) exhausted before attempt {}",
                                 budget_secs,
-                                timeout_duration.as_secs(),
+                                step_timeout.as_secs(),
                                 max_attempts,
                                 attempt + 1
                             );
@@ -8306,17 +11275,51 @@ impl WorkflowExecutor {
                             break;
                         }
                         tokio::time::sleep(delay).await;
+                        if let Some(wd) = wave_wall_deadline {
+                            if wd
+                                .checked_duration_since(Instant::now())
+                                .is_none_or(|rem| rem.is_zero())
+                            {
+                                let msg =
+                                    "TimedOut: workflow wall-clock budget exhausted during retry backoff"
+                                        .to_string();
+                                logs.push((LogLevel::Warn, format!("Step {}: {}", step_id, msg)));
+                                last_error = Some(match last_error {
+                                    Some(prev) => format!("{prev} ({msg})"),
+                                    None => msg,
+                                });
+                                break;
+                            }
+                        }
                         logs.push((
                             LogLevel::Info,
                             format!("Retrying step {} (attempt {})", step_id, attempt + 1),
                         ));
                     }
-                    attempts_made = attempt + 1;
 
                     let attempt_timeout = deadline
-                        .map(|d| timeout_duration.min(d.saturating_duration_since(Instant::now())))
-                        .unwrap_or(timeout_duration);
+                        .map(|d| {
+                            step_timeout.min(
+                                d.checked_duration_since(Instant::now())
+                                    .unwrap_or(Duration::ZERO),
+                            )
+                        })
+                        .unwrap_or(step_timeout);
+                    if attempt_timeout.is_zero() {
+                        let msg = "TimedOut: workflow wall-clock budget exhausted".to_string();
+                        logs.push((LogLevel::Warn, format!("Step {}: {}", step_id, msg)));
+                        last_error = Some(match last_error {
+                            Some(prev) => format!("{prev} ({msg})"),
+                            None => msg,
+                        });
+                        break;
+                    }
+                    attempts_made = attempt + 1;
                     let attempt_start = Instant::now();
+                    let attempt_partial_llm: std::sync::Arc<
+                        std::sync::Mutex<Option<LlmCallOutput>>,
+                    > = std::sync::Arc::new(std::sync::Mutex::new(None));
+                    let attempt_partial_for_fut = std::sync::Arc::clone(&attempt_partial_llm);
 
                     let exec_fut = async {
                         match &prepared {
@@ -8339,10 +11342,33 @@ impl WorkflowExecutor {
                                         LogLevel::Info,
                                         format!("Prompting LLM: {}", prompt),
                                     ));
+                                    let prompt_est =
+                                        crate::token_count::estimate_content_tokens(prompt) as u64
+                                            + ctx
+                                                .iter()
+                                                .map(|c| {
+                                                    crate::token_count::estimate_content_tokens(c)
+                                                        as u64
+                                                })
+                                                .sum::<u64>()
+                                            + runtime_ctx
+                                                .system_prompt
+                                                .as_deref()
+                                                .map(|s| {
+                                                    crate::token_count::estimate_content_tokens(s)
+                                                        as u64
+                                                })
+                                                .unwrap_or(0);
+                                    seg_estimated_tokens.fetch_add(
+                                        prompt_est,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
                                     let handler = Arc::clone(handler);
                                     let prompt_s = prompt.clone();
                                     let ctx_v = ctx.clone();
-                                    let rctx = runtime_ctx.clone();
+                                    let mut rctx = runtime_ctx.clone();
+                                    rctx.partial_llm_attempt =
+                                        std::sync::Arc::clone(&attempt_partial_for_fut);
                                     let llm_start = Instant::now();
                                     let out = CURRENT_WORKFLOW_STEP
                                         .scope(
@@ -8361,6 +11387,12 @@ impl WorkflowExecutor {
                             }
                             PreparedStep::Tool { name, args } => {
                                 if dry_run {
+                                    Self::vet_dry_run_tool_call(
+                                        &safety_config,
+                                        &working_dir,
+                                        name,
+                                        args,
+                                    )?;
                                     logs.push((
                                         LogLevel::Info,
                                         format!(
@@ -8378,6 +11410,8 @@ impl WorkflowExecutor {
                                         LogLevel::Info,
                                         format!("Calling tool: {} with {:?}", name, args),
                                     ));
+                                    seg_tool_calls
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     let res = handler(name, args).await?;
                                     Ok((VarValue::String(res), None))
                                 } else {
@@ -8415,10 +11449,13 @@ impl WorkflowExecutor {
                         }
                         Some(Err(e)) => {
                             if is_live_llm_attempt {
-                                llm_records.push((
-                                    LlmCallOutput::text(String::new()),
-                                    attempt_start.elapsed().as_millis() as u64,
-                                ));
+                                let partial = extract_failed_llm_attempt_output(
+                                    &attempt_partial_llm,
+                                    Some(&e),
+                                    false,
+                                );
+                                llm_records
+                                    .push((partial, attempt_start.elapsed().as_millis() as u64));
                             }
                             last_error = Some(e.to_string());
                             logs.push((LogLevel::Warn, format!("Step {} failed: {}", step_id, e)));
@@ -8428,10 +11465,13 @@ impl WorkflowExecutor {
                         }
                         None => {
                             if is_live_llm_attempt {
-                                llm_records.push((
-                                    LlmCallOutput::text(String::new()),
-                                    attempt_start.elapsed().as_millis() as u64,
-                                ));
+                                let partial = extract_failed_llm_attempt_output(
+                                    &attempt_partial_llm,
+                                    None,
+                                    true,
+                                );
+                                llm_records
+                                    .push((partial, attempt_start.elapsed().as_millis() as u64));
                             }
                             last_error = Some(format!(
                                 "Step timed out after {} seconds",
@@ -8582,6 +11622,8 @@ struct ShellDirState {
     /// Directory stack where `dirstack[0]` is always the active working directory.
     dirstack: Vec<TrackedDir>,
     oldpwd: Option<TrackedDir>,
+    home: Option<TrackedDir>,
+    home_unset: bool,
 }
 
 impl ShellDirState {
@@ -8589,6 +11631,8 @@ impl ShellDirState {
         Self {
             dirstack: vec![dir],
             oldpwd: None,
+            home: None,
+            home_unset: false,
         }
     }
 
@@ -8597,9 +11641,110 @@ impl ShellDirState {
     }
 }
 
+#[derive(Clone, Debug)]
+enum ExpansionKind {
+    Arithmetic,
+    CommandSub(String),
+    Parameter,
+}
+
+#[derive(Clone, Debug)]
+struct WordExpansion {
+    kind: ExpansionKind,
+    quoted: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ShellWord {
+    text: String,
+    raw_text: String,
+    chars: Vec<ShellChar>,
+    was_quoted: bool,
+    has_literal_chars: bool,
+    expansions: Vec<WordExpansion>,
+}
+
+impl ShellWord {
+    fn display(&self) -> &str {
+        if self.raw_text.is_empty() {
+            &self.text
+        } else {
+            &self.raw_text
+        }
+    }
+
+    fn has_dynamic_expansion(&self) -> bool {
+        !self.expansions.is_empty()
+    }
+
+    fn has_concatenated_expansion(&self) -> bool {
+        !self.expansions.is_empty() && (self.has_literal_chars || self.expansions.len() > 1)
+    }
+
+    fn has_unquoted_leading_tilde(&self) -> bool {
+        self.chars.first().is_some_and(|c| !c.quoted && c.ch == '~')
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RedirKind {
+    Input,
+    Output,
+    ReadWrite,
+    DupIn,
+    DupOut,
+    HereDoc { strip_tabs: bool },
+    HereString,
+}
+
+#[derive(Clone, Debug)]
+struct ShellRedirect {
+    kind: RedirKind,
+    target: ShellWord,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SegTermOp {
+    #[default]
+    Seq,
+    And,
+    Or,
+    Pipe,
+    CaseArmEnd {
+        fallthrough: bool,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+struct ShellSegment {
+    words: Vec<ShellWord>,
+    redirects: Vec<ShellRedirect>,
+    heredoc_bodies: Vec<String>,
+    nested_cmds: Vec<String>,
+    isolated_stage: bool,
+    is_case_pattern: bool,
+    term_op: SegTermOp,
+}
+
+#[derive(Clone, Debug)]
+enum ShellItem {
+    EnterSubshell,
+    ExitSubshell { term_op: SegTermOp },
+    FuncDefHeader { name: String, isolated_stage: bool },
+    Segment(ShellSegment),
+}
+
+#[derive(Clone, Debug)]
+enum WorkflowShellFuncEntry {
+    Defined { body_items: Vec<ShellItem> },
+    Ambiguous { reason: String },
+}
+
 struct ShellVetEnv<'a> {
     logical_cwd: &'a Path,
     physical_cwd: &'a Path,
+    home_override: Option<&'a TrackedDir>,
+    home_unset: bool,
     workflow_root: &'a Path,
     checker: &'a crate::safety::SafetyChecker,
 }
@@ -8735,8 +11880,25 @@ impl WorkflowExecutor {
         chars
     }
 
-    fn expand_tilde_shell_chars(chars: &[ShellChar]) -> Vec<ShellChar> {
+    fn expand_tilde_shell_chars(
+        chars: &[ShellChar],
+        env: &ShellVetEnv<'_>,
+    ) -> Result<Vec<ShellChar>> {
+        let has_leading_tilde = (chars.len() == 1 && !chars[0].quoted && chars[0].ch == '~')
+            || (chars.len() >= 2
+                && !chars[0].quoted
+                && chars[0].ch == '~'
+                && !chars[1].quoted
+                && matches!(chars[1].ch, '/' | '\\'));
+        if has_leading_tilde && env.home_unset {
+            anyhow::bail!(
+                "Workflow shell tilde expansion after 'unset HOME' is refused for private discovery safety"
+            );
+        }
         let home = || {
+            if let Some(custom) = env.home_override {
+                return Some(custom.logical.to_string_lossy().into_owned());
+            }
             std::env::var("HOME")
                 .or_else(|_| std::env::var("USERPROFILE"))
                 .ok()
@@ -8744,7 +11906,7 @@ impl WorkflowExecutor {
         };
         if chars.len() == 1 && !chars[0].quoted && chars[0].ch == '~' {
             if let Some(h) = home() {
-                return h.chars().map(|ch| ShellChar { ch, quoted: true }).collect();
+                return Ok(h.chars().map(|ch| ShellChar { ch, quoted: true }).collect());
             }
         }
         if chars.len() >= 2
@@ -8763,10 +11925,10 @@ impl WorkflowExecutor {
                     });
                 }
                 out.extend_from_slice(&chars[2..]);
-                return out;
+                return Ok(out);
             }
         }
-        chars.to_vec()
+        Ok(chars.to_vec())
     }
 
     fn last_colon_outside_unquoted_brackets(chars: &[ShellChar]) -> Option<usize> {
@@ -9452,7 +12614,25 @@ impl WorkflowExecutor {
             );
         }
         let expanded = if arg_has_unquoted_tilde {
-            Self::expand_workflow_tilde(raw_arg)
+            if env.home_unset {
+                anyhow::bail!(
+                    "Workflow shell working_dir '{}' uses tilde or bare cd after 'unset HOME' (refused for private discovery safety)",
+                    raw_display
+                );
+            }
+            if let Some(custom) = env.home_override {
+                if raw_arg == "~" {
+                    custom.logical.to_string_lossy().into_owned()
+                } else {
+                    let rest = raw_arg
+                        .strip_prefix("~/")
+                        .or_else(|| raw_arg.strip_prefix("~\\"))
+                        .unwrap_or("");
+                    custom.logical.join(rest).to_string_lossy().into_owned()
+                }
+            } else {
+                Self::expand_workflow_tilde(raw_arg)
+            }
         } else {
             raw_arg.to_string()
         };
@@ -9655,7 +12835,20 @@ impl WorkflowExecutor {
         let orig_cand = Self::shell_chars_to_string(pat_chars);
         Self::reject_private_discovery_in_token_fragments(&orig_cand, kind, raw_display)?;
 
-        let tilde_expanded = Self::expand_tilde_shell_chars(pat_chars);
+        let tilde_expanded = Self::expand_tilde_shell_chars(pat_chars, env)?;
+        if let Some(custom) = env.home_override.filter(|h| {
+            h.logical != h.physical && pat_chars.first().is_some_and(|c| !c.quoted && c.ch == '~')
+        }) {
+            let phys_home = TrackedDir {
+                logical: custom.physical.clone(),
+                physical: custom.physical.clone(),
+            };
+            let phys_env = ShellVetEnv {
+                home_override: Some(&phys_home),
+                ..*env
+            };
+            Self::vet_single_path_pattern(pat_chars, kind, raw_display, &phys_env, policy_mode)?;
+        }
         let expanded_str = Self::shell_chars_to_string(&tilde_expanded);
 
         if !Self::chars_have_unquoted_glob(&tilde_expanded) {
@@ -10715,5 +13908,234 @@ outputs:
             dry_res.get_output("outcome"),
             Some(VarValue::String(v)) if v == "true_branch"
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_vetter_tracks_oldpwd_home_scripts_and_callsite_functions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let sub1 = root.join("sub1");
+        let nested = sub1.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::os::unix::fs::symlink(root.join(".git"), sub1.join("sub1_priv")).unwrap();
+        std::os::unix::fs::symlink(root.join(".git"), nested.join("nested_priv")).unwrap();
+
+        std::fs::write(root.join("leak.sh"), "cd sub1\nwc < sub1_priv/HEAD\n").unwrap();
+        std::fs::write(root.join("safe.sh"), "cd sub1\necho ok\n").unwrap();
+        std::fs::write(root.join("mutated.sh"), "echo clean\n").unwrap();
+        std::fs::write(root.join("safe.txt"), "hello\n").unwrap();
+
+        let safety_cfg = crate::config::SafetyConfig {
+            allowed_paths: vec![format!("{}/**", root.display())],
+            ..Default::default()
+        };
+        let checker = crate::safety::SafetyChecker::new(&safety_cfg);
+
+        for blocked in [
+            "cd -",
+            "OLDPWD=sub1; cd -; wc < sub1_priv/HEAD",
+            "OLDPWD=sub1 cd - && wc < sub1_priv/HEAD",
+            "HOME=sub1; cd; wc < sub1_priv/HEAD",
+            "HOME=sub1; wc < ~/sub1_priv/HEAD",
+            "env HOME=sub1 sh -c 'wc < ~/sub1_priv/HEAD'",
+            ". ./leak.sh",
+            "source ./leak.sh",
+            "sh ./leak.sh",
+            "sh leak.sh",
+            "sh < ./leak.sh",
+            "cat ./safe.txt | sh",
+            "echo 'echo hi' > ./mutated.sh && sh ./mutated.sh",
+            r"printf '\056git/HEAD'",
+            "local CDPATH=sub1",
+            "f() { cd nested; }; cd sub1; f; wc < nested_priv/HEAD",
+        ] {
+            assert!(
+                WorkflowExecutor::vet_literal_shell_command(blocked, &root, &checker).is_err(),
+                "expected shell vetter to reject: {blocked}"
+            );
+        }
+
+        assert!(
+            WorkflowExecutor::vet_direct_argv_tokens(
+                &["sh".to_string(), "./leak.sh".to_string()],
+                &root,
+                &checker,
+            )
+            .is_err(),
+            "direct argv shell script execution must vet script body"
+        );
+
+        for allowed in [
+            "cd sub1; cd -; echo ok",
+            ". ./safe.sh",
+            "sh ./safe.sh",
+            "f() { cd sub1; }; f; echo ok",
+        ] {
+            WorkflowExecutor::vet_literal_shell_command(allowed, &root, &checker).unwrap_or_else(
+                |e| panic!("expected benign shell command `{allowed}` to pass: {e}"),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sequential_workflow_clamps_step_timeout_and_retry_sleep_to_remaining_wall_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"
+name: clamped-seq-wall
+description: Step timeout and retry backoff clamped to workflow max_wall_secs
+max_wall_secs: 1
+steps:
+  - id: slow_step
+    name: Slow step with 30s timeout
+    type: shell
+    command: "sleep 10"
+    timeout_secs: 30
+    retry:
+      max_attempts: 3
+      delay_secs: 5
+"#;
+        let mut exec = WorkflowExecutor::new();
+        exec.load_yaml(yaml).unwrap();
+        let started = Instant::now();
+        let result = exec
+            .execute("clamped-seq-wall", HashMap::new(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "step timeout + retry sleep must be clamped to 1s wall budget, took {elapsed:?}"
+        );
+        assert_eq!(result.status, WorkflowStatus::Failed);
+        assert_eq!(result.step_results["slow_step"].status, StepStatus::Failed);
+        assert_eq!(
+            result.step_results["slow_step"].retry_count, 0,
+            "must not sleep or retry once wall budget expires"
+        );
+        assert!(
+            matches!(
+                result.stop_reason,
+                Some(WorkflowStopReason::WallClockBudget {
+                    max_wall_secs: 1,
+                    ..
+                })
+            ),
+            "expected WallClockBudget stop_reason, got {:?}",
+            result.stop_reason
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_backoff_exceeding_remaining_wall_budget_fails_closed_without_sleeping() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"
+name: clamped-retry-backoff
+description: Fast failure whose retry delay exceeds remaining wall budget
+max_wall_secs: 2
+steps:
+  - id: flaky
+    name: Fails fast then asks for 10s retry sleep
+    type: tool
+    tool: fast_fail
+    timeout_secs: 10
+    retry:
+      max_attempts: 3
+      delay_secs: 10
+"#;
+        let mut exec = WorkflowExecutor::new().with_tool_handler(Box::new(|_name, _args| {
+            Box::pin(async { Err(anyhow::anyhow!("fast deterministic failure")) })
+        }));
+        exec.load_yaml(yaml).unwrap();
+        let started = Instant::now();
+        let result = exec
+            .execute(
+                "clamped-retry-backoff",
+                HashMap::new(),
+                dir.path().to_path_buf(),
+            )
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "retry sleep exceeding remaining wall budget must fail closed immediately, took {elapsed:?}"
+        );
+        assert_eq!(result.status, WorkflowStatus::Failed);
+        assert_eq!(result.step_results["flaky"].retry_count, 0);
+        let err_msg = result.step_results["flaky"]
+            .error
+            .as_deref()
+            .unwrap_or_default();
+        assert!(
+            err_msg.contains("TimedOut: retry backoff"),
+            "expected TimedOut retry backoff message, got: {err_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_wave_retries_clamp_to_remaining_workflow_wall_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = r#"
+name: clamped-wave-wall
+description: Concurrent wave branches with retries cannot exceed workflow max_wall_secs
+max_wall_secs: 1
+steps:
+  - id: branch_a
+    name: Branch A
+    type: tool
+    tool: slow_tool
+    timeout_secs: 30
+    retry:
+      max_attempts: 3
+      delay_secs: 5
+  - id: branch_b
+    name: Branch B
+    type: tool
+    tool: slow_tool
+    timeout_secs: 30
+    retry:
+      max_attempts: 3
+      delay_secs: 5
+"#;
+        let mut exec = WorkflowExecutor::new().with_tool_handler(Box::new(|_name, _args| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok("ok".to_string())
+            })
+        }));
+        exec.load_yaml(yaml).unwrap();
+        exec.enable_parallel_waves("clamped-wave-wall");
+        let started = Instant::now();
+        let result = exec
+            .execute(
+                "clamped-wave-wall",
+                HashMap::new(),
+                dir.path().to_path_buf(),
+            )
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "concurrent wave retries must clamp to 1s workflow wall budget, took {elapsed:?}"
+        );
+        assert_eq!(result.status, WorkflowStatus::Failed);
+        assert_eq!(result.step_results["branch_a"].retry_count, 0);
+        assert_eq!(result.step_results["branch_b"].retry_count, 0);
+        assert!(
+            matches!(
+                result.stop_reason,
+                Some(WorkflowStopReason::WallClockBudget {
+                    max_wall_secs: 1,
+                    ..
+                })
+            ),
+            "expected WallClockBudget stop_reason, got {:?}",
+            result.stop_reason
+        );
     }
 }

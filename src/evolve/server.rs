@@ -35,8 +35,11 @@ use super::{
 };
 use crate::config::Config;
 
+pub mod device_mesh;
+pub mod engine_panel;
 mod friction;
 pub(crate) mod phi_activity;
+pub mod phi_panel;
 mod speech;
 
 #[cfg_attr(not(feature = "tui"), allow(unused_imports))]
@@ -51,6 +54,14 @@ pub(crate) use phi_activity::read_workspace_activity;
 const DEV_WEB_DIR_ENV: &str = "SELFWARE_EVOLVE_WEB_DIR";
 const SESSION_HEADER: &str = "x-selfware-session";
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+
+/// Maximum number of retained review jobs in memory (`Queued`, `Running`, `Done`, `Failed`).
+/// Oldest terminal (`Done` / `Failed`) entries are evicted FIFO when inserting new jobs.
+pub(crate) const MAX_RETAINED_REVIEW_RUNS: usize = 256;
+/// Maximum concurrent non-terminal (`Queued` / `Running`) background review jobs before HTTP 429.
+pub(crate) const MAX_ACTIVE_REVIEW_RUNS: usize = 16;
+/// Maximum concurrent active/waiting synchronous assistant task/chat requests before HTTP 429.
+pub(crate) const MAX_ACTIVE_ASSISTANT_TASKS: usize = 16;
 
 type ApiError = (StatusCode, Json<Value>);
 type ApiResult<T> = std::result::Result<T, ApiError>;
@@ -84,10 +95,23 @@ pub struct EvolveServer {
     write_lock: Arc<AsyncMutex<()>>,
     analysis_lock: Arc<AsyncMutex<()>>,
     assistant_lock: Arc<AsyncMutex<()>>,
+    assistant_task_permits: Arc<tokio::sync::Semaphore>,
     git_lock: Arc<AsyncMutex<()>>,
     review_jobs: Arc<AsyncMutex<HashMap<String, ReviewJob>>>,
+    review_job_seq: Arc<std::sync::atomic::AtomicU64>,
     speech: speech::SpeechBridge,
     friction: friction::FrictionFeed,
+    mesh_hub: Arc<device_mesh::DeviceMeshHub>,
+    run_supervisor: Arc<crate::supervision::RunSupervisor>,
+    project_tracker: Arc<RwLock<crate::phi::project_tracker::ProjectTracker>>,
+    phi_project_policy: Arc<RwLock<crate::phi::project_policy::PhiProjectPolicy>>,
+    phi_runtime_policy: Arc<RwLock<crate::phi::policy::PhiPolicy>>,
+    phi_presence: Arc<AsyncMutex<crate::phi::policy::PhiPresence>>,
+    agent_tier_overrides:
+        Arc<RwLock<HashMap<String, crate::supervision::run_supervisor::CascadeTier>>>,
+    approval_broker: Arc<crate::safety::jit_access::PendingApprovalBroker>,
+    engine_panel_state: Arc<AsyncMutex<engine_panel::EnginePanelState>>,
+    bound_port: Arc<std::sync::atomic::AtomicU16>,
 }
 
 impl EvolveServer {
@@ -171,6 +195,18 @@ impl EvolveServer {
 
         let concept_index = super::ConceptIndex::build(project_root.join("src"))
             .unwrap_or_else(|_| super::ConceptIndex::empty());
+        let mesh_hub = Arc::new(device_mesh::DeviceMeshHub::new(
+            &project_root,
+            config.endpoint.clone(),
+            config.model.clone(),
+        ));
+        let project_tracker =
+            crate::phi::project_tracker::ProjectTracker::load_for_workspace(&project_root)
+                .unwrap_or_default();
+        let phi_project_policy = config.phi.policy.clone();
+        let phi_runtime_policy = crate::phi::policy::PhiPolicy::from_env();
+        let phi_presence = crate::phi::policy::PhiPresence::new(&phi_runtime_policy);
+        let engine_panel_state = engine_panel::EnginePanelState::from_config(config);
 
         let server = Self {
             graph: Arc::new(RwLock::new(graph)),
@@ -200,10 +236,24 @@ impl EvolveServer {
             write_lock: Arc::new(AsyncMutex::new(())),
             analysis_lock: Arc::new(AsyncMutex::new(())),
             assistant_lock: Arc::new(AsyncMutex::new(())),
+            assistant_task_permits: Arc::new(tokio::sync::Semaphore::new(
+                MAX_ACTIVE_ASSISTANT_TASKS,
+            )),
             git_lock: Arc::new(AsyncMutex::new(())),
             review_jobs: Arc::new(AsyncMutex::new(HashMap::new())),
+            review_job_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             speech: speech::SpeechBridge::from_env()?,
             friction: friction::FrictionFeed::default(),
+            mesh_hub,
+            run_supervisor: Arc::new(crate::supervision::RunSupervisor::new()),
+            project_tracker: Arc::new(RwLock::new(project_tracker)),
+            phi_project_policy: Arc::new(RwLock::new(phi_project_policy)),
+            phi_runtime_policy: Arc::new(RwLock::new(phi_runtime_policy)),
+            phi_presence: Arc::new(AsyncMutex::new(phi_presence)),
+            agent_tier_overrides: Arc::new(RwLock::new(HashMap::new())),
+            approval_broker: Arc::new(crate::safety::jit_access::PendingApprovalBroker::new()),
+            engine_panel_state: Arc::new(AsyncMutex::new(engine_panel_state)),
+            bound_port: Arc::new(std::sync::atomic::AtomicU16::new(0)),
         };
         let initial_envelope = server.rebuild_envelope()?;
         if matches!(server.requested_mode()?, RequestedMode::Fixed(_)) {
@@ -214,6 +264,72 @@ impl EvolveServer {
 
     pub fn session_token(&self) -> &str {
         self.session_token.as_str()
+    }
+
+    pub(crate) fn try_acquire_assistant_task_permit(
+        &self,
+    ) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+        self.assistant_task_permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({
+                        "error": "assistant_queue_busy",
+                        "detail": format!(
+                            "too many concurrent assistant tasks (max {MAX_ACTIVE_ASSISTANT_TASKS})"
+                        ),
+                        "max_active_runs": MAX_ACTIVE_ASSISTANT_TASKS,
+                    })),
+                )
+            })
+    }
+
+    /// Access the Sovereign Zero-Cloud Device Mesh Hub attached to this server.
+    pub fn mesh_hub(&self) -> &Arc<device_mesh::DeviceMeshHub> {
+        &self.mesh_hub
+    }
+
+    /// Access the shared [`crate::supervision::RunSupervisor`] backing `/api/phi/agents`.
+    pub fn run_supervisor(&self) -> &Arc<crate::supervision::RunSupervisor> {
+        &self.run_supervisor
+    }
+
+    /// Access the shared [`crate::phi::project_tracker::ProjectTracker`] backing `/api/phi/projects`.
+    pub fn project_tracker(&self) -> &Arc<RwLock<crate::phi::project_tracker::ProjectTracker>> {
+        &self.project_tracker
+    }
+
+    /// Access the shared [`crate::phi::project_policy::PhiProjectPolicy`] backing `/api/phi/policy`.
+    pub fn phi_project_policy(&self) -> &Arc<RwLock<crate::phi::project_policy::PhiProjectPolicy>> {
+        &self.phi_project_policy
+    }
+
+    /// Access the shared [`crate::safety::jit_access::PendingApprovalBroker`] backing `/api/phi/approvals`.
+    pub fn approval_broker(&self) -> &Arc<crate::safety::jit_access::PendingApprovalBroker> {
+        &self.approval_broker
+    }
+
+    /// Attach external runtime bridges (supervisor, tracker, policy, approval broker)
+    /// when embedding `EvolveServer` inside an active agent/TUI session.
+    pub fn with_runtime_bridges(
+        mut self,
+        run_supervisor: Arc<crate::supervision::RunSupervisor>,
+        project_tracker: Arc<RwLock<crate::phi::project_tracker::ProjectTracker>>,
+        phi_project_policy: Arc<RwLock<crate::phi::project_policy::PhiProjectPolicy>>,
+        approval_broker: Arc<crate::safety::jit_access::PendingApprovalBroker>,
+    ) -> Self {
+        self.run_supervisor = run_supervisor;
+        self.project_tracker = project_tracker;
+        self.phi_project_policy = phi_project_policy;
+        self.approval_broker = approval_broker;
+        self
+    }
+
+    /// Enable or disable private LAN / USB mesh endpoints and surface isolation on this server.
+    pub fn set_lan_mesh_enabled(&self, enabled: bool) {
+        self.mesh_hub.set_lan_mesh_enabled(enabled);
     }
 
     /// The apply-run registry. Exposed so tests can stage runs directly
@@ -240,6 +356,9 @@ impl EvolveServer {
             .merge(speech::routes())
             .merge(friction::routes())
             .merge(phi_activity::routes())
+            .merge(engine_panel::routes())
+            .merge(phi_panel::routes())
+            .merge(device_mesh::routes(Arc::clone(&self.mesh_hub)))
             .route("/api/workspace", get(workspace_handler))
             .route("/api/graph", get(graph_handler))
             .route("/api/context", get(context_handler))
@@ -329,9 +448,15 @@ impl EvolveServer {
             Some(web_dir) => with_web_fallback(router, Path::new(&web_dir)),
             None => router.fallback(embedded_web),
         };
-        router
+        let mut router = router
             .with_state(Arc::new(self.clone()))
-            .layer(middleware::from_fn(security_headers))
+            .layer(middleware::from_fn(security_headers));
+        if self.mesh_hub.is_lan_mesh_enabled() {
+            router = router.layer(middleware::from_fn(
+                device_mesh::enforce_lan_surface_isolation,
+            ));
+        }
+        router
     }
 
     pub async fn start(&self, port: u16) -> Result<()> {
@@ -365,6 +490,8 @@ impl EvolveServer {
         // by `selfware resources`, released once the listener is dropped.
         let registry = crate::resources::ResourceRegistry::global();
         let bound = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+        self.bound_port
+            .store(bound, std::sync::atomic::Ordering::Release);
         let entry = match registry.register_owned(
             crate::resources::NewResource::new(
                 crate::resources::ResourceKind::Port,
@@ -381,9 +508,13 @@ impl EvolveServer {
                 None
             }
         };
-        let served = axum::serve(listener, self.router())
-            .with_graceful_shutdown(shutdown)
-            .await;
+        let served = axum::serve(
+            listener,
+            self.router()
+                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown)
+        .await;
         // `serve` consumed and dropped the listener: the port is closed.
         if let Some(entry) = &entry {
             registry.release(entry, "listener closed");
@@ -1006,11 +1137,34 @@ async fn apply_action_handler(
     let root = server.project_root.as_ref().clone();
     let id = super::apply::spawn(prompt.clone(), root, server.apply_runs.clone())
         .await
-        .map_err(internal_error)?;
+        .map_err(apply_spawn_error)?;
     server.friction.track_apply(&id, &body.kind, &body.target);
     Ok(Json(
         json!({ "id": id, "status": "running", "prompt": prompt }),
     ))
+}
+
+#[cfg(feature = "self-improvement")]
+fn apply_spawn_error(error: anyhow::Error) -> ApiError {
+    if let Some(super::apply::ApplyError::Busy {
+        active_runs,
+        max_active_runs,
+        reason,
+    }) = error
+        .chain()
+        .find_map(|c| c.downcast_ref::<super::apply::ApplyError>())
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "apply_queue_busy",
+                "detail": reason,
+                "active_runs": active_runs,
+                "max_active_runs": max_active_runs,
+            })),
+        );
+    }
+    internal_error(error)
 }
 
 /// Poll an apply run's status + streamed output. GET /api/actions/apply/status?id=X
@@ -1025,7 +1179,13 @@ async fn apply_status_handler(
     let run = super::apply::get(&server.apply_runs, id)
         .await
         .ok_or_else(|| not_found(format!("unknown apply run: {id}")))?;
-    Ok(Json(serde_json::to_value(run).map_err(internal_error)?))
+    let mut payload = serde_json::to_value(run).map_err(internal_error)?;
+    if let Some(cleanup_err) = super::apply::worktree_cleanup_error(&server.apply_runs, id) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("worktree_cleanup_error".to_string(), json!(cleanup_err));
+        }
+    }
+    Ok(Json(payload))
 }
 
 #[cfg(feature = "self-improvement")]
@@ -1058,11 +1218,17 @@ async fn apply_commit_handler(
     server
         .friction
         .applied(&body.run_id, &body.diff_digest, outcome.files_changed);
-    Ok(Json(json!({
+    let mut response = json!({
         "merged": true,
         "new_head": outcome.new_head,
         "files_changed": outcome.files_changed,
-    })))
+    });
+    if let Some(cleanup_err) = outcome.worktree_cleanup_error {
+        if let Some(obj) = response.as_object_mut() {
+            obj.insert("worktree_cleanup_error".to_string(), json!(cleanup_err));
+        }
+    }
+    Ok(Json(response))
 }
 
 /// Map a commit-step failure onto the isolation spec §3 taxonomy.
@@ -2296,6 +2462,10 @@ enum ReviewJobStatus {
 }
 
 impl ReviewJobStatus {
+    fn is_terminal(&self) -> bool {
+        matches!(self, Self::Done { .. } | Self::Failed { .. })
+    }
+
     fn failed(error: anyhow::Error) -> Self {
         match error
             .chain()
@@ -2316,10 +2486,58 @@ impl ReviewJobStatus {
 struct ReviewJob {
     status: ReviewJobStatus,
     started: std::time::Instant,
+    seq: u64,
 }
 
-/// Finished jobs are pruned on the next insert once they pass this age.
+/// Finished jobs are pruned on the next insert once they pass this age, and
+/// bounded deterministically by [`MAX_RETAINED_REVIEW_RUNS`].
 const REVIEW_JOB_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+fn enqueue_review_job_into(
+    jobs: &mut HashMap<String, ReviewJob>,
+    job_id: String,
+    started: std::time::Instant,
+    seq: u64,
+) -> ApiResult<()> {
+    jobs.retain(|_, job| !job.status.is_terminal() || job.started.elapsed() < REVIEW_JOB_TTL);
+    let active = jobs.values().filter(|j| !j.status.is_terminal()).count();
+    if active >= MAX_ACTIVE_REVIEW_RUNS {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "review_queue_busy",
+                "detail": format!(
+                    "review run queue busy ({active}/{MAX_ACTIVE_REVIEW_RUNS} active)"
+                ),
+                "active_runs": active,
+                "max_active_runs": MAX_ACTIVE_REVIEW_RUNS,
+            })),
+        ));
+    }
+    if jobs.len() >= MAX_RETAINED_REVIEW_RUNS {
+        let mut terminal_ids: Vec<(u64, String)> = jobs
+            .iter()
+            .filter(|(_, job)| job.status.is_terminal())
+            .map(|(id, job)| (job.seq, id.clone()))
+            .collect();
+        terminal_ids.sort();
+        for (_, tid) in terminal_ids {
+            if jobs.len() < MAX_RETAINED_REVIEW_RUNS {
+                break;
+            }
+            jobs.remove(&tid);
+        }
+    }
+    jobs.insert(
+        job_id,
+        ReviewJob {
+            status: ReviewJobStatus::Queued,
+            started,
+            seq,
+        },
+    );
+    Ok(())
+}
 
 async fn assistant_review_handler(
     State(server): State<Arc<EvolveServer>>,
@@ -2412,21 +2630,12 @@ async fn assistant_review_handler(
     // background job and the client polls the status route for the outcome.
     let job_id = uuid::Uuid::new_v4().to_string();
     let started = std::time::Instant::now();
+    let seq = server
+        .review_job_seq
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     {
         let mut jobs = server.review_jobs.lock().await;
-        jobs.retain(|_, job| {
-            matches!(
-                job.status,
-                ReviewJobStatus::Queued | ReviewJobStatus::Running
-            ) || job.started.elapsed() < REVIEW_JOB_TTL
-        });
-        jobs.insert(
-            job_id.clone(),
-            ReviewJob {
-                status: ReviewJobStatus::Queued,
-                started,
-            },
-        );
+        enqueue_review_job_into(&mut jobs, job_id.clone(), started, seq)?;
     }
     let worker = server.as_ref().clone();
     let worker_job = job_id.clone();
@@ -2439,11 +2648,9 @@ async fn assistant_review_handler(
             job.status = ReviewJobStatus::Running;
         }
         let status = run_review_job(&worker, body, context, selection).await;
-        worker
-            .review_jobs
-            .lock()
-            .await
-            .insert(worker_job, ReviewJob { status, started });
+        if let Some(job) = worker.review_jobs.lock().await.get_mut(&worker_job) {
+            job.status = status;
+        }
     });
     Ok((
         StatusCode::ACCEPTED,
@@ -2570,6 +2777,7 @@ async fn assistant_task_handler(
     Json(body): Json<AssistantTaskRequest>,
 ) -> ApiResult<Json<Value>> {
     require_session(&headers, &server)?;
+    let _task_permit = server.try_acquire_assistant_task_permit()?;
     let _assistant_guard = server.assistant_lock.lock().await;
     if body.question.trim().is_empty() {
         return Err(bad_request("task question cannot be empty"));
@@ -3928,12 +4136,47 @@ fn is_loopback_host(host: Option<&str>) -> bool {
     matches!(name, "127.0.0.1" | "localhost" | "::1" | "")
 }
 
+/// Host header check for `/api/mesh/*` routes, which authenticate via RFC 8032
+/// Ed25519 / HMAC-SHA256 + TOTP rather than browser cookies or session tokens.
+/// Allows loopback, sovereign private LAN/Tailscale/ULA literal IPs, and
+/// `.ts.net` / `.local` / `.lan` mesh hostnames while still blocking public
+/// domains and IMDS addresses.
+fn is_allowed_mesh_host(host: Option<&str>) -> bool {
+    if is_loopback_host(host) {
+        return true;
+    }
+    let Some(raw) = host.map(str::trim) else {
+        return true;
+    };
+    let host_only = if let Some(rest) = raw.strip_prefix('[') {
+        let Some((v6, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() && !after.starts_with(':') {
+            return false;
+        }
+        v6
+    } else {
+        raw.split(':').next().unwrap_or("")
+    };
+    if let Ok(ip) = host_only.parse::<std::net::IpAddr>() {
+        return device_mesh::is_allowed_mesh_peer_ip(ip);
+    }
+    let lower = host_only.trim_end_matches('.').to_ascii_lowercase();
+    lower.ends_with(".ts.net") || lower.ends_with(".local") || lower.ends_with(".lan")
+}
+
 async fn security_headers(request: Request, next: Next) -> Response {
     let host = request
         .headers()
         .get("host")
         .and_then(|value| value.to_str().ok());
-    if !is_loopback_host(host) {
+    let host_ok = if device_mesh::is_mesh_api_path(request.uri().path()) {
+        is_allowed_mesh_host(host)
+    } else {
+        is_loopback_host(host)
+    };
+    if !host_ok {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"error": "loopback host required (DNS-rebinding protection)"})),
@@ -3976,6 +4219,115 @@ fn require_session(headers: &HeaderMap, server: &EvolveServer) -> ApiResult<()> 
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "missing or invalid evolve session token" })),
         ));
+    }
+    Ok(())
+}
+
+fn parse_loopback_authority(authority: &str) -> Option<(String, Option<u16>)> {
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port_part) = if let Some(rest) = authority.strip_prefix('[') {
+        let (v6, after) = rest.split_once(']')?;
+        if !after.is_empty() && !after.starts_with(':') {
+            return None;
+        }
+        (v6, after.strip_prefix(':'))
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    let port = match port_part {
+        Some(p) => {
+            if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            Some(p.parse::<u16>().ok()?)
+        }
+        None => None,
+    };
+    let host_lower = host.to_ascii_lowercase();
+    if matches!(host_lower.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        Some((host_lower, port))
+    } else {
+        None
+    }
+}
+
+fn parse_loopback_origin_url(raw: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    let after_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("HTTP://"))?;
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    parse_loopback_authority(authority)
+}
+
+pub(super) fn require_loopback_origin(headers: &HeaderMap, server: &EvolveServer) -> ApiResult<()> {
+    let bound_port = server.bound_port.load(std::sync::atomic::Ordering::Acquire);
+    let host_port: Option<Option<u16>> = match headers.get("host") {
+        Some(val) => {
+            let Ok(raw_host) = val.to_str() else {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "invalid non-ASCII `host` header" })),
+                ));
+            };
+            let Some((_, port_opt)) = parse_loopback_authority(raw_host.trim()) else {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "loopback `host` header required" })),
+                ));
+            };
+            Some(port_opt)
+        }
+        None => None,
+    };
+
+    for header_name in ["origin", "referer"] {
+        if let Some(value) = headers.get(header_name) {
+            let Ok(raw) = value.to_str() else {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": format!("invalid non-ASCII `{header_name}` header") })),
+                ));
+            };
+            let Some((_, origin_port)) = parse_loopback_origin_url(raw) else {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": format!("cross-origin `{header_name}` rejected (loopback required)")
+                    })),
+                ));
+            };
+            let effective_origin_port = origin_port.unwrap_or(80);
+            if let Some(req_port_opt) = host_port {
+                let effective_req_port = req_port_opt.unwrap_or(80);
+                if effective_origin_port != effective_req_port {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "error": format!(
+                                "cross-port `{header_name}` rejected (port {effective_origin_port} != Host port {effective_req_port})"
+                            )
+                        })),
+                    ));
+                }
+            } else if bound_port != 0 && effective_origin_port != bound_port {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": format!(
+                            "cross-port `{header_name}` rejected (port {effective_origin_port} != server port {bound_port})"
+                        )
+                    })),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -4235,12 +4587,17 @@ async fn serve_disk_web_asset(base: &Path, raw_path: &str) -> Response {
         return (StatusCode::FORBIDDEN, "forbidden").into_response();
     }
 
+    let normalized = match decoded.as_str() {
+        "/panel" | "/panel/" => "/panel.html".to_string(),
+        _ => decoded,
+    };
+
     let Ok(canon_base) = tokio::fs::canonicalize(base).await else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
 
     let mut candidate = canon_base.clone();
-    for seg in decoded.split('/') {
+    for seg in normalized.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
         }
@@ -4325,6 +4682,18 @@ fn embedded_asset(path: &str) -> Option<(&'static [u8], &'static str)> {
         "/editor.html" => (
             include_str!("web/editor.html").as_bytes(),
             "text/html; charset=utf-8",
+        ),
+        "/panel" | "/panel/" | "/panel.html" => (
+            include_str!("web/panel.html").as_bytes(),
+            "text/html; charset=utf-8",
+        ),
+        "/panel.js" => (
+            include_str!("web/panel.js").as_bytes(),
+            "text/javascript; charset=utf-8",
+        ),
+        "/panel.css" => (
+            include_str!("web/panel.css").as_bytes(),
+            "text/css; charset=utf-8",
         ),
         "/phi/" | "/phi/index.html" => (
             include_str!("web/phi/index.html").as_bytes(),
@@ -4680,5 +5049,164 @@ mod window_overflow_and_packing_tests {
         );
         assert!(sel.omitted_files.contains(&"src/primary.rs".to_string()));
         assert!(sel.omitted_files.contains(&"src/neighbor.rs".to_string()));
+    }
+
+    #[tokio::test]
+    async fn evolve_router_mounts_device_mesh_with_lan_surface_isolation_and_oneshot_compat() {
+        use axum::extract::ConnectInfo;
+        use std::net::SocketAddr;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let server = EvolveServer::for_project(Graph::default(), dir.path()).unwrap();
+
+        // 1. In-process oneshot without ConnectInfo still serves workspace routes as loopback.
+        let ws_req = Request::builder()
+            .method("GET")
+            .uri("/api/graph")
+            .body(Body::empty())
+            .unwrap();
+        let ws_resp = server.router().oneshot(ws_req).await.unwrap();
+        assert_eq!(ws_resp.status(), StatusCode::OK);
+
+        // 2. Non-loopback LAN peer is isolated from non-/api/mesh/* routes (403 lan_surface_isolated).
+        let lan_peer: SocketAddr = "192.168.1.42:55100".parse().unwrap();
+        let mut lan_ws_req = Request::builder()
+            .method("GET")
+            .uri("/api/workspace")
+            .header("host", "192.168.1.5:7777")
+            .body(Body::empty())
+            .unwrap();
+        lan_ws_req.extensions_mut().insert(ConnectInfo(lan_peer));
+        let lan_ws_resp = server.router().oneshot(lan_ws_req).await.unwrap();
+        assert_eq!(lan_ws_resp.status(), StatusCode::FORBIDDEN);
+        let lan_ws_bytes = axum::body::to_bytes(lan_ws_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let lan_ws_json: Value = serde_json::from_slice(&lan_ws_bytes).unwrap();
+        assert_eq!(lan_ws_json["error"], "lan_surface_isolated");
+
+        // 3. Public DNS-rebound Host header is rejected 403 even on /api/mesh/*.
+        let rebound_req = Request::builder()
+            .method("POST")
+            .uri("/api/mesh/pair")
+            .header("host", "evil.example:7777")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let rebound_resp = server.router().oneshot(rebound_req).await.unwrap();
+        assert_eq!(rebound_resp.status(), StatusCode::FORBIDDEN);
+
+        // 4. Valid LAN peer can pair against /api/mesh/pair with LAN Host header.
+        let bootstrap = server
+            .mesh_hub()
+            .bootstrap_for_endpoint("http://192.168.1.5:7777");
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let dev_seed = [0x61u8; 32];
+        let dev_pk = device_mesh::ed25519_public_key(&dev_seed);
+        let dev_pk_hex = hex::encode(dev_pk);
+        let totp = bootstrap.totp_code_at(ts_ms);
+        let transcript =
+            device_mesh::build_pair_transcript("seeker-lan-1", &dev_pk_hex, &totp, ts_ms);
+        let mac = device_mesh::hmac_sha256(bootstrap.shared_secret(), transcript.as_bytes());
+        let sig = device_mesh::ed25519_sign(&dev_seed, transcript.as_bytes());
+        let pair_payload = json!({
+            "device_id": "seeker-lan-1",
+            "device_name": "Solana Seeker",
+            "platform": "seeker",
+            "device_public_key_hex": dev_pk_hex,
+            "totp_code": totp,
+            "timestamp_ms": ts_ms,
+            "hmac_hex": hex::encode(mac),
+            "device_signature_hex": hex::encode(sig),
+        });
+        let mut pair_req = Request::builder()
+            .method("POST")
+            .uri("/api/mesh/pair")
+            .header("host", "192.168.1.5:7777")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&pair_payload).unwrap()))
+            .unwrap();
+        pair_req.extensions_mut().insert(ConnectInfo(lan_peer));
+        let pair_resp = server.router().oneshot(pair_req).await.unwrap();
+        assert_eq!(pair_resp.status(), StatusCode::OK);
+        assert_eq!(server.mesh_hub().list_paired_devices().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn review_and_assistant_queues_enforce_429_active_caps_and_fifo_terminal_eviction() {
+        let mut jobs: HashMap<String, ReviewJob> = HashMap::new();
+        let now = std::time::Instant::now();
+
+        // 1. Active non-terminal cap (`MAX_ACTIVE_REVIEW_RUNS = 16`) rejects excess jobs with 429.
+        for idx in 0..MAX_ACTIVE_REVIEW_RUNS {
+            enqueue_review_job_into(&mut jobs, format!("active-{idx}"), now, idx as u64 + 1)
+                .expect("active job within cap must succeed");
+        }
+        let (busy_status, Json(busy_body)) =
+            enqueue_review_job_into(&mut jobs, "active-overflow".to_string(), now, 999)
+                .expect_err("17th active review job must return 429");
+        assert_eq!(busy_status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(busy_body["error"], "review_queue_busy");
+
+        // 2. Mark all but one job terminal and insert past `MAX_RETAINED_REVIEW_RUNS = 256`:
+        //    oldest terminal jobs are evicted FIFO while the active job stays retained.
+        for idx in 1..MAX_ACTIVE_REVIEW_RUNS {
+            jobs.get_mut(&format!("active-{idx}")).unwrap().status = ReviewJobStatus::Done {
+                result: json!({"ok": true}),
+            };
+        }
+        for idx in MAX_ACTIVE_REVIEW_RUNS..(MAX_RETAINED_REVIEW_RUNS + 20) {
+            let jid = format!("term-{idx:04}");
+            enqueue_review_job_into(&mut jobs, jid.clone(), now, idx as u64 + 1).unwrap();
+            jobs.get_mut(&jid).unwrap().status = ReviewJobStatus::Failed {
+                error: "err".to_string(),
+                error_detail: json!({"error": "err"}),
+            };
+        }
+        assert_eq!(jobs.len(), MAX_RETAINED_REVIEW_RUNS);
+        assert!(
+            jobs.contains_key("active-0"),
+            "active Queued job must never be evicted by terminal insertions"
+        );
+        assert!(
+            !jobs.contains_key("active-1"),
+            "oldest terminal job (seq=2) must be evicted FIFO"
+        );
+        assert!(
+            jobs.contains_key(&format!("term-{:04}", MAX_RETAINED_REVIEW_RUNS + 19)),
+            "newest terminal job must be retained"
+        );
+
+        // 3. `assistant_task_permits` rejects concurrent requests above `MAX_ACTIVE_ASSISTANT_TASKS`
+        //    with HTTP 429 (`assistant_queue_busy`).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let server = EvolveServer::for_project(Graph::default(), dir.path()).unwrap();
+        let mut permits = Vec::new();
+        for _ in 0..MAX_ACTIVE_ASSISTANT_TASKS {
+            permits.push(server.try_acquire_assistant_task_permit().unwrap());
+        }
+        let (task_status, Json(task_body)) = server
+            .try_acquire_assistant_task_permit()
+            .expect_err("17th concurrent assistant task must return 429");
+        assert_eq!(task_status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(task_body["error"], "assistant_queue_busy");
+        drop(permits);
+
+        #[cfg(feature = "self-improvement")]
+        {
+            let busy_apply = anyhow::Error::new(super::super::apply::ApplyError::Busy {
+                active_runs: 1,
+                max_active_runs: 1,
+                reason: "an apply run is already executing".to_string(),
+            });
+            let (apply_status, Json(apply_body)) = apply_spawn_error(busy_apply);
+            assert_eq!(apply_status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(apply_body["error"], "apply_queue_busy");
+        }
     }
 }

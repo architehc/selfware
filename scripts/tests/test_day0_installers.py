@@ -48,6 +48,86 @@ def _make_uname_stub_dir(tmp_dir: Path, sysname: str, machine: str) -> Path:
     return stub_dir
 
 
+def _make_cosign_sig_and_pem(
+    blob_bytes: bytes,
+    repo: str = "architehc/selfware",
+    tag: str = "v0.9.20",
+    issuer: str = "https://token.actions.githubusercontent.com",
+    ref: str | None = None,
+) -> tuple[bytes, bytes]:
+    digest = hashlib.sha256(blob_bytes).hexdigest()
+    sig = f"MOCK-COSIGN-SIG:{digest}\n".encode("utf-8")
+    git_ref = ref if ref is not None else f"refs/tags/{tag}"
+    identity = f"https://github.com/{repo}/.github/workflows/release.yml@{git_ref}"
+    pem = (
+        "-----BEGIN CERTIFICATE-----\n"
+        f"ISSUER={issuer}\n"
+        f"IDENTITY={identity}\n"
+        "-----END CERTIFICATE-----\n"
+    ).encode("utf-8")
+    return sig, pem
+
+
+def _install_mock_cosign(stub_dir: Path) -> Path:
+    """Install a POSIX-bash mock `cosign` verifying sig digest, cert PEM, OIDC issuer, and identity regexp."""
+    cosign_path = stub_dir / "cosign"
+    _write_exec(
+        cosign_path,
+        (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'if [ "${1:-}" != "verify-blob" ]; then\n'
+            '  echo "unexpected cosign subcommand: ${1:-}" >&2\n'
+            "  exit 2\n"
+            "fi\n"
+            "shift\n"
+            'sig=""\n'
+            'cert=""\n'
+            'issuer=""\n'
+            'id_re=""\n'
+            'blob=""\n'
+            'while [ "$#" -gt 0 ]; do\n'
+            '  case "$1" in\n'
+            '    --signature) sig="$2"; shift 2 ;;\n'
+            '    --certificate) cert="$2"; shift 2 ;;\n'
+            '    --certificate-oidc-issuer) issuer="$2"; shift 2 ;;\n'
+            '    --certificate-identity-regexp) id_re="$2"; shift 2 ;;\n'
+            '    --*) echo "unknown flag: $1" >&2; exit 2 ;;\n'
+            '    *) blob="$1"; shift ;;\n'
+            "  esac\n"
+            "done\n"
+            '[ -n "$sig" ] && [ -f "$sig" ] || { echo "missing sig" >&2; exit 1; }\n'
+            '[ -n "$cert" ] && [ -f "$cert" ] || { echo "missing cert" >&2; exit 1; }\n'
+            '[ -n "$blob" ] && [ -f "$blob" ] || { echo "missing blob" >&2; exit 1; }\n'
+            '[ -n "$issuer" ] && [ -n "$id_re" ] || { echo "missing oidc flags" >&2; exit 1; }\n'
+            'grep -Fq -- "-----BEGIN CERTIFICATE-----" "$cert" || { echo "bad pem header" >&2; exit 1; }\n'
+            'cert_issuer="$(sed -n "s/^ISSUER=//p" "$cert" | head -n 1)"\n'
+            'cert_id="$(sed -n "s/^IDENTITY=//p" "$cert" | head -n 1)"\n'
+            'if [ "$cert_issuer" != "$issuer" ]; then\n'
+            '  echo "issuer mismatch: $cert_issuer vs $issuer" >&2\n'
+            "  exit 1\n"
+            "fi\n"
+            'if ! printf "%s\\n" "$cert_id" | grep -Eq -- "$id_re"; then\n'
+            '  echo "identity $cert_id did not match $id_re" >&2\n'
+            "  exit 1\n"
+            "fi\n"
+            "if command -v sha256sum >/dev/null 2>&1; then\n"
+            '  actual="$(sha256sum "$blob" | awk \'{print $1}\' | tr \'[:upper:]\' \'[:lower:]\')"\n'
+            "else\n"
+            '  actual="$(shasum -a 256 "$blob" | awk \'{print $1}\' | tr \'[:upper:]\' \'[:lower:]\')"\n'
+            "fi\n"
+            'expected_sig="MOCK-COSIGN-SIG:${actual}"\n'
+            'actual_sig="$(tr -d \'\\r\\n\' < "$sig")"\n'
+            'if [ "$actual_sig" != "$expected_sig" ]; then\n'
+            '  echo "signature mismatch: $actual_sig vs $expected_sig" >&2\n'
+            "  exit 1\n"
+            "fi\n"
+            'echo "Verified OK"\n'
+        ),
+    )
+    return cosign_path
+
+
 def _make_no_python_path(tmp_dir: Path, extra_dirs: list[Path]) -> str:
     """Build a PATH containing system POSIX utilities without any python/python3 binary."""
     no_py_dir = tmp_dir / "no_py_bin"
@@ -209,6 +289,8 @@ class Day0InstallersTests(unittest.TestCase):
             "--dry-run",
             "--no-modify-path",
             "--allow-unverified",
+            "--allow-unverified-cosign",
+            "--from-archive",
         ):
             self.assertIn(flag, help_res.stdout)
 
@@ -348,14 +430,19 @@ class Day0InstallersTests(unittest.TestCase):
     def test_install_sh_checksums_manifest_sidecar_and_github_api_digest(self) -> None:
         tar_bytes = _build_mock_tar_gz("manifest-ok")
         tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+        tar_sig, tar_pem = _make_cosign_sig_and_pem(tar_bytes)
         asset = "selfware-linux-x86_64.tar.gz"
 
-        # 1. SHA256SUMS manifest, sidecar .sha256, and explicit --checksums-url
+        # 1. SHA256SUMS manifest, sidecar .sha256, and explicit --checksums-url (with cosign verification)
         routes = {
             f"/{asset}": (200, tar_bytes, "application/gzip"),
+            f"/{asset}.sig": (200, tar_sig, "text/plain"),
+            f"/{asset}.pem": (200, tar_pem, "application/x-pem-file"),
             "/SHA256SUMS": (200, f"{tar_sha}  {asset}\n".encode("utf-8"), "text/plain"),
             "/custom/my-sums.txt": (200, f"{tar_sha} *{asset}\n".encode("utf-8"), "text/plain"),
             "/sidecar/selfware-linux-x86_64.tar.gz": (200, tar_bytes, "application/gzip"),
+            "/sidecar/selfware-linux-x86_64.tar.gz.sig": (200, tar_sig, "text/plain"),
+            "/sidecar/selfware-linux-x86_64.tar.gz.pem": (200, tar_pem, "application/x-pem-file"),
             "/sidecar/selfware-linux-x86_64.tar.gz.sha256": (
                 200,
                 f"{tar_sha}\n".encode("utf-8"),
@@ -372,6 +459,7 @@ class Day0InstallersTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as tmp:
                     tmp_path = Path(tmp)
                     stub_dir = _make_uname_stub_dir(tmp_path, "Linux", "x86_64")
+                    _install_mock_cosign(stub_dir)
                     install_dir = tmp_path / "install"
                     bin_dir = tmp_path / "bin"
                     env = os.environ.copy()
@@ -421,10 +509,21 @@ class Day0InstallersTests(unittest.TestCase):
                 tar_bytes,
                 "application/gzip",
             )
+            api_routes[f"/releases/download/v0.9.18/{asset}.sig"] = (
+                200,
+                tar_sig,
+                "text/plain",
+            )
+            api_routes[f"/releases/download/v0.9.18/{asset}.pem"] = (
+                200,
+                tar_pem,
+                "application/x-pem-file",
+            )
 
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 stub_dir = _make_uname_stub_dir(tmp_path, "Linux", "x86_64")
+                _install_mock_cosign(stub_dir)
                 install_dir = tmp_path / "install"
                 bin_dir = tmp_path / "bin"
                 env = os.environ.copy()
@@ -453,10 +552,13 @@ class Day0InstallersTests(unittest.TestCase):
 
     def test_install_sh_fails_closed_on_tampered_or_missing_checksum(self) -> None:
         tar_bytes = _build_mock_tar_gz("tampered")
+        tar_sig, tar_pem = _make_cosign_sig_and_pem(tar_bytes)
         wrong_sha = "0" * 64
 
         routes = {
             "/selfware-linux-x86_64.tar.gz": (200, tar_bytes, "application/gzip"),
+            "/selfware-linux-x86_64.tar.gz.sig": (200, tar_sig, "text/plain"),
+            "/selfware-linux-x86_64.tar.gz.pem": (200, tar_pem, "application/x-pem-file"),
         }
         with _MockReleaseServer(routes) as srv:
             # 1. Tampered archive + --sha256 (even with --allow-unverified!) must fail closed
@@ -522,10 +624,11 @@ class Day0InstallersTests(unittest.TestCase):
                 self.assertFalse((install_dir / "selfware").exists())
                 self.assertFalse((bin_dir / "selfware").exists())
 
-            # 3. Missing checksum WITH --allow-unverified succeeds with warning
+            # 3. Missing checksum WITH --allow-unverified AND valid cosign signature succeeds with warning
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 stub_dir = _make_uname_stub_dir(tmp_path, "Linux", "x86_64")
+                _install_mock_cosign(stub_dir)
                 install_dir = tmp_path / "install"
                 bin_dir = tmp_path / "bin"
                 env = os.environ.copy()
@@ -580,6 +683,12 @@ class Day0InstallersTests(unittest.TestCase):
             "-DryRun",
             "-NoModifyPath",
             "-AllowUnverified",
+            "-AllowUnverifiedCosign",
+            "-FromArchive",
+            "verify-blob",
+            "--certificate-oidc-issuer",
+            "--certificate-identity-regexp",
+            "SELFWARE_GITHUB_REPO",
             "SetEnvironmentVariable",
             "[Net.SecurityProtocolType]::Tls12",
             "[byte[]]",
@@ -675,19 +784,34 @@ class Day0InstallersTests(unittest.TestCase):
         # 8. "Installed Selfware bundle" printed ONLY inside `if ($installCommitted)`
         # 9. `finally` restores backed-up entries when `-not $installCommitted` before cleaning $tmpDir
         ordered_anchors = [
+            "MOVEFILE_REPLACE_EXISTING",
+            "MOVEFILE_WRITE_THROUGH",
+            "MoveFileExW",
+            "function Replace-FileAtomicDurable",
+            "[System.IO.File]::Replace($SourcePath, $DestinationPath, $null, $true)",
+            "function Assert-CompatibleInstallTree",
+            "function Install-StagedDirectoryInPlace",
+            "function Restore-BackupEntryInPlace",
             "$installCommitted = $false",
             "Expand-Archive -Path $archivePath -DestinationPath $stageDir -Force",
+            '$destStageDir = Join-Path $InstallDir ".selfware-install-stage.$PID"',
+            "Copy-Item -LiteralPath $stagedEntry.FullName -Destination (Join-Path $destStageDir $stagedEntry.Name) -Recurse -Force",
+            "Sync-TreeDurable -LiteralPath $destStageDir",
             '$backupDir = Join-Path $InstallDir ".selfware-install-backup-$PID"',
-            "Move-InstallEntrySafe -SourcePath $existingEntry -DestinationPath $backupTarget",
-            "Copy-Item -LiteralPath $stagedEntry.FullName -Destination $InstallDir -Recurse -Force",
+            "Assert-CompatibleInstallTree -StagedItem $stagedEntry -DestinationPath (Join-Path $InstallDir $stagedEntry.Name)",
+            "Copy-BackupTreeDurable -SourcePath $existingEntry -DestinationPath $backupTarget",
+            "Replace-FileAtomicDurable -SourcePath $destStagedPath -DestinationPath $destPath",
+            "Install-StagedDirectoryInPlace -StagedDir $destStagedPath -LiveDir $destPath",
             "Post-install verification failed: missing '$installedExe'.",
+            "Remove-InstallEntrySafe -LiteralPath $destStageDir",
             "$installCommitted = $true",
             "Remove-InstallEntrySafe -LiteralPath $backupDir",
             "if ($installCommitted) {",
             'Write-Host "Installed Selfware bundle to: $resolvedInstallDir"',
             "} finally {",
             "if ((-not $installCommitted) -and (-not [string]::IsNullOrWhiteSpace($backupDir)) -and (Test-Path -LiteralPath $backupDir))",
-            "Move-InstallEntrySafe -SourcePath $backedUpItem.FullName -DestinationPath $restoreTarget",
+            "Restore-BackupEntryInPlace -BackupPath $backedUpItem.FullName -RestoreTarget $restoreTarget",
+            "Remove-InstallEntrySafe -LiteralPath $destStageDir",
             "Remove-InstallEntrySafe -LiteralPath $tmpDir",
         ]
         last_idx = -1
@@ -699,6 +823,16 @@ class Day0InstallersTests(unittest.TestCase):
                 f"Expected ordered transaction anchor {anchor!r} after byte offset {last_idx}",
             )
             last_idx = idx
+
+        # Slice 10 Issue 2 regression: install.ps1 must NEVER pre-move live files, directories,
+        # or reparse points to .old-* / displaced_* / $backupTarget before replacement, and its
+        # finally rollback must NEVER call Remove-InstallEntrySafe on $restoreTarget before restoring!
+        self.assertNotIn('".old-"', ps1_text)
+        self.assertNotIn('"displaced_"', ps1_text)
+        self.assertNotIn("DisplacedHoldRoot", ps1_text)
+        self.assertNotIn("Move-InstallEntrySafe -SourcePath $destPath", ps1_text)
+        self.assertNotIn("Move-InstallEntrySafe -SourcePath $liveChildPath", ps1_text)
+        self.assertNotIn("Remove-InstallEntrySafe -LiteralPath $restoreTarget", ps1_text)
 
         # Balanced delimiter sanity check on non-comment/string structure when pwsh is absent.
         pwsh = shutil.which("pwsh")
@@ -763,7 +897,36 @@ class Day0InstallersTests(unittest.TestCase):
                     self.assertTrue((install_dir / "models").is_symlink())
                     self.assertEqual((ext_models / MODEL_FILENAME).read_bytes(), b"GGUF-PRESERVED-WEIGHTS")
 
-                    # 2. Full install unlinks the models reparse link without deleting external target weights
+                    # 2. Full install over a reparse-point models entry fails closed without vacating models
+                    res_reparse_fail = subprocess.run(
+                        [
+                            pwsh,
+                            "-NoProfile",
+                            "-File",
+                            str(INSTALL_PS1),
+                            "-BaseUrl",
+                            srv.base_url,
+                            "-Sha256",
+                            full_sha,
+                            "-InstallDir",
+                            str(install_dir),
+                            "-NoModifyPath",
+                        ],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(res_reparse_fail.returncode, 0)
+                    self.assertTrue((install_dir / "models").is_symlink())
+                    self.assertEqual((install_dir / "selfware.exe").read_bytes(), b"MZ-SELFWARE-HOTPATCH")
+                    self.assertEqual(
+                        (ext_models / MODEL_FILENAME).read_bytes(),
+                        b"GGUF-PRESERVED-WEIGHTS",
+                    )
+
+                    # 3. Once the symlink is explicitly removed by the operator, full install populates models in-place
+                    (install_dir / "models").unlink()
                     res_full = subprocess.run(
                         [
                             pwsh,
@@ -862,6 +1025,7 @@ class Day0InstallersTests(unittest.TestCase):
     def test_install_sh_awk_fallback_without_python3_handles_nested_uploader_json(self) -> None:
         tar_bytes = _build_mock_tar_gz("awk-nested-ok")
         tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+        tar_sig, tar_pem = _make_cosign_sig_and_pem(tar_bytes)
         asset = "selfware-linux-x86_64.tar.gz"
         wrong_sha = "f" * 64
 
@@ -905,10 +1069,21 @@ class Day0InstallersTests(unittest.TestCase):
                 tar_bytes,
                 "application/gzip",
             )
+            api_routes[f"/releases/download/v0.9.18/{asset}.sig"] = (
+                200,
+                tar_sig,
+                "text/plain",
+            )
+            api_routes[f"/releases/download/v0.9.18/{asset}.pem"] = (
+                200,
+                tar_pem,
+                "application/x-pem-file",
+            )
 
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 stub_dir = _make_uname_stub_dir(tmp_path, "Linux", "x86_64")
+                _install_mock_cosign(stub_dir)
                 install_dir = tmp_path / "install"
                 bin_dir = tmp_path / "bin"
                 env = os.environ.copy()
@@ -1351,13 +1526,13 @@ class Day0InstallersTests(unittest.TestCase):
     def test_install_ps1_commits_and_deletes_backup_only_after_path_update(self) -> None:
         ps1_text = INSTALL_PS1.read_text(encoding="utf-8")
         copy_idx = ps1_text.find(
-            "Copy-Item -LiteralPath $stagedEntry.FullName -Destination $InstallDir -Recurse -Force"
+            "Copy-Item -LiteralPath $stagedEntry.FullName -Destination (Join-Path $destStageDir $stagedEntry.Name) -Recurse -Force"
         )
         set_env_idx = ps1_text.find('[Environment]::SetEnvironmentVariable("Path"', copy_idx)
         commit_idx = ps1_text.find("$installCommitted = $true", copy_idx)
-        remove_backup_idx = ps1_text.find("Remove-InstallEntrySafe -LiteralPath $backupDir", copy_idx)
-        clear_backup_idx = ps1_text.find("$backupDir = $null", copy_idx)
-        finally_idx = ps1_text.find("} finally {", copy_idx)
+        remove_backup_idx = ps1_text.find("Remove-InstallEntrySafe -LiteralPath $backupDir", commit_idx)
+        clear_backup_idx = ps1_text.find("$backupDir = $null", commit_idx)
+        finally_idx = ps1_text.find("} finally {", commit_idx)
 
         self.assertNotEqual(copy_idx, -1)
         self.assertNotEqual(set_env_idx, -1)
@@ -1377,6 +1552,693 @@ class Day0InstallersTests(unittest.TestCase):
         )
         self.assertLess(remove_backup_idx, clear_backup_idx)
         self.assertLess(clear_backup_idx, finally_idx)
+
+    def test_install_sh_preserves_extra_archive_directory_payload_and_restores_displaced_entry(self) -> None:
+        buf = io.BytesIO()
+        doc_payload = b"Selfware offline manual v2\n"
+        man_payload = b".TH SELFWARE 1\n"
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            files = {
+                "selfware": (b'#!/bin/sh\necho "selfware extra-dir-v2:$0:$*"\n', 0o755),
+                "bin/llama-server": (b"#!/bin/sh\necho llama-server-v2\n", 0o755),
+                f"models/{MODEL_FILENAME}": (b"GGUF-WEIGHTS-V2", 0o644),
+                "share/doc.txt": (doc_payload, 0o644),
+                "share/man/selfware.1": (man_payload, 0o644),
+            }
+            for name, (data, mode) in files.items():
+                info = tarfile.TarInfo(name=name)
+                info.size = len(data)
+                info.mode = mode
+                tf.addfile(info, io.BytesIO(data))
+        tar_bytes = buf.getvalue()
+        tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+
+        routes = {
+            "/selfware-linux-x86_64.tar.gz": (200, tar_bytes, "application/gzip"),
+        }
+        with _MockReleaseServer(routes) as srv:
+            for existing_mode in ("existing_dir", "displaced_regular_file", "rollback_displaced_file"):
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    stub_dir = _make_uname_stub_dir(tmp_path, "Linux", "x86_64")
+                    install_dir = tmp_path / "install"
+                    bin_dir = tmp_path / "bin"
+                    (install_dir / "bin").mkdir(parents=True, exist_ok=True)
+                    (install_dir / "models").mkdir(parents=True, exist_ok=True)
+                    _write_exec(install_dir / "selfware", "#!/bin/sh\necho old-v1\n")
+                    _write_exec(install_dir / "bin" / "llama-server", "#!/bin/sh\necho old-llama\n")
+                    (install_dir / "models" / MODEL_FILENAME).write_bytes(b"GGUF-WEIGHTS-V1")
+
+                    if existing_mode == "existing_dir":
+                        (install_dir / "share").mkdir(parents=True, exist_ok=True)
+                        (install_dir / "share" / "doc.txt").write_bytes(b"old-doc-v1\n")
+                        (install_dir / "share" / "stale.txt").write_bytes(b"obsolete\n")
+                    else:
+                        (install_dir / "share").write_bytes(b"legacy-regular-file-at-share\n")
+
+                    if existing_mode == "rollback_displaced_file":
+                        blocker = tmp_path / "blocker_file"
+                        blocker.write_text("not-a-dir\n", encoding="utf-8")
+                        target_bin_dir = blocker / "bin"
+                    else:
+                        target_bin_dir = bin_dir
+
+                    env = os.environ.copy()
+                    env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+                    res = subprocess.run(
+                        [
+                            "bash",
+                            str(INSTALL_SH),
+                            "--base-url",
+                            srv.base_url,
+                            "--sha256",
+                            tar_sha,
+                            "--install-dir",
+                            str(install_dir),
+                            "--bin-dir",
+                            str(target_bin_dir),
+                        ],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+
+                    if existing_mode == "rollback_displaced_file":
+                        self.assertNotEqual(res.returncode, 0)
+                        self.assertTrue((install_dir / "share").is_file())
+                        self.assertEqual(
+                            (install_dir / "share").read_bytes(),
+                            b"legacy-regular-file-at-share\n",
+                        )
+                    else:
+                        self.assertEqual(res.returncode, 0, f"mode={existing_mode}: {res.stdout}\n{res.stderr}")
+                        self.assertTrue((install_dir / "share").is_dir())
+                        self.assertTrue((install_dir / "share" / "doc.txt").is_file())
+                        self.assertEqual((install_dir / "share" / "doc.txt").read_bytes(), doc_payload)
+                        self.assertEqual((install_dir / "share" / "man" / "selfware.1").read_bytes(), man_payload)
+                        self.assertFalse((install_dir / "share" / "stale.txt").exists())
+                        self.assertEqual(list(install_dir.glob(".selfware-install-*")), [])
+
+    def test_install_sh_atomic_dir_exchange_fullfsync_backup_and_post_check_stage_cleanup(self) -> None:
+        sh_text = INSTALL_SH.read_text(encoding="utf-8")
+        for required_token in (
+            "F_FULLFSYNC",
+            "os.O_RDWR",
+            "renamex_np",
+            "renameat2",
+            'fsync_tree "$BACKUP_DIR"',
+            "merge_staged_dir_in_place",
+        ):
+            self.assertIn(required_token, sh_text, f"Missing {required_token!r} in {INSTALL_SH}")
+
+        # Verify DEST_STAGE_DIR cleanup occurs ONLY after INSTALL_OK=1 on normal commit
+        # and ONLY after BACKUP_DIR rollback inside cleanup().
+        cleanup_start = sh_text.find("cleanup() {")
+        cleanup_end = sh_text.find('\n  exit "$exit_code"\n}', cleanup_start)
+        self.assertNotEqual(cleanup_start, -1)
+        self.assertNotEqual(cleanup_end, -1)
+        cleanup_body = sh_text[cleanup_start:cleanup_end]
+        rollback_idx = cleanup_body.find('if [ "$INSTALL_OK" -eq 0 ] && [ -n "$BACKUP_DIR" ]')
+        stage_rm_cleanup_idx = cleanup_body.find('rm -rf "$DEST_STAGE_DIR"')
+        self.assertNotEqual(rollback_idx, -1)
+        self.assertNotEqual(stage_rm_cleanup_idx, -1)
+        self.assertLess(
+            rollback_idx,
+            stage_rm_cleanup_idx,
+            "cleanup() must restore from BACKUP_DIR before removing DEST_STAGE_DIR (.old_*)",
+        )
+
+        commit_idx = sh_text.find("INSTALL_OK=1", cleanup_end)
+        stage_rm_commit_idx = sh_text.find('rm -rf "$DEST_STAGE_DIR"', cleanup_end)
+        self.assertNotEqual(commit_idx, -1)
+        self.assertNotEqual(stage_rm_commit_idx, -1)
+        self.assertLess(
+            commit_idx,
+            stage_rm_commit_idx,
+            "Normal commit path must delete DEST_STAGE_DIR only after verification + wrapper commit (INSTALL_OK=1)",
+        )
+
+        # Build bundle with bin/, models/, and extra share/ directory.
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            entries = {
+                "selfware": (b'#!/bin/sh\necho "selfware atomic-swap-v2:$0:$*"\n', 0o755),
+                "bin/llama-server": (b"#!/bin/sh\necho llama-v2\n", 0o755),
+                f"models/{MODEL_FILENAME}": (b"GGUF-ATOMIC-V2", 0o644),
+                "share/info.txt": (b"info-v2\n", 0o644),
+            }
+            for name, (data, mode) in entries.items():
+                info = tarfile.TarInfo(name=name)
+                info.size = len(data)
+                info.mode = mode
+                tf.addfile(info, io.BytesIO(data))
+        tar_bytes = buf.getvalue()
+        tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+
+        routes = {"/selfware-linux-x86_64.tar.gz": (200, tar_bytes, "application/gzip")}
+        with _MockReleaseServer(routes) as srv:
+            # Exercise BOTH: (1) python3 ctypes atomic directory exchange + cp -p backup fallback (ln fails),
+            # and (2) no-python3 in-place directory merge fallback.
+            for mode in ("ctypes_exchange_and_cp_backup", "no_python_in_place_merge"):
+                with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    stub_dir = _make_uname_stub_dir(tmp_path, "Linux", "x86_64")
+                    if mode == "ctypes_exchange_and_cp_backup":
+                        real_ln = shutil.which("ln")
+                        self.assertIsNotNone(real_ln)
+                        # Force hardlink backup `ln src dst` (without `-s`) to fail so `cp -p` + `fsync_path` runs!
+                        _write_exec(
+                            stub_dir / "ln",
+                            (
+                                "#!/usr/bin/env bash\n"
+                                'if [ "${1:-}" = "-s" ]; then\n'
+                                f'  exec "{real_ln}" "$@"\n'
+                                "fi\n"
+                                "exit 1\n"
+                            ),
+                        )
+
+                    install_dir = tmp_path / "install"
+                    bin_dir = tmp_path / "bin"
+                    for sub in ("bin", "models", "share"):
+                        (install_dir / sub).mkdir(parents=True, exist_ok=True)
+                    _write_exec(install_dir / "selfware", "#!/bin/sh\necho old-v1\n")
+                    _write_exec(install_dir / "bin" / "llama-server", "#!/bin/sh\necho llama-v1\n")
+                    _write_exec(install_dir / "bin" / "obsolete-helper", "#!/bin/sh\necho stale\n")
+                    (install_dir / "models" / MODEL_FILENAME).write_bytes(b"GGUF-ATOMIC-V1")
+                    (install_dir / "share" / "info.txt").write_bytes(b"info-v1\n")
+
+                    missing_observed: list[str] = []
+                    stop_flag = threading.Event()
+
+                    def _watch_live_paths() -> None:
+                        watched = [
+                            install_dir / "selfware",
+                            install_dir / "bin",
+                            install_dir / "bin" / "llama-server",
+                            install_dir / "models",
+                            install_dir / "models" / MODEL_FILENAME,
+                            install_dir / "share",
+                            install_dir / "share" / "info.txt",
+                        ]
+                        while not stop_flag.is_set():
+                            for p in watched:
+                                if not p.exists():
+                                    missing_observed.append(str(p))
+
+                    watcher = threading.Thread(target=_watch_live_paths, daemon=True)
+                    watcher.start()
+                    try:
+                        env = os.environ.copy()
+                        if mode == "no_python_in_place_merge":
+                            env["PATH"] = _make_no_python_path(tmp_path, [stub_dir])
+                        else:
+                            env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+                        res = subprocess.run(
+                            [
+                                "bash",
+                                str(INSTALL_SH),
+                                "--base-url",
+                                srv.base_url,
+                                "--sha256",
+                                tar_sha,
+                                "--install-dir",
+                                str(install_dir),
+                                "--bin-dir",
+                                str(bin_dir),
+                            ],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                    finally:
+                        stop_flag.set()
+                        watcher.join(timeout=2)
+
+                    self.assertEqual(res.returncode, 0, f"mode={mode}: {res.stdout}\n{res.stderr}")
+                    self.assertEqual(
+                        missing_observed,
+                        [],
+                        f"Live paths disappeared during {mode} upgrade: {missing_observed[:5]}",
+                    )
+                    self.assertEqual((install_dir / "models" / MODEL_FILENAME).read_bytes(), b"GGUF-ATOMIC-V2")
+                    self.assertEqual((install_dir / "share" / "info.txt").read_bytes(), b"info-v2\n")
+                    self.assertFalse((install_dir / "bin" / "obsolete-helper").exists())
+                    self.assertEqual(list(install_dir.glob(".selfware-install-*")), [])
+
+    def test_install_sh_fails_closed_without_vacating_live_entry_when_exchange_unavailable(self) -> None:
+        sh_text = INSTALL_SH.read_text(encoding="utf-8")
+        # Slice 10 Issue 1: never mv a live file or directory aside before the replacement occupies that path.
+        self.assertNotIn('mv "$INSTALL_DIR/selfware" "${DEST_STAGE_DIR}/.old_selfware"', sh_text)
+        self.assertNotIn('mv "$live_dir" "$swap_old"', sh_text)
+        self.assertNotIn('mv "$target_entry" "${DEST_STAGE_DIR}/.old_extra_', sh_text)
+
+        tar_bytes = _build_mock_tar_gz("no-exchange-fail-closed")
+        tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+        routes = {"/selfware-linux-x86_64.tar.gz": (200, tar_bytes, "application/gzip")}
+
+        with _MockReleaseServer(routes) as srv:
+            for conflict_case in ("selfware_is_dir", "bin_child_is_dir", "models_is_file", "extra_file_is_dir"):
+                with self.subTest(conflict=conflict_case), tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    stub_dir = _make_uname_stub_dir(tmp_path, "Linux", "x86_64")
+                    install_dir = tmp_path / "install"
+                    bin_dir = tmp_path / "bin"
+                    install_dir.mkdir(parents=True, exist_ok=True)
+
+                    watched: list[Path] = []
+                    if conflict_case == "selfware_is_dir":
+                        (install_dir / "selfware").mkdir(parents=True, exist_ok=True)
+                        (install_dir / "selfware" / "keep.txt").write_bytes(b"KEEP-DIR")
+                        watched.extend([install_dir / "selfware", install_dir / "selfware" / "keep.txt"])
+                    elif conflict_case == "bin_child_is_dir":
+                        _write_exec(install_dir / "selfware", "#!/bin/sh\necho old-v1\n")
+                        (install_dir / "bin" / "llama-server").mkdir(parents=True, exist_ok=True)
+                        (install_dir / "bin" / "llama-server" / "keep.txt").write_bytes(b"KEEP-LLAMA-DIR")
+                        watched.extend(
+                            [
+                                install_dir / "selfware",
+                                install_dir / "bin" / "llama-server",
+                                install_dir / "bin" / "llama-server" / "keep.txt",
+                            ]
+                        )
+                    elif conflict_case == "models_is_file":
+                        _write_exec(install_dir / "selfware", "#!/bin/sh\necho old-v1\n")
+                        (install_dir / "bin").mkdir(parents=True, exist_ok=True)
+                        _write_exec(install_dir / "bin" / "llama-server", "#!/bin/sh\necho old-llama\n")
+                        (install_dir / "models").write_bytes(b"KEEP-MODELS-FILE")
+                        watched.extend([install_dir / "selfware", install_dir / "models"])
+                    else:
+                        _write_exec(install_dir / "selfware", "#!/bin/sh\necho old-v1\n")
+                        (install_dir / "bin").mkdir(parents=True, exist_ok=True)
+                        _write_exec(install_dir / "bin" / "llama-server", "#!/bin/sh\necho old-llama\n")
+                        (install_dir / "models").mkdir(parents=True, exist_ok=True)
+                        (install_dir / "models" / MODEL_FILENAME).write_bytes(b"KEEP-GGUF")
+                        (install_dir / "README.md").mkdir(parents=True, exist_ok=True)
+                        (install_dir / "README.md" / "keep.txt").write_bytes(b"KEEP-README-DIR")
+                        watched.extend([install_dir / "README.md", install_dir / "README.md" / "keep.txt"])
+
+                    missing_observed: list[str] = []
+                    stop_flag = threading.Event()
+
+                    def _watch() -> None:
+                        while not stop_flag.is_set():
+                            for p in watched:
+                                if not p.exists():
+                                    missing_observed.append(str(p))
+
+                    watcher = threading.Thread(target=_watch, daemon=True)
+                    watcher.start()
+                    try:
+                        env = os.environ.copy()
+                        env["PATH"] = _make_no_python_path(tmp_path, [stub_dir])
+                        res = subprocess.run(
+                            [
+                                "bash",
+                                str(INSTALL_SH),
+                                "--base-url",
+                                srv.base_url,
+                                "--sha256",
+                                tar_sha,
+                                "--install-dir",
+                                str(install_dir),
+                                "--bin-dir",
+                                str(bin_dir),
+                            ],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                    finally:
+                        stop_flag.set()
+                        watcher.join(timeout=2)
+
+                    self.assertNotEqual(res.returncode, 0, f"conflict={conflict_case}: {res.stdout}\n{res.stderr}")
+                    self.assertIn("atomic exchange", res.stderr)
+                    self.assertEqual(
+                        missing_observed,
+                        [],
+                        f"Live entry disappeared during fail-closed {conflict_case}: {missing_observed[:5]}",
+                    )
+                    for p in watched:
+                        self.assertTrue(p.exists(), f"Expected {p} to remain untouched")
+                    self.assertEqual(list(install_dir.glob(".selfware-install-*")), [])
+
+    def test_install_sh_cosign_verify_blob_pass_tamper_missing_and_pinned_fallback(self) -> None:
+        asset = "selfware-linux-x86_64.tar.gz"
+        good_bytes = _build_mock_tar_gz("cosign-verified")
+        good_sha = hashlib.sha256(good_bytes).hexdigest()
+        good_sig, good_pem = _make_cosign_sig_and_pem(good_bytes, repo="architehc/selfware")
+        forged_sig, _ = _make_cosign_sig_and_pem(b"tampered-payload")
+        _, wrong_repo_pem = _make_cosign_sig_and_pem(good_bytes, repo="attacker-org/selfware")
+        custom_sig, custom_pem = _make_cosign_sig_and_pem(good_bytes, repo="enterprise-org/selfware")
+
+        routes: dict[str, tuple[int, bytes, str]] = {
+            f"/good/{asset}": (200, good_bytes, "application/gzip"),
+            f"/good/{asset}.sig": (200, good_sig, "text/plain"),
+            f"/good/{asset}.pem": (200, good_pem, "application/x-pem-file"),
+            "/good/SHA256SUMS": (200, f"{good_sha}  {asset}\n".encode("utf-8"), "text/plain"),
+            f"/badsig/{asset}": (200, good_bytes, "application/gzip"),
+            f"/badsig/{asset}.sig": (200, forged_sig, "text/plain"),
+            f"/badsig/{asset}.pem": (200, good_pem, "application/x-pem-file"),
+            "/badsig/SHA256SUMS": (200, f"{good_sha}  {asset}\n".encode("utf-8"), "text/plain"),
+            f"/wrongid/{asset}": (200, good_bytes, "application/gzip"),
+            f"/wrongid/{asset}.sig": (200, good_sig, "text/plain"),
+            f"/wrongid/{asset}.pem": (200, wrong_repo_pem, "application/x-pem-file"),
+            "/wrongid/SHA256SUMS": (200, f"{good_sha}  {asset}\n".encode("utf-8"), "text/plain"),
+            f"/nosig/{asset}": (200, good_bytes, "application/gzip"),
+            "/nosig/SHA256SUMS": (200, f"{good_sha}  {asset}\n".encode("utf-8"), "text/plain"),
+            f"/custom/{asset}": (200, good_bytes, "application/gzip"),
+            f"/custom/{asset}.sig": (200, custom_sig, "text/plain"),
+            f"/custom/{asset}.pem": (200, custom_pem, "application/x-pem-file"),
+            "/custom/SHA256SUMS": (200, f"{good_sha}  {asset}\n".encode("utf-8"), "text/plain"),
+        }
+
+        with _MockReleaseServer(routes) as srv:
+            # 1. Mock cosign pass (default architehc/selfware OIDC identity)
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                stub_dir = _make_uname_stub_dir(tmp_path, "Linux", "x86_64")
+                _install_mock_cosign(stub_dir)
+                install_dir = tmp_path / "install"
+                bin_dir = tmp_path / "bin"
+                env = os.environ.copy()
+                env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+                res_ok = subprocess.run(
+                    [
+                        "bash",
+                        str(INSTALL_SH),
+                        "--base-url",
+                        f"{srv.base_url}/good",
+                        "--install-dir",
+                        str(install_dir),
+                        "--bin-dir",
+                        str(bin_dir),
+                        "--no-modify-path",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+                self.assertIn("Verified cosign keyless signature (architehc/selfware)", res_ok.stdout)
+                self.assertTrue((install_dir / "selfware").is_file())
+
+            # 2. Custom SELFWARE_GITHUB_REPO override succeeds for matching cert and refuses default cert
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                stub_dir = _make_uname_stub_dir(tmp_path, "Linux", "x86_64")
+                _install_mock_cosign(stub_dir)
+                install_dir = tmp_path / "install"
+                bin_dir = tmp_path / "bin"
+                env = os.environ.copy()
+                env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+                env["SELFWARE_GITHUB_REPO"] = "enterprise-org/selfware"
+                res_custom = subprocess.run(
+                    [
+                        "bash",
+                        str(INSTALL_SH),
+                        "--base-url",
+                        f"{srv.base_url}/custom",
+                        "--install-dir",
+                        str(install_dir),
+                        "--bin-dir",
+                        str(bin_dir),
+                        "--no-modify-path",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res_custom.returncode, 0, res_custom.stdout + res_custom.stderr)
+                self.assertIn("Verified cosign keyless signature (enterprise-org/selfware)", res_custom.stdout)
+
+            # 3. Bad signature, forged OIDC cert identity, and missing .sig/.pem ALL fail closed
+            for sub_route, expected_err in (
+                ("/badsig", "Cosign cryptographic signature verification failed"),
+                ("/wrongid", "Cosign cryptographic signature verification failed"),
+                ("/nosig", "Missing or empty cosign signature bundle"),
+            ):
+                with self.subTest(route=sub_route), tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    stub_dir = _make_uname_stub_dir(tmp_path, "Linux", "x86_64")
+                    _install_mock_cosign(stub_dir)
+                    install_dir = tmp_path / "install"
+                    bin_dir = tmp_path / "bin"
+                    env = os.environ.copy()
+                    env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+                    res_fail = subprocess.run(
+                        [
+                            "bash",
+                            str(INSTALL_SH),
+                            "--base-url",
+                            f"{srv.base_url}{sub_route}",
+                            "--install-dir",
+                            str(install_dir),
+                            "--bin-dir",
+                            str(bin_dir),
+                        ],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(res_fail.returncode, 0)
+                    self.assertIn(expected_err, res_fail.stderr)
+                    self.assertFalse((install_dir / "selfware").exists())
+
+            # 4. Missing cosign WITHOUT explicit --sha256 fails closed with remediation instructions
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                stub_dir = _make_uname_stub_dir(tmp_path, "Linux", "x86_64")
+                install_dir = tmp_path / "install"
+                bin_dir = tmp_path / "bin"
+                env = os.environ.copy()
+                env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+                env["SELFWARE_COSIGN_BIN"] = "cosign-definitely-missing"
+                res_nocosign = subprocess.run(
+                    [
+                        "bash",
+                        str(INSTALL_SH),
+                        "--base-url",
+                        f"{srv.base_url}/good",
+                        "--install-dir",
+                        str(install_dir),
+                        "--bin-dir",
+                        str(bin_dir),
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res_nocosign.returncode, 0)
+                self.assertIn("is not installed and no explicit --sha256", res_nocosign.stderr)
+                self.assertFalse((install_dir / "selfware").exists())
+
+            # 5. --allow-unverified-cosign WITHOUT --sha256 fails closed; WITH explicit --sha256 succeeds
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                stub_dir = _make_uname_stub_dir(tmp_path, "Linux", "x86_64")
+                _install_mock_cosign(stub_dir)
+                install_dir = tmp_path / "install"
+                bin_dir = tmp_path / "bin"
+                env = os.environ.copy()
+                env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+
+                res_unpaired = subprocess.run(
+                    [
+                        "bash",
+                        str(INSTALL_SH),
+                        "--base-url",
+                        f"{srv.base_url}/nosig",
+                        "--allow-unverified-cosign",
+                        "--install-dir",
+                        str(install_dir),
+                        "--bin-dir",
+                        str(bin_dir),
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res_unpaired.returncode, 0)
+                self.assertIn("requires an explicit caller-pinned --sha256", res_unpaired.stderr)
+                self.assertFalse((install_dir / "selfware").exists())
+
+                res_pinned = subprocess.run(
+                    [
+                        "bash",
+                        str(INSTALL_SH),
+                        "--base-url",
+                        f"{srv.base_url}/nosig",
+                        "--sha256",
+                        good_sha,
+                        "--allow-unverified-cosign",
+                        "--install-dir",
+                        str(install_dir),
+                        "--bin-dir",
+                        str(bin_dir),
+                        "--no-modify-path",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res_pinned.returncode, 0, res_pinned.stdout + res_pinned.stderr)
+                self.assertIn("--allow-unverified-cosign", res_pinned.stderr)
+                self.assertTrue((install_dir / "selfware").is_file())
+
+            # 6. Local offline --from-archive works without cosign/network and still enforces --sha256
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                stub_dir = _make_uname_stub_dir(tmp_path, "Linux", "x86_64")
+                local_archive = tmp_path / asset
+                local_archive.write_bytes(good_bytes)
+                install_dir = tmp_path / "install"
+                bin_dir = tmp_path / "bin"
+                env = os.environ.copy()
+                env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+                env["SELFWARE_COSIGN_BIN"] = "cosign-definitely-missing"
+
+                res_bad_offline = subprocess.run(
+                    [
+                        "bash",
+                        str(INSTALL_SH),
+                        "--from-archive",
+                        str(local_archive),
+                        "--sha256",
+                        "0" * 64,
+                        "--install-dir",
+                        str(install_dir),
+                        "--bin-dir",
+                        str(bin_dir),
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res_bad_offline.returncode, 0)
+                self.assertIn("SHA-256 checksum mismatch", res_bad_offline.stderr)
+                self.assertFalse((install_dir / "selfware").exists())
+
+                res_ok_offline = subprocess.run(
+                    [
+                        "bash",
+                        str(INSTALL_SH),
+                        "--from-archive",
+                        str(local_archive),
+                        "--sha256",
+                        good_sha,
+                        "--install-dir",
+                        str(install_dir),
+                        "--bin-dir",
+                        str(bin_dir),
+                        "--no-modify-path",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res_ok_offline.returncode, 0, res_ok_offline.stdout + res_ok_offline.stderr)
+                self.assertTrue((install_dir / "selfware").is_file())
+
+    def test_release_workflow_and_ps1_cosign_verification_contract(self) -> None:
+        release_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("sigstore/cosign-installer@v3", release_yml)
+        self.assertIn("cosign verify-blob", release_yml)
+        self.assertIn('--certificate-oidc-issuer "https://token.actions.githubusercontent.com"', release_yml)
+        # Rule-2 tightening (P1/P2 #9a): pin tag prefix `refs/tags/v.+` and permit trusted
+        # manual `workflow_dispatch` runs from `refs/heads/main` (enforced in `resolve`).
+        self.assertIn(
+            r'--certificate-identity-regexp "^https://github\.com/${GITHUB_REPOSITORY}/\.github/workflows/release\.yml@refs/(tags/v.+|heads/main)$"',
+            release_yml,
+        )
+        self.assertIn('"refs/tags/${RELEASE_TAG}"|"refs/heads/main"', release_yml)
+        self.assertIn("SHA256SUMS", release_yml)
+
+        sh_text = INSTALL_SH.read_text(encoding="utf-8")
+        ps1_text = INSTALL_PS1.read_text(encoding="utf-8")
+        self.assertIn(r"@refs/(tags/v.+|heads/main)$", sh_text)
+        self.assertIn(r"@refs/(tags/v.+|heads/main)$", ps1_text)
+
+        verify_idx = ps1_text.find("verify-blob")
+        expand_idx = ps1_text.find("Expand-Archive -Path $archivePath")
+        self.assertNotEqual(verify_idx, -1)
+        self.assertNotEqual(expand_idx, -1)
+        self.assertLess(
+            verify_idx,
+            expand_idx,
+            "install.ps1 must verify cosign signature before Expand-Archive",
+        )
+
+    def test_install_sh_accepts_manual_dispatch_main_oid_and_rejects_untrusted_refs(self) -> None:
+        asset_name = "selfware-linux-x86_64.tar.gz"
+        archive_bytes = _build_mock_tar_gz()
+        archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+
+        for git_ref, expect_ok in (
+            ("refs/tags/v0.9.20", True),
+            ("refs/heads/main", True),
+            ("refs/heads/feature-branch", False),
+            ("refs/tags/unprefixed-tag", False),
+            ("refs/pull/42/merge", False),
+        ):
+            with self.subTest(git_ref=git_ref), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                stub_dir = _make_uname_stub_dir(tmp_path, "Linux", "x86_64")
+                _install_mock_cosign(stub_dir)
+
+                sig_bytes, pem_bytes = _make_cosign_sig_and_pem(archive_bytes, ref=git_ref)
+                sums_bytes = f"{archive_sha}  {asset_name}\n".encode("utf-8")
+                sums_sig, sums_pem = _make_cosign_sig_and_pem(sums_bytes, ref=git_ref)
+
+                routes = {
+                    f"/releases/{asset_name}": (200, archive_bytes, "application/gzip"),
+                    f"/releases/{asset_name}.sig": (200, sig_bytes, "text/plain"),
+                    f"/releases/{asset_name}.pem": (200, pem_bytes, "application/x-pem-file"),
+                    "/releases/SHA256SUMS": (200, sums_bytes, "text/plain"),
+                    "/releases/SHA256SUMS.sig": (200, sums_sig, "text/plain"),
+                    "/releases/SHA256SUMS.pem": (200, sums_pem, "application/x-pem-file"),
+                }
+
+                with _MockReleaseServer(routes) as srv:
+                    install_dir = tmp_path / "install"
+                    bin_dir = tmp_path / "bin"
+                    env = os.environ.copy()
+                    env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+                    res = subprocess.run(
+                        [
+                            "bash",
+                            str(INSTALL_SH),
+                            "--base-url",
+                            f"{srv.base_url}/releases",
+                            "--install-dir",
+                            str(install_dir),
+                            "--bin-dir",
+                            str(bin_dir),
+                            "--no-modify-path",
+                        ],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if expect_ok:
+                        self.assertEqual(res.returncode, 0, f"{git_ref}: {res.stdout}\n{res.stderr}")
+                        self.assertTrue((install_dir / "selfware").is_file())
+                    else:
+                        self.assertNotEqual(res.returncode, 0, f"expected {git_ref} to fail closed")
+                        self.assertFalse((install_dir / "selfware").exists())
 
 
 if __name__ == "__main__":

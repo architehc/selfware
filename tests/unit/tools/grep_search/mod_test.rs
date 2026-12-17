@@ -553,7 +553,8 @@ async fn test_grep_search_searches_safe_hidden_files_enforces_exact_file_globs_a
     };
     let tool = GrepSearch::with_safety_config(safety.clone());
 
-    // 1. Both GrepSearch::execute and run_builtin_grep find safe hidden files while omitting `.selfware` and `.env`.
+    // 1. Both GrepSearch::execute and run_builtin_grep find safe root hidden files (`.gitignore`)
+    // while pruning dot-directories (`.github`, `.selfware`) with `incomplete_corpus: true` and omitting `.env`.
     let exec_hidden = tool
         .execute(serde_json::json!({
             "pattern": "hidden_safe_needle",
@@ -561,10 +562,15 @@ async fn test_grep_search_searches_safe_hidden_files_enforces_exact_file_globs_a
         }))
         .await
         .unwrap();
-    assert_eq!(exec_hidden["total_matches"], 2, "{exec_hidden}");
+    assert_eq!(exec_hidden["total_matches"], 1, "{exec_hidden}");
+    assert_eq!(exec_hidden["incomplete_corpus"], true, "{exec_hidden}");
+    assert_eq!(exec_hidden["truncated"], true, "{exec_hidden}");
     for m in exec_hidden["matches"].as_array().unwrap() {
         let f = m["file"].as_str().unwrap();
-        assert!(!f.contains(".selfware") && !f.ends_with("/.env"), "{f}");
+        assert!(
+            !f.contains(".selfware") && !f.contains(".github") && !f.ends_with("/.env"),
+            "{f}"
+        );
     }
 
     let builtin_hidden = run_builtin_grep(
@@ -580,12 +586,13 @@ async fn test_grep_search_searches_safe_hidden_files_enforces_exact_file_globs_a
         Some(&safety),
     )
     .unwrap();
-    assert_eq!(builtin_hidden.total_matches, 2);
+    assert_eq!(builtin_hidden.total_matches, 1);
+    assert!(builtin_hidden.walk_errors > 0);
     assert!(builtin_hidden
         .matches
         .iter()
         .any(|m| m.file.ends_with(".gitignore")));
-    assert!(builtin_hidden
+    assert!(!builtin_hidden
         .matches
         .iter()
         .any(|m| m.file.ends_with("ci.yml")));
@@ -667,4 +674,376 @@ async fn test_grep_search_searches_safe_hidden_files_enforces_exact_file_globs_a
         assert_eq!(paged["incomplete_corpus"], true);
         assert_eq!(paged["truncated"], true);
     }
+}
+
+#[tokio::test]
+async fn depth_one_gitfile_git_symlink_and_hardlinked_env_mark_grep_incomplete_while_single_link_env_stays_clean(
+) {
+    // 1. Depth-1 `.git` regular file (gitfile) counts in `walk_errors` across both
+    // `GrepSearch::execute` (external rg + scan_grep_corpus_skips) and `run_builtin_grep`.
+    let gitfile_dir = TempDir::new().unwrap();
+    fs::create_dir_all(gitfile_dir.path().join("src")).unwrap();
+    fs::write(
+        gitfile_dir.path().join("src/lib.rs"),
+        "pub fn gitfile_grep_needle() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        gitfile_dir.path().join(".git"),
+        "gitdir: /tmp/external_gitfile_grep_needle\n",
+    )
+    .unwrap();
+
+    let gf_safety = SafetyConfig {
+        allowed_paths: vec![format!("{}/**", gitfile_dir.path().display())],
+        ..SafetyConfig::default()
+    };
+    let gf_tool = GrepSearch::with_safety_config(gf_safety.clone());
+    let gf_exec = gf_tool
+        .execute(serde_json::json!({
+            "pattern": "gitfile_grep_needle",
+            "path": gitfile_dir.path().to_str().unwrap()
+        }))
+        .await
+        .unwrap();
+    assert_eq!(gf_exec["count"], 1, "{gf_exec}");
+    assert_eq!(gf_exec["total_matches"], 1, "{gf_exec}");
+    assert_eq!(gf_exec["truncated"], true, "{gf_exec}");
+    assert_eq!(gf_exec["incomplete_corpus"], true, "{gf_exec}");
+    assert!(
+        gf_exec["walk_errors"].as_u64().unwrap_or(0) >= 1,
+        "{gf_exec}"
+    );
+
+    let gf_builtin = run_builtin_grep(
+        "gitfile_grep_needle",
+        gitfile_dir.path().to_str().unwrap(),
+        true,
+        false,
+        0,
+        20,
+        0,
+        None,
+        None,
+        Some(&gf_safety),
+    )
+    .unwrap();
+    assert_eq!(gf_builtin.matches.len(), 1, "{gf_builtin:?}");
+    assert_eq!(gf_builtin.walk_errors, 1, "{gf_builtin:?}");
+
+    // 2. Depth-1 `.git` symlink counts in `walk_errors` across both backends.
+    #[cfg(unix)]
+    {
+        let gitsym_dir = TempDir::new().unwrap();
+        let ext_git = TempDir::new().unwrap();
+        fs::write(ext_git.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(gitsym_dir.path().join("src")).unwrap();
+        fs::write(
+            gitsym_dir.path().join("src/lib.rs"),
+            "pub fn gitsym_grep_needle() {}\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(ext_git.path(), gitsym_dir.path().join(".git")).unwrap();
+
+        let gs_safety = SafetyConfig {
+            allowed_paths: vec![format!("{}/**", gitsym_dir.path().display())],
+            ..SafetyConfig::default()
+        };
+        let gs_tool = GrepSearch::with_safety_config(gs_safety.clone());
+        let gs_exec = gs_tool
+            .execute(serde_json::json!({
+                "pattern": "gitsym_grep_needle",
+                "path": gitsym_dir.path().to_str().unwrap()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(gs_exec["count"], 1, "{gs_exec}");
+        assert_eq!(gs_exec["truncated"], true, "{gs_exec}");
+        assert_eq!(gs_exec["incomplete_corpus"], true, "{gs_exec}");
+        assert!(
+            gs_exec["walk_errors"].as_u64().unwrap_or(0) >= 1,
+            "{gs_exec}"
+        );
+
+        let gs_builtin = run_builtin_grep(
+            "gitsym_grep_needle",
+            gitsym_dir.path().to_str().unwrap(),
+            true,
+            false,
+            0,
+            20,
+            0,
+            None,
+            None,
+            Some(&gs_safety),
+        )
+        .unwrap();
+        assert_eq!(gs_builtin.matches.len(), 1, "{gs_builtin:?}");
+        assert_eq!(gs_builtin.walk_errors, 1, "{gs_builtin:?}");
+    }
+
+    // 3. Single-link regular `.env` stays silent (`unreadable_files == 0`, `truncated == false`),
+    // whereas hard-linked `.env` (`nlink > 1`) increments `unreadable_files` and sets `truncated == true`.
+    #[cfg(unix)]
+    {
+        let clean_env_dir = TempDir::new().unwrap();
+        fs::create_dir_all(clean_env_dir.path().join("src")).unwrap();
+        fs::write(
+            clean_env_dir.path().join("src/lib.rs"),
+            "pub fn env_policy_needle() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            clean_env_dir.path().join(".env"),
+            "SECRET=env_policy_needle\n",
+        )
+        .unwrap();
+
+        let clean_env_safety = SafetyConfig {
+            allowed_paths: vec![format!("{}/**", clean_env_dir.path().display())],
+            ..SafetyConfig::default()
+        };
+        let clean_env_tool = GrepSearch::with_safety_config(clean_env_safety.clone());
+        let clean_env_exec = clean_env_tool
+            .execute(serde_json::json!({
+                "pattern": "env_policy_needle",
+                "path": clean_env_dir.path().to_str().unwrap()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(clean_env_exec["count"], 1, "{clean_env_exec}");
+        assert_eq!(clean_env_exec["unreadable_files"], 0, "{clean_env_exec}");
+        assert_eq!(clean_env_exec["walk_errors"], 0, "{clean_env_exec}");
+        assert_eq!(clean_env_exec["truncated"], false, "{clean_env_exec}");
+        assert_eq!(
+            clean_env_exec["incomplete_corpus"], false,
+            "{clean_env_exec}"
+        );
+
+        let clean_env_builtin = run_builtin_grep(
+            "env_policy_needle",
+            clean_env_dir.path().to_str().unwrap(),
+            true,
+            false,
+            0,
+            20,
+            0,
+            None,
+            None,
+            Some(&clean_env_safety),
+        )
+        .unwrap();
+        assert_eq!(clean_env_builtin.matches.len(), 1);
+        assert_eq!(clean_env_builtin.unreadable_files, 0);
+        assert_eq!(clean_env_builtin.walk_errors, 0);
+
+        let hl_env_dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let ext_env = outside.path().join("ext.env");
+        fs::write(&ext_env, "SECRET=env_policy_needle\n").unwrap();
+        fs::create_dir_all(hl_env_dir.path().join("src")).unwrap();
+        fs::write(
+            hl_env_dir.path().join("src/lib.rs"),
+            "pub fn env_policy_needle() {}\n",
+        )
+        .unwrap();
+        fs::hard_link(&ext_env, hl_env_dir.path().join(".env")).unwrap();
+
+        let hl_env_safety = SafetyConfig {
+            allowed_paths: vec![format!("{}/**", hl_env_dir.path().display())],
+            ..SafetyConfig::default()
+        };
+        let hl_env_tool = GrepSearch::with_safety_config(hl_env_safety.clone());
+        let hl_env_exec = hl_env_tool
+            .execute(serde_json::json!({
+                "pattern": "env_policy_needle",
+                "path": hl_env_dir.path().to_str().unwrap()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(hl_env_exec["count"], 1, "{hl_env_exec}");
+        assert_eq!(hl_env_exec["unreadable_files"], 1, "{hl_env_exec}");
+        assert_eq!(hl_env_exec["truncated"], true, "{hl_env_exec}");
+        assert_eq!(hl_env_exec["incomplete_corpus"], true, "{hl_env_exec}");
+
+        let hl_env_builtin = run_builtin_grep(
+            "env_policy_needle",
+            hl_env_dir.path().to_str().unwrap(),
+            true,
+            false,
+            0,
+            20,
+            0,
+            None,
+            None,
+            Some(&hl_env_safety),
+        )
+        .unwrap();
+        assert_eq!(hl_env_builtin.matches.len(), 1);
+        assert_eq!(hl_env_builtin.unreadable_files, 1);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hardlinked_env_and_hardlinked_nonmatching_files_mark_grep_incomplete_under_include_and_exclude_globs(
+) {
+    use std::os::unix::fs::MetadataExt;
+
+    // 1. Hard-linked `.env` (`nlink == 2`) must increment `unreadable_files` and set
+    // `incomplete_corpus == true`, `truncated == true`, and `pagination.incomplete_corpus == true`
+    // even when `include: "*.rs"` misses `.env` or `exclude: "*.env"` matches `.env`.
+    let hl_dir = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let ext_env = outside.path().join("ext.env");
+    fs::write(&ext_env, "SECRET=glob_hl_env_needle\n").unwrap();
+    fs::create_dir_all(hl_dir.path().join("src")).unwrap();
+    fs::write(
+        hl_dir.path().join("src/lib.rs"),
+        "pub fn glob_hl_env_needle() {}\n",
+    )
+    .unwrap();
+    let linked_env = hl_dir.path().join(".env");
+    fs::hard_link(&ext_env, &linked_env).unwrap();
+    assert_eq!(fs::symlink_metadata(&linked_env).unwrap().nlink(), 2);
+
+    let hl_safety = SafetyConfig {
+        allowed_paths: vec![format!("{}/**", hl_dir.path().display())],
+        ..SafetyConfig::default()
+    };
+    let hl_tool = GrepSearch::with_safety_config(hl_safety.clone());
+
+    for (include_pat, exclude_pat) in [
+        (Some("*.rs"), None),
+        (None, Some("*.env")),
+        (Some("*.rs"), Some("*.env")),
+    ] {
+        let mut args = serde_json::json!({
+            "pattern": "glob_hl_env_needle",
+            "path": hl_dir.path().to_str().unwrap()
+        });
+        if let Some(inc) = include_pat {
+            args["include"] = serde_json::json!(inc);
+        }
+        if let Some(exc) = exclude_pat {
+            args["exclude"] = serde_json::json!(exc);
+        }
+        let resp = hl_tool.execute(args).await.unwrap();
+        assert_eq!(
+            resp["count"], 1,
+            "inc={include_pat:?} exc={exclude_pat:?}: {resp}"
+        );
+        assert_eq!(
+            resp["unreadable_files"], 1,
+            "inc={include_pat:?} exc={exclude_pat:?}: {resp}"
+        );
+        assert_eq!(
+            resp["incomplete_corpus"], true,
+            "inc={include_pat:?} exc={exclude_pat:?}: {resp}"
+        );
+        assert_eq!(
+            resp["truncated"], true,
+            "inc={include_pat:?} exc={exclude_pat:?}: {resp}"
+        );
+        assert_eq!(
+            resp["pagination"]["incomplete_corpus"], true,
+            "inc={include_pat:?} exc={exclude_pat:?}: {resp}"
+        );
+
+        let builtin = run_builtin_grep(
+            "glob_hl_env_needle",
+            hl_dir.path().to_str().unwrap(),
+            true,
+            false,
+            0,
+            20,
+            0,
+            include_pat,
+            exclude_pat,
+            Some(&hl_safety),
+        )
+        .unwrap();
+        assert_eq!(
+            builtin.matches.len(),
+            1,
+            "inc={include_pat:?} exc={exclude_pat:?}: {builtin:?}"
+        );
+        assert_eq!(
+            builtin.unreadable_files, 1,
+            "inc={include_pat:?} exc={exclude_pat:?}: {builtin:?}"
+        );
+    }
+
+    // 2. Non-denied hard-linked file (`notes.txt`, `nlink == 2`) filtered out by `include: "*.rs"`
+    // or `exclude: "*.txt"` also increments `unreadable_files`.
+    let hl_txt_dir = TempDir::new().unwrap();
+    let ext_txt = outside.path().join("ext.txt");
+    fs::write(&ext_txt, "glob_hl_txt_needle\n").unwrap();
+    fs::create_dir_all(hl_txt_dir.path().join("src")).unwrap();
+    fs::write(
+        hl_txt_dir.path().join("src/lib.rs"),
+        "pub fn glob_hl_txt_needle() {}\n",
+    )
+    .unwrap();
+    fs::hard_link(&ext_txt, hl_txt_dir.path().join("notes.txt")).unwrap();
+
+    let hl_txt_safety = SafetyConfig {
+        allowed_paths: vec![format!("{}/**", hl_txt_dir.path().display())],
+        ..SafetyConfig::default()
+    };
+    let hl_txt_tool = GrepSearch::with_safety_config(hl_txt_safety.clone());
+    let hl_txt_resp = hl_txt_tool
+        .execute(serde_json::json!({
+            "pattern": "glob_hl_txt_needle",
+            "path": hl_txt_dir.path().to_str().unwrap(),
+            "include": "*.rs",
+            "exclude": "*.txt"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(hl_txt_resp["count"], 1, "{hl_txt_resp}");
+    assert_eq!(hl_txt_resp["unreadable_files"], 1, "{hl_txt_resp}");
+    assert_eq!(hl_txt_resp["incomplete_corpus"], true, "{hl_txt_resp}");
+    assert_eq!(hl_txt_resp["truncated"], true, "{hl_txt_resp}");
+    assert_eq!(
+        hl_txt_resp["pagination"]["incomplete_corpus"], true,
+        "{hl_txt_resp}"
+    );
+
+    // 3. Normal single-link `.env` (`nlink == 1`) with `include: "*.rs"` and `exclude: "*.env"`
+    // preserves clean policy behavior (`unreadable_files == 0`, `truncated == false`).
+    let single_dir = TempDir::new().unwrap();
+    fs::create_dir_all(single_dir.path().join("src")).unwrap();
+    fs::write(
+        single_dir.path().join("src/lib.rs"),
+        "pub fn glob_single_env_needle() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        single_dir.path().join(".env"),
+        "SECRET=glob_single_env_needle\n",
+    )
+    .unwrap();
+    let single_safety = SafetyConfig {
+        allowed_paths: vec![format!("{}/**", single_dir.path().display())],
+        ..SafetyConfig::default()
+    };
+    let single_tool = GrepSearch::with_safety_config(single_safety);
+    let single_resp = single_tool
+        .execute(serde_json::json!({
+            "pattern": "glob_single_env_needle",
+            "path": single_dir.path().to_str().unwrap(),
+            "include": "*.rs",
+            "exclude": "*.env"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(single_resp["count"], 1, "{single_resp}");
+    assert_eq!(single_resp["unreadable_files"], 0, "{single_resp}");
+    assert_eq!(single_resp["incomplete_corpus"], false, "{single_resp}");
+    assert_eq!(single_resp["truncated"], false, "{single_resp}");
+    assert_eq!(
+        single_resp["pagination"]["incomplete_corpus"], false,
+        "{single_resp}"
+    );
 }

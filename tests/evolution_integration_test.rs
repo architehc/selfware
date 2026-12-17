@@ -126,6 +126,7 @@ fn test_fitness_pipeline_end_to_end() {
         endpoint: Some("http://localhost:11434".to_string()),
         run_id: "test".to_string(),
         report_path: std::path::PathBuf::from("reports/sab-test/sab_report.json"),
+        pinned_binary_bytes: None,
     };
 
     let metrics = fitness::build_fitness_metrics(
@@ -541,9 +542,28 @@ fn test_e2e_pipeline_multifile_edit() {
 
 #[tokio::test]
 async fn test_e2e_evolve_with_unreachable_endpoint() {
-    // Run evolve() with an unreachable endpoint — should complete gracefully
-    // with 0 improvements (LLM call fails, but no panic)
+    // Run evolve() with an unreachable endpoint on a crate with a real passing unit test —
+    // baseline measures 1/1 = 100.0 and generation 1 completes gracefully with 0 improvements.
     let repo = setup_test_repo("evolve-nollm");
+    let small_with_test = format!(
+        "{}\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n    #[test]\n    fn test_add() {{\n        assert_eq!(add(2, 2), 4);\n    }}\n}}\n",
+        std::fs::read_to_string(repo.join("src/small.rs")).unwrap()
+    );
+    std::fs::write(repo.join("src/small.rs"), small_with_test).unwrap();
+    std::process::Command::new("git")
+        .args(["add", "src/small.rs"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    std::process::Command::new("git")
+        .args([
+            "commit",
+            "-m",
+            "add real unit test for baseline measurement",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
 
     let config = EvolutionConfig {
         generations: 1,
@@ -571,16 +591,88 @@ async fn test_e2e_evolve_with_unreachable_endpoint() {
     let result = daemon::evolve(config, &repo).await;
     // Should complete without panicking
     assert_eq!(result.improvements.len(), 0);
-    // Honest measured baseline for a test-free repo is 0.0 (no longer a synthetic 50.0 placeholder)
-    assert_eq!(result.initial_sab_score, 0.0);
-    assert_eq!(result.final_sab_score, 0.0); // no improvement
+    assert!(result.sab_scores_measured);
+    assert!(!result.sab_evaluated);
+    assert_eq!(result.initial_sab_score, 100.0);
+    assert_eq!(result.final_sab_score, 100.0); // no improvement
 
-    // Verify JSONL log was created
+    // Verify JSONL log was created with honest evaluation_mode & sab_evaluated fields
     let log_path = repo.join(".evolution-log.jsonl");
     assert!(log_path.exists(), "Should create evolution log");
     let log_content = std::fs::read_to_string(&log_path).unwrap();
     assert!(log_content.contains("\"event\":\"start\""));
     assert!(log_content.contains("\"event\":\"generation_start\""));
+    assert!(log_content.contains("\"evaluation_mode\":\"compile_test\""));
+    assert!(log_content.contains("\"sab_evaluated\":false"));
+
+    cleanup_test_repo(&repo);
+}
+
+#[tokio::test]
+async fn test_e2e_evolve_zero_test_fixture_fails_baseline_unmeasured() {
+    // A crate with 0 tests (`0 passed; 0 failed`) is incomplete/unmeasured and must abort
+    // baseline measurement with `sab_scores_measured == false` and JSON `null` scores.
+    let repo = setup_test_repo("evolve-zerotests");
+
+    let config = EvolutionConfig {
+        generations: 1,
+        population_size: 2,
+        parallel_eval: 1,
+        checkpoint_interval: 5,
+        fitness_weights: FitnessWeights::default(),
+        mutation_targets: MutationTargets {
+            prompt_logic: vec![PathBuf::from("src/small.rs")],
+            tool_code: vec![],
+            cognitive: vec![],
+            config_keys: vec![],
+        },
+        safety: SafetyConfig::default(),
+        llm: LlmConfig {
+            endpoint: "http://127.0.0.1:1".to_string(),
+            model: "test-model".to_string(),
+            api_key: None,
+            max_tokens: 1024,
+            context_length: 32_768,
+            temperature: 0.0,
+        },
+    };
+
+    let result = daemon::evolve(config, &repo).await;
+    assert_eq!(result.outcome, "aborted");
+    assert!(
+        result
+            .aborted
+            .as_deref()
+            .is_some_and(|r| r.contains("0 tests")),
+        "expected empty-test-suite baseline failure, got: {:?}",
+        result.aborted
+    );
+    assert!(
+        !result.sab_scores_measured,
+        "0-test baseline failure must report sab_scores_measured=false"
+    );
+
+    let log_path = repo.join(".evolution-log.jsonl");
+    let log_content = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        !log_content.contains("\"event\":\"generation_start\""),
+        "must not enter generation 1 without a measured baseline: {log_content}"
+    );
+    let run_end: serde_json::Value = log_content
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["event"] == "run_end")
+        .expect("run_end event must be logged on baseline abort");
+    assert!(
+        run_end["initial_sab_score"].is_null(),
+        "unmeasured baseline must serialize initial_sab_score as null: {run_end}"
+    );
+    assert!(
+        run_end["final_sab_score"].is_null(),
+        "unmeasured baseline must serialize final_sab_score as null: {run_end}"
+    );
+    assert_eq!(run_end["sab_evaluated"], false);
+    assert_eq!(run_end["evaluation_mode"], "compile_test");
 
     cleanup_test_repo(&repo);
 }

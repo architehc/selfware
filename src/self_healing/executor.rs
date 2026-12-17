@@ -23,10 +23,11 @@ pub struct RecoveryExecution {
     pub started_at: u64,
     /// Completed at
     pub completed_at: Option<u64>,
-    /// True when all executor-side steps succeeded without error. When
-    /// [`Self::deferred_to_caller`] is also `true`, final recovery confirmation
-    /// (`learner`, `predictor`, `restores_performed`) is withheld until the caller
-    /// applies the deferred effect and invokes `confirm_recovery_outcome`.
+    /// True when all executor-side steps completed and applied directly (or prepared
+    /// a non-`Retry` deferred state transition). For [`RecoveryAction::Retry`], the
+    /// executor only performs backoff sleep (`deferred_to_caller: true, success: false`)
+    /// so recovery success is recorded only after the caller re-runs and calls
+    /// `confirm_recovery_outcome(..., true)`.
     pub success: bool,
     /// True when one or more actions returned [`ActionOutcome::DeferredToCaller`]
     /// and require caller-side application + verification.
@@ -221,8 +222,9 @@ impl RecoveryExecutor {
         self.stats.executions.fetch_add(1, Ordering::Relaxed);
 
         let mut actions_executed = Vec::new();
-        let mut success = !strategy.actions.is_empty();
+        let mut actions_ok = !strategy.actions.is_empty();
         let mut deferred_to_caller = false;
+        let mut retry_deferred = false;
         let mut error = if strategy.actions.is_empty() {
             Some("Recovery strategy contains no actions".to_string())
         } else {
@@ -235,7 +237,7 @@ impl RecoveryExecutor {
 
         for (index, action) in strategy.actions.iter().enumerate() {
             if index >= max_actions {
-                success = false;
+                actions_ok = false;
                 error = Some(format!(
                     "Recovery aborted: exceeded max healing attempts ({})",
                     self.config.max_healing_attempts
@@ -254,10 +256,13 @@ impl RecoveryExecutor {
             {
                 Ok(ActionOutcome::Applied) => {}
                 Ok(ActionOutcome::DeferredToCaller {
+                    action_name: deferred_name,
                     restored_checkpoint: ckpt,
-                    ..
                 }) => {
                     deferred_to_caller = true;
+                    if deferred_name == "retry" {
+                        retry_deferred = true;
+                    }
                     if let Some(checkpoint) = ckpt {
                         restored_checkpoint = Some(checkpoint);
                     }
@@ -266,7 +271,7 @@ impl RecoveryExecutor {
                     fallback_target = Some(target);
                 }
                 Err(e) => {
-                    success = false;
+                    actions_ok = false;
                     error = Some(format!("Action '{}' failed: {}", name, e));
                     warn!("Recovery action '{}' failed: {}", name, e);
                     break;
@@ -276,7 +281,7 @@ impl RecoveryExecutor {
             debug!("Recovery action '{}' completed", name);
         }
 
-        if success {
+        if actions_ok {
             if deferred_to_caller {
                 self.stats.deferred.fetch_add(1, Ordering::Relaxed);
                 info!(
@@ -298,6 +303,8 @@ impl RecoveryExecutor {
             fallback_target = None;
             self.stats.failures.fetch_add(1, Ordering::Relaxed);
         }
+
+        let success = actions_ok && !retry_deferred;
 
         let completed_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -345,7 +352,10 @@ impl RecoveryExecutor {
             } => {
                 self.execute_retry(*delay_ms, *max_attempts, pattern_key)
                     .await?;
-                Ok(ActionOutcome::Applied)
+                Ok(ActionOutcome::DeferredToCaller {
+                    action_name: "retry".to_string(),
+                    restored_checkpoint: None,
+                })
             }
 
             RecoveryAction::Restart { component } => {

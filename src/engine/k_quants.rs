@@ -31,7 +31,8 @@ use anyhow::{bail, ensure, Result};
 
 use super::gguf_preflight::GgmlType;
 pub use super::quant_kernels::{
-    advise_weight_region_dontneed, detect_mobile_pcore_threads, parse_android_pcore_count,
+    advise_weight_region_dontneed, detect_mobile_pcore_threads, detect_physical_pcore_threads,
+    parse_android_pcore_count,
 };
 use super::quant_kernels::{
     bf16_to_f32, dequantize_ptq1_0_block, dequantize_q2_0_block, dequantize_q4_0_block,
@@ -502,7 +503,7 @@ unsafe fn avx512_dot32_s8_exact(
 /// Convert four little-endian IEEE-754 `f16` bit patterns into one `__m128`
 /// using a single hardware F16C `vcvtph2ps` instruction.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,f16c")]
 #[inline]
 unsafe fn f16x4_to_f32x4_avx512(b0: u16, b1: u16, b2: u16, b3: u16) -> std::arch::x86_64::__m128 {
     use std::arch::x86_64::*;
@@ -954,7 +955,7 @@ unsafe fn vec_dot_q8_0_q8_0_neon(w_raw: &[u8], act: &Q8_0Activation, n_blocks: u
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_q8_0_q8_0_avx512(w_raw: &[u8], act: &Q8_0Activation, n_blocks: usize) -> f32 {
     use std::arch::x86_64::*;
     let mut total = 0.0f32;
@@ -1182,7 +1183,7 @@ unsafe fn vec_dot_q4_0_q8_0_neon(w_raw: &[u8], act: &Q8_0Activation, n_blocks: u
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_q4_0_q8_0_avx512(w_raw: &[u8], act: &Q8_0Activation, n_blocks: usize) -> f32 {
     use std::arch::x86_64::*;
     let mut total = 0.0f32;
@@ -1863,7 +1864,7 @@ unsafe fn vec_dot_q4_k_q8_0_neon(w_raw: &[u8], act: &Q8_0Activation, n_blocks: u
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_q4_k_q8_0_avx512(w_raw: &[u8], act: &Q8_0Activation, n_blocks: usize) -> f32 {
     use std::arch::x86_64::*;
     let mut total = 0.0f32;
@@ -2278,7 +2279,7 @@ unsafe fn vec_dot_q5_k_q8_0_neon(w_raw: &[u8], act: &Q8_0Activation, n_blocks: u
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_q5_k_q8_0_avx512(w_raw: &[u8], act: &Q8_0Activation, n_blocks: usize) -> f32 {
     use std::arch::x86_64::*;
     let mut total = 0.0f32;
@@ -2722,7 +2723,7 @@ unsafe fn vec_dot_q6_k_q8_0_neon(w_raw: &[u8], act: &Q8_0Activation, n_blocks: u
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_q6_k_q8_0_avx512(w_raw: &[u8], act: &Q8_0Activation, n_blocks: usize) -> f32 {
     use std::arch::x86_64::*;
     let mut total = 0.0f32;
@@ -3545,7 +3546,7 @@ unsafe fn vec_dot_iq4_nl_q8_0_neon(w_raw: &[u8], act: &Q8_0Activation, n_blocks:
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_iq4_nl_q8_0_avx512(w_raw: &[u8], act: &Q8_0Activation, n_blocks: usize) -> f32 {
     use std::arch::x86_64::*;
     let mut total = 0.0f32;
@@ -3893,7 +3894,7 @@ unsafe fn vec_dot_iq4_xs_q8_0_neon(w_raw: &[u8], act: &Q8_0Activation, n_blocks:
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_iq4_xs_q8_0_avx512(w_raw: &[u8], act: &Q8_0Activation, n_blocks: usize) -> f32 {
     use std::arch::x86_64::*;
     let mut total = 0.0f32;
@@ -4692,7 +4693,7 @@ pub fn vec_dot_row_q8_0(
 // ============================================================================
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_4rows_q8_0_q8_0_avx512(
     w_4rows: &[u8],
     row_bytes: usize,
@@ -4790,7 +4791,7 @@ unsafe fn vec_dot_4rows_q8_0_q8_0_avx512(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_4rows_q4_0_q8_0_avx512(
     w_4rows: &[u8],
     row_bytes: usize,
@@ -4889,7 +4890,7 @@ unsafe fn vec_dot_4rows_q4_0_q8_0_avx512(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_4rows_q4_k_q8_0_avx512(
     w_4rows: &[u8],
     row_bytes: usize,
@@ -4961,7 +4962,7 @@ unsafe fn vec_dot_4rows_q4_k_q8_0_avx512(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_4rows_q5_k_q8_0_avx512(
     w_4rows: &[u8],
     row_bytes: usize,
@@ -5048,7 +5049,7 @@ unsafe fn vec_dot_4rows_q5_k_q8_0_avx512(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_4rows_q6_k_q8_0_avx512(
     w_4rows: &[u8],
     row_bytes: usize,
@@ -5172,7 +5173,7 @@ unsafe fn vec_dot_4rows_q6_k_q8_0_avx512(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_4rows_iq4_nl_q8_0_avx512(
     w_4rows: &[u8],
     row_bytes: usize,
@@ -5297,7 +5298,7 @@ unsafe fn vec_dot_4rows_iq4_nl_q8_0_avx512(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_4rows_iq4_xs_q8_0_avx512(
     w_4rows: &[u8],
     row_bytes: usize,
@@ -5395,7 +5396,7 @@ unsafe fn vec_dot_4rows_iq4_xs_q8_0_avx512(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_4rows_ptq1_0_f32_avx512(
     w_4rows: &[u8],
     row_bytes: usize,
@@ -13665,7 +13666,7 @@ unsafe fn dispatch_4rows_batch_neon_dotprod(
 // ----------------------------------------------------------------------------
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_row_batch_q8_0_q8_0_avx512(
     w_raw: &[u8],
     acts: &[Q8_0Activation],
@@ -13727,7 +13728,7 @@ unsafe fn vec_dot_row_batch_q8_0_q8_0_avx2(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_row_batch_q4_0_q8_0_avx512(
     w_raw: &[u8],
     acts: &[Q8_0Activation],
@@ -13796,7 +13797,7 @@ unsafe fn vec_dot_row_batch_q4_0_q8_0_avx2(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_row_batch_q4_k_q8_0_avx512(
     w_raw: &[u8],
     acts: &[Q8_0Activation],
@@ -13904,7 +13905,7 @@ unsafe fn vec_dot_row_batch_q4_k_q8_0_avx2(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_row_batch_q5_k_q8_0_avx512(
     w_raw: &[u8],
     acts: &[Q8_0Activation],
@@ -14029,7 +14030,7 @@ unsafe fn vec_dot_row_batch_q5_k_q8_0_avx2(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_row_batch_q6_k_q8_0_avx512(
     w_raw: &[u8],
     acts: &[Q8_0Activation],
@@ -14207,7 +14208,7 @@ unsafe fn vec_dot_row_batch_q6_k_q8_0_avx2(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_row_batch_iq4_nl_q8_0_avx512(
     w_raw: &[u8],
     acts: &[Q8_0Activation],
@@ -14283,7 +14284,7 @@ unsafe fn vec_dot_row_batch_iq4_nl_q8_0_avx2(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_row_batch_iq4_xs_q8_0_avx512(
     w_raw: &[u8],
     acts: &[Q8_0Activation],
@@ -14377,7 +14378,7 @@ unsafe fn vec_dot_row_batch_iq4_xs_q8_0_avx2(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_row_batch_ptq1_0_f32_avx512(
     w_raw: &[u8],
     xs: &[&[f32]],
@@ -16946,9 +16947,7 @@ mod tests {
         let rows = 4096usize;
         let cols = 4096usize;
         let batch = 8usize;
-        let num_threads = std::thread::available_parallelism()
-            .map(|n| n.get().min(8))
-            .unwrap_or(4);
+        let num_threads = detect_physical_pcore_threads().min(8);
         let iters = 12usize;
 
         let x_vecs: Vec<Vec<f32>> = (0..batch)

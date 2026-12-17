@@ -467,6 +467,41 @@ fn the_cut_keeps_one_second_for_the_clock_floor() {
 /// start-line distance; first on a tie); verified at `cited` when the span
 /// starts there or covers a delivered `cited` line; else relocated when
 /// `start_line` is within 30 lines; else unverified.
+fn reference_is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn reference_line_matches_fragment(line: &str, frag: &str) -> bool {
+    if frag.is_empty() {
+        return false;
+    }
+    let check_first = frag.chars().next().is_some_and(reference_is_ident_char);
+    let check_last = frag
+        .chars()
+        .next_back()
+        .is_some_and(reference_is_ident_char);
+    let mut from = 0;
+    while let Some(pos) = line[from..].find(frag) {
+        let start = from + pos;
+        let end = start + frag.len();
+        let before_ok = !check_first
+            || line[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !reference_is_ident_char(c));
+        let after_ok = !check_last
+            || line[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !reference_is_ident_char(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + line[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
 fn reference_verdict(lines: &[(usize, String)], cited: usize, quote: &[String]) -> QuoteVerdict {
     let q = quote_lines(&quote.join("\n"));
     if q.is_empty() {
@@ -479,7 +514,8 @@ fn reference_verdict(lines: &[(usize, String)], cited: usize, quote: &[String]) 
         let mut matched = Vec::with_capacity(q.len());
         for (k, ql) in q.iter().enumerate() {
             let end = if k == 0 { pos + 1 } else { pos + 4 };
-            let j = (pos..end.min(n)).find(|&j| norm[j].1.contains(ql.as_str()))?;
+            let j = (pos..end.min(n))
+                .find(|&j| reference_line_matches_fragment(&norm[j].1, ql.as_str()))?;
             matched.push(norm[j].0);
             pos = j + 1;
         }
@@ -580,7 +616,9 @@ proptest! {
                 .filter(|(n, _)| *n == l)
                 .any(|(_, t)| {
                     let norm_t = normalize(t);
-                    q_kept.iter().any(|ql| norm_t.contains(ql.as_str()))
+                    q_kept
+                        .iter()
+                        .any(|ql| reference_line_matches_fragment(&norm_t, ql.as_str()))
                 })
         };
         match got {
@@ -623,6 +661,114 @@ fn a_quote_across_two_slices_does_not_verify_an_unread_line() {
     let quote = "let v10 = w(10);\nlet v50 = w(50);";
     assert_eq!(verify_quote(&lines, 11, quote), QuoteVerdict::Relocated(10));
     assert_eq!(verify_quote(&lines, 10, quote), QuoteVerdict::Verified);
+}
+
+#[test]
+fn verify_quote_rejects_proper_identifier_prefixes_and_suffixes() {
+    let lines = vec![
+        (
+            1,
+            "pub fn foobar(x: usize, n_total: usize) -> usize {".to_string(),
+        ),
+        (2, "    return x / n_total;".to_string()),
+        (3, "    let max_value = 1;".to_string()),
+        (4, "}".to_string()),
+    ];
+    for (cited, quote) in [(1, "fn foo"), (2, "return x / n"), (3, "value = 1")] {
+        assert!(
+            matches!(
+                verify_quote(&lines, cited, quote),
+                QuoteVerdict::Unverified(_)
+            ),
+            "substring `{quote}` must not verify a longer identifier at line {cited}"
+        );
+        assert!(matches!(
+            reference_verdict(&lines, cited, &[quote.to_string()]),
+            QuoteVerdict::Unverified(_)
+        ));
+    }
+    assert_eq!(verify_quote(&lines, 1, "fn foobar"), QuoteVerdict::Verified);
+    assert_eq!(
+        verify_quote(&lines, 2, "return x / n_total"),
+        QuoteVerdict::Verified
+    );
+}
+
+#[test]
+fn verify_answer_attributes_each_slice_individually_and_rejects_ambiguous_suffix() {
+    let src_a = slice(
+        "src/a.rs",
+        &[
+            (1, "pub fn src_only() -> u32 { 1 }".to_string()),
+            (2, "let shared_line = compute();".to_string()),
+        ],
+    );
+    let vendor_a = slice(
+        "vendor/src/a.rs",
+        &[
+            (1, "pub fn vendor_only() -> u32 { 2 }".to_string()),
+            (2, "let shared_line = compute();".to_string()),
+        ],
+    );
+    let refs = vec![&src_a, &vendor_a];
+    let answer = ShardAnswer {
+        files: Vec::new(),
+        findings: vec![
+            // 1. Exact path `vendor/src/a.rs` with quote only in `vendor/src/a.rs`: must attribute to `vendor/src/a.rs`, never `src/a.rs`.
+            RawFinding {
+                path: "vendor/src/a.rs".to_string(),
+                line: serde_json::json!(1),
+                severity: "high".to_string(),
+                title: "vendor defect".to_string(),
+                evidence_quote: "pub fn vendor_only() -> u32 { 2 }".to_string(),
+            },
+            // 2. Suffix `a.rs` matching uniquely in `vendor/src/a.rs`: attributes to `vendor/src/a.rs`.
+            RawFinding {
+                path: "a.rs".to_string(),
+                line: serde_json::json!(1),
+                severity: "medium".to_string(),
+                title: "unique suffix defect".to_string(),
+                evidence_quote: "pub fn vendor_only() -> u32 { 2 }".to_string(),
+            },
+            // 3. Suffix `a.rs` matching in BOTH `src/a.rs` and `vendor/src/a.rs`: ambiguous, must stay unverified.
+            RawFinding {
+                path: "a.rs".to_string(),
+                line: serde_json::json!(2),
+                severity: "high".to_string(),
+                title: "ambiguous suffix defect".to_string(),
+                evidence_quote: "let shared_line = compute();".to_string(),
+            },
+            // 4. Exact `vendor/src/a.rs` citing a quote that only exists in `src/a.rs`: must stay unverified.
+            RawFinding {
+                path: "vendor/src/a.rs".to_string(),
+                line: serde_json::json!(1),
+                severity: "high".to_string(),
+                title: "cross-file misattribution".to_string(),
+                evidence_quote: "pub fn src_only() -> u32 { 1 }".to_string(),
+            },
+        ],
+    };
+
+    let outcome = verify_answer(&refs, &answer);
+    assert_eq!(
+        outcome.verified,
+        vec![
+            "FINDING: vendor/src/a.rs:1 `pub fn vendor_only() -> u32 { 2 }` — [high] vendor defect",
+            "FINDING: vendor/src/a.rs:1 `pub fn vendor_only() -> u32 { 2 }` — [medium] unique suffix defect",
+        ]
+    );
+    assert_eq!(outcome.evidence.len(), 2);
+    assert!(outcome
+        .evidence
+        .iter()
+        .all(|(p, _, _)| p == "vendor/src/a.rs"));
+    assert_eq!(outcome.unverified.len(), 2);
+    for u in &outcome.unverified {
+        assert!(
+            !u.contains("a.rs:"),
+            "unverified entry must carry no path:line: {u}"
+        );
+    }
 }
 
 fn slice(path: &str, lines: &[(usize, String)]) -> Slice {

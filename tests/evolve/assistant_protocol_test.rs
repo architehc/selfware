@@ -259,6 +259,29 @@ async fn clean_review_reports_structural_trust_state() {
 }
 
 #[tokio::test]
+async fn redacted_evidence_review_reports_withheld_trust_state() {
+    let (_mock, endpoint) = spawn_scripted_mock(vec![VALID_REVIEW.to_string()]).await;
+    let secret_src =
+        "pub fn connect() -> &'static str {\n    let password = \"hunter2secret\";\n    password\n}\n";
+    let (_dir, server) = review_server(&endpoint, secret_src).await;
+
+    let job = run_review(&server).await;
+
+    assert_eq!(job["status"], "done", "review failed: {job}");
+    let review = &job["result"]["review"];
+    assert_eq!(review["trust_state"], "withheld");
+    assert!(
+        review["trust_gate"]["redacted_secrets"].as_u64().unwrap() > 0,
+        "trust_gate must record redacted_secrets > 0: {review}"
+    );
+    let serialized = serde_json::to_string(review).unwrap();
+    assert!(
+        !serialized.contains("hunter2secret"),
+        "raw secret bytes must not surface in review payload: {serialized}"
+    );
+}
+
+#[tokio::test]
 async fn partial_evidence_review_reports_degraded_trust_state() {
     // R2-F9-2: 900 lines against a tight 4_096-token context window genuinely
     // overflows the measured evidence budget and ships a partial prefix

@@ -240,13 +240,13 @@ pub fn format_cross_platform_provider_commands(endpoint: &str, model: &str) -> S
 }
 
 /// A candidate endpoint that passed a live `/v1/models` reachability probe.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScoutedEndpoint {
     /// Human-readable provider label (e.g. `"LAN vLLM/SGLang"`, `"Ollama"`, `"FunctionGemma 270M"`).
     pub provider: String,
     /// OpenAI-compatible base URL (ending in `/v1`).
     pub endpoint: String,
-    /// Verified model ID served by this endpoint.
+    /// Model ID listed by this endpoint (or verified against `/health` when `health_verified` is `true`).
     pub model: String,
     /// Live context window reported by `/v1/models` (`max_model_len`,
     /// `context_length`, or `meta.n_ctx`) or `/props` `n_ctx`; `None` when the
@@ -256,6 +256,8 @@ pub struct ScoutedEndpoint {
     pub latency_ms: u64,
     /// Optional `[models.<name>]` profile key from `selfware.toml` that matched this endpoint.
     pub profile_name: Option<String>,
+    /// `true` ONLY when `/health` + engine ownership proof actually succeeded (`Slice 9 Issue 11`).
+    pub health_verified: bool,
 }
 
 /// Result of running the FunctionGemma Endpoint Scout when an endpoint is down.
@@ -292,8 +294,13 @@ impl EndpointScoutReport {
                     .context_length
                     .map(|n| n.to_string())
                     .unwrap_or_else(|| "unknown".to_string());
+                let status_str = if chosen.health_verified {
+                    "health verified"
+                } else {
+                    "reachable (/v1/models listed; health unverified)"
+                };
                 format!(
-                    "🦊 Endpoint failover ({via}): switched from `{}` → `{}` ({} · model `{}` · ctx {} · {}ms)",
+                    "🦊 Endpoint failover ({via}): switched from `{}` → `{}` ({} · model `{}` · ctx {} · {}ms · {status_str})",
                     crate::config::redact_endpoint(&self.failed_endpoint),
                     crate::config::redact_endpoint(&chosen.endpoint),
                     chosen.provider,
@@ -563,8 +570,34 @@ fn boot_endpoint_port(endpoint: &str) -> Option<u16> {
     url::Url::parse(endpoint.trim()).ok().and_then(|u| u.port())
 }
 
+/// Return the explicit context-window target (`-16k`, `-32k`, `-64k`, `-128k`,
+/// `-256k`, or short upgrade context slug) encoded in a boot model alias, or
+/// `None` when the identifier does not carry an explicit context tag.
+pub(crate) fn explicit_boot_model_context_alias(id: &str) -> Option<usize> {
+    let lower = id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if matches!(lower.as_str(), "256k" | "long" | "lfm3-256k") || lower.ends_with("-256k") {
+        Some(crate::boot::model::LFM3_CTX_256K)
+    } else if lower == "local-lfm3-omni-looped-128k" {
+        Some(crate::boot::model::LFM3_LOOPED_CTX_128K)
+    } else if matches!(lower.as_str(), "128k" | "lfm3-128k") || lower.ends_with("-128k") {
+        Some(crate::boot::model::LFM3_CTX_128K)
+    } else if matches!(lower.as_str(), "64k" | "lfm3-64k") || lower.ends_with("-64k") {
+        Some(crate::boot::model::LFM3_CTX_64K)
+    } else if lower == "32k" || lower.ends_with("-32k") {
+        Some(crate::boot::model::BONSAI_CTX_32K)
+    } else if lower == "16k" || lower.ends_with("-16k") {
+        Some(crate::boot::model::BONSAI_CTX_16K)
+    } else {
+        None
+    }
+}
+
 /// Return `true` when two model identifiers match case-insensitively or resolve
-/// to the same canonical boot model spec (`verify_boot_server_ready` bar).
+/// to the same canonical boot model spec (`verify_boot_server_ready` bar) without
+/// conflicting explicit context-window alias tags.
 pub(crate) fn boot_model_ids_agree(a: &str, b: &str) -> bool {
     let a = a.trim();
     let b = b.trim();
@@ -573,6 +606,14 @@ pub(crate) fn boot_model_ids_agree(a: &str, b: &str) -> bool {
     }
     if a.eq_ignore_ascii_case(b) {
         return true;
+    }
+    if let (Some(ctx_a), Some(ctx_b)) = (
+        explicit_boot_model_context_alias(a),
+        explicit_boot_model_context_alias(b),
+    ) {
+        if ctx_a != ctx_b {
+            return false;
+        }
     }
     matches!(
         (
@@ -595,8 +636,31 @@ pub async fn probe_openai_endpoint(
     profile_name: Option<String>,
     timeout: Duration,
 ) -> Option<ScoutedEndpoint> {
+    probe_openai_endpoint_inner(
+        endpoint,
+        provider,
+        api_key,
+        preferred_model,
+        context_hint,
+        profile_name,
+        timeout,
+    )
+    .await
+}
+
+async fn probe_openai_endpoint_inner(
+    endpoint: &str,
+    provider: &str,
+    api_key: Option<&str>,
+    preferred_model: Option<&str>,
+    context_hint: Option<usize>,
+    profile_name: Option<String>,
+    timeout: Duration,
+) -> Option<ScoutedEndpoint> {
     let trimmed = endpoint.trim();
-    if crate::config::endpoint_has_userinfo(trimmed) {
+    if crate::config::endpoint_has_userinfo(trimmed)
+        || crate::safety::functiongemma_guardrail::check_ssrf_metadata_url(trimmed).is_some()
+    {
         return None;
     }
     let mut expected_url = url::Url::parse(trimmed).ok()?;
@@ -681,8 +745,10 @@ pub async fn probe_openai_endpoint(
                         .is_some_and(|id| boot_model_ids_agree(id, pref))
                 })
             })?
-    } else {
+    } else if models.len() == 1 {
         models.first()?
+    } else {
+        return None;
     };
 
     let model_id = chosen_entry.get("id")?.as_str()?.to_string();
@@ -700,9 +766,9 @@ pub async fn probe_openai_endpoint(
         .map(|n| n as usize);
 
     let requires_local_neural_proof = endpoint_requires_local_neural_proof(endpoint) || is_local;
+    let mut endpoint_health_verified = false;
     if requires_local_neural_proof {
         let entry_has_llama_proof = crate::boot::model::has_llama_model_entry_proof(chosen_entry);
-        let port = expected_url.port_or_known_default().unwrap_or(80);
 
         let mut health_verified = false;
         let mut health_has_llama_slots = false;
@@ -747,8 +813,7 @@ pub async fn probe_openai_endpoint(
                                             .and_then(|n| n.as_u64())
                                             .is_some();
                             }
-                            if !health_has_model
-                                && !health_verified
+                            if !health_verified
                                 && entry_has_llama_proof
                                 && !crate::boot::model::is_native_engine_health(&h_json)
                             {
@@ -767,6 +832,11 @@ pub async fn probe_openai_endpoint(
                                     if !boot_model_ids_agree(&props_id.model, &model_id) {
                                         return None;
                                     }
+                                    if let Some(hm) = health_model {
+                                        if !boot_model_ids_agree(&props_id.model, hm) {
+                                            return None;
+                                        }
+                                    }
                                     health_has_model = true;
                                     health_verified = true;
                                     if reported_ctx.is_none() {
@@ -780,13 +850,18 @@ pub async fn probe_openai_endpoint(
             }
         }
 
-        let ownership_verified = health_has_model && (entry_has_llama_proof || health_verified);
+        let ownership_verified = health_has_model && health_verified;
         if !ownership_verified {
             return None;
         }
+        endpoint_health_verified = true;
 
         if reported_ctx.is_none() && (entry_has_llama_proof || health_has_llama_slots) {
-            reported_ctx = crate::boot::model::query_llama_server_props_n_ctx(&client, port).await;
+            reported_ctx = crate::boot::model::query_llama_server_props_n_ctx_for_endpoint(
+                &client,
+                expected_url.as_str(),
+            )
+            .await;
         }
     }
 
@@ -800,6 +875,7 @@ pub async fn probe_openai_endpoint(
         context_length,
         latency_ms,
         profile_name,
+        health_verified: endpoint_health_verified,
     })
 }
 
@@ -810,13 +886,13 @@ pub fn select_endpoint_tool_declaration_json() -> serde_json::Value {
         "type": "function",
         "function": {
             "name": "select_endpoint",
-            "description": "Select the best verified live LLM endpoint from the candidate list by its zero-based index.",
+            "description": "Select the best reachable LLM endpoint from the candidate list by its zero-based index.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "candidate_index": {
                         "type": "integer",
-                        "description": "Zero-based index of the chosen verified endpoint candidate."
+                        "description": "Zero-based index of the chosen endpoint candidate."
                     },
                     "reason": {
                         "type": "string",
@@ -851,8 +927,13 @@ pub fn build_functiongemma_scout_prompt(
             .context_length
             .map(|n| n.to_string())
             .unwrap_or_else(|| "unknown".to_string());
+        let status_display = if c.health_verified {
+            "health_verified"
+        } else {
+            "reachable (/v1/models listed; health unverified)"
+        };
         listing.push_str(&format!(
-            "[{idx}] provider={} | locality={locality} | preferred_match={} | boot_assistant_fallback={} | model={} | context_length={ctx_display} | latency_ms={} | endpoint={}\n",
+            "[{idx}] provider={} | locality={locality} | status={status_display} | preferred_match={} | boot_assistant_fallback={} | model={} | context_length={ctx_display} | latency_ms={} | endpoint={}\n",
             c.provider,
             if exact_match { "yes" } else { "no" },
             if is_boot_fallback { "yes" } else { "no" },
@@ -864,10 +945,10 @@ pub fn build_functiongemma_scout_prompt(
 
     let system = "You are a model that can do function calling with the following functions";
 
-    let tail_instruction = "Select the best verified live endpoint by calling select_endpoint with its zero-based candidate_index. Ranking rules: (1) prefer boot_assistant_fallback=no over boot_assistant_fallback=yes when a non-fallback candidate is available; (2) prefer preferred_match=yes; (3) prefer local_loopback, then private_lan, over external_cloud; (4) break ties by larger context_length and lower latency_ms.";
+    let tail_instruction = "Select the best candidate endpoint by calling select_endpoint with its zero-based candidate_index. Ranking rules: (1) prefer boot_assistant_fallback=no over boot_assistant_fallback=yes when a non-fallback candidate is available; (2) prefer preferred_match=yes; (3) prefer local_loopback, then private_lan, over external_cloud; (4) break ties by larger context_length and lower latency_ms.";
     let user = format!(
         "Primary endpoint `{}` is down (preferred model `{}`).\n\
-         Verified live candidates:\n{}\n\n\
+         Scouted endpoint candidates:\n{}\n\n\
          {tail_instruction}",
         crate::config::redact_endpoint(failed_endpoint),
         preferred_model,
@@ -878,13 +959,13 @@ pub fn build_functiongemma_scout_prompt(
         "type": "function",
         "function": {
             "name": "select_endpoint",
-            "description": "Select the best verified live LLM endpoint from the candidate list by its zero-based index.",
+            "description": "Select the best reachable LLM endpoint from the candidate list by its zero-based index.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "candidate_index": {
                         "type": "integer",
-                        "description": "Zero-based index of the chosen verified endpoint candidate."
+                        "description": "Zero-based index of the chosen endpoint candidate."
                     }
                 },
                 "required": ["candidate_index"]
@@ -1230,7 +1311,9 @@ pub async fn select_candidate_with_functiongemma(
         return None;
     }
     let trimmed = gemma_base_url.trim();
-    if crate::config::endpoint_has_userinfo(trimmed) {
+    if crate::config::endpoint_has_userinfo(trimmed)
+        || crate::safety::functiongemma_guardrail::check_ssrf_metadata_url(trimmed).is_some()
+    {
         return None;
     }
     let mut expected_url = url::Url::parse(trimmed).ok()?;
@@ -1405,7 +1488,7 @@ pub async fn scout_and_select_endpoint_with_gemma_url(
                     .or_else(|| fallback_env_api_key_for_endpoint(&endpoint));
 
                 async move {
-                    probe_openai_endpoint(
+                    probe_openai_endpoint_inner(
                         &endpoint,
                         &provider,
                         candidate_key.as_deref().map(String::as_str),
@@ -1696,6 +1779,7 @@ mod tests {
                 context_length: Some(32768),
                 latency_ms: 2,
                 profile_name: None,
+                health_verified: true,
             },
             ScoutedEndpoint {
                 provider: "External Catalog".to_string(),
@@ -1704,6 +1788,7 @@ mod tests {
                 context_length: Some(1_000_000),
                 latency_ms: 80,
                 profile_name: None,
+                health_verified: false,
             },
             ScoutedEndpoint {
                 provider: "Local Ollama".to_string(),
@@ -1712,6 +1797,7 @@ mod tests {
                 context_length: Some(32768),
                 latency_ms: 8,
                 profile_name: None,
+                health_verified: true,
             },
         ];
         // Healthy local coding server outranks unprofiled external catalog & boot-assistant
@@ -2019,6 +2105,7 @@ mod tests {
             context_length: Some(65536),
             latency_ms: 5,
             profile_name: None,
+            health_verified: true,
         }];
         assert!(
             select_candidate_with_functiongemma(
@@ -2101,6 +2188,7 @@ mod tests {
             context_length: Some(65_536),
             latency_ms: 6,
             profile_name: None,
+            health_verified: true,
         };
         let lan_coding = ScoutedEndpoint {
             provider: "LAN vLLM".to_string(),
@@ -2109,6 +2197,7 @@ mod tests {
             context_length: Some(131_072),
             latency_ms: 12,
             profile_name: None,
+            health_verified: false,
         };
         let boot_assistant = ScoutedEndpoint {
             provider: "Bundled FunctionGemma 270M".to_string(),
@@ -2117,6 +2206,7 @@ mod tests {
             context_length: Some(32_768),
             latency_ms: 2,
             profile_name: None,
+            health_verified: true,
         };
         let external_cloud = ScoutedEndpoint {
             provider: "External Cloud".to_string(),
@@ -2125,6 +2215,7 @@ mod tests {
             context_length: Some(128_000),
             latency_ms: 120,
             profile_name: None,
+            health_verified: false,
         };
         let hf_router = ScoutedEndpoint {
             provider: "HuggingFace Router".to_string(),
@@ -2133,6 +2224,7 @@ mod tests {
             context_length: Some(131_072),
             latency_ms: 95,
             profile_name: None,
+            health_verified: false,
         };
 
         // 0. Scout prompt sets `"tool_choice": "required"`.
@@ -2487,6 +2579,7 @@ mod tests {
             context_length: Some(32_768),
             latency_ms: 5,
             profile_name: None,
+            health_verified: true,
         }];
         assert!(
             select_candidate_with_functiongemma(
@@ -3065,6 +3158,7 @@ mod tests {
                 context_length: Some(32_768),
                 latency_ms: 120,
                 profile_name: None,
+                health_verified: false,
             },
             ScoutedEndpoint {
                 provider: "Local Ollama".to_string(),
@@ -3073,6 +3167,7 @@ mod tests {
                 context_length: Some(32_768),
                 latency_ms: 5,
                 profile_name: None,
+                health_verified: true,
             },
         ];
         assert_eq!(
@@ -3089,6 +3184,28 @@ mod tests {
         assert!(!user_1.contains("recommended="), "{user_1}");
         assert!(!user_1.contains("Best privacy"), "{user_1}");
         assert!(!user_1.contains("set to "), "{user_1}");
+        assert!(
+            user_1.contains("reachable (/v1/models listed; health unverified)"),
+            "unverified non-local candidate must render honest reachability status: {user_1}"
+        );
+        assert!(
+            !user_1.to_ascii_lowercase().contains("verified live"),
+            "scout prompt must never label unverified reachability as verified live: {user_1}"
+        );
+        let unverified_report = EndpointScoutReport {
+            failed_endpoint: "https://dead-primary.ngrok.dev/v1".to_string(),
+            reachable: vec![candidates_winner_at_1[0].clone()],
+            selected_index: Some(0),
+            functiongemma_used: false,
+            functiongemma_rationale: None,
+        };
+        assert!(
+            unverified_report
+                .summary_line()
+                .contains("reachable (/v1/models listed; health unverified)"),
+            "summary_line must distinguish reachability from verified health: {}",
+            unverified_report.summary_line()
+        );
 
         let candidates_winner_at_2 = vec![
             ScoutedEndpoint {
@@ -3098,6 +3215,7 @@ mod tests {
                 context_length: Some(32_768),
                 latency_ms: 3,
                 profile_name: None,
+                health_verified: true,
             },
             ScoutedEndpoint {
                 provider: "External Cloud B".to_string(),
@@ -3106,6 +3224,7 @@ mod tests {
                 context_length: Some(32_768),
                 latency_ms: 40,
                 profile_name: None,
+                health_verified: false,
             },
             ScoutedEndpoint {
                 provider: "Loopback Native".to_string(),
@@ -3114,6 +3233,7 @@ mod tests {
                 context_length: Some(65_536),
                 latency_ms: 2,
                 profile_name: None,
+                health_verified: true,
             },
         ];
         assert_eq!(
@@ -3211,5 +3331,129 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_probe_openai_endpoint_blocks_ssrf_and_scout_accepts_explicit_fallback() {
+        assert!(
+            probe_openai_endpoint(
+                "http://169.254.169.254/latest/meta-data/",
+                "SSRF",
+                None,
+                None,
+                None,
+                None,
+                Duration::from_millis(250),
+            )
+            .await
+            .is_none(),
+            "probe_openai_endpoint must reject IMDS SSRF URL before sending HTTP requests"
+        );
+
+        assert!(!boot_model_ids_agree(
+            "lfm3-1.7b-gsq-64k",
+            "lfm3-1.7b-gsq-128k"
+        ));
+        assert!(!boot_model_ids_agree(
+            "lfm3-1.7b-gsq-64k",
+            "lfm3-1.7b-gsq-256k"
+        ));
+        assert!(boot_model_ids_agree(
+            "lfm3-1.7b-gsq-128k",
+            "lfm3-1.7b-gsq-128k"
+        ));
+
+        // 1. Unverified generic JSON echo (`owned_by: "selfware-mock"`, no llama slots / native engine)
+        //    on SELFWARE_FALLBACK_ENDPOINT MUST be rejected even when explicit env fallback is set.
+        let unverified_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unverified_addr = unverified_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = unverified_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("GET /health") {
+                        r#"{"status":"ok","model":"functiongemma-270m-it"}"#
+                    } else {
+                        r#"{"object":"list","data":[{"id":"functiongemma-270m-it","owned_by":"selfware-mock"}]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let unverified_ep = format!("http://{}/v1", unverified_addr);
+        let _env = crate::test_support::EnvGuard::capture(&[
+            "SELFWARE_FALLBACK_ENDPOINT",
+            "SELFWARE_LOCAL_ENDPOINT",
+            "SELFWARE_SCOUT_ENDPOINTS",
+            "SELFWARE_LOCAL_MODEL",
+            "SELFWARE_FUNCTIONGEMMA_ENDPOINT",
+        ]);
+        _env.set("SELFWARE_FALLBACK_ENDPOINT", &unverified_ep);
+        std::env::remove_var("SELFWARE_LOCAL_ENDPOINT");
+        std::env::remove_var("SELFWARE_SCOUT_ENDPOINTS");
+        std::env::remove_var("SELFWARE_LOCAL_MODEL");
+        std::env::remove_var("SELFWARE_FUNCTIONGEMMA_ENDPOINT");
+
+        let cfg = Config {
+            endpoint: "http://127.0.0.1:9/v1".to_string(),
+            model: "unreachable-primary".to_string(),
+            ..Config::default()
+        };
+        let rejected_report = scout_and_select_endpoint_with_gemma_url(&cfg, false, None).await;
+        assert!(
+            rejected_report.selected().is_none(),
+            "explicit SELFWARE_FALLBACK_ENDPOINT with owned_by: selfware-mock and no llama/native proof must be rejected"
+        );
+
+        // 2. Explicit SELFWARE_FALLBACK_ENDPOINT with real llama/native ownership proof IS accepted.
+        let verified_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let verified_addr = verified_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = verified_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("GET /health") {
+                        r#"{"status":"ok","slots_idle":1,"model":"functiongemma-270m-it"}"#
+                    } else if req.starts_with("GET /props") {
+                        r#"{"default_generation_settings":{"n_ctx":32768}}"#
+                    } else {
+                        r#"{"object":"list","data":[{"id":"functiongemma-270m-it","owned_by":"llamacpp"}]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let fallback_ep = format!("http://{}/v1", verified_addr);
+        _env.set("SELFWARE_FALLBACK_ENDPOINT", &fallback_ep);
+        let report = scout_and_select_endpoint_with_gemma_url(&cfg, false, None).await;
+        let chosen = report
+            .selected()
+            .expect("explicit SELFWARE_FALLBACK_ENDPOINT with matching /health model and llama proof must rescue");
+        assert_eq!(chosen.endpoint, fallback_ep);
+        assert_eq!(chosen.model, "functiongemma-270m-it");
+        assert_eq!(chosen.context_length, Some(32_768));
+        assert!(chosen.health_verified);
     }
 }

@@ -12,7 +12,7 @@ import tempfile
 import traceback
 import uuid
 
-from . import policy
+from . import policy, runtime_cli
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -65,19 +65,40 @@ def inventory():
             except (OSError, subprocess.SubprocessError, ValueError):
                 pass
     try:
-        version = json.loads(capture(["docker", "version", "--format", "{{json .}}"], 20))
-        info = json.loads(capture(["docker", "info", "--format", "{{json .}}"], 20))
-        # Only export the relevant inventory; docker info can include local paths/proxies.
-        docker = {"status": "measured", "client_version": version.get("Client", {}).get("Version"),
-                  "server_version": info.get("ServerVersion"),
-                  "desktop_version": version.get("Server", {}).get("Platform", {}).get("Name"),
-                  "os": info.get("OperatingSystem"), "architecture": info.get("Architecture"),
-                  "cpu_count": info.get("NCPU"), "memory_bytes": info.get("MemTotal"),
-                  "kernel": info.get("KernelVersion"), "security_options": info.get("SecurityOptions"),
-                  "other_running_containers_at_start": info.get("ContainersRunning"),
-                  "virtualization_backend": "not observed", "context": version.get("Client", {}).get("Context")}
-    except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        docker = {"status": "error", "error": f"Docker inventory unavailable ({type(exc).__name__})"}
+        rt = runtime_cli.detect_container_runtime()
+        version = json.loads(capture([rt, "version", "--format", "{{json .}}"], 20))
+        info = json.loads(capture([rt, "info", "--format", "{{json .}}"], 20))
+        if runtime_cli.is_podman(rt):
+            host_info = info.get("host", {})
+            ver_info = info.get("version", {})
+            docker = {
+                "status": "measured",
+                "runtime": rt,
+                "client_version": version.get("Client", {}).get("Version") or ver_info.get("Version"),
+                "server_version": ver_info.get("Version"),
+                "desktop_version": host_info.get("os"),
+                "os": host_info.get("distribution", {}).get("distribution") or host_info.get("os"),
+                "architecture": host_info.get("arch"),
+                "cpu_count": host_info.get("cpus"),
+                "memory_bytes": host_info.get("memTotal"),
+                "kernel": host_info.get("kernel"),
+                "security_options": host_info.get("security"),
+                "other_running_containers_at_start": info.get("store", {}).get("containerStore", {}).get("running"),
+                "virtualization_backend": "rootless" if host_info.get("security", {}).get("rootless") else "rootful",
+                "context": None,
+            }
+        else:
+            # Only export the relevant inventory; docker info can include local paths/proxies.
+            docker = {"status": "measured", "runtime": rt, "client_version": version.get("Client", {}).get("Version"),
+                      "server_version": info.get("ServerVersion"),
+                      "desktop_version": version.get("Server", {}).get("Platform", {}).get("Name"),
+                      "os": info.get("OperatingSystem"), "architecture": info.get("Architecture"),
+                      "cpu_count": info.get("NCPU"), "memory_bytes": info.get("MemTotal"),
+                      "kernel": info.get("KernelVersion"), "security_options": info.get("SecurityOptions"),
+                      "other_running_containers_at_start": info.get("ContainersRunning"),
+                      "virtualization_backend": "not observed", "context": version.get("Client", {}).get("Context")}
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
+        docker = {"status": "error", "error": f"Container inventory unavailable ({type(exc).__name__})"}
     return host, docker
 
 
@@ -183,9 +204,27 @@ def run(args):
                 return tool_runtime.run_runtime(output / "tool-runtime", build)
 
             stage("tool_runtime", execute_runtime)
-        statuses = [value.get("status") for value in report["experiments"].values()]
-        successful = {"passed", "completed", "needs_review", "not_run"}
-        report["status"] = "completed_with_findings" if any(s not in successful for s in statuses) else "completed"
+        intentionally_skipped = set()
+        if args.skip_endpoint:
+            intentionally_skipped.update({"endpoint", "proposals"})
+        elif not args.generate:
+            intentionally_skipped.add("proposals")
+        if args.skip_docker:
+            intentionally_skipped.add("docker")
+        if args.skip_policy:
+            intentionally_skipped.add("policy")
+
+        ran_experiments = {
+            name: value
+            for name, value in report["experiments"].items()
+            if name not in intentionally_skipped
+        }
+        statuses = [value.get("status") for value in ran_experiments.values()]
+        successful = {"passed", "completed"}
+        if not ran_experiments or any(s not in successful for s in statuses):
+            report["status"] = "completed_with_findings"
+        else:
+            report["status"] = "completed"
         report["harness_unchanged_during_run"] = report["harness_sha256"] == harness_sources()
         if not report["harness_unchanged_during_run"]:
             report["status"] = "completed_with_findings"

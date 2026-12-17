@@ -30,7 +30,6 @@
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
 use std::time::Instant;
 
 use anyhow::{ensure, Context, Result};
@@ -120,8 +119,9 @@ pub struct LlamaConfig {
     pub sliding_window: Option<usize>,
     /// RMSNorm epsilon (`{arch}.attention.layer_norm_rms_epsilon`, default `1e-5`).
     pub rms_eps: f32,
-    /// Training context length declared in GGUF (`{arch}.context_length`).
-    pub context_length_train: usize,
+    /// Training context length declared in GGUF (`{arch}.context_length`),
+    /// or `None` when omitted or zeroed in GGUF metadata.
+    pub context_length_train: Option<usize>,
     /// Effective active context limit enforced by this engine instance.
     pub max_context: usize,
     /// Vocabulary size inferred from `token_embd.weight`.
@@ -239,10 +239,12 @@ impl LlamaConfig {
         if requested_max_context == 0 {
             anyhow::bail!("{arch} requested_max_context must be > 0 (got 0)");
         }
-        let context_length_train = kv_usize(gguf, &format!("{arch}.context_length"))
-            .unwrap_or(4_096)
-            .max(1);
-        let max_context = requested_max_context.min(context_length_train);
+        let context_length_train =
+            kv_usize(gguf, &format!("{arch}.context_length")).filter(|&v| v > 0);
+        let max_context = match context_length_train {
+            Some(train) => requested_max_context.min(train),
+            None => requested_max_context,
+        };
 
         let embd_info = gguf
             .tensor_info("token_embd.weight")
@@ -1344,78 +1346,37 @@ fn gpu_matvec_qkv_batch(
     k_b: &mut [f32],
     v_b: &mut [f32],
 ) -> Result<()> {
-    if let Some((backend, weights)) = gpu.as_metal() {
-        if let Some(ms) = metal_scratch {
-            return ms
-                .matvec_qkv_batch(backend, weights, batch_size, normed_b, layer, q_b, k_b, v_b);
-        }
-        let x_used = &normed_b[..batch_size * layer.attn_q.in_cols];
-        backend.matvec_quant_multi_token(
-            layer.attn_q.qtype,
-            weights,
-            layer.attn_q.range.start,
-            layer.attn_q.out_rows,
-            layer.attn_q.in_cols,
-            batch_size,
-            x_used,
-            &mut q_b[..batch_size * layer.attn_q.out_rows],
-        )?;
-        backend.matvec_quant_multi_token(
-            layer.attn_k.qtype,
-            weights,
-            layer.attn_k.range.start,
-            layer.attn_k.out_rows,
-            layer.attn_k.in_cols,
-            batch_size,
-            x_used,
-            &mut k_b[..batch_size * layer.attn_k.out_rows],
-        )?;
-        backend.matvec_quant_multi_token(
-            layer.attn_v.qtype,
-            weights,
-            layer.attn_v.range.start,
-            layer.attn_v.out_rows,
-            layer.attn_v.in_cols,
-            batch_size,
-            x_used,
-            &mut v_b[..batch_size * layer.attn_v.out_rows],
-        )?;
-        return Ok(());
+    if let (Some((backend, weights)), Some(ms)) = (gpu.as_metal(), metal_scratch) {
+        return ms.matvec_qkv_batch(backend, weights, batch_size, normed_b, layer, q_b, k_b, v_b);
     }
-    let n_embd = layer.attn_q.in_cols;
-    let q_dim = layer.attn_q.out_rows;
-    let k_dim = layer.attn_k.out_rows;
-    let v_dim = layer.attn_v.out_rows;
-    for t in 0..batch_size {
-        let x_t = &normed_b[t * n_embd..(t + 1) * n_embd];
-        let mut jobs = [
-            GpuMatvecJob {
-                qtype: layer.attn_q.qtype,
-                byte_offset: layer.attn_q.range.start,
-                out_rows: q_dim,
-                in_cols: n_embd,
-                x: x_t,
-                out: &mut q_b[t * q_dim..(t + 1) * q_dim],
-            },
-            GpuMatvecJob {
-                qtype: layer.attn_k.qtype,
-                byte_offset: layer.attn_k.range.start,
-                out_rows: k_dim,
-                in_cols: n_embd,
-                x: x_t,
-                out: &mut k_b[t * k_dim..(t + 1) * k_dim],
-            },
-            GpuMatvecJob {
-                qtype: layer.attn_v.qtype,
-                byte_offset: layer.attn_v.range.start,
-                out_rows: v_dim,
-                in_cols: n_embd,
-                x: x_t,
-                out: &mut v_b[t * v_dim..(t + 1) * v_dim],
-            },
-        ];
-        gpu.matvec_quant_batch(&mut jobs)?;
-    }
+    let x_used = &normed_b[..batch_size * layer.attn_q.in_cols];
+    gpu.matvec_quant_multi_token(
+        layer.attn_q.qtype,
+        layer.attn_q.range.start,
+        layer.attn_q.out_rows,
+        layer.attn_q.in_cols,
+        batch_size,
+        x_used,
+        &mut q_b[..batch_size * layer.attn_q.out_rows],
+    )?;
+    gpu.matvec_quant_multi_token(
+        layer.attn_k.qtype,
+        layer.attn_k.range.start,
+        layer.attn_k.out_rows,
+        layer.attn_k.in_cols,
+        batch_size,
+        x_used,
+        &mut k_b[..batch_size * layer.attn_k.out_rows],
+    )?;
+    gpu.matvec_quant_multi_token(
+        layer.attn_v.qtype,
+        layer.attn_v.range.start,
+        layer.attn_v.out_rows,
+        layer.attn_v.in_cols,
+        batch_size,
+        x_used,
+        &mut v_b[..batch_size * layer.attn_v.out_rows],
+    )?;
     Ok(())
 }
 
@@ -1427,41 +1388,25 @@ fn gpu_matvec_attn_output_batch(
     attn_output: &MatrixRef,
     proj_b: &mut [f32],
 ) -> Result<()> {
-    if let Some((backend, weights)) = gpu.as_metal() {
-        if let Some(ms) = metal_scratch {
-            return ms.matvec_attn_output_batch(
-                backend,
-                weights,
-                batch_size,
-                attn_ctx_b,
-                attn_output,
-                proj_b,
-            );
-        }
-        return backend.matvec_quant_multi_token(
-            attn_output.qtype,
+    if let (Some((backend, weights)), Some(ms)) = (gpu.as_metal(), metal_scratch) {
+        return ms.matvec_attn_output_batch(
+            backend,
             weights,
-            attn_output.range.start,
-            attn_output.out_rows,
-            attn_output.in_cols,
             batch_size,
-            &attn_ctx_b[..batch_size * attn_output.in_cols],
-            &mut proj_b[..batch_size * attn_output.out_rows],
+            attn_ctx_b,
+            attn_output,
+            proj_b,
         );
     }
-    let o_in = attn_output.in_cols;
-    let n_embd = attn_output.out_rows;
-    for t in 0..batch_size {
-        gpu.matvec_quant(
-            attn_output.qtype,
-            attn_output.range.start,
-            n_embd,
-            o_in,
-            &attn_ctx_b[t * o_in..(t + 1) * o_in],
-            &mut proj_b[t * n_embd..(t + 1) * n_embd],
-        )?;
-    }
-    Ok(())
+    gpu.matvec_quant_multi_token(
+        attn_output.qtype,
+        attn_output.range.start,
+        attn_output.out_rows,
+        attn_output.in_cols,
+        batch_size,
+        &attn_ctx_b[..batch_size * attn_output.in_cols],
+        &mut proj_b[..batch_size * attn_output.out_rows],
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1477,83 +1422,41 @@ fn gpu_swiglu_ffn_batch(
 ) -> Result<()> {
     let n_embd = layer.ffn_gate.in_cols;
     let n_ff = layer.ffn_gate.out_rows;
-    if let Some((backend, weights)) = gpu.as_metal() {
-        if let Some(ms) = metal_scratch {
-            return ms
-                .fused_swiglu_ffn_batch(backend, weights, batch_size, normed_b, layer, proj_b);
-        }
-        let x_used = &normed_b[..batch_size * n_embd];
-        let ffn_elems = batch_size * n_ff;
-        backend.matvec_quant_multi_token(
-            layer.ffn_gate.qtype,
-            weights,
-            layer.ffn_gate.range.start,
-            n_ff,
-            n_embd,
-            batch_size,
-            x_used,
-            &mut gate_b[..ffn_elems],
-        )?;
-        backend.matvec_quant_multi_token(
-            layer.ffn_up.qtype,
-            weights,
-            layer.ffn_up.range.start,
-            n_ff,
-            n_embd,
-            batch_size,
-            x_used,
-            &mut up_b[..ffn_elems],
-        )?;
-        for (g, &u) in gate_b[..ffn_elems].iter_mut().zip(up_b[..ffn_elems].iter()) {
-            *g = silu(*g) * u;
-        }
-        return backend.matvec_quant_multi_token(
-            layer.ffn_down.qtype,
-            weights,
-            layer.ffn_down.range.start,
-            n_embd,
-            n_ff,
-            batch_size,
-            &gate_b[..ffn_elems],
-            &mut proj_b[..batch_size * n_embd],
-        );
+    if let (Some((backend, weights)), Some(ms)) = (gpu.as_metal(), metal_scratch) {
+        return ms.fused_swiglu_ffn_batch(backend, weights, batch_size, normed_b, layer, proj_b);
     }
-    for t in 0..batch_size {
-        let x_t = &normed_b[t * n_embd..(t + 1) * n_embd];
-        let g_t = &mut gate_b[t * n_ff..(t + 1) * n_ff];
-        let u_t = &mut up_b[t * n_ff..(t + 1) * n_ff];
-        let mut jobs = [
-            GpuMatvecJob {
-                qtype: layer.ffn_gate.qtype,
-                byte_offset: layer.ffn_gate.range.start,
-                out_rows: n_ff,
-                in_cols: n_embd,
-                x: x_t,
-                out: g_t,
-            },
-            GpuMatvecJob {
-                qtype: layer.ffn_up.qtype,
-                byte_offset: layer.ffn_up.range.start,
-                out_rows: n_ff,
-                in_cols: n_embd,
-                x: x_t,
-                out: u_t,
-            },
-        ];
-        gpu.matvec_quant_batch(&mut jobs)?;
-        for (g, &u) in g_t.iter_mut().zip(u_t.iter()) {
-            *g = silu(*g) * u;
-        }
-        gpu.matvec_quant(
-            layer.ffn_down.qtype,
-            layer.ffn_down.range.start,
-            n_embd,
-            n_ff,
-            g_t,
-            &mut proj_b[t * n_embd..(t + 1) * n_embd],
-        )?;
+    let x_used = &normed_b[..batch_size * n_embd];
+    let ffn_elems = batch_size * n_ff;
+    gpu.matvec_quant_multi_token(
+        layer.ffn_gate.qtype,
+        layer.ffn_gate.range.start,
+        n_ff,
+        n_embd,
+        batch_size,
+        x_used,
+        &mut gate_b[..ffn_elems],
+    )?;
+    gpu.matvec_quant_multi_token(
+        layer.ffn_up.qtype,
+        layer.ffn_up.range.start,
+        n_ff,
+        n_embd,
+        batch_size,
+        x_used,
+        &mut up_b[..ffn_elems],
+    )?;
+    for (g, &u) in gate_b[..ffn_elems].iter_mut().zip(up_b[..ffn_elems].iter()) {
+        *g = silu(*g) * u;
     }
-    Ok(())
+    gpu.matvec_quant_multi_token(
+        layer.ffn_down.qtype,
+        layer.ffn_down.range.start,
+        n_embd,
+        n_ff,
+        batch_size,
+        &gate_b[..ffn_elems],
+        &mut proj_b[..batch_size * n_embd],
+    )
 }
 
 fn resolve_gpu_min_batch_ops() -> usize {
@@ -1757,19 +1660,19 @@ impl NativeLlamaEngine {
             anyhow::bail!("llama requested max_context must be > 0 (got 0)");
         }
         let mut config = LlamaConfig::from_gguf(&gguf, max_context)?;
-        if max_context > config.context_length_train {
-            if context_explicit {
-                anyhow::bail!(
-                    "Explicitly configured context_length ({max_context}) exceeds model GGUF training context ({}) — pass `--ctx-size <= {}` or remove the explicit override",
-                    config.context_length_train,
-                    config.context_length_train,
+        if let Some(train) = config.context_length_train {
+            if max_context > train {
+                if context_explicit {
+                    anyhow::bail!(
+                        "Explicitly configured context_length ({max_context}) exceeds model GGUF training context ({train}) — pass `--ctx-size <= {train}` or remove the explicit override",
+                    );
+                }
+                tracing::warn!(
+                    requested_context = max_context,
+                    effective_context = train,
+                    "Clamping unpinned context window to model GGUF training context"
                 );
             }
-            tracing::warn!(
-                requested_context = max_context,
-                effective_context = config.context_length_train,
-                "Clamping unpinned context window to model GGUF training context"
-            );
         }
         let tokenizer = gguf.load_tokenizer()?;
         let stop_token_ids = collect_stop_token_ids(&tokenizer);
@@ -2996,11 +2899,12 @@ impl NativeLlamaEngine {
         Ok(())
     }
 
-    fn prefill_tokens(
+    fn prefill_tokens_cancellable(
         &mut self,
         token_ids: &[u32],
         start_pos: usize,
         compute_last_logits: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
         if token_ids.is_empty() {
             return Ok(());
@@ -3018,6 +2922,12 @@ impl NativeLlamaEngine {
 
         let mut offset = 0usize;
         while offset < token_ids.len() {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(super::native_server::NativeInferenceError::Cancelled(
+                    "request cancelled during prompt prefill".to_string(),
+                )
+                .into());
+            }
             let chunk_len = (token_ids.len() - offset).min(max_batch);
             let chunk = &token_ids[offset..offset + chunk_len];
             let chunk_pos = start_pos + offset;
@@ -3076,8 +2986,24 @@ impl NativeLlamaEngine {
         &mut self,
         prompt: &str,
         opts: &NativeGenOptions,
+        on_token: F,
+        reuse_prefix: bool,
+    ) -> Result<(NativeGenResult, &'static str, usize)>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.generate_streaming_inner_cancellable(prompt, opts, on_token, reuse_prefix, None, None)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn generate_streaming_inner_cancellable<F>(
+        &mut self,
+        prompt: &str,
+        opts: &NativeGenOptions,
         mut on_token: F,
         reuse_prefix: bool,
+        mut logit_mask: Option<&mut dyn FnMut(&mut [f32], Option<u32>)>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(NativeGenResult, &'static str, usize)>
     where
         F: FnMut(&str) -> bool,
@@ -3156,7 +3082,9 @@ impl NativeLlamaEngine {
 
         let prefill_tokens_run = prompt_tokens - reuse_len;
         let prefill_start = Instant::now();
-        if let Err(err) = self.prefill_tokens(&prompt_ids[reuse_len..], reuse_len, true) {
+        if let Err(err) =
+            self.prefill_tokens_cancellable(&prompt_ids[reuse_len..], reuse_len, true, cancel)
+        {
             self.reset_kv();
             return Err(err);
         }
@@ -3205,6 +3133,9 @@ impl NativeLlamaEngine {
             ));
         }
 
+        if let Some(mask) = logit_mask.as_deref_mut() {
+            mask(&mut self.scratch.logits, None);
+        }
         let mut next_tok = sample_logits_with_scratch(
             &self.scratch.logits,
             opts.temperature,
@@ -3247,6 +3178,9 @@ impl NativeLlamaEngine {
             self.cached_prompt_tokens.push(next_tok);
             decode_steps += 1;
             pos += 1;
+            if let Some(mask) = logit_mask.as_deref_mut() {
+                mask(&mut self.scratch.logits, Some(next_tok));
+            }
             next_tok = sample_logits_with_scratch(
                 &self.scratch.logits,
                 opts.temperature,
@@ -3321,6 +3255,12 @@ impl NativeCausalModel for NativeLlamaEngine {
 
     fn max_context(&self) -> usize {
         self.max_context()
+    }
+
+    fn measured_max_context(&self) -> Option<usize> {
+        self.config
+            .context_length_train
+            .map(|_| self.config.max_context)
     }
 
     fn kv_stats(&self) -> KvCacheStats {
@@ -3415,6 +3355,87 @@ impl NativeCausalModel for NativeLlamaEngine {
     fn reset_kv(&mut self) {
         self.reset_kv();
     }
+
+    fn supports_native_prefill_cancellation(&self) -> bool {
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_streaming_cancellable(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        reuse_prefix: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+        grammar_mask: Option<&mut super::native_server::FunctionGemmaCallGrammarMask>,
+        on_piece: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(NativeStreamResult, usize)> {
+        let opts = NativeGenOptions {
+            max_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            include_special_tokens: false,
+            stop_token_ids: Vec::new(),
+        };
+        let mut wrapped_on_piece = |piece: &str| {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return false;
+            }
+            on_piece(piece)
+        };
+        let outcome = if let Some(mask) = grammar_mask {
+            let res = {
+                let mut mask_fn = |logits: &mut [f32], prev: Option<u32>| {
+                    mask.apply_logits(logits, prev);
+                };
+                self.generate_streaming_inner_cancellable(
+                    prompt,
+                    &opts,
+                    &mut wrapped_on_piece,
+                    reuse_prefix,
+                    Some(&mut mask_fn),
+                    Some(cancel),
+                )
+            };
+            if let Some(mask_err) = mask.mask_error() {
+                return Err(
+                    super::native_server::NativeInferenceError::GrammarMaskFailed(mask_err.clone())
+                        .into(),
+                );
+            }
+            res
+        } else {
+            self.generate_streaming_inner_cancellable(
+                prompt,
+                &opts,
+                &mut wrapped_on_piece,
+                reuse_prefix,
+                None,
+                Some(cancel),
+            )
+        };
+        let (res, finish_reason, reused) = outcome?;
+        Ok((
+            NativeStreamResult {
+                text: res.text,
+                token_ids: res.token_ids,
+                prompt_tokens: res.prompt_tokens,
+                prefill_ms: res.prefill_ms,
+                decode_ms: res.decode_ms,
+                prompt_tps: res.prompt_tps,
+                decode_tps: res.decode_tps,
+                finish_reason: finish_reason.to_string(),
+                kv_stats: res.kv_stats,
+            },
+            reused,
+        ))
+    }
 }
 
 // ============================================================================
@@ -3452,19 +3473,7 @@ fn resolve_native_thread_count(cfg: &LlamaConfig) -> usize {
     if cfg.vocab_size < 1024 && cfg.n_embd < 128 {
         return 1;
     }
-    #[cfg(target_os = "android")]
-    {
-        super::k_quants::detect_mobile_pcore_threads(
-            super::hardware_probe::MobileThermalLevel::Nominal,
-        )
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            .clamp(1, 12)
-    }
+    super::k_quants::detect_physical_pcore_threads().clamp(1, 12)
 }
 
 #[inline]
@@ -3748,6 +3757,13 @@ mod tests {
     }
 
     fn build_micro_gguf_bytes(spec: &MicroSpec<'_>) -> Vec<u8> {
+        build_micro_gguf_bytes_with_ctx(spec, Some(64))
+    }
+
+    fn build_micro_gguf_bytes_with_ctx(
+        spec: &MicroSpec<'_>,
+        context_length: Option<u32>,
+    ) -> Vec<u8> {
         const ALIGN: usize = 32;
         let head_dim = spec.key_length.unwrap_or(spec.n_embd / spec.n_head);
         let vocab_size = 32usize;
@@ -3788,8 +3804,10 @@ mod tests {
             spec.n_layers as u32,
         );
         kv_count += 1;
-        push_kv_u32(&mut kv_buf, &format!("{arch}.context_length"), 64);
-        kv_count += 1;
+        if let Some(ctx) = context_length {
+            push_kv_u32(&mut kv_buf, &format!("{arch}.context_length"), ctx);
+            kv_count += 1;
+        }
         push_kv_u32(
             &mut kv_buf,
             &format!("{arch}.embedding_length"),
@@ -4907,5 +4925,92 @@ mod tests {
                 "NativeLlamaEngine::from_gguf_with_kv must reject max_context == 0 (kv={kv:?})"
             );
         }
+    }
+
+    #[test]
+    fn llama_missing_or_zero_context_length_stays_unmeasured() {
+        let spec = llama_spec();
+        for ctx in [None, Some(0)] {
+            let bytes = build_micro_gguf_bytes_with_ctx(&spec, ctx);
+            let gguf = GgufModelFile::from_bytes(bytes).unwrap();
+            let cfg = LlamaConfig::from_gguf(&gguf, 32).expect("parse LlamaConfig");
+            assert_eq!(cfg.context_length_train, None);
+            assert_eq!(cfg.max_context, 32);
+
+            let engine =
+                NativeLlamaEngine::from_gguf_with_kv_opts(gguf, 32, Some(KvPrecision::Q8_0), true)
+                    .expect("explicit ctx allowed when GGUF context_length unmeasured");
+            assert_eq!(engine.config().context_length_train, None);
+            assert_eq!(engine.max_context(), 32);
+            assert_eq!(NativeCausalModel::measured_max_context(&engine), None);
+        }
+
+        let measured_gguf =
+            GgufModelFile::from_bytes(build_micro_gguf_bytes_with_ctx(&spec, Some(64))).unwrap();
+        let measured_engine =
+            NativeLlamaEngine::from_gguf_with_kv(measured_gguf, 32, Some(KvPrecision::Q8_0))
+                .expect("load measured micro llama");
+        assert_eq!(measured_engine.config().context_length_train, Some(64));
+        assert_eq!(
+            NativeCausalModel::measured_max_context(&measured_engine),
+            Some(32)
+        );
+    }
+
+    #[test]
+    fn llama_supports_native_prefill_cancellation_and_resets_kv_on_mid_prefill_cancel() {
+        let spec = llama_spec();
+        let gguf =
+            GgufModelFile::from_bytes(build_micro_gguf_bytes_with_ctx(&spec, Some(128))).unwrap();
+        let mut engine = NativeLlamaEngine::from_gguf_with_kv(gguf, 128, Some(KvPrecision::Q8_0))
+            .expect("load micro llama");
+
+        assert!(NativeCausalModel::supports_native_prefill_cancellation(
+            &engine
+        ));
+
+        let mut noop = |_s: &str| true;
+        let _ = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "hello world",
+            1,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut noop,
+        )
+        .expect("seed prefix cache");
+        assert!(engine.cached_prefix_len() > 0);
+
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let long_prompt = "hello world ".repeat(4);
+        let err = NativeCausalModel::generate_streaming_cancellable(
+            &mut engine,
+            &long_prompt,
+            4,
+            0.0,
+            1,
+            1.0,
+            42,
+            true,
+            &cancel,
+            None,
+            &mut noop,
+        )
+        .expect_err("cancelled prefill must abort");
+        assert!(
+            matches!(
+                err.downcast_ref::<super::super::native_server::NativeInferenceError>(),
+                Some(super::super::native_server::NativeInferenceError::Cancelled(msg))
+                    if msg == "request cancelled during prompt prefill"
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            engine.cached_prefix_len(),
+            0,
+            "prefill cancellation must reset KV cache cleanly"
+        );
     }
 }

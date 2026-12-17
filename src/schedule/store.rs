@@ -189,9 +189,22 @@ fn is_macos_root_system_alias(dir: &Path) -> bool {
         return false;
     }
     let comps: Vec<_> = dir.components().collect();
-    comps.len() == 2
-        && matches!(comps[0], Component::RootDir)
-        && matches!(comps[1], Component::Normal(s) if matches!(s.to_str(), Some("var" | "tmp" | "etc")))
+    if comps.len() != 2 || !matches!(comps[0], Component::RootDir) {
+        return false;
+    }
+    let expected_suffix = match comps[1] {
+        Component::Normal(s) => match s.to_str() {
+            Some("var") => "private/var",
+            Some("tmp") => "private/tmp",
+            Some("etc") => "private/etc",
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let Ok(target) = std::fs::read_link(dir) else {
+        return false;
+    };
+    target == Path::new(expected_suffix) || target == Path::new("/").join(expected_suffix)
 }
 
 /// Validate that all existing ancestor directories and the store file itself are

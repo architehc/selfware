@@ -2670,10 +2670,13 @@ async fn dangling_os_symlinks_cycles_cwd_relative_and_clean_all_enforced() {
         tmp.path(),
         InstalledLocalRuntimes::default(),
     );
+    let trust_store = tmp.path().join("trusted_repos");
+    crate::config::trust::add_trusted_config_to(&trust_store, &cfg_path).unwrap();
     let adb = DummyAdb;
     let mut ctx = BootToolExecutionContext::offline(&mut env, &adb);
     ctx.cwd = Some(work.clone());
     ctx.config_path = Some(cfg_path.clone());
+    ctx.trust_store_path = Some(trust_store.clone());
     ctx.trusted_digest_match = Some(true);
 
     // 1. All dangling & looping symlinks (relative to ctx.cwd, absolute, and subpath) MUST fail closed
@@ -2805,6 +2808,7 @@ async fn dangling_os_symlinks_cycles_cwd_relative_and_clean_all_enforced() {
         ),
     )
     .unwrap();
+    crate::config::trust::add_trusted_config_to(&trust_store, &cfg_path).unwrap();
     let diag_bare = execute_boot_tool_call_async(
         "diagnose_folder_access",
         &serde_json::json!({"target_path": safe_real.to_string_lossy()}),
@@ -2935,10 +2939,13 @@ async fn tilde_os_symlinks_and_var_firmlink_hop_counting() {
         tmp.path(),
         InstalledLocalRuntimes::default(),
     );
+    let trust_store = tmp.path().join("trusted_repos");
+    crate::config::trust::add_trusted_config_to(&trust_store, &cfg_path).unwrap();
     let adb = DummyAdb;
     let mut ctx = BootToolExecutionContext::offline(&mut env, &adb);
     ctx.cwd = Some(work.clone());
     ctx.config_path = Some(cfg_path.clone());
+    ctx.trust_store_path = Some(trust_store.clone());
     ctx.trusted_digest_match = Some(true);
     ctx.symlink_targets.insert(
         "/tmp/proj/sym_to_tilde".to_string(),

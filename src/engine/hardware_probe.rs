@@ -147,6 +147,111 @@ pub struct HardwareProfile {
     /// True when loaded via `SELFWARE_SIMULATE_HARDWARE_JSON` or [`Self::from_json_str`].
     #[serde(default)]
     pub simulated: bool,
+    /// In-process OS-probe witness bit set `true` ONLY by [`probe_hardware`] when
+    /// live host OS telemetry ran in this process (`false` on deserialization and
+    /// synthetic struct literals).
+    #[serde(skip)]
+    pub probed_in_process: bool,
+}
+
+/// Parse a `--simulate-hardware-json` / `SELFWARE_SIMULATE_HARDWARE_JSON` value
+/// (either inline JSON `{...}` or `@path.json`), enforcing private-discovery,
+/// symlink, regular-file, and denied-path checks (`Finding 3`).
+pub fn read_simulated_hardware_json_arg(raw: &str) -> Result<HardwareProfile> {
+    use std::io::Read;
+
+    let trimmed = raw.trim();
+    let Some(path_raw) = trimmed.strip_prefix('@') else {
+        return HardwareProfile::from_json_str(trimmed);
+    };
+
+    let p_str = path_raw.trim();
+    if p_str.is_empty() {
+        anyhow::bail!("Refused empty `@path` in simulated hardware JSON");
+    }
+    if p_str.chars().any(|c| c.is_control() || c == '\0') {
+        anyhow::bail!("Refused `@path` with control or NUL characters");
+    }
+    let candidate_path = Path::new(p_str);
+    if candidate_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        anyhow::bail!("Refused `@path` containing parent-directory traversal (`..`)");
+    }
+    if let Some(reason) =
+        crate::safety::functiongemma_guardrail::is_disallowed_allowlist_target(p_str)
+    {
+        anyhow::bail!("Refused protected `@path` `{p_str}`: {reason}");
+    }
+    if crate::safety::functiongemma_guardrail::overlaps_default_denied_path(p_str) {
+        anyhow::bail!("Refused denied `@path` `{p_str}`");
+    }
+    if crate::safety::source_context::path_contains_private_discovery_state(candidate_path) {
+        anyhow::bail!("Refused private-discovery `@path` `{p_str}`");
+    }
+
+    let anchored = if candidate_path.is_absolute() {
+        candidate_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("resolving working directory for relative `@path`")?
+            .join(candidate_path)
+    };
+    let (resolved_str, saw_user_symlink) =
+        crate::boot::chat::resolve_os_path_with_symlinks(&anchored).map_err(|e| {
+            anyhow::anyhow!("Failed resolving simulated hardware `@path` `{p_str}`: {e:?}")
+        })?;
+    if saw_user_symlink {
+        anyhow::bail!("Refused symlinked simulated hardware `@path` `{p_str}`");
+    }
+    let resolved_path = Path::new(&resolved_str);
+    if let Some(reason) =
+        crate::safety::functiongemma_guardrail::is_disallowed_allowlist_target(&resolved_str)
+    {
+        anyhow::bail!("Refused protected resolved `@path` `{resolved_str}`: {reason}");
+    }
+    if crate::safety::functiongemma_guardrail::overlaps_default_denied_path(&resolved_str) {
+        anyhow::bail!("Refused denied resolved `@path` `{resolved_str}`");
+    }
+    if crate::safety::source_context::path_contains_private_discovery_state(resolved_path) {
+        anyhow::bail!("Refused private-discovery resolved `@path` `{resolved_str}`");
+    }
+
+    let working_dir = if candidate_path.is_absolute() {
+        resolved_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| std::path::PathBuf::from("/"))
+    } else {
+        std::env::current_dir().context("resolving working directory for `@path` validation")?
+    };
+    let safety_cfg = crate::config::safety::SafetyConfig::default();
+    let validator = crate::safety::PathValidator::new(&safety_cfg, working_dir);
+    let validated = validator.open_regular_file(&resolved_str)?;
+    if crate::safety::source_context::path_contains_private_discovery_state(&validated.real_path) {
+        anyhow::bail!(
+            "Refused private-discovery file `{}`",
+            validated.real_path.display()
+        );
+    }
+
+    const MAX_SIM_HW_JSON_BYTES: usize = 1024 * 1024;
+    let mut buf = Vec::new();
+    validated
+        .file
+        .take((MAX_SIM_HW_JSON_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("reading simulated hardware JSON file `{p_str}`"))?;
+    if buf.len() > MAX_SIM_HW_JSON_BYTES {
+        anyhow::bail!(
+            "Simulated hardware JSON file `{p_str}` exceeds 1 MiB limit ({} bytes)",
+            MAX_SIM_HW_JSON_BYTES
+        );
+    }
+    let content = String::from_utf8(buf)
+        .with_context(|| format!("simulated hardware JSON file `{p_str}` is not valid UTF-8"))?;
+    HardwareProfile::from_json_str(&content)
 }
 
 impl HardwareProfile {
@@ -156,19 +261,13 @@ impl HardwareProfile {
         let mut profile: Self =
             serde_json::from_str(raw).context("parsing simulated HardwareProfile JSON")?;
         profile.simulated = true;
+        profile.probed_in_process = false;
         Ok(profile)
     }
 
     /// Parse `SELFWARE_SIMULATE_HARDWARE_JSON` (either inline JSON `{...}` or `@path.json`).
     pub fn from_simulated_env_value(val: &str) -> Result<Self> {
-        let trimmed = val.trim();
-        if let Some(path_str) = trimmed.strip_prefix('@') {
-            let content = std::fs::read_to_string(path_str.trim())
-                .with_context(|| format!("reading simulated hardware JSON file `{path_str}`"))?;
-            Self::from_json_str(&content)
-        } else {
-            Self::from_json_str(trimmed)
-        }
+        read_simulated_hardware_json_arg(val)
     }
 
     /// Highest-capacity detected GPU device, if any.
@@ -256,10 +355,11 @@ impl HardwareProfile {
     }
 
     /// Effective accelerator memory budget in MiB:
-    /// - Unified memory on Apple Silicon: `iogpu.wired_limit_mb` (if positive) or
-    ///   `ram_total_mb * 3 / 4`, capped by `ram_available_mb` (and `vram_free_mb` when measured).
-    /// - Unified memory on Linux/Windows APUs (e.g. Strix Halo): usable unified pool
-    ///   capped by `ram_available_mb`.
+    /// - Unified memory: `metal_working_set_mb` (when positive) or measured
+    ///   `vram_free_mb` (`vram_free_measured == true`), capped by measured
+    ///   `ram_available_mb` (and `vram_free_mb` when measured). Returns `0` when
+    ///   neither `vram_free_measured` nor a positive `metal_working_set_mb` +
+    ///   measured host RAM exists (never estimates `vram_total_mb * 3 / 4`).
     /// - Discrete GPU with `vram_total_mb > 0` and an active GPU backend:
     ///   usable/free discrete VRAM (`usable_discrete_vram_mb()`).
     /// - CPU-only or `0`-FB / `< 2 GiB` non-GPU-accelerated nodes: `ram_available_mb`.
@@ -273,13 +373,21 @@ impl HardwareProfile {
         };
 
         if gpu.unified_memory {
-            let working_set_cap = if gpu.vendor == GpuVendor::Apple {
-                self.metal_working_set_mb
-                    .filter(|&m| m > 0)
-                    .map(|m| m.min(gpu.vram_total_mb.max(self.ram_total_mb)))
-                    .unwrap_or_else(|| gpu.vram_total_mb.saturating_mul(3) / 4)
+            let total_cap = gpu.vram_total_mb.max(self.ram_total_mb);
+            let working_set_cap = if let Some(ws) = self.metal_working_set_mb.filter(|&m| m > 0) {
+                if total_cap > 0 {
+                    ws.min(total_cap)
+                } else {
+                    ws
+                }
+            } else if gpu.vram_free_measured {
+                if total_cap > 0 {
+                    gpu.vram_free_mb.min(total_cap)
+                } else {
+                    gpu.vram_free_mb
+                }
             } else {
-                gpu.vram_total_mb.max(self.ram_total_mb)
+                return 0;
             };
             let avail_cap = if gpu.vram_free_measured && self.ram_available_measured {
                 self.ram_available_mb.min(gpu.vram_free_mb)
@@ -320,9 +428,6 @@ impl HardwareProfile {
     /// Avoids selecting `AmdRocmHip` (or tiny iGPU Vulkan) when `vram_total_mb < 2_048`
     /// (e.g. 512 MiB Ryzen desktop iGPU carveouts `gfx1036` or 0-FB KFD nodes).
     pub fn preferred_backend(&self) -> AcceleratorBackend {
-        if self.os == "ios" && self.arch == "aarch64" {
-            return AcceleratorBackend::AppleMetal;
-        }
         if let Some(gpu) = self.primary_gpu() {
             match gpu.vendor {
                 GpuVendor::Apple
@@ -337,13 +442,15 @@ impl HardwareProfile {
                     let viable_vram = gpu.vram_total_mb >= 2_048
                         || (gpu.unified_memory && self.ram_total_mb >= 4_096);
                     if viable_vram {
-                        if gpu.arch_tag.is_some() && self.os == "linux" {
+                        if gpu.arch_tag.is_some() && (self.os == "linux" || self.os == "windows") {
                             return AcceleratorBackend::AmdRocmHip;
                         }
                         if self.vulkan_available {
                             return AcceleratorBackend::Vulkan;
                         }
-                        return AcceleratorBackend::AmdRocmHip;
+                        if self.os == "linux" {
+                            return AcceleratorBackend::AmdRocmHip;
+                        }
                     }
                 }
                 GpuVendor::Intel | GpuVendor::Other
@@ -422,9 +529,6 @@ impl HardwareProfile {
         // Tier 1 (FunctionGemma 270M) & Tier 2 (LFM3 1.7B): run cleanly on GPU, unified, or CPU.
         if gpu_offload_fits {
             return has_unified_gpu || self.ram_available_mb >= 520;
-        }
-        if has_unified_gpu {
-            return false;
         }
         self.ram_available_mb >= req_mb
     }
@@ -580,13 +684,18 @@ impl HardwareProfile {
         } else {
             ""
         };
+        let accel_mb = self.effective_accelerator_memory_mb();
         let gpu_desc = match self.primary_gpu() {
-            Some(g) if g.unified_memory => format!(
+            Some(g) if g.unified_memory && g.vram_free_measured && accel_mb > 0 => format!(
                 "{} ({} MiB unified, {} MiB usable)",
-                g.name,
-                g.vram_total_mb,
-                self.effective_accelerator_memory_mb()
+                g.name, g.vram_total_mb, accel_mb
             ),
+            Some(g) if g.unified_memory => {
+                format!(
+                    "{} ({} MiB unified, working set unmeasured)",
+                    g.name, g.vram_total_mb
+                )
+            }
             Some(g) if g.vram_free_measured => format!(
                 "{} ({} / {} MiB free VRAM)",
                 g.name, g.vram_free_mb, g.vram_total_mb
@@ -732,8 +841,13 @@ pub fn probe_hardware() -> HardwareProfile {
         ram_available_measured,
     );
     probe_windows_cim_fallback(&mut gpus);
+    enrich_windows_amd_hip_gpus(&mut gpus);
 
-    let vulkan_available = detect_vulkan_icd();
+    let vulkan_probe = super::gpu_vulkan::VulkanComputeBackend::probe();
+    #[cfg(windows)]
+    enrich_gpus_from_vulkan_probe(&mut gpus, &vulkan_probe);
+
+    let vulkan_available = has_hardware_vulkan_probe(&vulkan_probe);
     let metal_tensor_disable_quirk = detect_m5_metal_tensor_quirk(&cpu_brand);
 
     HardwareProfile {
@@ -752,6 +866,7 @@ pub fn probe_hardware() -> HardwareProfile {
         metal_working_set_mb,
         disk_available_mb: None,
         simulated: false,
+        probed_in_process: true,
     }
 }
 
@@ -1472,10 +1587,36 @@ fn probe_linux_drm_sysfs_fallback(gpus: &mut Vec<GpuDevice>) {
     }
 }
 
-/// Parse `Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM | ConvertTo-Json`
-/// JSON output into [`GpuDevice`] entries.
+/// Decode optional 64-bit `HardwareInformation.qwMemorySize` from CIM/PowerShell JSON.
+/// Handles both numeric `REG_QWORD` (`u64`) and 8-byte little-endian `REG_BINARY` arrays.
+fn decode_windows_qw_memory_size(item: &serde_json::Value) -> Option<u64> {
+    let raw = item
+        .get("QwMemorySize")
+        .or_else(|| item.get("HardwareInformation.qwMemorySize"))?;
+    if let Some(bytes) = raw.as_u64() {
+        return (bytes > 0).then_some(bytes);
+    }
+    if let Some(arr) = raw.as_array() {
+        if !arr.is_empty() && arr.len() <= 8 {
+            let mut buf = [0u8; 8];
+            for (idx, val) in arr.iter().enumerate() {
+                let b = val.as_u64()?;
+                let byte = u8::try_from(b).ok()?;
+                buf[idx] = byte;
+            }
+            let bytes = u64::from_le_bytes(buf);
+            return (bytes > 0).then_some(bytes);
+        }
+    }
+    None
+}
+
+/// Parse `Get-CimInstance Win32_VideoController` (+ optional 64-bit registry
+/// `HardwareInformation.qwMemorySize` as `QwMemorySize`) JSON output into [`GpuDevice`] entries.
 ///
-/// Controllers whose `AdapterRAM` is missing, `null`, or `0` (`vram_total_mb == 0`)
+/// Prefers 64-bit `QwMemorySize` over the 4 GiB-capped 32-bit `AdapterRAM` field, while
+/// remaining fully backwards-compatible with legacy `AdapterRAM`-only JSON payloads.
+/// Controllers whose measured VRAM is missing, `null`, or `0` (`vram_total_mb == 0`)
 /// are retained as unmeasured (`vram_total_mb: 0`, `vram_free_mb: 0`,
 /// `vram_free_measured: false`, `unified_memory: false`) so an unmeasured discrete
 /// GPU never disappears into an empty list (`AGENTS.md` Rule 3 & Rule 4).
@@ -1501,7 +1642,8 @@ pub(crate) fn parse_windows_video_controllers_json(raw_json: &[u8]) -> Vec<GpuDe
         {
             continue;
         }
-        let vram_bytes = item.get("AdapterRAM").and_then(|v| v.as_u64()).unwrap_or(0);
+        let adapter_ram_bytes = item.get("AdapterRAM").and_then(|v| v.as_u64()).unwrap_or(0);
+        let vram_bytes = decode_windows_qw_memory_size(item).unwrap_or(adapter_ram_bytes);
         let vram_total_mb = vram_bytes / (1024 * 1024);
         gpus.push(GpuDevice {
             vendor: classify_gpu_vendor(name),
@@ -1519,6 +1661,8 @@ pub(crate) fn parse_windows_video_controllers_json(raw_json: &[u8]) -> Vec<GpuDe
 /// Sanitized Windows CIM fallback for AMD/Intel GPUs when NVML found nothing.
 /// Uses absolute `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`,
 /// `sanitized_env()`, and a safe system working directory (`AGENTS.md` Rule 5).
+/// Joins 64-bit `HardwareInformation.qwMemorySize` from the Display adapter registry
+/// class so >4 GiB AMD/Intel cards do not get truncated by `Win32_VideoController.AdapterRAM`.
 fn probe_windows_cim_fallback(gpus: &mut Vec<GpuDevice>) {
     #[cfg(windows)]
     {
@@ -1542,15 +1686,18 @@ fn probe_windows_cim_fallback(gpus: &mut Vec<GpuDevice>) {
         if !ps_exe.is_file() {
             return;
         }
+        let ps_script = concat!(
+            "$reg = @(Get-ItemProperty 'HKLM:\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' -ErrorAction SilentlyContinue); ",
+            "Get-CimInstance Win32_VideoController | ForEach-Object { ",
+            "$n = $_.Name; ",
+            "$qw = ($reg | Where-Object { $_.DriverDesc -eq $n -and $_.'HardwareInformation.qwMemorySize' } | Select-Object -First 1 -ExpandProperty 'HardwareInformation.qwMemorySize'); ",
+            "[PSCustomObject]@{ Name = $n; AdapterRAM = $_.AdapterRAM; QwMemorySize = $qw } ",
+            "} | ConvertTo-Json -Compress"
+        );
         let Ok(out) = Command::new(&ps_exe)
             .sanitized_env()
             .current_dir(sys_root)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM | ConvertTo-Json -Compress",
-            ])
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
             .output()
         else {
             return;
@@ -1566,6 +1713,113 @@ fn probe_windows_cim_fallback(gpus: &mut Vec<GpuDevice>) {
     }
 }
 
+/// On Windows, check whether `amdhip64*.dll` + HIPRTC/compiler can execute kernels on
+/// an AMD GPU, and populate `arch_tag` + measured HIP VRAM onto the discovered GPUs.
+fn enrich_windows_amd_hip_gpus(gpus: &mut Vec<GpuDevice>) {
+    #[cfg(windows)]
+    {
+        if let super::gpu_amd_mlir::AmdMlirProbeStatus::Available { devices, .. } =
+            super::gpu_amd_mlir::AmdMlirComputeBackend::probe()
+        {
+            for dev in devices {
+                let total_mb = dev.total_mem_bytes / (1024 * 1024);
+                let free_mb = dev.free_mem_bytes / (1024 * 1024);
+                let target = gpus
+                    .iter_mut()
+                    .find(|g| {
+                        g.vendor == GpuVendor::Amd && g.name.eq_ignore_ascii_case(dev.name.trim())
+                    })
+                    .or_else(|| {
+                        gpus.iter_mut()
+                            .find(|g| g.vendor == GpuVendor::Amd && g.arch_tag.is_none())
+                    });
+                if let Some(existing) = target {
+                    existing.arch_tag = Some(dev.gcn_arch_name);
+                    if total_mb > existing.vram_total_mb {
+                        existing.vram_total_mb = total_mb;
+                    }
+                    if dev.free_mem_measured {
+                        existing.vram_free_mb = free_mb;
+                        existing.vram_free_measured = true;
+                    }
+                } else {
+                    gpus.push(GpuDevice {
+                        vendor: GpuVendor::Amd,
+                        name: dev.name,
+                        vram_total_mb: total_mb,
+                        vram_free_mb: free_mb,
+                        vram_free_measured: dev.free_mem_measured,
+                        unified_memory: false,
+                        arch_tag: Some(dev.gcn_arch_name),
+                    });
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = gpus;
+    }
+}
+
+/// Upgrade 4 GiB-capped (or unmeasured) Windows CIM VRAM reports using real hardware
+/// Vulkan `device_local_memory_bytes` when available.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn enrich_gpus_from_vulkan_probe(
+    gpus: &mut Vec<GpuDevice>,
+    status: &super::gpu_vulkan::VulkanProbeStatus,
+) {
+    let super::gpu_vulkan::VulkanProbeStatus::Available(devs) = status else {
+        return;
+    };
+    for vk_dev in devs {
+        if !vk_dev.supports_selfware_compute(false) {
+            continue;
+        }
+        let vk_vram_mb = vk_dev.device_local_memory_bytes / (1024 * 1024);
+        if vk_vram_mb == 0 {
+            continue;
+        }
+        let vk_vendor = match vk_dev.vendor_id {
+            0x10DE => GpuVendor::Nvidia,
+            0x1002 => GpuVendor::Amd,
+            0x8086 => GpuVendor::Intel,
+            0x106B => GpuVendor::Apple,
+            _ => classify_gpu_vendor(&vk_dev.name),
+        };
+        let vk_lower = vk_dev.name.to_ascii_lowercase();
+        let matched_idx = gpus
+            .iter()
+            .position(|g| g.name.eq_ignore_ascii_case(vk_dev.name.trim()))
+            .or_else(|| {
+                gpus.iter().position(|g| {
+                    g.vendor == vk_vendor
+                        && (g.name.to_ascii_lowercase().contains(&vk_lower)
+                            || vk_lower.contains(&g.name.to_ascii_lowercase()))
+                })
+            })
+            .or_else(|| gpus.iter().position(|g| g.vendor == vk_vendor));
+
+        if let Some(existing) = matched_idx.and_then(|idx| gpus.get_mut(idx)) {
+            if existing.vram_total_mb == 0
+                || (existing.vram_total_mb <= 4_096 && vk_vram_mb > existing.vram_total_mb)
+            {
+                existing.vram_total_mb = vk_vram_mb;
+            }
+        } else if vk_dev.device_type == 1 || vk_dev.device_type == 2 {
+            gpus.push(GpuDevice {
+                vendor: vk_vendor,
+                name: vk_dev.name.clone(),
+                vram_total_mb: vk_vram_mb,
+                vram_free_mb: 0,
+                vram_free_measured: false,
+                unified_memory: vk_dev.device_type == 1 && vk_dev.unified_memory,
+                arch_tag: None,
+            });
+        }
+    }
+}
+
 fn query_macos_iogpu_wired_limit_mb() -> Option<u64> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
@@ -1573,28 +1827,105 @@ fn query_macos_iogpu_wired_limit_mb() -> Option<u64> {
 
         use crate::safety::process_env::SanitizedEnvExt;
 
-        let sysctl_path = Path::new("/usr/sbin/sysctl");
-        if !sysctl_path.is_file() {
-            return None;
+        let sysctl_override = (|| -> Option<u64> {
+            let sysctl_path = Path::new("/usr/sbin/sysctl");
+            if !sysctl_path.is_file() {
+                return None;
+            }
+            let out = Command::new(sysctl_path)
+                .sanitized_env()
+                .current_dir("/")
+                .args(["-n", "iogpu.wired_limit_mb"])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let parsed = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<u64>()
+                .ok()?;
+            (parsed > 0).then_some(parsed)
+        })();
+        let metal_ws = super::gpu_metal::MetalComputeBackend::probe_recommended_working_set_mb();
+        match (sysctl_override, metal_ws) {
+            (Some(s), Some(m)) => Some(s.min(m)),
+            (Some(s), None) | (None, Some(s)) => Some(s),
+            (None, None) => None,
         }
-        let out = Command::new(sysctl_path)
-            .sanitized_env()
-            .current_dir("/")
-            .args(["-n", "iogpu.wired_limit_mb"])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let parsed = String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse::<u64>()
-            .ok()?;
-        (parsed > 0).then_some(parsed)
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     {
         None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_apple_silicon_with_limits(
+    os: &str,
+    arch: &str,
+    metal_available: bool,
+    gpus: &mut Vec<GpuDevice>,
+    metal_working_set_mb: &mut Option<u64>,
+    cpu_brand: &str,
+    ram_total_mb: u64,
+    ram_available_mb: u64,
+    ram_available_measured: bool,
+    macos_wired_limit_mb: Option<u64>,
+    ios_jetsam_limit_mb: Option<u64>,
+) {
+    if !metal_available {
+        *metal_working_set_mb = None;
+        return;
+    }
+    if os == "macos" && arch == "aarch64" {
+        let wired_limit = macos_wired_limit_mb.filter(|&m| m > 0).map(|m| {
+            if ram_total_mb > 0 {
+                m.min(ram_total_mb)
+            } else {
+                m
+            }
+        });
+        *metal_working_set_mb = wired_limit;
+        let (free_mb, free_measured) = match wired_limit {
+            Some(limit_mb) if ram_available_measured => (limit_mb.min(ram_available_mb), true),
+            _ => (0, false),
+        };
+        let tag = cpu_brand.to_ascii_lowercase().replace(' ', "-");
+        gpus.push(GpuDevice {
+            vendor: GpuVendor::Apple,
+            name: format!("{cpu_brand} (Apple Metal)"),
+            vram_total_mb: ram_total_mb,
+            vram_free_mb: free_mb,
+            vram_free_measured: free_measured,
+            unified_memory: true,
+            arch_tag: Some(tag),
+        });
+    } else if os == "ios" && arch == "aarch64" {
+        let jetsam_limit = ios_jetsam_limit_mb.filter(|&m| m > 0).map(|m| {
+            if ram_total_mb > 0 {
+                m.min(ram_total_mb)
+            } else {
+                m
+            }
+        });
+        *metal_working_set_mb = jetsam_limit;
+        let (free_mb, free_measured) = match jetsam_limit {
+            Some(limit_mb) if ram_available_measured => (limit_mb.min(ram_available_mb), true),
+            _ => (0, false),
+        };
+        let tag = cpu_brand.to_ascii_lowercase().replace(' ', "-");
+        gpus.push(GpuDevice {
+            vendor: GpuVendor::Apple,
+            name: format!("{cpu_brand} (Apple Metal iOS)"),
+            vram_total_mb: ram_total_mb,
+            vram_free_mb: free_mb,
+            vram_free_measured: free_measured,
+            unified_memory: true,
+            arch_tag: Some(tag),
+        });
+    } else {
+        *metal_working_set_mb = None;
     }
 }
 
@@ -1606,51 +1937,32 @@ fn probe_apple_silicon(
     ram_available_mb: u64,
     ram_available_measured: bool,
 ) {
-    if std::env::consts::OS == "macos" && std::env::consts::ARCH == "aarch64" {
-        let wired_limit = query_macos_iogpu_wired_limit_mb().map(|m| m.min(ram_total_mb));
-        *metal_working_set_mb = wired_limit;
-        let working_set = wired_limit.unwrap_or_else(|| ram_total_mb.saturating_mul(3) / 4);
-        let free_mb = if ram_available_measured {
-            working_set.min(ram_available_mb)
-        } else {
-            0
-        };
-        let tag = cpu_brand.to_ascii_lowercase().replace(' ', "-");
-        gpus.push(GpuDevice {
-            vendor: GpuVendor::Apple,
-            name: format!("{cpu_brand} (Apple Metal)"),
-            vram_total_mb: ram_total_mb,
-            vram_free_mb: free_mb,
-            vram_free_measured: ram_available_measured,
-            unified_memory: true,
-            arch_tag: Some(tag),
-        });
-    } else if std::env::consts::OS == "ios" && std::env::consts::ARCH == "aarch64" {
-        let jetsam_limit = ios_available_memory_mb().map(|m| {
-            if ram_total_mb > 0 {
-                m.min(ram_total_mb)
-            } else {
-                m
-            }
-        });
-        *metal_working_set_mb = jetsam_limit;
-        let working_set = jetsam_limit.unwrap_or_else(|| ram_total_mb.saturating_mul(3) / 4);
-        let free_mb = if ram_available_measured {
-            working_set.min(ram_available_mb)
-        } else {
-            0
-        };
-        let tag = cpu_brand.to_ascii_lowercase().replace(' ', "-");
-        gpus.push(GpuDevice {
-            vendor: GpuVendor::Apple,
-            name: format!("{cpu_brand} (Apple Metal iOS)"),
-            vram_total_mb: ram_total_mb,
-            vram_free_mb: free_mb,
-            vram_free_measured: ram_available_measured,
-            unified_memory: true,
-            arch_tag: Some(tag),
-        });
-    }
+    let is_apple_arm64 = (std::env::consts::OS == "macos" || std::env::consts::OS == "ios")
+        && std::env::consts::ARCH == "aarch64";
+    let metal_available = is_apple_arm64 && super::gpu_metal::MetalComputeBackend::is_available();
+    let macos_wired = if metal_available && std::env::consts::OS == "macos" {
+        query_macos_iogpu_wired_limit_mb()
+    } else {
+        None
+    };
+    let ios_jetsam = if metal_available && std::env::consts::OS == "ios" {
+        ios_available_memory_mb()
+    } else {
+        None
+    };
+    probe_apple_silicon_with_limits(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        metal_available,
+        gpus,
+        metal_working_set_mb,
+        cpu_brand,
+        ram_total_mb,
+        ram_available_mb,
+        ram_available_measured,
+        macos_wired,
+        ios_jetsam,
+    );
 }
 
 /// True when `name` is a hardware Vulkan ICD file rather than Mesa's CPU
@@ -1674,55 +1986,23 @@ pub fn has_hardware_vulkan_icd_files(file_names: &[&str]) -> bool {
         .any(|name| is_hardware_vulkan_icd_filename(name))
 }
 
-fn detect_vulkan_icd() -> bool {
-    for var in ["VK_ICD_FILENAMES", "VK_DRIVER_FILES"] {
-        if let Some(val) = std::env::var_os(var) {
-            let s = val.to_string_lossy();
-            let sep = if cfg!(windows) { ';' } else { ':' };
-            if s.split(sep).any(|entry| {
-                Path::new(entry.trim())
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(is_hardware_vulkan_icd_filename)
-            }) {
-                return true;
-            }
+/// Cross-platform hardware Vulkan compute availability check (`AGENTS.md` Rule 3):
+/// requires at least one physical device from [`super::gpu_vulkan::VulkanComputeBackend::probe`]
+/// that passes `supports_selfware_compute(false)` (filtering out WARP / Microsoft Basic
+/// Render Driver / SwiftShader / llvmpipe), never trusting `VK_ICD_FILENAMES`,
+/// `VK_DRIVER_FILES`, or `*.json` ICD filenames alone.
+pub fn has_hardware_vulkan_probe(status: &super::gpu_vulkan::VulkanProbeStatus) -> bool {
+    match status {
+        super::gpu_vulkan::VulkanProbeStatus::Available(devs) => {
+            devs.iter().any(|d| d.supports_selfware_compute(false))
         }
+        super::gpu_vulkan::VulkanProbeStatus::Unavailable(_) => false,
     }
+}
 
-    if cfg!(windows) {
-        if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
-            if Path::new(&root)
-                .join("System32")
-                .join("vulkan-1.dll")
-                .is_file()
-            {
-                return true;
-            }
-        }
-        if Path::new(r"C:\Windows\System32\vulkan-1.dll").is_file() {
-            return true;
-        }
-    }
-
-    for dir in [
-        "/usr/share/vulkan/icd.d",
-        "/etc/vulkan/icd.d",
-        "/usr/local/share/vulkan/icd.d",
-        "/opt/homebrew/share/vulkan/icd.d",
-    ] {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            let names: Vec<String> = entries
-                .flatten()
-                .filter_map(|e| e.file_name().into_string().ok())
-                .collect();
-            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            if has_hardware_vulkan_icd_files(&refs) {
-                return true;
-            }
-        }
-    }
-    false
+/// Honest Windows hardware Vulkan availability check (`AGENTS.md` Rule 3).
+pub fn has_windows_hardware_vulkan_probe(status: &super::gpu_vulkan::VulkanProbeStatus) -> bool {
+    has_hardware_vulkan_probe(status)
 }
 
 /// Pure check for Apple M5 Macs running macOS `26.2..=26.4` where PrismML
@@ -1996,8 +2276,9 @@ mod tests {
 
     #[test]
     fn ios_metal_backend_selection_and_jetsam_planner_tiers() {
-        // 1. iOS arm64 selects AppleMetal both with an Apple GPU descriptor and
-        //    with a minimal iOS profile whose GPU list has not yet been populated.
+        // 1. iOS arm64 selects AppleMetal ONLY when an Apple GPU descriptor is present
+        //    (from a live Metal probe or simulated `gpus` entry), falling back to
+        //    CPU NEON when `gpus` is empty (`AGENTS.md` Rule 3).
         let iphone_8gb = HardwareProfile::from_json_str(
             r#"{"os":"ios","arch":"aarch64","cpu_brand":"Apple A18 Pro","cpu_cores":6,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":8192,"ram_available_mb":5120,"ram_available_measured":true,"metal_working_set_mb":5120,"gpus":[{"vendor":"Apple","name":"Apple A18 Pro (Apple Metal iOS)","vram_total_mb":8192,"vram_free_mb":5120,"vram_free_measured":true,"unified_memory":true,"arch_tag":"apple-a18-pro"}]}"#,
         )
@@ -2020,7 +2301,7 @@ mod tests {
         .expect("parse minimal iOS profile");
         assert_eq!(
             iphone_minimal.preferred_backend(),
-            AcceleratorBackend::AppleMetal
+            AcceleratorBackend::CpuArm64Neon
         );
 
         // macOS-only M5 quirk MUST never fire on iOS.
@@ -2180,5 +2461,353 @@ mod tests {
                 serde_json::from_str(&encoded).expect("deserialize thermal level");
             assert_eq!(decoded, lvl);
         }
+    }
+
+    #[test]
+    fn windows_cim_qwmemorysize_vulkan_probe_and_amd_backend_selection() {
+        use super::super::gpu_vulkan::{VulkanDeviceInfo, VulkanProbeStatus, VulkanVendorFamily};
+
+        // 1. >4 GiB `QwMemorySize` integer and 8-byte LE array override 4 GiB-capped `AdapterRAM`,
+        //    while legacy `AdapterRAM`-only JSON stays compatible.
+        let bytes_24g: u64 = 24 * 1024 * 1024 * 1024;
+        let bytes_16g_le = (16u64 * 1024 * 1024 * 1024).to_le_bytes();
+        let json = serde_json::json!([
+            {
+                "Name": "AMD Radeon RX 7900 XTX",
+                "AdapterRAM": 4_293_918_720u64,
+                "QwMemorySize": bytes_24g
+            },
+            {
+                "Name": "Intel(R) Arc(TM) A770 Graphics",
+                "AdapterRAM": 4_293_918_720u64,
+                "QwMemorySize": bytes_16g_le.to_vec()
+            },
+            {
+                "Name": "NVIDIA GeForce GTX 1060 3GB",
+                "AdapterRAM": 3_221_225_472u64
+            },
+            {
+                "Name": "Microsoft Basic Render Driver",
+                "AdapterRAM": 0
+            }
+        ]);
+        let parsed = parse_windows_video_controllers_json(json.to_string().as_bytes());
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].vendor, GpuVendor::Amd);
+        assert_eq!(parsed[0].vram_total_mb, 24_576);
+        assert_eq!(parsed[1].vendor, GpuVendor::Intel);
+        assert_eq!(parsed[1].vram_total_mb, 16_384);
+        assert_eq!(parsed[2].vendor, GpuVendor::Nvidia);
+        assert_eq!(parsed[2].vram_total_mb, 3_072);
+
+        // 2. Honest Windows hardware Vulkan probe rejects WARP / Basic Render / Unavailable.
+        assert!(!has_windows_hardware_vulkan_probe(
+            &VulkanProbeStatus::Unavailable("no loader".into())
+        ));
+        let warp_dev = VulkanDeviceInfo {
+            ordinal: 0,
+            name: "Microsoft Basic Render Driver (WARP)".into(),
+            vendor_id: 0x1414,
+            device_id: 0x008C,
+            vendor_family: VulkanVendorFamily::Unknown,
+            api_version: (1, 3, 0),
+            device_type: 0,
+            unified_memory: false,
+            device_local_memory_bytes: 8 * 1024 * 1024 * 1024,
+            subgroup_size: 32,
+            supports_subgroup_arithmetic: true,
+            max_storage_buffer_range: 128 * 1024 * 1024,
+            max_compute_workgroup_invocations: 1024,
+            max_compute_shared_memory_size: 32768,
+            compute_queue_family: 0,
+        };
+        assert!(!has_windows_hardware_vulkan_probe(
+            &VulkanProbeStatus::Available(vec![warp_dev.clone()])
+        ));
+
+        let mut rx_vk = warp_dev;
+        rx_vk.name = "AMD Radeon RX 7900 XT".into();
+        rx_vk.vendor_id = 0x1002;
+        rx_vk.device_type = 2;
+        rx_vk.device_local_memory_bytes = 20 * 1024 * 1024 * 1024;
+        let rx_status = VulkanProbeStatus::Available(vec![rx_vk]);
+        assert!(has_windows_hardware_vulkan_probe(&rx_status));
+
+        // 3. Vulkan device_local_memory_bytes upgrades 4 GiB-capped CIM VRAM.
+        let mut cim_capped = vec![GpuDevice {
+            vendor: GpuVendor::Amd,
+            name: "AMD Radeon RX 7900 XT".into(),
+            vram_total_mb: 4_095,
+            vram_free_mb: 0,
+            vram_free_measured: false,
+            unified_memory: false,
+            arch_tag: None,
+        }];
+        enrich_gpus_from_vulkan_probe(&mut cim_capped, &rx_status);
+        assert_eq!(cim_capped[0].vram_total_mb, 20_480);
+
+        // 4. Windows AMD preferred_backend fallback is honest:
+        //    HIP (arch_tag) -> AmdRocmHip; Vulkan only -> Vulkan; neither -> CPU SIMD.
+        let win_amd_cpu_fallback = HardwareProfile::from_json_str(
+            r#"{"os":"windows","arch":"x86_64","cpu_brand":"Ryzen 9","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":32768,"ram_available_mb":24000,"ram_available_measured":true,"vulkan_available":false,"gpus":[{"vendor":"Amd","name":"AMD Radeon RX 7900 XT","vram_total_mb":20480,"vram_free_mb":0,"vram_free_measured":false,"unified_memory":false}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            win_amd_cpu_fallback.preferred_backend(),
+            AcceleratorBackend::CpuX86Avx2
+        );
+
+        let win_amd_vulkan = HardwareProfile::from_json_str(
+            r#"{"os":"windows","arch":"x86_64","cpu_brand":"Ryzen 9","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":32768,"ram_available_mb":24000,"ram_available_measured":true,"vulkan_available":true,"gpus":[{"vendor":"Amd","name":"AMD Radeon RX 7900 XT","vram_total_mb":20480,"vram_free_mb":0,"vram_free_measured":false,"unified_memory":false}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            win_amd_vulkan.preferred_backend(),
+            AcceleratorBackend::Vulkan
+        );
+
+        let win_amd_hip = HardwareProfile::from_json_str(
+            r#"{"os":"windows","arch":"x86_64","cpu_brand":"Ryzen 9","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":32768,"ram_available_mb":24000,"ram_available_measured":true,"vulkan_available":true,"gpus":[{"vendor":"Amd","name":"AMD Radeon RX 7900 XT","vram_total_mb":20480,"vram_free_mb":19000,"vram_free_measured":true,"unified_memory":false,"arch_tag":"gfx1100"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            win_amd_hip.preferred_backend(),
+            AcceleratorBackend::AmdRocmHip
+        );
+    }
+
+    #[test]
+    fn read_simulated_hardware_json_arg_enforces_at_path_closure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let valid_json = r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"ram_available_measured":true,"gpus":[]}"#;
+
+        // 1. Valid regular JSON file succeeds
+        let ok_file = tmp.path().join("hw.json");
+        std::fs::write(&ok_file, valid_json).unwrap();
+        let parsed = read_simulated_hardware_json_arg(&format!("@{}", ok_file.display())).unwrap();
+        assert!(parsed.simulated);
+        assert_eq!(parsed.ram_available_mb, 12000);
+
+        // 2. All 7 private-discovery dirs (and .selfware/tool_results) are refused
+        for dir_name in [
+            ".git",
+            ".selfware",
+            ".claude",
+            ".codex",
+            ".agents",
+            ".qwen",
+            ".superpowers",
+        ] {
+            let pdir = tmp.path().join(dir_name);
+            std::fs::create_dir_all(&pdir).unwrap();
+            let pfile = pdir.join("hw.json");
+            std::fs::write(&pfile, valid_json).unwrap();
+            assert!(
+                read_simulated_hardware_json_arg(&format!("@{}", pfile.display())).is_err(),
+                "private-discovery dir `{dir_name}` must be refused"
+            );
+        }
+        let tr_dir = tmp.path().join(".selfware").join("tool_results");
+        std::fs::create_dir_all(&tr_dir).unwrap();
+        let tr_file = tr_dir.join("hw.json");
+        std::fs::write(&tr_file, valid_json).unwrap();
+        assert!(read_simulated_hardware_json_arg(&format!("@{}", tr_file.display())).is_err());
+
+        // 3. .env, parent traversal, control chars, and /etc/passwd are refused
+        let env_file = tmp.path().join(".env");
+        std::fs::write(&env_file, valid_json).unwrap();
+        assert!(read_simulated_hardware_json_arg(&format!("@{}", env_file.display())).is_err());
+        assert!(read_simulated_hardware_json_arg("@../hw.json").is_err());
+        assert!(read_simulated_hardware_json_arg("@/etc/passwd").is_err());
+        assert!(read_simulated_hardware_json_arg("@/tmp/hw\x1b.json").is_err());
+
+        // 4. Symlinked file and symlinked parent dir are refused
+        #[cfg(unix)]
+        {
+            let sym_file = tmp.path().join("sym_hw.json");
+            std::os::unix::fs::symlink(&ok_file, &sym_file).unwrap();
+            assert!(read_simulated_hardware_json_arg(&format!("@{}", sym_file.display())).is_err());
+
+            let real_dir = tmp.path().join("real_sub");
+            std::fs::create_dir_all(&real_dir).unwrap();
+            std::fs::write(real_dir.join("hw.json"), valid_json).unwrap();
+            let sym_dir = tmp.path().join("sym_sub");
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+            assert!(read_simulated_hardware_json_arg(&format!(
+                "@{}",
+                sym_dir.join("hw.json").display()
+            ))
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn apple_silicon_and_ios_unmeasured_wired_or_jetsam_keep_vram_free_unmeasured() {
+        // 0. Without a live Metal probe (`metal_available == false`), neither macOS nor iOS
+        //    pushes an Apple GPU from the OS/arch strings alone.
+        let mut gpus = Vec::new();
+        let mut working_set = Some(999);
+        for os in ["macos", "ios"] {
+            probe_apple_silicon_with_limits(
+                os,
+                "aarch64",
+                false,
+                &mut gpus,
+                &mut working_set,
+                "Apple M3 Max",
+                65_536,
+                48_000,
+                true,
+                Some(49_152),
+                Some(4_096),
+            );
+            assert!(gpus.is_empty(), "{os} without live Metal must not push GPU");
+            assert_eq!(working_set, None);
+        }
+
+        // 1. macOS missing `iogpu.wired_limit_mb` MUST NOT fabricate `ram_total_mb * 3 / 4`
+        //    even when host `ram_available_measured` is true, and `summary_line` MUST say
+        //    `working set unmeasured` instead of `MiB usable`.
+        working_set = Some(999);
+        probe_apple_silicon_with_limits(
+            "macos",
+            "aarch64",
+            true,
+            &mut gpus,
+            &mut working_set,
+            "Apple M3 Max",
+            65_536,
+            48_000,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(working_set, None);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].vram_total_mb, 65_536);
+        assert_eq!(gpus[0].vram_free_mb, 0);
+        assert!(!gpus[0].vram_free_measured);
+        let unmeasured_mac = HardwareProfile {
+            os: "macos".to_string(),
+            arch: "aarch64".to_string(),
+            cpu_brand: "Apple M3 Max".to_string(),
+            cpu_cores: 14,
+            cpu_isa: CpuIsa::Arm64NeonDotProd,
+            ram_total_mb: 65_536,
+            ram_available_mb: 48_000,
+            ram_available_measured: true,
+            gpus: gpus.clone(),
+            cuda_driver_version: None,
+            vulkan_available: false,
+            metal_tensor_disable_quirk: false,
+            metal_working_set_mb: working_set,
+            disk_available_mb: None,
+            simulated: false,
+            probed_in_process: false,
+        };
+        assert_eq!(unmeasured_mac.effective_accelerator_memory_mb(), 0);
+        assert!(unmeasured_mac
+            .summary_line()
+            .contains("working set unmeasured"));
+        assert!(!unmeasured_mac.summary_line().contains("MiB usable"));
+
+        // 2. macOS with `iogpu.wired_limit_mb` read BUT host `ram_available_measured == false`
+        //    also withholds `vram_free_measured` and keeps `effective_accelerator_memory_mb == 0`.
+        gpus.clear();
+        probe_apple_silicon_with_limits(
+            "macos",
+            "aarch64",
+            true,
+            &mut gpus,
+            &mut working_set,
+            "Apple M3 Max",
+            65_536,
+            48_000,
+            false,
+            Some(49_152),
+            None,
+        );
+        assert_eq!(working_set, Some(49_152));
+        assert_eq!(gpus[0].vram_free_mb, 0);
+        assert!(!gpus[0].vram_free_measured);
+        let unmeasured_host_ram = HardwareProfile {
+            ram_available_measured: false,
+            gpus: gpus.clone(),
+            metal_working_set_mb: working_set,
+            ..unmeasured_mac.clone()
+        };
+        assert_eq!(unmeasured_host_ram.effective_accelerator_memory_mb(), 0);
+        assert!(unmeasured_host_ram
+            .summary_line()
+            .contains("working set unmeasured"));
+
+        // 3. macOS with BOTH `iogpu.wired_limit_mb` and `ram_available_measured` bounds to min.
+        gpus.clear();
+        probe_apple_silicon_with_limits(
+            "macos",
+            "aarch64",
+            true,
+            &mut gpus,
+            &mut working_set,
+            "Apple M3 Max",
+            65_536,
+            40_000,
+            true,
+            Some(49_152),
+            None,
+        );
+        assert_eq!(working_set, Some(49_152));
+        assert_eq!(gpus[0].vram_free_mb, 40_000);
+        assert!(gpus[0].vram_free_measured);
+        let measured_mac = HardwareProfile {
+            ram_available_mb: 40_000,
+            ram_available_measured: true,
+            gpus: gpus.clone(),
+            metal_working_set_mb: working_set,
+            ..unmeasured_mac
+        };
+        assert_eq!(measured_mac.effective_accelerator_memory_mb(), 40_000);
+        assert!(measured_mac
+            .summary_line()
+            .contains("65536 MiB unified, 40000 MiB usable"));
+
+        // 4. iOS missing Jetsam (`os_proc_available_memory == None`) MUST keep `vram_free_mb == 0`
+        //    and `!vram_free_measured`.
+        gpus.clear();
+        probe_apple_silicon_with_limits(
+            "ios",
+            "aarch64",
+            true,
+            &mut gpus,
+            &mut working_set,
+            "Apple A17 Pro",
+            8_192,
+            4_096,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(working_set, None);
+        assert_eq!(gpus[0].vram_free_mb, 0);
+        assert!(!gpus[0].vram_free_measured);
+
+        // 5. iOS with measured Jetsam + measured host RAM records measured free VRAM bounded to min.
+        gpus.clear();
+        probe_apple_silicon_with_limits(
+            "ios",
+            "aarch64",
+            true,
+            &mut gpus,
+            &mut working_set,
+            "Apple A17 Pro",
+            8_192,
+            5_000,
+            true,
+            None,
+            Some(3_600),
+        );
+        assert_eq!(working_set, Some(3_600));
+        assert_eq!(gpus[0].vram_free_mb, 3_600);
+        assert!(gpus[0].vram_free_measured);
     }
 }

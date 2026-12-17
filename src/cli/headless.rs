@@ -363,10 +363,12 @@ pub struct AnswerCaptureEmitter {
 
 impl EventEmitter for AnswerCaptureEmitter {
     fn emit(&self, event: AgentEvent) {
-        // Only the terminal `Completed` event carries the answer; `Error` is
-        // the run's diagnostic, not what the agent concluded, so it is not
-        // captured as an answer.
-        if let AgentEvent::Completed { message } = event {
+        // Terminal `Completed` and `CompletedWithCaveat` events both carry the
+        // assistant's answer on exit-0 runs; `Error` is the run's diagnostic,
+        // not what the agent concluded, so it is not captured as an answer.
+        if let AgentEvent::Completed { message } | AgentEvent::CompletedWithCaveat { message, .. } =
+            event
+        {
             let trimmed = message.trim().to_string();
             if !trimmed.is_empty() {
                 if let Ok(mut guard) = self.last.lock() {

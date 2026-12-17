@@ -157,6 +157,7 @@ impl MessageContent {
             image_url: ImageUrl {
                 url: format!("data:image/png;base64,{}", base64_png),
                 detail: None,
+                measured_tokens: None,
             },
         });
         Self::Blocks(blocks)
@@ -241,6 +242,7 @@ impl PartialEq<String> for MessageContent {
 ///     image_url: ImageUrl {
 ///         url: "data:image/png;base64,iVBORw0KGgo...".to_string(),
 ///         detail: Some("auto".to_string()),
+///         measured_tokens: None,
 ///     },
 /// };
 /// ```
@@ -269,12 +271,14 @@ pub enum ContentBlock {
 /// let image = ImageUrl {
 ///     url: "data:image/png;base64,iVBORw0KGgo...".to_string(),
 ///     detail: Some("auto".to_string()),
+///     measured_tokens: None,
 /// };
 ///
 /// // Using a remote URL
 /// let remote_image = ImageUrl {
 ///     url: "https://example.com/image.png".to_string(),
 ///     detail: Some("high".to_string()),
+///     measured_tokens: None,
 /// };
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -284,6 +288,17 @@ pub struct ImageUrl {
     /// Resolution hint: `"low"`, `"high"`, or `"auto"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Measured image-token projection for context-window admission (omitted on wire).
+    #[serde(default, skip_serializing)]
+    pub measured_tokens: Option<usize>,
+}
+
+impl ImageUrl {
+    /// Attach a measured image-token projection for context-window admission.
+    pub fn with_measured_tokens(mut self, tokens: usize) -> Self {
+        self.measured_tokens = Some(tokens);
+        self
+    }
 }
 
 /// A chat message representing a single turn in a conversation.
@@ -809,9 +824,25 @@ impl Usage {
     }
 
     /// Verify honest token usage reconciliation:
-    /// Returns `true` if `total_tokens` matches `prompt_tokens + completion_tokens`.
+    /// Returns `true` only when the provider reported a non-zero `total_tokens`
+    /// that matches `prompt_tokens + completion_tokens` without overflow. An
+    /// all-zero `0/0/0` placeholder (`Usage::default()`) is never reconciled.
     pub fn is_reconciled(&self) -> bool {
-        self.prompt_tokens + self.completion_tokens == self.total_tokens
+        self.total_tokens > 0
+            && self.prompt_tokens.checked_add(self.completion_tokens) == Some(self.total_tokens)
+    }
+
+    /// True when `Usage` satisfies the W5 numeric shape (`formal/WorkflowBounds.lean`
+    /// `isCapComplete`): `prompt_tokens > 0`, `total_tokens > 0`, and
+    /// `total_tokens >= prompt_tokens + completion_tokens` without overflow.
+    pub fn has_w5_token_shape(&self) -> bool {
+        self.prompt_tokens > 0
+            && self.total_tokens > 0
+            && self
+                .prompt_tokens
+                .checked_add(self.completion_tokens)
+                .is_some_and(|sum| self.total_tokens >= sum)
+            && self.has_any_tokens()
     }
 
     /// Effective prompt tokens evaluated by the provider for floor verification.
@@ -839,12 +870,19 @@ impl Usage {
         }
     }
 
-    /// True when the provider reported non-zero token usage (`prompt_tokens > 0`,
-    /// `completion_tokens > 0`, or `total_tokens > 0`). An all-zero `0/0/0` usage
-    /// struct indicates omitted or empty provider accounting and must not be
-    /// booked as a metered `0`-token call under a token cap.
+    /// True when the provider reported any non-zero token field (`!(0/0/0)`).
+    pub const fn has_any_tokens(&self) -> bool {
+        self.prompt_tokens > 0 || self.completion_tokens > 0 || self.total_tokens > 0
+    }
+
+    /// True when `Usage` is a complete W5 provider budget receipt (`formal/WorkflowBounds.lean`
+    /// `isCapComplete`): `prompt_tokens > 0`, `total_tokens > 0`, and
+    /// `total_tokens >= prompt_tokens + completion_tokens` without overflow. Omitted (`0/0/0`),
+    /// zero-prompt (`0/20/20`), zero-total (`30/20/0`), or under-counted (`8/2/8`, `30/20/40`)
+    /// triples fail closed, while provider totals that include unsplit reasoning/system overhead
+    /// (`total_tokens > prompt_tokens + completion_tokens`) are preserved.
     pub fn is_complete_for_budget(&self) -> bool {
-        self.total_tokens > 0 || self.prompt_tokens > 0 || self.completion_tokens > 0
+        self.has_w5_token_shape()
     }
 
     /// Check against silent prompt compression/shrinking:
@@ -930,13 +968,69 @@ pub struct ChatMetadata {
 
 impl ChatMetadata {
     /// True when the provider explicitly reported all three token fields
-    /// (`prompt_tokens`, `completion_tokens`, and `total_tokens`) and the
-    /// resulting usage is not an all-zero `0/0/0` placeholder.
+    /// (`prompt_tokens`, `completion_tokens`, and `total_tokens`) with a
+    /// non-zero `total_tokens`, and the resulting usage is not an all-zero
+    /// `0/0/0` placeholder.
     pub fn has_complete_provider_token_usage(&self, usage: &Usage) -> bool {
         self.prompt_tokens.is_some()
             && self.completion_tokens.is_some()
-            && self.total_tokens.is_some()
-            && usage.is_complete_for_budget()
+            && self.total_tokens.is_some_and(|total| total > 0)
+            && usage.total_tokens > 0
+            && usage.has_any_tokens()
+    }
+
+    /// Metadata-level W5 cap-completeness (`formal/WorkflowBounds.lean` `isCapComplete`):
+    /// all three provider token fields reported, `prompt > 0`, `total > 0`,
+    /// `total >= prompt + completion` on both `ChatMetadata` and `Usage`, and
+    /// `prompt_floor_verified != Some(false)`.
+    pub fn is_w5_cap_complete_metadata(&self, usage: &Usage) -> bool {
+        let (Some(p), Some(c), Some(t)) = (
+            self.prompt_tokens,
+            self.completion_tokens,
+            self.total_tokens,
+        ) else {
+            return false;
+        };
+        self.has_complete_provider_token_usage(usage)
+            && self.prompt_floor_verified != Some(false)
+            && p > 0
+            && t > 0
+            && u64::from(t) >= u64::from(p).saturating_add(u64::from(c))
+            && usage.has_w5_token_shape()
+    }
+
+    /// Full W5 cap-completeness predicate (`formal/WorkflowBounds.lean` `isCapComplete`)
+    /// across `ChatMetadata`, `Usage`, and the completed wire `UsageAttempt`s of the call:
+    /// - `!completed_attempts.is_empty()`
+    /// - every completed attempt has all 3 wire token fields present
+    ///   (`reported_fields.is_complete()`), raw `prompt_tokens > 0`,
+    ///   raw `total_tokens > 0`, raw `total_tokens >= prompt_tokens + completion_tokens`,
+    ///   and prompt-floor verification satisfied (`prompt_floor_verified != Some(false)`,
+    ///   and `Some(true)` whenever an `expected_prompt_floor > 0` was armed)
+    /// - `self.is_w5_cap_complete_metadata(usage)` holds (and if any completed attempt
+    ///   armed an `expected_prompt_floor > 0`, `self.prompt_floor_verified == Some(true)`).
+    pub fn is_w5_cap_complete(
+        &self,
+        usage: &Usage,
+        completed_attempts: &[&super::usage::UsageAttempt],
+    ) -> bool {
+        if completed_attempts.is_empty() || !self.is_w5_cap_complete_metadata(usage) {
+            return false;
+        }
+        let any_armed_floor = completed_attempts
+            .iter()
+            .any(|a| a.expected_prompt_floor.is_some_and(|floor| floor > 0));
+        if any_armed_floor && self.prompt_floor_verified != Some(true) {
+            return false;
+        }
+        completed_attempts.iter().all(|a| {
+            let floor_ok = a.prompt_floor_verified != Some(false)
+                && a.expected_prompt_floor
+                    .is_none_or(|floor| floor == 0 || a.prompt_floor_verified == Some(true));
+            floor_ok
+                && a.reported_fields.is_complete()
+                && a.raw_usage.as_ref().is_some_and(Usage::has_w5_token_shape)
+        })
     }
 }
 

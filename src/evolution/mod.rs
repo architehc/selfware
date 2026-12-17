@@ -193,13 +193,21 @@ pub struct FitnessWeights {
 }
 
 impl FitnessMetrics {
+    /// Whether `binary_size_mb` reflects a genuinely measured non-empty binary.
+    ///
+    /// A failed `std::fs::metadata` (or empty 0-byte artifact) records `0.0`,
+    /// which must never receive `normalized_size = 1.0` credit or pass promotion.
+    pub fn has_measured_binary_size(&self) -> bool {
+        self.binary_size_mb.is_finite() && self.binary_size_mb > 0.0
+    }
+
     /// Whether every term the weights score was actually measured.
     ///
     /// Two candidates are only comparable when this holds for both: a score
     /// computed over four terms and one computed over five are different
     /// quantities, whatever the renormalisation.
     pub fn is_complete(&self) -> bool {
-        self.tokens_used.is_some()
+        self.tokens_used.is_some() && self.has_measured_binary_size()
     }
 }
 
@@ -208,8 +216,8 @@ impl FitnessWeights {
     ///
     /// A term that was not measured is EXCLUDED and the remaining weights are
     /// renormalised, rather than being scored as if it were zero. Scoring an
-    /// unobserved token count as 0 awarded full marks for efficiency to a run
-    /// that never reported any.
+    /// unobserved token count or failed binary stat as 0 awarded full marks to
+    /// a run that never measured the quantity.
     ///
     /// Exclusion keeps the number meaningful on its own, but it does NOT make
     /// an incomplete measurement comparable to a complete one — see
@@ -217,24 +225,25 @@ impl FitnessWeights {
     pub fn composite(&self, metrics: &FitnessMetrics) -> f64 {
         let normalized_latency = 1.0 - (metrics.wall_clock_secs / metrics.timeout_secs).min(1.0);
         let normalized_pass_rate = metrics.test_pass_pct / 100.0;
-        let size_ratio = if metrics.max_binary_size_mb > 0.0 {
-            (metrics.binary_size_mb / metrics.max_binary_size_mb).min(1.0)
-        } else {
-            0.0
-        };
-        let normalized_size = 1.0 - size_ratio;
         let normalized_visual = metrics.visual_score / 100.0;
 
         let mut score = self.sab_score * (metrics.sab_score / 100.0)
             + self.latency * normalized_latency
             + self.test_pass_rate * normalized_pass_rate
-            + self.binary_size * normalized_size
             + self.visual_quality * normalized_visual;
-        let mut weight_total = self.sab_score
-            + self.latency
-            + self.test_pass_rate
-            + self.binary_size
-            + self.visual_quality;
+        let mut weight_total =
+            self.sab_score + self.latency + self.test_pass_rate + self.visual_quality;
+
+        if metrics.has_measured_binary_size() {
+            let size_ratio = if metrics.max_binary_size_mb > 0.0 {
+                (metrics.binary_size_mb / metrics.max_binary_size_mb).min(1.0)
+            } else {
+                0.0
+            };
+            let normalized_size = 1.0 - size_ratio;
+            score += self.binary_size * normalized_size;
+            weight_total += self.binary_size;
+        }
 
         if let Some(tokens) = metrics.tokens_used {
             let normalized_tokens =
@@ -295,6 +304,19 @@ pub struct FitnessMetrics {
     pub tests_total: usize,
     /// Average visual quality score from Visual-SAB scenarios (0–100).
     pub visual_score: f64,
+    /// Whether `cargo check` compilation verification actually ran and passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile_verified: Option<bool>,
+    /// Whether the test suite actually ran (`tests_total > 0 && tests_passed == tests_total`) and passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_verified: Option<bool>,
+    /// Whether `cargo clippy -- -D warnings` actually ran and passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clippy_verified: Option<bool>,
+    /// Whether `rustfmt` verification actually ran and passed on mutated `.rs` targets.
+    /// `None` when `rustfmt` was skipped or unrecorded (e.g. baseline or non-`.rs` / deletion-only patch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rustfmt_verified: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -434,3 +456,44 @@ pub fn is_protected(path: &std::path::Path) -> bool {
 #[cfg(test)]
 #[path = "../../tests/unit/evolution/mod_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod binary_size_measurement_tests {
+    use super::*;
+
+    #[test]
+    fn unmeasured_binary_size_is_incomplete_and_gets_no_perfect_size_credit() {
+        let weights = FitnessWeights::default();
+        let unmeasured = FitnessMetrics {
+            sab_score: 60.0,
+            tokens_used: Some(250_000),
+            token_budget: 500_000,
+            wall_clock_secs: 1800.0,
+            full_evaluation_secs: None,
+            timeout_secs: 3600.0,
+            test_pass_pct: 60.0,
+            binary_size_mb: 0.0,
+            max_binary_size_mb: 50.0,
+            tests_passed: 60,
+            tests_total: 100,
+            visual_score: 0.0,
+            compile_verified: None,
+            test_verified: None,
+            clippy_verified: None,
+            rustfmt_verified: None,
+        };
+        assert!(!unmeasured.has_measured_binary_size());
+        assert!(!unmeasured.is_complete());
+
+        let tiny_measured = FitnessMetrics {
+            binary_size_mb: 0.5,
+            ..unmeasured.clone()
+        };
+        assert!(tiny_measured.has_measured_binary_size());
+        assert!(tiny_measured.is_complete());
+        // Previously `binary_size_mb: 0.0` scored `normalized_size = 1.0` and beat every
+        // real positive binary; with exclusion, a real tiny binary (normalized_size = 0.99,
+        // above the 0.5625 non-size average) strictly outranks the unmeasured 0.0 stat.
+        assert!(weights.composite(&tiny_measured) > weights.composite(&unmeasured));
+    }
+}

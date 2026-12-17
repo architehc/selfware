@@ -9,6 +9,7 @@ use crate::tools::workspace_root::CommandRootExt;
 use super::*;
 
 mod helpers;
+pub mod ops_panel;
 pub(crate) use helpers::*;
 
 /// Return `true` when a queued follow-up message should be skipped as a
@@ -16,6 +17,20 @@ pub(crate) use helpers::*;
 /// Multiline `/`-prefixed pastes and Unix paths (`/tmp/foo.rs`) return `false`.
 pub(crate) fn should_skip_queued_slash_command(content: &str) -> bool {
     looks_like_slash_command(content.trim_start())
+}
+
+/// Render the interactive REPL `/model <name>` outcome line, explicitly
+/// distinguishing live switches, live rollbacks, and offline endpoint rollbacks.
+pub(crate) fn render_interactive_model_switch_outcome(
+    agent: &Agent,
+    outcome: &ModelSwitchOutcome,
+) -> String {
+    match outcome {
+        ModelSwitchOutcome::Switched { .. } | ModelSwitchOutcome::RolledBackLive { .. } => {
+            outcome.render_slash_message(agent)
+        }
+        ModelSwitchOutcome::RolledBackOffline { .. } => outcome.render_slash_message(agent),
+    }
 }
 
 impl Agent {
@@ -29,7 +44,7 @@ impl Agent {
         // Run the session with this agent's workspace root installed as the
         // task-local root (see `run_task`).
         let root = self.tools.workspace_root().clone();
-        let result = crate::tools::workspace_root::scope(root, self.interactive_in_root()).await;
+        let result = self.interactive_in_root_boxed(root).await;
         self.run_supervisor().abort_all().await;
         self.run_supervisor().reap_terminal().await;
         // Session end on every way out of the REPL (exit command, Ctrl-D,
@@ -42,11 +57,29 @@ impl Agent {
         result
     }
 
+    #[inline(never)]
+    fn interactive_in_root_boxed(
+        &mut self,
+        root: crate::tools::workspace_root::WorkspaceRoot,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(crate::tools::workspace_root::scope(
+            root,
+            self.interactive_in_root(),
+        ))
+    }
+
+    #[inline(never)]
+    fn interactive_basic_boxed(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(self.interactive_basic())
+    }
+
     async fn interactive_in_root(&mut self) -> Result<()> {
         use std::io::IsTerminal;
         if !std::io::stdin().is_terminal() {
             eprintln!("Terminal input unavailable, falling back to basic mode...");
-            return self.interactive_basic().await;
+            return self.interactive_basic_boxed().await;
         }
 
         use crate::input::{InputConfig, ReadlineResult, SelfwareEditor};
@@ -668,11 +701,14 @@ impl Agent {
                         println!("{}", crate::cli::model_status_text(self));
                     } else {
                         match self.switch_model_with_local_boot(name).await {
-                        Ok(previous) => println!(
-                            "/model: session model switched {previous} → {name} (config file unchanged)"
-                        ),
-                        Err(e) => println!("/model failed: {e}"),
-                    }
+                            Ok(outcome) => {
+                                println!(
+                                    "{}",
+                                    render_interactive_model_switch_outcome(self, &outcome)
+                                )
+                            }
+                            Err(e) => println!("/model failed: {e}"),
+                        }
                     }
                     continue;
                 }
@@ -961,6 +997,42 @@ impl Agent {
                     continue;
                 }
 
+                if input == "/tour"
+                    || input.starts_with("/tour ")
+                    || input == "/walkthrough"
+                    || input.starts_with("/walkthrough ")
+                {
+                    let arg = input
+                        .strip_prefix("/tour")
+                        .or_else(|| input.strip_prefix("/walkthrough"))
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let ws_root = self.tools.workspace_root().path().to_path_buf();
+                    if arg.is_empty() && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                        let mut io = crate::boot::wizard::StdinIo;
+                        if let Err(err) =
+                            crate::cli::tour_cmd::run_interactive_walkthrough_io(&mut io, &ws_root)
+                        {
+                            println!("⚠️ Walkthrough error: {err:#}");
+                        }
+                    } else {
+                        let step = arg.parse::<usize>().ok();
+                        println!(
+                            "{}",
+                            crate::cli::tour_cmd::format_walkthrough_text(step, &ws_root)
+                        );
+                    }
+                    continue;
+                }
+
+                if input == "/restore-primary" {
+                    match self.restore_primary_endpoint().await {
+                        Ok(msg) => println!("{msg}"),
+                        Err(err) => println!("⚠️ Restore primary failed: {err:#}"),
+                    }
+                    continue;
+                }
+
                 if input == "/upgrade" || input.starts_with("/upgrade ") {
                     let arg = input.strip_prefix("/upgrade").map(str::trim).unwrap_or("");
                     let sub = if arg.is_empty() {
@@ -984,14 +1056,8 @@ impl Agent {
                     continue;
                 }
 
-                if input == "/agents" {
-                    println!(
-                        "{}",
-                        crate::cli::subagent_cmd::agents_and_subagents_status_text(
-                            &self.run_supervisor()
-                        )
-                        .await
-                    );
+                if let Some(rendered) = self.dispatch_ops_or_security_slash(input, true).await {
+                    println!("{rendered}");
                     continue;
                 }
 
@@ -1066,13 +1132,14 @@ impl Agent {
                                         "resumed '{title}' ({count} messages) — continuing task"
                                     );
                                         match self.continue_execution().await {
-                                        Ok(()) => println!(
-                                            "  task finished — continue chatting, or /resume to pick another"
-                                        ),
-                                        Err(e) => {
-                                            println!("/resume: task continuation failed: {e}")
+                                            Ok(()) => println!(
+                                                "{}",
+                                                render_interactive_resume_completion(self)
+                                            ),
+                                            Err(e) => {
+                                                println!("/resume: task continuation failed: {e}")
+                                            }
                                         }
-                                    }
                                     } else {
                                         println!(
                                         "resumed '{title}' ({count} messages) — continue chatting"
@@ -3519,11 +3586,14 @@ impl Agent {
                         println!("{}", crate::cli::model_status_text(self));
                     } else {
                         match self.switch_model_with_local_boot(name).await {
-                        Ok(previous) => println!(
-                            "/model: session model switched {previous} → {name} (config file unchanged)"
-                        ),
-                        Err(e) => println!("/model failed: {e}"),
-                    }
+                            Ok(outcome) => {
+                                println!(
+                                    "{}",
+                                    render_interactive_model_switch_outcome(self, &outcome)
+                                )
+                            }
+                            Err(e) => println!("/model failed: {e}"),
+                        }
                     }
                     continue;
                 }
@@ -3563,6 +3633,42 @@ impl Agent {
                             "{}",
                             crate::cli::guide_cmd::guide_slash_text(sub, Some(&active)).await
                         );
+                    }
+                    continue;
+                }
+
+                if input == "/tour"
+                    || input.starts_with("/tour ")
+                    || input == "/walkthrough"
+                    || input.starts_with("/walkthrough ")
+                {
+                    let arg = input
+                        .strip_prefix("/tour")
+                        .or_else(|| input.strip_prefix("/walkthrough"))
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let ws_root = self.tools.workspace_root().path().to_path_buf();
+                    if arg.is_empty() && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                        let mut io = crate::boot::wizard::StdinIo;
+                        if let Err(err) =
+                            crate::cli::tour_cmd::run_interactive_walkthrough_io(&mut io, &ws_root)
+                        {
+                            println!("⚠️ Walkthrough error: {err:#}");
+                        }
+                    } else {
+                        let step = arg.parse::<usize>().ok();
+                        println!(
+                            "{}",
+                            crate::cli::tour_cmd::format_walkthrough_text(step, &ws_root)
+                        );
+                    }
+                    continue;
+                }
+
+                if input == "/restore-primary" {
+                    match self.restore_primary_endpoint().await {
+                        Ok(msg) => println!("{msg}"),
+                        Err(err) => println!("⚠️ Restore primary failed: {err:#}"),
                     }
                     continue;
                 }
@@ -3657,14 +3763,8 @@ impl Agent {
                     println!("{}", crate::cli::bug_report_text(self));
                     continue;
                 }
-                if input == "/agents" {
-                    println!(
-                        "{}",
-                        crate::cli::subagent_cmd::agents_and_subagents_status_text(
-                            &self.run_supervisor()
-                        )
-                        .await
-                    );
+                if let Some(rendered) = self.dispatch_ops_or_security_slash(input, true).await {
+                    println!("{rendered}");
                     continue;
                 }
 
@@ -3762,13 +3862,14 @@ impl Agent {
                                         // LoopMode::Resume execution loop, and runs the
                                         // loop to completion before returning to chat.
                                         match self.continue_execution().await {
-                                        Ok(()) => println!(
-                                            "  task finished — continue chatting, or /resume to pick another"
-                                        ),
-                                        Err(e) => {
-                                            println!("/resume: task continuation failed: {e}")
+                                            Ok(()) => println!(
+                                                "{}",
+                                                render_interactive_resume_completion(self)
+                                            ),
+                                            Err(e) => {
+                                                println!("/resume: task continuation failed: {e}")
+                                            }
                                         }
-                                    }
                                     } else {
                                         println!(
                                         "resumed '{title}' ({count} messages) — continue chatting"
@@ -4091,12 +4192,16 @@ impl Agent {
     /// restores lands in the live struct by construction — this method never
     /// needs to be taught the resume list); only the session-bound handles
     /// above are carried over from `self`.
+    #[inline(never)]
     pub(crate) fn restore_resumed_state(&mut self, resumed: crate::agent::Agent) {
         let mut resumed = resumed;
         // Move the LIVE handles into the resumed agent; placeholders stand in
         // `self` only for the instant before the swap below overwrites `self`.
         resumed.edit_history = std::mem::take(&mut self.edit_history);
         resumed.redo_stack = std::mem::take(&mut self.redo_stack);
+        resumed.device_journal = std::mem::take(&mut self.device_journal);
+        resumed.session_taint.merge(&self.session_taint);
+        resumed.propagate_session_taint_handles();
         resumed.events = std::mem::replace(
             &mut self.events,
             std::sync::Arc::new(crate::agent::tui_events::NoopEmitter),
@@ -4137,6 +4242,12 @@ impl Agent {
         resumed.confirmation_timeout = self.confirmation_timeout;
         resumed.learning_data_dir = self.learning_data_dir.take();
         resumed.force_non_streaming = self.force_non_streaming;
+        resumed.approval_broker = self.approval_broker.take();
+        resumed.r4_walkthrough_tip_shown = self.r4_walkthrough_tip_shown;
+        resumed.dismissed_workdir_mismatches =
+            std::mem::take(&mut self.dismissed_workdir_mismatches);
+        resumed.r4_persist_overrides = self.r4_persist_overrides.take();
+        resumed.micro_tips = std::mem::take(&mut self.micro_tips);
         *self = resumed;
     }
 
@@ -4291,90 +4402,36 @@ impl Agent {
             }
             _ if sub_lower.starts_with("upgrade ") => {
                 let raw_arg = trimmed.get("upgrade ".len()..).map(str::trim).unwrap_or("");
-                let Some((target_model, default_upgrade_ctx)) =
-                    crate::cli::resolve_endpoint_upgrade_target(raw_arg)
-                else {
-                    emit(format!(
-                        "⚠️ Unknown local upgrade model `{raw_arg}`. Valid options: `gemma` (`270m`), `lfm3` (`q4`, `rco`), `lfm3-256k` (`256k`), `slq`, `bonsai` (`27b`, `ptq1`), `inkling` (`inkling2`)."
-                    ));
-                    return lines;
-                };
-                let user_explicit_ctx =
-                    crate::config::unpack::provenance_is_user_set(&self.config, "context_length");
-                let requested_ctx = if user_explicit_ctx {
-                    self.config.context_length
-                } else {
-                    default_upgrade_ctx
-                };
-                if let Some(spec) = crate::boot::model::find_boot_model_spec(target_model) {
-                    if let Err(err) = crate::boot::model::ensure_download_disk_reserve(
-                        spec,
-                        &crate::boot::model::boot_dir(),
-                    ) {
-                        emit(format!("⚠️ {err:#}"));
-                        return lines;
+                let mut clean_superseded = false;
+                let mut target_parts: Vec<&str> = Vec::new();
+                for tok in raw_arg.split_whitespace() {
+                    if matches!(tok, "--clean-old" | "--cleanup" | "--cleanup-superseded") {
+                        clean_superseded = true;
+                    } else {
+                        target_parts.push(tok);
                     }
                 }
+                let target_joined = target_parts.join(" ");
+                let target_opt = (!target_joined.is_empty()).then_some(target_joined.as_str());
                 emit(format!(
-                    "🦊 Upgrading local neural engine to `{target_model}` (ctx {requested_ctx})…"
+                    "🦊 Running atomic model upgrade ({}) with SHA-256 & tool-call canary…",
+                    target_opt.unwrap_or("auto")
                 ));
-                match crate::boot::model::ensure_background_boot_server_for_model_with_context_provenance(
-                    Some(target_model),
-                    Some(requested_ctx),
-                    user_explicit_ctx,
+                match crate::boot::upgrade::upgrade_agent_endpoint(
+                    self,
+                    target_opt,
+                    clean_superseded,
                 )
                 .await
                 {
-                    Ok(url) => {
-                        if crate::boot::model::active_boot_server_kind()
-                            == Some(crate::engine::EngineKind::StubHarness)
-                        {
-                            emit(format!(
-                                "⚠️ Model upgrade to `{target_model}` failed: active server is non-neural StubHarness."
-                            ));
-                            return lines;
-                        }
-                        let probed = crate::boot::endpoint_scout::probe_openai_endpoint(
-                            &url,
-                            "Local Harness Upgrade",
-                            None,
-                            Some(target_model),
-                            Some(requested_ctx),
-                            None,
-                            std::time::Duration::from_millis(3000),
-                        )
-                        .await;
-                        let Some(chosen) = probed else {
-                            emit(format!(
-                                "⚠️ Model upgrade to `{target_model}` started `{url}`, but `/v1/models` verification failed."
-                            ));
-                            return lines;
-                        };
-                        if !crate::boot::endpoint_scout::boot_model_ids_agree(
-                            &chosen.model,
-                            target_model,
-                        ) {
-                            emit(format!(
-                                "⚠️ Model upgrade to `{target_model}` failed: `{url}` `/v1/models` served `{}` instead of `{target_model}`.",
-                                chosen.model
-                            ));
-                            return lines;
-                        }
-                        let served_model = chosen.model.clone();
-                        let ctx_display = chosen
-                            .context_length
-                            .map(|n| n.to_string())
-                            .unwrap_or_else(|| "unknown".to_string());
-                        let latency_ms = chosen.latency_ms;
-                        match self.apply_scouted_endpoint(&chosen) {
-                            Ok(()) => emit(format!(
-                                "✅ Upgraded local neural engine to `{served_model}` on `{url}` (ctx {ctx_display} · verified `/v1/models` in {latency_ms}ms)"
-                            )),
-                            Err(e) => emit(format!(
-                                "⚠️ Model upgrade apply failed for `{target_model}`: {e}"
-                            )),
-                        }
+                    Ok(outcome) if outcome.ok => {
+                        emit(crate::boot::upgrade::format_endpoint_upgrade_success(
+                            &outcome,
+                        ));
                     }
+                    Ok(outcome) => emit(crate::boot::upgrade::format_endpoint_upgrade_failure(
+                        &outcome,
+                    )),
                     Err(e) => emit(format!("⚠️ Model upgrade failed: {e:#}")),
                 }
             }
@@ -4482,6 +4539,492 @@ impl Agent {
 
         lines
     }
+
+    /// Unified interactive dispatcher for operational control-plane (`M3B`),
+    /// live folder `/access` (`ML-01` / `ML-09`), and `/taint` (`ML-04`) slash commands.
+    pub async fn dispatch_ops_or_security_slash(
+        &mut self,
+        input: &str,
+        interactive_foreground: bool,
+    ) -> Option<String> {
+        let trimmed = input.trim();
+        if trimmed == "/agents" || trimmed.starts_with("/agents ") {
+            return Some(
+                ops_panel::handle_agents_slash(Some(&self.run_supervisor()), trimmed).await,
+            );
+        }
+        if trimmed == "/ps" || trimmed.starts_with("/ps ") {
+            return Some(ops_panel::handle_ps_slash(None, trimmed).await);
+        }
+        if trimmed == "/resources" || trimmed.starts_with("/resources ") {
+            let ws_root = self.tools.workspace_root().path();
+            return Some(
+                ops_panel::handle_resources_slash(
+                    Some(crate::resources::ResourceRegistry::global()),
+                    &ws_root,
+                    trimmed,
+                )
+                .await,
+            );
+        }
+        if trimmed == "/schedule" || trimmed.starts_with("/schedule ") {
+            let ws_root = self.tools.workspace_root().path();
+            let rest = trimmed
+                .strip_prefix("/schedule")
+                .map(str::trim)
+                .unwrap_or("");
+            let is_live_run_due = rest.starts_with("run-due") && !rest.contains("--dry-run");
+            let candidate_store = if is_live_run_due {
+                resolve_schedule_slash_store_path(rest, &ws_root)
+            } else {
+                None
+            };
+            let before_state = candidate_store.as_ref().and_then(|p| {
+                let pre =
+                    crate::session::device_journal::FileBytesPreImage::capture_before(p).ok()?;
+                let raw = std::fs::read(p).ok();
+                Some((p.clone(), pre, raw))
+            });
+            let rendered =
+                ops_panel::handle_schedule_slash(&ws_root, &self.config.safety, trimmed).await;
+            if let Some((store_path, mut pre, before_bytes)) = before_state {
+                if std::fs::read(&store_path).ok() != before_bytes && pre.seal_after().is_ok() {
+                    self.record_device_transaction(
+                        trimmed.to_string(),
+                        crate::session::device_journal::DevicePreImage::ScheduleStore(pre),
+                    );
+                }
+            }
+            return Some(rendered);
+        }
+        if trimmed == "/models" || trimmed.starts_with("/models ") {
+            return Some(ops_panel::handle_models_slash(
+                &self.config.model,
+                &self.config.endpoint,
+                trimmed,
+            ));
+        }
+        if trimmed == "/access" || trimmed.starts_with("/access ") {
+            let rest = trimmed.strip_prefix("/access").map(str::trim).unwrap_or("");
+            return Some(self.handle_access_slash(rest));
+        }
+        if trimmed == "/taint" || trimmed.starts_with("/taint ") {
+            let rest = trimmed.strip_prefix("/taint").map(str::trim).unwrap_or("");
+            return Some(self.handle_taint_slash(rest, interactive_foreground));
+        }
+        if trimmed == "/project" || trimmed.starts_with("/project ") {
+            let ws_root = self.tools.workspace_root().path();
+            return Some(ops_panel::handle_project_slash_persisted(
+                &ws_root,
+                &self.config.phi.policy,
+                trimmed,
+            ));
+        }
+        if trimmed == "/phi" || trimmed.starts_with("/phi ") {
+            let ws_root = self.tools.workspace_root().path();
+            let mut tracker =
+                crate::phi::project_tracker::ProjectTracker::load_for_workspace(&ws_root)
+                    .unwrap_or_default();
+            let before = tracker.clone();
+            let rendered = ops_panel::handle_phi_slash(
+                &mut self.config.phi.policy,
+                &mut tracker,
+                &ws_root,
+                trimmed,
+            );
+            if tracker != before {
+                if let Err(err) = tracker.save_for_workspace(&ws_root) {
+                    return Some(format!(
+                        "{rendered}\nWarning: failed to persist .selfware/phi_projects.json: {err}"
+                    ));
+                }
+            }
+            return Some(rendered);
+        }
+        if trimmed == "/tour"
+            || trimmed.starts_with("/tour ")
+            || trimmed == "/walkthrough"
+            || trimmed.starts_with("/walkthrough ")
+        {
+            let arg = trimmed
+                .strip_prefix("/tour")
+                .or_else(|| trimmed.strip_prefix("/walkthrough"))
+                .map(str::trim)
+                .unwrap_or("");
+            let step = arg.parse::<usize>().ok();
+            let ws_root = self.tools.workspace_root().path();
+            return Some(crate::cli::tour_cmd::format_walkthrough_text(
+                step, &ws_root,
+            ));
+        }
+        None
+    }
+
+    /// Execute `/access [status | check [path] | allow <dir> | revoke <dir>]` live in-session,
+    /// snapshotting `DevicePreImage::AccessState` into `self.device_journal` for causal `/undo`+`/redo`.
+    pub fn handle_access_slash(&mut self, args: &str) -> String {
+        use std::path::{Component, Path, PathBuf};
+
+        let trimmed = args.trim();
+        let (verb, rest) = match trimmed.find(char::is_whitespace) {
+            Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+            None => (trimmed, ""),
+        };
+        let verb_lower = verb.to_ascii_lowercase();
+
+        match verb_lower.as_str() {
+            "" | "status" | "list" => {
+                let ws_root = self.tools.workspace_root().path();
+                format!(
+                    "🔐 Session Access Status\n  workspace:      {}\n  allowed_paths:  {:?}\n  denied_paths:   {} configured (+ built-in defaults)\n  taint_airlock:  {}\n  undo_journal:   {} undoable / {} redoable device tx\n  usage:          /access [status | check <path> | allow <dir> | revoke <dir>]",
+                    ws_root.display(),
+                    self.config.safety.allowed_paths,
+                    self.config.safety.denied_paths.len(),
+                    if self.effective_session_taint().is_tainted() {
+                        "TAINTED"
+                    } else {
+                        "CLEAN"
+                    },
+                    self.device_journal.len(),
+                    self.device_journal.redo_len(),
+                )
+            }
+            "help" | "--help" | "-h" => [
+                "Usage: /access [status | check [path] | allow <dir> | revoke <dir>]",
+                "  /access status       — inspect live session allowed_paths, taint airlock, and undo journal",
+                "  /access check <path> — test whether <path> is permitted under active safety policy",
+                "  /access allow <dir>  — validate & grant <dir>/** live in-session (reversible via /undo)",
+                "  /access revoke <dir> — revoke <dir>/** live in-session (reversible via /undo)",
+            ]
+            .join("\n"),
+            "check" => {
+                let target = strip_matching_quotes(rest);
+                if target.is_empty() {
+                    return self.handle_access_slash("status");
+                }
+                let call = crate::api::types::ToolCall {
+                    id: "access_slash_check".to_string(),
+                    call_type: "function".to_string(),
+                    function: crate::api::types::ToolFunction {
+                        name: "file_read".to_string(),
+                        arguments: serde_json::json!({ "path": target }).to_string(),
+                    },
+                };
+                match self.safety.check_tool_call(&call) {
+                    Ok(()) => format!(
+                        "✓ Access allowed for `{target}` under active session safety policy."
+                    ),
+                    Err(err) => format!("✗ Access denied for `{target}`: {err}"),
+                }
+            }
+            "allow" | "add" => {
+                let raw_dir = strip_matching_quotes(rest);
+                if raw_dir.is_empty() {
+                    return "Usage: /access allow <dir>".to_string();
+                }
+                if let Some(reason) =
+                    crate::safety::functiongemma_guardrail::is_disallowed_allowlist_target(raw_dir)
+                {
+                    return format!("✗ Refused `/access allow {raw_dir}`: {reason}.");
+                }
+                let base_str = raw_dir
+                    .trim_end_matches("/**")
+                    .trim_end_matches("/*")
+                    .trim_end_matches(['/', '\\']);
+                if base_str.is_empty()
+                    || matches!(base_str, "~" | "." | "..")
+                    || base_str.contains(['*', '?', '['])
+                {
+                    return format!(
+                        "✗ Refused `/access allow {raw_dir}`: specify a concrete directory path without wildcards."
+                    );
+                }
+                if Path::new(base_str).components().any(|c| match c {
+                    Component::Normal(name) => {
+                        crate::safety::source_context::is_private_discovery_dir_name(name)
+                    }
+                    Component::ParentDir => true,
+                    _ => false,
+                }) {
+                    return format!(
+                        "✗ Refused `/access allow {raw_dir}`: private discovery/VCS state or traversal path cannot be allowlisted."
+                    );
+                }
+
+                let ws_root = self.tools.workspace_root().path();
+                let candidate: PathBuf = if let Some(rel_home) = base_str.strip_prefix("~/") {
+                    let Some(home) = dirs::home_dir() else {
+                        return "✗ Refused `/access allow`: home directory unavailable.".to_string();
+                    };
+                    home.join(rel_home)
+                } else {
+                    let p = Path::new(base_str);
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        ws_root.join(p)
+                    }
+                };
+
+                let meta = match std::fs::symlink_metadata(&candidate) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return format!(
+                            "✗ Refused `/access allow {raw_dir}`: directory does not exist ({e})."
+                        )
+                    }
+                };
+                if meta.file_type().is_symlink() {
+                    return format!(
+                        "✗ Refused `/access allow {raw_dir}`: target is a symlink; pass the real directory path."
+                    );
+                }
+                if !meta.file_type().is_dir() {
+                    return format!(
+                        "✗ Refused `/access allow {raw_dir}`: target is not a directory."
+                    );
+                }
+                for anc in candidate.ancestors().skip(1) {
+                    if matches!(
+                        anc.to_str(),
+                        Some("" | "/" | "/var" | "/tmp" | "/etc")
+                    ) {
+                        continue;
+                    }
+                    if std::fs::symlink_metadata(anc).is_ok_and(|m| m.file_type().is_symlink()) {
+                        return format!(
+                            "✗ Refused `/access allow {raw_dir}`: ancestor `{}` is a symlink.",
+                            anc.display()
+                        );
+                    }
+                }
+
+                let canon = match std::fs::canonicalize(&candidate) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return format!(
+                            "✗ Refused `/access allow {raw_dir}`: canonicalize failed ({e})."
+                        )
+                    }
+                };
+                if canon.components().any(|c| {
+                    matches!(c, Component::Normal(name) if crate::safety::source_context::is_private_discovery_dir_name(name))
+                }) {
+                    return format!(
+                        "✗ Refused `/access allow {raw_dir}`: canonical path `{}` enters private discovery/VCS state.",
+                        canon.display()
+                    );
+                }
+                if dirs::home_dir()
+                    .and_then(|h| std::fs::canonicalize(h).ok())
+                    .as_ref()
+                    == Some(&canon)
+                {
+                    return format!(
+                        "✗ Refused `/access allow {raw_dir}`: home root cannot be allowlisted."
+                    );
+                }
+
+                let canon_fwd = canon.to_string_lossy().replace('\\', "/");
+                if let Some(reason) =
+                    crate::safety::functiongemma_guardrail::is_disallowed_allowlist_target(
+                        &canon_fwd,
+                    )
+                {
+                    return format!(
+                        "✗ Refused `/access allow {raw_dir}` (resolves to `{canon_fwd}`): {reason}."
+                    );
+                }
+                let effective_denied = crate::config::safety::union_with_default_denied_paths(
+                    self.config.safety.denied_paths.clone(),
+                );
+                let probe_child = format!("{}/probe", canon_fwd.trim_end_matches('/'));
+                for pat in &effective_denied {
+                    if let Ok(compiled) = glob::Pattern::new(&crate::safety::checker::to_glob_form(pat))
+                    {
+                        if compiled.matches_with(
+                            &canon_fwd,
+                            crate::safety::checker::DENIED_GLOB_MATCH_OPTIONS,
+                        ) || compiled.matches_with(
+                            &probe_child,
+                            crate::safety::checker::DENIED_GLOB_MATCH_OPTIONS,
+                        ) {
+                            return format!(
+                                "✗ Refused `/access allow {raw_dir}`: matches denied path pattern `{pat}`."
+                            );
+                        }
+                    }
+                }
+
+                let entry = format!("{}/**", canon_fwd.trim_end_matches('/'));
+                if self.config.safety.allowed_paths.iter().any(|p| p == &entry) {
+                    return format!("ℹ `{entry}` is already allowed in this session.");
+                }
+
+                let safety_before = self.config.safety.clone();
+                let mut new_safety = safety_before.clone();
+                new_safety.allowed_paths.push(entry.clone());
+                let seq = self.record_device_transaction(
+                    format!("/access allow {entry}"),
+                    crate::session::device_journal::DevicePreImage::AccessState {
+                        safety_before,
+                        config_file: None,
+                        trust_file: None,
+                        modes_before: Vec::new(),
+                    },
+                );
+                self.reload_safety_config(new_safety);
+                format!(
+                    "✓ Allowed `{entry}` live in-session (undo_seq #{seq}; use `/undo` to revert)."
+                )
+            }
+            "revoke" | "remove" | "deny" => {
+                let raw_dir = strip_matching_quotes(rest);
+                if raw_dir.is_empty() {
+                    return "Usage: /access revoke <dir>".to_string();
+                }
+                let raw_fwd = raw_dir.replace('\\', "/");
+                let base_fwd = raw_fwd
+                    .trim_end_matches("/**")
+                    .trim_end_matches("/*")
+                    .trim_end_matches('/')
+                    .to_string();
+                let mut targets = vec![raw_fwd.clone()];
+                if !base_fwd.is_empty() {
+                    targets.push(base_fwd.clone());
+                    targets.push(format!("{base_fwd}/**"));
+                    let ws_root = self.tools.workspace_root().path();
+                    let p = Path::new(&base_fwd);
+                    let joined = if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        ws_root.join(p)
+                    };
+                    let joined_fwd = joined.to_string_lossy().replace('\\', "/");
+                    targets.push(format!("{}/**", joined_fwd.trim_end_matches('/')));
+                    if let Ok(canon) = std::fs::canonicalize(&joined) {
+                        let cf = canon.to_string_lossy().replace('\\', "/");
+                        targets.push(cf.clone());
+                        targets.push(format!("{}/**", cf.trim_end_matches('/')));
+                    }
+                }
+
+                let safety_before = self.config.safety.clone();
+                let mut new_safety = safety_before.clone();
+                let before_len = new_safety.allowed_paths.len();
+                new_safety
+                    .allowed_paths
+                    .retain(|entry| !targets.iter().any(|t| t == entry));
+                let removed = before_len.saturating_sub(new_safety.allowed_paths.len());
+                if removed == 0 {
+                    return format!(
+                        "ℹ No matching entry for `{raw_dir}` in active session `allowed_paths` ({:?}).",
+                        self.config.safety.allowed_paths
+                    );
+                }
+                let seq = self.record_device_transaction(
+                    format!("/access revoke {raw_dir}"),
+                    crate::session::device_journal::DevicePreImage::AccessState {
+                        safety_before,
+                        config_file: None,
+                        trust_file: None,
+                        modes_before: Vec::new(),
+                    },
+                );
+                self.reload_safety_config(new_safety);
+                format!(
+                    "✓ Revoked {removed} allowlist entry/entries for `{raw_dir}` live in-session (undo_seq #{seq}; use `/undo` to restore)."
+                )
+            }
+            _ => "Usage: /access [status | check [path] | allow <dir> | revoke <dir>]".to_string(),
+        }
+    }
+
+    /// Inspect or explicitly declassify session taint (`/taint [status | clear]`).
+    /// Declassification is restricted to genuine foreground interactive user input.
+    pub fn handle_taint_slash(&mut self, args: &str, interactive_foreground: bool) -> String {
+        let sub = args.trim().to_ascii_lowercase();
+        match sub.as_str() {
+            "" | "status" | "inspect" => {
+                let taint = self.effective_session_taint();
+                if !taint.is_tainted() {
+                    "🛡 Taint Airlock: CLEAN (no untrusted external or outside-workspace data ingested).".to_string()
+                } else {
+                    format!(
+                        "🛡 Taint Airlock: TAINTED\n  untrusted_external_ingested:        {}\n  personal_outside_workspace_ingested: {}\n  provenance ({}):                     {}\n  remediation:                        Run `/taint clear` in interactive chat after verifying context is safe.",
+                        taint.untrusted_external_ingested,
+                        taint.personal_outside_workspace_ingested,
+                        taint.provenance.len(),
+                        taint.provenance.join(", "),
+                    )
+                }
+            }
+            "clear" | "declassify" | "reset" => {
+                if !interactive_foreground
+                    || self.supervised_background
+                    || self.subagent_depth > 0
+                    || crate::supervision::run_supervisor::is_in_supervised_subagent_scope()
+                    || matches!(
+                        self.config.execution_mode,
+                        crate::config::ExecutionMode::Daemon
+                    )
+                {
+                    return "✗ Refused `/taint clear`: declassification requires a genuine foreground interactive user command.".to_string();
+                }
+                if !self.effective_session_taint().is_tainted() {
+                    return "ℹ Taint Airlock is already clean.".to_string();
+                }
+                match self.declassify_session_taint_by_interactive_user() {
+                    Ok(origins) => format!(
+                        "✓ Declassified session taint ({origins} provenance origin(s) cleared by interactive user)."
+                    ),
+                    Err(err) => format!(
+                        "✗ Failed to declassify session taint (checkpoint persistence failed; taint remains active): {err}"
+                    ),
+                }
+            }
+            _ => "Usage: /taint [status | clear]".to_string(),
+        }
+    }
+}
+
+fn strip_matching_quotes(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    }
+}
+
+fn resolve_schedule_slash_store_path(
+    rest: &str,
+    ws_root: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let mut parts = rest.split_whitespace();
+    while let Some(tok) = parts.next() {
+        if tok == "--store" {
+            if let Some(p) = parts.next() {
+                let pb = std::path::PathBuf::from(strip_matching_quotes(p));
+                return Some(if pb.is_absolute() {
+                    pb
+                } else {
+                    ws_root.join(pb)
+                });
+            }
+        } else if let Some(val) = tok.strip_prefix("--store=") {
+            let pb = std::path::PathBuf::from(strip_matching_quotes(val));
+            return Some(if pb.is_absolute() {
+                pb
+            } else {
+                ws_root.join(pb)
+            });
+        }
+    }
+    dirs::home_dir().map(|h| h.join(".selfware").join("schedules.json"))
 }
 
 #[cfg(test)]
@@ -4613,5 +5156,356 @@ mod endpoint_slash_tests {
         assert_eq!(agent.config().endpoint, "https://llm.selfware.design/v1");
         assert_eq!(agent.config().model, "deepseek-v4.1-flash");
         assert_eq!(agent.config().context_length, 131_072);
+    }
+}
+
+#[cfg(test)]
+mod ops_access_taint_tests {
+    use super::*;
+
+    struct ResetGlobalSafetyGuard;
+    impl Drop for ResetGlobalSafetyGuard {
+        fn drop(&mut self) {
+            crate::tools::file::reset_safety_config_for_tests();
+        }
+    }
+
+    #[tokio::test]
+    async fn access_allow_revoke_and_causal_undo_redo_interleave_with_file_edits_and_model_switch()
+    {
+        let _reset_safety = ResetGlobalSafetyGuard;
+        let ws = tempfile::tempdir().expect("ws");
+        let extra = tempfile::tempdir().expect("extra");
+        let extra_canon = std::fs::canonicalize(extra.path()).expect("canon extra");
+        let extra_file = extra_canon.join("notes.txt");
+        std::fs::write(&extra_file, "outside ok\n").unwrap();
+
+        let mut cfg = crate::config::Config {
+            endpoint: "http://127.0.0.1:9/v1".to_string(),
+            model: "boot-assistant".to_string(),
+            ..Default::default()
+        };
+        let ws_canon = std::fs::canonicalize(ws.path()).expect("canon ws");
+        cfg.safety.allowed_paths = vec![format!("{}/**", ws_canon.to_string_lossy())];
+        let mut agent = Agent::new(cfg).await.expect("agent");
+
+        // Reject forbidden / private / symlink allow targets
+        for bad in ["~", "~/**", "/", ".claude"] {
+            let out = agent.handle_access_slash(&format!("allow {bad}"));
+            assert!(out.contains("Refused"), "expected refusal for {bad}: {out}");
+        }
+        #[cfg(unix)]
+        {
+            let link_path = ws_canon.join("sym_extra");
+            std::os::unix::fs::symlink(&extra_canon, &link_path).unwrap();
+            let sym_out = agent.handle_access_slash(&format!("allow {}", link_path.display()));
+            assert!(
+                sym_out.contains("Refused"),
+                "symlink must be refused: {sym_out}"
+            );
+        }
+
+        // Before `/access allow`, check denies `extra_file`
+        let denied = agent.handle_access_slash(&format!("check {}", extra_file.display()));
+        assert!(denied.contains("Access denied"), "{denied}");
+
+        // Action 1 (Edit #1): edit file_a in workspace
+        let file_a = ws_canon.join("a.rs");
+        std::fs::write(&file_a, "v0\n").unwrap();
+        agent
+            .edit_history
+            .create_checkpoint(crate::session::edit_history::EditAction::FileEdit {
+                path: file_a.clone(),
+                tool: "file_edit".to_string(),
+            });
+        agent
+            .edit_history
+            .add_file_to_current(crate::session::edit_history::FileSnapshot::new(
+                file_a.clone(),
+                "v0\n".to_string(),
+            ));
+        std::fs::write(&file_a, "v1\n").unwrap();
+
+        // Action 2 (Device #1): `/access allow <extra>`
+        let allow_out = agent.handle_access_slash(&format!("allow {}", extra_canon.display()));
+        assert!(allow_out.contains("Allowed"), "{allow_out}");
+        let allowed = agent.handle_access_slash(&format!("check {}", extra_file.display()));
+        assert!(allowed.contains("Access allowed"), "{allowed}");
+
+        // Action 3 (Edit #2): edit file_a v1 -> v2
+        agent
+            .edit_history
+            .create_checkpoint(crate::session::edit_history::EditAction::FileEdit {
+                path: file_a.clone(),
+                tool: "file_edit".to_string(),
+            });
+        agent
+            .edit_history
+            .add_file_to_current(crate::session::edit_history::FileSnapshot::new(
+                file_a.clone(),
+                "v1\n".to_string(),
+            ));
+        std::fs::write(&file_a, "v2\n").unwrap();
+
+        // Action 4 (Device #2): model switch
+        agent.switch_model("qwen3-coder").unwrap();
+        assert_eq!(agent.model(), "qwen3-coder");
+
+        // Causal Undo 4 -> 3 -> 2 -> 1
+        let u4 = agent.undo_last_edit().await;
+        assert!(
+            u4.contains("Undone") && agent.model() == "boot-assistant",
+            "{u4}"
+        );
+        assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "v2\n");
+
+        let u3 = agent.undo_last_edit().await;
+        assert!(u3.contains("Undone"), "{u3}");
+        assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "v1\n");
+        assert!(agent
+            .handle_access_slash(&format!("check {}", extra_file.display()))
+            .contains("Access allowed"));
+
+        let u2 = agent.undo_last_edit().await;
+        assert!(u2.contains("Undone"), "{u2}");
+        assert!(agent
+            .handle_access_slash(&format!("check {}", extra_file.display()))
+            .contains("Access denied"));
+
+        let u1 = agent.undo_last_edit().await;
+        assert!(u1.contains("Undone"), "{u1}");
+        assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "v0\n");
+
+        // Causal Redo 1 -> 2 -> 3 -> 4
+        let r1 = agent.redo_last_edit().await;
+        assert!(r1.contains("Reapplied") && std::fs::read_to_string(&file_a).unwrap() == "v1\n");
+        let r2 = agent.redo_last_edit().await;
+        assert!(r2.contains("Reapplied"));
+        assert!(agent
+            .handle_access_slash(&format!("check {}", extra_file.display()))
+            .contains("Access allowed"));
+        let r3 = agent.redo_last_edit().await;
+        assert!(r3.contains("Reapplied") && std::fs::read_to_string(&file_a).unwrap() == "v2\n");
+        let r4 = agent.redo_last_edit().await;
+        assert!(r4.contains("Reapplied") && agent.model() == "qwen3-coder");
+    }
+
+    #[tokio::test]
+    async fn ops_panel_and_taint_slash_dispatch_enforce_foreground_declassification() {
+        let cfg = crate::config::Config {
+            endpoint: "http://127.0.0.1:9/v1".to_string(),
+            model: "boot-assistant".to_string(),
+            ..Default::default()
+        };
+        let mut agent = Agent::new(cfg).await.expect("agent");
+
+        for cmd in [
+            "/agents",
+            "/ps",
+            "/models",
+            "/access status",
+            "/taint",
+            "/project status",
+            "/phi policy show",
+        ] {
+            let out = agent
+                .dispatch_ops_or_security_slash(cmd, true)
+                .await
+                .expect("handled");
+            assert!(!out.trim().is_empty(), "{cmd} returned empty");
+        }
+
+        let updated_policy = agent
+            .dispatch_ops_or_security_slash("/phi policy set focus_mode=deep_work timebox=45", true)
+            .await
+            .expect("phi policy set handled");
+        assert!(updated_policy.contains("focus_mode=deep_work"));
+        assert_eq!(
+            agent.config.phi.policy.focus_mode,
+            crate::phi::project_policy::PhiFocusMode::DeepWork
+        );
+
+        agent.session_taint.mark(
+            crate::safety::taint_airlock::TaintKind::UntrustedExternalIngested,
+            "https://untrusted.example/payload",
+        );
+        assert!(agent.session_taint.is_tainted());
+
+        // Background/non-foreground declassification must be refused
+        let refused = agent.handle_taint_slash("clear", false);
+        assert!(refused.contains("Refused") && agent.session_taint.is_tainted());
+
+        // Foreground interactive user declassification succeeds
+        let cleared = agent.handle_taint_slash("clear", true);
+        assert!(cleared.contains("Declassified") && !agent.session_taint.is_tainted());
+    }
+
+    #[tokio::test]
+    async fn resume_completion_line_reports_caveat_instead_of_clean_task_finished() {
+        use crate::agent::failure_mode::{
+            FailureKind, FailureMode, VERIFICATION_NOT_PERFORMED_NOTE,
+        };
+
+        let cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        let mut agent = Agent::new(cfg).await.expect("agent");
+
+        // 1. Unclassified Ok(()) must report caveat, not "task finished".
+        let unclassified = super::render_interactive_resume_completion(&agent);
+        assert!(
+            unclassified.contains("Finished with caveat")
+                && !unclassified.contains("task finished"),
+            "{unclassified}"
+        );
+
+        // 2. Caveated Success/NoChange must report `Finished with caveat — <caveat>`.
+        let caveated = FailureMode {
+            kind: FailureKind::Success,
+            evidence: format!("1 shell edit; {VERIFICATION_NOT_PERFORMED_NOTE}"),
+            advice: "run verification".to_string(),
+            restored_files: Vec::new(),
+        };
+        assert!(!caveated.is_clean_success());
+        agent.set_last_run_failure_mode_for_test(Some(caveated));
+        let cav_line = super::render_interactive_resume_completion(&agent);
+        assert!(
+            cav_line.contains("Finished with caveat —") && !cav_line.contains("task finished"),
+            "{cav_line}"
+        );
+        assert!(
+            cav_line.contains("continue chatting, or /resume to pick another"),
+            "{cav_line}"
+        );
+
+        // 3. Clean ✅ completion earns `"  task finished — continue chatting..."`.
+        let clean = FailureMode {
+            kind: FailureKind::Success,
+            evidence: "1 edit; verification passed".to_string(),
+            advice: "-".to_string(),
+            restored_files: Vec::new(),
+        };
+        assert!(clean.is_clean_success());
+        agent.set_last_run_failure_mode_for_test(Some(clean));
+        let clean_line = super::render_interactive_resume_completion(&agent);
+        assert_eq!(
+            clean_line,
+            "  task finished — continue chatting, or /resume to pick another"
+        );
+    }
+
+    #[tokio::test]
+    async fn workdir_and_access_undo_redo_reverts_and_reapplies_workdir_config_and_trust() {
+        let initial_ws = tempfile::tempdir().expect("initial ws");
+        let target_ws = tempfile::tempdir().expect("target ws");
+        let trust_home = tempfile::tempdir().expect("trust home");
+        let initial_canon = std::fs::canonicalize(initial_ws.path()).unwrap();
+        let target_canon = std::fs::canonicalize(target_ws.path()).unwrap();
+        std::fs::write(
+            initial_canon.join("Cargo.toml"),
+            "[package]\nname=\"initial\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            target_canon.join("Cargo.toml"),
+            "[package]\nname=\"target\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let cfg_path = initial_canon.join("selfware.toml");
+        std::fs::write(&cfg_path, "[safety]\nallowed_paths = [\"./**\"]\n").unwrap();
+        let trust_path = trust_home.path().join("trusted_repos");
+        std::fs::write(&trust_path, "# trusted\n").unwrap();
+
+        let mut cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        cfg.safety.allowed_paths = vec![format!("{}/**", initial_canon.display())];
+
+        let mut agent = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(initial_canon.clone()),
+            Agent::new(cfg),
+        )
+        .await
+        .expect("agent");
+        agent.set_r4_persist_overrides(Some(crate::agent::R4PersistOverrides {
+            config_path: Some(cfg_path.clone()),
+            home_dir: None,
+            trust_file: Some(trust_path.clone()),
+        }));
+
+        assert_eq!(agent.safety.working_dir(), initial_canon);
+        assert_eq!(agent.tools.workspace_root().path(), initial_canon);
+
+        // Apply R4 switch-workdir + persistent allowed_path + checkout trust update.
+        let outcome = agent
+            .apply_workdir_and_access_update(
+                Some(target_canon.clone()),
+                Some(target_canon.clone()),
+                true,
+                true,
+                "Switch working directory to target",
+            )
+            .await
+            .expect("apply workdir and access");
+        assert!(outcome.is_some());
+        assert_eq!(agent.safety.working_dir(), target_canon);
+        assert_eq!(agent.tools.workspace_root().path(), target_canon);
+        let cfg_after_apply = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(cfg_after_apply.contains(&target_canon.to_string_lossy().to_string()));
+        let trust_after_apply = std::fs::read_to_string(&trust_path).unwrap();
+        assert!(
+            trust_after_apply.contains(&cfg_path.to_string_lossy().to_string())
+                || trust_after_apply.contains(&target_canon.to_string_lossy().to_string()),
+            "{trust_after_apply}"
+        );
+
+        // Record a normal file edit snapshot after the R4 device journal entry, and confirm
+        // causal /undo unwinds the edit first, then the WorkdirAndAccess entry.
+        let edit_target = target_canon.join("lib.rs");
+        std::fs::write(&edit_target, "before\n").unwrap();
+        let before_snapshot =
+            crate::session::edit_history::FileSnapshot::new(edit_target.clone(), "before\n".into());
+        agent
+            .edit_history
+            .create_checkpoint(crate::session::edit_history::EditAction::FileEdit {
+                path: edit_target.clone(),
+                tool: "file_write".to_string(),
+            });
+        agent.edit_history.add_file_to_current(before_snapshot);
+        std::fs::write(&edit_target, "after\n").unwrap();
+
+        let undo1 = agent.undo_last_edit().await;
+        assert!(undo1.contains("Undone"), "{undo1}");
+        assert_eq!(std::fs::read_to_string(&edit_target).unwrap(), "before\n");
+        assert_eq!(agent.safety.working_dir(), target_canon);
+
+        let undo2 = agent.undo_last_edit().await;
+        assert!(undo2.contains("Undone"), "{undo2}");
+        assert_eq!(agent.safety.working_dir(), initial_canon);
+        assert_eq!(agent.tools.workspace_root().path(), initial_canon);
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            "[safety]\nallowed_paths = [\"./**\"]\n"
+        );
+        assert_eq!(std::fs::read_to_string(&trust_path).unwrap(), "# trusted\n");
+
+        // /redo restores WorkdirAndAccess cleanly (workdir + config + trust).
+        let redo1 = agent.redo_last_edit().await;
+        assert!(redo1.contains("Reapplied"), "{redo1}");
+        assert_eq!(agent.safety.working_dir(), target_canon);
+        assert_eq!(agent.tools.workspace_root().path(), target_canon);
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), cfg_after_apply);
+        assert_eq!(
+            std::fs::read_to_string(&trust_path).unwrap(),
+            trust_after_apply
+        );
+    }
+}
+
+pub(crate) fn render_interactive_resume_completion(agent: &Agent) -> String {
+    if crate::cli::earns_task_complete_banner(agent) {
+        "  task finished — continue chatting, or /resume to pick another".to_string()
+    } else {
+        let caveat = crate::cli::agent_nonfailure_caveat(agent)
+            .or_else(|| agent.grounding_status().and_then(|g| g.warning_note()))
+            .unwrap_or_else(|| "outcome not classified".to_string());
+        format!("  Finished with caveat — {caveat} (continue chatting, or /resume to pick another)")
     }
 }

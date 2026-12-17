@@ -19,6 +19,8 @@ pub enum BackendType {
     Sglang,
     Ollama,
     LlamaServer,
+    /// Built-in pure-Rust in-process OpenAI-compatible GGUF engine (`selfware-rust-native`).
+    InProcessRust,
     OpenAI,
     Unknown,
 }
@@ -30,6 +32,7 @@ impl BackendType {
             Self::Sglang => "SGLang",
             Self::Ollama => "Ollama",
             Self::LlamaServer => "llama.cpp",
+            Self::InProcessRust => crate::engine::NATIVE_ENGINE_LABEL,
             Self::OpenAI => "OpenAI",
             Self::Unknown => "Unknown",
         }
@@ -101,9 +104,21 @@ impl AutoConfigurator {
         )
     }
 
+    fn assert_endpoint_safe(&self) -> Result<()> {
+        self.assert_credential_safe()?;
+        if crate::safety::functiongemma_guardrail::check_ssrf_metadata_url(&self.endpoint).is_some()
+        {
+            anyhow::bail!(
+                "Refused link-local, metadata, zone-ID, or nonstandard-loopback SSRF endpoint URL: {}",
+                crate::config::redact_endpoint(&self.endpoint)
+            );
+        }
+        Ok(())
+    }
+
     /// Fetch available models from the /models endpoint.
     pub async fn fetch_models(&self) -> Result<Vec<ModelInfo>> {
-        self.assert_credential_safe()?;
+        self.assert_endpoint_safe()?;
         let url = format!("{}/models", self.endpoint);
         let redacted_url = crate::llm_doctor::redact_url_for_display(&url);
         debug!("Fetching models from {redacted_url}");
@@ -191,6 +206,7 @@ impl AutoConfigurator {
 
     /// Run capability detection tests against a model.
     pub async fn run_tests(&self, model: &str) -> Result<DetectionResults> {
+        self.assert_endpoint_safe()?;
         let models = self.fetch_models().await?;
 
         // Validate model name exists in available models
@@ -483,7 +499,7 @@ impl AutoConfigurator {
     }
 
     async fn test_chat(&self, model: &str, extra_body: Option<Value>) -> Result<Value> {
-        self.assert_credential_safe()?;
+        self.assert_endpoint_safe()?;
         let url = format!("{}/chat/completions", self.endpoint);
         let mut body = json!({
             "model": model,
@@ -555,7 +571,7 @@ impl AutoConfigurator {
     }
 
     async fn test_streaming(&self, model: &str) -> bool {
-        if self.assert_credential_safe().is_err() {
+        if self.assert_endpoint_safe().is_err() {
             return false;
         }
         let url = format!("{}/chat/completions", self.endpoint);
@@ -579,7 +595,7 @@ impl AutoConfigurator {
     }
 
     async fn test_function_calling(&self, model: &str) -> bool {
-        if self.assert_credential_safe().is_err() {
+        if self.assert_endpoint_safe().is_err() {
             return false;
         }
         let url = format!("{}/chat/completions", self.endpoint);
@@ -636,7 +652,12 @@ impl AutoConfigurator {
 
 fn detect_backend(owned_by: &str) -> BackendType {
     let lower = owned_by.to_lowercase();
-    if lower.contains("vllm") {
+    if lower.contains(crate::engine::NATIVE_ENGINE_LABEL)
+        || lower == "in-process-rust"
+        || lower == "selfware"
+    {
+        BackendType::InProcessRust
+    } else if lower.contains("vllm") {
         BackendType::Vllm
     } else if lower.contains("sglang") {
         BackendType::Sglang
@@ -648,6 +669,38 @@ fn detect_backend(owned_by: &str) -> BackendType {
         BackendType::OpenAI
     } else {
         BackendType::Unknown
+    }
+}
+
+/// Discover a running local OpenAI-compatible endpoint, or auto-start the native
+/// pure-Rust local GGUF server (`selfware-rust-native`) when a verified boot model
+/// is present on disk (requiring zero external `llama-server` binary).
+pub async fn discover_or_start_local_endpoint_for_autoconfig() -> Result<Option<String>> {
+    let endpoints = crate::config::unpack::scan_local_endpoints().await;
+    if let Some(best) = endpoints.first() {
+        return Ok(Some(best.endpoint.clone()));
+    }
+
+    if !crate::config::unpack::has_verified_local_boot_model() {
+        return Ok(None);
+    }
+
+    match crate::boot::model::ensure_background_boot_server_for_model_with_context_provenance(
+        None, None, false,
+    )
+    .await
+    {
+        Ok(base_url)
+            if crate::boot::model::active_boot_server_kind()
+                != Some(crate::engine::EngineKind::StubHarness) =>
+        {
+            Ok(Some(base_url))
+        }
+        Ok(_) => Ok(None),
+        Err(err) => {
+            debug!("Native boot server unavailable during auto-config discovery: {err:#}");
+            Ok(None)
+        }
     }
 }
 

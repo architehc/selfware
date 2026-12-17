@@ -666,6 +666,7 @@ fn hardware_probe_cgroup_vulkan_m5_kfd_and_10_profile_simulation_matrix() {
         metal_working_set_mb: None,
         disk_available_mb: Some(102_400),
         simulated: true,
+        probed_in_process: false,
     };
     assert_eq!(hw_amd_unmeasured.usable_discrete_vram_mb(), 0);
     assert!(!hw_amd_unmeasured.can_fit_cohort_model(INKLING_2_MINI_MODEL_ID, 32_768));
@@ -710,6 +711,7 @@ fn hardware_probe_cgroup_vulkan_m5_kfd_and_10_profile_simulation_matrix() {
         metal_working_set_mb: None,
         disk_available_mb: None,
         simulated: false,
+        probed_in_process: false,
     };
     assert_eq!(
         hw_ryzen_igpu.preferred_backend(),
@@ -743,6 +745,7 @@ fn hardware_probe_cgroup_vulkan_m5_kfd_and_10_profile_simulation_matrix() {
         metal_working_set_mb: None,
         disk_available_mb: None,
         simulated: false,
+        probed_in_process: false,
     };
     assert_eq!(
         hw_12gb_busy.recommended_cohort_model_id(),
@@ -855,6 +858,7 @@ fn execution_plans_vulkan_guard_strata_v02_args_and_ipc_wire_format() {
         metal_working_set_mb: None,
         disk_available_mb: None,
         simulated: false,
+        probed_in_process: false,
     };
 
     // 1. Bonsai on M5 macOS auto-sets PrismML runtime + -np 1 --min-p 0 + Metal quirk.
@@ -996,7 +1000,7 @@ fn execution_plans_vulkan_guard_strata_v02_args_and_ipc_wire_format() {
     );
 
     let hw_cuda = HardwareProfile::from_json_str(
-        r#"{"os":"linux","arch":"x86_64","cpu_brand":"AMD EPYC","cpu_cores":32,"cpu_isa":"X86Avx512Vnni","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"disk_available_mb":512000,"gpus":[{"vendor":"Nvidia","name":"RTX 4090","vram_total_mb":24576,"vram_free_mb":22000,"vram_free_measured":true,"unified_memory":false}]}"#,
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"AMD EPYC","cpu_cores":32,"cpu_isa":"X86Avx512Vnni","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"disk_available_mb":512000,"cuda_driver_version":[12,8],"gpus":[{"vendor":"Nvidia","name":"RTX 4090","vram_total_mb":24576,"vram_free_mb":22000,"vram_free_measured":true,"unified_memory":false}]}"#,
     )
     .unwrap();
     let strata_cuda_plan = plan_cohort_execution(
@@ -1289,25 +1293,31 @@ fn honest_engine_status_probes_live_health_and_rejects_idle_or_stub_false_positi
         Some(format!("http://127.0.0.1:{stub_port}/v1").as_str())
     );
 
-    // 4. Live neural server (`"status": "ok"` + `/v1/models`) -> neural_inference=true!
+    // 4. Live neural server (`"status": "ok"` + `/v1/models`) without Prism `/health`/`/props` proof
+    //    -> neural_inference=true and classified honestly as ManagedLlamaUpstream (even if model ID has `bonsai`/`ptq1`).
     let live_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let live_port = live_listener.local_addr().unwrap().port();
     let live_handle = std::thread::spawn(move || {
-        for _ in 0..2 {
+        for _ in 0..3 {
             if let Ok((mut stream, _)) = live_listener.accept() {
                 let mut req_buf = [0u8; 512];
                 let n = stream.read(&mut req_buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&req_buf[..n]);
-                let body = if req.starts_with("GET /v1/models") {
-                    r#"{"object":"list","data":[{"id":"ternary-bonsai-2.5-27b-ptq1","owned_by":"llamacpp","meta":{"n_ctx":32768}}]}"#
+                let resp = if req.starts_with("GET /props") {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
                 } else {
-                    r#"{"status":"ok","slots_idle":1,"model":"ternary-bonsai-2.5-27b-ptq1"}"#
+                    let body = if req.starts_with("GET /v1/models") {
+                        r#"{"object":"list","data":[{"id":"ternary-bonsai-2.5-27b-ptq1","owned_by":"llamacpp","meta":{"n_ctx":32768}}]}"#
+                    } else {
+                        r#"{"status":"ok","slots_idle":1,"model":"ternary-bonsai-2.5-27b-ptq1"}"#
+                    };
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
                 };
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
                 let _ = stream.write_all(resp.as_bytes());
             }
         }
@@ -1320,10 +1330,203 @@ fn honest_engine_status_probes_live_health_and_rejects_idle_or_stub_false_positi
         Duration::from_millis(250),
     );
     live_handle.join().unwrap();
-    assert_eq!(live_report.kind, EngineKind::ManagedLlamaPrism);
+    assert_eq!(live_report.kind, EngineKind::ManagedLlamaUpstream);
     assert!(live_report.neural_inference);
     assert_eq!(
         live_report.model_id.as_deref(),
+        Some("ternary-bonsai-2.5-27b-ptq1")
+    );
+
+    // 4a. Non-Prism live server MUST stay `ManagedLlamaUpstream` even when `discovered_bin`
+    //     points to a genuinely archive-verified `LlamaPrism` runtime pack on disk!
+    {
+        use crate::boot::model::sha256_file;
+        use crate::engine::runtime_catalog::{
+            preferred_tar_executable, probe_local_engine_status_with_catalog,
+            verified_pinned_pack_for_binary_in, write_verified_pack_marker,
+        };
+        use crate::safety::process_env::SanitizedEnvExt;
+
+        let prism_tmp = tempfile::tempdir().unwrap();
+        let pkg_src = prism_tmp.path().join("pkg_src").join("build").join("bin");
+        std::fs::create_dir_all(&pkg_src).unwrap();
+        let prism_bin_payload = b"#!/bin/sh\necho 'version: 13000 (b13000)'\n";
+        let staged_prism_bin = pkg_src.join("llama-server");
+        std::fs::write(&staged_prism_bin, prism_bin_payload).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&staged_prism_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&staged_prism_bin, perms).unwrap();
+        }
+        let archive_name = "llama-prism-test-pack.tar.gz";
+        let built_tar = prism_tmp.path().join(archive_name);
+        let tar_bin = preferred_tar_executable();
+        let tar_st = std::process::Command::new(&tar_bin)
+            .sanitized_env()
+            .arg("-czf")
+            .arg(&built_tar)
+            .arg("-C")
+            .arg(prism_tmp.path().join("pkg_src"))
+            .arg("build")
+            .status()
+            .expect("pack LlamaPrism test tar.gz");
+        assert!(tar_st.success());
+        let archive_bytes = std::fs::read(&built_tar).unwrap();
+        let archive_sha: &'static str =
+            Box::leak(sha256_file(&built_tar).unwrap().into_boxed_str());
+
+        let prism_pack = RuntimePackSpec {
+            family: RuntimeFamily::LlamaPrism,
+            version: "b13000-prism",
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            backend: AcceleratorBackend::CpuPortable,
+            archive_name,
+            url: "http://127.0.0.1:9/llama-prism-test-pack.tar.gz",
+            sha256: archive_sha,
+            size_bytes: archive_bytes.len() as u64,
+        };
+        let boot_cache = prism_tmp.path().join("boot_cache");
+        let prism_bin_dir = boot_cache.join(prism_pack.install_subdir());
+        std::fs::create_dir_all(&prism_bin_dir).unwrap();
+        std::fs::write(boot_cache.join(archive_name), &archive_bytes).unwrap();
+        let verified_prism_bin = prism_bin_dir.join("llama-server");
+        std::fs::write(&verified_prism_bin, prism_bin_payload).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&verified_prism_bin)
+                .unwrap()
+                .permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&verified_prism_bin, perms).unwrap();
+        }
+        write_verified_pack_marker(&prism_bin_dir, prism_pack.sha256, &verified_prism_bin).unwrap();
+
+        let prism_catalog = [prism_pack];
+        let verified_pack = verified_pinned_pack_for_binary_in(&verified_prism_bin, &prism_catalog)
+            .expect("on-disk LlamaPrism binary must pass archive-backed pack verification");
+        assert_eq!(verified_pack.family, RuntimeFamily::LlamaPrism);
+
+        let non_prism_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let non_prism_port = non_prism_listener.local_addr().unwrap().port();
+        let non_prism_handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut stream, _)) = non_prism_listener.accept() {
+                    let mut req_buf = [0u8; 512];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let body = if req.starts_with("GET /v1/models") {
+                        r#"{"object":"list","data":[{"id":"qwen3-8b","owned_by":"llamacpp","meta":{"n_ctx":32768}}]}"#
+                    } else if req.starts_with("GET /props") {
+                        r#"{"total_slots":1,"default_generation_settings":{"n_ctx":32768,"model":"qwen3-8b"},"build_info":"b13000"}"#
+                    } else {
+                        r#"{"status":"ok","slots_idle":1,"model":"qwen3-8b"}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let non_prism_report = probe_local_engine_status_with_catalog(
+            &hw,
+            [non_prism_port],
+            None,
+            Some(&verified_prism_bin),
+            Duration::from_millis(250),
+            &prism_catalog,
+        );
+        non_prism_handle.join().unwrap();
+        assert_eq!(
+            non_prism_report.kind,
+            EngineKind::ManagedLlamaUpstream,
+            "live non-Prism server must not be relabeled ManagedLlamaPrism from on-disk pack cache"
+        );
+        assert!(non_prism_report.neural_inference);
+        assert_eq!(non_prism_report.model_id.as_deref(), Some("qwen3-8b"));
+    }
+
+    // 4b. Live neural server WITH explicit Prism `/health` proof -> ManagedLlamaPrism!
+    let prism_health_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let prism_health_port = prism_health_listener.local_addr().unwrap().port();
+    let prism_health_handle = std::thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = prism_health_listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let body = if req.starts_with("GET /v1/models") {
+                    r#"{"object":"list","data":[{"id":"ternary-bonsai-2.5-27b-ptq1","owned_by":"llamacpp","meta":{"n_ctx":32768}}]}"#
+                } else {
+                    r#"{"status":"ok","slots_idle":1,"engine":"llama-prism","model":"ternary-bonsai-2.5-27b-ptq1"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+    let prism_health_report = probe_local_engine_status(
+        &hw,
+        [prism_health_port],
+        None,
+        Some(&fake_bin),
+        Duration::from_millis(250),
+    );
+    prism_health_handle.join().unwrap();
+    assert_eq!(prism_health_report.kind, EngineKind::ManagedLlamaPrism);
+    assert!(prism_health_report.neural_inference);
+    assert_eq!(
+        prism_health_report.model_id.as_deref(),
+        Some("ternary-bonsai-2.5-27b-ptq1")
+    );
+
+    // 4c. Live neural server WITH explicit Prism `/props` proof (`prism_hadamard: true`) -> ManagedLlamaPrism!
+    let prism_props_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let prism_props_port = prism_props_listener.local_addr().unwrap().port();
+    let prism_props_handle = std::thread::spawn(move || {
+        for _ in 0..3 {
+            if let Ok((mut stream, _)) = prism_props_listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let body = if req.starts_with("GET /v1/models") {
+                    r#"{"object":"list","data":[{"id":"ternary-bonsai-2.5-27b-ptq1","owned_by":"llamacpp"}]}"#
+                } else if req.starts_with("GET /props") {
+                    r#"{"engine":"llama-prism","total_slots":1,"prism_hadamard":true,"build_info":"prism-b12859"}"#
+                } else {
+                    r#"{"status":"ok","slots_idle":1,"model":"ternary-bonsai-2.5-27b-ptq1"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+    let prism_props_report = probe_local_engine_status(
+        &hw,
+        [prism_props_port],
+        None,
+        Some(&fake_bin),
+        Duration::from_millis(250),
+    );
+    prism_props_handle.join().unwrap();
+    assert_eq!(prism_props_report.kind, EngineKind::ManagedLlamaPrism);
+    assert!(prism_props_report.neural_inference);
+    assert_eq!(
+        prism_props_report.model_id.as_deref(),
         Some("ternary-bonsai-2.5-27b-ptq1")
     );
 
@@ -2934,6 +3137,7 @@ fn cli_engine_serve_parses_defaults_and_custom_flags() {
                     kv,
                     device,
                     prefix_cache,
+                    no_prefix_cache,
                     prefix_cache_idle_secs,
                 },
         }) => {
@@ -2943,7 +3147,8 @@ fn cli_engine_serve_parses_defaults_and_custom_flags() {
             assert_eq!(ctx_size, None);
             assert_eq!(kv, crate::cli::args::EngineKvMode::Q4Rot);
             assert_eq!(device, crate::cli::args::EngineDeviceMode::Auto);
-            assert!(!prefix_cache);
+            assert!(prefix_cache);
+            assert!(!no_prefix_cache);
             assert_eq!(prefix_cache_idle_secs, 300);
         }
         other => panic!("unexpected parsed command: {other:?}"),
@@ -2963,6 +3168,7 @@ fn cli_engine_serve_parses_defaults_and_custom_flags() {
                     kv,
                     device,
                     prefix_cache,
+                    no_prefix_cache,
                     prefix_cache_idle_secs,
                 },
         }) => {
@@ -2972,10 +3178,69 @@ fn cli_engine_serve_parses_defaults_and_custom_flags() {
             assert_eq!(ctx_size, None);
             assert_eq!(kv, crate::cli::args::EngineKvMode::Auto);
             assert_eq!(device, crate::cli::args::EngineDeviceMode::Auto);
-            assert!(!prefix_cache);
+            assert!(prefix_cache);
+            assert!(!no_prefix_cache);
             assert_eq!(prefix_cache_idle_secs, 300);
         }
         other => panic!("unexpected default serve command: {other:?}"),
+    }
+
+    // Explicit opt-out flags: `--no-prefix-cache` and `--prefix-cache=false`.
+    let parsed_no_prefix = crate::cli::args::Cli::try_parse_from([
+        "selfware",
+        "engine",
+        "serve",
+        "/tmp/gemma3.gguf",
+        "--no-prefix-cache",
+    ])
+    .expect("`selfware engine serve --no-prefix-cache` must parse cleanly");
+    match parsed_no_prefix.command {
+        Some(crate::cli::args::Commands::Engine {
+            command:
+                crate::cli::args::EngineCommands::Serve {
+                    prefix_cache,
+                    no_prefix_cache,
+                    ..
+                },
+        }) => {
+            assert!(no_prefix_cache);
+            assert!(!crate::cli::engine_cmd::resolve_serve_prefix_cache(
+                prefix_cache,
+                no_prefix_cache,
+                false,
+                true,
+            ));
+        }
+        other => panic!("unexpected --no-prefix-cache serve command: {other:?}"),
+    }
+
+    let parsed_eq_false = crate::cli::args::Cli::try_parse_from([
+        "selfware",
+        "engine",
+        "serve",
+        "/tmp/gemma3.gguf",
+        "--prefix-cache=false",
+    ])
+    .expect("`selfware engine serve --prefix-cache=false` must parse cleanly");
+    match parsed_eq_false.command {
+        Some(crate::cli::args::Commands::Engine {
+            command:
+                crate::cli::args::EngineCommands::Serve {
+                    prefix_cache,
+                    no_prefix_cache,
+                    ..
+                },
+        }) => {
+            assert!(!prefix_cache);
+            assert!(!no_prefix_cache);
+            assert!(!crate::cli::engine_cmd::resolve_serve_prefix_cache(
+                prefix_cache,
+                no_prefix_cache,
+                true,
+                true,
+            ));
+        }
+        other => panic!("unexpected --prefix-cache=false serve command: {other:?}"),
     }
 
     // Verify resolution precedence: explicit --ctx-size > explicit selfware.toml context_length > GGUF native context > fallback.
@@ -3164,9 +3429,17 @@ async fn native_openai_server_serves_micro_gemma3_health_chat_streaming_and_stat
     assert_eq!(engine.architecture(), "gemma3");
     assert_eq!(engine.max_context(), 64);
 
-    let handle = spawn_native_openai_server(Box::new(engine), "127.0.0.1", 0)
-        .await
-        .expect("spawn native OpenAI HTTP server");
+    let handle = spawn_native_openai_server_with_config(
+        Box::new(engine),
+        "127.0.0.1",
+        0,
+        NativeServerConfig {
+            prefix_cache: false,
+            ..NativeServerConfig::default()
+        },
+    )
+    .await
+    .expect("spawn native OpenAI HTTP server");
     let port = handle.port();
     assert!(port > 0);
 
@@ -3387,6 +3660,59 @@ async fn native_openai_server_serves_micro_gemma3_health_chat_streaming_and_stat
     .await
     .expect("post-shutdown probe");
     assert_ne!(post_shutdown.kind, EngineKind::InProcessRust);
+
+    // 6. Default `spawn_native_openai_server` (prefix_cache = true by default)
+    //    retains KV prefix state across turns on NativeGemma3Engine.
+    let default_engine = NativeGemma3Engine::load_with_kv(tmp.path(), 64, Some(KvPrecision::Q8_0))
+        .expect("load micro Gemma 3 for default prefix cache check");
+    let default_handle = spawn_native_openai_server(Box::new(default_engine), "127.0.0.1", 0)
+        .await
+        .expect("spawn default native OpenAI HTTP server");
+    assert!(default_handle.prefix_cache_enabled());
+    let default_client = reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .build()
+        .expect("loopback default client");
+    let first_resp = default_client
+        .post(format!("{}/chat/completions", default_handle.base_url()))
+        .json(&json!({
+            "model": "micro-gemma3-unit-test",
+            "messages": [{"role": "user", "content": "abc"}],
+            "max_tokens": 4,
+            "temperature": 0.0,
+            "stream": false
+        }))
+        .send()
+        .await
+        .expect("POST /v1/chat/completions default config");
+    assert_eq!(first_resp.status(), reqwest::StatusCode::OK);
+    let retained_health: Value = default_client
+        .get(default_handle.health_url())
+        .send()
+        .await
+        .expect("GET /health default config")
+        .json()
+        .await
+        .expect("parse retained health JSON");
+    assert_eq!(retained_health["prefix_cache"]["enabled"], true);
+    assert!(
+        retained_health["prefix_cache"]["cached_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "expected retained cached_tokens > 0 with default prefix_cache=true, got {}",
+        retained_health["prefix_cache"]
+    );
+    assert!(
+        retained_health["kv_cache"]["allocated_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "expected retained kv_cache.allocated_bytes > 0 with default prefix_cache=true, got {}",
+        retained_health["kv_cache"]
+    );
+    default_handle.shutdown().await;
 }
 
 #[test]
@@ -3993,6 +4319,10 @@ async fn native_server_health_dynamically_reflects_runtime_gpu_fallback_to_cpu_s
         .await
         .unwrap();
     assert_eq!(pre_health["compute_backend"], "apple-metal");
+    assert!(
+        pre_health.get("max_context").is_none(),
+        "FallbackMockModel using trait default must omit unmeasured max_context: {pre_health}"
+    );
 
     // Trigger a turn that latches runtime GPU -> CPU fallback.
     let resp = client
@@ -4395,13 +4725,25 @@ async fn probe_local_engine_status_and_cli_rendering_reflect_live_health_cpu_sim
         Some(ComputeBackendKind::AppleMetal)
     );
     assert_eq!(pre_status.backend, AcceleratorBackend::AppleMetal);
-
-    // Trigger runtime GPU -> CPU SIMD fallback.
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
+    let pre_health_json: serde_json::Value = client
+        .get(handle.health_url())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        pre_health_json.get("max_context").is_none(),
+        "StatusFallbackMock using trait default must omit unmeasured max_context: {pre_health_json}"
+    );
+
+    // Trigger runtime GPU -> CPU SIMD fallback.
     let resp = client
         .post(format!("{}/chat/completions", handle.base_url()))
         .json(&serde_json::json!({
@@ -4473,23 +4815,28 @@ async fn probe_local_engine_status_and_cli_rendering_reflect_live_health_cpu_sim
         let unmeasured_port = unmeasured_listener.local_addr().unwrap().port();
         let health_owned = health_payload.to_string();
         let srv = std::thread::spawn(move || {
-            for _ in 0..4 {
+            for _ in 0..6 {
                 let Ok((mut stream, _)) = unmeasured_listener.accept() else {
                     break;
                 };
                 let mut req_buf = [0u8; 512];
                 let n = stream.read(&mut req_buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&req_buf[..n]);
-                let body = if req.starts_with("GET /v1/models") {
-                    r#"{"object":"list","data":[{"id":"boot-assistant","owned_by":"llamacpp"}]}"#
+                let resp = if req.starts_with("GET /props") {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
                 } else {
-                    health_owned.as_str()
+                    let body = if req.starts_with("GET /v1/models") {
+                        r#"{"object":"list","data":[{"id":"boot-assistant","owned_by":"llamacpp"}]}"#
+                    } else {
+                        health_owned.as_str()
+                    };
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
                 };
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
                 let _ = stream.write_all(resp.as_bytes());
             }
         });

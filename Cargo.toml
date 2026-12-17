@@ -1,7 +1,7 @@
 [package]
 name = "selfware"
 default-run = "selfware"
-version = "0.9.18"
+version = "0.9.20"
 edition = "2021"
 license = "MIT"
 description = "Your personal AI workshop — software you own, software that lasts"
@@ -14,32 +14,57 @@ readme = "README.md"
 rust-version = "1.95"
 documentation = "https://docs.rs/selfware"
 exclude = [
-    "system_tests/",
-    "experiments/",
-    "k8s/",
-    "docs/",
-    "selfware.toml",
+    "/system_tests/",
+    "/experiments/",
+    "/k8s/",
+    "/docs/",
+    "/selfware.toml",
     "*.zip",
-    "Dockerfile",
-    ".dockerignore",
-    ".tarpaulin.toml",
-    "deny.toml",
-    ".pre-commit-config.yaml",
-    ".github/",
+    "/Dockerfile",
+    "/.dockerignore",
+    "/.tarpaulin.toml",
+    "/deny.toml",
+    "/.pre-commit-config.yaml",
+    "/.github/",
     # Non-source residue that shouldn't ship in the crate (verified none is
     # include_str!'d or used by build.rs): editor/IDE sources.
     # NB: do NOT exclude scripts/ wholesale — scripts/playwright-bridge.js is a
     # runtime dependency of the page_control tool (src/tools/page_controller.rs).
-    "editors/",
-    "vscode-selfware/",
-    "configs/",
-    "deploy/",
-    "benchmarks/",
-    "tests/",
-    "design/",
-    "crates/",
-    "mobile/",
-    "src/evolve/web/vendor/monaco/",
+    "/editors/",
+    "/vscode-selfware/",
+    "/configs/",
+    "/deploy/",
+    "/benchmarks/",
+    "/tests/",
+    "/design/",
+    "/crates/",
+    "/mobile/",
+    "/zed-extension/",
+    "/data/",
+    "/models/",
+    "/scripts/tests/",
+    "/scripts/boundary_lab/",
+    "/scripts/live_eval/",
+    "/scripts/quant_bench/",
+    "/scripts/swebench_pro/",
+    "/scripts/*.py",
+    "/scripts/*.sh",
+    "/scripts/*.ps1",
+    "/scripts/report-aggregator.js",
+    "/scripts/phi_vibevoice_requirements.txt",
+    "/expansion_recommendation/",
+    "/formal/*.lean",
+    "/formal/DESIGN.md",
+    "/assets/",
+    "/workflows/",
+    "/benches/",
+    "/examples/",
+    "/CHANGELOG.md",
+    "/PUNCHLIST.md",
+    "/AGENTS.md",
+    "/docker-compose.yml",
+    "/Makefile",
+    "/src/evolve/web/vendor/monaco/",
 ]
 
 [dependencies]

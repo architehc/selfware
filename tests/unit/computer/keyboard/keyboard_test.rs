@@ -28,16 +28,15 @@ async fn test_all_blocked_combos_rejected() {
 async fn test_safe_combo_allowed() {
     let kb = KeyboardController::new();
     let result = kb.key_combo("ctrl+c").await;
-    // Linux uses a no-op xdotool stub in tests; unsupported platforms must
-    // return an honest error instead of silently succeeding.
-    #[cfg(target_os = "linux")]
+    // Linux, macOS, and Windows use no-op xdotool/osascript/PowerShell stubs in tests.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
         assert!(result.is_ok());
         assert!(kb.key_combo("ctrl+v").await.is_ok());
         assert!(kb.key_combo("ctrl+s").await.is_ok());
         assert!(kb.key_combo("ctrl+shift+t").await.is_ok());
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     assert!(result.is_err());
 }
 
@@ -45,9 +44,9 @@ async fn test_safe_combo_allowed() {
 async fn test_type_text_success() {
     let kb = KeyboardController::new();
     let result = kb.type_text("hello world").await;
-    // Linux uses a no-op xdotool stub in tests; macOS uses a no-op osascript
-    // stub so the suite never types into the developer's focused window.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    // Linux, macOS, and Windows use no-op stubs in tests so the suite never types
+    // into the developer's focused window.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     assert!(result.is_ok());
 }
 
@@ -62,7 +61,7 @@ async fn test_type_text_at_limit() {
     let kb = KeyboardController::new();
     let text = "x".repeat(10_000);
     let result = kb.type_text(&text).await;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     assert!(result.is_ok());
 }
 
@@ -79,13 +78,13 @@ async fn test_type_text_length_limit() {
 async fn test_press_key() {
     let kb = KeyboardController::new();
     let result = kb.press_key("Enter").await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
         assert!(result.is_ok());
         assert!(kb.press_key("Tab").await.is_ok());
         assert!(kb.press_key("Escape").await.is_ok());
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     assert!(result.is_err());
 }
 
@@ -126,30 +125,28 @@ async fn test_type_text_with_delay_profile() {
     };
     let kb = KeyboardController::new().with_typing_profile(profile);
     let result = kb.type_text("hi").await;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     assert!(result.is_ok());
 }
 
-// ---- macOS: key presses/combos must error honestly, never silently succeed ----
+// ---- macOS: press_key & key_combo System Events builders + key_down/key_up honesty ----
 
 #[cfg(target_os = "macos")]
-mod macos_honesty {
+mod macos_parity {
     use super::*;
 
     #[tokio::test]
-    async fn press_key_errors_with_action_name() {
+    async fn press_key_and_key_combo_succeed_via_rule6_test_stub_and_reject_unknown_keys() {
         let kb = KeyboardController::new();
-        let err = kb.press_key("Enter").await.unwrap_err().to_string();
-        assert!(err.contains("not supported on macOS"), "{err}");
-        assert!(err.contains("press_key"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn key_combo_errors_with_action_name() {
-        let kb = KeyboardController::new();
-        let err = kb.key_combo("ctrl+c").await.unwrap_err().to_string();
-        assert!(err.contains("not supported on macOS"), "{err}");
-        assert!(err.contains("key_combo"), "{err}");
+        assert!(kb.press_key("Enter").await.is_ok());
+        assert!(kb.press_key("F5").await.is_ok());
+        assert!(kb.key_combo("cmd+shift+p").await.is_ok());
+        let err = kb
+            .press_key("UnknownNonExistentKey")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Unsupported macOS key name"), "{err}");
     }
 
     #[tokio::test]
@@ -337,17 +334,50 @@ fn test_escape_sendkeys_text() {
 
 #[test]
 fn test_build_sendkeys_combo() {
-    assert_eq!(build_sendkeys_combo("ctrl+c"), "^c");
-    assert_eq!(build_sendkeys_combo("ctrl+v"), "^v");
-    assert_eq!(build_sendkeys_combo("alt+tab"), "%{TAB}");
-    assert_eq!(build_sendkeys_combo("ctrl+shift+t"), "^+t");
-    assert_eq!(build_sendkeys_combo("shift+Enter"), "+{ENTER}");
+    assert_eq!(build_sendkeys_combo("ctrl+c").unwrap(), "^c");
+    assert_eq!(build_sendkeys_combo("ctrl+v").unwrap(), "^v");
+    assert_eq!(build_sendkeys_combo("alt+tab").unwrap(), "%{TAB}");
+    assert_eq!(build_sendkeys_combo("ctrl+shift+t").unwrap(), "^+t");
+    assert_eq!(build_sendkeys_combo("shift+Enter").unwrap(), "+{ENTER}");
 }
 
 #[test]
 fn test_build_sendkeys_combo_with_spaces() {
-    assert_eq!(build_sendkeys_combo("ctrl + c"), "^c");
-    assert_eq!(build_sendkeys_combo("ctrl + shift + t"), "^+t");
+    assert_eq!(build_sendkeys_combo("ctrl + c").unwrap(), "^c");
+    assert_eq!(build_sendkeys_combo("ctrl + shift + t").unwrap(), "^+t");
+}
+
+#[test]
+fn test_build_sendkeys_combo_rejects_super_cmd_meta_win_modifiers() {
+    for unsupported in [
+        "super+t",
+        "cmd+c",
+        "meta+x",
+        "command+v",
+        "win+r",
+        "super+shift+s",
+        "Super_L+e",
+        "Mod4+Return",
+    ] {
+        let err = build_sendkeys_combo(unsupported)
+            .expect_err(&format!(
+                "SendKeys backend must fail closed on unsupported modifier combo `{unsupported}`"
+            ))
+            .to_string();
+        assert!(
+            err.contains("not supported by the Windows/WSL PowerShell SendKeys backend"),
+            "unexpected error for `{unsupported}`: {err}"
+        );
+    }
+
+    for unsupported_key in ["super", "cmd", "meta", "command", "win", "Super_L"] {
+        assert!(
+            build_sendkeys_single_key(unsupported_key).is_err(),
+            "SendKeys single-key press must fail closed on `{unsupported_key}`"
+        );
+    }
+    assert_eq!(build_sendkeys_single_key("Enter").unwrap(), "{ENTER}");
+    assert_eq!(build_sendkeys_single_key("t").unwrap(), "t");
 }
 
 #[test]
@@ -388,4 +418,30 @@ async fn test_held_modifiers_block_split_chord_execution() {
         kb.key_up("Alt_L").await.unwrap();
         assert!(kb.press_key("F4").await.is_ok());
     }
+}
+
+#[test]
+fn test_macos_key_action_args_virtual_codes_and_argv_separation() {
+    let enter_args = build_macos_key_action_args("Enter").unwrap();
+    assert_eq!(
+        enter_args,
+        vec!["-e", "tell application \"System Events\" to key code 36"]
+    );
+
+    let combo_code = build_macos_key_action_args("cmd+shift+Tab").unwrap();
+    assert_eq!(
+        combo_code,
+        vec![
+            "-e",
+            "tell application \"System Events\" to key code 48 using {command down, shift down}"
+        ]
+    );
+
+    let quote_combo = build_macos_key_action_args("cmd+\"").unwrap();
+    let sep = quote_combo.iter().position(|a| a == "--").unwrap();
+    assert!(!quote_combo[..sep].iter().any(|s| s.contains("--")));
+    assert_eq!(quote_combo[sep + 1], "\"");
+
+    assert!(build_macos_key_action_args("ctrl+a+b").is_err());
+    assert!(build_macos_key_action_args("ctrl+shift").is_err());
 }

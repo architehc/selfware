@@ -2306,3 +2306,170 @@ fn test_swarm_prunes_resolved_decisions_beyond_cap() {
         "resolved decisions should be bounded by MAX_RETAINED_DECISIONS"
     );
 }
+
+#[test]
+fn test_decision_resolve_empty_votes_stays_pending_and_zero_score_marks_conflict() {
+    // 1. Empty votes must leave status Pending and return None (never invent scores[0]).
+    let mut empty_votes = super::types::Decision::new("Pick one", vec!["A".into(), "B".into()]);
+    let trust: HashMap<String, f32> = HashMap::new();
+    assert_eq!(empty_votes.resolve(&trust), None);
+    assert_eq!(empty_votes.status, DecisionStatus::Pending);
+    assert!(empty_votes.outcome.is_none());
+    assert!(empty_votes.resolved_at.is_none());
+
+    let mut swarm = Swarm::new();
+    let did_empty = swarm.create_decision("Swarm empty?", vec!["A".into(), "B".into()]);
+    assert_eq!(swarm.resolve_decision(&did_empty).unwrap(), None);
+    assert_eq!(
+        swarm.get_decision(&did_empty).unwrap().status,
+        DecisionStatus::Pending
+    );
+
+    // 2. Votes whose choice does not match any option yield total_score == 0.0 -> Conflict + None.
+    let mut unmatched = super::types::Decision::new("Pick one", vec!["A".into(), "B".into()]);
+    unmatched.add_vote(Vote::new("a1", AgentRole::Coder, "NotAnOption", 0.9, "r"));
+    assert_eq!(unmatched.resolve(&trust), None);
+    assert_eq!(unmatched.status, DecisionStatus::Conflict);
+    assert!(unmatched.outcome.is_none());
+
+    // 3. Zero-weight votes (zero trust or zero confidence) yield total_score == 0.0 -> Conflict + None.
+    let mut zero_weight = super::types::Decision::new("Pick one", vec!["A".into(), "B".into()]);
+    zero_weight.add_vote(Vote::new("a1", AgentRole::Coder, "A", 0.0, "zero conf"));
+    let zero_trust: HashMap<String, f32> = [("a1".to_string(), 0.0)].into_iter().collect();
+    assert_eq!(zero_weight.resolve(&zero_trust), None);
+    assert_eq!(zero_weight.status, DecisionStatus::Conflict);
+    assert!(zero_weight.outcome.is_none());
+
+    // 4. Unanimous abstain still resolves cleanly to Some("Abstain"), while mixed abstain + unmatched does not.
+    let mut unanimous_abstain =
+        super::types::Decision::new("Pick one", vec!["A".into(), "B".into()]);
+    unanimous_abstain.add_vote(Vote::new("a1", AgentRole::Coder, "abstain", 0.5, "pass"));
+    unanimous_abstain.add_vote(Vote::new("a2", AgentRole::Tester, "ABSTAIN", 0.5, "pass"));
+    assert_eq!(
+        unanimous_abstain.resolve(&trust),
+        Some("Abstain".to_string())
+    );
+    assert_eq!(unanimous_abstain.status, DecisionStatus::Resolved);
+
+    let mut mixed_abstain = super::types::Decision::new("Pick one", vec!["A".into(), "B".into()]);
+    mixed_abstain.add_vote(Vote::new("a1", AgentRole::Coder, "abstain", 0.5, "pass"));
+    mixed_abstain.add_vote(Vote::new("a2", AgentRole::Tester, "C", 0.8, "invalid"));
+    assert_eq!(mixed_abstain.resolve(&trust), None);
+    assert_eq!(mixed_abstain.status, DecisionStatus::Conflict);
+}
+
+#[test]
+fn test_swarm_absorbing_terminal_states_block_late_completions_on_tasks_runs_and_decisions() {
+    use super::types::{SwarmRunStatus, TaskTerminalReason};
+
+    // 1. Failed / Cancelled / Aborted / TimedOut tasks never flip back to Completed on late reports.
+    for mode in ["fail", "cancel", "abort", "timeout"] {
+        let mut swarm = Swarm::new();
+        let coder = swarm.add_agent(Agent::new("Coder", AgentRole::Coder));
+        let task = SwarmTask::new("Critical build").with_role(AgentRole::Coder);
+        let tid = task.id.clone();
+        swarm.queue_task(task).unwrap();
+        let (epoch, assigned) = swarm.assign_task_with_epoch(&tid).expect("assigned");
+        assert_eq!(assigned, vec![coder.clone()]);
+        assert_eq!(epoch, 1);
+
+        let expected_reason = match mode {
+            "fail" => {
+                swarm.fail_task(&tid);
+                TaskTerminalReason::Failed
+            }
+            "cancel" => {
+                assert!(swarm.cancel_task(&tid));
+                TaskTerminalReason::Cancelled
+            }
+            "abort" => {
+                assert!(swarm.abort_task(&tid));
+                TaskTerminalReason::Aborted
+            }
+            _ => {
+                assert!(swarm.timeout_task(&tid));
+                TaskTerminalReason::TimedOut
+            }
+        };
+
+        assert!(!swarm.complete_task_for_epoch(&tid, &coder, epoch, "late green", true));
+        swarm.complete_task(&tid, &coder, "late green legacy", true);
+        assert!(swarm.reassign_task(&tid).is_none());
+
+        let settled = swarm.get_task(&tid).unwrap();
+        assert_eq!(settled.status, TaskStatus::Failed);
+        assert_eq!(settled.terminal_reason, Some(expected_reason));
+        assert!(settled.results.is_empty());
+    }
+
+    // 2. Cancelled / Failed swarm run is strictly absorbing: late completion & complete_run() fail closed.
+    let mut swarm = Swarm::new();
+    let coder = swarm.add_agent(Agent::new("Coder", AgentRole::Coder));
+    let task = SwarmTask::new("Run task").with_role(AgentRole::Coder);
+    let tid = task.id.clone();
+    swarm.queue_task(task).unwrap();
+    let (epoch, _) = swarm.assign_task_with_epoch(&tid).unwrap();
+
+    assert!(swarm.cancel_run());
+    assert_eq!(swarm.run_status(), SwarmRunStatus::Cancelled);
+    assert!(!swarm.complete_task_for_epoch(&tid, &coder, epoch, "late ok", true));
+    assert!(!swarm.complete_run());
+    assert!(
+        !swarm.fail_run(),
+        "Cancelled must absorb subsequent fail_run"
+    );
+    assert_eq!(swarm.run_status(), SwarmRunStatus::Cancelled);
+    assert_eq!(swarm.get_task(&tid).unwrap().status, TaskStatus::Failed);
+
+    // 3. TimedOut decision is strictly absorbing against late resolve_decision / add_vote.
+    let mut d_swarm = Swarm::new().with_decision_timeout(0);
+    let voter = d_swarm.add_agent(Agent::new("Sec", AgentRole::Security));
+    let did = d_swarm.create_decision("Deploy?", vec!["yes".into(), "no".into()]);
+    d_swarm.vote(&did, &voter, "yes", 1.0, "ship").unwrap();
+    let swept = d_swarm.sweep_timed_out_decisions();
+    assert_eq!(swept, vec![did.clone()]);
+    assert_eq!(d_swarm.resolve_decision(&did).unwrap(), None);
+    assert_eq!(
+        d_swarm.get_decision(&did).unwrap().status,
+        DecisionStatus::TimedOut
+    );
+}
+
+#[test]
+fn test_swarm_assignment_epoch_rejects_stale_completions_and_stale_failures_after_reassignment() {
+    let mut swarm = Swarm::new();
+    let c1 = swarm.add_agent(Agent::new("C1", AgentRole::Coder));
+    let c2 = swarm.add_agent(Agent::new("C2", AgentRole::Coder));
+
+    let task = SwarmTask::new("Epoch-guarded work").with_role(AgentRole::Coder);
+    let tid = task.id.clone();
+    swarm.queue_task(task).unwrap();
+
+    let (epoch1, assigned1) = swarm.assign_task_with_epoch(&tid).expect("epoch 1");
+    assert_eq!(epoch1, 1);
+    let worker1 = assigned1[0].clone();
+
+    // Attempt 1 stalls/times out -> reassign_task bumps epoch monotonically to 2.
+    let (epoch2, assigned2) = swarm.reassign_task(&tid).expect("epoch 2 reassignment");
+    assert_eq!(epoch2, 2);
+    assert!(epoch2 > epoch1);
+    let worker2 = assigned2[0].clone();
+
+    // Late completion AND late failure from superseded epoch 1 must be rejected!
+    assert!(!swarm.complete_task_for_epoch(&tid, &worker1, epoch1, "stale ok from epoch 1", true));
+    assert!(!swarm.complete_task_for_epoch(&tid, &c1, epoch1, "stale fail", false));
+    assert!(!swarm.complete_task_for_epoch(&tid, &c2, epoch1, "stale fail", false));
+    assert!(!swarm.fail_task_for_epoch(&tid, epoch1));
+    assert_eq!(swarm.get_task(&tid).unwrap().status, TaskStatus::InProgress);
+    assert!(swarm.get_task(&tid).unwrap().results.is_empty());
+
+    // Active epoch 2 completion succeeds and settles the task cleanly.
+    assert!(swarm.complete_task_for_epoch(&tid, &worker2, epoch2, "fresh epoch 2 result", true));
+    let settled = swarm.get_task(&tid).unwrap();
+    assert_eq!(settled.status, TaskStatus::Completed);
+    assert_eq!(settled.assignment_epoch, 2);
+    assert_eq!(
+        settled.results.get(&worker2).map(String::as_str),
+        Some("fresh epoch 2 result")
+    );
+}

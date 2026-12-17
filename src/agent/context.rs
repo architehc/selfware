@@ -1967,26 +1967,17 @@ impl WorkLedger {
                     return;
                 };
                 let path = key(&path);
-                let range = args
+                let arg_range = args
                     .get("line_range")
                     .and_then(|r| r.as_array())
                     .and_then(|r| Some((r.first()?.as_u64()?, r.get(1)?.as_u64()?)))
                     .map(|(a, b)| (a as usize, b as usize));
                 let parsed = serde_json::from_str::<serde_json::Value>(payload).ok();
-                // A whole read delivered as its first chunk covers only the
-                // lines it showed.
-                let range = range.or_else(|| {
-                    let v = parsed.as_ref()?;
-                    v.get(super::result_compaction::CHUNKED_WHOLE_READ_KEY)?;
-                    let r = v.get("shown_line_range")?.as_array()?;
-                    Some((r.first()?.as_u64()? as usize, r.get(1)?.as_u64()? as usize))
-                });
-                // An "unchanged re-read" note (tool_dispatch) carries no
-                // content: the earlier full read is already recorded, and the
-                // note must not turn it into a partial read.
-                // The same for an outline re-read note: an outline, no content.
+                // An error payload or an "unchanged"/"outline" re-read note
+                // carries no new delivered lines: never record as a read.
                 if parsed.as_ref().is_some_and(|v| {
-                    v.get(UNCHANGED_REREAD_NOTE_KEY).is_some()
+                    v.get("error").is_some()
+                        || v.get(UNCHANGED_REREAD_NOTE_KEY).is_some()
                         || v.get(super::result_compaction::OUTLINE_REREAD_KEY)
                             .is_some()
                 }) {
@@ -2003,11 +1994,20 @@ impl WorkLedger {
                     .and_then(|v| v.get("total_lines"))
                     .and_then(|t| t.as_u64())
                     .map(|t| t as usize);
-                let (hash, partial) = match content {
-                    Some(c) => (fnv1a64(&[c]), false),
-                    None => (fnv1a64(&[payload]), true),
+                let delivered = parsed
+                    .as_ref()
+                    .and_then(|v| super::result_compaction::delivered_file_read_span(&args, v));
+                let (range, hash, partial, allow_whole) = match (content, &parsed, delivered) {
+                    (Some(c), _, Some(span)) => (
+                        span.ledger_range,
+                        Some(fnv1a64(&[c])),
+                        false,
+                        span.whole_file || span.allow_whole_promotion,
+                    ),
+                    (Some(c), _, None) => (None, Some(fnv1a64(&[c])), true, false),
+                    (None, Some(_), _) => (None, Some(fnv1a64(&[payload])), true, false),
+                    (None, None, _) => (arg_range, Some(fnv1a64(&[payload])), true, false),
                 };
-                let hash = Some(hash);
                 // With the index a chunk carries of the lines it does not
                 // show (merged by line).
                 let symbols = content
@@ -2019,7 +2019,15 @@ impl WorkLedger {
                         )
                     })
                     .unwrap_or_default();
-                self.record_file_read(path, range, total_lines, hash, partial, symbols);
+                self.record_file_read(
+                    path,
+                    range,
+                    total_lines,
+                    hash,
+                    partial,
+                    allow_whole,
+                    symbols,
+                );
             }
             "grep_search" => {
                 let pattern = args
@@ -2131,7 +2139,9 @@ impl WorkLedger {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else {
             return;
         };
-        if v.get("superseded").is_some() {
+        if v.get("superseded").is_some()
+            || v.get("outline_only").and_then(|o| o.as_bool()) == Some(true)
+        {
             return;
         }
         let args_v: serde_json::Value = serde_json::from_str(args).unwrap_or_default();
@@ -2156,7 +2166,7 @@ impl WorkLedger {
                 if hash.is_none() && v.get("slim").is_none() {
                     return;
                 }
-                let symbols = v
+                let symbols: Vec<(usize, String)> = v
                     .get("symbols")
                     .and_then(|s| s.as_array())
                     .map(|s| {
@@ -2168,8 +2178,65 @@ impl WorkLedger {
                             .collect()
                     })
                     .unwrap_or_default();
-                let range = pair(v.get("line_range"));
-                self.record_file_read(path.clone(), range, total_lines, hash, false, symbols);
+                let stub_shipped_count = v
+                    .get("lines_in_result")
+                    .or_else(|| v.get("lines_returned"))
+                    .and_then(|n| n.as_u64())
+                    .map(|n| n as usize);
+                let raw_range =
+                    pair(v.get("shown_line_range")).or_else(|| pair(v.get("line_range")));
+                let range = match (raw_range, stub_shipped_count) {
+                    (_, Some(0)) => None,
+                    (Some((a, b)), Some(cnt)) => {
+                        let start = a.min(b).max(1);
+                        let mut end = a.max(b).min(start.saturating_add(cnt - 1));
+                        if v.get("shown_line_range").is_some() {
+                            if let Some(tot) = total_lines.filter(|&n| n > 0) {
+                                end = end.min(tot);
+                            }
+                        }
+                        (start <= end).then_some((start, end))
+                    }
+                    (None, Some(cnt)) if total_lines.is_some_and(|tot| tot > cnt) => Some((1, cnt)),
+                    (other, _) => other,
+                };
+                let partial_by_count = match (stub_shipped_count, total_lines) {
+                    (Some(cnt), Some(tot)) => cnt < tot,
+                    (_, Some(0)) => true,
+                    _ => false,
+                };
+                let has_arg_range = pair(args_v.get("line_range")).is_some();
+                let is_chunked_or_partial = v
+                    .get(super::result_compaction::CHUNKED_WHOLE_READ_KEY)
+                    .and_then(|b| b.as_bool())
+                    == Some(true)
+                    || v.get("partial_read").and_then(|b| b.as_bool()) == Some(true)
+                    || v.get("truncated").and_then(|b| b.as_bool()) == Some(true)
+                    || v.get("has_more").and_then(|b| b.as_bool()) == Some(true)
+                    || (v.get("shown_line_range").is_some() && !has_arg_range)
+                    || partial_by_count;
+                let has_positive_total = total_lines.is_some_and(|n| n > 0);
+                let covers_all_lines = matches!(
+                    (range, total_lines),
+                    (Some((start, end)), Some(n)) if n > 0 && start <= 1 && end >= n
+                );
+                let has_whole_proof = has_positive_total
+                    && !is_chunked_or_partial
+                    && (covers_all_lines
+                        || (range.is_none()
+                            && (v.get("whole_read").and_then(|b| b.as_bool()) == Some(true)
+                                || hash.is_some())));
+                let partial = is_chunked_or_partial || (range.is_none() && !has_whole_proof);
+                let allow_whole = has_positive_total && !is_chunked_or_partial;
+                self.record_file_read(
+                    path.clone(),
+                    range,
+                    total_lines,
+                    hash,
+                    partial,
+                    allow_whole,
+                    symbols,
+                );
                 if let Some(finding) = v.get("findings").and_then(|f| f.as_str()) {
                     let turn = self.turn;
                     if let Some(entry) = self.files.iter_mut().find(|f| f.path == path) {
@@ -2181,15 +2248,61 @@ impl WorkLedger {
                 }
             }
             Some("truncated") => {
-                let Some(range) = pair(v.get("shown_line_range")) else {
+                if v.get("content").and_then(|c| c.as_str()).is_some() {
+                    if let Some(span) =
+                        super::result_compaction::delivered_file_read_span(&args_v, &v)
+                    {
+                        let first_line = span.ledger_range.map_or(1, |r| r.0.max(1));
+                        let symbols = v
+                            .get("content")
+                            .and_then(|c| c.as_str())
+                            .map(|c| {
+                                super::result_compaction::merged_symbols(Some(&v), c, first_line)
+                            })
+                            .unwrap_or_default();
+                        self.record_file_read(
+                            path,
+                            span.ledger_range,
+                            total_lines,
+                            None,
+                            false,
+                            false,
+                            symbols,
+                        );
+                    }
+                    return;
+                }
+                let Some(raw_range) = pair(v.get("shown_line_range")) else {
                     return;
                 };
-                let symbols = v
-                    .get("content")
-                    .and_then(|c| c.as_str())
-                    .map(|c| super::result_compaction::merged_symbols(Some(&v), c, range.0.max(1)))
-                    .unwrap_or_default();
-                self.record_file_read(path, Some(range), total_lines, None, false, symbols);
+                let stub_shipped_count = v
+                    .get("lines_in_result")
+                    .or_else(|| v.get("lines_returned"))
+                    .and_then(|n| n.as_u64())
+                    .map(|n| n as usize);
+                if stub_shipped_count == Some(0) {
+                    return;
+                }
+                let start = raw_range.0.min(raw_range.1).max(1);
+                let mut end = raw_range.0.max(raw_range.1);
+                if let Some(cnt) = stub_shipped_count {
+                    end = end.min(start.saturating_add(cnt - 1));
+                }
+                if let Some(tot) = total_lines.filter(|&n| n > 0) {
+                    end = end.min(tot);
+                }
+                if start > end {
+                    return;
+                }
+                self.record_file_read(
+                    path,
+                    Some((start, end)),
+                    total_lines,
+                    None,
+                    false,
+                    false,
+                    Vec::new(),
+                );
             }
             _ => {}
         }
@@ -2202,6 +2315,7 @@ impl WorkLedger {
         total_lines: Option<usize>,
         hash: Option<u64>,
         partial: bool,
+        allow_whole: bool,
         symbols: Vec<(usize, String)>,
     ) {
         let seq = self.next_seq();
@@ -2239,11 +2353,14 @@ impl WorkLedger {
                 entry.truncated_symbols = entry.truncated_symbols.saturating_add(dropped);
                 self.truncated_symbols = self.truncated_symbols.saturating_add(dropped);
             }
+            entry.total_lines = total_lines.or(entry.total_lines);
             match range {
                 Some(r) => merge_range(&mut entry.ranges, r),
-                None => entry.whole_file = true,
+                None if !partial && allow_whole && entry.total_lines.is_some_and(|n| n > 0) => {
+                    entry.whole_file = true;
+                }
+                None => {}
             }
-            entry.total_lines = total_lines.or(entry.total_lines);
             entry.reads += 1;
             entry.last_read_turn = turn;
             entry.partial = partial;
@@ -2256,8 +2373,9 @@ impl WorkLedger {
                 }
             }
             // Ranges spanning every line of a version whose line count is
-            // known cover the whole file.
-            if !entry.whole_file && !partial {
+            // known (> 0) cover the whole file, strictly when the delivery
+            // was not a partial chunk or truncated head.
+            if !entry.whole_file && !partial && allow_whole {
                 if let (Some(n), [(1, end)]) = (entry.total_lines, entry.ranges.as_slice()) {
                     if n > 0 && *end >= n {
                         entry.whole_file = true;
@@ -2282,9 +2400,15 @@ impl WorkLedger {
             if dropped > 0 {
                 self.truncated_symbols = self.truncated_symbols.saturating_add(dropped);
             }
+            let whole_file = !partial
+                && allow_whole
+                && total_lines.is_some_and(|n| {
+                    n > 0
+                        && (range.is_none() || matches!(ranges.as_slice(), [(1, end)] if *end >= n))
+                });
             self.files.push(LedgerFileEntry {
                 path,
-                whole_file: range.is_none(),
+                whole_file,
                 ranges,
                 total_lines,
                 reads: 1,
@@ -2438,12 +2562,13 @@ impl WorkLedger {
         f: &'a LedgerFileEntry,
         presence: Option<&ContextPresence>,
     ) -> RenderedFileParts<'a> {
-        let coverage = if f.whole_file {
+        let show_whole_coverage = f.whole_file && presence.is_none_or(|p| p.whole(&f.path));
+        let coverage = if show_whole_coverage {
             match f.total_lines {
                 Some(n) => format!("whole file ({n} lines)"),
                 None => "whole file".to_string(),
             }
-        } else {
+        } else if !f.ranges.is_empty() {
             let ranges = f
                 .ranges
                 .iter()
@@ -2454,6 +2579,16 @@ impl WorkLedger {
                 Some(n) => format!("lines {ranges} of {n}"),
                 None => format!("lines {ranges}"),
             }
+        } else if f.whole_file {
+            match f.total_lines.filter(|&n| n > 0) {
+                Some(n) => format!("lines 1-{n} of {n}"),
+                None => "partial read".to_string(),
+            }
+        } else {
+            match f.total_lines {
+                Some(n) => format!("partial read ({n} lines)"),
+                None => "partial read".to_string(),
+            }
         };
         let mut line = format!(
             "- {} — {}; read {}x, last turn {}, hash {}",
@@ -2463,7 +2598,7 @@ impl WorkLedger {
             f.last_read_turn,
             &f.content_hash[..8.min(f.content_hash.len())]
         );
-        if f.whole_file && !f.ranges.is_empty() {
+        if show_whole_coverage && !f.ranges.is_empty() {
             let ranges = f
                 .ranges
                 .iter()
@@ -2508,8 +2643,13 @@ impl WorkLedger {
                     .join(", ")
             };
             let in_ranges = presence.ranges(&f.path);
+            let presence_covers_all = f
+                .total_lines
+                .is_some_and(|n| n > 0 && matches!(in_ranges.as_slice(), [(1, end)] if *end >= n));
             if presence.whole(&f.path) {
                 line.push_str(" [content in context]");
+            } else if let (true, Some(n)) = (presence_covers_all, f.total_lines) {
+                line.push_str(&format!(" [in context: lines 1-{n} (all {n} lines)]"));
             } else if !in_ranges.is_empty() {
                 line.push_str(&format!(
                     " [in context: lines {} only — other lines NOT in context]",
@@ -2518,7 +2658,7 @@ impl WorkLedger {
             } else {
                 line.push_str(" [content NOT in context]");
             }
-            if !presence.whole(&f.path) && !f.symbols.is_empty() {
+            if !presence.whole(&f.path) && !presence_covers_all && !f.symbols.is_empty() {
                 symbols_part = Some((
                     "\n  symbols (index, not code; [doc] = documented): ",
                     f.symbols.as_slice(),

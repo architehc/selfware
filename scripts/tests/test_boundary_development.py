@@ -38,6 +38,8 @@ class FakeDocker:
         self.forwarding = False
         self.remove_failure = False
         self.list_foreign = False
+        self.podman_options = {}
+        self.podman_host_unreachable = None
 
     def new_id(self):
         ident = f"{self.next_id:064x}"
@@ -68,6 +70,19 @@ class FakeDocker:
                 return json.dumps({} if self.bad_isolated else dev.ISOLATED_OPTIONS)
             if "{{json .Internal}}" in args:
                 return json.dumps(state["internal"])
+            if "--format" not in args:
+                entry = {
+                    "name": state["name"],
+                    "id": args[-1],
+                    "driver": "bridge",
+                    "internal": state["internal"],
+                    "labels": state["labels"],
+                    "subnets": [{"subnet": "10.89.0.0/24", "gateway": "10.89.0.1"}],
+                    "options": dict(self.podman_options),
+                }
+                if self.podman_host_unreachable is not None:
+                    entry["host_unreachable"] = self.podman_host_unreachable
+                return json.dumps([entry])
         if args[0] == "create":
             ident = self.new_id()
             key, token = args[args.index("--label") + 1].split("=", 1)
@@ -232,8 +247,46 @@ class DevelopmentTests(unittest.TestCase):
 
     def test_gateway_address_avoids_daemon_gateway_and_rejects_undersized_subnet(self):
         self.assertEqual(dev._gateway_ip([{"Subnet": "172.18.0.0/24", "Gateway": "172.18.0.2"}]), "172.18.0.3")
+        self.assertEqual(dev._gateway_ip([{"subnet": "10.89.0.0/24", "gateway": "10.89.0.1"}]), "10.89.0.2")
         with self.assertRaises(ValueError):
             dev._gateway_ip([{"Subnet": "172.18.0.0/30"}])
+        with self.assertRaises(ValueError):
+            dev._gateway_ip(None)
+
+    def test_podman_internal_network_fails_honestly_without_isolated_gateway_mode(self):
+        fake = FakeDocker()
+        fake.podman_options = {"isolate": "true"}
+        with tempfile.TemporaryDirectory() as directory, patch.object(dev, "_docker", fake), patch.object(dev, "_gateway_source", return_value="print('fixed gateway')"):
+            result = dev.run_development(Path(directory), runtime="podman")
+        self.assertEqual(result["status"], "error")
+        self.assertFalse(any("{{json .IPAM.Config}}" in args for args, _ in fake.calls))
+        self.assertFalse(any(args[0] == "create" for args, _ in fake.calls))
+        net_check = next(c for c in result["checks"] if c["id"] == "development_internal_network")
+        self.assertEqual(net_check["status"], "failed")
+        self.assertTrue(net_check["observed"]["internal"])
+        self.assertFalse(net_check["observed"]["gateway_mode_verified"])
+        self.assertEqual(net_check["observed"]["subnets"], [{"subnet": "10.89.0.0/24", "gateway": "10.89.0.1"}])
+        self.assert_clean(fake)
+
+    def test_podman_netavark_subnets_and_explicit_isolated_gateway_mode_pass(self):
+        for kwargs in (
+            {"podman_options": {"gateway_mode_ipv4": "isolated", "gateway_mode_ipv6": "isolated"}},
+            {"podman_host_unreachable": True},
+        ):
+            with self.subTest(**kwargs):
+                fake = FakeDocker()
+                for attr, val in kwargs.items():
+                    setattr(fake, attr, val)
+                with tempfile.TemporaryDirectory() as directory, patch.object(dev, "_docker", fake), patch.object(dev, "_gateway_source", return_value="print('fixed gateway')"):
+                    result = dev.run_development(Path(directory), runtime="podman")
+                self.assertEqual(result["status"], "passed")
+                self.assertFalse(any("{{json .IPAM.Config}}" in args for args, _ in fake.calls))
+                net_check = next(c for c in result["checks"] if c["id"] == "development_internal_network")
+                self.assertEqual(net_check["status"], "passed")
+                self.assertTrue(net_check["observed"]["gateway_mode_verified"])
+                topology = next(c for c in result["checks"] if c["id"] == "development_topology")
+                self.assertEqual(topology["observed"]["gateway_origin"], "http://10.89.0.2:8080")
+                self.assert_clean(fake)
 
     def test_duplicate_or_invalid_worker_check_is_rejected(self):
         check = dev._check("x", "x", "passed", "expected", True, "detail")

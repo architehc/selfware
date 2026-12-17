@@ -59,6 +59,12 @@ pub struct EvolutionResult {
     pub outcome: String,
     /// If stopped by search policy convergence, the typed reason for stopping.
     pub stop_reason: Option<String>,
+    /// True iff real SAB scenarios ran (`SELFWARE_EVOLVE_SAB` with a measured `SabResult`),
+    /// false when `initial_sab_score` / `final_sab_score` represent `compile+test pass %`.
+    pub sab_evaluated: bool,
+    /// True iff baseline fitness measurement succeeded and `initial_sab_score` /
+    /// `final_sab_score` hold measured scores rather than `0.0` placeholders.
+    pub sab_scores_measured: bool,
 }
 
 const DEFAULT_TOKEN_BUDGET: u64 = 500_000;
@@ -493,6 +499,14 @@ pub(crate) fn classify_failed_candidate_test_output(
             is_infrastructure_failure: false,
             log_message: format!("Tests failed: {summary}{failing} — {hypothesis_id}"),
         }
+    } else if has_test_summary && libtest.is_some_and(|t| t.passed + t.failed == 0) {
+        CandidateTestFailureClassification {
+            status: AttemptStatus::TestFailed,
+            failure_class: FailureClass::RepairableTestFailure,
+            failure_reason: format!("Tests failed: empty test suite ({summary})"),
+            is_infrastructure_failure: false,
+            log_message: format!("Tests failed: empty test suite ({summary}) — {hypothesis_id}"),
+        }
     } else {
         CandidateTestFailureClassification {
             status: AttemptStatus::InternalError,
@@ -581,6 +595,13 @@ async fn measure_compile_test_baseline(
     };
     let test_duration = test_start.elapsed();
     let (tests_passed, tests_total) = verified_passing_test_summary(&test)?;
+    let Some(sab_score) = compile_test_sab_score(tests_passed, tests_total) else {
+        return Err(
+            "incomplete compile/test suite: cargo test executed 0 tests (0 passed; 0 failed); \
+             a suite with 0 tests cannot establish a baseline"
+                .to_string(),
+        );
+    };
 
     let mut fmt_cmd = evolution_cargo_command();
     fmt_cmd.args(["fmt", "--", "--check"]).current_dir(dir);
@@ -633,19 +654,20 @@ async fn measure_compile_test_baseline(
             crate::safety::redact::redact_secrets(&String::from_utf8_lossy(&build.stderr))
         ));
     }
-    let binary_path = dir.join("target/release/selfware");
-    let binary_size_mb = std::fs::metadata(&binary_path)
-        .map(|m| m.len() as f64 / (1024.0 * 1024.0))
-        .unwrap_or(0.0);
+    let binary_size_mb = measure_release_binary_size_mb(dir)?;
 
-    let pass_ratio = if tests_total > 0 {
-        tests_passed as f64 / tests_total as f64
-    } else {
-        0.0
-    };
-    let fmt_factor = if fmt_ok { 1.0 } else { 0.95 };
-    let clippy_factor = if clippy_ok { 1.0 } else { 0.90 };
-    let sab_score = 100.0 * pass_ratio * fmt_factor * clippy_factor;
+    if !fmt_ok {
+        tracing::warn!(
+            dir = %dir.display(),
+            "baseline cargo fmt --check reported pre-existing formatting drift"
+        );
+    }
+    if !clippy_ok {
+        tracing::warn!(
+            dir = %dir.display(),
+            "baseline cargo clippy reported pre-existing lint warnings"
+        );
+    }
 
     Ok(FitnessMetrics {
         sab_score,
@@ -657,12 +679,16 @@ async fn measure_compile_test_baseline(
         wall_clock_secs: test_duration.as_secs_f64(),
         timeout_secs,
         full_evaluation_secs: Some(start.elapsed().as_secs_f64()),
-        test_pass_pct: pass_ratio * 100.0,
+        test_pass_pct: sab_score,
         binary_size_mb,
         max_binary_size_mb: 0.0,
         tests_passed,
         tests_total,
         visual_score: 0.0,
+        compile_verified: Some(true),
+        test_verified: Some(tests_total > 0 && tests_passed == tests_total),
+        clippy_verified: Some(clippy_ok),
+        rustfmt_verified: None,
     })
 }
 
@@ -680,6 +706,11 @@ async fn build_candidate_metrics(
     }
     let (tests_passed, tests_total) = verified_passing_test_summary(test_output)
         .map_err(|reason| SubprocessError::Io(std::io::Error::other(reason)))?;
+    let Some(sab_score) = compile_test_sab_score(tests_passed, tests_total) else {
+        return Err(SubprocessError::Io(std::io::Error::other(
+            "incomplete compile/test suite: cargo test executed 0 tests (0 passed; 0 failed)",
+        )));
+    };
 
     let feat = features_arg(features);
     let mut build_cmd = evolution_cargo_command();
@@ -695,32 +726,142 @@ async fn build_candidate_metrics(
             build.status, err_tail
         ))));
     }
-    let binary_path = worktree.join("target/release/selfware");
-    let binary_size_mb = std::fs::metadata(&binary_path)
-        .map(|m| m.len() as f64 / (1024.0 * 1024.0))
-        .unwrap_or(0.0);
-
-    let pass_ratio = if tests_total > 0 {
-        tests_passed as f64 / tests_total as f64
-    } else {
-        0.0
-    };
+    let binary_size_mb = measure_release_binary_size_mb(worktree)
+        .map_err(|reason| SubprocessError::Io(std::io::Error::other(reason)))?;
 
     Ok(FitnessMetrics {
-        sab_score: pass_ratio * 100.0,
+        sab_score,
         tokens_used: None,
         token_budget: DEFAULT_TOKEN_BUDGET,
         wall_clock_secs: test_duration.as_secs_f64(),
         timeout_secs: DEFAULT_TIMEOUT_SECS,
         // The candidate arm does not time its own build phase separately.
         full_evaluation_secs: None,
-        test_pass_pct: pass_ratio * 100.0,
+        test_pass_pct: sab_score,
         binary_size_mb,
         max_binary_size_mb: config.safety.max_binary_size_mb,
         tests_passed,
         tests_total,
         visual_score: 0.0,
+        compile_verified: None,
+        test_verified: Some(tests_total > 0 && tests_passed == tests_total),
+        clippy_verified: None,
+        rustfmt_verified: None,
     })
+}
+
+/// Measure the primary release binary size in MiB after `cargo build --release`.
+///
+/// Fails closed if the crate declares (or defaults to) any binary target whose
+/// release executable is missing, a symlink, or 0 bytes. For pure library-only
+/// external crates (parsed `Cargo.toml` with zero `[[bin]]` targets, package name
+/// != `"selfware"`, and neither `src/main.rs` nor `src/bin`), no executable
+/// artifact exists; returns `Ok(0.0)` (`has_measured_binary_size() == false`),
+/// which composite scoring excludes and binary-gated promotion rejects.
+fn measure_release_binary_size_mb(dir: &Path) -> Result<f64, String> {
+    let expected_bin = detect_expected_release_binary_name(dir)?;
+    let Some(bin_name) = expected_bin else {
+        return Ok(0.0);
+    };
+    let exe_name = format!("{bin_name}{}", std::env::consts::EXE_SUFFIX);
+    let binary_path = dir.join("target").join("release").join(exe_name);
+    let binary_meta = std::fs::symlink_metadata(&binary_path).map_err(|e| {
+        format!(
+            "cargo build --release succeeded, but release binary metadata failed for {}: {e}",
+            binary_path.display()
+        )
+    })?;
+    if !binary_meta.file_type().is_file() || binary_meta.len() == 0 {
+        return Err(format!(
+            "cargo build --release produced invalid, symlinked, or empty binary at {}",
+            binary_path.display()
+        ));
+    }
+    Ok(binary_meta.len() as f64 / (1024.0 * 1024.0))
+}
+
+fn detect_expected_release_binary_name(dir: &Path) -> Result<Option<String>, String> {
+    let manifest_path = dir.join("Cargo.toml");
+    let raw = std::fs::read_to_string(&manifest_path).map_err(|e| {
+        format!(
+            "failed to read Cargo.toml at {} for release binary resolution: {e}",
+            manifest_path.display()
+        )
+    })?;
+    let parsed: toml::Value = toml::from_str(&raw).map_err(|e| {
+        format!(
+            "failed to parse Cargo.toml at {} for release binary resolution: {e}",
+            manifest_path.display()
+        )
+    })?;
+
+    let pkg = parsed.get("package");
+    let pkg_name = pkg
+        .and_then(|p| p.get("name"))
+        .and_then(|n| n.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if pkg_name == Some("selfware") {
+        return Ok(Some("selfware".to_string()));
+    }
+
+    if let Some(bins) = parsed.get("bin").and_then(|b| b.as_array()) {
+        if let Some(explicit) = bins
+            .iter()
+            .find_map(|b| b.get("name").and_then(|n| n.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(explicit.to_string()));
+        }
+        if !bins.is_empty() {
+            return Ok(Some(pkg_name.unwrap_or("selfware").to_string()));
+        }
+    }
+
+    let autobins = pkg
+        .and_then(|p| p.get("autobins"))
+        .and_then(|a| a.as_bool())
+        .unwrap_or(true);
+
+    if autobins {
+        if dir.join("src/main.rs").exists() {
+            return Ok(Some(pkg_name.unwrap_or("selfware").to_string()));
+        }
+        if let Ok(entries) = std::fs::read_dir(dir.join("src/bin")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        return Ok(Some(stem.to_string()));
+                    }
+                } else if path.join("main.rs").exists() {
+                    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                        return Ok(Some(name.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    if pkg_name.is_some() && (parsed.get("lib").is_some() || dir.join("src/lib.rs").exists()) {
+        return Ok(None);
+    }
+
+    Ok(Some(pkg_name.unwrap_or("selfware").to_string()))
+}
+
+/// Unified compile+test SAB score formula shared between baseline and candidates
+/// so pre-existing whole-tree `fmt`/`clippy` state never creates a phantom delta.
+/// Returns `None` when `tests_total == 0` (`0 passed; 0 failed`), which is an
+/// incomplete/unmeasured test suite rather than a `0.0%` pass rate.
+pub(crate) fn compile_test_sab_score(tests_passed: usize, tests_total: usize) -> Option<f64> {
+    if tests_total > 0 {
+        Some((tests_passed as f64 / tests_total as f64) * 100.0)
+    } else {
+        None
+    }
 }
 
 // `synthetic_baseline_metrics` used to live here. It returned sab_score 50.0,
@@ -732,12 +873,9 @@ async fn build_candidate_metrics(
 // baseline cannot be measured, the generation cannot be judged, so it is
 // abandoned rather than scored against an invention.
 
-/// Convert a SAB result into FitnessMetrics, preserving the real SAB score.
-fn metrics_from_sab_result(
-    sab: &SabResult,
-    binary_path: &Path,
-    max_binary_size_mb: f64,
-) -> FitnessMetrics {
+/// Convert a SAB result into FitnessMetrics, preserving the real SAB score
+/// and computing binary size strictly from `sab.pinned_binary_bytes`.
+fn metrics_from_sab_result(sab: &SabResult, max_binary_size_mb: f64) -> FitnessMetrics {
     let tests_passed = sab
         .scenario_scores
         .iter()
@@ -748,7 +886,7 @@ fn metrics_from_sab_result(
         sab,
         DEFAULT_TOKEN_BUDGET,
         DEFAULT_TIMEOUT_SECS,
-        binary_path,
+        Path::new(""),
         tests_passed,
         tests_total,
         max_binary_size_mb,
@@ -818,20 +956,103 @@ pub(crate) fn winner_darwinx_gate(
 /// candidate attributes it to the patch — a wrong promotion, as opposed to the
 /// missed promotions every other gate here can produce.
 ///
-/// Fails open when either side is unknown (a repository with no resolvable git
-/// HEAD). That cannot be compared, and rejecting every run there would be worse
-/// than the risk this guards; a *mismatch*, however, always fails closed.
+/// Fails closed whenever either or both revisions are missing (`None`) or differ,
+/// so an unanchored arm (e.g. unresolvable git `HEAD`) can never promote without a
+/// verified like-for-like revision match.
 pub(crate) fn winner_base_revision_gate(
     baseline_base: Option<&str>,
     candidate_base: Option<&str>,
 ) -> Result<(), String> {
     match (baseline_base, candidate_base) {
-        (Some(baseline), Some(candidate)) if baseline != candidate => Err(format!(
+        (Some(baseline), Some(candidate)) if baseline == candidate => Ok(()),
+        (Some(baseline), Some(candidate)) => Err(format!(
             "winner rejected: candidate base revision {candidate} differs from the measured \
              baseline's {baseline}; the comparison would not be like-for-like"
         )),
-        _ => Ok(()),
+        (Some(baseline), None) => Err(format!(
+            "winner rejected: candidate base revision is missing while baseline was measured at \
+             {baseline}; the comparison would not be like-for-like"
+        )),
+        (None, Some(candidate)) => Err(format!(
+            "winner rejected: baseline base revision is missing while candidate was built at \
+             {candidate}; the comparison would not be like-for-like"
+        )),
+        (None, None) => Err(
+            "winner rejected: both baseline and candidate base revisions are missing \
+             (unresolvable git HEAD); the comparison cannot be verified as like-for-like"
+                .to_string(),
+        ),
     }
+}
+
+/// Constructs compile-test mode baseline provenance.
+///
+/// `baseline_built_from_commit` and `baseline_provenance_verified` are `true` ONLY
+/// when `baseline_base_commit` was resolved (`Some(_)`) AND the isolated shadow
+/// worktree was actually created at that commit (`baseline_worktree_created == true`).
+pub(crate) fn compile_test_baseline_provenance(
+    baseline_base_commit: Option<&str>,
+    baseline_worktree_created: bool,
+    baseline_binary_sha256: Option<String>,
+) -> BaselineProvenance {
+    let built_clean = baseline_base_commit.is_some() && baseline_worktree_created;
+    BaselineProvenance {
+        sab_mode: false,
+        baseline_built_from_commit: built_clean,
+        baseline_provenance_verified: built_clean,
+        baseline_binary_sha256,
+        base_commit: baseline_base_commit.map(str::to_string),
+    }
+}
+
+/// Provenance of the baseline binary scored as the reference bar for promotion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BaselineProvenance {
+    /// Whether full SAB mode (`SELFWARE_EVOLVE_SAB`) was active for baseline measurement.
+    pub(crate) sab_mode: bool,
+    /// Whether the baseline binary was freshly built from a shadow worktree checked out at `base_commit`.
+    pub(crate) baseline_built_from_commit: bool,
+    /// Whether baseline binary provenance is verified as a like-for-like reference for promotion.
+    /// False when an operator forces an external `SELFWARE_BINARY` that was not built from `base_commit`
+    /// (or when `base_commit` could not be resolved for a SAB baseline build).
+    pub(crate) baseline_provenance_verified: bool,
+    /// SHA-256 digest of the scored baseline binary, when measured.
+    pub(crate) baseline_binary_sha256: Option<String>,
+    /// Source revision the baseline shadow worktree was checked out at when built.
+    pub(crate) base_commit: Option<String>,
+}
+
+/// Enforces that the baseline reference binary was built from `baseline_base_commit`
+/// in an isolated shadow worktree (never a stale or externally injected `SELFWARE_BINARY`)
+/// and matches the candidate's base revision before committing a promotion.
+pub(crate) fn winner_baseline_provenance_gate(
+    provenance: &BaselineProvenance,
+    expected_base: Option<&str>,
+    candidate_base: Option<&str>,
+) -> Result<(), String> {
+    if !provenance.baseline_provenance_verified || !provenance.baseline_built_from_commit {
+        return Err(
+            "winner rejected: baseline binary provenance is unverified (not built from \
+             baseline_base_commit shadow worktree, e.g. forced external SELFWARE_BINARY); \
+             refusing like-for-like promotion"
+                .to_string(),
+        );
+    }
+    if provenance.sab_mode
+        && provenance
+            .baseline_binary_sha256
+            .as_deref()
+            .is_none_or(|h| h.trim().is_empty())
+    {
+        return Err(
+            "winner rejected: SAB baseline binary SHA-256 provenance is missing; refusing promotion"
+                .to_string(),
+        );
+    }
+    winner_base_revision_gate(
+        expected_base.or(provenance.base_commit.as_deref()),
+        candidate_base,
+    )
 }
 
 /// Promotion decision for a generation winner candidate.
@@ -890,7 +1111,7 @@ pub(crate) fn compute_empirical_noise_margin(
                 let mean = deltas.iter().sum::<f64>() / n;
                 let var = deltas.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / (n - 1.0);
                 let std_err = (var / n).sqrt();
-                return std_err.clamp(0.05, DEFAULT_SAB_NOISE_MARGIN);
+                return std_err.max(0.05);
             }
         }
     }
@@ -991,6 +1212,135 @@ pub(crate) fn evaluate_token_term(base_tokens: Option<u64>, arms: &[Option<u64>]
     }
 }
 
+/// Evaluate the >5% token-reduction term when BOTH baseline and candidate token
+/// usages are measured across replicated SAB runs (`>= 2` replicates on each side).
+///
+/// One baseline draw carries the same ±18-37% replicate noise as one candidate draw:
+/// a high single baseline draw could clear >5% on both candidate arms even when the
+/// patch did not reduce token usage. Every measured candidate replicate must clear
+/// [`TOKEN_REDUCTION_THRESHOLD`] against EVERY measured baseline replicate (`Some(true)`),
+/// or fail to reach it against every baseline replicate (`Some(false)`); otherwise
+/// returns `None` (inconclusive / untrusted).
+pub(crate) fn evaluate_replicated_token_term(
+    base_arms: &[Option<u64>],
+    cand_arms: &[Option<u64>],
+) -> Option<bool> {
+    let measured_base: Vec<u64> = base_arms
+        .iter()
+        .filter_map(|t| *t)
+        .filter(|&b| b > 0)
+        .collect();
+    if measured_base.len() < 2 {
+        return None;
+    }
+    let mut all_true = true;
+    let mut all_false = true;
+    for &b in &measured_base {
+        match evaluate_token_term(Some(b), cand_arms) {
+            Some(true) => all_false = false,
+            Some(false) => all_true = false,
+            None => return None,
+        }
+    }
+    if all_true {
+        Some(true)
+    } else if all_false {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn is_valid_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validate replicate arm-2 [`SabResult`] before trusting its `total_tokens_used`
+/// for within-noise token-reduction promotion:
+/// 1. `arm2.binary_sha256` must be a non-empty 64-char hex digest equal to `arm1.binary_sha256`.
+/// 2. `arm2` must have the exact same non-empty scenario-name set as `arm1` (with no
+///    duplicate scenario names) and `clean_exit == true` on every scenario.
+/// 3. `winner_darwinx_gate(baseline_for_darwinx, Some(arm2))` must pass (`tests_passed`
+///    non-regressing vs baseline, model/endpoint identity matching, and clean exit).
+pub(crate) fn validate_replicate_arm2_sab(
+    arm1: &SabResult,
+    arm2: &SabResult,
+    baseline_for_darwinx: Option<&SabResult>,
+) -> Result<(), String> {
+    if !is_valid_sha256_hex(&arm1.binary_sha256)
+        || !is_valid_sha256_hex(&arm2.binary_sha256)
+        || arm2.binary_sha256 != arm1.binary_sha256
+    {
+        return Err(format!(
+            "replicate arm-2 binary_sha256 ({:?}) is invalid or differs from arm-1 ({:?})",
+            arm2.binary_sha256, arm1.binary_sha256
+        ));
+    }
+
+    if arm1.scenario_scores.is_empty() || arm2.scenario_scores.len() != arm1.scenario_scores.len() {
+        return Err(format!(
+            "replicate arm-2 scenario count ({}) differs from arm-1 ({})",
+            arm2.scenario_scores.len(),
+            arm1.scenario_scores.len()
+        ));
+    }
+
+    let arm1_names: std::collections::HashSet<&str> = arm1
+        .scenario_scores
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    let arm2_names: std::collections::HashSet<&str> = arm2
+        .scenario_scores
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    if arm1_names.len() != arm1.scenario_scores.len()
+        || arm2_names.len() != arm2.scenario_scores.len()
+        || arm1_names != arm2_names
+    {
+        return Err("replicate arm-2 scenario-name set differs from arm-1".to_string());
+    }
+
+    if let Some(unclean) = arm2.scenario_scores.iter().find(|s| !s.clean_exit) {
+        return Err(format!(
+            "replicate arm-2 scenario '{}' did not exit cleanly (clean_exit=false)",
+            unclean.name
+        ));
+    }
+
+    winner_darwinx_gate(baseline_for_darwinx, Some(arm2))?;
+    Ok(())
+}
+
+/// Construct the replicate token vector for `arm1` + optional `arm2`, discarding
+/// arm-2 tokens (`None`) whenever `arm2` failed [`validate_replicate_arm2_sab`].
+pub(crate) fn resolve_replicate_token_arms(
+    arm1: &SabResult,
+    arm2: Option<&SabResult>,
+    baseline_for_darwinx: Option<&SabResult>,
+) -> (Vec<Option<u64>>, Option<String>) {
+    match arm2 {
+        Some(r2) => match validate_replicate_arm2_sab(arm1, r2, baseline_for_darwinx) {
+            Ok(()) => (vec![arm1.total_tokens_used, r2.total_tokens_used], None),
+            Err(reason) => (vec![arm1.total_tokens_used, None], Some(reason)),
+        },
+        None => (vec![arm1.total_tokens_used], None),
+    }
+}
+
+/// Build SAB baseline [`FitnessMetrics`], setting `compile_verified` ONLY when
+/// `cargo check` actually ran and passed (`None` when only `cargo build --release` ran).
+pub(crate) fn build_sab_baseline_metrics(
+    sab: &SabResult,
+    max_binary_size_mb: f64,
+    cargo_check_passed: Option<bool>,
+) -> FitnessMetrics {
+    let mut m = metrics_from_sab_result(sab, max_binary_size_mb);
+    m.compile_verified = cargo_check_passed;
+    m
+}
+
 /// Per-arm token deltas as percentages of baseline usage, for the promotion
 /// report. `None` per arm when usage or a positive baseline is unmeasured —
 /// the noise reality must stay legible, never hidden behind a mean.
@@ -1026,20 +1376,15 @@ fn format_token_arms(base_tokens: Option<u64>, arms: &[Option<u64>]) -> String {
     format!("{n} replicated arms ({})", parts.join(", "))
 }
 
-/// Evaluates whether a candidate winner should be promoted to baseline:
-/// 1. Must not regress SAB capability beyond the noise margin (constant SAB_NOISE_MARGIN = 0.5).
-/// 2. Must pass the DarwinX non-regression gate over SAB results.
-/// 3. Must not regress total test count relative to baseline.
-/// 4. When SAB improvement is within noise margin, composite score
-///    must strictly exceed baseline (secondary metrics: latency, pass rate, etc.).
-pub(crate) fn evaluate_candidate_promotion(
+fn evaluate_candidate_promotion_with_token_verdict(
     baseline_composite: f64,
     winner_composite: f64,
     base_sab: Option<&SabResult>,
     cand_sab: Option<&SabResult>,
     base_metrics: &FitnessMetrics,
     winner_metrics: &FitnessMetrics,
-    token_arms: &[Option<u64>],
+    token_verdict: Option<bool>,
+    token_arms_summary: &str,
 ) -> PromotionDecision {
     let noise_margin = compute_empirical_noise_margin(base_sab, cand_sab);
     if winner_metrics.sab_score < base_metrics.sab_score - noise_margin {
@@ -1057,6 +1402,14 @@ pub(crate) fn evaluate_candidate_promotion(
         return PromotionDecision::Reject(reason);
     }
 
+    if !base_metrics.has_measured_binary_size() || !winner_metrics.has_measured_binary_size() {
+        return PromotionDecision::Reject(format!(
+            "winner rejected: binary size unmeasured (baseline={:.4} MB, candidate={:.4} MB); \
+             promotion requires measured positive release binary sizes on both arms",
+            base_metrics.binary_size_mb, winner_metrics.binary_size_mb
+        ));
+    }
+
     let sab_delta = winner_metrics.sab_score - base_metrics.sab_score;
 
     // Latency and binary size are tie-breakers within a generation, not promotion
@@ -1064,10 +1417,9 @@ pub(crate) fn evaluate_candidate_promotion(
     // 1. A genuine SAB capability improvement beyond the noise margin (sab_delta > noise_margin).
     // 2. Or, if SAB capability is within noise margin, a significant measured token efficiency
     //    improvement (> 5% reduction) and higher composite. The token term is only trusted when
-    //    the candidate was measured with replicated arms that AGREE on the reduction — a single
-    //    token reading carries ±18-37% replicate noise (user-approved policy), so when the arms
-    //    disagree or only one arm shows the reduction the term neither blocks nor forces
-    //    promotion: the score-tier decision stands.
+    //    replicated arms AGREE on the reduction — a single token reading carries ±18-37%
+    //    replicate noise (user-approved policy), so when replicates disagree or are missing
+    //    the term neither blocks nor forces promotion: the score-tier decision stands.
     if sab_delta <= noise_margin {
         if winner_composite <= baseline_composite {
             return PromotionDecision::Reject(format!(
@@ -1076,8 +1428,7 @@ pub(crate) fn evaluate_candidate_promotion(
             ));
         }
 
-        let token_arms_summary = format_token_arms(base_metrics.tokens_used, token_arms);
-        match evaluate_token_term(base_metrics.tokens_used, token_arms) {
+        match token_verdict {
             Some(true) => {}
             Some(false) => {
                 return PromotionDecision::Reject(format!(
@@ -1101,6 +1452,67 @@ pub(crate) fn evaluate_candidate_promotion(
     }
 
     PromotionDecision::Promote
+}
+
+/// Evaluates whether a candidate winner should be promoted against a caller-supplied
+/// baseline token reference and replicated candidate arms.
+#[cfg(test)]
+pub(crate) fn evaluate_candidate_promotion(
+    baseline_composite: f64,
+    winner_composite: f64,
+    base_sab: Option<&SabResult>,
+    cand_sab: Option<&SabResult>,
+    base_metrics: &FitnessMetrics,
+    winner_metrics: &FitnessMetrics,
+    token_arms: &[Option<u64>],
+) -> PromotionDecision {
+    let token_arms_summary = format_token_arms(base_metrics.tokens_used, token_arms);
+    let token_verdict = evaluate_token_term(base_metrics.tokens_used, token_arms);
+    evaluate_candidate_promotion_with_token_verdict(
+        baseline_composite,
+        winner_composite,
+        base_sab,
+        cand_sab,
+        base_metrics,
+        winner_metrics,
+        token_verdict,
+        &token_arms_summary,
+    )
+}
+
+/// Production daemon promotion gate requiring replicated token measurements (`>= 2`
+/// replicates) on BOTH the baseline and candidate arms before trusting a within-noise
+/// >5% token-reduction promotion.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_candidate_promotion_replicated(
+    baseline_composite: f64,
+    winner_composite: f64,
+    base_sab: Option<&SabResult>,
+    cand_sab: Option<&SabResult>,
+    base_metrics: &FitnessMetrics,
+    winner_metrics: &FitnessMetrics,
+    base_token_arms: &[Option<u64>],
+    cand_token_arms: &[Option<u64>],
+) -> PromotionDecision {
+    let measured_base_count = base_token_arms
+        .iter()
+        .filter_map(|t| *t)
+        .filter(|&b| b > 0)
+        .count();
+    let cand_summary = format_token_arms(base_metrics.tokens_used, cand_token_arms);
+    let token_arms_summary =
+        format!("baseline_replicates={measured_base_count}, candidate={cand_summary}");
+    let token_verdict = evaluate_replicated_token_term(base_token_arms, cand_token_arms);
+    evaluate_candidate_promotion_with_token_verdict(
+        baseline_composite,
+        winner_composite,
+        base_sab,
+        cand_sab,
+        base_metrics,
+        winner_metrics,
+        token_verdict,
+        &token_arms_summary,
+    )
 }
 
 /// Canonical normalization for search policy names.
@@ -1327,21 +1739,49 @@ pub fn load_active_policy(active_policy_path: &Path, population_size: usize) -> 
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
         let w = val.get("kendall_w").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let tree_digests: Vec<String> = val
-            .get("tree_digests")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| item.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut tree_digests: Vec<String> = Vec::new();
+        if let Some(td_raw) = val.get("tree_digests") {
+            let Some(td_arr) = td_raw.as_array() else {
+                let msg = "Policy 'tree_digests' must be an array of SHA-256 strings".to_string();
+                tracing::warn!("{msg}; falling back to incumbent");
+                return fallback(Some(msg));
+            };
+            for (i, item) in td_arr.iter().enumerate() {
+                let Some(digest_str) = item.as_str().filter(|s| !s.trim().is_empty()) else {
+                    let msg = format!(
+                        "Policy 'tree_digests[{i}]' must be a non-empty string, found {item}"
+                    );
+                    tracing::warn!("{msg}; falling back to incumbent");
+                    return fallback(Some(msg));
+                };
+                tree_digests.push(digest_str.to_string());
+            }
+        }
         let report_digest = val
             .get("report_digest")
             .and_then(|v| v.as_str())
             .unwrap_or("");
 
-        // If tree_digests are specified, tree_files is mandatory and must verify on disk
+        // If tree_files is present even when tree_digests is empty, validate every element too.
+        if tree_digests.is_empty() {
+            if let Some(tf_raw) = val.get("tree_files") {
+                let Some(tf_arr) = tf_raw.as_array() else {
+                    let msg = "Policy 'tree_files' must be an array of path strings".to_string();
+                    tracing::warn!("{msg}; falling back to incumbent");
+                    return fallback(Some(msg));
+                };
+                if !tf_arr.is_empty() {
+                    let msg = format!(
+                        "Policy 'tree_files' count ({}) does not match 'tree_digests' count (0)",
+                        tf_arr.len()
+                    );
+                    tracing::warn!("{msg}; falling back to incumbent");
+                    return fallback(Some(msg));
+                }
+            }
+        }
+
+        // If tree_digests are specified, tree_files is mandatory and every slot must verify on disk
         if !tree_digests.is_empty() {
             let tree_files_arr = val.get("tree_files").and_then(|v| v.as_array());
             let Some(tree_files_arr) = tree_files_arr else {
@@ -1363,31 +1803,34 @@ pub fn load_active_policy(active_policy_path: &Path, population_size: usize) -> 
             }
 
             for (i, tf_val) in tree_files_arr.iter().enumerate() {
-                if let Some(tf_str) = tf_val.as_str() {
-                    let tf_path = Path::new(tf_str);
-                    match crate::tools::file::read_to_string_capped(tf_path, 64 * 1024 * 1024) {
-                        Ok(content) => {
-                            let disk_sha =
-                                crate::evolution::tree_log::compute_sha256(content.as_bytes());
-                            if let Some(expected_digest) = tree_digests.get(i) {
-                                if &disk_sha != expected_digest {
-                                    let msg = format!(
-                                        "Tree file on disk '{}' digest mismatch: expected {expected_digest}, found {disk_sha}",
-                                        tf_path.display()
-                                    );
-                                    tracing::warn!("{msg}; falling back to incumbent");
-                                    return fallback(Some(msg));
-                                }
+                let Some(tf_str) = tf_val.as_str().filter(|s| !s.trim().is_empty()) else {
+                    let msg = format!(
+                        "Policy 'tree_files[{i}]' must be a non-empty path string, found {tf_val}"
+                    );
+                    tracing::warn!("{msg}; falling back to incumbent");
+                    return fallback(Some(msg));
+                };
+                let tf_path = Path::new(tf_str);
+                match crate::tools::file::read_to_string_capped(tf_path, 64 * 1024 * 1024) {
+                    Ok(content) => {
+                        let disk_sha =
+                            crate::evolution::tree_log::compute_sha256(content.as_bytes());
+                        if let Some(expected_digest) = tree_digests.get(i) {
+                            if &disk_sha != expected_digest {
+                                let msg = format!(
+                                    "Tree file on disk '{}' digest mismatch: expected {expected_digest}, found {disk_sha}",
+                                    tf_path.display()
+                                );
+                                tracing::warn!("{msg}; falling back to incumbent");
+                                return fallback(Some(msg));
                             }
                         }
-                        Err(e) => {
-                            let msg = format!(
-                                "Cannot read tree file on disk '{}': {e}",
-                                tf_path.display()
-                            );
-                            tracing::warn!("{msg}; falling back to incumbent");
-                            return fallback(Some(msg));
-                        }
+                    }
+                    Err(e) => {
+                        let msg =
+                            format!("Cannot read tree file on disk '{}': {e}", tf_path.display());
+                        tracing::warn!("{msg}; falling back to incumbent");
+                        return fallback(Some(msg));
                     }
                 }
             }
@@ -1460,18 +1903,25 @@ pub fn decide_next_search_action(
 
     let mut observations = Vec::new();
     for node in &raw_nodes {
+        let eligible_score = matches!(
+            node.status,
+            AttemptStatus::Evaluated | AttemptStatus::Baseline
+        )
+        .then_some(node.composite_score)
+        .flatten();
         let parent_score = node
             .parent_id
             .as_ref()
             .and_then(|pid| id_to_node.get(pid))
+            .filter(|p| matches!(p.status, AttemptStatus::Evaluated | AttemptStatus::Baseline))
             .and_then(|p| p.composite_score);
 
-        let delta_vs_parent = match (node.composite_score, parent_score) {
+        let delta_vs_parent = match (eligible_score, parent_score) {
             (Some(curr), Some(par)) => Some(curr - par),
             _ => None,
         };
 
-        let delta_vs_baseline = node.composite_score.map(|s| s - baseline_score);
+        let delta_vs_baseline = eligible_score.map(|s| s - baseline_score);
 
         // Depth within the branch, via the shared guarded walker (matches
         // replay.rs): a cyclic parent_id chain (self-parent, or A→B→A from a
@@ -1485,7 +1935,7 @@ pub fn decide_next_search_action(
             branch_id: node.branch_id.clone(),
             attempt_depth: depth,
             parent_id: node.parent_id.clone(),
-            score: node.composite_score,
+            score: eligible_score,
             status: node.status,
             failure_class: node.failure_class,
             failure_reason: node.failure_reason.clone(),
@@ -1730,6 +2180,8 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                 aborted: Some(format!("could not acquire run lock: {e}")),
                 outcome: "aborted".to_string(),
                 stop_reason: None,
+                sab_evaluated: false,
+                sab_scores_measured: false,
             };
         }
     };
@@ -1782,12 +2234,18 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
         }
     }
 
+    let sab_mode = std::env::var("SELFWARE_EVOLVE_SAB").is_ok();
+    let evaluation_mode = if sab_mode { "sab" } else { "compile_test" };
     let mut initial_sab = 0.0;
+    let mut sab_evaluated = false;
+    let mut sab_scores_measured = false;
 
     macro_rules! abort_run {
         ($reason:expr, $gen_count:expr, $final_sab:expr, $hof:expr) => {{
             signal_handle.abort();
             let reason_str = $reason;
+            let initial_sab_json: Option<f64> = sab_scores_measured.then_some(initial_sab);
+            let final_sab_json: Option<f64> = sab_scores_measured.then_some($final_sab);
             log_event(
                 repo_root,
                 &serde_json::json!({
@@ -1798,19 +2256,24 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                     "outcome": "aborted",
                     "reason": &reason_str,
                     "generations_run": $gen_count,
-                    "final_sab_score": $final_sab,
+                    "initial_sab_score": initial_sab_json,
+                    "final_sab_score": final_sab_json,
+                    "sab_evaluated": sab_evaluated,
+                    "evaluation_mode": evaluation_mode,
                     "duration_secs": start.elapsed().as_secs_f64(),
                 }),
             );
             return EvolutionResult {
                 generations_run: $gen_count,
                 improvements: $hof,
-                final_sab_score: $final_sab,
-                initial_sab_score: initial_sab,
+                final_sab_score: if sab_scores_measured { $final_sab } else { 0.0 },
+                initial_sab_score: if sab_scores_measured { initial_sab } else { 0.0 },
                 total_duration: start.elapsed(),
                 aborted: Some(reason_str),
                 outcome: "aborted".to_string(),
                 stop_reason: None,
+                sab_evaluated,
+                sab_scores_measured,
             };
         }};
     }
@@ -1880,25 +2343,196 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                 .collect(),
         );
     }
-    let sab_mode = std::env::var("SELFWARE_EVOLVE_SAB").is_ok();
 
     // Only run SAB baseline if explicitly requested via env var
     // (SAB runs all 12 scenarios and takes 30+ minutes). Otherwise use real
     // compile / test / fmt / clippy / binary-size metrics.
-    let (baseline_metrics, mut current_baseline_sab) = if sab_mode {
-        let selfware_binary = std::env::var("SELFWARE_BINARY")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| repo_root.join("target/release/selfware"));
+    let (
+        baseline_metrics,
+        mut current_baseline_sab,
+        mut current_baseline_token_arms,
+        mut baseline_provenance,
+    ) = if sab_mode {
+        let explicit_external_binary = std::env::var("SELFWARE_BINARY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from);
+        let (selfware_binary, built_from_commit, provenance_verified, _sab_wt_guard) = if let Some(
+            ext_bin,
+        ) =
+            explicit_external_binary
+        {
+            log_warning(&format!(
+                    "External SELFWARE_BINARY override specified ({}); baseline was NOT built \
+                     from baseline_base_commit shadow worktree — baseline_provenance_verified=false \
+                     (any promotion to git will be refused)",
+                    ext_bin.display()
+                ));
+            (ext_bin, false, false, None)
+        } else {
+            let Some(ref base_sha) = baseline_base_commit else {
+                log_warning(
+                    "SAB baseline requires a resolvable git HEAD (baseline_base_commit) to \
+                         build a clean shadow worktree; refusing unanchored baseline",
+                );
+                abort_run!(
+                        "baseline measurement failed: git HEAD unresolvable for SAB shadow-worktree build"
+                            .to_string(),
+                        0,
+                        0.0,
+                        Vec::new()
+                    );
+            };
+            let wt_name = format!(
+                "evolution-sab-base-{}-{}",
+                std::process::id(),
+                start.elapsed().as_nanos()
+            );
+            let sab_base_wt = match ast_tools::create_shadow_worktree_named_at(
+                repo_root,
+                &wt_name,
+                Some(base_sha),
+            ) {
+                Ok(wt) => wt,
+                Err(e) => {
+                    log_warning(&format!(
+                        "Failed to create SAB baseline shadow worktree at {base_sha}: {e}"
+                    ));
+                    abort_run!(
+                            format!(
+                                "baseline measurement failed: could not create shadow worktree at {base_sha}: {e}"
+                            ),
+                            0,
+                            0.0,
+                            Vec::new()
+                        );
+                }
+            };
+            let sab_wt_guard = WorktreeGuard::new(repo_root, sab_base_wt.clone());
+            log_phase(&format!(
+                "Building SAB baseline release binary from shadow worktree at {base_sha}..."
+            ));
+            let mut build_cmd = evolution_cargo_command();
+            build_cmd
+                .args(["build", "--release", "--features", "self-improvement"])
+                .stdin(std::process::Stdio::null())
+                .current_dir(&sab_base_wt);
+            match run_cancellable_subprocess(build_cmd, std::time::Duration::from_secs(600)).await {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
+                    let tail = redacted_tail_lines(
+                        &format!(
+                            "{}\n{}",
+                            String::from_utf8_lossy(&o.stdout),
+                            String::from_utf8_lossy(&o.stderr)
+                        ),
+                        50,
+                    );
+                    abort_run!(
+                        format!("SAB baseline release build failed at {base_sha}: {tail}"),
+                        0,
+                        0.0,
+                        Vec::new()
+                    );
+                }
+                Err(SubprocessError::ShutdownRequested) => {
+                    signal_handle.abort();
+                    log_warning(
+                        "SAB baseline build interrupted by shutdown request; halting cleanly",
+                    );
+                    log_event(
+                        repo_root,
+                        &serde_json::json!({
+                            "event": "run_end",
+                            "kind": "run_end",
+                            "timestamp": chrono_now(),
+                            "run_id": &run_id,
+                            "outcome": "killed",
+                            "reason": "shutdown requested during baseline release build",
+                            "generations_run": 0,
+                            "initial_sab_score": serde_json::Value::Null,
+                            "final_sab_score": serde_json::Value::Null,
+                            "sab_evaluated": false,
+                            "evaluation_mode": evaluation_mode,
+                            "duration_secs": start.elapsed().as_secs_f64(),
+                        }),
+                    );
+                    return EvolutionResult {
+                        generations_run: 0,
+                        improvements: Vec::new(),
+                        final_sab_score: 0.0,
+                        initial_sab_score: 0.0,
+                        total_duration: start.elapsed(),
+                        aborted: Some(
+                            "shutdown requested during baseline release build".to_string(),
+                        ),
+                        outcome: "killed".to_string(),
+                        stop_reason: Some("shutdown requested".to_string()),
+                        sab_evaluated: false,
+                        sab_scores_measured: false,
+                    };
+                }
+                Err(e) => {
+                    abort_run!(
+                        format!("SAB baseline release build failed at {base_sha}: {e}"),
+                        0,
+                        0.0,
+                        Vec::new()
+                    );
+                }
+            }
+            (
+                sab_base_wt.join("target/release/selfware"),
+                true,
+                true,
+                Some(sab_wt_guard),
+            )
+        };
         match fitness::run_sab(&selfware_binary, &sab_config) {
             Ok(r) => {
+                sab_evaluated = true;
                 sab_config.exempt_reports.push(r.report_path.clone());
+                let base_arm2 = if crate::is_shutdown_requested() {
+                    log_warning(
+                        "Shutdown requested during SAB baseline replicate arm; skipping second baseline measurement",
+                    );
+                    None
+                } else {
+                    match fitness::run_sab(&selfware_binary, &sab_config) {
+                        Ok(r2) => {
+                            sab_config.exempt_reports.push(r2.report_path.clone());
+                            Some(r2)
+                        }
+                        Err(e2) => {
+                            log_warning(&format!(
+                                "SAB baseline replicate arm failed; within-noise token-cut promotion will be untrusted: {e2}"
+                            ));
+                            None
+                        }
+                    }
+                };
                 if sab_config.exempt_reports.len() > 10 {
                     let excess = sab_config.exempt_reports.len() - 10;
                     sab_config.exempt_reports.drain(0..excess);
                 }
-                let m =
-                    metrics_from_sab_result(&r, &selfware_binary, config.safety.max_binary_size_mb);
-                (m, Some(r))
+                let (base_token_arms, base_arm2_reject) =
+                    resolve_replicate_token_arms(&r, base_arm2.as_ref(), Some(&r));
+                if let Some(reason) = base_arm2_reject {
+                    log_warning(&format!(
+                        "SAB baseline replicate arm discarded; within-noise token-cut promotion will be untrusted: {reason}"
+                    ));
+                }
+                // SAB baseline runs `cargo build --release` without `cargo check --all-targets`,
+                // so `compile_verified` remains `None` (AGENTS.md Rule 3).
+                let m = build_sab_baseline_metrics(&r, config.safety.max_binary_size_mb, None);
+                let prov = BaselineProvenance {
+                    sab_mode: true,
+                    baseline_built_from_commit: built_from_commit,
+                    baseline_provenance_verified: provenance_verified,
+                    baseline_binary_sha256: Some(r.binary_sha256.clone()),
+                    base_commit: baseline_base_commit.clone(),
+                };
+                (m, Some(r), base_token_arms, prov)
             }
             Err(e) => {
                 if crate::is_shutdown_requested() {
@@ -1916,7 +2550,10 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                             "outcome": "killed",
                             "reason": "shutdown requested during baseline benchmark",
                             "generations_run": 0,
-                            "final_sab_score": 0.0,
+                            "initial_sab_score": serde_json::Value::Null,
+                            "final_sab_score": serde_json::Value::Null,
+                            "sab_evaluated": false,
+                            "evaluation_mode": evaluation_mode,
                             "duration_secs": start.elapsed().as_secs_f64(),
                         }),
                     );
@@ -1929,6 +2566,8 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                         aborted: Some("shutdown requested during baseline benchmark".to_string()),
                         outcome: "killed".to_string(),
                         stop_reason: Some("shutdown requested".to_string()),
+                        sab_evaluated: false,
+                        sab_scores_measured: false,
                     };
                 }
                 log_warning(&format!(
@@ -1948,9 +2587,16 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
         }
     } else {
         log_phase("Using compile+test fitness (set SELFWARE_EVOLVE_SAB=1 for full SAB)");
-        // Measure baseline on a clean shadow worktree branched from HEAD so baseline and
-        // candidate mutations are evaluated against the exact same committed tree state.
-        let baseline_worktree = ast_tools::create_shadow_worktree(repo_root).ok();
+        // Measure baseline on a clean shadow worktree branched from baseline_base_commit so
+        // baseline and candidate mutations are evaluated against the exact same committed tree state.
+        let wt_name = format!(
+            "evolution-base-{}-{}",
+            std::process::id(),
+            start.elapsed().as_nanos()
+        );
+        let baseline_worktree = baseline_base_commit.as_deref().and_then(|base_sha| {
+            ast_tools::create_shadow_worktree_named_at(repo_root, &wt_name, Some(base_sha)).ok()
+        });
         let _guard = baseline_worktree
             .as_ref()
             .map(|w| WorktreeGuard::new(repo_root, w.clone()));
@@ -1961,7 +2607,14 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
         {
             Ok(mut m) => {
                 m.max_binary_size_mb = config.safety.max_binary_size_mb;
-                (m, None)
+                let base_bin_sha =
+                    fitness::sha256_of(&baseline_path.join("target/release/selfware")).ok();
+                let prov = compile_test_baseline_provenance(
+                    baseline_base_commit.as_deref(),
+                    baseline_worktree.is_some(),
+                    base_bin_sha,
+                );
+                (m, None, Vec::new(), prov)
             }
             Err(e) => {
                 if crate::is_shutdown_requested() || e.contains("shutdown requested") {
@@ -1979,7 +2632,10 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                             "outcome": "killed",
                             "reason": "shutdown requested during baseline benchmark",
                             "generations_run": 0,
-                            "final_sab_score": 0.0,
+                            "initial_sab_score": serde_json::Value::Null,
+                            "final_sab_score": serde_json::Value::Null,
+                            "sab_evaluated": false,
+                            "evaluation_mode": evaluation_mode,
                             "duration_secs": start.elapsed().as_secs_f64(),
                         }),
                     );
@@ -1992,6 +2648,8 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                         aborted: Some("shutdown requested during baseline benchmark".to_string()),
                         outcome: "killed".to_string(),
                         stop_reason: Some("shutdown requested".to_string()),
+                        sab_evaluated: false,
+                        sab_scores_measured: false,
                     };
                 }
                 log_warning(&format!(
@@ -2013,9 +2671,10 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
     };
 
     initial_sab = baseline_metrics.sab_score;
+    sab_scores_measured = true;
     let mut current_baseline_metrics = baseline_metrics;
 
-    log_baseline(&current_baseline_metrics, sab_mode);
+    log_baseline(&current_baseline_metrics, sab_mode && sab_evaluated);
 
     if !sab_mode && current_baseline_metrics.sab_score >= 100.0 {
         log_phase("  ℹ Baseline compile+test suite is 100% green. Without SELFWARE_EVOLVE_SAB=1, fitness scores are capped at 100.0 with unmeasured tokens. Evolution will operate in tree data-collection mode for offline Dream-RSI policy replay.");
@@ -2072,9 +2731,7 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
         failure_class: None,
         failure_reason: None,
         output_tail: None,
-        binary_sha256: current_baseline_sab
-            .as_ref()
-            .map(|r| r.binary_sha256.clone()),
+        binary_sha256: baseline_provenance.baseline_binary_sha256.clone(),
         base_commit: baseline_base_commit.clone(),
         committed_commit: None,
         action_type: None,
@@ -2724,7 +3381,7 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
             break;
         }
         let ctrl_test_passed = match &ctrl_test {
-            Ok(o) => verified_passing_test_summary(o).is_ok(),
+            Ok(o) => matches!(verified_passing_test_summary(o), Ok((_, total)) if total > 0),
             Err(_) => false,
         };
 
@@ -2759,7 +3416,8 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                 status: AttemptStatus::InternalError,
                 failure_class: Some(FailureClass::EnvironmentError),
                 failure_reason: Some(
-                    "Control test suite failed or had no summary in clean worktree".to_string(),
+                    "Control test suite failed, executed 0 tests, or had no summary in clean worktree"
+                        .to_string(),
                 ),
                 output_tail: tail,
                 binary_sha256: None,
@@ -3013,6 +3671,7 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                             .is_some_and(|full| full.is_file())
                 })
                 .collect();
+            let mut rustfmt_verified: Option<bool> = None;
             if !rustfmt_targets.is_empty() {
                 let edition = detect_worktree_rust_edition(&worktree);
                 match format_rustfmt_targets_via_stdin(
@@ -3023,7 +3682,9 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                 )
                 .await
                 {
-                    Ok(_) => {}
+                    Ok(_) => {
+                        rustfmt_verified = Some(true);
+                    }
                     Err(RustfmtTargetsError::ShutdownRequested) => {
                         log_warning(
                             "Shutdown requested during candidate fmt auto-fix; halting cleanly",
@@ -3333,7 +3994,10 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
             let stdout = String::from_utf8_lossy(&test_output.stdout);
             let stderr = String::from_utf8_lossy(&test_output.stderr);
             let combined = format!("{}\n{}", stdout, stderr);
-            let test_passed = verified_passing_test_summary(&test_output).is_ok();
+            let candidate_test_counts = verified_passing_test_summary(&test_output).ok();
+            let test_passed = candidate_test_counts.is_some_and(|(_, total)| total > 0);
+            let cand_unit_tests_verified =
+                candidate_test_counts.is_some_and(|(passed, total)| total > 0 && passed == total);
 
             if !test_passed {
                 let tail = redacted_tail_lines(&combined, 50);
@@ -3471,7 +4135,7 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
             // when SAB is available the benchmark runs TWICE (cost is
             // user-approved) so the >5% token term can require two agreeing
             // arms; in compile-only mode no token usage is observed at all.
-            let (winner_metrics, winner_sab, token_arm_tokens) = if sab_available {
+            let (mut winner_metrics, winner_sab, token_arm_tokens) = if sab_available {
                 let mut build_cmd = evolution_cargo_command();
                 build_cmd
                     .args(["build", "--release", "--features", "self-improvement"])
@@ -3601,16 +4265,18 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                                 }
                             }
                         };
-                        let token_arm_tokens = match &arm2 {
-                            Some(r2) => vec![r.total_tokens_used, r2.total_tokens_used],
-                            None => vec![r.total_tokens_used],
-                        };
+                        let (token_arm_tokens, cand_arm2_reject) = resolve_replicate_token_arms(
+                            &r,
+                            arm2.as_ref(),
+                            current_baseline_sab.as_ref(),
+                        );
+                        if let Some(reason) = cand_arm2_reject {
+                            log_warning(&format!(
+                                "  SAB candidate replicate arm discarded; token term will be untrusted: {reason}"
+                            ));
+                        }
                         (
-                            metrics_from_sab_result(
-                                &r,
-                                &mutated_binary,
-                                config.safety.max_binary_size_mb,
-                            ),
+                            metrics_from_sab_result(&r, config.safety.max_binary_size_mb),
                             Some(r),
                             token_arm_tokens,
                         )
@@ -3794,6 +4460,14 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                     }
                 }
             };
+            winner_metrics.compile_verified = Some(true);
+            winner_metrics.test_verified = Some(
+                cand_unit_tests_verified
+                    && winner_metrics.tests_total > 0
+                    && winner_metrics.tests_passed == winner_metrics.tests_total,
+            );
+            winner_metrics.clippy_verified = Some(true);
+            winner_metrics.rustfmt_verified = rustfmt_verified;
 
             // Capture the EXACT tested state as a diff against HEAD before the
             // worktree guard cleans up, verifying no out-of-target dirty or
@@ -3922,7 +4596,7 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                         patch: Some(tested_diff),
                         sab_report_path: winner_sab.as_ref().map(|s| s.report_path.clone()),
                         metrics: Some(winner_metrics.clone()),
-                        composite_score: Some(candidate_composite),
+                        composite_score: None,
                         tokens_used: winner_metrics.tokens_used,
                         wall_time_ms: attempt_start.elapsed().as_millis() as u64,
                         status: AttemptStatus::InternalError,
@@ -4055,22 +4729,21 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
 
         for (rank_idx, candidate) in evaluated_candidates.into_iter().enumerate() {
             let rank = rank_idx + 1;
-            match evaluate_candidate_promotion(
+            match evaluate_candidate_promotion_replicated(
                 baseline_composite,
                 candidate.composite,
                 current_baseline_sab.as_ref(),
                 candidate.sab_result.as_ref(),
                 &current_baseline_metrics,
                 &candidate.metrics,
+                &current_baseline_token_arms,
                 &candidate.token_arm_tokens,
             ) {
                 PromotionDecision::Promote => {
-                    // Arm identity includes the SOURCE revision, not just the
-                    // model and endpoint that winner_darwinx_gate checks. See
-                    // winner_base_revision_gate: this is the gate that stops a
-                    // commit landing mid-run from being promoted as the
-                    // candidate's improvement.
-                    if let Err(reason) = winner_base_revision_gate(
+                    // Arm identity includes BOTH proven shadow-worktree baseline build
+                    // provenance AND the SOURCE revision (not just model and endpoint).
+                    if let Err(reason) = winner_baseline_provenance_gate(
+                        &baseline_provenance,
                         expected_head_commit
                             .as_deref()
                             .or(baseline_node.base_commit.as_deref()),
@@ -4147,13 +4820,20 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                     break;
                 }
 
-                let commit_msg = format!(
-                    "🧬 Gen {} BLOOM (Rank {}): {:.0} → {:.0} | {}",
+                let bloom_noise_margin = compute_empirical_noise_margin(
+                    current_baseline_sab.as_ref(),
+                    winner.sab_result.as_ref(),
+                );
+                let (commit_msg, promotion_outcome) = format_promotion_commit_and_outcome(
                     generation,
                     rank,
+                    sab_mode && sab_evaluated,
                     current_baseline_metrics.sab_score,
                     winner.metrics.sab_score,
-                    winner.hypothesis.description
+                    bloom_noise_margin,
+                    current_baseline_metrics.tokens_used,
+                    winner.metrics.tokens_used,
+                    &winner.hypothesis.description,
                 );
                 // Apply the EXACT tested diff (not the raw LLM patch) and commit
                 // ONLY the paths it edits — never `git add -A`, which swept every
@@ -4173,8 +4853,13 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                         log_bloom(
                             generation,
                             &winner.hypothesis.description,
+                            sab_mode && sab_evaluated,
                             current_baseline_metrics.sab_score,
                             winner.metrics.sab_score,
+                            bloom_noise_margin,
+                            current_baseline_metrics.tokens_used,
+                            winner.metrics.tokens_used,
+                            &winner.token_arm_tokens,
                         );
 
                         active_parent_id = Some(winner.attempt_id.clone());
@@ -4254,7 +4939,7 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                                 "event": "generation_end",
                                 "timestamp": chrono_now(),
                                 "generation": generation,
-                                "outcome": "bloom",
+                                "outcome": promotion_outcome,
                                 "rank": rank,
                                 "description": winner.hypothesis.description,
                                 "branch_id": winner.branch_id,
@@ -4278,9 +4963,14 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                         );
 
                         current_baseline_metrics = winner.metrics;
+                        current_baseline_token_arms = winner.token_arm_tokens.clone();
                         if winner.sab_result.is_some() {
                             current_baseline_sab = winner.sab_result;
                         }
+                        if binary_sha256.is_some() {
+                            baseline_provenance.baseline_binary_sha256 = binary_sha256.clone();
+                        }
+                        baseline_provenance.base_commit = new_head;
                         // A committed improvement ends the fixation streak.
                         consecutive_barren_generations = 0;
                     }
@@ -4347,6 +5037,7 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                     &rating,
                     winner_sab,
                     current_baseline_metrics.sab_score,
+                    sab_mode && sab_evaluated,
                 );
                 let outcome_str = match rating {
                     GenerationRating::Wilt => "wilt",
@@ -4398,7 +5089,10 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
             "candidates_attempted": total_candidates_attempted,
             "candidates_evaluated": total_candidates_evaluated,
             "infrastructure_failures": total_infrastructure_failures,
+            "initial_sab_score": initial_sab,
             "final_sab_score": current_baseline_metrics.sab_score,
+            "sab_evaluated": sab_evaluated,
+            "evaluation_mode": evaluation_mode,
             "duration_secs": start.elapsed().as_secs_f64(),
         }),
     );
@@ -4420,6 +5114,8 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
         aborted,
         outcome,
         stop_reason,
+        sab_evaluated,
+        sab_scores_measured,
     }
 }
 
@@ -5585,14 +6281,18 @@ pub fn format_evolution_history(hall_of_fame: &[GenerationWinner]) -> String {
 
     let mut prompt = String::from("## Evolution History (most recent first)\n\n");
     for winner in hall_of_fame.iter().rev().take(10) {
+        let sab_measured = winner.report_path.is_some() || winner.run_id.is_some();
+        let score_str = if sab_measured {
+            format!("SAB {:+.1}", winner.sab_delta)
+        } else {
+            format!("compile/test {:+.1} pp", winner.sab_delta)
+        };
+        let token_str = winner
+            .token_delta
+            .map_or_else(|| "unmeasured".to_string(), |d| format!("{d:+.0}"));
         prompt.push_str(&format!(
-            "- Gen {}: {} (SAB +{:.1}, tokens {:.0})\n",
-            winner.generation,
-            winner.description,
-            winner.sab_delta,
-            winner
-                .token_delta
-                .map_or_else(|| "unmeasured".to_string(), |d| format!("{d:+.0}"))
+            "- Gen {}: {} ({score_str}, tokens {token_str})\n",
+            winner.generation, winner.description
         ));
     }
     prompt
@@ -6696,6 +7396,8 @@ impl Drop for IsolatedIndexGuard {
 pub struct RunLockGuard {
     pub lock_path: PathBuf,
     pub lock_file: Option<std::fs::File>,
+    #[cfg(unix)]
+    lock_dev_ino: Option<(u64, u64)>,
     pub global_lock_path: PathBuf,
     pub global_lock_file: Option<std::fs::File>,
 }
@@ -6750,22 +7452,28 @@ impl RunLockGuard {
 
         // 2. Acquire per-run lock file as liveness marker
         let lock_path = runs_dir.join(format!("{run_id}.lock"));
-        let mut file = std::fs::OpenOptions::new()
+        let mut open_opts = std::fs::OpenOptions::new();
+        open_opts
             .read(true)
             .write(true)
             .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|e| {
-                format!(
-                    "Failed to open run lock file '{}': {e}",
-                    lock_path.display()
-                )
-            })?;
-
+            .truncate(false);
         #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.custom_flags(nix::libc::O_NOFOLLOW);
+        }
+        let mut file = open_opts.open(&lock_path).map_err(|e| {
+            format!(
+                "Failed to open run lock file '{}': {e}",
+                lock_path.display()
+            )
+        })?;
+
+        #[cfg(unix)]
+        let lock_dev_ino = {
             use std::os::fd::AsRawFd;
+            use std::os::unix::fs::MetadataExt;
             let rc = unsafe {
                 nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_EX | nix::libc::LOCK_NB)
             };
@@ -6775,7 +7483,25 @@ impl RunLockGuard {
                     run_id
                 ));
             }
-        }
+            match (file.metadata(), std::fs::symlink_metadata(&lock_path)) {
+                (Ok(fm), Ok(pm))
+                    if !pm.file_type().is_symlink()
+                        && fm.dev() == pm.dev()
+                        && fm.ino() == pm.ino() =>
+                {
+                    Some((fm.dev(), fm.ino()))
+                }
+                _ => {
+                    unsafe {
+                        nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_UN);
+                    }
+                    return Err(format!(
+                        "Run lock inode changed during lock acquisition for '{}'",
+                        lock_path.display()
+                    ));
+                }
+            }
+        };
 
         let _ = file.set_len(0);
         let _ = file.seek(SeekFrom::Start(0));
@@ -6785,6 +7511,8 @@ impl RunLockGuard {
         Ok(Self {
             lock_path,
             lock_file: Some(file),
+            #[cfg(unix)]
+            lock_dev_ino,
             global_lock_path,
             global_lock_file: Some(global_file),
         })
@@ -6801,6 +7529,11 @@ impl Drop for RunLockGuard {
             }
             drop(file);
         }
+        #[cfg(unix)]
+        if let Some((dev, ino)) = self.lock_dev_ino {
+            let _ = fitness::unlink_if_same_unlocked_inode(&self.lock_path, dev, ino);
+        }
+        #[cfg(not(unix))]
         let _ = std::fs::remove_file(&self.lock_path);
 
         if let Some(global_file) = self.global_lock_file.take() {
@@ -7414,12 +8147,111 @@ fn log_generation_start(gen: usize) {
     );
 }
 
-fn log_bloom(_gen: usize, description: &str, old_sab: f64, new_sab: f64) {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_promotion_commit_and_outcome(
+    generation: usize,
+    rank: usize,
+    sab_measured: bool,
+    old_score: f64,
+    new_score: f64,
+    noise_margin: f64,
+    base_tokens: Option<u64>,
+    cand_tokens: Option<u64>,
+    description: &str,
+) -> (String, &'static str) {
+    let delta = new_score - old_score;
+    if !sab_measured {
+        (
+            format!(
+                "🧬 Gen {generation} PROMOTED (compile/test, Rank {rank}): {old_score:.1}% → {new_score:.1}% ({delta:+.1} pp) | {description}"
+            ),
+            "promoted_compile_test",
+        )
+    } else if delta <= noise_margin {
+        let token_note = match (base_tokens, cand_tokens) {
+            (Some(b), Some(w)) if b > 0 => {
+                let reduction_pct = (b as f64 - w as f64) / b as f64 * 100.0;
+                format!(", tokens {b} → {w} (-{reduction_pct:.1}%)")
+            }
+            _ => String::new(),
+        };
+        (
+            format!(
+                "🧬 Gen {generation} PROMOTED (token efficiency, Rank {rank}): SAB {old_score:.1} → {new_score:.1} ({delta:+.1}, within ±{noise_margin:.2} noise margin{token_note}) | {description}"
+            ),
+            "promoted_token_efficiency",
+        )
+    } else {
+        (
+            format!(
+                "🧬 Gen {generation} BLOOM (Rank {rank}): {old_score:.1} → {new_score:.1} | {description}"
+            ),
+            "bloom",
+        )
+    }
+}
+
+pub(crate) fn format_bloom_headline(
+    sab_measured: bool,
+    old_score: f64,
+    new_score: f64,
+    noise_margin: f64,
+    base_tokens: Option<u64>,
+    cand_tokens: Option<u64>,
+    cand_token_arms: &[Option<u64>],
+) -> String {
+    let delta = new_score - old_score;
+    if !sab_measured {
+        format!(
+            "│  🌸 BLOOM! compile/test {:.0}% → {:.0}% ({:+.1} pp)",
+            old_score, new_score, delta
+        )
+    } else if delta <= noise_margin {
+        let token_summary = match (base_tokens, cand_tokens) {
+            (Some(b), Some(w)) if b > 0 => {
+                let reduction_pct = (b as f64 - w as f64) / b as f64 * 100.0;
+                format!(
+                    "token reduction {b} → {w} (-{reduction_pct:.1}%, {})",
+                    format_token_arms(Some(b), cand_token_arms)
+                )
+            }
+            _ => format_token_arms(base_tokens, cand_token_arms),
+        };
+        format!(
+            "│  🌿 PROMOTED (token efficiency): SAB {:.0} → {:.0} ({:+.1}, within ±{:.2} noise margin) | {}",
+            old_score, new_score, delta, noise_margin, token_summary
+        )
+    } else {
+        format!(
+            "│  🌸 BLOOM! SAB {:.0} → {:.0} ({:+.1})",
+            old_score, new_score, delta
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_bloom(
+    _gen: usize,
+    description: &str,
+    sab_measured: bool,
+    old_score: f64,
+    new_score: f64,
+    noise_margin: f64,
+    base_tokens: Option<u64>,
+    cand_tokens: Option<u64>,
+    cand_token_arms: &[Option<u64>],
+) {
     eprintln!(
-        "│  🌸 BLOOM! SAB {:.0} → {:.0} (+{:.1})",
-        old_sab,
-        new_sab,
-        new_sab - old_sab
+        "{}",
+        format_bloom_headline(
+            sab_measured,
+            old_score,
+            new_score,
+            noise_margin,
+            base_tokens,
+            cand_tokens,
+            cand_token_arms,
+        )
     );
     eprintln!("│  📝 {}", description);
     eprintln!("╰────────────────────────────────────────────────────╯");
@@ -7462,9 +8294,15 @@ struct RecoveredRunProgress {
     pid: Option<i32>,
     start_time: Option<f64>,
     max_generation: usize,
-    last_incumbent_score: f64,
-    best_attempted_score: f64,
+    last_incumbent_score: Option<f64>,
+    best_attempted_score: Option<f64>,
     last_activity_time: Option<f64>,
+}
+
+fn update_best_attempted_score(slot: &mut Option<f64>, score: f64) {
+    if slot.is_none_or(|cur| score > cur) {
+        *slot = Some(score);
+    }
 }
 
 /// Scans `.evolution-log.jsonl` for runs that have an `event: "start"` but no corresponding
@@ -7528,23 +8366,22 @@ pub fn sweep_orphaned_runs(repo_root: &Path) -> usize {
                 ended_runs.insert(run_id);
             } else if event == "baseline" {
                 if let Some(score) = val.get("sab_score").and_then(|v| v.as_f64()) {
-                    entry.last_incumbent_score = score;
-                    if score > entry.best_attempted_score {
-                        entry.best_attempted_score = score;
-                    }
+                    entry.last_incumbent_score = Some(score);
+                    update_best_attempted_score(&mut entry.best_attempted_score, score);
                 }
             } else if event == "generation_end" || event == "generation_start" {
                 if let Some(gen) = val.get("generation").and_then(|v| v.as_u64()) {
                     entry.max_generation = entry.max_generation.max(gen as usize);
                 }
                 if event == "generation_end"
-                    && val.get("outcome").and_then(|v| v.as_str()) == Some("bloom")
+                    && matches!(
+                        val.get("outcome").and_then(|v| v.as_str()),
+                        Some("bloom" | "promoted_token_efficiency" | "promoted_compile_test")
+                    )
                 {
                     if let Some(score) = val.get("score_after").and_then(|v| v.as_f64()) {
-                        entry.last_incumbent_score = score;
-                        if score > entry.best_attempted_score {
-                            entry.best_attempted_score = score;
-                        }
+                        entry.last_incumbent_score = Some(score);
+                        update_best_attempted_score(&mut entry.best_attempted_score, score);
                     }
                 }
             } else if event == "candidate_rejected" {
@@ -7553,9 +8390,7 @@ pub fn sweep_orphaned_runs(repo_root: &Path) -> usize {
                     .or_else(|| val.get("score"))
                     .and_then(|v| v.as_f64())
                 {
-                    if score > entry.best_attempted_score {
-                        entry.best_attempted_score = score;
-                    }
+                    update_best_attempted_score(&mut entry.best_attempted_score, score);
                 }
             }
         }
@@ -7573,8 +8408,11 @@ pub fn sweep_orphaned_runs(repo_root: &Path) -> usize {
         let mut progress = run_progress.remove(&run_id).unwrap_or_default();
         let lock_path = runs_dir.join(format!("{run_id}.lock"));
 
-        // If lock file exists and records PID, read it if not already in start event
-        if lock_path.exists() && progress.pid.is_none() {
+        // If regular lock file exists and records PID, read it if not already in start event
+        if std::fs::symlink_metadata(&lock_path)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+            && progress.pid.is_none()
+        {
             if let Ok(pid_str) = crate::tools::file::read_to_string_capped(
                 &lock_path,
                 crate::tools::file::MAX_SOURCE_READ_SIZE,
@@ -7585,30 +8423,13 @@ pub fn sweep_orphaned_runs(repo_root: &Path) -> usize {
             }
         }
 
-        // Check if the run is active via flock
+        // Check if the run is active via O_NOFOLLOW verified flock probe
         #[cfg(unix)]
-        let lock_is_held = if lock_path.exists() {
-            use std::os::fd::AsRawFd;
-            match std::fs::File::open(&lock_path) {
-                Ok(file) => {
-                    let rc = unsafe {
-                        nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_EX | nix::libc::LOCK_NB)
-                    };
-                    if rc != 0 {
-                        true // Another process actively holds this lock!
-                    } else {
-                        // We acquired it; unlock now
-                        unsafe {
-                            nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_UN);
-                        }
-                        false
-                    }
-                }
-                Err(_) => false,
-            }
-        } else {
-            false
-        };
+        let (lock_is_held, probed_lock_dev_ino) =
+            match fitness::probe_unheld_lock_dev_ino(&lock_path) {
+                Ok(dev_ino) => (false, dev_ino),
+                Err(()) => (true, None),
+            };
         #[cfg(not(unix))]
         let lock_is_held = false;
 
@@ -7652,9 +8473,10 @@ pub fn sweep_orphaned_runs(repo_root: &Path) -> usize {
                 if let Ok(node) = serde_json::from_str::<AttemptNode>(trimmed) {
                     progress.max_generation = progress.max_generation.max(node.generation);
                     if let Some(ref m) = node.metrics {
-                        if m.sab_score > progress.best_attempted_score {
-                            progress.best_attempted_score = m.sab_score;
-                        }
+                        update_best_attempted_score(
+                            &mut progress.best_attempted_score,
+                            m.sab_score,
+                        );
                         // Only confirmed incumbent updates last_incumbent_score:
                         // baseline root node, or any promoted winner with committed_commit anchor
                         let is_baseline = node.status == AttemptStatus::Baseline
@@ -7662,7 +8484,7 @@ pub fn sweep_orphaned_runs(repo_root: &Path) -> usize {
                             || node.id.starts_with("baseline-")
                             || node.id == "att-baseline";
                         if is_baseline || node.committed_commit.is_some() {
-                            progress.last_incumbent_score = m.sab_score;
+                            progress.last_incumbent_score = Some(m.sab_score);
                         }
                     }
                     if let Some(ts) = parse_event_or_node_timestamp(&node.created_at) {
@@ -7697,7 +8519,12 @@ pub fn sweep_orphaned_runs(repo_root: &Path) -> usize {
             }),
         );
 
-        // Remove leftover lock file if any
+        // Remove leftover lock file only if it still resolves to the exact unheld (dev, ino)
+        #[cfg(unix)]
+        if let Some((dev, ino)) = probed_lock_dev_ino {
+            let _ = fitness::unlink_if_same_unlocked_inode(&lock_path, dev, ino);
+        }
+        #[cfg(not(unix))]
         let _ = std::fs::remove_file(&lock_path);
         closed_count += 1;
     }
@@ -7716,10 +8543,35 @@ fn log_frost(_gen: usize, reason: &str) {
     eprintln!("╰────────────────────────────────────────────────────╯");
 }
 
-fn log_reject(_gen: usize, rating: &GenerationRating, winner_sab: f64, baseline_sab: f64) {
+pub(crate) fn format_reject_headline(
+    rating: &GenerationRating,
+    winner_score: f64,
+    baseline_score: f64,
+    sab_measured: bool,
+) -> String {
+    if sab_measured {
+        format!(
+            "│  {} SAB {:.0} vs baseline {:.0} — rejected",
+            rating, winner_score, baseline_score
+        )
+    } else {
+        format!(
+            "│  {} compile/test {:.0}% vs baseline {:.0}% — rejected",
+            rating, winner_score, baseline_score
+        )
+    }
+}
+
+fn log_reject(
+    _gen: usize,
+    rating: &GenerationRating,
+    winner_score: f64,
+    baseline_score: f64,
+    sab_measured: bool,
+) {
     eprintln!(
-        "│  {} SAB {:.0} vs baseline {:.0} — rejected",
-        rating, winner_sab, baseline_sab
+        "{}",
+        format_reject_headline(rating, winner_score, baseline_score, sab_measured)
     );
     eprintln!("╰────────────────────────────────────────────────────╯");
 }
@@ -7727,3 +8579,606 @@ fn log_reject(_gen: usize, rating: &GenerationRating, winner_sab: f64, baseline_
 #[cfg(test)]
 #[path = "../../tests/unit/evolution/daemon/daemon_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod unified_sab_score_tests {
+    use super::*;
+
+    #[test]
+    fn unified_compile_test_sab_score_never_creates_phantom_promotion_delta() {
+        let sab = compile_test_sab_score(42, 42).expect("non-empty suite produces score");
+        assert!((sab - 100.0).abs() < 1e-9);
+        assert_eq!(compile_test_sab_score(0, 0), None);
+
+        let base = FitnessMetrics {
+            sab_score: sab,
+            tokens_used: None,
+            token_budget: DEFAULT_TOKEN_BUDGET,
+            wall_clock_secs: 2.0,
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
+            full_evaluation_secs: Some(3.0),
+            test_pass_pct: sab,
+            binary_size_mb: 12.0,
+            max_binary_size_mb: 0.0,
+            tests_passed: 42,
+            tests_total: 42,
+            visual_score: 0.0,
+            compile_verified: None,
+            test_verified: None,
+            clippy_verified: None,
+            rustfmt_verified: None,
+        };
+        let cand = base.clone();
+        let weights = crate::evolution::FitnessWeights::default();
+        let base_comp = weights.composite(&base);
+        let cand_comp = weights.composite(&cand);
+        let dec =
+            evaluate_candidate_promotion(base_comp, cand_comp, None, None, &base, &cand, &[None]);
+        assert!(
+            !matches!(dec, PromotionDecision::Promote),
+            "identical 42/42 compile+test pass ratio must never promote on phantom haircut delta: {dec:?}"
+        );
+    }
+
+    #[test]
+    fn empirical_noise_margin_above_default_is_not_clamped_down() {
+        let mk_sab = |agg: f64, s1: f64, s2: f64| fitness::SabResult {
+            aggregate_score: agg,
+            scenario_scores: vec![
+                fitness::ScenarioScore {
+                    name: "s1".into(),
+                    difficulty: fitness::Difficulty::Medium,
+                    score: s1,
+                    tests_passed: true,
+                    broken_tests_fixed: false,
+                    clean_exit: true,
+                    tokens_used: Some(1000),
+                    duration: std::time::Duration::from_secs(1),
+                },
+                fitness::ScenarioScore {
+                    name: "s2".into(),
+                    difficulty: fitness::Difficulty::Medium,
+                    score: s2,
+                    tests_passed: true,
+                    broken_tests_fixed: false,
+                    clean_exit: true,
+                    tokens_used: Some(1000),
+                    duration: std::time::Duration::from_secs(1),
+                },
+            ],
+            total_tokens_used: Some(2000),
+            wall_clock: std::time::Duration::from_secs(2),
+            rating: GenerationRating::Grow,
+            binary_sha256: "00".into(),
+            pinned_binary_bytes: Some(12 * 1024 * 1024),
+            model: Some("test-model".into()),
+            endpoint: Some("http://localhost:8000/v1".into()),
+            run_id: "r1".into(),
+            report_path: PathBuf::new(),
+        };
+        // Paired deltas [0.0, 2.0]: mean = 1.0, sample variance = 2.0, SE = sqrt(2/2) = 1.0.
+        let base_sab = mk_sab(80.0, 80.0, 80.0);
+        let cand_sab = mk_sab(80.6, 80.0, 82.0);
+        let margin = compute_empirical_noise_margin(Some(&base_sab), Some(&cand_sab));
+        assert!((margin - 1.0).abs() < 1e-9, "got margin={margin}");
+
+        let base_m = FitnessMetrics {
+            sab_score: 80.0,
+            tokens_used: Some(2000),
+            token_budget: DEFAULT_TOKEN_BUDGET,
+            wall_clock_secs: 2.0,
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
+            full_evaluation_secs: Some(2.0),
+            test_pass_pct: 100.0,
+            binary_size_mb: 12.0,
+            max_binary_size_mb: 50.0,
+            tests_passed: 42,
+            tests_total: 42,
+            visual_score: 0.0,
+            compile_verified: None,
+            test_verified: None,
+            clippy_verified: None,
+            rustfmt_verified: None,
+        };
+        let mut cand_m = base_m.clone();
+        cand_m.sab_score = 80.6; // aggregate delta 0.6 <= measured SE 1.0 (stays within-noise!)
+        let dec = evaluate_candidate_promotion(
+            0.80,
+            0.85,
+            Some(&base_sab),
+            Some(&cand_sab),
+            &base_m,
+            &cand_m,
+            &[Some(2000), Some(2000)],
+        );
+        assert!(
+            matches!(dec, PromotionDecision::Reject(ref r) if r.contains("within noise margin (1.00)")),
+            "aggregate delta 0.6 below SE=1.0 must stay on within-noise token gate: {dec:?}"
+        );
+
+        let mut unmeasured_cand = cand_m.clone();
+        unmeasured_cand.sab_score = 85.0;
+        unmeasured_cand.binary_size_mb = 0.0;
+        let unmeasured_dec = evaluate_candidate_promotion(
+            0.80,
+            0.90,
+            None,
+            None,
+            &base_m,
+            &unmeasured_cand,
+            &[Some(1500), Some(1500)],
+        );
+        assert!(
+            matches!(unmeasured_dec, PromotionDecision::Reject(ref r) if r.contains("binary size unmeasured")),
+            "unmeasured candidate binary size must reject promotion: {unmeasured_dec:?}"
+        );
+    }
+
+    #[test]
+    fn load_active_policy_rejects_non_string_slots_and_base_revision_rejects_one_sided_none() {
+        assert!(winner_base_revision_gate(None, None).is_err());
+        assert!(winner_base_revision_gate(Some("abc"), Some("abc")).is_ok());
+        let e1 = winner_base_revision_gate(Some("abc"), None).unwrap_err();
+        assert!(e1.contains("not be like-for-like"), "{e1}");
+        let e2 = winner_base_revision_gate(None, Some("def")).unwrap_err();
+        assert!(e2.contains("not be like-for-like"), "{e2}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_tree = tmp.path().join("real.jsonl");
+        std::fs::write(&real_tree, b"{\"id\":\"a\"}\n").unwrap();
+        let d1 = crate::evolution::tree_log::compute_sha256(b"{\"id\":\"a\"}\n");
+        let d2 = crate::evolution::tree_log::compute_sha256(b"missing");
+        let digests = vec![d1, d2];
+        let hash = crate::evolution::replay::compute_policy_evidence_hash(
+            "ParetoAdaptivePolicy",
+            0.9,
+            0.7,
+            0.95,
+            0.2,
+            &digests,
+            "rep",
+        );
+        let policy_path = tmp.path().join("active_policy.json");
+        let bad_payload = serde_json::json!({
+            "policy_name": "ParetoAdaptivePolicy",
+            "validation_objective": 0.9,
+            "incumbent_objective": 0.7,
+            "kendall_w": 0.95,
+            "beta": 0.2,
+            "tree_files": [real_tree.to_string_lossy(), serde_json::Value::Null],
+            "tree_digests": digests,
+            "report_digest": "rep",
+            "evidence_hash": hash,
+        });
+        std::fs::write(&policy_path, serde_json::to_string(&bad_payload).unwrap()).unwrap();
+        let loaded = load_active_policy(&policy_path, 3);
+        assert_eq!(loaded.policy_name, "FixedPopulation (Incumbent)");
+        assert!(loaded
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("tree_files[1]")));
+    }
+
+    #[test]
+    fn measure_release_binary_size_mb_distinguishes_lib_only_from_missing_binary() {
+        let lib_tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(lib_tmp.path().join("src")).unwrap();
+        std::fs::write(
+            lib_tmp.path().join("Cargo.toml"),
+            "[package]\nname = \"test_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"src/small.rs\"\n",
+        )
+        .unwrap();
+        std::fs::write(lib_tmp.path().join("src/small.rs"), "pub fn f() {}\n").unwrap();
+        let unmeasured = measure_release_binary_size_mb(lib_tmp.path()).unwrap();
+        assert_eq!(unmeasured, 0.0);
+
+        let bin_tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(bin_tmp.path().join("src")).unwrap();
+        std::fs::write(
+            bin_tmp.path().join("Cargo.toml"),
+            "[package]\nname = \"selfware\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(bin_tmp.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        assert!(measure_release_binary_size_mb(bin_tmp.path()).is_err());
+
+        let rel_dir = bin_tmp.path().join("target/release");
+        std::fs::create_dir_all(&rel_dir).unwrap();
+        let bin_path = rel_dir.join(format!("selfware{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&bin_path, b"").unwrap();
+        assert!(measure_release_binary_size_mb(bin_tmp.path()).is_err());
+
+        std::fs::write(&bin_path, vec![0x7f; 1048576]).unwrap();
+        let measured = measure_release_binary_size_mb(bin_tmp.path()).unwrap();
+        assert!((measured - 1.0).abs() < 1e-6, "got {measured}");
+    }
+
+    #[test]
+    fn replicate_arm2_validation_discards_unclean_mismatched_sha_suite_or_regressed_tokens() {
+        let base_sha = "a".repeat(64);
+        let cand_sha = "b".repeat(64);
+        let mk_arm = |sha: &str,
+                      s1_score: f64,
+                      s2_score: f64,
+                      agg_score: f64,
+                      tok: u64,
+                      clean: bool,
+                      s1_pass: bool,
+                      s2_name: &str| fitness::SabResult {
+            aggregate_score: agg_score,
+            scenario_scores: vec![
+                fitness::ScenarioScore {
+                    name: "s1".into(),
+                    difficulty: fitness::Difficulty::Medium,
+                    score: s1_score,
+                    tests_passed: s1_pass,
+                    broken_tests_fixed: false,
+                    clean_exit: clean,
+                    tokens_used: Some(tok / 2),
+                    duration: std::time::Duration::from_secs(1),
+                },
+                fitness::ScenarioScore {
+                    name: s2_name.into(),
+                    difficulty: fitness::Difficulty::Medium,
+                    score: s2_score,
+                    tests_passed: true,
+                    broken_tests_fixed: false,
+                    clean_exit: true,
+                    tokens_used: Some(tok / 2),
+                    duration: std::time::Duration::from_secs(1),
+                },
+            ],
+            total_tokens_used: Some(tok),
+            wall_clock: std::time::Duration::from_secs(2),
+            rating: GenerationRating::Grow,
+            binary_sha256: sha.to_string(),
+            pinned_binary_bytes: Some(12 * 1024 * 1024),
+            model: Some("test-model".into()),
+            endpoint: Some("http://localhost:8000/v1".into()),
+            run_id: "run-1".into(),
+            report_path: PathBuf::new(),
+        };
+
+        // Paired scenario diffs (-0.5 on s1, +0.9 on s2) yield empirical SE = 0.7 >= sab_delta (0.2),
+        // exercising the within-noise replicated token-efficiency promotion gate.
+        let base1 = mk_arm(&base_sha, 79.0, 81.0, 80.0, 2000, true, true, "s2");
+        let base2_ok = mk_arm(&base_sha, 79.0, 81.0, 80.0, 2020, true, true, "s2");
+        let cand1 = mk_arm(&cand_sha, 78.5, 81.9, 80.2, 1600, true, true, "s2");
+        let cand2_ok = mk_arm(&cand_sha, 78.5, 81.9, 80.2, 1620, true, true, "s2");
+
+        let base_m = build_sab_baseline_metrics(&base1, 50.0, None);
+        let mut cand_m = metrics_from_sab_result(&cand1, 50.0);
+        cand_m.tests_passed = 10;
+        cand_m.tests_total = 10;
+        let mut base_m = base_m;
+        base_m.tests_passed = 10;
+        base_m.tests_total = 10;
+
+        // Valid baseline + candidate arm 2 -> promotes on >5% token cut within noise.
+        let (base_arms_ok, base_err) =
+            resolve_replicate_token_arms(&base1, Some(&base2_ok), Some(&base1));
+        assert!(base_err.is_none());
+        let (cand_arms_ok, cand_err) =
+            resolve_replicate_token_arms(&cand1, Some(&cand2_ok), Some(&base1));
+        assert!(cand_err.is_none());
+        assert_eq!(
+            evaluate_candidate_promotion_replicated(
+                0.80,
+                0.85,
+                Some(&base1),
+                Some(&cand1),
+                &base_m,
+                &cand_m,
+                &base_arms_ok,
+                &cand_arms_ok,
+            ),
+            PromotionDecision::Promote
+        );
+
+        // Invalid candidate arm-2 variants MUST discard arm-2 tokens (`None`) and reject within-noise Promote.
+        let bad_cand_arms = [
+            (
+                "unclean_exit",
+                mk_arm(&cand_sha, 78.5, 81.9, 80.2, 1500, false, true, "s2"),
+            ),
+            (
+                "different_binary_sha",
+                mk_arm(&"c".repeat(64), 78.5, 81.9, 80.2, 1500, true, true, "s2"),
+            ),
+            (
+                "short_non_hex_sha",
+                mk_arm("short", 78.5, 81.9, 80.2, 1500, true, true, "s2"),
+            ),
+            (
+                "scenario_mismatch",
+                mk_arm(&cand_sha, 78.5, 81.9, 80.2, 1500, true, true, "s3"),
+            ),
+            (
+                "darwinx_regression",
+                mk_arm(&cand_sha, 78.5, 81.9, 80.2, 1500, true, false, "s2"),
+            ),
+        ];
+        for (label, bad_arm2) in &bad_cand_arms {
+            let (cand_arms, err) =
+                resolve_replicate_token_arms(&cand1, Some(bad_arm2), Some(&base1));
+            assert!(err.is_some(), "{label} must be rejected by arm-2 validator");
+            assert_eq!(
+                cand_arms,
+                vec![Some(1600), None],
+                "{label} must discard arm-2 tokens"
+            );
+            let dec = evaluate_candidate_promotion_replicated(
+                0.80,
+                0.85,
+                Some(&base1),
+                Some(&cand1),
+                &base_m,
+                &cand_m,
+                &base_arms_ok,
+                &cand_arms,
+            );
+            assert!(
+                matches!(dec, PromotionDecision::Reject(_)),
+                "{label} must reject within-noise promotion when arm 2 is discarded: {dec:?}"
+            );
+        }
+
+        // Invalid baseline arm 2 MUST also discard baseline arm-2 tokens and reject within-noise Promote.
+        let bad_base2 = mk_arm(&base_sha, 79.0, 81.0, 80.0, 2100, false, true, "s2");
+        let (bad_base_arms, base2_err) =
+            resolve_replicate_token_arms(&base1, Some(&bad_base2), Some(&base1));
+        assert!(base2_err.is_some());
+        assert_eq!(bad_base_arms, vec![Some(2000), None]);
+        let dec_bad_base = evaluate_candidate_promotion_replicated(
+            0.80,
+            0.85,
+            Some(&base1),
+            Some(&cand1),
+            &base_m,
+            &cand_m,
+            &bad_base_arms,
+            &cand_arms_ok,
+        );
+        assert!(matches!(dec_bad_base, PromotionDecision::Reject(_)));
+    }
+
+    #[test]
+    fn bloom_and_reject_headlines_report_compile_test_and_within_noise_token_promotion_honestly() {
+        // 1. Compile+test mode (`sab_measured == false`) never claims `SAB`.
+        let ct_bloom = format_bloom_headline(false, 80.0, 100.0, 0.5, None, None, &[]);
+        assert!(
+            ct_bloom.contains("compile/test") && !ct_bloom.contains("SAB"),
+            "compile+test bloom must never say SAB: {ct_bloom}"
+        );
+        let ct_reject = format_reject_headline(&GenerationRating::Wilt, 95.0, 100.0, false);
+        assert!(
+            ct_reject.contains("compile/test") && !ct_reject.contains("SAB"),
+            "compile+test reject must never say SAB: {ct_reject}"
+        );
+
+        // 2. Within-noise SAB token promotion does not claim a SAB bloom; names noise margin + token cut.
+        let tok_promo = format_bloom_headline(
+            true,
+            80.0,
+            80.3,
+            0.50,
+            Some(2000),
+            Some(1600),
+            &[Some(1600), Some(1640)],
+        );
+        assert!(
+            !tok_promo.contains("BLOOM"),
+            "within-noise token promotion must not claim a SAB BLOOM: {tok_promo}"
+        );
+        assert!(
+            tok_promo.contains("within ±0.50 noise margin")
+                && tok_promo.contains("token reduction 2000 → 1600"),
+            "must name noise margin and measured token reduction: {tok_promo}"
+        );
+
+        // 3. Beyond-noise SAB capability improvement reports SAB BLOOM.
+        let sab_bloom = format_bloom_headline(true, 80.0, 86.0, 0.50, Some(2000), Some(2000), &[]);
+        assert!(
+            sab_bloom.contains("BLOOM! SAB 80 → 86 (+6.0)"),
+            "beyond-noise SAB gain should report SAB BLOOM: {sab_bloom}"
+        );
+        let sab_reject = format_reject_headline(&GenerationRating::Wilt, 79.0, 80.0, true);
+        assert!(sab_reject.contains("SAB 79 vs baseline 80 — rejected"));
+
+        // 4. Git commit subject & `generation_end.outcome` mirror the exact measurement-aware predicate.
+        let (ct_msg, ct_outcome) = format_promotion_commit_and_outcome(
+            1,
+            2,
+            false,
+            80.0,
+            100.0,
+            0.5,
+            None,
+            None,
+            "add passing unit test",
+        );
+        assert_eq!(ct_outcome, "promoted_compile_test");
+        assert!(
+            ct_msg.contains("PROMOTED (compile/test, Rank 2)")
+                && !ct_msg.contains("BLOOM")
+                && !ct_msg.contains("SAB"),
+            "compile/test promotion commit must not claim BLOOM or SAB: {ct_msg}"
+        );
+
+        let (tok_msg, tok_outcome) = format_promotion_commit_and_outcome(
+            2,
+            1,
+            true,
+            80.0,
+            80.3,
+            0.50,
+            Some(2000),
+            Some(1600),
+            "trim redundant prompt context",
+        );
+        assert_eq!(tok_outcome, "promoted_token_efficiency");
+        assert!(
+            tok_msg.contains("PROMOTED (token efficiency, Rank 1)")
+                && !tok_msg.contains("BLOOM")
+                && tok_msg.contains("80.0 → 80.3")
+                && tok_msg.contains("tokens 2000 → 1600"),
+            "within-noise token promotion commit must not claim BLOOM: {tok_msg}"
+        );
+
+        let (bloom_msg, bloom_outcome) = format_promotion_commit_and_outcome(
+            3,
+            1,
+            true,
+            80.0,
+            86.5,
+            0.50,
+            Some(2000),
+            Some(1950),
+            "improve tool retry recovery",
+        );
+        assert_eq!(bloom_outcome, "bloom");
+        assert_eq!(
+            bloom_msg,
+            "🧬 Gen 3 BLOOM (Rank 1): 80.0 → 86.5 | improve tool retry recovery"
+        );
+
+        // 5. `format_evolution_history` formats token deltas without `{:.0}` string truncation
+        //    and does not label non-SAB compile/test runs as SAB.
+        let history = format_evolution_history(&[
+            GenerationWinner {
+                generation: 1,
+                description: "Compile/test fix".into(),
+                composite_score: 0.80,
+                sab_delta: 12.5,
+                token_delta: None,
+                patch: String::new(),
+                git_tag: None,
+                run_id: None,
+                binary_sha256: None,
+                report_path: None,
+            },
+            GenerationWinner {
+                generation: 2,
+                description: "SAB token win".into(),
+                composite_score: 0.90,
+                sab_delta: 0.2,
+                token_delta: Some(-4200.0),
+                patch: String::new(),
+                git_tag: None,
+                run_id: Some("sab-run-2".into()),
+                binary_sha256: None,
+                report_path: Some(PathBuf::from("reports/sab_report.json")),
+            },
+        ]);
+        assert!(
+            history.contains("- Gen 2: SAB token win (SAB +0.2, tokens -4200)"),
+            "expected SAB label and full signed token delta, got:\n{history}"
+        );
+        assert!(
+            history
+                .contains("- Gen 1: Compile/test fix (compile/test +12.5 pp, tokens unmeasured)"),
+            "expected compile/test label and full `unmeasured` token string, got:\n{history}"
+        );
+    }
+
+    #[test]
+    fn sab_baseline_metrics_leave_compile_verified_none_without_cargo_check() {
+        let sab = fitness::SabResult {
+            aggregate_score: 82.0,
+            scenario_scores: Vec::new(),
+            total_tokens_used: Some(1500),
+            wall_clock: std::time::Duration::from_secs(3),
+            rating: GenerationRating::Grow,
+            binary_sha256: "a".repeat(64),
+            pinned_binary_bytes: Some(10 * 1024 * 1024),
+            model: Some("test-model".into()),
+            endpoint: Some("http://localhost:8000/v1".into()),
+            run_id: "r-base".into(),
+            report_path: PathBuf::new(),
+        };
+        let baseline_metrics = build_sab_baseline_metrics(&sab, 50.0, None);
+        assert_eq!(
+            baseline_metrics.compile_verified, None,
+            "SAB release-build baseline must not record cargo-check compile_verified=Some(true)"
+        );
+        let checked_metrics = build_sab_baseline_metrics(&sab, 50.0, Some(true));
+        assert_eq!(checked_metrics.compile_verified, Some(true));
+    }
+
+    #[test]
+    fn sweep_orphaned_runs_emits_null_final_sab_score_when_unmeasured_and_distinguishes_measured_zero(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = tmp.path();
+        let runs_dir = repo_root.join(".selfware").join("runs");
+        std::fs::create_dir_all(&runs_dir).unwrap();
+
+        let unmeasured_lock = runs_dir.join("run_unmeasured.lock");
+        std::fs::write(&unmeasured_lock, "99999999\n").unwrap();
+
+        let log_path = repo_root.join(".evolution-log.jsonl");
+        let log_lines = format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({
+                "event": "start",
+                "run_id": "run_unmeasured",
+                "pid": 99999999,
+                "timestamp": "1700000000.000",
+            }),
+            serde_json::json!({
+                "event": "start",
+                "run_id": "run_zero_measured",
+                "pid": 99999999,
+                "timestamp": "1700000010.000",
+            }),
+            serde_json::json!({
+                "event": "baseline",
+                "run_id": "run_zero_measured",
+                "sab_score": 0.0,
+                "timestamp": "1700000012.000",
+            }),
+        );
+        std::fs::write(&log_path, log_lines).unwrap();
+
+        let closed = sweep_orphaned_runs(repo_root);
+        assert_eq!(closed, 2);
+        assert!(
+            !unmeasured_lock.exists(),
+            "verified dead uncontended lock file should be unlinked"
+        );
+
+        let updated = std::fs::read_to_string(&log_path).unwrap();
+        let mut saw_unmeasured = false;
+        let mut saw_zero = false;
+        for line in updated.lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if v["event"] == "run_end" && v["run_id"] == "run_unmeasured" {
+                saw_unmeasured = true;
+                assert!(
+                    v["final_sab_score"].is_null(),
+                    "unmeasured orphaned run must serialize final_sab_score as null, got: {v}"
+                );
+                assert!(
+                    v["best_attempted_score"].is_null(),
+                    "unmeasured orphaned run must serialize best_attempted_score as null, got: {v}"
+                );
+            }
+            if v["event"] == "run_end" && v["run_id"] == "run_zero_measured" {
+                saw_zero = true;
+                assert_eq!(
+                    v["final_sab_score"].as_f64(),
+                    Some(0.0),
+                    "explicitly measured 0.0 baseline must serialize as 0.0, got: {v}"
+                );
+                assert_eq!(
+                    v["best_attempted_score"].as_f64(),
+                    Some(0.0),
+                    "explicitly measured 0.0 baseline must serialize best_attempted_score as 0.0, got: {v}"
+                );
+            }
+        }
+        assert!(saw_unmeasured && saw_zero);
+    }
+}

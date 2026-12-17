@@ -112,7 +112,9 @@ async fn test_recovery_executor_execute() {
     let result = executor.execute(&strategy).await;
     assert_eq!(result.strategy, "retry");
     assert!(result.completed_at.is_some());
-    assert!(result.success);
+    assert!(!result.success);
+    assert!(result.deferred_to_caller);
+    assert!(result.error.is_none());
 }
 
 #[tokio::test]
@@ -761,25 +763,31 @@ async fn test_retry_with_zero_delay() {
         estimated_duration_ms: 0,
     };
 
-    // First call succeeds
+    // First call sleeps backoff and defers actual retry verification to caller
     let result = executor
         .execute_for_pattern(&strategy, &state, "test_pattern")
         .await;
-    assert!(result.success);
+    assert!(!result.success);
+    assert!(result.deferred_to_caller);
+    assert!(result.error.is_none());
     assert_eq!(executor.retry_attempt_count("test_pattern"), 1);
 
-    // Second call succeeds (attempt 2)
+    // Second call sleeps backoff (attempt 2)
     let result = executor
         .execute_for_pattern(&strategy, &state, "test_pattern")
         .await;
-    assert!(result.success);
+    assert!(!result.success);
+    assert!(result.deferred_to_caller);
+    assert!(result.error.is_none());
     assert_eq!(executor.retry_attempt_count("test_pattern"), 2);
 
-    // Third call succeeds (attempt 3)
+    // Third call sleeps backoff (attempt 3)
     let result = executor
         .execute_for_pattern(&strategy, &state, "test_pattern")
         .await;
-    assert!(result.success);
+    assert!(!result.success);
+    assert!(result.deferred_to_caller);
+    assert!(result.error.is_none());
     assert_eq!(executor.retry_attempt_count("test_pattern"), 3);
 
     // Fourth call exhausts max_attempts
@@ -787,6 +795,7 @@ async fn test_retry_with_zero_delay() {
         .execute_for_pattern(&strategy, &state, "test_pattern")
         .await;
     assert!(!result.success);
+    assert!(!result.deferred_to_caller);
     assert!(result.error.unwrap().contains("Max retry attempts"));
 }
 
@@ -855,8 +864,11 @@ async fn test_engine_handles_network_error_with_classification() {
 
     assert!(result.is_some());
     let execution = result.unwrap();
-    // Should use network_retry strategy (classified from error)
-    assert!(execution.success);
+    // Should use network_retry strategy (classified from error) with deferred caller retry
+    assert_eq!(execution.strategy, "network_retry");
+    assert!(!execution.success);
+    assert!(execution.deferred_to_caller);
+    assert!(execution.error.is_none());
 }
 
 #[tokio::test]
@@ -912,7 +924,9 @@ async fn test_resource_exhaustion_strategy_clears_then_retries() {
     let strategy = ErrorClass::ResourceExhaustion.default_strategy();
     let result = executor.execute_with_state(&strategy, &state).await;
 
-    assert!(result.success);
+    assert!(!result.success);
+    assert!(result.deferred_to_caller);
+    assert!(result.error.is_none());
     assert_eq!(result.actions_executed.len(), 2);
     assert_eq!(result.actions_executed[0], "clear_cache");
     assert_eq!(result.actions_executed[1], "retry");
@@ -1296,7 +1310,9 @@ async fn test_deferred_recovery_keeps_attempt_state_armed_until_confirmed_and_es
             .executor()
             .execute_for_pattern(&zero_delay_retry, engine.state_manager(), "network:fast")
             .await;
-        assert!(seeded.success);
+        assert!(!seeded.success);
+        assert!(seeded.deferred_to_caller);
+        assert!(seeded.error.is_none());
     }
     assert_eq!(engine.executor().retry_attempt_count("network:fast"), 3);
 
@@ -1436,5 +1452,125 @@ fn test_self_healing_refuses_symlinked_ancestor_above_selfware() {
     assert!(
         !real_target.join(".selfware").join("self_healing").exists(),
         "self_healing directory must never be created inside real_target"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_retry_action_stays_deferred_until_confirm_recovery_outcome_and_still_escalates_on_exhaustion(
+) {
+    let engine = SelfHealingEngine::new(SelfHealingConfig {
+        pattern_threshold: 2,
+        ..Default::default()
+    });
+    engine.checkpoint("saved_ckpt", serde_json::json!({"turn": 1}));
+
+    // 1. Primary `network_retry` (`max_attempts: 3`) only sleeps backoff: returns
+    //    `deferred_to_caller: true, success: false` and records ZERO successes in
+    //    executor, learner, or predictor before caller confirmation.
+    let exec1 = engine
+        .handle_error(ErrorOccurrence::new(
+            "network",
+            "connection refused",
+            "deferred_retry",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(exec1.strategy, "network_retry");
+    assert!(!exec1.success);
+    assert!(exec1.deferred_to_caller);
+    assert_eq!(engine.executor().summary().successes, 0);
+
+    // 2. Rejected retry attempt 1 (`applied_ok == false`) records failure without
+    //    blocking retry attempts 2 and 3, then attempt 4 escalates to `escalate_restart`.
+    engine.confirm_recovery_outcome(&exec1, false);
+    assert_eq!(engine.executor().summary().failures, 1);
+
+    let exec2 = engine
+        .handle_error(ErrorOccurrence::new(
+            "network",
+            "connection refused",
+            "deferred_retry",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(exec2.strategy, "network_retry");
+    assert!(!exec2.success);
+    assert!(exec2.deferred_to_caller);
+    assert_eq!(
+        engine
+            .executor()
+            .retry_attempt_count("network:deferred_retry"),
+        2
+    );
+    assert!(
+        engine
+            .learner()
+            .recommend_recovery("network", "deferred_retry")
+            .is_none(),
+        "unconfirmed retry backoff must never be learned as a successful recovery"
+    );
+
+    let exec3 = engine
+        .handle_error(ErrorOccurrence::new(
+            "network",
+            "connection refused",
+            "deferred_retry",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(exec3.strategy, "network_retry");
+    assert_eq!(
+        engine
+            .executor()
+            .retry_attempt_count("network:deferred_retry"),
+        3
+    );
+
+    let exec4 = engine
+        .handle_error(ErrorOccurrence::new(
+            "network",
+            "connection refused",
+            "deferred_retry",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(exec4.strategy, "escalate_restart");
+    assert!(exec4.deferred_to_caller);
+
+    // 3. Positive caller confirmation (`confirm_recovery_outcome(..., true)`) on a fresh
+    //    deferred retry records executor + learner + predictor success and resets retry count.
+    let ok1 = engine
+        .handle_error(ErrorOccurrence::new(
+            "network",
+            "connection refused",
+            "confirmed_ok",
+        ))
+        .await
+        .unwrap();
+    engine.confirm_recovery_outcome(&ok1, true);
+    assert_eq!(engine.executor().summary().successes, 1);
+    assert_eq!(
+        engine
+            .executor()
+            .retry_attempt_count("network:confirmed_ok"),
+        0
+    );
+
+    let ok2 = engine
+        .handle_error(ErrorOccurrence::new(
+            "network",
+            "connection refused",
+            "confirmed_ok",
+        ))
+        .await
+        .unwrap();
+    engine.confirm_recovery_outcome(&ok2, true);
+    assert_eq!(engine.executor().summary().successes, 2);
+    assert_eq!(
+        engine
+            .learner()
+            .recommend_recovery("network", "confirmed_ok")
+            .map(|s| s.name),
+        Some("network_retry".to_string())
     );
 }

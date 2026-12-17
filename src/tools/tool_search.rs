@@ -290,6 +290,8 @@ pub fn categorize_tool(name: &str) -> &'static str {
         "orchestration"
     } else if name.starts_with("access_") {
         "access"
+    } else if name.starts_with("models_") {
+        "models"
     } else if name.starts_with("schedule_") {
         "schedule"
     } else if name.starts_with("grep_") || name.starts_with("glob_") || name.starts_with("symbol_")

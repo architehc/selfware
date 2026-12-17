@@ -144,6 +144,44 @@ pub fn wrap_orchestrator_task_prompt(task: &str, roles: &[AgentRole], max_depth:
 /// Construct an orchestrator [`Agent`] wired to a session [`RunSupervisor`],
 /// preserving parent `SafetyChecker` and `ComputerConfig`.
 pub async fn build_orchestrator_agent(
+    config: Config,
+    roles: &[AgentRole],
+    concurrency: usize,
+    max_depth: usize,
+    timeout_secs: Option<u64>,
+    supervisor: Arc<RunSupervisor>,
+) -> Result<Agent> {
+    build_orchestrator_agent_boxed(
+        config,
+        roles,
+        concurrency,
+        max_depth,
+        timeout_secs,
+        supervisor,
+    )
+    .await
+}
+
+#[inline(never)]
+fn build_orchestrator_agent_boxed<'a>(
+    config: Config,
+    roles: &'a [AgentRole],
+    concurrency: usize,
+    max_depth: usize,
+    timeout_secs: Option<u64>,
+    supervisor: Arc<RunSupervisor>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Agent>> + Send + 'a>> {
+    Box::pin(build_orchestrator_agent_inner(
+        config,
+        roles,
+        concurrency,
+        max_depth,
+        timeout_secs,
+        supervisor,
+    ))
+}
+
+async fn build_orchestrator_agent_inner(
     mut config: Config,
     roles: &[AgentRole],
     concurrency: usize,
@@ -153,8 +191,15 @@ pub async fn build_orchestrator_agent(
 ) -> Result<Agent> {
     config.agent.max_subagent_depth = max_depth;
     if let Some(secs) = timeout_secs {
-        let clamped = secs.max(1);
-        config.agent.max_wall_secs = Some(clamped);
+        if secs == 0 {
+            return Err(anyhow::Error::new(
+                crate::config::BudgetValidationError::new(
+                    "timeout",
+                    "orchestrate `--timeout` must be greater than 0 seconds",
+                ),
+            ));
+        }
+        config.agent.max_wall_secs = Some(secs);
     }
 
     let mut agent = Agent::new(config).await?;
@@ -266,17 +311,17 @@ pub(crate) async fn run_orchestrate_one_shot(
     let start = Instant::now();
 
     let run_result = if let Some(timeout_secs) = opts.timeout_secs {
-        let limit = Duration::from_secs(timeout_secs.max(1));
-        match tokio::time::timeout(limit, agent.run_task(task)).await {
-            Ok(res) => res,
-            Err(_) => {
-                supervisor.abort_all().await;
-                Err(anyhow::anyhow!(
-                    "orchestrate run timed out after {}s",
-                    limit.as_secs()
-                ))
-            }
+        if timeout_secs == 0 {
+            return Err(anyhow::Error::new(
+                crate::config::BudgetValidationError::new(
+                    "timeout",
+                    "orchestrate `--timeout` must be greater than 0 seconds",
+                ),
+            ));
         }
+        let limit = Duration::from_secs(timeout_secs);
+        let msg = format!("orchestrate run timed out after {}s", limit.as_secs());
+        agent.run_orchestrated_task_bounded(task, limit, msg).await
     } else {
         agent.run_task(task).await
     };
@@ -328,6 +373,9 @@ pub(crate) async fn run_orchestrate_one_shot(
         let stdout = io::stdout();
         let mut lock = stdout.lock();
         let _ = writeln!(lock, "{serialized}");
+        if run_result.is_err() {
+            crate::mark_failure_reported();
+        }
     } else if !quiet {
         if let Some(ref ans) = captured_answer {
             if !ans.trim().is_empty() && !output::is_streaming_mode() {
@@ -339,13 +387,19 @@ pub(crate) async fn run_orchestrate_one_shot(
         }
         println!(
             "{}",
-            crate::output::hyperlink::linkify_for_terminal(&crate::cli::render_text_run_summary(
-                &agent.run_summary(),
-                &run_result
-            ))
+            crate::output::hyperlink::linkify_for_terminal(
+                &crate::cli::render_text_run_summary_for_agent(
+                    &agent,
+                    &agent.run_summary(),
+                    &run_result,
+                )
+            )
         );
         if run_result.is_ok() {
-            println!("{}", render_task_complete(start.elapsed()));
+            println!(
+                "{}",
+                render_headless_orchestrate_completion(&agent, start.elapsed())
+            );
         } else if let Err(ref e) = run_result {
             crate::cli::report_text_run_error(&agent, e);
         }
@@ -514,7 +568,7 @@ pub async fn run_orchestrate_repl(
 ) -> Result<()> {
     let roles = parse_orchestrate_roles(&opts.roles)?;
     let concurrency = opts.concurrency.clamp(1, 16);
-    crate::cli::apply_interactive_default_yolo(&mut config);
+    crate::cli::ensure_interactive_execution_mode_honors_contract(&mut config);
 
     let supervisor = Arc::new(RunSupervisor::with_max_concurrent(concurrency));
     let mut agent = build_orchestrator_agent(
@@ -751,17 +805,19 @@ pub async fn run_orchestrate_repl_with_source(
 
         let started = Instant::now();
         let run_result = if let Some(timeout_secs) = opts.timeout_secs {
-            let limit = Duration::from_secs(timeout_secs.max(1));
-            match tokio::time::timeout(limit, agent.run_task(&final_prompt)).await {
-                Ok(res) => res,
-                Err(_) => {
-                    supervisor.abort_all().await;
-                    Err(anyhow::anyhow!(
-                        "orchestration task timed out after {}s",
-                        limit.as_secs()
-                    ))
-                }
+            if timeout_secs == 0 {
+                return Err(anyhow::Error::new(
+                    crate::config::BudgetValidationError::new(
+                        "timeout",
+                        "orchestrate `--timeout` must be greater than 0 seconds",
+                    ),
+                ));
             }
+            let limit = Duration::from_secs(timeout_secs);
+            let msg = format!("orchestration task timed out after {}s", limit.as_secs());
+            agent
+                .run_orchestrated_task_bounded(&final_prompt, limit, msg)
+                .await
         } else {
             agent.run_task(&final_prompt).await
         };
@@ -772,7 +828,10 @@ pub async fn run_orchestrate_repl_with_source(
                 if !response.is_empty() && !output::is_streaming_mode() {
                     println!("{response}");
                 }
-                println!("✓ Completed in {}", format_elapsed(started.elapsed()));
+                println!(
+                    "{}",
+                    render_interactive_orchestrate_completion(agent, started.elapsed())
+                );
             }
             Err(e) => {
                 println!(
@@ -788,4 +847,234 @@ pub async fn run_orchestrate_repl_with_source(
     supervisor.reap_terminal().await;
     agent.teardown_session_resources().await;
     Ok(())
+}
+
+fn orchestrate_earns_clean_banner(agent: &Agent) -> bool {
+    crate::cli::earns_task_complete_banner(agent)
+        && agent
+            .grounding_status()
+            .is_none_or(|g| g.warning_note().is_none())
+}
+
+fn orchestrate_caveat_reason(agent: &Agent) -> String {
+    crate::cli::agent_nonfailure_caveat(agent)
+        .or_else(|| agent.grounding_status().and_then(|g| g.warning_note()))
+        .unwrap_or_else(|| "outcome not verified clean".to_string())
+}
+
+pub(crate) fn render_headless_orchestrate_completion(agent: &Agent, elapsed: Duration) -> String {
+    if orchestrate_earns_clean_banner(agent) {
+        render_task_complete(elapsed)
+    } else {
+        format!(
+            "{} Finished with caveat ({}) — {}",
+            Glyphs::wilt(),
+            format_elapsed(elapsed),
+            orchestrate_caveat_reason(agent)
+        )
+    }
+}
+
+pub(crate) fn render_interactive_orchestrate_completion(
+    agent: &Agent,
+    elapsed: Duration,
+) -> String {
+    if orchestrate_earns_clean_banner(agent) {
+        format!("✓ Completed in {}", format_elapsed(elapsed))
+    } else {
+        format!(
+            "⚠ Finished with caveat in {} — {}",
+            format_elapsed(elapsed),
+            orchestrate_caveat_reason(agent)
+        )
+    }
+}
+
+#[cfg(test)]
+mod orchestrate_banner_tests {
+    use super::{
+        render_headless_orchestrate_completion, render_interactive_orchestrate_completion,
+    };
+    use crate::agent::failure_mode::{FailureKind, FailureMode, VERIFICATION_NOT_PERFORMED_NOTE};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn orchestrate_banners_and_summary_withhold_clean_completion_on_caveat() {
+        let cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        let mut agent = crate::agent::Agent::new(cfg).await.unwrap();
+        let ok: anyhow::Result<()> = Ok(());
+        let elapsed = Duration::from_millis(1200);
+
+        // 1. Unclassified Ok(()) must NOT print green "Task complete." or "✓ Completed".
+        let unclass_headless = render_headless_orchestrate_completion(&agent, elapsed);
+        let unclass_interactive = render_interactive_orchestrate_completion(&agent, elapsed);
+        assert!(
+            !unclass_headless.contains("Task complete"),
+            "{unclass_headless}"
+        );
+        assert!(
+            unclass_headless.contains("Finished with caveat"),
+            "{unclass_headless}"
+        );
+        assert!(
+            !unclass_interactive.contains("✓ Completed"),
+            "{unclass_interactive}"
+        );
+        assert!(
+            unclass_interactive.contains("Finished with caveat"),
+            "{unclass_interactive}"
+        );
+
+        // 2. Caveated Ok(()) (e.g. shell-only edit with verification NOT PERFORMED and empty files_changed):
+        //    both banners withhold green completion, and `render_text_run_summary_for_agent` propagates caveat!
+        let caveated = FailureMode {
+            kind: FailureKind::Success,
+            evidence: format!("1 shell edit; {VERIFICATION_NOT_PERFORMED_NOTE}"),
+            advice: "run tests".to_string(),
+            restored_files: Vec::new(),
+        };
+        assert!(!caveated.is_clean_success());
+        agent.set_last_run_failure_mode_for_test(Some(caveated));
+
+        let summary_text =
+            crate::cli::render_text_run_summary_for_agent(&agent, &agent.run_summary(), &ok);
+        assert!(
+            !summary_text.lines().any(|l| l == "outcome: completed"),
+            "orchestrate summary must not print bare outcome: completed on caveat: {summary_text}"
+        );
+        assert!(
+            summary_text.contains("outcome: completed —"),
+            "{summary_text}"
+        );
+
+        let cav_headless = render_headless_orchestrate_completion(&agent, elapsed);
+        let cav_interactive = render_interactive_orchestrate_completion(&agent, elapsed);
+        assert!(!cav_headless.contains("Task complete"), "{cav_headless}");
+        assert!(
+            cav_headless.contains("Finished with caveat"),
+            "{cav_headless}"
+        );
+        assert!(
+            !cav_interactive.contains("✓ Completed"),
+            "{cav_interactive}"
+        );
+        assert!(
+            cav_interactive.contains("Finished with caveat"),
+            "{cav_interactive}"
+        );
+
+        // 3. Clean `is_clean_success()` run earns both green banners.
+        let clean = FailureMode {
+            kind: FailureKind::Success,
+            evidence: "1 edit; verification passed".to_string(),
+            advice: "-".to_string(),
+            restored_files: Vec::new(),
+        };
+        assert!(clean.is_clean_success());
+        agent.set_last_run_failure_mode_for_test(Some(clean));
+        let clean_headless = render_headless_orchestrate_completion(&agent, elapsed);
+        let clean_interactive = render_interactive_orchestrate_completion(&agent, elapsed);
+        assert!(clean_headless.contains("Task complete"), "{clean_headless}");
+        assert!(
+            clean_interactive.starts_with("✓ Completed in "),
+            "{clean_interactive}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        target_os = "windows",
+        ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
+    )]
+    async fn orchestrate_timeout_settles_checkpoint_and_lifecycle_consistently_with_cli_outcome() {
+        use crate::lifecycle::TaskState;
+        use crate::session::checkpoint::TaskStatus;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Hung upstream connection under tight timeout: checkpoint journal, task lifecycle,
+        //    and returned `Err` all record terminal failure/timeout (never non-terminal).
+        let hung_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hung_addr = hung_listener.local_addr().unwrap();
+        let _hung_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = hung_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+
+        let mut hung_cfg = crate::test_support::mock_agent_config(&format!(
+            "http://127.0.0.1:{}/v1",
+            hung_addr.port()
+        ));
+        hung_cfg.agent.streaming = false;
+        let mut hung_agent = crate::agent::Agent::new(hung_cfg).await.unwrap();
+        let timeout_res = hung_agent
+            .run_orchestrated_task_bounded(
+                "What is 2 + 2?",
+                Duration::from_millis(150),
+                "orchestrate run timed out after 1s".to_string(),
+            )
+            .await;
+        let err = timeout_res.expect_err("hung endpoint must time out");
+        assert!(
+            err.to_string()
+                .contains("orchestrate run timed out after 1s"),
+            "{err:#}"
+        );
+        assert_eq!(
+            hung_agent.current_checkpoint.as_ref().map(|c| &c.status),
+            Some(&TaskStatus::Failed),
+            "timed-out orchestrate run must mark checkpoint Failed"
+        );
+        assert_eq!(
+            hung_agent.task_lifecycle_state(),
+            Some(TaskState::Failed),
+            "timed-out orchestrate run must settle lifecycle to Failed (TaskEvent::Timeout) via finish_forced_cancel"
+        );
+
+        // 2. Fast natural completion under bounded timeout: checkpoint, lifecycle, and `Ok(())` all agree.
+        let fast_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_addr = fast_listener.local_addr().unwrap();
+        let _fast_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = fast_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"id":"1","object":"chat.completion","created":1,"model":"mock","choices":[{"index":0,"message":{"role":"assistant","content":"4"},"finish_reason":"stop"}],"usage":{"prompt_tokens":40000,"completion_tokens":4,"total_tokens":40004}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let mut fast_cfg = crate::test_support::mock_agent_config(&format!(
+            "http://127.0.0.1:{}/v1",
+            fast_addr.port()
+        ));
+        fast_cfg.agent.streaming = false;
+        let mut fast_agent = crate::agent::Agent::new(fast_cfg).await.unwrap();
+        fast_agent
+            .run_orchestrated_task_bounded(
+                "What is 2 + 2?",
+                Duration::from_secs(10),
+                "orchestrate run timed out after 10s".to_string(),
+            )
+            .await
+            .expect("fast task must complete cleanly");
+        assert!(
+            matches!(
+                fast_agent.current_checkpoint.as_ref().map(|c| &c.status),
+                Some(TaskStatus::Completed | TaskStatus::CompletedWithCaveat)
+            ),
+            "completed run must preserve terminal completed checkpoint"
+        );
+        assert!(
+            fast_agent
+                .task_lifecycle_state()
+                .is_some_and(|s| s.is_terminal()),
+            "completed run must reach terminal lifecycle state"
+        );
+    }
 }

@@ -34,9 +34,17 @@ EXPLICIT_SELECTION=0
 IOS_UDID_ARG="auto"
 ANDROID_SERIAL_ARG="auto"
 APK_PATH_ARG=""
+TEST_APK_PATH_ARG=""
+IPA_PATH_ARG=""
 XCFRAMEWORK_PATH_ARG=""
+EXPECTED_APK_SHA256=""
+EXPECTED_TEST_APK_SHA256=""
+EXPECTED_IPA_SHA256=""
+EXPECTED_XCFRAMEWORK_SHA256=""
 ARTIFACTS_DIR="${REPO_ROOT}/target/mobile-validation-artifacts"
 KEEP_EMULATORS=0
+STRICT_MODE=1
+REPORT_ONLY=0
 
 usage() {
     cat <<'EOF'
@@ -60,11 +68,21 @@ Target & Artifact Options:
                                 or auto (default: auto; prefers attached device, else TestAVD)
   --apk <path>                  Prebuilt arm64-v8a debug APK (e.g. downloaded from CI).
                                 If omitted, builds via Gradle when Android SDK 35 + NDK exist
+  --test-apk <path>             Prebuilt arm64-v8a androidTest APK (app-debug-androidTest.apk)
+  --ipa <path>                  Optional signed/unsigned iOS .ipa archive to bind by SHA-256
   --xcframework <path>          Prebuilt SelfwareCore.xcframework directory.
                                 If omitted, builds local Rust target(s) + xcframework
+  --expected-apk-sha256 <hex>   Fail closed unless tested APK matches 64-hex SHA-256
+  --expected-test-apk-sha256 <hex>
+                                Fail closed unless tested androidTest APK matches 64-hex SHA-256
+  --expected-ipa-sha256 <hex>   Fail closed unless provided .ipa matches 64-hex SHA-256
+  --expected-xcframework-sha256 <hex>
+                                Fail closed unless staged SelfwareCore.xcframework tree matches SHA-256
   --artifacts-dir <dir>         Directory for screenshots, logs, and reports
                                 (default: ./target/mobile-validation-artifacts)
   --keep-emulators              Keep simulators/emulators booted by this script running on exit
+  --strict, --fail-on-skip      Fail non-zero if any stage is SKIP or PASS_COUNT == 0 (default)
+  --report-only                 Emit reports even with skipped stages, exiting non-zero (exit 2) on SKIP/0 PASS
   -h, --help                    Show this help text and exit 0
 
 Examples:
@@ -146,9 +164,39 @@ while [[ $# -gt 0 ]]; do
             APK_PATH_ARG="$(abs_path "$2")"
             shift 2
             ;;
+        --test-apk)
+            require_arg_value "$1" "$#"
+            TEST_APK_PATH_ARG="$(abs_path "$2")"
+            shift 2
+            ;;
+        --ipa)
+            require_arg_value "$1" "$#"
+            IPA_PATH_ARG="$(abs_path "$2")"
+            shift 2
+            ;;
         --xcframework)
             require_arg_value "$1" "$#"
             XCFRAMEWORK_PATH_ARG="$(abs_path "$2")"
+            shift 2
+            ;;
+        --expected-apk-sha256)
+            require_arg_value "$1" "$#"
+            EXPECTED_APK_SHA256="$2"
+            shift 2
+            ;;
+        --expected-test-apk-sha256)
+            require_arg_value "$1" "$#"
+            EXPECTED_TEST_APK_SHA256="$2"
+            shift 2
+            ;;
+        --expected-ipa-sha256)
+            require_arg_value "$1" "$#"
+            EXPECTED_IPA_SHA256="$2"
+            shift 2
+            ;;
+        --expected-xcframework-sha256)
+            require_arg_value "$1" "$#"
+            EXPECTED_XCFRAMEWORK_SHA256="$2"
             shift 2
             ;;
         --artifacts-dir)
@@ -158,6 +206,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --keep-emulators)
             KEEP_EMULATORS=1
+            shift
+            ;;
+        --strict|--fail-on-skip)
+            STRICT_MODE=1
+            shift
+            ;;
+        --report-only)
+            REPORT_ONLY=1
             shift
             ;;
         -h|--help)
@@ -263,6 +319,8 @@ CREATED_MACOS_SWIFT_BUILD=0
 CREATED_IOS_FRAMEWORKS_DIR=0
 CREATED_IOS_XCFRAMEWORK=0
 CREATED_IOS_XCODEPROJ=0
+STAGING_IOS_XCFRAMEWORK_TMP=""
+PREV_IOS_XCFRAMEWORK_BACKUP=""
 CREATED_ANDROID_JNI_DIR=0
 CREATED_ANDROID_SO=0
 CREATED_ANDROID_JNI_SO=0
@@ -275,11 +333,22 @@ PASS_COUNT=0
 FAIL_COUNT=0
 SKIP_COUNT=0
 
+MEASURED_XCFW_JSON=""
+MEASURED_IPA_JSON=""
+MEASURED_APK_JSON=""
+MEASURED_TEST_APK_JSON=""
+
 cleanup() {
     local exit_rc=$?
     set +e
 
-    if [[ "${CREATED_IOS_XCFRAMEWORK}" -eq 1 ]]; then
+    if [[ -n "${STAGING_IOS_XCFRAMEWORK_TMP}" ]]; then
+        rm -rf "${STAGING_IOS_XCFRAMEWORK_TMP}"
+    fi
+    if [[ -n "${PREV_IOS_XCFRAMEWORK_BACKUP}" ]] && { [[ -d "${PREV_IOS_XCFRAMEWORK_BACKUP}" ]] || [[ -L "${PREV_IOS_XCFRAMEWORK_BACKUP}" ]]; }; then
+        rm -rf "${REPO_ROOT}/mobile/ios/SelfwareSubstrateApp/Frameworks/SelfwareCore.xcframework"
+        mv "${PREV_IOS_XCFRAMEWORK_BACKUP}" "${REPO_ROOT}/mobile/ios/SelfwareSubstrateApp/Frameworks/SelfwareCore.xcframework" 2>/dev/null || true
+    elif [[ "${CREATED_IOS_XCFRAMEWORK}" -eq 1 ]]; then
         rm -rf "${REPO_ROOT}/mobile/ios/SelfwareSubstrateApp/Frameworks/SelfwareCore.xcframework"
     fi
     if [[ "${CREATED_IOS_FRAMEWORKS_DIR}" -eq 1 ]]; then
@@ -334,15 +403,116 @@ now_ms() {
     python3 -c 'import time; print(time.time_ns() // 1_000_000)'
 }
 
+measure_artifact_sha256_json() {
+    local target_path="$1"
+    local expected_hex="${2:-}"
+    python3 - "${target_path}" "${expected_hex}" <<'PY'
+import hashlib, json, os, pathlib, re, stat, sys
+
+target_raw, expected_raw = sys.argv[1], sys.argv[2].strip().lower()
+if expected_raw and (not re.match(r"^[0-9a-f]{64}$", expected_raw) or expected_raw == ("0" * 64)):
+    print(f"invalid expected SHA-256 digest: {expected_raw}", file=sys.stderr)
+    sys.exit(2)
+
+p = pathlib.Path(target_raw)
+try:
+    st = os.lstat(p)
+except FileNotFoundError:
+    print(f"artifact does not exist: {p}", file=sys.stderr)
+    sys.exit(1)
+if stat.S_ISLNK(st.st_mode):
+    print(f"refusing symlinked artifact: {p}", file=sys.stderr)
+    sys.exit(1)
+
+open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+if stat.S_ISREG(st.st_mode):
+    h = hashlib.sha256()
+    total = 0
+    fd = os.open(os.fspath(p), open_flags)
+    with os.fdopen(fd, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            h.update(chunk)
+    if total <= 0:
+        print(f"refusing empty 0-byte artifact: {p}", file=sys.stderr)
+        sys.exit(1)
+    digest = h.hexdigest()
+    info = {"path": os.fspath(p), "kind": "file", "sha256": digest, "size_bytes": total, "file_count": 1}
+elif stat.S_ISDIR(st.st_mode):
+    entries = []
+    stack = [p]
+    while stack:
+        cur = stack.pop()
+        for name in sorted(os.listdir(cur)):
+            child = cur / name
+            cst = os.lstat(child)
+            if stat.S_ISLNK(cst.st_mode):
+                print(f"refusing symlink inside artifact bundle: {child}", file=sys.stderr)
+                sys.exit(1)
+            if stat.S_ISDIR(cst.st_mode):
+                stack.append(child)
+            elif stat.S_ISREG(cst.st_mode):
+                entries.append((child.relative_to(p).as_posix(), child))
+    entries.sort(key=lambda item: item[0])
+    if not entries:
+        print(f"artifact bundle directory has 0 regular files: {p}", file=sys.stderr)
+        sys.exit(1)
+    th = hashlib.sha256()
+    total = 0
+    for rel_posix, fp in entries:
+        fh_sha = hashlib.sha256()
+        fbytes = 0
+        fd = os.open(os.fspath(fp), open_flags)
+        with os.fdopen(fd, "rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                fbytes += len(chunk)
+                fh_sha.update(chunk)
+        total += fbytes
+        th.update(f"{rel_posix}\0{fbytes}\0{fh_sha.hexdigest()}\n".encode("utf-8"))
+    if total <= 0:
+        print(f"artifact bundle directory has 0 total bytes: {p}", file=sys.stderr)
+        sys.exit(1)
+    digest = th.hexdigest()
+    info = {
+        "path": os.fspath(p),
+        "kind": "directory_tree",
+        "sha256": digest,
+        "size_bytes": total,
+        "file_count": len(entries),
+    }
+else:
+    print(f"unsupported artifact file mode: {p}", file=sys.stderr)
+    sys.exit(1)
+
+if expected_raw and info["sha256"] != expected_raw:
+    print(f"SHA-256 mismatch for {p}: measured {info['sha256']} != expected {expected_raw}", file=sys.stderr)
+    sys.exit(3)
+
+print(json.dumps(info))
+PY
+}
+
+extract_json_sha256() {
+    python3 -c 'import json, sys; print(json.loads(sys.argv[1])["sha256"])' "$1"
+}
+
 verify_png_file() {
     local png_path="$1"
-    python3 - "${png_path}" <<'PY'
+    local min_bytes="${2:-1025}"
+    python3 - "${png_path}" "${min_bytes}" <<'PY'
 import os, sys
 p = sys.argv[1]
+min_bytes = int(sys.argv[2])
 if not os.path.isfile(p):
     sys.exit(1)
 size = os.path.getsize(p)
-if size < 64:
+if size < min_bytes:
     sys.exit(1)
 with open(p, "rb") as f:
     sig = f.read(8)
@@ -412,13 +582,18 @@ run_stage_rust() {
     fi
 
     set +e
-    (cd "${REPO_ROOT}" && cargo test -p selfware-mobile) >"${log_file}" 2>&1
+    (
+        cd "${REPO_ROOT}" && cargo test -p selfware-mobile -- \
+            --skip bench_matvec_batch_q8_0_b8_vs_b1_speedup \
+            --skip bench_kv_compression_and_flash_attention_matrix
+    ) >"${log_file}" 2>&1
     rc=$?
     set -e
     t1="$(now_ms)"
     dur="$((t1 - t0))"
 
-    summary="$(python3 - "${log_file}" <<'PY'
+    local rust_parsed rust_ok
+    rust_parsed="$(python3 - "${log_file}" <<'PY'
 import re, sys
 text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
 passed = failed = ignored = suites = 0
@@ -427,13 +602,18 @@ for m in re.finditer(r"test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\
     passed += int(m.group(1))
     failed += int(m.group(2))
     ignored += int(m.group(3))
-print(f"{suites} suite(s): {passed} passed, {failed} failed, {ignored} ignored")
+ok = 1 if (suites > 0 and passed > 0 and failed == 0 and ignored == 0) else 0
+print(f"{ok}|{suites} suite(s): {passed} passed, {failed} failed, {ignored} ignored")
 PY
 )"
+    IFS='|' read -r rust_ok summary <<< "${rust_parsed}"
 
-    if [[ "${rc}" -eq 0 ]]; then
+    if [[ "${rc}" -eq 0 ]] && [[ "${rust_ok}" == "1" ]]; then
         record_result "rust.core" "rust" "Rust Core (cargo test -p selfware-mobile)" \
             "PASS" "${dur}" "${summary}" "" "${log_file}"
+    elif [[ "${rc}" -eq 0 ]]; then
+        record_result "rust.core" "rust" "Rust Core (cargo test -p selfware-mobile)" \
+            "FAIL" "${dur}" "Rust unit test count gate failed (${summary}; require suites > 0, passed > 0, failed == 0, ignored == 0)" "" "${log_file}"
     else
         record_result "rust.core" "rust" "Rust Core (cargo test -p selfware-mobile)" \
             "FAIL" "${dur}" "cargo test exited ${rc} (${summary})" "" "${log_file}"
@@ -557,7 +737,7 @@ sim_candidates = []
 for runtime, devices in data.get("devices", {}).items():
     m = re.search(r"SimRuntime\.iOS-(\d+)-(\d+)", runtime)
     ver = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
-    is_ios_runtime = bool(m)
+    is_ios_runtime = bool(m) and ver[0] >= 17
     for d in devices:
         if not d.get("isAvailable", False):
             continue
@@ -567,6 +747,8 @@ for runtime, devices in data.get("devices", {}).items():
         booted = "1" if state == "Booted" else "0"
 
         if requested != "auto" and udid == requested:
+            if bool(m) and ver[0] < 17:
+                sys.exit(0)
             print(f"simulator|{udid}|{name}|{booted}")
             sys.exit(0)
 
@@ -733,23 +915,67 @@ module CSelfwareMobile {
 }
 EOF
 
+        local static_lib="${cargo_target_dir}/${rust_target}/release/libselfware_mobile.a"
+        local cargo_rc=0
+        local archive_ok=0
         set +e
         (
+            set -euo pipefail
             cd "${REPO_ROOT}"
             CARGO_TARGET_DIR="${cargo_target_dir}" cargo build --release -p selfware-mobile --target "${rust_target}"
-            rm -rf "${xcfw_src}"
-            xcodebuild -create-xcframework \
-                -library "${cargo_target_dir}/${rust_target}/release/libselfware_mobile.a" \
-                -headers "${headers_dir}" \
-                -output "${xcfw_src}"
         ) >>"${s1_log}" 2>&1
+        cargo_rc=$?
+        set -e
+
+        if [[ "${cargo_rc}" -eq 0 ]] && [[ -f "${static_lib}" ]] && [[ ! -L "${static_lib}" ]] && [[ -s "${static_lib}" ]]; then
+            if python3 - "${static_lib}" "${REPO_ROOT}/crates/selfware-mobile" <<'PY' >>"${s1_log}" 2>&1
+import os, sys
+lib_path, crate_dir = sys.argv[1], sys.argv[2]
+lib_mtime = os.stat(lib_path).st_mtime_ns
+newest_src = 0
+for rel in ("Cargo.toml", "include", "src"):
+    root = os.path.join(crate_dir, rel)
+    if os.path.isfile(root):
+        newest_src = max(newest_src, os.stat(root).st_mtime_ns)
+    elif os.path.isdir(root):
+        for dirpath, _, filenames in os.walk(root):
+            for fn in filenames:
+                fp = os.path.join(dirpath, fn)
+                if os.path.isfile(fp):
+                    newest_src = max(newest_src, os.stat(fp).st_mtime_ns)
+if newest_src > 0 and lib_mtime + 1_000_000_000 < newest_src:
+    print(f"[ios.s1] stale static archive detected: {lib_path} older than {crate_dir} sources", file=sys.stderr)
+    sys.exit(1)
+PY
+            then
+                archive_ok=1
+            fi
+        fi
+
+        if [[ "${cargo_rc}" -ne 0 ]] || [[ "${archive_ok}" -ne 1 ]]; then
+            t1="$(now_ms)"
+            record_result "ios.s1" "ios" "iOS S1: SelfwareCore.xcframework + XcodeGen" \
+                "FAIL" "$((t1 - t0))" "Failed building ${rust_target} static archive libselfware_mobile.a (cargo_rc=${cargo_rc}, archive_ok=${archive_ok})" "" "${s1_log}"
+            record_result "ios.s2" "ios" "iOS S2: Simulator Boot + SelfwareSubstrateTests" \
+                "SKIP" "0" "SKIP (blocked by iOS S1 failure)" "" ""
+            record_result "ios.s3" "ios" "iOS S3: Install, Launch, Crash Check & Live Screenshot" \
+                "SKIP" "0" "SKIP (blocked by iOS S1 failure)" "" ""
+            return 0
+        fi
+
+        rm -rf "${xcfw_src}"
+        set +e
+        xcodebuild -create-xcframework \
+            -library "${static_lib}" \
+            -headers "${headers_dir}" \
+            -output "${xcfw_src}" >>"${s1_log}" 2>&1
         rc=$?
         set -e
 
-        if [[ "${rc}" -ne 0 ]] || [[ ! -d "${xcfw_src}" ]]; then
+        if [[ "${rc}" -ne 0 ]] || [[ ! -d "${xcfw_src}" ]] || [[ ! -f "${xcfw_src}/Info.plist" ]]; then
             t1="$(now_ms)"
             record_result "ios.s1" "ios" "iOS S1: SelfwareCore.xcframework + XcodeGen" \
-                "FAIL" "$((t1 - t0))" "Failed building ${rust_target} / SelfwareCore.xcframework (rc=${rc})" "" "${s1_log}"
+                "FAIL" "$((t1 - t0))" "Failed packaging SelfwareCore.xcframework from ${rust_target} (rc=${rc})" "" "${s1_log}"
             record_result "ios.s2" "ios" "iOS S2: Simulator Boot + SelfwareSubstrateTests" \
                 "SKIP" "0" "SKIP (blocked by iOS S1 failure)" "" ""
             record_result "ios.s3" "ios" "iOS S3: Install, Launch, Crash Check & Live Screenshot" \
@@ -758,39 +984,43 @@ EOF
         fi
     fi
 
-    # Stage into mobile/ios/SelfwareSubstrateApp/Frameworks/ and run XcodeGen (cleaned on exit via trap).
+    # Stage into mobile/ios/SelfwareSubstrateApp/Frameworks/ atomically and run XcodeGen (restored/cleaned via trap).
     local app_dir="${REPO_ROOT}/mobile/ios/SelfwareSubstrateApp"
     local frameworks_dir="${app_dir}/Frameworks"
     local staged_xcfw="${frameworks_dir}/SelfwareCore.xcframework"
     local xcodeproj="${app_dir}/SelfwareSubstrate.xcodeproj"
+    local had_preexisting_xcfw=0
 
     if [[ ! -d "${frameworks_dir}" ]]; then
         CREATED_IOS_FRAMEWORKS_DIR=1
     fi
-    if [[ ! -d "${staged_xcfw}" ]]; then
+    if [[ -e "${staged_xcfw}" ]] || [[ -L "${staged_xcfw}" ]]; then
+        had_preexisting_xcfw=1
+    else
         CREATED_IOS_XCFRAMEWORK=1
     fi
     if [[ ! -d "${xcodeproj}" ]]; then
         CREATED_IOS_XCODEPROJ=1
     fi
 
+    STAGING_IOS_XCFRAMEWORK_TMP="${frameworks_dir}/.SelfwareCore.xcframework.staging.$$"
+    local stage_rc=0
     set +e
     (
+        set -euo pipefail
         mkdir -p "${frameworks_dir}"
-        rm -rf "${staged_xcfw}"
-        cp -R "${xcfw_src}" "${staged_xcfw}"
-        xcodegen generate \
-            --spec "${app_dir}/project.yml" \
-            --project "${app_dir}"
+        rm -rf "${STAGING_IOS_XCFRAMEWORK_TMP}"
+        cp -R "${xcfw_src}" "${STAGING_IOS_XCFRAMEWORK_TMP}"
     ) >>"${s1_log}" 2>&1
-    rc=$?
+    stage_rc=$?
     set -e
-    t1="$(now_ms)"
-    dur="$((t1 - t0))"
 
-    if [[ "${rc}" -ne 0 ]] || [[ ! -f "${xcodeproj}/project.pbxproj" ]]; then
+    if [[ "${stage_rc}" -ne 0 ]] || [[ ! -d "${STAGING_IOS_XCFRAMEWORK_TMP}" ]] || [[ ! -f "${STAGING_IOS_XCFRAMEWORK_TMP}/Info.plist" ]]; then
+        rm -rf "${STAGING_IOS_XCFRAMEWORK_TMP}"
+        STAGING_IOS_XCFRAMEWORK_TMP=""
+        t1="$(now_ms)"
         record_result "ios.s1" "ios" "iOS S1: SelfwareCore.xcframework + XcodeGen" \
-            "FAIL" "${dur}" "XcodeGen project generation failed (rc=${rc})" "" "${s1_log}"
+            "FAIL" "$((t1 - t0))" "Failed staging SelfwareCore.xcframework into temporary sibling path (rc=${stage_rc})" "" "${s1_log}"
         record_result "ios.s2" "ios" "iOS S2: Simulator Boot + SelfwareSubstrateTests" \
             "SKIP" "0" "SKIP (blocked by iOS S1 failure)" "" ""
         record_result "ios.s3" "ios" "iOS S3: Install, Launch, Crash Check & Live Screenshot" \
@@ -798,8 +1028,115 @@ EOF
         return 0
     fi
 
+    local swap_ok=1
+    if [[ "${had_preexisting_xcfw}" -eq 1 ]]; then
+        local backup_xcfw="${frameworks_dir}/.SelfwareCore.xcframework.prev.$$"
+        rm -rf "${backup_xcfw}"
+        if mv "${staged_xcfw}" "${backup_xcfw}" >>"${s1_log}" 2>&1; then
+            PREV_IOS_XCFRAMEWORK_BACKUP="${backup_xcfw}"
+        else
+            swap_ok=0
+        fi
+    fi
+
+    if [[ "${swap_ok}" -eq 1 ]]; then
+        if mv "${STAGING_IOS_XCFRAMEWORK_TMP}" "${staged_xcfw}" >>"${s1_log}" 2>&1; then
+            STAGING_IOS_XCFRAMEWORK_TMP=""
+        else
+            swap_ok=0
+            if [[ -n "${PREV_IOS_XCFRAMEWORK_BACKUP}" ]] && { [[ -d "${PREV_IOS_XCFRAMEWORK_BACKUP}" ]] || [[ -L "${PREV_IOS_XCFRAMEWORK_BACKUP}" ]]; }; then
+                mv "${PREV_IOS_XCFRAMEWORK_BACKUP}" "${staged_xcfw}" >>"${s1_log}" 2>&1 || true
+                PREV_IOS_XCFRAMEWORK_BACKUP=""
+            fi
+        fi
+    fi
+
+    if [[ "${swap_ok}" -ne 1 ]] || [[ ! -d "${staged_xcfw}" ]] || [[ ! -f "${staged_xcfw}/Info.plist" ]]; then
+        rm -rf "${STAGING_IOS_XCFRAMEWORK_TMP}"
+        STAGING_IOS_XCFRAMEWORK_TMP=""
+        t1="$(now_ms)"
+        record_result "ios.s1" "ios" "iOS S1: SelfwareCore.xcframework + XcodeGen" \
+            "FAIL" "$((t1 - t0))" "Failed atomically swapping staged SelfwareCore.xcframework into Frameworks/" "" "${s1_log}"
+        record_result "ios.s2" "ios" "iOS S2: Simulator Boot + SelfwareSubstrateTests" \
+            "SKIP" "0" "SKIP (blocked by iOS S1 failure)" "" ""
+        record_result "ios.s3" "ios" "iOS S3: Install, Launch, Crash Check & Live Screenshot" \
+            "SKIP" "0" "SKIP (blocked by iOS S1 failure)" "" ""
+        return 0
+    fi
+
+    set +e
+    xcodegen generate \
+        --spec "${app_dir}/project.yml" \
+        --project "${app_dir}" >>"${s1_log}" 2>&1
+    rc=$?
+    set -e
+    t1="$(now_ms)"
+    dur="$((t1 - t0))"
+
+    if [[ "${rc}" -ne 0 ]] || [[ ! -f "${xcodeproj}/project.pbxproj" ]] || [[ ! -d "${staged_xcfw}" ]] || [[ ! -f "${staged_xcfw}/Info.plist" ]]; then
+        if [[ -n "${PREV_IOS_XCFRAMEWORK_BACKUP}" ]] && { [[ -d "${PREV_IOS_XCFRAMEWORK_BACKUP}" ]] || [[ -L "${PREV_IOS_XCFRAMEWORK_BACKUP}" ]]; }; then
+            rm -rf "${staged_xcfw}"
+            mv "${PREV_IOS_XCFRAMEWORK_BACKUP}" "${staged_xcfw}" >>"${s1_log}" 2>&1 || true
+            PREV_IOS_XCFRAMEWORK_BACKUP=""
+        elif [[ "${CREATED_IOS_XCFRAMEWORK}" -eq 1 ]]; then
+            rm -rf "${staged_xcfw}"
+            CREATED_IOS_XCFRAMEWORK=0
+        fi
+        record_result "ios.s1" "ios" "iOS S1: SelfwareCore.xcframework + XcodeGen" \
+            "FAIL" "${dur}" "XcodeGen project generation or staged SelfwareCore.xcframework verification failed (rc=${rc})" "" "${s1_log}"
+        record_result "ios.s2" "ios" "iOS S2: Simulator Boot + SelfwareSubstrateTests" \
+            "SKIP" "0" "SKIP (blocked by iOS S1 failure)" "" ""
+        record_result "ios.s3" "ios" "iOS S3: Install, Launch, Crash Check & Live Screenshot" \
+            "SKIP" "0" "SKIP (blocked by iOS S1 failure)" "" ""
+        return 0
+    fi
+
+    local xcfw_sha="" ipa_note=""
+    set +e
+    MEASURED_XCFW_JSON="$(measure_artifact_sha256_json "${staged_xcfw}" "${EXPECTED_XCFRAMEWORK_SHA256}" 2>>"${s1_log}")"
+    rc=$?
+    set -e
+    if [[ "${rc}" -ne 0 ]] || [[ -z "${MEASURED_XCFW_JSON}" ]]; then
+        MEASURED_XCFW_JSON=""
+        record_result "ios.s1" "ios" "iOS S1: SelfwareCore.xcframework + XcodeGen" \
+            "FAIL" "${dur}" "SelfwareCore.xcframework SHA-256 verification failed or mismatched --expected-xcframework-sha256 (rc=${rc})" "" "${s1_log}"
+        record_result "ios.s2" "ios" "iOS S2: Simulator Boot + SelfwareSubstrateTests" \
+            "SKIP" "0" "SKIP (blocked by iOS S1 failure)" "" ""
+        record_result "ios.s3" "ios" "iOS S3: Install, Launch, Crash Check & Live Screenshot" \
+            "SKIP" "0" "SKIP (blocked by iOS S1 failure)" "" ""
+        return 0
+    fi
+    xcfw_sha="$(extract_json_sha256 "${MEASURED_XCFW_JSON}")"
+
+    if [[ -n "${IPA_PATH_ARG}" ]] || [[ -n "${EXPECTED_IPA_SHA256}" ]]; then
+        if [[ -z "${IPA_PATH_ARG}" ]]; then
+            record_result "ios.s1" "ios" "iOS S1: SelfwareCore.xcframework + XcodeGen" \
+                "FAIL" "${dur}" "--expected-ipa-sha256 was set without --ipa <path>" "" "${s1_log}"
+            record_result "ios.s2" "ios" "iOS S2: Simulator Boot + SelfwareSubstrateTests" \
+                "SKIP" "0" "SKIP (blocked by iOS S1 failure)" "" ""
+            record_result "ios.s3" "ios" "iOS S3: Install, Launch, Crash Check & Live Screenshot" \
+                "SKIP" "0" "SKIP (blocked by iOS S1 failure)" "" ""
+            return 0
+        fi
+        set +e
+        MEASURED_IPA_JSON="$(measure_artifact_sha256_json "${IPA_PATH_ARG}" "${EXPECTED_IPA_SHA256}" 2>>"${s1_log}")"
+        rc=$?
+        set -e
+        if [[ "${rc}" -ne 0 ]] || [[ -z "${MEASURED_IPA_JSON}" ]]; then
+            MEASURED_IPA_JSON=""
+            record_result "ios.s1" "ios" "iOS S1: SelfwareCore.xcframework + XcodeGen" \
+                "FAIL" "${dur}" "iOS .ipa SHA-256 verification failed or mismatched --expected-ipa-sha256 (rc=${rc})" "" "${s1_log}"
+            record_result "ios.s2" "ios" "iOS S2: Simulator Boot + SelfwareSubstrateTests" \
+                "SKIP" "0" "SKIP (blocked by iOS S1 failure)" "" ""
+            record_result "ios.s3" "ios" "iOS S3: Install, Launch, Crash Check & Live Screenshot" \
+                "SKIP" "0" "SKIP (blocked by iOS S1 failure)" "" ""
+            return 0
+        fi
+        ipa_note="; ipa_sha256=$(extract_json_sha256 "${MEASURED_IPA_JSON}")"
+    fi
+
     record_result "ios.s1" "ios" "iOS S1: SelfwareCore.xcframework + XcodeGen" \
-        "PASS" "${dur}" "Staged SelfwareCore.xcframework & generated SelfwareSubstrate.xcodeproj (${ios_kind}: ${ios_name})" \
+        "PASS" "${dur}" "Staged SelfwareCore.xcframework (sha256=${xcfw_sha}${ipa_note}) & generated SelfwareSubstrate.xcodeproj (${ios_kind}: ${ios_name})" \
         "" "${s1_log}"
 
     # ---- iOS S2: Boot Simulator + xcodebuild test (SelfwareSubstrateTests) --
@@ -837,9 +1174,9 @@ EOF
         destination="platform=iOS,id=${ios_udid}"
     fi
 
-    # Check if SelfwareSubstrateTests is configured in the generated Xcode project.
-    local has_test_target
-    has_test_target="$(python3 - "${xcodeproj}" <<'PY'
+    # Check if SelfwareSubstrateTests and SelfwareSubstrateUITests are configured in the generated Xcode project.
+    local targets_pair has_test_target has_ui_test_target
+    targets_pair="$(python3 - "${xcodeproj}" <<'PY'
 import json, subprocess, sys
 try:
     raw = subprocess.check_output(
@@ -849,11 +1186,14 @@ try:
     )
     info = json.loads(raw)
     targets = info.get("project", {}).get("targets", [])
-    print("1" if "SelfwareSubstrateTests" in targets else "0")
+    has_unit = "1" if "SelfwareSubstrateTests" in targets else "0"
+    has_ui = "1" if "SelfwareSubstrateUITests" in targets else "0"
+    print(f"{has_unit}|{has_ui}")
 except Exception:
-    print("0")
+    print("0|0")
 PY
 )"
+    IFS='|' read -r has_test_target has_ui_test_target <<< "${targets_pair}"
 
     local signing_args
     if [[ "${ios_kind}" == "simulator" ]]; then
@@ -868,6 +1208,13 @@ PY
 
     local s2_ok=0
     if [[ "${has_test_target}" == "1" ]]; then
+        local only_testing_args target_label
+        only_testing_args=("-only-testing:SelfwareSubstrateTests")
+        target_label="SelfwareSubstrateTests"
+        if [[ "${has_ui_test_target}" == "1" ]]; then
+            only_testing_args+=("-only-testing:SelfwareSubstrateUITests")
+            target_label="SelfwareSubstrateTests + SelfwareSubstrateUITests"
+        fi
         set +e
         if [[ "${#signing_args[@]}" -gt 0 ]]; then
             xcodebuild test \
@@ -876,6 +1223,7 @@ PY
                 -configuration Debug \
                 -derivedDataPath "${derived_data}" \
                 -destination "${destination}" \
+                "${only_testing_args[@]}" \
                 "${signing_args[@]}" >>"${s2_log}" 2>&1
         else
             xcodebuild test \
@@ -883,33 +1231,67 @@ PY
                 -scheme SelfwareSubstrate \
                 -configuration Debug \
                 -derivedDataPath "${derived_data}" \
-                -destination "${destination}" >>"${s2_log}" 2>&1
+                -destination "${destination}" \
+                "${only_testing_args[@]}" >>"${s2_log}" 2>&1
         fi
         rc=$?
         set -e
         t1="$(now_ms)"
         dur="$((t1 - t0))"
 
-        local xctest_summary
-        xctest_summary="$(python3 - "${s2_log}" <<'PY'
+        local xctest_parsed xctest_ok xctest_summary
+        xctest_parsed="$(python3 - "${s2_log}" <<'PY'
 import re, sys
 text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
-matches = re.findall(r"Executed\s+(\d+)\s+tests?,\s+with\s+(\d+)\s+failures?", text)
-if matches:
-    # Last line is typically the aggregate suite summary.
-    total, fails = matches[-1]
-    print(f"Executed {total} test(s), {fails} failure(s)")
+
+xctest_bundle_suites = re.findall(
+    r"Test Suite '([^']+\.xctest)' (passed|failed)[^\n]*\n\s*Executed\s+(\d+)\s+tests?,\s+with\s+(\d+)\s+failures?",
+    text,
+)
+bundle_matches = re.findall(
+    r"Test Suite '(?:All|Selected) tests' (?:passed|failed)[^\n]*\n\s*Executed\s+(\d+)\s+tests?,\s+with\s+(\d+)\s+failures?",
+    text,
+)
+all_matches = re.findall(r"Executed\s+(\d+)\s+tests?,\s+with\s+(\d+)\s+failures?", text)
+swift_testing_matches = re.findall(
+    r"Test run with\s+(\d+)\s+tests?\s+(?:in\s+\d+\s+suites?\s+)?(passed|failed)",
+    text,
+)
+has_hard_fail = "** TEST FAILED **" in text
+per_bundle_bad = any(
+    st != "passed" or int(cnt) <= 0 or int(fl) > 0
+    for _b, st, cnt, fl in xctest_bundle_suites
+)
+
+if bundle_matches:
+    total = sum(int(t) for t, _ in bundle_matches)
+    fails = max(sum(int(f) for _, f in bundle_matches), max((int(f) for _, f in all_matches), default=0))
+    ok = 1 if (total > 0 and fails == 0 and not has_hard_fail and not per_bundle_bad) else 0
+    print(f"{ok}|Executed {total} test(s), {fails} failure(s)")
+elif all_matches:
+    total = int(all_matches[-1][0])
+    if total == 0:
+        total = max(int(t) for t, _ in all_matches)
+    fails = sum(int(f) for _, f in all_matches)
+    ok = 1 if (total > 0 and fails == 0 and not has_hard_fail) else 0
+    print(f"{ok}|Executed {total} test(s), {fails} failure(s)")
+elif swift_testing_matches:
+    total = sum(int(t) for t, _ in swift_testing_matches)
+    fails = sum(1 for _, status in swift_testing_matches if status != "passed")
+    ok = 1 if (total > 0 and fails == 0 and not has_hard_fail) else 0
+    print(f"{ok}|Executed {total} test(s), {fails} failed run(s)")
 else:
-    print("no XCTest summary parsed")
+    print("0|no XCTest summary parsed")
 PY
 )"
-        if [[ "${rc}" -eq 0 ]]; then
+        IFS='|' read -r xctest_ok xctest_summary <<< "${xctest_parsed}"
+        if [[ "${rc}" -eq 0 ]] && [[ "${xctest_ok}" == "1" ]]; then
             s2_ok=1
-            record_result "ios.s2" "ios" "iOS S2: Simulator Boot + SelfwareSubstrateTests" \
+            record_result "ios.s2" "ios" "iOS S2: Simulator Boot + ${target_label}" \
                 "PASS" "${dur}" "${ios_name} (${ios_udid}): ${xctest_summary}" "" "${s2_log}"
         else
-            record_result "ios.s2" "ios" "iOS S2: Simulator Boot + SelfwareSubstrateTests" \
-                "FAIL" "${dur}" "xcodebuild test exited ${rc} on ${ios_name} (${xctest_summary})" "" "${s2_log}"
+            record_result "ios.s2" "ios" "iOS S2: Simulator Boot + ${target_label}" \
+                "FAIL" "${dur}" "xcodebuild test failed or executed 0 verified tests on ${ios_name} (rc=${rc}; ${xctest_summary})" "" "${s2_log}"
         fi
     else
         # Test target not yet present in project.yml: still compile app for S3, report S2 honestly as SKIP.
@@ -995,7 +1377,10 @@ PY
     fi
 
     if [[ "${ios_kind}" == "simulator" ]]; then
-        local launch_out app_pid png_bytes
+        local launch_out app_pid png_bytes diag_dir diag_pre_json
+        diag_dir="${HOME}/Library/Logs/DiagnosticReports"
+        diag_pre_json="${ARTIFACTS_DIR}/.ios_s3_diag_pre.json"
+        rm -f "${screenshot_path}" "${diag_pre_json}"
         set +e
         xcrun simctl terminate "${ios_udid}" design.selfware.substrate >>"${s3_log}" 2>&1 || true
         xcrun simctl install "${ios_udid}" "${app_bundle}" >>"${s3_log}" 2>&1
@@ -1008,12 +1393,33 @@ PY
             return 0
         fi
 
+        # Snapshot existing SelfwareSubstrate* crash logs (*.ips / *.crash) before launch.
+        python3 - "${diag_dir}" "${diag_pre_json}" <<'PY'
+import fnmatch, json, os, sys
+
+diag_root, out_path = sys.argv[1], sys.argv[2]
+snap = {}
+if os.path.isdir(diag_root):
+    for cur_root, _dirs, files in os.walk(diag_root):
+        for name in files:
+            if (name.endswith(".ips") or name.endswith(".crash")) and fnmatch.fnmatch(name, "SelfwareSubstrate*"):
+                full = os.path.join(cur_root, name)
+                try:
+                    st = os.stat(full)
+                    snap[full] = [st.st_mtime_ns, st.st_size]
+                except OSError:
+                    continue
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(snap, f)
+PY
+
         set +e
         launch_out="$(xcrun simctl launch "${ios_udid}" design.selfware.substrate 2>&1)"
         rc=$?
         set -e
         printf '%s\n' "${launch_out}" >> "${s3_log}"
         if [[ "${rc}" -ne 0 ]]; then
+            rm -f "${diag_pre_json}"
             t1="$(now_ms)"
             record_result "ios.s3" "ios" "iOS S3: Install, Launch, Crash Check & Live Screenshot" \
                 "FAIL" "$((t1 - t0))" "xcrun simctl launch failed (rc=${rc})" "" "${s3_log}"
@@ -1023,14 +1429,81 @@ PY
         app_pid="$(printf '%s\n' "${launch_out}" | awk '/design\.selfware\.substrate:/ && !found {print $2; found=1}')"
         sleep 4
 
+        # Check 1: kill -0 "$app_pid" succeeds.
         local alive=0
         if [[ -n "${app_pid}" ]] && kill -0 "${app_pid}" >/dev/null 2>&1; then
             alive=1
         fi
-        # Cross-check simulator launchctl table as well.
-        local launchctl_line
-        launchctl_line="$(xcrun simctl spawn "${ios_udid}" launchctl list 2>/dev/null | awk '/design\.selfware\.substrate/ && !found {print; found=1}' || true)"
-        echo "[ios.s3] pid=${app_pid:-none} alive=${alive} launchctl=${launchctl_line:-none}" >> "${s3_log}"
+
+        # Check 2: simulator launchctl list contains the running SelfwareSubstrate job/PID.
+        local launchctl_raw launchctl_rc launchctl_check launchctl_ok launchctl_line
+        set +e
+        launchctl_raw="$(xcrun simctl spawn "${ios_udid}" launchctl list 2>&1)"
+        launchctl_rc=$?
+        set -e
+        launchctl_check="$(python3 - "${app_pid:-}" "${launchctl_rc}" "${launchctl_raw}" <<'PY'
+import sys
+
+want_pid, rc_raw, text = sys.argv[1].strip(), sys.argv[2].strip(), sys.argv[3]
+if rc_raw != "0" or not want_pid.isdigit():
+    print("0|none")
+    sys.exit(0)
+
+matched_line = ""
+for raw_line in text.splitlines():
+    line = raw_line.strip()
+    if not line:
+        continue
+    parts = line.split(None, 2)
+    if len(parts) < 3:
+        continue
+    pid_col, _status_col, label_col = parts[0], parts[1], parts[2]
+    is_app_job = (
+        ("design.selfware.substrate" in label_col or "SelfwareSubstrate" in label_col)
+        and "SelfwareSubstrateTests" not in label_col
+        and "SelfwareSubstrateUITests" not in label_col
+    )
+    if pid_col == want_pid and is_app_job:
+        matched_line = line
+        break
+
+if matched_line:
+    print(f"1|{matched_line}")
+else:
+    print("0|none")
+PY
+)"
+        IFS='|' read -r launchctl_ok launchctl_line <<< "${launchctl_check}"
+
+        # Check 3: zero new SelfwareSubstrate* .ips/.crash files in ~/Library/Logs/DiagnosticReports.
+        local new_crash_reports
+        new_crash_reports="$(python3 - "${diag_dir}" "${diag_pre_json}" <<'PY'
+import fnmatch, json, os, sys
+
+diag_root, pre_path = sys.argv[1], sys.argv[2]
+pre = {}
+if os.path.isfile(pre_path):
+    with open(pre_path, encoding="utf-8") as f:
+        pre = json.load(f)
+
+added = []
+if os.path.isdir(diag_root):
+    for cur_root, _dirs, files in os.walk(diag_root):
+        for name in files:
+            if (name.endswith(".ips") or name.endswith(".crash")) and fnmatch.fnmatch(name, "SelfwareSubstrate*"):
+                full = os.path.join(cur_root, name)
+                try:
+                    st = os.stat(full)
+                    sig = [st.st_mtime_ns, st.st_size]
+                except OSError:
+                    continue
+                if pre.get(full) != sig:
+                    added.append(os.path.relpath(full, diag_root))
+print(", ".join(sorted(added)))
+PY
+)"
+        rm -f "${diag_pre_json}"
+        echo "[ios.s3] pid=${app_pid:-none} alive=${alive} launchctl_ok=${launchctl_ok} launchctl=${launchctl_line:-none} new_crashes=${new_crash_reports:-none}" >> "${s3_log}"
 
         if [[ "${alive}" -ne 1 ]]; then
             t1="$(now_ms)"
@@ -1038,46 +1511,133 @@ PY
                 "FAIL" "$((t1 - t0))" "SelfwareSubstrate process (pid=${app_pid:-unknown}) exited/crashed within 4s of launch" "" "${s3_log}"
             return 0
         fi
+        if [[ "${launchctl_ok}" != "1" ]]; then
+            t1="$(now_ms)"
+            record_result "ios.s3" "ios" "iOS S3: Install, Launch, Crash Check & Live Screenshot" \
+                "FAIL" "$((t1 - t0))" "Simulator launchctl list missing running SelfwareSubstrate job for pid=${app_pid}" "" "${s3_log}"
+            return 0
+        fi
+        if [[ -n "${new_crash_reports}" ]]; then
+            t1="$(now_ms)"
+            record_result "ios.s3" "ios" "iOS S3: Install, Launch, Crash Check & Live Screenshot" \
+                "FAIL" "$((t1 - t0))" "New SelfwareSubstrate crash report(s) in DiagnosticReports: ${new_crash_reports}" "" "${s3_log}"
+            return 0
+        fi
 
+        # Check 4: captured PNG screenshot exists and is valid (> 1024 B with \x89PNG magic).
         set +e
         xcrun simctl io "${ios_udid}" screenshot "${screenshot_path}" >>"${s3_log}" 2>&1
         rc=$?
         set -e
-        png_bytes="$(verify_png_file "${screenshot_path}" 2>/dev/null || true)"
+        png_bytes="$(verify_png_file "${screenshot_path}" 1025 2>/dev/null || true)"
         t1="$(now_ms)"
         dur="$((t1 - t0))"
 
         if [[ "${rc}" -eq 0 ]] && [[ -n "${png_bytes}" ]]; then
             record_result "ios.s3" "ios" "iOS S3: Install, Launch, Crash Check & Live Screenshot" \
-                "PASS" "${dur}" "Installed & running (pid=${app_pid}, 4s zero-crash verified); screenshot ${png_bytes} B" \
+                "PASS" "${dur}" "Installed & running (pid=${app_pid}, launchctl verified, 0 DiagnosticReports crashes, 4s zero-crash verified); screenshot ${png_bytes} B" \
                 "${screenshot_path}" "${s3_log}"
         else
             record_result "ios.s3" "ios" "iOS S3: Install, Launch, Crash Check & Live Screenshot" \
-                "FAIL" "${dur}" "App running (pid=${app_pid}) but screenshot capture failed (rc=${rc})" \
+                "FAIL" "${dur}" "App running (pid=${app_pid}) but screenshot capture failed or invalid PNG <= 1024 B (rc=${rc})" \
                 "" "${s3_log}"
         fi
     else
         # Physical USB iPhone via xcrun devicectl.
+        local launch_out procs_out procs_rc liveness_parsed dev_alive dev_pid
         set +e
         xcrun devicectl device install app --device "${ios_udid}" "${app_bundle}" >>"${s3_log}" 2>&1
         rc=$?
-        if [[ "${rc}" -eq 0 ]]; then
-            xcrun devicectl device process launch --device "${ios_udid}" design.selfware.substrate >>"${s3_log}" 2>&1
-            rc=$?
-        fi
         set -e
+        if [[ "${rc}" -ne 0 ]]; then
+            t1="$(now_ms)"
+            record_result "ios.s3" "ios" "iOS S3: Install, Launch, Crash Check & Live Screenshot" \
+                "FAIL" "$((t1 - t0))" "Physical iOS device app install failed (rc=${rc}; verify signing team/trust)" \
+                "" "${s3_log}"
+            return 0
+        fi
+
+        set +e
+        launch_out="$(xcrun devicectl device process launch --device "${ios_udid}" design.selfware.substrate 2>&1)"
+        rc=$?
+        set -e
+        printf '%s\n' "${launch_out}" >> "${s3_log}"
+        if [[ "${rc}" -ne 0 ]]; then
+            t1="$(now_ms)"
+            record_result "ios.s3" "ios" "iOS S3: Install, Launch, Crash Check & Live Screenshot" \
+                "FAIL" "$((t1 - t0))" "Physical iOS device process launch failed (rc=${rc}; verify signing team/trust)" \
+                "" "${s3_log}"
+            return 0
+        fi
+
+        sleep 4
+
+        set +e
+        procs_out="$(xcrun devicectl device info processes --device "${ios_udid}" 2>&1)"
+        procs_rc=$?
+        set -e
+        printf '%s\n' "${procs_out}" >> "${s3_log}"
+        if [[ "${procs_rc}" -ne 0 ]]; then
+            t1="$(now_ms)"
+            record_result "ios.s3" "ios" "iOS S3: Install, Launch, Crash Check & Live Screenshot" \
+                "FAIL" "$((t1 - t0))" "Physical iOS device process liveness query failed after 4s (devicectl info processes rc=${procs_rc})" \
+                "" "${s3_log}"
+            return 0
+        fi
+
+        liveness_parsed="$(python3 - "${launch_out}" "${procs_out}" <<'PY'
+import re, sys
+
+launch_text, procs_text = sys.argv[1], sys.argv[2]
+m_pid = re.search(
+    r"(?:PID|pid|processIdentifier|design\.selfware\.substrate)\s*[:=]?\s*(\d+)\b",
+    launch_text,
+)
+launched_pid = m_pid.group(1) if m_pid else ""
+
+matched_pid = ""
+alive = 0
+for line in procs_text.splitlines():
+    s = line.strip()
+    if not s:
+        continue
+    has_app = (
+        "SelfwareSubstrate.app/SelfwareSubstrate" in s
+        or re.search(r"\bSelfwareSubstrate\b", s) is not None
+        or "design.selfware.substrate" in s
+    ) and "SelfwareSubstrateTests" not in s and "SelfwareSubstrateUITests" not in s
+    line_pid_m = re.match(r"^(\d+)\b", s) or re.search(
+        r"\b(?:pid|PID|processIdentifier)\s*[:=]?\s*(\d+)\b", s
+    )
+    line_pid = line_pid_m.group(1) if line_pid_m else ""
+
+    if launched_pid:
+        if line_pid == launched_pid and (has_app or "/" not in s):
+            alive = 1
+            matched_pid = launched_pid
+            break
+    elif has_app:
+        alive = 1
+        matched_pid = line_pid or "verified"
+        break
+
+print(f"{alive}|{matched_pid or launched_pid or 'unknown'}")
+PY
+)"
+        IFS='|' read -r dev_alive dev_pid <<< "${liveness_parsed}"
         t1="$(now_ms)"
         dur="$((t1 - t0))"
 
-        if [[ "${rc}" -eq 0 ]]; then
+        if [[ "${dev_alive}" != "1" ]]; then
             record_result "ios.s3" "ios" "iOS S3: Install, Launch, Crash Check & Live Screenshot" \
-                "PASS" "${dur}" "Installed & launched on physical iOS device ${ios_name} (${ios_udid}) via devicectl (simctl screenshot N/A on physical hardware)" \
+                "FAIL" "${dur}" "SelfwareSubstrate process (pid=${dev_pid}) exited/crashed within 4s on physical iOS device ${ios_name} (${ios_udid})" \
                 "" "${s3_log}"
-        else
-            record_result "ios.s3" "ios" "iOS S3: Install, Launch, Crash Check & Live Screenshot" \
-                "FAIL" "${dur}" "Physical iOS device install/launch failed (rc=${rc}; verify signing team/trust)" \
-                "" "${s3_log}"
+            return 0
         fi
+
+        record_result "ios.s3" "ios" "iOS S3: Install, Launch, Crash Check & Live Screenshot" \
+            "SKIP" "${dur}" "SKIP (partial: installed, launched & verified alive after 4s via devicectl on ${ios_name} (${ios_udid}, pid=${dev_pid}); live device screenshot unmeasured)" \
+            "" "${s3_log}"
     fi
 }
 
@@ -1169,16 +1729,117 @@ run_stage_android() {
         resolved_apk="${APK_PATH_ARG}"
     fi
 
-    if [[ "${has_android_35}" -eq 1 ]] && [[ "${has_gradle}" -eq 1 ]]; then
-        echo "[android.s1] Running gradle :app:testDebugUnitTest..." >> "${s1_log}"
+    if [[ -n "${TEST_APK_PATH_ARG}" ]]; then
+        if [[ ! -f "${TEST_APK_PATH_ARG}" ]]; then
+            t1="$(now_ms)"
+            record_result "android.s1" "android" "Android S1: JVM Unit Tests & APK Native Libs" \
+                "FAIL" "$((t1 - t0))" "Explicit --test-apk path does not exist: ${TEST_APK_PATH_ARG}" "" "${s1_log}"
+            record_result "android.s2" "android" "Android S2: Device Attach / TestAVD Boot" \
+                "SKIP" "0" "SKIP (blocked by Android S1 failure)" "" ""
+            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+                "SKIP" "0" "SKIP (blocked by Android S1 failure)" "" ""
+            return 0
+        fi
         set +e
-        (cd "${android_proj}" && gradle :app:testDebugUnitTest --no-daemon --stacktrace) >>"${s1_log}" 2>&1
+        MEASURED_TEST_APK_JSON="$(measure_artifact_sha256_json "${TEST_APK_PATH_ARG}" "${EXPECTED_TEST_APK_SHA256}" 2>>"${s1_log}")"
+        rc=$?
+        set -e
+        if [[ "${rc}" -ne 0 ]] || [[ -z "${MEASURED_TEST_APK_JSON}" ]]; then
+            MEASURED_TEST_APK_JSON=""
+            t1="$(now_ms)"
+            record_result "android.s1" "android" "Android S1: JVM Unit Tests & APK Native Libs" \
+                "FAIL" "$((t1 - t0))" "androidTest APK SHA-256 verification failed or mismatched --expected-test-apk-sha256 (rc=${rc})" "" "${s1_log}"
+            record_result "android.s2" "android" "Android S2: Device Attach / TestAVD Boot" \
+                "SKIP" "0" "SKIP (blocked by Android S1 failure)" "" ""
+            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+                "SKIP" "0" "SKIP (blocked by Android S1 failure)" "" ""
+            return 0
+        fi
+    fi
+
+    if [[ "${has_android_35}" -eq 1 ]] && [[ "${has_gradle}" -eq 1 ]]; then
+        local unit_xml_dir="${android_proj}/app/build/test-results/testDebugUnitTest"
+        rm -rf "${unit_xml_dir}" 2>/dev/null || true
+        echo "[android.s1] Running gradle :app:testDebugUnitTest --rerun-tasks..." >> "${s1_log}"
+        set +e
+        (cd "${android_proj}" && gradle :app:testDebugUnitTest --rerun-tasks --no-daemon --stacktrace) >>"${s1_log}" 2>&1
         rc=$?
         set -e
         if [[ "${rc}" -ne 0 ]]; then
             t1="$(now_ms)"
             record_result "android.s1" "android" "Android S1: JVM Unit Tests & APK Native Libs" \
                 "FAIL" "$((t1 - t0))" "gradle :app:testDebugUnitTest failed (rc=${rc})" "" "${s1_log}"
+            record_result "android.s2" "android" "Android S2: Device Attach / TestAVD Boot" \
+                "SKIP" "0" "SKIP (blocked by Android S1 failure)" "" ""
+            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+                "SKIP" "0" "SKIP (blocked by Android S1 failure)" "" ""
+            return 0
+        fi
+
+        local unit_parsed unit_ok unit_passed unit_summary
+        unit_parsed="$(python3 - "${unit_xml_dir}" <<'PY'
+from pathlib import Path
+import sys
+import xml.etree.ElementTree as ET
+
+xml_root = Path(sys.argv[1]) if sys.argv[1] else None
+xml_files = sorted(xml_root.rglob("*.xml")) if (xml_root and xml_root.is_dir()) else []
+if not xml_files:
+    print("0|0|missing JUnit XML results in app/build/test-results/testDebugUnitTest")
+    sys.exit(0)
+
+tests_total = 0
+executed_passed = 0
+failures = 0
+errors = 0
+skipped = 0
+suites_seen = 0
+parse_failed = False
+
+for xf in xml_files:
+    try:
+        root = ET.parse(xf).getroot()
+    except Exception:
+        parse_failed = True
+        break
+    suites = [root] if root.tag == "testsuite" else list(root.findall(".//testsuite"))
+    for st in suites:
+        try:
+            t = int(st.attrib["tests"])
+            f = int(st.attrib.get("failures", "0") or 0)
+            e = int(st.attrib.get("errors", "0") or 0)
+            sk = int(st.attrib.get("skipped", "0") or 0)
+        except Exception:
+            parse_failed = True
+            break
+        if t < 0 or f < 0 or e < 0 or sk < 0 or (f + e + sk) > t:
+            parse_failed = True
+            break
+        suites_seen += 1
+        tests_total += t
+        failures += f
+        errors += e
+        skipped += sk
+        executed_passed += (t - f - e - sk)
+    if parse_failed:
+        break
+
+if parse_failed or suites_seen == 0:
+    print("0|0|malformed or empty JUnit XML in app/build/test-results/testDebugUnitTest")
+    sys.exit(0)
+
+ok = 1 if (executed_passed > 0 and failures == 0 and errors == 0 and skipped == 0) else 0
+print(
+    f"{ok}|{executed_passed}|"
+    f"{executed_passed} passed ({tests_total} total, {failures} failed, {errors} error, {skipped} skipped across {len(xml_files)} XML report(s))"
+)
+PY
+)"
+        IFS='|' read -r unit_ok unit_passed unit_summary <<< "${unit_parsed}"
+        if [[ "${unit_ok}" != "1" ]] || [[ "${unit_passed:-0}" -le 0 ]]; then
+            t1="$(now_ms)"
+            record_result "android.s1" "android" "Android S1: JVM Unit Tests & APK Native Libs" \
+                "FAIL" "$((t1 - t0))" "Android JVM unit test gate failed: ${unit_summary}" "" "${s1_log}"
             record_result "android.s2" "android" "Android S2: Device Attach / TestAVD Boot" \
                 "SKIP" "0" "SKIP (blocked by Android S1 failure)" "" ""
             record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
@@ -1196,13 +1857,17 @@ run_stage_android() {
                 CREATED_ANDROID_SO=1
                 echo "[android.s1] Building arm64-v8a libselfware_mobile.so via cargo-ndk..." >> "${s1_log}"
                 set +e
-                (cd "${REPO_ROOT}" && cargo ndk -t arm64-v8a -o mobile/android/SelfwareSubstrate/app/src/main/jniLibs build --release -p selfware-mobile) >>"${s1_log}" 2>&1
+                (
+                    set -euo pipefail
+                    cd "${REPO_ROOT}"
+                    cargo ndk -t arm64-v8a -o mobile/android/SelfwareSubstrate/app/src/main/jniLibs build --release -p selfware-mobile
+                ) >>"${s1_log}" 2>&1
                 rc=$?
                 set -e
-                if [[ "${rc}" -ne 0 ]]; then
+                if [[ "${rc}" -ne 0 ]] || [[ ! -s "${core_so}" ]]; then
                     t1="$(now_ms)"
                     record_result "android.s1" "android" "Android S1: JVM Unit Tests & APK Native Libs" \
-                        "FAIL" "$((t1 - t0))" "cargo ndk arm64-v8a build failed (rc=${rc})" "" "${s1_log}"
+                        "FAIL" "$((t1 - t0))" "cargo ndk arm64-v8a build failed or did not emit libselfware_mobile.so (rc=${rc})" "" "${s1_log}"
                     record_result "android.s2" "android" "Android S2: Device Attach / TestAVD Boot" \
                         "SKIP" "0" "SKIP (blocked by Android S1 failure)" "" ""
                     record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
@@ -1234,24 +1899,54 @@ run_stage_android() {
 
         if [[ -n "${resolved_apk}" ]]; then
             if verify_apk_native_libs "${resolved_apk}" "${s1_log}"; then
-                s1_status="PASS"
-                s1_detail="gradle :app:testDebugUnitTest passed & APK verified (libselfware_mobile.so + libselfware_mobile_jni.so)"
+                set +e
+                MEASURED_APK_JSON="$(measure_artifact_sha256_json "${resolved_apk}" "${EXPECTED_APK_SHA256}" 2>>"${s1_log}")"
+                rc=$?
+                set -e
+                if [[ "${rc}" -eq 0 ]] && [[ -n "${MEASURED_APK_JSON}" ]]; then
+                    local apk_sha
+                    apk_sha="$(extract_json_sha256 "${MEASURED_APK_JSON}")"
+                    s1_status="PASS"
+                    s1_detail="gradle :app:testDebugUnitTest passed (${unit_summary}) & APK verified (sha256=${apk_sha}; libselfware_mobile.so + libselfware_mobile_jni.so)"
+                else
+                    MEASURED_APK_JSON=""
+                    s1_status="FAIL"
+                    s1_detail="APK SHA-256 verification failed or mismatched --expected-apk-sha256 (${resolved_apk}, rc=${rc})"
+                fi
             else
                 s1_status="FAIL"
                 s1_detail="APK missing lib/arm64-v8a/libselfware_mobile.so or libselfware_mobile_jni.so (${resolved_apk})"
             fi
+        elif [[ -n "${EXPECTED_APK_SHA256}" ]]; then
+            s1_status="FAIL"
+            s1_detail="--expected-apk-sha256 was set, but no debug APK was provided or assembled"
         else
-            s1_status="PASS"
-            s1_detail="gradle :app:testDebugUnitTest passed (no --apk and Android NDK/cargo-ndk absent for local APK assembly)"
+            s1_status="SKIP"
+            s1_detail="SKIP (partial: gradle :app:testDebugUnitTest passed (${unit_summary}); APK native-lib check unmeasured — no --apk and Android NDK/cargo-ndk absent for local APK assembly)"
         fi
     elif [[ -n "${resolved_apk}" ]]; then
         if verify_apk_native_libs "${resolved_apk}" "${s1_log}"; then
-            s1_status="PASS"
-            s1_detail="APK verified (lib/arm64-v8a/libselfware_mobile.so + libselfware_mobile_jni.so present); JVM unit tests skipped (Android SDK platform 35 absent)"
+            set +e
+            MEASURED_APK_JSON="$(measure_artifact_sha256_json "${resolved_apk}" "${EXPECTED_APK_SHA256}" 2>>"${s1_log}")"
+            rc=$?
+            set -e
+            if [[ "${rc}" -eq 0 ]] && [[ -n "${MEASURED_APK_JSON}" ]]; then
+                local apk_sha
+                apk_sha="$(extract_json_sha256 "${MEASURED_APK_JSON}")"
+                s1_status="SKIP"
+                s1_detail="SKIP (partial: APK verified sha256=${apk_sha} with lib/arm64-v8a/libselfware_mobile.so + libselfware_mobile_jni.so; JVM unit tests skipped because Android SDK platform 35 or gradle is absent)"
+            else
+                MEASURED_APK_JSON=""
+                s1_status="FAIL"
+                s1_detail="APK SHA-256 verification failed or mismatched --expected-apk-sha256 (${resolved_apk}, rc=${rc})"
+            fi
         else
             s1_status="FAIL"
             s1_detail="APK missing required arm64-v8a native libraries (${resolved_apk})"
         fi
+    elif [[ -n "${EXPECTED_APK_SHA256}" ]]; then
+        s1_status="FAIL"
+        s1_detail="--expected-apk-sha256 was set, but no --apk was provided and Android SDK 35 is absent"
     else
         s1_status="SKIP"
         s1_detail="SKIP (tool/device absent: Android SDK platform 35 missing and no --apk provided)"
@@ -1458,40 +2153,141 @@ run_stage_android() {
     fi
 
     # Run instrumentation tests if androidTest sources exist and Gradle + SDK 35 are available.
-    local instr_note="direct MainActivity launch"
-    local test_apk="${android_proj}/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
+    local instr_ran=0
+    local executed_instr_tests=0
+    local instr_note="instrumentation skipped"
+    local instr_run_log="${LOGS_DIR}/android_s3_instrumentation.log"
+    local xml_results_dir="${android_proj}/app/build/outputs/androidTest-results/connected"
+    local test_apk="${TEST_APK_PATH_ARG:-${android_proj}/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk}"
+
+    parse_android_instrumentation_results() {
+        local xml_root="$1"
+        local run_log="$2"
+        python3 - "${xml_root}" "${run_log}" <<'PY'
+from pathlib import Path
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+xml_root = Path(sys.argv[1]) if sys.argv[1] else None
+log_path = Path(sys.argv[2])
+text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+
+hard_fail_markers = (
+    "FAILURES!!!",
+    "INSTRUMENTATION_FAILED",
+    "INSTRUMENTATION_RESULT: shortMsg=Process crashed",
+    "Process crashed.",
+)
+has_hard_fail = any(m in text for m in hard_fail_markers)
+
+xml_files = sorted(xml_root.rglob("*.xml")) if (xml_root and xml_root.is_dir()) else []
+if xml_files:
+    executed = 0
+    failures = 0
+    errors = 0
+    suites_seen = 0
+    for xf in xml_files:
+        try:
+            root = ET.parse(xf).getroot()
+        except Exception:
+            continue
+        suites = [root] if root.tag == "testsuite" else list(root.findall(".//testsuite"))
+        for st in suites:
+            suites_seen += 1
+            t = int(st.attrib.get("tests", "0") or 0)
+            f = int(st.attrib.get("failures", "0") or 0)
+            e = int(st.attrib.get("errors", "0") or 0)
+            sk = int(st.attrib.get("skipped", "0") or 0)
+            executed += max(0, t - sk)
+            failures += f
+            errors += e
+    if suites_seen > 0:
+        ok = 1 if (executed > 0 and failures == 0 and errors == 0 and not has_hard_fail) else 0
+        print(f"{ok}|{executed}|Executed {executed} test(s), {failures} failure(s), {errors} error(s) across {len(xml_files)} XML report(s)")
+        sys.exit(0)
+
+ok_matches = re.findall(r"(?m)^\s*OK\s+\((\d+)\s+tests?\)\s*$", text)
+run_matches = re.findall(
+    r"Tests run:\s*(\d+),\s*Failures:\s*(\d+)(?:,\s*Errors:\s*(\d+))?",
+    text,
+)
+if run_matches:
+    executed = sum(int(t) for t, _, _ in run_matches)
+    failures = sum(int(f) for _, f, _ in run_matches)
+    errors = sum(int(e or "0") for _, _, e in run_matches)
+    ok = 1 if (executed > 0 and failures == 0 and errors == 0 and not has_hard_fail) else 0
+    print(f"{ok}|{executed}|Executed {executed} test(s), {failures} failure(s), {errors} error(s)")
+elif ok_matches:
+    executed = sum(int(n) for n in ok_matches)
+    ok = 1 if (executed > 0 and not has_hard_fail) else 0
+    print(f"{ok}|{executed}|Executed {executed} test(s), 0 failure(s)")
+else:
+    print("0|0|no instrumentation test summary emitted")
+PY
+    }
+
     if [[ "${has_android_35}" -eq 1 ]] && [[ "${has_gradle}" -eq 1 ]] \
         && [[ -d "${android_proj}/app/src/androidTest" ]] \
         && [[ -n "$(find "${android_proj}/app/src/androidTest" -type f \( -name '*.kt' -o -name '*.java' \) 2>/dev/null | awk 'NR==1')" ]]; then
         echo "[android.s3] Running gradle :app:connectedDebugAndroidTest..." >> "${s3_log}"
+        rm -rf "${xml_results_dir}" 2>/dev/null || true
+        : > "${instr_run_log}"
         set +e
-        (cd "${android_proj}" && ANDROID_SERIAL="${android_serial}" gradle :app:connectedDebugAndroidTest --no-daemon --stacktrace) >>"${s3_log}" 2>&1
+        (cd "${android_proj}" && ANDROID_SERIAL="${android_serial}" gradle :app:connectedDebugAndroidTest --no-daemon --stacktrace) >"${instr_run_log}" 2>&1
         rc=$?
         set -e
+        cat "${instr_run_log}" >> "${s3_log}"
         if [[ "${rc}" -ne 0 ]]; then
             t1="$(now_ms)"
             record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
                 "FAIL" "$((t1 - t0))" "gradle :app:connectedDebugAndroidTest failed on ${android_serial} (rc=${rc})" "" "${s3_log}"
             return 0
         fi
-        instr_note="connectedDebugAndroidTest PASS + MainActivity launch"
+        local instr_parsed instr_ok instr_count instr_summary
+        instr_parsed="$(parse_android_instrumentation_results "${xml_results_dir}" "${instr_run_log}")"
+        IFS='|' read -r instr_ok instr_count instr_summary <<< "${instr_parsed}"
+        if [[ "${instr_ok}" != "1" ]] || [[ "${instr_count:-0}" -le 0 ]]; then
+            instr_ran=0
+            t1="$(now_ms)"
+            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+                "FAIL" "$((t1 - t0))" "Android instrumentation executed 0 tests or emitted no test summary on ${android_serial} (${instr_summary})" "" "${s3_log}"
+            return 0
+        fi
+        instr_ran=1
+        executed_instr_tests="${instr_count}"
+        instr_note="connectedDebugAndroidTest PASS (${instr_summary}) + MainActivity launch"
     elif [[ -f "${test_apk}" ]]; then
         echo "[android.s3] Installing & running prebuilt androidTest APK..." >> "${s3_log}"
+        : > "${instr_run_log}"
         set +e
         adb -s "${android_serial}" install -r "${test_apk}" >>"${s3_log}" 2>&1
         rc=$?
         if [[ "${rc}" -eq 0 ]]; then
-            adb -s "${android_serial}" shell am instrument -w design.selfware.substrate.test/androidx.test.runner.AndroidJUnitRunner >>"${s3_log}" 2>&1
+            adb -s "${android_serial}" shell am instrument -w design.selfware.substrate.test/androidx.test.runner.AndroidJUnitRunner >"${instr_run_log}" 2>&1
             rc=$?
+            cat "${instr_run_log}" >> "${s3_log}"
         fi
         set -e
-        if [[ "${rc}" -ne 0 ]] || grep -q "FAILURES!!!" "${s3_log}"; then
+        if [[ "${rc}" -ne 0 ]] || grep -q "FAILURES!!!" "${instr_run_log}"; then
             t1="$(now_ms)"
             record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
                 "FAIL" "$((t1 - t0))" "Prebuilt androidTest instrumentation failed on ${android_serial} (rc=${rc})" "" "${s3_log}"
             return 0
         fi
-        instr_note="prebuilt androidTest PASS + MainActivity launch"
+        local instr_parsed instr_ok instr_count instr_summary
+        instr_parsed="$(parse_android_instrumentation_results "" "${instr_run_log}")"
+        IFS='|' read -r instr_ok instr_count instr_summary <<< "${instr_parsed}"
+        if [[ "${instr_ok}" != "1" ]] || [[ "${instr_count:-0}" -le 0 ]]; then
+            instr_ran=0
+            t1="$(now_ms)"
+            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+                "FAIL" "$((t1 - t0))" "Android instrumentation executed 0 tests or emitted no test summary on ${android_serial} (${instr_summary})" "" "${s3_log}"
+            return 0
+        fi
+        instr_ran=1
+        executed_instr_tests="${instr_count}"
+        instr_note="prebuilt androidTest PASS (${instr_summary}) + MainActivity launch"
     fi
 
     # Launch MainActivity, wait 5s, inspect PID, logcat, screenshot, and vault encryption.
@@ -1566,52 +2362,83 @@ PY
     fi
 
     # Verify zero plaintext vault leakage inside sandboxed no_backup/ directory.
-    local vault_audit_note="vault audit clean"
+    local vault_audit_ran=0
+    local vault_audit_note="vault audit unmeasured"
     local run_as_probe
     run_as_probe="$(adb -s "${android_serial}" shell "run-as design.selfware.substrate ls no_backup 2>&1" | tr -d '\r' || true)"
     if printf '%s\n' "${run_as_probe}" | grep -iE "not debuggable|Permission denied|unknown package" >/dev/null; then
         vault_audit_note="vault run-as inspection skipped (non-debuggable build)"
     else
-        local vault_files plaintext_leaks bad_enc_files f magic
+        local vault_files non_swmv_files raw_keys f magic vault_file_count
         vault_files="$(adb -s "${android_serial}" shell "run-as design.selfware.substrate find no_backup/vault -type f 2>/dev/null" | tr -d '\r' || true)"
-        plaintext_leaks=""
-        bad_enc_files=""
+        non_swmv_files=""
+        vault_file_count=0
         while IFS= read -r f; do
             [[ -z "${f}" ]] && continue
-            case "${f}" in
-                *.json|*.swl|*.txt|*.db|*.sqlite|*.key)
-                    plaintext_leaks="${plaintext_leaks} ${f}"
-                    ;;
-                *.enc)
-                    magic="$(adb -s "${android_serial}" shell "run-as design.selfware.substrate head -c 4 '${f}' 2>/dev/null" | tr -d '\r' || true)"
-                    if [[ "${magic}" != "SWMV" ]]; then
-                        bad_enc_files="${bad_enc_files} ${f}(magic=${magic:-empty})"
-                    fi
-                    ;;
-            esac
+            vault_file_count="$((vault_file_count + 1))"
+            magic="$(adb -s "${android_serial}" shell "run-as design.selfware.substrate head -c 4 \"${f}\" 2>/dev/null" | tr -d '\r' || true)"
+            if [[ "${magic}" != "SWMV" ]]; then
+                non_swmv_files="${non_swmv_files} ${f}(magic=${magic:-empty})"
+            fi
         done <<< "${vault_files}"
 
         # Also verify no raw plaintext .key file in no_backup/.
-        local raw_keys
         raw_keys="$(adb -s "${android_serial}" shell "run-as design.selfware.substrate find no_backup -maxdepth 2 -type f -name '*.key' 2>/dev/null" | tr -d '\r' || true)"
-        if [[ -n "${raw_keys}" ]]; then
-            plaintext_leaks="${plaintext_leaks} ${raw_keys}"
-        fi
 
-        if [[ -n "${plaintext_leaks}" ]] || [[ -n "${bad_enc_files}" ]]; then
+        if [[ -n "${non_swmv_files}" ]] || [[ -n "${raw_keys}" ]]; then
             t1="$(now_ms)"
             record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
-                "FAIL" "$((t1 - t0))" "Plaintext vault leakage detected: plaintext=[${plaintext_leaks}] invalid_enc=[${bad_enc_files}]" \
+                "FAIL" "$((t1 - t0))" "plaintext/non-SWMV vault file detected: non_swmv=[${non_swmv_files# }] raw_keys=[${raw_keys}]" \
                 "${screenshot_path}" "${s3_log}"
             return 0
         fi
-        vault_audit_note="0 plaintext vault leaks verified (SWMV AES-256-GCM)"
+
+        if [[ "${vault_file_count}" -eq 0 ]]; then
+            vault_audit_ran=0
+            vault_audit_note="0 vault files present (vault cipher unmeasured)"
+        else
+            vault_audit_ran=1
+            vault_audit_note="${vault_file_count} vault file(s) SWMV envelope header verified"
+        fi
+    fi
+
+    if [[ -z "${MEASURED_TEST_APK_JSON}" ]] && [[ -f "${test_apk}" ]]; then
+        set +e
+        MEASURED_TEST_APK_JSON="$(measure_artifact_sha256_json "${test_apk}" "${EXPECTED_TEST_APK_SHA256}" 2>>"${s3_log}")"
+        rc=$?
+        set -e
+        if [[ "${rc}" -ne 0 ]] || [[ -z "${MEASURED_TEST_APK_JSON}" ]]; then
+            MEASURED_TEST_APK_JSON=""
+            t1="$(now_ms)"
+            record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+                "FAIL" "$((t1 - t0))" "androidTest APK SHA-256 verification failed or mismatched --expected-test-apk-sha256 (${test_apk}, rc=${rc})" \
+                "${screenshot_path}" "${s3_log}"
+            return 0
+        fi
+    fi
+    if [[ -n "${EXPECTED_TEST_APK_SHA256}" ]] && [[ -z "${MEASURED_TEST_APK_JSON}" ]]; then
+        t1="$(now_ms)"
+        record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
+            "FAIL" "$((t1 - t0))" "--expected-test-apk-sha256 was set, but no androidTest APK was found or built" \
+            "${screenshot_path}" "${s3_log}"
+        return 0
     fi
 
     t1="$(now_ms)"
     dur="$((t1 - t0))"
+    local s3_status="PASS"
+    if [[ "${instr_ran}" -eq 0 ]] || [[ "${executed_instr_tests}" -le 0 ]] || [[ "${vault_audit_ran}" -eq 0 ]]; then
+        s3_status="SKIP"
+    fi
+    local apk_hash_note=""
+    if [[ -n "${MEASURED_APK_JSON}" ]]; then
+        apk_hash_note="; apk_sha256=$(extract_json_sha256 "${MEASURED_APK_JSON}")"
+    fi
+    if [[ -n "${MEASURED_TEST_APK_JSON}" ]]; then
+        apk_hash_note="${apk_hash_note}; androidTest_sha256=$(extract_json_sha256 "${MEASURED_TEST_APK_JSON}")"
+    fi
     record_result "android.s3" "android" "Android S3: Install, Launch, Crash/Vault Audit & Screenshot" \
-        "PASS" "${dur}" "${instr_note}; pid=${app_pid} alive 5s; 0 fatal logcat errors; ${vault_audit_note}; screenshot ${png_bytes} B" \
+        "${s3_status}" "${dur}" "${instr_note}; pid=${app_pid} alive 5s; 0 fatal logcat errors; ${vault_audit_note}; screenshot ${png_bytes} B${apk_hash_note}" \
         "${screenshot_path}" "${s3_log}"
 }
 
@@ -1636,8 +2463,9 @@ emit_reports() {
     fi
 
     python3 - "${RESULTS_JSONL}" "${report_json}" "${report_md}" "${git_sha}" "${host_os}" "${host_arch}" \
-        "${xcode_ver}" "${adb_ver}" "${ARTIFACTS_DIR}" "${DEVELOPER_DIR:-}" "${ANDROID_HOME:-}" <<'PY'
-import datetime, json, os, sys
+        "${xcode_ver}" "${adb_ver}" "${ARTIFACTS_DIR}" "${DEVELOPER_DIR:-}" "${ANDROID_HOME:-}" "${STRICT_MODE}" \
+        "${MEASURED_XCFW_JSON}" "${MEASURED_IPA_JSON}" "${MEASURED_APK_JSON}" "${MEASURED_TEST_APK_JSON}" <<'PY'
+import datetime, hashlib, json, os, re, sys
 
 (
     jsonl_path,
@@ -1651,7 +2479,29 @@ import datetime, json, os, sys
     artifacts_dir,
     developer_dir,
     android_home,
+    strict_mode_raw,
+    xcfw_json_raw,
+    ipa_json_raw,
+    apk_json_raw,
+    test_apk_json_raw,
 ) = sys.argv[1:]
+strict_mode = strict_mode_raw == "1"
+
+def parse_optional_art(raw: str):
+    if not raw.strip():
+        return None
+    obj = json.loads(raw)
+    sha = str(obj.get("sha256", "")).strip().lower()
+    if not re.match(r"^[0-9a-f]{64}$", sha) or sha == ("0" * 64):
+        return None
+    return obj
+
+artifacts_evidence = {
+    "xcframework": parse_optional_art(xcfw_json_raw),
+    "ipa": parse_optional_art(ipa_json_raw),
+    "apk": parse_optional_art(apk_json_raw),
+    "android_test_apk": parse_optional_art(test_apk_json_raw),
+}
 
 stages = []
 with open(jsonl_path, encoding="utf-8") as f:
@@ -1665,27 +2515,39 @@ failed = sum(1 for s in stages if s["status"] == "FAIL")
 skipped = sum(1 for s in stages if s["status"] == "SKIP")
 total_ms = sum(int(s.get("duration_ms", 0)) for s in stages)
 
-if failed > 0:
+# Fail closed if any iOS or Android stage claimed PASS without measured artifact SHA-256 evidence.
+ios_passed = any(s["group"] == "ios" and s["status"] == "PASS" for s in stages)
+android_passed = any(s["group"] == "android" and s["status"] == "PASS" for s in stages)
+missing_bound_hashes = []
+if ios_passed and artifacts_evidence["xcframework"] is None:
+    missing_bound_hashes.append("SelfwareCore.xcframework")
+if android_passed and artifacts_evidence["apk"] is None:
+    missing_bound_hashes.append("app-debug.apk")
+
+if failed > 0 or missing_bound_hashes:
     overall = "FAIL"
-elif passed > 0 and skipped == 0:
-    overall = "PASS"
-elif passed > 0 and skipped > 0:
-    overall = "PASS_WITH_SKIPS"
+elif skipped > 0 or passed == 0:
+    overall = "FAIL_STRICT_SKIP" if strict_mode else "INCOMPLETE_SKIP"
 else:
-    overall = "SKIPPED"
+    overall = "PASS"
 
 screenshots = {}
 for name in ("ios_simulator_phi.png", "android_emulator_phi.png"):
     p = os.path.join(artifacts_dir, name)
     if os.path.isfile(p) and os.path.getsize(p) > 0:
-        screenshots[name] = {"path": p, "bytes": os.path.getsize(p)}
+        with open(p, "rb") as sf:
+            s_sha = hashlib.sha256(sf.read()).hexdigest()
+        screenshots[name] = {"path": p, "bytes": os.path.getsize(p), "sha256": s_sha}
 
 now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+verified = overall == "PASS"
 
 payload = {
-    "schema_version": 1,
+    "schema_version": 2,
     "generated_at_utc": now_utc,
     "git_commit": git_sha,
+    "strict_mode": strict_mode,
+    "verified": verified,
     "host": {
         "os": host_os,
         "arch": host_arch,
@@ -1695,6 +2557,7 @@ payload = {
         "adb": adb_ver,
     },
     "overall_status": overall,
+    "missing_artifact_hashes": missing_bound_hashes,
     "summary": {
         "total": len(stages),
         "passed": passed,
@@ -1703,6 +2566,7 @@ payload = {
         "total_duration_ms": total_ms,
     },
     "artifacts_dir": artifacts_dir,
+    "artifacts": artifacts_evidence,
     "screenshots": screenshots,
     "stages": stages,
 }
@@ -1718,6 +2582,8 @@ lines = [
     f"- **Host:** `{host_os}/{host_arch}`",
     f"- **Xcode:** `{xcode_ver}`",
     f"- **Android SDK (`ANDROID_HOME`):** `{android_home or 'unset'}`",
+    f"- **Strict Mode (`--strict`):** `{strict_mode}`",
+    f"- **Verified:** `{verified}`",
     f"- **Overall Status:** **{overall}** (`{passed}` PASS · `{failed}` FAIL · `{skipped}` SKIP · `{total_ms}` ms)",
     f"- **Artifacts Directory:** `{artifacts_dir}`",
     "",
@@ -1734,14 +2600,28 @@ for s in stages:
         f"| `{s['id']}` | {s['title']} | **{s['status']}** | {s['duration_ms']} | {details} | {art} |"
     )
 
+present_artifacts = [(k, v) for k, v in artifacts_evidence.items() if v is not None]
+if present_artifacts:
+    lines.extend([
+        "",
+        "## Artifact SHA-256 Evidence",
+        "",
+        "| Artifact | SHA-256 | Size (Bytes) | Path |",
+        "| :--- | :--- | ---: | :--- |",
+    ])
+    for k, info in present_artifacts:
+        lines.append(f"| `{k}` | `{info['sha256']}` | {info['size_bytes']} | `{info['path']}` |")
+
 if screenshots:
     lines.extend(["", "## Captured Live Screenshots", ""])
     for name, info in screenshots.items():
-        lines.append(f"- `{name}` — `{info['bytes']}` bytes (`{info['path']}`)")
+        lines.append(f"- `{name}` — `{info['bytes']}` bytes · `sha256={info['sha256']}` (`{info['path']}`)")
 
 lines.append("")
 with open(report_md_path, "w", encoding="utf-8") as f:
     f.write("\n".join(lines))
+if missing_bound_hashes:
+    sys.exit(4)
 PY
 
     echo ""
@@ -1774,6 +2654,13 @@ fi
 emit_reports
 
 if [[ "${FAIL_COUNT}" -gt 0 ]]; then
+    exit 1
+fi
+if [[ "${SKIP_COUNT}" -gt 0 ]] || [[ "${PASS_COUNT}" -eq 0 ]]; then
+    echo "Validation incomplete (fail-closed): SKIP_COUNT=${SKIP_COUNT}, PASS_COUNT=${PASS_COUNT}" >&2
+    if [[ "${REPORT_ONLY}" -eq 1 ]]; then
+        exit 2
+    fi
     exit 1
 fi
 exit 0

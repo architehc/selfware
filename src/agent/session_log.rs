@@ -5,10 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tokio::sync::{mpsc, oneshot};
+use tracing::{debug, error, info};
 
 use super::*;
 
@@ -201,12 +201,19 @@ pub(super) fn context_compression_detail(d: &ContextCompressionLogDetails<'_>) -
     detail
 }
 
+enum SessionWriterCommand {
+    Event(SessionLogEvent),
+    Flush(oneshot::Sender<Result<()>>),
+}
+
 pub struct SessionLogger {
-    tx: mpsc::UnboundedSender<SessionLogEvent>,
+    tx: mpsc::UnboundedSender<SessionWriterCommand>,
     session_id: String,
     path: PathBuf,
     recent: Arc<Mutex<VecDeque<SessionLogEvent>>>,
     dropped_events: Arc<AtomicUsize>,
+    log_write_failed: Arc<AtomicBool>,
+    last_write_error: Arc<Mutex<Option<String>>>,
 }
 
 impl SessionLogger {
@@ -229,9 +236,9 @@ impl SessionLogger {
             let dir = Self::production_session_logs_dir()
                 .unwrap_or_else(|| PathBuf::from(".").join("selfware").join("session_logs"));
 
-            tokio::fs::create_dir_all(&dir).await.unwrap_or_else(|e| {
-                warn!("Failed to create session log directory {:?}: {}", dir, e);
-            });
+            if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+                error!("Failed to create session log directory {:?}: {}", dir, e);
+            }
 
             let prune_dir = dir.clone();
             SESSION_LOGS_PRUNED_ONCE.call_once(|| {
@@ -251,30 +258,60 @@ impl SessionLogger {
         dirs::data_local_dir().map(|d| d.join("selfware").join("session_logs"))
     }
 
-    async fn new_in(session_id: &str, dir: PathBuf) -> Option<Self> {
-        tokio::fs::create_dir_all(&dir).await.ok()?;
+    /// Fallibly initialize a [`SessionLogger`] inside `dir`, propagating any
+    /// directory creation failure as `Result::Err`.
+    pub async fn try_new_in(session_id: &str, dir: PathBuf) -> Result<Self> {
+        if let Err(err) = tokio::fs::create_dir_all(&dir).await {
+            error!(
+                dir = %dir.display(),
+                error = %err,
+                "Failed to create session log directory"
+            );
+            return Err(anyhow::anyhow!(
+                "Failed to create session log directory {}: {err}",
+                dir.display()
+            ));
+        }
 
         let path = dir.join(format!("{}.jsonl", session_id));
         let (tx, rx) = mpsc::unbounded_channel();
         let recent = Arc::new(Mutex::new(VecDeque::with_capacity(RECENT_EVENT_LIMIT)));
         let dropped_events = Arc::new(AtomicUsize::new(0));
+        let log_write_failed = Arc::new(AtomicBool::new(false));
+        let last_write_error = Arc::new(Mutex::new(None));
 
         let writer_path = path.clone();
         let writer_recent = Arc::clone(&recent);
         let writer_dropped = Arc::clone(&dropped_events);
+        let writer_failed = Arc::clone(&log_write_failed);
+        let writer_last_err = Arc::clone(&last_write_error);
         tokio::spawn(async move {
-            Self::writer_loop(rx, writer_path, writer_recent, writer_dropped).await;
+            Self::writer_loop(
+                rx,
+                writer_path,
+                writer_recent,
+                writer_dropped,
+                writer_failed,
+                writer_last_err,
+            )
+            .await;
         });
 
         info!("Session execution logging enabled at {:?}", path);
 
-        Some(Self {
+        Ok(Self {
             tx,
             session_id: session_id.to_string(),
             path,
             recent,
             dropped_events,
+            log_write_failed,
+            last_write_error,
         })
+    }
+
+    async fn new_in(session_id: &str, dir: PathBuf) -> Option<Self> {
+        Self::try_new_in(session_id, dir).await.ok()
     }
 
     pub fn path(&self) -> &Path {
@@ -290,6 +327,38 @@ impl SessionLogger {
         self.dropped_events.load(Ordering::SeqCst)
     }
 
+    /// Whether any session-log open, write, serialize, or flush failure occurred.
+    pub fn log_write_failed(&self) -> bool {
+        self.log_write_failed.load(Ordering::Acquire) || self.write_failures() > 0
+    }
+
+    /// Alias matching lifecycle/arena persistence health vocabulary.
+    pub fn is_persistence_degraded(&self) -> bool {
+        self.log_write_failed()
+    }
+
+    /// Most recent persistence error message observed on this session logger, if any.
+    pub fn last_write_error(&self) -> Option<String> {
+        self.last_write_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn latch_failure(
+        dropped_events: &Arc<AtomicUsize>,
+        log_write_failed: &Arc<AtomicBool>,
+        last_write_error: &Arc<Mutex<Option<String>>>,
+        recent: &Arc<Mutex<VecDeque<SessionLogEvent>>>,
+        message: String,
+    ) -> usize {
+        log_write_failed.store(true, Ordering::Release);
+        *last_write_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(message.clone());
+        let total = dropped_events.fetch_add(1, Ordering::SeqCst) + 1;
+        mark_recent_session_end_failed(recent, total, Some(&message));
+        total
+    }
+
     pub fn recent_events(&self, limit: usize) -> Vec<SessionLogEvent> {
         self.recent
             .lock()
@@ -301,10 +370,39 @@ impl SessionLogger {
             .unwrap_or_default()
     }
 
-    /// Read recent events from a session log file.
+    /// Read recent events from a session log file, returning `Ok(Vec::new())` ONLY
+    /// when `path` is genuinely absent (`ErrorKind::NotFound`), and propagating
+    /// permission, symlink, non-regular-file, and I/O errors as `Err`.
     pub async fn read_recent(path: &Path, limit: usize) -> Result<Vec<SessionLogEvent>> {
-        if !tokio::fs::try_exists(path).await.unwrap_or(false) {
-            return Ok(Vec::new());
+        Self::read_recent_inner(path, limit, false).await
+    }
+
+    /// Strict variant of [`Self::read_recent`] that also fails closed if any JSONL
+    /// line fails to deserialize.
+    pub async fn read_recent_strict(path: &Path, limit: usize) -> Result<Vec<SessionLogEvent>> {
+        Self::read_recent_inner(path, limit, true).await
+    }
+
+    async fn read_recent_inner(
+        path: &Path,
+        limit: usize,
+        strict_lines: bool,
+    ) -> Result<Vec<SessionLogEvent>> {
+        match tokio::fs::symlink_metadata(path).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "Failed to stat session log {}: {e}",
+                    path.display()
+                ))
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(anyhow::anyhow!(
+                    "Refusing symlink or non-regular session log {}",
+                    path.display()
+                ))
+            }
+            Ok(_) => {}
         }
 
         let content = crate::tools::file::read_to_string_capped_async(
@@ -325,117 +423,280 @@ impl SessionLogger {
         for line in lines {
             match serde_json::from_str::<SessionLogEvent>(line) {
                 Ok(event) => events.push(event),
-                Err(e) => warn!("Skipping malformed session log line in {:?}: {}", path, e),
+                Err(e) => {
+                    error!("Malformed session log line in {:?}: {}", path, e);
+                    if strict_lines {
+                        return Err(anyhow::anyhow!(
+                            "Malformed session log line in {}: {e}",
+                            path.display()
+                        ));
+                    }
+                }
             }
         }
 
         Ok(events)
     }
 
-    pub fn log(&self, mut event: SessionLogEvent) {
+    /// Fallible event enqueue that returns `Err` whenever session-log persistence
+    /// has already degraded or the background writer channel is closed.
+    pub fn try_log(&self, mut event: SessionLogEvent) -> Result<()> {
         event.session_id = self.session_id.clone();
-        // Every SessionLogEvent flows through here before it's kept in the
-        // in-memory `recent` ring buffer (printed verbatim by
-        // print_session_debug_log) and before it's persisted to the on-disk
-        // JSONL file -- redact once, here, rather than relying on every
-        // call site that builds a SessionLogEvent to remember to do it. A
-        // tool `result` (e.g. reading a .env file, or a subprocess echoing
-        // an Authorization header) would otherwise be persisted raw.
         redact_session_log_event(&mut event);
         let prior_failures = self.write_failures();
-        apply_dropped_events_to_session_end(&mut event, prior_failures);
+        let prior_err = self.last_write_error();
+        if prior_failures > 0 || self.log_write_failed.load(Ordering::Acquire) {
+            apply_dropped_events_to_session_end(
+                &mut event,
+                prior_failures.max(1),
+                prior_err.as_deref(),
+            );
+        }
         if let Ok(mut recent) = self.recent.lock() {
             if recent.len() == RECENT_EVENT_LIMIT {
                 recent.pop_front();
             }
             recent.push_back(event.clone());
         }
-        if self.tx.send(event).is_err() {
-            let total_dropped = self.dropped_events.fetch_add(1, Ordering::SeqCst) + 1;
-            mark_recent_session_end_failed(&self.recent, total_dropped);
+        if self.tx.send(SessionWriterCommand::Event(event)).is_err() {
+            let msg = self
+                .last_write_error()
+                .unwrap_or_else(|| "session log writer channel closed".to_string());
+            Self::latch_failure(
+                &self.dropped_events,
+                &self.log_write_failed,
+                &self.last_write_error,
+                &self.recent,
+                msg.clone(),
+            );
+            error!(
+                path = %self.path.display(),
+                error = %msg,
+                "Session log event dropped because writer is unavailable"
+            );
+            return Err(anyhow::anyhow!(
+                "session log persistence failed ({}): {msg}",
+                self.path.display()
+            ));
+        }
+        if self.log_write_failed() {
+            let msg = self
+                .last_write_error()
+                .unwrap_or_else(|| "earlier session log write failed".to_string());
+            return Err(anyhow::anyhow!(
+                "session log persistence degraded ({}): {msg}",
+                self.path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn log(&self, event: SessionLogEvent) {
+        let _ = self.try_log(event);
+    }
+
+    /// Flush all queued session-log events to disk and return `Err` if any prior
+    /// or current open, write, serialize, or flush error occurred.
+    pub async fn flush(&self) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self.tx.send(SessionWriterCommand::Flush(reply_tx)).is_err() {
+            let msg = self
+                .last_write_error()
+                .unwrap_or_else(|| "session log writer exited after failure".to_string());
+            return Err(anyhow::anyhow!(
+                "session log persistence failed ({}): {msg}",
+                self.path.display()
+            ));
+        }
+        match reply_rx.await {
+            Ok(res) => res,
+            Err(_) => {
+                let msg = self
+                    .last_write_error()
+                    .unwrap_or_else(|| "session log writer dropped flush request".to_string());
+                Err(anyhow::anyhow!(
+                    "session log flush failed ({}): {msg}",
+                    self.path.display()
+                ))
+            }
         }
     }
 
     async fn writer_loop(
-        mut rx: mpsc::UnboundedReceiver<SessionLogEvent>,
+        mut rx: mpsc::UnboundedReceiver<SessionWriterCommand>,
         path: PathBuf,
         recent: Arc<Mutex<VecDeque<SessionLogEvent>>>,
         dropped_events: Arc<AtomicUsize>,
+        log_write_failed: Arc<AtomicBool>,
+        last_write_error: Arc<Mutex<Option<String>>>,
     ) {
         use tokio::io::AsyncWriteExt;
 
         let mut open_options = tokio::fs::OpenOptions::new();
         open_options.create(true).append(true);
         #[cfg(unix)]
-        open_options.mode(0o600);
+        {
+            open_options.mode(0o600);
+            open_options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
 
         let mut file = match open_options.open(&path).await {
             Ok(file) => file,
             Err(e) => {
-                warn!("Failed to open session log {:?}: {}", path, e);
+                let err_msg = format!("open failed: {e}");
+                error!("Failed to open session log {:?}: {}", path, e);
                 rx.close();
+                log_write_failed.store(true, Ordering::Release);
+                *last_write_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(err_msg.clone());
                 let mut total_dropped = dropped_events.fetch_add(1, Ordering::SeqCst) + 1;
-                while rx.recv().await.is_some() {
-                    total_dropped = dropped_events.fetch_add(1, Ordering::SeqCst) + 1;
+                while let Some(cmd) = rx.recv().await {
+                    match cmd {
+                        SessionWriterCommand::Event(_) => {
+                            total_dropped = dropped_events.fetch_add(1, Ordering::SeqCst) + 1;
+                        }
+                        SessionWriterCommand::Flush(reply) => {
+                            let _ = reply.send(Err(anyhow::anyhow!(
+                                "session log open failed ({}): {err_msg}",
+                                path.display()
+                            )));
+                        }
+                    }
                 }
-                mark_recent_session_end_failed(&recent, total_dropped);
+                mark_recent_session_end_failed(&recent, total_dropped, Some(&err_msg));
                 return;
             }
         };
 
-        while let Some(mut event) = rx.recv().await {
-            if event.event_type == SessionEventType::SessionEnd {
-                if let Err(e) = file.flush().await {
-                    warn!(
-                        "Failed to flush session log {:?} before SessionEnd: {}",
-                        path, e
-                    );
-                    dropped_events.fetch_add(1, Ordering::SeqCst);
-                }
-                let dropped = dropped_events.load(Ordering::SeqCst);
-                if dropped > 0 {
-                    apply_dropped_events_to_session_end(&mut event, dropped);
-                    mark_recent_session_end_failed(&recent, dropped);
-                }
-            }
-            let is_session_end = event.event_type == SessionEventType::SessionEnd;
-            match serde_json::to_vec(&event) {
-                Ok(mut line) => {
-                    line.push(b'\n');
-                    if let Err(e) = file.write_all(&line).await {
-                        warn!("Failed to write session log event to {:?}: {}", path, e);
-                        let total = dropped_events.fetch_add(1, Ordering::SeqCst) + 1;
-                        mark_recent_session_end_failed(&recent, total);
-                    } else if is_session_end {
-                        if let Err(e) = file.flush().await {
-                            warn!(
-                                "Failed to flush session log {:?} after SessionEnd: {}",
-                                path, e
-                            );
-                            let total = dropped_events.fetch_add(1, Ordering::SeqCst) + 1;
-                            mark_recent_session_end_failed(&recent, total);
-                        }
+        while let Some(cmd) = rx.recv().await {
+            match cmd {
+                SessionWriterCommand::Flush(reply) => {
+                    if let Err(e) = file.flush().await {
+                        let msg = format!("flush failed: {e}");
+                        error!("Failed to flush session log {:?}: {}", path, e);
+                        Self::latch_failure(
+                            &dropped_events,
+                            &log_write_failed,
+                            &last_write_error,
+                            &recent,
+                            msg.clone(),
+                        );
+                        let _ = reply.send(Err(anyhow::anyhow!(
+                            "session log flush failed ({}): {msg}",
+                            path.display()
+                        )));
+                    } else if log_write_failed.load(Ordering::Acquire)
+                        || dropped_events.load(Ordering::SeqCst) > 0
+                    {
+                        let msg = last_write_error
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone()
+                            .unwrap_or_else(|| "session log dropped events".to_string());
+                        let _ = reply.send(Err(anyhow::anyhow!(
+                            "session log persistence degraded ({}): {msg}",
+                            path.display()
+                        )));
+                    } else {
+                        let _ = reply.send(Ok(()));
                     }
                 }
-                Err(e) => {
-                    warn!("Failed to serialize session log event: {}", e);
-                    let total = dropped_events.fetch_add(1, Ordering::SeqCst) + 1;
-                    mark_recent_session_end_failed(&recent, total);
+                SessionWriterCommand::Event(mut event) => {
+                    if event.event_type == SessionEventType::SessionEnd {
+                        if let Err(e) = file.flush().await {
+                            let msg = format!("flush before SessionEnd failed: {e}");
+                            error!(
+                                "Failed to flush session log {:?} before SessionEnd: {}",
+                                path, e
+                            );
+                            Self::latch_failure(
+                                &dropped_events,
+                                &log_write_failed,
+                                &last_write_error,
+                                &recent,
+                                msg,
+                            );
+                        }
+                        let dropped = dropped_events.load(Ordering::SeqCst);
+                        let degraded = log_write_failed.load(Ordering::Acquire) || dropped > 0;
+                        if degraded {
+                            let err_note = last_write_error
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone();
+                            apply_dropped_events_to_session_end(
+                                &mut event,
+                                dropped.max(1),
+                                err_note.as_deref(),
+                            );
+                            mark_recent_session_end_failed(
+                                &recent,
+                                dropped.max(1),
+                                err_note.as_deref(),
+                            );
+                        }
+                    }
+                    match serde_json::to_vec(&event) {
+                        Ok(mut line) => {
+                            line.push(b'\n');
+                            if let Err(e) = file.write_all(&line).await {
+                                let msg = format!("write failed: {e}");
+                                error!("Failed to write session log event to {:?}: {}", path, e);
+                                Self::latch_failure(
+                                    &dropped_events,
+                                    &log_write_failed,
+                                    &last_write_error,
+                                    &recent,
+                                    msg,
+                                );
+                            } else if let Err(e) = file.flush().await {
+                                let msg = format!("flush failed: {e}");
+                                error!("Failed to flush session log {:?}: {}", path, e);
+                                Self::latch_failure(
+                                    &dropped_events,
+                                    &log_write_failed,
+                                    &last_write_error,
+                                    &recent,
+                                    msg,
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("serialize failed: {e}");
+                            error!("Failed to serialize session log event: {}", e);
+                            Self::latch_failure(
+                                &dropped_events,
+                                &log_write_failed,
+                                &last_write_error,
+                                &recent,
+                                msg,
+                            );
+                        }
+                    }
                 }
             }
         }
 
         if let Err(e) = file.flush().await {
-            warn!("Failed to flush session log {:?} on shutdown: {}", path, e);
-            let total = dropped_events.fetch_add(1, Ordering::SeqCst) + 1;
-            mark_recent_session_end_failed(&recent, total);
+            let msg = format!("shutdown flush failed: {e}");
+            error!("Failed to flush session log {:?} on shutdown: {}", path, e);
+            Self::latch_failure(
+                &dropped_events,
+                &log_write_failed,
+                &last_write_error,
+                &recent,
+                msg,
+            );
         }
 
         debug!("Session log writer exited for {:?}", path);
     }
 }
 
-fn apply_dropped_events_to_session_end(event: &mut SessionLogEvent, dropped: usize) {
+fn apply_dropped_events_to_session_end(
+    event: &mut SessionLogEvent,
+    dropped: usize,
+    last_error: Option<&str>,
+) {
     if event.event_type != SessionEventType::SessionEnd || dropped == 0 {
         return;
     }
@@ -443,30 +704,49 @@ fn apply_dropped_events_to_session_end(event: &mut SessionLogEvent, dropped: usi
     match event.details.as_mut() {
         Some(serde_json::Value::Object(map)) => {
             map.insert("dropped_log_events".to_string(), json!(dropped));
+            map.insert("log_write_failed".to_string(), json!(true));
+            map.insert("persistence_degraded".to_string(), json!(true));
+            if let Some(err) = last_error {
+                map.insert("last_write_error".to_string(), json!(err));
+            }
         }
         Some(existing) => {
             let prev = existing.take();
-            event.details = Some(json!({
-                "previous_details": prev,
-                "dropped_log_events": dropped,
-            }));
+            let mut obj = serde_json::Map::new();
+            obj.insert("previous_details".to_string(), prev);
+            obj.insert("dropped_log_events".to_string(), json!(dropped));
+            obj.insert("log_write_failed".to_string(), json!(true));
+            obj.insert("persistence_degraded".to_string(), json!(true));
+            if let Some(err) = last_error {
+                obj.insert("last_write_error".to_string(), json!(err));
+            }
+            event.details = Some(serde_json::Value::Object(obj));
         }
         None => {
-            event.details = Some(json!({
-                "dropped_log_events": dropped,
-            }));
+            let mut obj = serde_json::Map::new();
+            obj.insert("dropped_log_events".to_string(), json!(dropped));
+            obj.insert("log_write_failed".to_string(), json!(true));
+            obj.insert("persistence_degraded".to_string(), json!(true));
+            if let Some(err) = last_error {
+                obj.insert("last_write_error".to_string(), json!(err));
+            }
+            event.details = Some(serde_json::Value::Object(obj));
         }
     }
 }
 
-fn mark_recent_session_end_failed(recent: &Arc<Mutex<VecDeque<SessionLogEvent>>>, dropped: usize) {
+fn mark_recent_session_end_failed(
+    recent: &Arc<Mutex<VecDeque<SessionLogEvent>>>,
+    dropped: usize,
+    last_error: Option<&str>,
+) {
     if dropped == 0 {
         return;
     }
     if let Ok(mut guard) = recent.lock() {
         for ev in guard.iter_mut().rev() {
             if ev.event_type == SessionEventType::SessionEnd {
-                apply_dropped_events_to_session_end(ev, dropped);
+                apply_dropped_events_to_session_end(ev, dropped, last_error);
             }
         }
     }
@@ -558,7 +838,47 @@ fn outcome_label(outcome: Outcome) -> &'static str {
     }
 }
 
+pub(super) enum TaskOutcomeLogDetail<'a> {
+    Typed(super::learning::OutcomeDetail<'a>),
+    Raw(Option<&'a str>),
+}
+
+impl<'a> From<super::learning::OutcomeDetail<'a>> for TaskOutcomeLogDetail<'a> {
+    fn from(detail: super::learning::OutcomeDetail<'a>) -> Self {
+        Self::Typed(detail)
+    }
+}
+
+impl<'a> From<Option<&'a str>> for TaskOutcomeLogDetail<'a> {
+    fn from(raw: Option<&'a str>) -> Self {
+        Self::Raw(raw)
+    }
+}
+
+fn pending_outcome_detail_map() -> &'static std::sync::Mutex<std::collections::HashMap<usize, bool>>
+{
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, bool>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 impl Agent {
+    pub(super) fn record_typed_task_outcome(
+        &mut self,
+        task_prompt: &str,
+        outcome: Outcome,
+        detail: super::learning::OutcomeDetail<'_>,
+    ) {
+        let key = std::sync::Arc::as_ptr(&self.esc_paused) as usize;
+        let is_status = matches!(detail, super::learning::OutcomeDetail::Status(_));
+        if let Ok(mut map) = pending_outcome_detail_map().lock() {
+            map.insert(key, is_status);
+        }
+        self.record_task_outcome(task_prompt, outcome, detail);
+        if let Ok(mut map) = pending_outcome_detail_map().lock() {
+            map.remove(&key);
+        }
+    }
     pub(super) fn log_session_start_event(&self) {
         let Some(logger) = &self.session_logger else {
             return;
@@ -689,15 +1009,48 @@ impl Agent {
         });
     }
 
-    pub(super) fn log_task_outcome_event(
+    pub(super) fn log_task_outcome_event<'a>(
         &self,
         task_prompt: &str,
         outcome: Outcome,
-        error: Option<&str>,
+        detail: impl Into<TaskOutcomeLogDetail<'a>>,
     ) {
+        let key = std::sync::Arc::as_ptr(&self.esc_paused) as usize;
+        let latched_is_status = pending_outcome_detail_map()
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&key));
         let Some(logger) = &self.session_logger else {
             return;
         };
+
+        let (result_text, is_status_detail) = match detail.into() {
+            TaskOutcomeLogDetail::Typed(typed) => (
+                Some(typed.text().to_owned()),
+                matches!(typed, super::learning::OutcomeDetail::Status(_)),
+            ),
+            TaskOutcomeLogDetail::Raw(raw) => {
+                let status = latched_is_status.unwrap_or_else(|| {
+                    self.last_run_failure_mode
+                        .as_ref()
+                        .is_none_or(|fm| fm.kind.is_nonfailure())
+                        && raw.is_none_or(|s| {
+                            s.contains("[NO_CHANGES]")
+                                || s.contains("[REAL_EDIT]")
+                                || s.starts_with("Task interrupted")
+                                || s.starts_with("Task cancelled")
+                                || s.starts_with("Task terminated")
+                        })
+                });
+                (raw.map(ToOwned::to_owned), status)
+            }
+        };
+        let task_succeeded = matches!(outcome, Outcome::Success)
+            || self.is_clean_completed_task_outcome(
+                outcome,
+                result_text.as_deref(),
+                is_status_detail,
+            );
 
         let checkpoint = self.current_checkpoint.as_ref();
         logger.log(SessionLogEvent {
@@ -708,8 +1061,8 @@ impl Agent {
             tool_name: None,
             input: Some(task_prompt.to_string()),
             arguments: None,
-            result: error.map(ToOwned::to_owned),
-            success: Some(outcome.is_positive()),
+            result: result_text,
+            success: Some(task_succeeded),
             duration_ms: None,
             details: Some(json!({
                 "outcome": outcome_label(outcome),
@@ -1013,12 +1366,30 @@ impl Agent {
 
         println!("  Session: {}", logger.session_id().dimmed());
         println!("  File: {}", logger.path().display().to_string().dimmed());
+        if logger.is_persistence_degraded() {
+            let detail = logger
+                .last_write_error()
+                .unwrap_or_else(|| "write/flush failure".to_string());
+            println!(
+                "  {} session log persistence degraded ({} failed write(s): {detail}) — on-disk log is incomplete",
+                "WARNING:".bright_red().bold(),
+                logger.write_failures()
+            );
+        }
         let events = {
             let recent = logger.recent_events(10);
             if recent.is_empty() {
-                SessionLogger::read_recent(logger.path(), 10)
-                    .await
-                    .unwrap_or_default()
+                match SessionLogger::read_recent(logger.path(), 10).await {
+                    Ok(disk_events) => disk_events,
+                    Err(err) => {
+                        println!(
+                            "  {} failed to read session log file {}: {err}",
+                            "WARNING:".bright_red().bold(),
+                            logger.path().display()
+                        );
+                        Vec::new()
+                    }
+                }
             } else {
                 recent
             }
@@ -1116,6 +1487,9 @@ pub(super) async fn new_test_session_logger(
 
 impl Drop for Agent {
     fn drop(&mut self) {
+        let agent_key = std::sync::Arc::as_ptr(&self.esc_paused) as usize;
+        super::context_management::clear_l1_tree_census(agent_key);
+        super::session_usage::clear_agent_task_estimated_fallback(agent_key);
         self.lifecycle_stop_agent();
         if let Some(logger) = &self.audit_logger {
             logger.log_session_end();
@@ -1152,3 +1526,252 @@ impl Drop for Agent {
 #[cfg(test)]
 #[path = "../../tests/unit/agent/session_log/session_log_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod task_end_outcome_tests {
+    use super::*;
+    use crate::agent::learning::OutcomeDetail;
+
+    #[tokio::test]
+    async fn task_end_logs_success_false_for_partial_failure_and_true_for_partial_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        let mut agent = Agent::new(cfg).await.unwrap();
+        agent.session_logger =
+            new_test_session_logger("task-end-test", tmp.path().to_path_buf()).await;
+
+        agent.record_typed_task_outcome(
+            "fix bug",
+            Outcome::Partial,
+            OutcomeDetail::Failure("Wall-clock timeout: 600s >= 600s"),
+        );
+        agent.record_typed_task_outcome(
+            "inspect repo",
+            Outcome::Partial,
+            OutcomeDetail::Status("no file changes [NO_CHANGES]"),
+        );
+        agent.log_task_outcome_event(
+            "budget stop",
+            Outcome::Partial,
+            OutcomeDetail::Failure("Token budget exhausted: 1000 >= 1000 tokens"),
+        );
+        agent.record_typed_task_outcome(
+            "cancel",
+            Outcome::Abandoned,
+            OutcomeDetail::Status("Task interrupted by user"),
+        );
+
+        let events = agent.session_logger.as_ref().unwrap().recent_events(10);
+        let wall_ev = events
+            .iter()
+            .find(|e| {
+                e.result
+                    .as_deref()
+                    .is_some_and(|r| r.contains("Wall-clock"))
+            })
+            .expect("wall partial event");
+        assert_eq!(wall_ev.success, Some(false));
+        assert_eq!(wall_ev.details.as_ref().unwrap()["outcome"], "partial");
+
+        let tok_ev = events
+            .iter()
+            .find(|e| {
+                e.result
+                    .as_deref()
+                    .is_some_and(|r| r.contains("Token budget"))
+            })
+            .expect("token partial event");
+        assert_eq!(tok_ev.success, Some(false));
+
+        let status_ev = events
+            .iter()
+            .find(|e| {
+                e.result
+                    .as_deref()
+                    .is_some_and(|r| r.contains("NO_CHANGES"))
+            })
+            .expect("clean partial status event");
+        assert_eq!(status_ev.success, Some(true));
+
+        let cancel_ev = events
+            .iter()
+            .find(|e| {
+                e.result
+                    .as_deref()
+                    .is_some_and(|r| r.contains("interrupted"))
+            })
+            .expect("cancelled event");
+        assert_eq!(cancel_ev.success, Some(false));
+
+        // Caveated Partial + Status completions (e.g. verification not performed or unverified
+        // citations) must log TaskEnd.success == Some(false) without feeding error_learner.
+        agent.last_run_failure_mode = Some(crate::agent::failure_mode::FailureMode {
+            kind: crate::agent::failure_mode::FailureKind::Success,
+            evidence: format!(
+                "edited src/lib.rs; {}",
+                crate::agent::failure_mode::VERIFICATION_NOT_PERFORMED_NOTE
+            ),
+            advice: String::new(),
+            restored_files: Vec::new(),
+        });
+        agent.record_typed_task_outcome(
+            "edit without verification",
+            Outcome::Partial,
+            OutcomeDetail::Status(
+                "[not clean] [REAL_EDIT] edits landed, but verification NOT PERFORMED",
+            ),
+        );
+        agent.last_run_failure_mode = None;
+        agent.record_typed_task_outcome(
+            "ungrounded review",
+            Outcome::Partial,
+            OutcomeDetail::Status(
+                "no file changes [NO_CHANGES] some citations could not be verified",
+            ),
+        );
+
+        let updated_events = agent.session_logger.as_ref().unwrap().recent_events(15);
+        let unverified_edit_ev = updated_events
+            .iter()
+            .find(|e| {
+                e.result
+                    .as_deref()
+                    .is_some_and(|r| r.contains("[not clean] [REAL_EDIT]"))
+            })
+            .expect("caveated real-edit event");
+        assert_eq!(
+            unverified_edit_ev.success,
+            Some(false),
+            "caveated Partial + Status edit must not log TaskEnd.success = true"
+        );
+
+        let ungrounded_nochange_ev = updated_events
+            .iter()
+            .find(|e| {
+                e.result
+                    .as_deref()
+                    .is_some_and(|r| r.contains("some citations could not be verified"))
+            })
+            .expect("caveated no-change event");
+        assert_eq!(
+            ungrounded_nochange_ev.success,
+            Some(false),
+            "caveated NoChange Partial + Status must not log TaskEnd.success = true"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_logger_propagates_flush_try_log_and_read_recent_persistence_failures() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Clean logger flushes durably with `log_write_failed() == false`.
+        let clean = SessionLogger::try_new_in("clean-flush", dir.path().to_path_buf())
+            .await
+            .unwrap();
+        clean
+            .try_log(SessionLogEvent {
+                timestamp: Utc::now(),
+                session_id: String::new(),
+                event_type: SessionEventType::SessionStart,
+                task_id: None,
+                tool_name: None,
+                input: None,
+                arguments: None,
+                result: None,
+                success: Some(true),
+                duration_ms: None,
+                details: None,
+            })
+            .unwrap();
+        clean.flush().await.unwrap();
+        assert!(!clean.log_write_failed());
+        assert!(!clean.is_persistence_degraded());
+        assert_eq!(clean.last_write_error(), None);
+        assert_eq!(
+            SessionLogger::read_recent_strict(clean.path(), 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 2. Directory creation failure propagates `Err` from `try_new_in`.
+        let file_blocker = dir.path().join("not_a_dir");
+        std::fs::write(&file_blocker, b"file").unwrap();
+        assert!(
+            SessionLogger::try_new_in("blocked-dir", file_blocker.join("logs"))
+                .await
+                .is_err(),
+            "try_new_in must propagate create_dir_all failure"
+        );
+
+        // 3. Unwritable target JSONL (occupied by a directory) latches `log_write_failed` +
+        //    `is_persistence_degraded` + `last_write_error`, and `flush()` + `try_log()` return `Err`!
+        let bad_jsonl = dir.path().join("unwritable.jsonl");
+        std::fs::create_dir(&bad_jsonl).unwrap();
+        let degraded = SessionLogger::try_new_in("unwritable", dir.path().to_path_buf())
+            .await
+            .unwrap();
+        assert!(
+            degraded.flush().await.is_err(),
+            "flush() on failed session log open must return Err"
+        );
+        assert!(degraded.log_write_failed());
+        assert!(degraded.is_persistence_degraded());
+        assert!(degraded.last_write_error().is_some());
+        assert!(
+            degraded
+                .try_log(SessionLogEvent {
+                    timestamp: Utc::now(),
+                    session_id: String::new(),
+                    event_type: SessionEventType::SessionEnd,
+                    task_id: None,
+                    tool_name: None,
+                    input: None,
+                    arguments: None,
+                    result: None,
+                    success: Some(true),
+                    duration_ms: None,
+                    details: None,
+                })
+                .is_err(),
+            "try_log() must propagate degraded persistence error"
+        );
+        let end_ev = degraded
+            .recent_events(10)
+            .into_iter()
+            .find(|e| e.event_type == SessionEventType::SessionEnd)
+            .unwrap();
+        assert_eq!(end_ev.success, Some(false));
+        assert_eq!(
+            end_ev.details.as_ref().unwrap()["log_write_failed"],
+            json!(true)
+        );
+        assert_eq!(
+            end_ev.details.as_ref().unwrap()["persistence_degraded"],
+            json!(true)
+        );
+
+        // 4. `read_recent` returns `Ok(vec![])` ONLY on genuine `NotFound`, and propagates `Err`
+        //    on non-regular files / symlinks (instead of `try_exists().unwrap_or(false)` hiding errors).
+        assert!(
+            SessionLogger::read_recent(&dir.path().join("missing.jsonl"), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            SessionLogger::read_recent(&bad_jsonl, 10).await.is_err(),
+            "read_recent on a directory must fail instead of returning Ok([])"
+        );
+        #[cfg(unix)]
+        {
+            let sym_log = dir.path().join("sym.jsonl");
+            std::os::unix::fs::symlink(clean.path(), &sym_log).unwrap();
+            assert!(
+                SessionLogger::read_recent(&sym_log, 10).await.is_err(),
+                "read_recent must refuse symlinked session log files"
+            );
+        }
+    }
+}

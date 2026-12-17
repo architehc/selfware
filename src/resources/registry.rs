@@ -18,7 +18,8 @@
 use super::context::{current_owner, session_id};
 use super::{Resource, ResourceHandle, ResourceKind, ResourceState, TaskId};
 use crate::lifecycle::{
-    Effect, EventLog, InvalidTransition, Machine, ResourceEvent, ResourceMachine, Tracked,
+    ApplyError, Effect, EventLog, InvalidTransition, Machine, ResourceEvent, ResourceMachine,
+    Tracked,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -117,13 +118,71 @@ impl NewResource {
     }
 }
 
+/// Maximum on-disk `resources.json` size accepted before treating as corrupt (16 MiB).
+const MAX_REGISTRY_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Typed error surfaced on fallible [`ResourceRegistry`] read paths when the
+/// backing `resources.json` file is corrupt, truncated, oversized, unreadable,
+/// or a symlink/non-regular file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("corrupt or unreadable resource registry {}: {reason}", path.display())]
+pub struct RegistryCorruptionError {
+    /// Backing registry path that failed inspection or parsing.
+    pub path: PathBuf,
+    /// Human-readable corruption or I/O failure details.
+    pub reason: String,
+}
+
+/// Honest health status of a [`ResourceRegistry`]'s backing store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RegistryHealthStatus {
+    /// In-memory registry (`SELFWARE_RESOURCES_FILE=off`).
+    InMemory,
+    /// Backing `resources.json` does not exist on disk (`ErrorKind::NotFound`).
+    Missing { path: PathBuf },
+    /// Backing `resources.json` is readable and valid JSON.
+    Healthy { path: PathBuf },
+    /// Backing `resources.json` is corrupt or unsafe to read/overwrite.
+    Corrupted(RegistryCorruptionError),
+}
+
+/// Result of inspecting and loading an on-disk `resources.json` registry file.
+#[derive(Debug, Clone)]
+pub enum RegistryLoadState {
+    /// Regular, single-link, valid JSON registry file.
+    Clean(RegistryFile),
+    /// Registry file does not exist yet (`ErrorKind::NotFound`); safe to initialize fresh.
+    Missing,
+    /// Corrupt JSON, truncated/oversized file, permission error, or symlink/non-regular file.
+    Corrupted(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DiskStamp {
+    Missing,
+    Present {
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+        #[cfg(unix)]
+        dev: u64,
+        #[cfg(unix)]
+        ino: u64,
+    },
+    Unreadable(String),
+}
+
 #[derive(Default)]
 struct Inner {
     loaded: bool,
     file: RegistryFile,
+    /// Latched reason when the on-disk registry file is corrupt or unsafe to overwrite.
+    corrupted_error: Option<String>,
     /// Resource ids this process created or changed.
     touched: HashSet<String>,
     session_recorded: bool,
+    /// Last observed disk metadata stamp for `path`.
+    last_disk_stamp: Option<DiskStamp>,
 }
 
 /// The resource registry (see the module docs).
@@ -132,6 +191,8 @@ pub struct ResourceRegistry {
     session: SessionRecord,
     events: EventLog,
     inner: Mutex<Inner>,
+    #[cfg(test)]
+    after_prepersist_hook: Option<fn(&Path)>,
 }
 
 impl ResourceRegistry {
@@ -162,6 +223,8 @@ impl ResourceRegistry {
             session,
             events: EventLog::disabled(),
             inner: Mutex::new(Inner::default()),
+            #[cfg(test)]
+            after_prepersist_hook: None,
         }
     }
 
@@ -199,13 +262,62 @@ impl ResourceRegistry {
         &self.session
     }
 
+    /// Return the latched corruption error if the backing on-disk `resources.json`
+    /// could not be safely read or parsed (e.g. invalid JSON, permission error,
+    /// oversized file, or symlink/non-regular file). `None` when clean, missing
+    /// (`ErrorKind::NotFound`), or in-memory.
+    pub fn corruption_error(&self) -> Option<String> {
+        self.lock().corrupted_error.clone()
+    }
+
+    /// Return the typed [`RegistryCorruptionError`] if the backing `resources.json`
+    /// is corrupt or unsafe to read/overwrite.
+    pub fn typed_corruption_error(&self) -> Option<RegistryCorruptionError> {
+        let inner = self.lock();
+        match (&self.path, &inner.corrupted_error) {
+            (Some(path), Some(reason)) => Some(RegistryCorruptionError {
+                path: path.clone(),
+                reason: reason.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Re-inspect the backing `resources.json` on disk (when path-backed) and
+    /// report its structured [`RegistryHealthStatus`].
+    pub fn health_status(&self) -> RegistryHealthStatus {
+        let mut inner = self.lock();
+        let Some(path) = &self.path else {
+            return RegistryHealthStatus::InMemory;
+        };
+        refresh_from_disk(path, &mut inner, false);
+        if let Some(reason) = &inner.corrupted_error {
+            return RegistryHealthStatus::Corrupted(RegistryCorruptionError {
+                path: path.clone(),
+                reason: reason.clone(),
+            });
+        }
+        if matches!(inner.last_disk_stamp, Some(DiskStamp::Missing)) {
+            RegistryHealthStatus::Missing { path: path.clone() }
+        } else {
+            RegistryHealthStatus::Healthy { path: path.clone() }
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.loaded {
+        let Some(path) = &self.path else {
             inner.loaded = true;
-            if let Some(path) = &self.path {
-                inner.file = read_file(path);
-            }
+            return inner;
+        };
+        let stamp = stat_disk_stamp(path);
+        let first_load = !inner.loaded;
+        let needs_reload = first_load
+            || inner.corrupted_error.is_some()
+            || inner.last_disk_stamp.as_ref() != Some(&stamp);
+        if needs_reload {
+            inner.loaded = true;
+            refresh_from_disk(path, &mut inner, first_load);
         }
         inner
     }
@@ -268,11 +380,32 @@ impl ResourceRegistry {
                 }
                 return Err(err);
             }
+            if let Err(log_err) =
+                Tracked::<ResourceMachine>::new(&id, init_state, self.events.clone())
+                    .with_owner(&owner_for_event)
+                    .try_record_created(&created_msg)
+            {
+                inner.file.resources.retain(|r| r.id != id);
+                if let Some(sessions) = prev_sessions {
+                    inner.session_recorded = prev_session_recorded;
+                    inner.file.sessions = sessions;
+                }
+                let rb_res = self
+                    .persist(&mut inner)
+                    .or_else(|_| self.persist(&mut inner));
+                inner.touched.remove(&id);
+                return match rb_res {
+                    Ok(()) => Err(anyhow::anyhow!(
+                        "failed to append lifecycle event log: {log_err}"
+                    )),
+                    Err(rb_err) => Err(anyhow::anyhow!(
+                        "failed to append lifecycle event log ({log_err}); compensating rollback \
+                         persistence failed ({rb_err:#})"
+                    )),
+                };
+            }
         }
 
-        Tracked::<ResourceMachine>::new(&id, init_state, self.events.clone())
-            .with_owner(&owner_for_event)
-            .record_created(&created_msg);
         Ok(id)
     }
 
@@ -305,11 +438,30 @@ impl ResourceRegistry {
                 }
                 return Err(err);
             }
+            if let Err(log_err) =
+                Tracked::<ResourceMachine>::new(&id, init_state, self.events.clone())
+                    .with_owner(&owner_for_event)
+                    .try_record_created(&adopted_msg)
+            {
+                inner.file.resources = prev_resources;
+                let rb_res = self
+                    .persist(&mut inner)
+                    .or_else(|_| self.persist(&mut inner));
+                if !prev_touched {
+                    inner.touched.remove(&id);
+                }
+                return match rb_res {
+                    Ok(()) => Err(anyhow::anyhow!(
+                        "failed to append lifecycle event log: {log_err}"
+                    )),
+                    Err(rb_err) => Err(anyhow::anyhow!(
+                        "failed to append lifecycle event log ({log_err}); compensating rollback \
+                         persistence failed ({rb_err:#})"
+                    )),
+                };
+            }
         }
 
-        Tracked::<ResourceMachine>::new(&id, init_state, self.events.clone())
-            .with_owner(&owner_for_event)
-            .record_created(&adopted_msg);
         Ok(())
     }
 
@@ -387,14 +539,65 @@ impl ResourceRegistry {
             });
         }
 
+        #[cfg(test)]
+        if let (Some(hook), Some(path)) = (self.after_prepersist_hook, self.path.as_deref()) {
+            hook(path);
+        }
+
         let mut tracked = Tracked::<ResourceMachine>::new(id, prev_state, self.events.clone())
             .with_owner(&owner_for_event);
-        let effects = tracked
-            .apply(event, cause)
-            .map_err(|source| TransitionError::Invalid {
-                id: id.to_string(),
-                source,
-            })?;
+        let effects = match tracked.apply(event, cause) {
+            Ok(effects) => effects,
+            Err(ApplyError::Invalid(source)) => {
+                inner.file.resources[idx] = prev_resource;
+                // Keep `id` in `inner.touched` across the compensating persist so
+                // `merge_into_file` writes `prev_resource` back over the uncommitted
+                // on-disk `next_state`, then restore `prev_touched`.
+                let rb_res = self
+                    .persist(&mut inner)
+                    .or_else(|_| self.persist(&mut inner));
+                if !prev_touched {
+                    inner.touched.remove(id);
+                }
+                if let Err(rb_err) = rb_res {
+                    return Err(TransitionError::Persist {
+                        id: id.to_string(),
+                        message: format!(
+                            "lifecycle transition refused ({source}); compensating rollback \
+                             persistence failed ({rb_err:#}) — on-disk registry still reflects \
+                             uncommitted state '{next_state}'"
+                        ),
+                    });
+                }
+                return Err(TransitionError::Invalid {
+                    id: id.to_string(),
+                    source,
+                });
+            }
+            Err(ApplyError::Log(err)) => {
+                inner.file.resources[idx] = prev_resource;
+                let rb_res = self
+                    .persist(&mut inner)
+                    .or_else(|_| self.persist(&mut inner));
+                if !prev_touched {
+                    inner.touched.remove(id);
+                }
+                if let Err(rb_err) = rb_res {
+                    return Err(TransitionError::Persist {
+                        id: id.to_string(),
+                        message: format!(
+                            "failed to append lifecycle event log ({err}); compensating rollback \
+                             persistence failed ({rb_err:#}) — on-disk registry still reflects \
+                             uncommitted state '{next_state}'"
+                        ),
+                    });
+                }
+                return Err(TransitionError::Persist {
+                    id: id.to_string(),
+                    message: format!("failed to append lifecycle event log: {err}"),
+                });
+            }
+        };
         if effects.contains(&Effect::LeakAlarm) {
             tracing::warn!(
                 "resource LEAKED: {} {} (owner {}): {} — see `selfware resources`, clean up with `selfware resources reap`",
@@ -454,6 +657,40 @@ impl ResourceRegistry {
             .cloned()
     }
 
+    /// Fallible lookup by resource id that surfaces typed [`RegistryCorruptionError`]
+    /// instead of silently returning `Ok(None)` when `resources.json` is corrupt.
+    pub fn try_get(
+        &self,
+        id: &str,
+    ) -> std::result::Result<Option<Resource>, RegistryCorruptionError> {
+        let inner = self.lock();
+        if let (Some(path), Some(reason)) = (&self.path, &inner.corrupted_error) {
+            return Err(RegistryCorruptionError {
+                path: path.clone(),
+                reason: reason.clone(),
+            });
+        }
+        Ok(inner.file.resources.iter().find(|r| r.id == id).cloned())
+    }
+
+    /// Every recorded resource (including released entries), in creation order.
+    pub fn list(&self) -> Vec<Resource> {
+        self.lock().file.resources.clone()
+    }
+
+    /// Fallible listing of every recorded resource that surfaces typed
+    /// [`RegistryCorruptionError`] when `resources.json` is corrupt.
+    pub fn try_list(&self) -> std::result::Result<Vec<Resource>, RegistryCorruptionError> {
+        let inner = self.lock();
+        if let (Some(path), Some(reason)) = (&self.path, &inner.corrupted_error) {
+            return Err(RegistryCorruptionError {
+                path: path.clone(),
+                reason: reason.clone(),
+            });
+        }
+        Ok(inner.file.resources.clone())
+    }
+
     /// Every resource not yet released, in creation order.
     pub fn unreleased(&self) -> Vec<Resource> {
         self.lock()
@@ -465,6 +702,37 @@ impl ResourceRegistry {
             .collect()
     }
 
+    /// Fallible listing of unreleased resources that surfaces typed
+    /// [`RegistryCorruptionError`] when `resources.json` is corrupt.
+    pub fn try_unreleased(&self) -> std::result::Result<Vec<Resource>, RegistryCorruptionError> {
+        Ok(self
+            .try_list()?
+            .into_iter()
+            .filter(|r| !r.state.is_released())
+            .collect())
+    }
+
+    /// Every resource recorded for `task` (including released entries).
+    pub fn by_task(&self, task: &str) -> Vec<Resource> {
+        self.list()
+            .into_iter()
+            .filter(|r| r.owner_task == task)
+            .collect()
+    }
+
+    /// Fallible listing of resources recorded for `task`, surfacing typed
+    /// [`RegistryCorruptionError`] when `resources.json` is corrupt.
+    pub fn try_by_task(
+        &self,
+        task: &str,
+    ) -> std::result::Result<Vec<Resource>, RegistryCorruptionError> {
+        Ok(self
+            .try_list()?
+            .into_iter()
+            .filter(|r| r.owner_task == task)
+            .collect())
+    }
+
     /// Unreleased resources owned by `task`, in creation order.
     pub fn owned_by(&self, task: &str) -> Vec<Resource> {
         self.unreleased()
@@ -473,12 +741,42 @@ impl ResourceRegistry {
             .collect()
     }
 
+    /// Fallible listing of unreleased resources owned by `task`, surfacing typed
+    /// [`RegistryCorruptionError`] when `resources.json` is corrupt.
+    pub fn try_owned_by(
+        &self,
+        task: &str,
+    ) -> std::result::Result<Vec<Resource>, RegistryCorruptionError> {
+        Ok(self
+            .try_unreleased()?
+            .into_iter()
+            .filter(|r| r.owner_task == task)
+            .collect())
+    }
+
+    /// Re-read the file (other sessions' changes) and return a snapshot,
+    /// failing with [`RegistryCorruptionError`] when `resources.json` is corrupt.
+    pub fn try_snapshot(&self) -> std::result::Result<RegistryFile, RegistryCorruptionError> {
+        let mut inner = self.lock();
+        if let Some(path) = &self.path {
+            refresh_from_disk(path, &mut inner, false);
+            if let Some(reason) = &inner.corrupted_error {
+                return Err(RegistryCorruptionError {
+                    path: path.clone(),
+                    reason: reason.clone(),
+                });
+            }
+        }
+        Ok(inner.file.clone())
+    }
+
     /// Re-read the file (other sessions' changes) and return a snapshot.
+    /// If another process corrupted the on-disk file, latches `corrupted_error`
+    /// and preserves the existing in-memory entries rather than wiping them.
     pub fn snapshot(&self) -> RegistryFile {
         let mut inner = self.lock();
         if let Some(path) = &self.path {
-            let disk = read_file(path);
-            merge_into(&mut inner, disk);
+            refresh_from_disk(path, &mut inner, false);
         }
         inner.file.clone()
     }
@@ -498,6 +796,19 @@ impl ResourceRegistry {
     }
 
     fn persist_to(&self, path: &Path, inner: &mut Inner) -> Result<()> {
+        match load_registry_file(path) {
+            RegistryLoadState::Clean(_) | RegistryLoadState::Missing => {
+                inner.corrupted_error = None;
+            }
+            RegistryLoadState::Corrupted(reason) => {
+                inner.corrupted_error = Some(reason.clone());
+                inner.last_disk_stamp = Some(stat_disk_stamp(path));
+                anyhow::bail!(
+                    "refusing to overwrite corrupt resource registry {}: {reason}",
+                    path.display()
+                );
+            }
+        }
         let dir = path.parent().context("registry path has no parent")?;
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let lock_path = path.with_extension("json.lock");
@@ -508,7 +819,19 @@ impl ResourceRegistry {
             .open(&lock_path)
             .with_context(|| format!("open {}", lock_path.display()))?;
         lock.lock().context("lock resource registry")?;
-        let disk = read_file(path);
+        let disk = match load_registry_file(path) {
+            RegistryLoadState::Clean(file) => file,
+            RegistryLoadState::Missing => RegistryFile::default(),
+            RegistryLoadState::Corrupted(reason) => {
+                inner.corrupted_error = Some(reason.clone());
+                inner.last_disk_stamp = Some(stat_disk_stamp(path));
+                let _ = lock.unlock();
+                anyhow::bail!(
+                    "refusing to overwrite corrupt resource registry {}: {reason}",
+                    path.display()
+                );
+            }
+        };
         let mut merged = inner.file.clone();
         merge_into_file(&mut merged, &inner.touched, disk);
         prune(&mut merged, &self.session.id);
@@ -517,8 +840,112 @@ impl ResourceRegistry {
         crate::session::checkpoint::write_bytes_atomically(path, json.as_bytes(), 0o600)
             .with_context(|| format!("atomically write {}", path.display()))?;
         inner.file = merged;
+        inner.corrupted_error = None;
+        inner.last_disk_stamp = Some(stat_disk_stamp(path));
         let _ = lock.unlock();
         Ok(())
+    }
+}
+
+fn refresh_from_disk(path: &Path, inner: &mut Inner, first_load: bool) {
+    let stamp = stat_disk_stamp(path);
+    match load_registry_file(path) {
+        RegistryLoadState::Clean(disk) => {
+            inner.corrupted_error = None;
+            if first_load {
+                inner.file = disk;
+            } else {
+                merge_into(inner, disk);
+            }
+            inner.last_disk_stamp = Some(stat_disk_stamp(path));
+        }
+        RegistryLoadState::Missing => {
+            inner.corrupted_error = None;
+            if first_load {
+                inner.file = RegistryFile::default();
+            } else {
+                let active_touched: HashSet<String> = inner
+                    .file
+                    .resources
+                    .iter()
+                    .filter(|r| inner.touched.contains(&r.id) && !r.state.is_released())
+                    .map(|r| r.id.clone())
+                    .collect();
+                inner.touched = active_touched;
+                if inner.touched.is_empty() {
+                    inner.session_recorded = false;
+                    inner.file.sessions.clear();
+                }
+                merge_into(inner, RegistryFile::default());
+            }
+            inner.last_disk_stamp = Some(DiskStamp::Missing);
+        }
+        RegistryLoadState::Corrupted(reason) => {
+            if inner.corrupted_error.as_deref() != Some(reason.as_str()) {
+                tracing::warn!(
+                    "resource registry: corrupt or unreadable {} (writes refused to preserve file): {reason}",
+                    path.display()
+                );
+            }
+            if first_load {
+                inner.file = RegistryFile::default();
+            }
+            inner.corrupted_error = Some(reason);
+            inner.last_disk_stamp = Some(stamp);
+        }
+    }
+}
+
+fn stat_disk_stamp(path: &Path) -> DiskStamp {
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            for anc in path.ancestors().skip(1) {
+                if is_os_root_boundary(anc) {
+                    if !anc.as_os_str().is_empty()
+                        && std::fs::metadata(anc).is_ok_and(|m| !m.is_dir())
+                    {
+                        return DiskStamp::Unreadable(format!(
+                            "registry parent {} is not a directory",
+                            anc.display()
+                        ));
+                    }
+                    break;
+                }
+                match std::fs::symlink_metadata(anc) {
+                    Err(ae) if ae.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(ae) => {
+                        return DiskStamp::Unreadable(format!(
+                            "cannot inspect registry parent {}: {ae}",
+                            anc.display()
+                        ));
+                    }
+                    Ok(ameta) if ameta.file_type().is_symlink() || !ameta.is_dir() => {
+                        return DiskStamp::Unreadable(format!(
+                            "registry parent {} is a symlink or non-directory",
+                            anc.display()
+                        ));
+                    }
+                    Ok(_) => {}
+                }
+            }
+            DiskStamp::Missing
+        }
+        Err(err) => DiskStamp::Unreadable(err.to_string()),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return DiskStamp::Unreadable("non-regular or symlink registry path".into());
+            }
+            #[cfg(unix)]
+            use std::os::unix::fs::MetadataExt;
+            DiskStamp::Present {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                #[cfg(unix)]
+                dev: meta.dev(),
+                #[cfg(unix)]
+                ino: meta.ino(),
+            }
+        }
     }
 }
 
@@ -561,16 +988,101 @@ fn prune(file: &mut RegistryFile, current: &str) {
         .retain(|s| s.id == current || referenced.contains(s.id.as_str()));
 }
 
-fn read_file(path: &Path) -> RegistryFile {
-    match crate::tools::file::read_to_string_capped(path, 16 * 1024 * 1024) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-            tracing::warn!(
-                "resource registry: ignoring unreadable {}: {e}",
-                path.display()
-            );
-            RegistryFile::default()
-        }),
-        Err(_) => RegistryFile::default(),
+fn is_os_root_boundary(anc: &Path) -> bool {
+    if anc.as_os_str().is_empty() || anc == Path::new("/") {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if (anc == Path::new("/var")
+            && std::fs::read_link(anc).ok().as_deref() == Some(Path::new("private/var")))
+            || (anc == Path::new("/tmp")
+                && std::fs::read_link(anc).ok().as_deref() == Some(Path::new("private/tmp")))
+            || (anc == Path::new("/etc")
+                && std::fs::read_link(anc).ok().as_deref() == Some(Path::new("private/etc")))
+        {
+            return true;
+        }
+    }
+    let os_anchors = [
+        Some(std::env::temp_dir()),
+        dirs::data_local_dir(),
+        dirs::config_dir(),
+        dirs::home_dir(),
+    ];
+    os_anchors.into_iter().flatten().any(|root| anc == root)
+}
+
+fn load_registry_file(path: &Path) -> RegistryLoadState {
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            for anc in path.ancestors().skip(1) {
+                if is_os_root_boundary(anc) {
+                    if !anc.as_os_str().is_empty()
+                        && std::fs::metadata(anc).is_ok_and(|m| !m.is_dir())
+                    {
+                        return RegistryLoadState::Corrupted(format!(
+                            "registry parent {} is not a directory",
+                            anc.display()
+                        ));
+                    }
+                    break;
+                }
+                match std::fs::symlink_metadata(anc) {
+                    Err(ae) if ae.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(ae) => {
+                        return RegistryLoadState::Corrupted(format!(
+                            "cannot inspect registry parent {}: {ae}",
+                            anc.display()
+                        ));
+                    }
+                    Ok(ameta) => {
+                        if ameta.file_type().is_symlink() || !ameta.is_dir() {
+                            return RegistryLoadState::Corrupted(format!(
+                                "registry parent {} is a symlink or non-directory",
+                                anc.display()
+                            ));
+                        }
+                    }
+                }
+            }
+            RegistryLoadState::Missing
+        }
+        Err(err) => RegistryLoadState::Corrupted(format!("cannot stat {}: {err}", path.display())),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return RegistryLoadState::Corrupted(format!(
+                    "{} is a symlink (refusing non-regular registry file)",
+                    path.display()
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return RegistryLoadState::Corrupted(format!(
+                    "{} is not a regular file",
+                    path.display()
+                ));
+            }
+            if meta.len() > MAX_REGISTRY_FILE_BYTES {
+                return RegistryLoadState::Corrupted(format!(
+                    "{} exceeds {} byte registry cap ({} bytes)",
+                    path.display(),
+                    MAX_REGISTRY_FILE_BYTES,
+                    meta.len()
+                ));
+            }
+            match crate::tools::file::read_to_string_capped(path, MAX_REGISTRY_FILE_BYTES) {
+                Ok(text) => match serde_json::from_str::<RegistryFile>(&text) {
+                    Ok(file) => RegistryLoadState::Clean(file),
+                    Err(e) => RegistryLoadState::Corrupted(format!(
+                        "invalid JSON in {}: {e}",
+                        path.display()
+                    )),
+                },
+                Err(e) => {
+                    RegistryLoadState::Corrupted(format!("unreadable {}: {e:#}", path.display()))
+                }
+            }
+        }
     }
 }
 
@@ -589,3 +1101,68 @@ pub fn default_path() -> Option<PathBuf> {
 #[cfg(test)]
 #[path = "../../tests/unit/resources/registry_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod rollback_persist_tests {
+    use super::*;
+
+    fn sabotage_registry_path_after_prepersist(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::create_dir(path);
+    }
+
+    #[test]
+    fn transition_event_log_failure_rolls_back_disk_and_discloses_rollback_persist_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg_path = tmp.path().join("resources.json");
+        let bad_log_dir = tmp.path().join("event_log_is_dir");
+        std::fs::create_dir_all(&bad_log_dir).unwrap();
+
+        let seed = ResourceRegistry::at_path(&reg_path);
+        let id = seed
+            .register(NewResource::new(
+                ResourceKind::Port,
+                ResourceHandle::Port { port: 9191 },
+                "port",
+            ))
+            .unwrap();
+
+        // 1. Re-open a fresh registry (`prev_touched == false`) with a failing EventLog:
+        //    compensating rollback persistence must overwrite the pre-persisted `Draining`
+        //    state back to `Live` both in memory and on disk.
+        let reg_ok_rb =
+            ResourceRegistry::at_path(&reg_path).with_event_log(EventLog::at(&bad_log_dir));
+        let err1 = reg_ok_rb
+            .transition(&id, ResourceEvent::Drain, "drain", None)
+            .expect_err("event log failure must fail transition");
+        assert!(matches!(err1, TransitionError::Persist { .. }));
+        assert_eq!(reg_ok_rb.get(&id).unwrap().state, ResourceState::Live);
+        let reloaded = ResourceRegistry::at_path(&reg_path);
+        assert_eq!(
+            reloaded.get(&id).unwrap().state,
+            ResourceState::Live,
+            "compensating persist must restore on-disk state even when prev_touched was false"
+        );
+
+        // 2. When compensating rollback persistence ALSO fails after pre-persisting `Draining`,
+        //    TransitionError::Persist explicitly discloses the uncommitted on-disk state.
+        let mut reg_fail_rb =
+            ResourceRegistry::at_path(&reg_path).with_event_log(EventLog::at(&bad_log_dir));
+        reg_fail_rb.after_prepersist_hook = Some(sabotage_registry_path_after_prepersist);
+        let err2 = reg_fail_rb
+            .transition(&id, ResourceEvent::Drain, "drain", None)
+            .expect_err("failed rollback persist must return TransitionError::Persist");
+        match err2 {
+            TransitionError::Persist { id: rid, message } => {
+                assert_eq!(rid, id);
+                assert!(
+                    message.contains("compensating rollback persistence failed"),
+                    "{message}"
+                );
+                assert!(message.contains("uncommitted state"), "{message}");
+            }
+            other => panic!("expected TransitionError::Persist, got {other:?}"),
+        }
+        assert_eq!(reg_fail_rb.get(&id).unwrap().state, ResourceState::Live);
+    }
+}

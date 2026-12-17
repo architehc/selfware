@@ -117,7 +117,8 @@ pub use gpu_vulkan::{
 };
 pub use hardware_probe::{
     clamp_memory_to_cgroup, has_hardware_vulkan_icd_files, is_m5_metal_quirk_target,
-    parse_amd_kfd_node, probe_hardware, AcceleratorBackend, GpuDevice, GpuVendor, HardwareProfile,
+    parse_amd_kfd_node, probe_hardware, read_simulated_hardware_json_arg, AcceleratorBackend,
+    GpuDevice, GpuVendor, HardwareProfile,
 };
 pub use iq_lowbit::{
     dequantize_iq1_m_block, dequantize_iq1_s_block, dequantize_iq2_s_block,

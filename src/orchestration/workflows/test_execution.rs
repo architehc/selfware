@@ -226,14 +226,26 @@ async fn test_pause_step() {
 #[tokio::test]
 async fn test_sub_workflow_step() {
     let mut ctx = WorkflowContext::new("/tmp");
-    let executor = WorkflowExecutor::new_dry_run();
+    let mut executor = WorkflowExecutor::new_dry_run();
+    executor
+        .load_yaml(
+            r#"
+name: sub_wf
+description: Benign registered sub-workflow
+steps:
+  - id: log_param
+    name: Log param
+    type: log
+    message: "param=${param}"
+"#,
+        )
+        .unwrap();
 
     let step_type = StepType::SubWorkflow {
         workflow_name: "sub_wf".into(),
         inputs: HashMap::from([("param".into(), "value".into())]),
     };
 
-    // In dry-run, sub-workflow returns placeholder even if not registered
     let result = executor.execute_step_inner(&step_type, &mut ctx).await;
     assert!(result.is_ok());
 }
@@ -877,7 +889,26 @@ async fn test_sub_workflow_not_found_live() {
 async fn test_sub_workflow_dryrun_substitution() {
     let mut ctx = WorkflowContext::new("/tmp");
     ctx.set_var("env", "prod");
-    let executor = WorkflowExecutor::new_dry_run();
+    let mut executor = WorkflowExecutor::new_dry_run();
+    executor
+        .load_yaml(
+            r#"
+name: deploy
+description: Benign registered deploy sub-workflow
+inputs:
+  - name: environment
+    required: true
+outputs:
+  - name: deployed_env
+    from: environment
+steps:
+  - id: log_deploy
+    name: Log deploy
+    type: log
+    message: "Deploying to ${environment}"
+"#,
+        )
+        .unwrap();
     let step_type = StepType::SubWorkflow {
         workflow_name: "deploy".into(),
         inputs: HashMap::from([("environment".into(), "${env}".into())]),
@@ -891,6 +922,10 @@ async fn test_sub_workflow_dryrun_substitution() {
     } else {
         panic!("Expected String result");
     }
+    assert_eq!(
+        ctx.get_var("deployed_env").and_then(|v| v.as_string()),
+        Some("prod".to_string())
+    );
     // Check log
     let has_log = ctx.logs.iter().any(|l| l.message.contains("deploy"));
     assert!(has_log);
@@ -968,8 +1003,9 @@ async fn test_shell_step_dryrun_with_substitution() {
 
 #[tokio::test]
 async fn test_tool_step_dryrun_substitution() {
-    let mut ctx = WorkflowContext::new("/tmp");
-    ctx.set_var("path", "/src/main.rs");
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = WorkflowContext::new(dir.path());
+    ctx.set_var("path", "src/main.rs");
     let executor = WorkflowExecutor::new_dry_run();
     let step_type = StepType::Tool {
         name: "file_read".into(),
@@ -984,6 +1020,10 @@ async fn test_tool_step_dryrun_substitution() {
     } else {
         panic!("Expected String result");
     }
+    assert!(ctx
+        .logs
+        .iter()
+        .any(|l| l.message.contains("src/main.rs") && l.message.contains("file_read")));
 }
 
 #[tokio::test]
@@ -4192,4 +4232,642 @@ async fn test_literal_shell_step_logical_vs_physical_cd_conditional_cwds_and_dir
         .await
         .expect("benign `true || cd safe; wc -l < README.md` must succeed");
     assert_eq!(ok_speculative.as_string().unwrap_or_default().trim(), "2");
+}
+
+#[tokio::test]
+async fn test_loop_step_partial_skips_do_not_report_completed_or_satisfy_success_predicate() {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = r#"
+name: loop_partial_skip
+description: Loop with 1 completed and 1 skipped iteration
+steps:
+  - id: loop_step
+    name: Loop over items
+    type: loop
+    for: val
+    in: "pass, skip"
+    do:
+      - probe
+      - dependent_body
+  - id: probe
+    name: Probe
+    type: shell
+    command: "test ${val} = pass"
+    required: false
+  - id: dependent_body
+    name: Dependent body
+    type: log
+    message: "handled ${val}"
+    depends_on: [probe]
+    required: false
+"#;
+    let mut exec = WorkflowExecutor::new();
+    exec.load_yaml(yaml).unwrap();
+    let res = exec
+        .execute(
+            "loop_partial_skip",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        res.step_results["dependent_body@0"].status,
+        StepStatus::Completed
+    );
+    assert_eq!(
+        res.step_results["dependent_body@1"].status,
+        StepStatus::Skipped
+    );
+    assert_eq!(
+        res.step_results["dependent_body"].status,
+        StepStatus::Skipped,
+        "aggregate loop step status must not be Completed when an iteration was Skipped"
+    );
+    assert_eq!(
+        res.step_results["loop_step"].status,
+        StepStatus::Skipped,
+        "parent loop step status must not be Completed when an iteration was Skipped"
+    );
+
+    let mut eval_ctx = WorkflowContext::new(dir.path());
+    eval_ctx.step_results = res.step_results.clone();
+    assert!(
+        !eval_ctx.evaluate_condition("success(dependent_body)"),
+        "success(step_id) must be false when any loop iteration was skipped"
+    );
+    assert!(
+        !eval_ctx.evaluate_condition("success(loop_step)"),
+        "success(loop_id) must be false when any loop iteration was skipped"
+    );
+    assert!(
+        res.logs.iter().any(|l| {
+            l.message.contains("2 completed")
+                && l.message.contains("1 failed")
+                && l.message.contains("1 skipped")
+        }) && !res
+            .logs
+            .iter()
+            .any(|l| l.message == "Loop completed: 2 iterations"),
+        "loop log must report completed/failed/skipped counts accurately: {:?}",
+        res.logs
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn test_dry_run_shell_vets_both_direct_argv_and_literal_sh_arms() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("README.md"), "ok\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".selfware")).unwrap();
+    std::fs::write(dir.path().join(".selfware/state.json"), "{}\n").unwrap();
+
+    let dry_exec = WorkflowExecutor::new_dry_run();
+    let mut ctx = WorkflowContext::new(dir.path());
+
+    // 1. Literal `sh -c` dry-run arm rejects private discovery & safety violations
+    for forbidden_sh in [
+        "cat .git/HEAD",
+        "wc .selfware/state.json",
+        "cat .CLAUDE/secret.txt",
+        "rm -rf /",
+    ] {
+        let res = dry_exec
+            .execute_step_inner(
+                &StepType::Shell {
+                    command: forbidden_sh.to_string(),
+                    working_dir: None,
+                },
+                &mut ctx,
+            )
+            .await;
+        assert!(
+            res.is_err(),
+            "dry-run literal shell arm must reject `{forbidden_sh}`, got: {res:?}"
+        );
+    }
+
+    // 2. Direct-argv `${op_cmd}` dry-run arm rejects private discovery, shell control operators, & safety violations
+    for forbidden_argv in [
+        "cat .git/HEAD",
+        "wc .selfware/state.json",
+        "cat .CLAUDE/secret.txt",
+        "echo hi; cat .git/HEAD",
+        "rm -rf /",
+    ] {
+        ctx.set_var("op_cmd", forbidden_argv);
+        let res = dry_exec
+            .execute_step_inner(
+                &StepType::Shell {
+                    command: "${op_cmd}".to_string(),
+                    working_dir: None,
+                },
+                &mut ctx,
+            )
+            .await;
+        assert!(
+            res.is_err(),
+            "dry-run direct-argv arm must reject `{forbidden_argv}`, got: {res:?}"
+        );
+    }
+
+    // 3. Full dry-run workflow execution marks the workflow Failed (never Completed) on private-path shell step
+    let mut wf_dry = WorkflowExecutor::new_dry_run();
+    wf_dry
+        .load_yaml(
+            r#"
+name: dry_run_private_shell
+steps:
+  - id: leak
+    name: Forbidden private read
+    type: shell
+    command: "cat .selfware/state.json"
+"#,
+        )
+        .unwrap();
+    let wf_res = wf_dry
+        .execute(
+            "dry_run_private_shell",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wf_res.status, WorkflowStatus::Failed);
+    assert_eq!(wf_res.step_results["leak"].status, StepStatus::Failed);
+
+    // 4. Benign dry-run controls still succeed for both arms
+    ctx.set_var("op_cmd", "wc -l README.md");
+    let ok_argv = dry_exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "${op_cmd}".to_string(),
+                working_dir: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect("benign dry-run direct-argv command should succeed");
+    assert_eq!(
+        ok_argv.as_string(),
+        Some("(dry-run) wc -l README.md".to_string())
+    );
+
+    let ok_sh = dry_exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "wc -l README.md".to_string(),
+                working_dir: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect("benign dry-run literal shell command should succeed");
+    assert_eq!(
+        ok_sh.as_string(),
+        Some("(dry-run) wc -l README.md".to_string())
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn test_dry_run_tool_step_vets_sequential_and_parallel_wave_arms() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("README.md"), "ok\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    // 1. Sequential dry-run `StepType::Tool` rejects `shell_exec` `cat .git/HEAD` and disallowed paths.
+    for (wf_name, yaml) in [
+        (
+            "seq_tool_private_shell",
+            r#"
+name: seq_tool_private_shell
+steps:
+  - id: leak_shell
+    name: Forbidden shell_exec
+    type: tool
+    tool: shell_exec
+    args:
+      command: "cat .git/HEAD"
+"#,
+        ),
+        (
+            "seq_tool_disallowed_path",
+            r#"
+name: seq_tool_disallowed_path
+steps:
+  - id: leak_read
+    name: Disallowed outside-workspace read
+    type: tool
+    tool: file_read
+    args:
+      path: "/etc/passwd"
+"#,
+        ),
+    ] {
+        let mut dry_exec = WorkflowExecutor::new_dry_run();
+        dry_exec.load_yaml(yaml).unwrap();
+        let res = dry_exec
+            .execute(wf_name, HashMap::new(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status,
+            WorkflowStatus::Failed,
+            "sequential dry-run {wf_name} must fail closed"
+        );
+        assert!(
+            res.step_results
+                .values()
+                .all(|r| r.status == StepStatus::Failed),
+            "sequential dry-run {wf_name} step must be StepStatus::Failed: {:?}",
+            res.step_results
+        );
+    }
+
+    // 2. Concurrent-wave (`PreparedStep::Tool`) dry-run rejects `shell_exec` `cat .git/HEAD`
+    //    and disallowed paths when 2+ ready tool steps run in a wave.
+    let wave_bad_yaml = r#"
+name: wave_tool_vet
+steps:
+  - id: ok_read
+    name: Allowed read
+    type: tool
+    tool: file_read
+    args:
+      path: "README.md"
+  - id: bad_shell
+    name: Forbidden private shell_exec
+    type: tool
+    tool: shell_exec
+    args:
+      command: "cat .git/HEAD"
+  - id: bad_path
+    name: Forbidden outside-workspace read
+    type: tool
+    tool: file_read
+    args:
+      path: "/etc/passwd"
+"#;
+    let mut wave_dry = WorkflowExecutor::new_dry_run();
+    wave_dry.load_yaml(wave_bad_yaml).unwrap();
+    wave_dry.enable_parallel_waves("wave_tool_vet");
+    let wave_res = wave_dry
+        .execute("wave_tool_vet", HashMap::new(), dir.path().to_path_buf())
+        .await
+        .unwrap();
+    assert_eq!(wave_res.status, WorkflowStatus::Failed);
+    assert_eq!(
+        wave_res.step_results["ok_read"].status,
+        StepStatus::Completed
+    );
+    assert_eq!(
+        wave_res.step_results["bad_shell"].status,
+        StepStatus::Failed
+    );
+    assert_eq!(wave_res.step_results["bad_path"].status, StepStatus::Failed);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn test_dry_run_sub_workflow_fails_closed_on_missing_child_and_child_private_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("README.md"), "ok\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    // 1. Unregistered child sub-workflow fails closed in dry-run.
+    let mut missing_exec = WorkflowExecutor::new_dry_run();
+    missing_exec
+        .load_yaml(
+            r#"
+name: parent_missing_child
+steps:
+  - id: call_missing
+    name: Call missing child
+    type: sub_workflow
+    workflow: unregistered_child
+"#,
+        )
+        .unwrap();
+    let missing_res = missing_exec
+        .execute(
+            "parent_missing_child",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_res.status, WorkflowStatus::Failed);
+    assert_eq!(
+        missing_res.step_results["call_missing"].status,
+        StepStatus::Failed
+    );
+    assert!(missing_res.step_results["call_missing"]
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("not found"));
+
+    // 2. Registered child sub-workflow with `cat .git/HEAD` shell step fails closed in dry-run.
+    let mut child_shell_exec = WorkflowExecutor::new_dry_run();
+    child_shell_exec
+        .load_yaml(
+            r#"
+name: parent_private_child
+steps:
+  - id: call_child
+    name: Call child
+    type: sub_workflow
+    workflow: child_private_shell
+"#,
+        )
+        .unwrap();
+    child_shell_exec
+        .load_yaml(
+            r#"
+name: child_private_shell
+steps:
+  - id: child_leak
+    name: Child private read
+    type: shell
+    command: "cat .git/HEAD"
+"#,
+        )
+        .unwrap();
+    let child_shell_res = child_shell_exec
+        .execute(
+            "parent_private_child",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(child_shell_res.status, WorkflowStatus::Failed);
+    assert_eq!(
+        child_shell_res.step_results["call_child"].status,
+        StepStatus::Failed
+    );
+
+    // 3. Registered child sub-workflow with `shell_exec` tool step `cat .git/HEAD` also fails closed in dry-run.
+    let mut child_tool_exec = WorkflowExecutor::new_dry_run();
+    child_tool_exec
+        .load_yaml(
+            r#"
+name: parent_private_tool_child
+steps:
+  - id: call_child
+    name: Call child
+    type: sub_workflow
+    workflow: child_private_tool
+"#,
+        )
+        .unwrap();
+    child_tool_exec
+        .load_yaml(
+            r#"
+name: child_private_tool
+steps:
+  - id: child_tool_leak
+    name: Child private tool
+    type: tool
+    tool: shell_exec
+    args:
+      command: "cat .git/HEAD"
+"#,
+        )
+        .unwrap();
+    let child_tool_res = child_tool_exec
+        .execute(
+            "parent_private_tool_child",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(child_tool_res.status, WorkflowStatus::Failed);
+    assert_eq!(
+        child_tool_res.step_results["call_child"].status,
+        StepStatus::Failed
+    );
+}
+
+#[tokio::test]
+async fn resume_skips_with_identical_inputs_and_invalidates_on_modified_input_or_upstream_step() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::for_workspace(dir.path());
+    let prep_calls = Arc::new(AtomicUsize::new(0));
+    let deploy_calls = Arc::new(AtomicUsize::new(0));
+    let independent_calls = Arc::new(AtomicUsize::new(0));
+
+    let make_executor = |yaml: &str| {
+        let prep_c = Arc::clone(&prep_calls);
+        let deploy_c = Arc::clone(&deploy_calls);
+        let indep_c = Arc::clone(&independent_calls);
+        let mut exec = WorkflowExecutor::new().with_tool_handler(Box::new(move |name, args| {
+            let tool = name.to_string();
+            let env_val = args.get("env").cloned().unwrap_or_default();
+            let art_val = args.get("artifact").cloned().unwrap_or_default();
+            let version_tag = args.get("v").cloned().unwrap_or_else(|| "v1".to_string());
+            let prep_c = Arc::clone(&prep_c);
+            let deploy_c = Arc::clone(&deploy_c);
+            let indep_c = Arc::clone(&indep_c);
+            Box::pin(async move {
+                match tool.as_str() {
+                    "static_init" => {
+                        indep_c.fetch_add(1, Ordering::SeqCst);
+                        Ok("init_ok".to_string())
+                    }
+                    "prepare" => {
+                        prep_c.fetch_add(1, Ordering::SeqCst);
+                        Ok(format!("built:{env_val}:{version_tag}"))
+                    }
+                    "ship" => {
+                        deploy_c.fetch_add(1, Ordering::SeqCst);
+                        Ok(format!("shipped:{art_val}"))
+                    }
+                    other => Err(anyhow!("unexpected tool {other}")),
+                }
+            })
+        }));
+        exec.load_yaml(yaml).unwrap();
+        exec
+    };
+
+    let base_yaml = r#"
+name: release_pipe
+inputs:
+  - name: env
+    required: true
+outputs:
+  - name: deployed
+    from: deploy
+steps:
+  - id: init
+    name: Static init
+    type: tool
+    tool: static_init
+  - id: prep
+    name: Prepare artifact
+    type: tool
+    tool: prepare
+    args:
+      env: "${env}"
+      v: "v1"
+  - id: deploy
+    name: Deploy artifact
+    type: tool
+    tool: ship
+    depends_on: [prep]
+    args:
+      artifact: "${prep}"
+  - id: gate
+    name: Gate file check
+    type: shell
+    depends_on: [deploy]
+    command: "test -f gate_ready.txt"
+"#;
+
+    // 1. Initial run with env="staging": init, prep, deploy complete; gate fails.
+    let exec = make_executor(base_yaml);
+    let fresh = WorkflowRun::fresh(store.clone(), "release_pipe");
+    let run_id = fresh.run_id.clone();
+    let r1 = exec
+        .execute_run(
+            "release_pipe",
+            HashMap::from([("env".to_string(), VarValue::from("staging"))]),
+            dir.path().to_path_buf(),
+            fresh,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status, WorkflowStatus::Failed);
+    assert_eq!(independent_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(prep_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(deploy_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        r1.outputs.get("deployed").and_then(|v| v.as_string()),
+        Some("shipped:built:staging:v1".to_string())
+    );
+
+    let cp1 = store.load(&run_id).unwrap();
+    assert!(cp1.effective_inputs_digest.is_some());
+    assert_eq!(cp1.step_resume_fingerprints.len(), 3);
+    assert_eq!(cp1.cumulative_tool_calls, 3);
+
+    // 2. Resume with identical input (both omitted/restored and explicit env="staging"):
+    //    all 3 completed steps are skipped without re-running tools.
+    let r2 = exec
+        .execute_run(
+            "release_pipe",
+            HashMap::from([("env".to_string(), VarValue::from("staging"))]),
+            dir.path().to_path_buf(),
+            WorkflowRun::resume(store.clone(), &run_id).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status, WorkflowStatus::Failed);
+    assert_eq!(independent_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(prep_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(deploy_calls.load(Ordering::SeqCst), 1);
+
+    // 3. Modify upstream step `prep` (v1 -> v2) while keeping input env="staging" identical:
+    //    independent `init` stays skipped, while `prep` AND its downstream dependent `deploy`
+    //    both invalidate and re-run afresh!
+    let edited_upstream_yaml = base_yaml.replace("v: \"v1\"", "v: \"v2\"");
+    let mut exec_edited = make_executor(&edited_upstream_yaml);
+    exec_edited.enable_parallel_waves("release_pipe");
+    let r3 = exec_edited
+        .execute_run(
+            "release_pipe",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+            WorkflowRun::resume(store.clone(), &run_id).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status, WorkflowStatus::Failed);
+    assert_eq!(
+        independent_calls.load(Ordering::SeqCst),
+        1,
+        "unchanged independent upstream step `init` must stay skipped"
+    );
+    assert_eq!(
+        prep_calls.load(Ordering::SeqCst),
+        2,
+        "edited `prep` step must re-run"
+    );
+    assert_eq!(
+        deploy_calls.load(Ordering::SeqCst),
+        2,
+        "downstream `deploy` depending on `prep` must invalidate and re-run"
+    );
+    assert_eq!(
+        r3.outputs.get("deployed").and_then(|v| v.as_string()),
+        Some("shipped:built:staging:v2".to_string())
+    );
+
+    // 4. Satisfy gate and resume with MODIFIED workflow input env="production":
+    //    cached results under "staging" are invalidated and re-executed with "production".
+    std::fs::write(dir.path().join("gate_ready.txt"), "ok").unwrap();
+    let r4 = exec_edited
+        .execute_run(
+            "release_pipe",
+            HashMap::from([("env".to_string(), VarValue::from("production"))]),
+            dir.path().to_path_buf(),
+            WorkflowRun::resume(store.clone(), &run_id).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(r4.is_success(), "logs: {:?}", r4.logs);
+    assert_eq!(prep_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(deploy_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        r4.outputs.get("deployed").and_then(|v| v.as_string()),
+        Some("shipped:built:production:v2".to_string())
+    );
+    let cp_final = store.load(&run_id).unwrap();
+    assert_eq!(cp_final.cumulative_tool_calls, 8);
+
+    // 5. Backwards-compat fail-closed check: a legacy checkpoint JSON missing
+    //    `effective_inputs_digest` / `step_resume_fingerprints` deserializes cleanly
+    //    via `#[serde(default)]` and invalidates cached steps instead of trusting stale entries.
+    let mut legacy_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(store.path_for(&run_id).unwrap()).unwrap())
+            .unwrap();
+    legacy_json
+        .as_object_mut()
+        .unwrap()
+        .remove("effective_inputs_digest");
+    legacy_json
+        .as_object_mut()
+        .unwrap()
+        .remove("step_resume_fingerprints");
+    std::fs::write(
+        store.path_for(&run_id).unwrap(),
+        serde_json::to_vec_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+    let r5 = exec_edited
+        .execute_run(
+            "release_pipe",
+            HashMap::from([("env".to_string(), VarValue::from("production"))]),
+            dir.path().to_path_buf(),
+            WorkflowRun::resume(store, &run_id).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(r5.is_success());
+    assert_eq!(
+        prep_calls.load(Ordering::SeqCst),
+        4,
+        "missing checkpoint digests must fail closed and re-run steps"
+    );
+    assert_eq!(deploy_calls.load(Ordering::SeqCst), 4);
 }

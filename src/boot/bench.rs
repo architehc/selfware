@@ -76,7 +76,11 @@ impl AxisStatus {
     }
 }
 
-/// Result of a single simulated hardware profile in Axis 1.
+fn default_true() -> bool {
+    true
+}
+
+/// Result of a single simulated hardware selector profile in Axis 1.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardwareMatrixCaseResult {
     pub profile_name: String,
@@ -86,6 +90,8 @@ pub struct HardwareMatrixCaseResult {
     pub actual_kv: String,
     pub selected_backend: String,
     pub toml_valid: bool,
+    #[serde(default = "default_true")]
+    pub simulated: bool,
     pub passed: bool,
     pub detail: String,
 }
@@ -140,7 +146,20 @@ pub struct FunctionGemmaPerfRow {
     pub kv_allocated_bytes: usize,
     pub kv_compression_ratio: f32,
     pub single_cb_metal: bool,
+    #[serde(default)]
+    pub measured_live: bool,
     pub output_preview: String,
+}
+
+fn perf_row_is_measured_live(row: &FunctionGemmaPerfRow) -> bool {
+    row.measured_live
+        && row.prompt_tokens > 0
+        && row.prompt_tps.is_finite()
+        && row.prompt_tps > 0.0
+        && row.decode_tokens > 0
+        && row.decode_tps.is_finite()
+        && row.decode_tps > 0.0
+        && row.kv_allocated_bytes > 0
 }
 
 /// Configuration controlling which axes execute in [`run_bootstrap_benchmark`].
@@ -262,6 +281,8 @@ pub struct BootstrapBenchReport {
     pub host_summary: String,
     pub host_backend: String,
     pub axis1_hardware_status: AxisStatus,
+    #[serde(default = "default_true")]
+    pub axis1_simulated: bool,
     pub axis1_passed: usize,
     pub axis1_total: usize,
     pub hardware_matrix: Vec<HardwareMatrixCaseResult>,
@@ -327,6 +348,7 @@ fn build_hardware_matrix_specs() -> Vec<HardwareProfileCaseSpec> {
                 metal_working_set_mb: None,
                 disk_available_mb: Some(4_096),
                 simulated: true,
+                probed_in_process: false,
             },
             disk_available_mb: 4_096,
             expected_card: "local-bundled",
@@ -351,6 +373,7 @@ fn build_hardware_matrix_specs() -> Vec<HardwareProfileCaseSpec> {
                 metal_working_set_mb: None,
                 disk_available_mb: Some(20_480),
                 simulated: true,
+                probed_in_process: false,
             },
             disk_available_mb: 20_480,
             expected_card: "local-lfm3-64k",
@@ -383,6 +406,7 @@ fn build_hardware_matrix_specs() -> Vec<HardwareProfileCaseSpec> {
                 metal_working_set_mb: Some(6_144),
                 disk_available_mb: Some(40_960),
                 simulated: true,
+                probed_in_process: false,
             },
             disk_available_mb: 40_960,
             expected_card: "local-lfm3-64k",
@@ -415,6 +439,7 @@ fn build_hardware_matrix_specs() -> Vec<HardwareProfileCaseSpec> {
                 metal_working_set_mb: Some(12_288),
                 disk_available_mb: Some(102_400),
                 simulated: true,
+                probed_in_process: false,
             },
             disk_available_mb: 102_400,
             expected_card: "local-inkling-2-mini",
@@ -447,6 +472,7 @@ fn build_hardware_matrix_specs() -> Vec<HardwareProfileCaseSpec> {
                 metal_working_set_mb: Some(49_152),
                 disk_available_mb: Some(204_800),
                 simulated: true,
+                probed_in_process: false,
             },
             disk_available_mb: 204_800,
             expected_card: "local-inkling-2-mini",
@@ -479,6 +505,7 @@ fn build_hardware_matrix_specs() -> Vec<HardwareProfileCaseSpec> {
                 metal_working_set_mb: None,
                 disk_available_mb: Some(51_200),
                 simulated: true,
+                probed_in_process: false,
             },
             disk_available_mb: 51_200,
             expected_card: "local-bonsai-27b",
@@ -511,6 +538,7 @@ fn build_hardware_matrix_specs() -> Vec<HardwareProfileCaseSpec> {
                 metal_working_set_mb: None,
                 disk_available_mb: Some(102_400),
                 simulated: true,
+                probed_in_process: false,
             },
             disk_available_mb: 102_400,
             expected_card: "local-inkling-2-mini",
@@ -543,6 +571,7 @@ fn build_hardware_matrix_specs() -> Vec<HardwareProfileCaseSpec> {
                 metal_working_set_mb: None,
                 disk_available_mb: Some(204_800),
                 simulated: true,
+                probed_in_process: false,
             },
             disk_available_mb: 204_800,
             expected_card: "local-inkling-2-mini",
@@ -575,6 +604,7 @@ fn build_hardware_matrix_specs() -> Vec<HardwareProfileCaseSpec> {
                 metal_working_set_mb: None,
                 disk_available_mb: Some(204_800),
                 simulated: true,
+                probed_in_process: false,
             },
             disk_available_mb: 204_800,
             expected_card: "local-inkling-2-mini",
@@ -607,6 +637,7 @@ fn build_hardware_matrix_specs() -> Vec<HardwareProfileCaseSpec> {
                 metal_working_set_mb: None,
                 disk_available_mb: Some(102_400),
                 simulated: true,
+                probed_in_process: false,
             },
             disk_available_mb: 102_400,
             expected_card: "local-inkling-2-mini",
@@ -631,6 +662,7 @@ fn build_hardware_matrix_specs() -> Vec<HardwareProfileCaseSpec> {
                 metal_working_set_mb: None,
                 disk_available_mb: Some(10_240),
                 simulated: true,
+                probed_in_process: false,
             },
             disk_available_mb: 10_240,
             expected_card: "openrouter-free",
@@ -663,6 +695,7 @@ fn build_hardware_matrix_specs() -> Vec<HardwareProfileCaseSpec> {
                 metal_working_set_mb: Some(49_152),
                 disk_available_mb: Some(512),
                 simulated: true,
+                probed_in_process: false,
             },
             disk_available_mb: 512,
             expected_card: "local-bundled",
@@ -680,6 +713,7 @@ pub fn run_axis1_hardware_matrix() -> Vec<HardwareMatrixCaseResult> {
     let mut results = Vec::with_capacity(specs.len());
 
     for spec in specs {
+        let is_simulated = spec.hardware.simulated;
         let mem = BootMemorySnapshot {
             selfware_rss_mb: 48,
             llama_server_pid: None,
@@ -723,7 +757,7 @@ pub fn run_axis1_hardware_matrix() -> Vec<HardwareMatrixCaseResult> {
 
         let detail = if passed {
             format!(
-                "card `{actual_card}` (model `{}`) · backend `{selected_backend}` · KV `{actual_kv}` · TOML valid",
+                "simulated selector matrix (host backend unprobed): card `{actual_card}` (model `{}`) · backend `{selected_backend}` · KV `{actual_kv}` · TOML valid",
                 card.model
             )
         } else {
@@ -760,6 +794,7 @@ pub fn run_axis1_hardware_matrix() -> Vec<HardwareMatrixCaseResult> {
             actual_kv,
             selected_backend,
             toml_valid,
+            simulated: is_simulated,
             passed,
             detail,
         });
@@ -1763,86 +1798,8 @@ pub async fn run_axis3_functiongemma_accuracy_with_config(
     let required_prompts =
         run_axis3_prompt_pass(&client, &completions_url, &model_id, &tools, "required").await;
 
-    // 3 Endpoint Scout selection scenarios
-    let scout_scenarios: Vec<(&str, &str, Vec<ScoutedEndpoint>, usize)> = vec![
-        (
-            "local_ollama_beats_slow_cloud",
-            "target-model",
-            vec![
-                ScoutedEndpoint {
-                    provider: "External Cloud".to_string(),
-                    endpoint: "https://api.cloud.example/v1".to_string(),
-                    model: "other-model".to_string(),
-                    context_length: Some(32_768),
-                    latency_ms: 120,
-                    profile_name: None,
-                },
-                ScoutedEndpoint {
-                    provider: "Local Ollama".to_string(),
-                    endpoint: "http://127.0.0.1:11434/v1".to_string(),
-                    model: "target-model".to_string(),
-                    context_length: Some(32_768),
-                    latency_ms: 5,
-                    profile_name: None,
-                },
-            ],
-            1,
-        ),
-        (
-            "lan_vllm_beats_boot_assistant",
-            "qwen3-32b",
-            vec![
-                ScoutedEndpoint {
-                    provider: "LAN vLLM".to_string(),
-                    endpoint: "http://192.168.1.50:8000/v1".to_string(),
-                    model: "qwen3-32b".to_string(),
-                    context_length: Some(65_536),
-                    latency_ms: 18,
-                    profile_name: None,
-                },
-                ScoutedEndpoint {
-                    provider: "Bundled FunctionGemma".to_string(),
-                    endpoint: "http://127.0.0.1:8787/v1".to_string(),
-                    model: "boot-assistant".to_string(),
-                    context_length: Some(32_768),
-                    latency_ms: 4,
-                    profile_name: None,
-                },
-            ],
-            0,
-        ),
-        (
-            "loopback_native_beats_two_clouds",
-            "lfm3-1.7b-gsq-1gb",
-            vec![
-                ScoutedEndpoint {
-                    provider: "External Cloud A".to_string(),
-                    endpoint: "https://cloud-a.example/v1".to_string(),
-                    model: "other".to_string(),
-                    context_length: Some(32_768),
-                    latency_ms: 50,
-                    profile_name: None,
-                },
-                ScoutedEndpoint {
-                    provider: "External Cloud B".to_string(),
-                    endpoint: "https://cloud-b.example/v1".to_string(),
-                    model: "other2".to_string(),
-                    context_length: Some(32_768),
-                    latency_ms: 40,
-                    profile_name: None,
-                },
-                ScoutedEndpoint {
-                    provider: "Loopback Native".to_string(),
-                    endpoint: "http://127.0.0.1:8787/v1".to_string(),
-                    model: "lfm3-1.7b-gsq-1gb".to_string(),
-                    context_length: Some(65_536),
-                    latency_ms: 2,
-                    profile_name: None,
-                },
-            ],
-            2,
-        ),
-    ];
+    // 3 Endpoint Scout selection scenarios (unprobed synthetic fixtures -> `health_verified: false`)
+    let scout_scenarios = build_axis3_synthetic_scout_scenarios();
 
     let mut scout_cases = Vec::with_capacity(scout_scenarios.len());
     for (id, preferred_model, candidates, expected_index) in scout_scenarios {
@@ -2096,6 +2053,7 @@ pub fn run_axis4_functiongemma_perf_with_config(config: &BootstrapBenchConfig) -
                     kv_allocated_bytes: res.kv_stats.allocated_bytes,
                     kv_compression_ratio: res.kv_stats.compression_ratio as f32,
                     single_cb_metal,
+                    measured_live: true,
                     output_preview: sanitize_preview(&res.text, 90),
                 });
             }
@@ -2327,6 +2285,96 @@ pub fn generate_bootstrap_recommendations(report: &BootstrapBenchReport) -> Vec<
     recs
 }
 
+pub(crate) fn build_axis3_synthetic_scout_scenarios(
+) -> Vec<(&'static str, &'static str, Vec<ScoutedEndpoint>, usize)> {
+    vec![
+        (
+            "local_ollama_beats_slow_cloud",
+            "target-model",
+            vec![
+                ScoutedEndpoint {
+                    provider: "External Cloud".to_string(),
+                    endpoint: "https://api.cloud.example/v1".to_string(),
+                    model: "other-model".to_string(),
+                    context_length: Some(32_768),
+                    latency_ms: 120,
+                    profile_name: None,
+                    health_verified: false,
+                },
+                ScoutedEndpoint {
+                    provider: "Local Ollama".to_string(),
+                    endpoint: "http://127.0.0.1:11434/v1".to_string(),
+                    model: "target-model".to_string(),
+                    context_length: Some(32_768),
+                    latency_ms: 5,
+                    profile_name: None,
+                    health_verified: false,
+                },
+            ],
+            1,
+        ),
+        (
+            "lan_vllm_beats_boot_assistant",
+            "qwen3-32b",
+            vec![
+                ScoutedEndpoint {
+                    provider: "LAN vLLM".to_string(),
+                    endpoint: "http://192.168.1.50:8000/v1".to_string(),
+                    model: "qwen3-32b".to_string(),
+                    context_length: Some(65_536),
+                    latency_ms: 18,
+                    profile_name: None,
+                    health_verified: false,
+                },
+                ScoutedEndpoint {
+                    provider: "Bundled FunctionGemma".to_string(),
+                    endpoint: "http://127.0.0.1:8787/v1".to_string(),
+                    model: "boot-assistant".to_string(),
+                    context_length: Some(32_768),
+                    latency_ms: 4,
+                    profile_name: None,
+                    health_verified: false,
+                },
+            ],
+            0,
+        ),
+        (
+            "loopback_native_beats_two_clouds",
+            "lfm3-1.7b-gsq-1gb",
+            vec![
+                ScoutedEndpoint {
+                    provider: "External Cloud A".to_string(),
+                    endpoint: "https://cloud-a.example/v1".to_string(),
+                    model: "other".to_string(),
+                    context_length: Some(32_768),
+                    latency_ms: 50,
+                    profile_name: None,
+                    health_verified: false,
+                },
+                ScoutedEndpoint {
+                    provider: "External Cloud B".to_string(),
+                    endpoint: "https://cloud-b.example/v1".to_string(),
+                    model: "other2".to_string(),
+                    context_length: Some(32_768),
+                    latency_ms: 40,
+                    profile_name: None,
+                    health_verified: false,
+                },
+                ScoutedEndpoint {
+                    provider: "Loopback Native".to_string(),
+                    endpoint: "http://127.0.0.1:8787/v1".to_string(),
+                    model: "lfm3-1.7b-gsq-1gb".to_string(),
+                    context_length: Some(65_536),
+                    latency_ms: 2,
+                    profile_name: None,
+                    health_verified: false,
+                },
+            ],
+            2,
+        ),
+    ]
+}
+
 /// Run the full 4-axis Selfware Bootstrap Benchmark according to `config`.
 pub async fn run_bootstrap_benchmark(config: BootstrapBenchConfig) -> BootstrapBenchReport {
     let total_started = Instant::now();
@@ -2334,8 +2382,9 @@ pub async fn run_bootstrap_benchmark(config: BootstrapBenchConfig) -> BootstrapB
     let host_summary = host_caps.summary_line();
     let host_backend = host_caps.selected_compute_backend.as_str().to_string();
 
-    // Axis 1: Universal 12-Hardware-Profile Matrix
+    // Axis 1: Simulated 12-Hardware-Profile Selector Matrix (does not probe live host GPU)
     let hardware_matrix = run_axis1_hardware_matrix();
+    let axis1_simulated = hardware_matrix.is_empty() || hardware_matrix.iter().any(|c| c.simulated);
     let axis1_total = hardware_matrix.len();
     let axis1_passed = hardware_matrix.iter().filter(|c| c.passed).count();
     let axis1_hardware_status = if axis1_total > 0 && axis1_passed == axis1_total {
@@ -2386,15 +2435,31 @@ pub async fn run_bootstrap_benchmark(config: BootstrapBenchConfig) -> BootstrapB
         }
     };
 
-    let all_run_axes_passed = axis1_hardware_status == AxisStatus::Pass
-        && axis2_chaos_status == AxisStatus::Pass
-        && matches!(axis3.status, AxisStatus::Pass | AxisStatus::Skipped)
-        && matches!(axis4.status, AxisStatus::Pass | AxisStatus::Skipped);
+    // Axis 1 is a simulated selector matrix (`axis1_simulated = true`), not a live
+    // host backend pass, so simulated Axis 1 never counts toward `all_run_axes_passed`.
+    // Overall benchmark pass requires every non-simulated live axis to run and pass,
+    // including live `engine.generate` measurements in Axis 4 (`measured_live == true`).
+    let non_simulated_axis1_ok = axis1_simulated
+        || (axis1_hardware_status == AxisStatus::Pass
+            && axis1_total > 0
+            && axis1_passed == axis1_total);
+    let axis2_ok =
+        axis2_chaos_status == AxisStatus::Pass && axis2_total > 0 && axis2_passed == axis2_total;
+    let axis3_complete = axis3.status == AxisStatus::Pass
+        && axis3.required_tool_routing_total > 0
+        && axis3.required_tool_routing_passed == axis3.required_tool_routing_total
+        && axis3.scout_total > 0
+        && axis3.scout_passed == axis3.scout_total;
+    let axis4_complete =
+        axis4.status == AxisStatus::Pass && axis4.perf_matrix.iter().any(perf_row_is_measured_live);
+    let all_run_axes_passed =
+        non_simulated_axis1_ok && axis2_ok && axis3_complete && axis4_complete;
 
     let mut report = BootstrapBenchReport {
         host_summary,
         host_backend,
         axis1_hardware_status,
+        axis1_simulated,
         axis1_passed,
         axis1_total,
         hardware_matrix,
@@ -2428,16 +2493,33 @@ pub async fn run_bootstrap_benchmark(config: BootstrapBenchConfig) -> BootstrapB
     report
 }
 
-/// Fail closed when any executed benchmark axis reported `Fail` or `Partial`
-/// (`!report.all_run_axes_passed`), while treating `Skipped` optional axes as pass.
+/// Fail closed unless every non-simulated benchmark axis executed and reported
+/// `Pass`, refusing reports with `Skipped`, `Partial`, or `Fail` live axes or
+/// synthetic/unmeasured `perf_matrix` rows (`measured_live == false`).
 pub fn ensure_bootstrap_bench_passed(report: &BootstrapBenchReport) -> anyhow::Result<()> {
-    let axis3_complete = report.axis3_functiongemma_status == AxisStatus::Skipped
-        || (report.axis3_functiongemma_status == AxisStatus::Pass
-            && report.required_tool_routing_passed == report.required_tool_routing_total
-            && report.scout_passed == report.scout_total);
-    if !report.all_run_axes_passed || !axis3_complete {
+    let non_simulated_axis1_ok = report.axis1_simulated
+        || (report.axis1_hardware_status == AxisStatus::Pass
+            && report.axis1_total > 0
+            && report.axis1_passed == report.axis1_total);
+    let axis2_ok = report.axis2_chaos_status == AxisStatus::Pass
+        && report.axis2_total > 0
+        && report.axis2_passed == report.axis2_total;
+    let axis3_complete = report.axis3_functiongemma_status == AxisStatus::Pass
+        && report.required_tool_routing_total > 0
+        && report.required_tool_routing_passed == report.required_tool_routing_total
+        && report.scout_total > 0
+        && report.scout_passed == report.scout_total;
+    let axis4_complete = report.axis4_perf_status == AxisStatus::Pass
+        && report.perf_matrix.iter().any(perf_row_is_measured_live);
+    if !report.all_run_axes_passed
+        || !non_simulated_axis1_ok
+        || !axis2_ok
+        || !axis3_complete
+        || !axis4_complete
+    {
         anyhow::bail!(
-            "boot --bench: bootstrap benchmark checks did not all pass (Axis 1: {}, Axis 2: {}, Axis 3: {}, Axis 4: {})",
+            "boot --bench: bootstrap benchmark checks did not all pass (Axis 1 [simulated={}]: {}, Axis 2: {}, Axis 3: {}, Axis 4: {})",
+            report.axis1_simulated,
             report.axis1_hardware_status.label(),
             report.axis2_chaos_status.label(),
             report.axis3_functiongemma_status.label(),
@@ -2466,8 +2548,9 @@ pub fn render_bootstrap_bench_report(report: &BootstrapBenchReport) -> String {
 
     // Axis 1
     lines.push(format!(
-        "[Axis 1: {}] Universal Hardware Profile Matrix ({}/{})",
+        "[Axis 1: {}] Simulated Hardware Selector Matrix (simulated={}, {}/{})",
         report.axis1_hardware_status.label(),
+        report.axis1_simulated,
         report.axis1_passed,
         report.axis1_total
     ));
@@ -2788,6 +2871,7 @@ mod required_tool_choice_tests {
             host_summary: "test-host".to_string(),
             host_backend: "cpu-simd".to_string(),
             axis1_hardware_status: AxisStatus::Pass,
+            axis1_simulated: true,
             axis1_passed: 12,
             axis1_total: 12,
             hardware_matrix: Vec::new(),

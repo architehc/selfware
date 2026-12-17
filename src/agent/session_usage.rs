@@ -31,7 +31,7 @@ pub(crate) struct TaskUsage {
 pub(crate) struct SessionUsage {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
-    /// All model calls this session (main loop and side calls), measured.
+    /// All model calls this session (main loop and side calls).
     pub total_tokens: usize,
     /// Provider-reported USD cost, `None` when no call reported one.
     pub cost_usd: Option<f64>,
@@ -40,6 +40,9 @@ pub(crate) struct SessionUsage {
     pub unmetered_attempts: usize,
     /// Tasks that consumed tokens.
     pub tasks: usize,
+    /// True when any folded task included tokenizer fallback estimates instead
+    /// of complete provider-reported token counts.
+    pub has_estimated_fallback: bool,
 }
 
 impl Default for SessionUsage {
@@ -53,13 +56,25 @@ impl Default for SessionUsage {
             cost_complete: true,
             unmetered_attempts: 0,
             tasks: 0,
+            has_estimated_fallback: false,
         }
     }
 }
 
 impl SessionUsage {
     /// Fold one task's usage into the session totals.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_task(&self, task: &TaskUsage) -> Self {
+        self.with_task_estimated(task, false)
+    }
+
+    /// Fold one task's usage into the session totals, recording whether any
+    /// component of `task` came from a tokenizer fallback estimate.
+    pub(crate) fn with_task_estimated(
+        &self,
+        task: &TaskUsage,
+        task_has_estimated_fallback: bool,
+    ) -> Self {
         let cost_usd = match (self.cost_usd, task.cost_usd) {
             (None, None) => None,
             (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
@@ -77,6 +92,8 @@ impl SessionUsage {
                 .unmetered_attempts
                 .saturating_add(task.unmetered_attempts),
             tasks: self.tasks + usize::from(used),
+            has_estimated_fallback: self.has_estimated_fallback
+                || (used && task_has_estimated_fallback),
         }
     }
 
@@ -123,8 +140,13 @@ impl SessionUsage {
                 self.total_tokens - split
             ));
         }
+        let total_label = if self.has_estimated_fallback {
+            "includes tokenizer fallback estimates — not provider-measured"
+        } else {
+            "all model calls, measured"
+        };
         lines.push(format!(
-            "Total:      {:>10}  (all model calls, measured)",
+            "Total:      {:>10}  ({total_label})",
             self.total_tokens
         ));
         lines.push(format!(
@@ -145,14 +167,20 @@ impl SessionUsage {
         if self.total_tokens == 0 {
             return None;
         }
+        let fallback_clause = if self.has_estimated_fallback {
+            " (includes tokenizer fallback estimates — not provider-measured)"
+        } else {
+            ""
+        };
         Some(format!(
-            "session tokens: {} prompt + {} completion = {} total (main loop {} · side calls {}) · {}",
+            "session tokens: {} prompt + {} completion = {} total (main loop {} · side calls {}) · {}{}",
             self.prompt_tokens,
             self.completion_tokens,
             self.total_tokens,
             main_loop_tokens.min(self.total_tokens as u64),
             self.side_tokens(main_loop_tokens),
-            self.cost_phrase()
+            self.cost_phrase(),
+            fallback_clause
         ))
     }
 }
@@ -180,45 +208,56 @@ pub struct OpenRouterReferencePricing {
 }
 
 impl OpenRouterReferencePricing {
-    pub fn for_model(model: &str) -> Self {
+    /// Look up OpenRouter reference pricing for an explicitly identified model family.
+    ///
+    /// Returns `None` for unknown, custom, or local models so monetary savings
+    /// are never fabricated from an assumed default price tier (`AGENTS.md` Rules 3 & 4).
+    pub fn for_model(model: &str) -> Option<Self> {
         let lower = model.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
         if lower.contains("deepseek-r1") || lower.ends_with("/r1") {
-            Self {
+            Some(Self {
                 input_per_million: 0.55,
                 cached_input_per_million: 0.14,
                 output_per_million: 2.19,
-            }
-        } else if lower.contains("qwen") {
-            Self {
-                input_per_million: 0.30,
-                cached_input_per_million: 0.075,
-                output_per_million: 1.20,
-            }
-        } else if lower.contains("glm") {
-            Self {
-                input_per_million: 0.50,
-                cached_input_per_million: 0.125,
-                output_per_million: 2.00,
-            }
-        } else if lower.contains("opus") {
-            Self {
-                input_per_million: 15.00,
-                cached_input_per_million: 1.50,
-                output_per_million: 75.00,
-            }
-        } else if lower.contains("sonnet") {
-            Self {
-                input_per_million: 3.00,
-                cached_input_per_million: 0.30,
-                output_per_million: 15.00,
-            }
-        } else {
-            // Default: DeepSeek V3/V4 (`deepseek-v4.1-flash`, `deepseek-chat`, etc.)
-            Self {
+            })
+        } else if lower.contains("deepseek-v3")
+            || lower.contains("deepseek-v4")
+            || lower.contains("deepseek-chat")
+        {
+            Some(Self {
                 input_per_million: 0.27,
                 cached_input_per_million: 0.07,
                 output_per_million: 1.10,
-            }
+            })
+        } else if lower.contains("qwen") {
+            Some(Self {
+                input_per_million: 0.30,
+                cached_input_per_million: 0.075,
+                output_per_million: 1.20,
+            })
+        } else if lower.contains("glm") {
+            Some(Self {
+                input_per_million: 0.50,
+                cached_input_per_million: 0.125,
+                output_per_million: 2.00,
+            })
+        } else if lower.contains("opus") {
+            Some(Self {
+                input_per_million: 15.00,
+                cached_input_per_million: 1.50,
+                output_per_million: 75.00,
+            })
+        } else if lower.contains("sonnet") {
+            Some(Self {
+                input_per_million: 3.00,
+                cached_input_per_million: 0.30,
+                output_per_million: 15.00,
+            })
+        } else {
+            None
         }
     }
 }
@@ -239,6 +278,9 @@ pub struct OpenRouterSavings {
 }
 
 impl OpenRouterSavings {
+    /// Compute measured OpenRouter-equivalent savings strictly when BOTH:
+    /// 1) `model` has an explicit entry in [`OpenRouterReferencePricing::for_model`], AND
+    /// 2) `cached_prompt_tokens > 0` was reported by actual provider wire usage receipts.
     pub fn compute(
         model: &str,
         prompt_tokens: usize,
@@ -246,9 +288,12 @@ impl OpenRouterSavings {
         completion_tokens: usize,
         actual_cost_usd: Option<f64>,
         tok_per_sec: Option<f64>,
-    ) -> Self {
-        let pricing = OpenRouterReferencePricing::for_model(model);
+    ) -> Option<Self> {
+        let pricing = OpenRouterReferencePricing::for_model(model)?;
         let cached = cached_prompt_tokens.min(prompt_tokens);
+        if cached == 0 {
+            return None;
+        }
         let uncached = prompt_tokens.saturating_sub(cached);
         let uncached_input_usd = (uncached as f64 / 1_000_000.0) * pricing.input_per_million;
         let cached_input_usd = (cached as f64 / 1_000_000.0) * pricing.cached_input_per_million;
@@ -259,7 +304,7 @@ impl OpenRouterSavings {
         let output_usd = (completion_tokens as f64 / 1_000_000.0) * pricing.output_per_million;
         let openrouter_equiv_usd = uncached_input_usd + cached_input_usd + output_usd;
         let total_saved_usd = (openrouter_equiv_usd - actual_cost_usd.unwrap_or(0.0)).max(0.0);
-        Self {
+        Some(Self {
             uncached_input_tokens: uncached,
             cached_input_tokens: cached,
             output_tokens: completion_tokens,
@@ -270,7 +315,7 @@ impl OpenRouterSavings {
             total_saved_usd,
             tok_per_sec: tok_per_sec.filter(|v| v.is_finite() && *v >= 0.1),
             pricing,
-        }
+        })
     }
 
     /// Detailed line for `RunSummary`, `/cost`, and `/quit`.
@@ -307,33 +352,24 @@ impl OpenRouterSavings {
     }
 }
 
-/// Measure prefix-cached prompt tokens and average decode speed (`tok/s`) from
-/// the API client's recorded call shapes and attempts.
+/// Measure provider-reported prefix-cached prompt tokens and average decode speed
+/// (`tok/s`) from the API client's recorded call shapes and completed wire attempts.
+///
+/// Never infers or fabricates `cached_tokens` from consecutive `CallShape`
+/// prompt-length overlap: only completed provider wire receipts that explicitly
+/// reported `prompt_tokens_details.cached_tokens > 0` contribute (`AGENTS.md` Rules 3 & 4).
 pub(crate) fn measure_cache_and_speed(
     shapes: &[crate::api::usage::CallShape],
     attempts: &[crate::api::usage::UsageAttempt],
 ) -> (usize, Option<f64>) {
-    let reported_cached: usize = attempts
+    let cached_prompt_tokens: usize = attempts
         .iter()
+        .filter(|a| a.outcome == crate::api::usage::AttemptOutcome::Completed)
         .filter_map(|a| a.usage.as_ref())
         .filter_map(|u| u.prompt_tokens_details.as_ref())
         .filter_map(|d| d.cached_tokens)
-        .sum();
-    let cached_prompt_tokens = if reported_cached > 0 {
-        reported_cached
-    } else {
-        shapes
-            .windows(2)
-            .map(|pair| {
-                let (prev, curr) = (pair[0].prompt_tokens, pair[1].prompt_tokens);
-                if prev > 0 && curr >= prev * 3 / 4 {
-                    prev.min(curr) as usize
-                } else {
-                    0
-                }
-            })
-            .sum()
-    };
+        .filter(|&c| c > 0)
+        .fold(0usize, usize::saturating_add);
     let (total_comp, total_ms) = shapes
         .iter()
         .filter(|s| s.completion_tokens > 0 && s.elapsed_ms > 0)
@@ -354,3 +390,105 @@ pub(crate) fn measure_cache_and_speed(
 #[cfg(test)]
 #[path = "../../tests/unit/agent/session_usage/session_usage_test.rs"]
 mod tests;
+
+fn estimated_fallback_agents() -> &'static std::sync::Mutex<std::collections::VecDeque<usize>> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<usize>>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
+}
+
+pub(crate) fn mark_agent_task_estimated_fallback(agent_key: usize) {
+    let mut q = estimated_fallback_agents()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !q.contains(&agent_key) {
+        if q.len() >= 4_096 {
+            q.pop_front();
+        }
+        q.push_back(agent_key);
+    }
+}
+
+pub(crate) fn clear_agent_task_estimated_fallback(agent_key: usize) {
+    let mut q = estimated_fallback_agents()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    q.retain(|&k| k != agent_key);
+}
+
+pub(crate) fn agent_task_has_estimated_fallback(agent_key: usize) -> bool {
+    let q = estimated_fallback_agents()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    q.contains(&agent_key)
+}
+
+#[cfg(test)]
+mod fallback_cost_label_tests {
+    use super::*;
+
+    #[test]
+    fn render_cost_lines_withholds_measured_label_when_fallback_estimates_contributed() {
+        let task = TaskUsage {
+            prompt_tokens: 1_200,
+            completion_tokens: 300,
+            total_tokens: 1_500,
+            cost_usd: None,
+            cost_complete: false,
+            unmetered_attempts: 1,
+        };
+        let measured_lines = SessionUsage::default()
+            .with_task_estimated(&task, false)
+            .render_cost_lines(1_500)
+            .join("\n");
+        assert!(
+            measured_lines.contains("all model calls, measured"),
+            "{measured_lines}"
+        );
+
+        let fallback_lines = SessionUsage::default()
+            .with_task_estimated(&task, true)
+            .render_cost_lines(1_500)
+            .join("\n");
+        assert!(
+            !fallback_lines.contains("all model calls, measured"),
+            "fallback estimate must not claim provider-measured total: {fallback_lines}"
+        );
+        assert!(
+            fallback_lines
+                .contains("includes tokenizer fallback estimates — not provider-measured"),
+            "{fallback_lines}"
+        );
+    }
+
+    #[test]
+    fn render_quit_line_appends_fallback_estimate_disclosure_when_present() {
+        let task = TaskUsage {
+            prompt_tokens: 1_200,
+            completion_tokens: 300,
+            total_tokens: 1_500,
+            cost_usd: None,
+            cost_complete: false,
+            unmetered_attempts: 1,
+        };
+        let measured_quit = SessionUsage::default()
+            .with_task_estimated(&task, false)
+            .render_quit_line(1_500)
+            .expect("non-zero usage renders quit line");
+        assert!(
+            !measured_quit
+                .contains(" (includes tokenizer fallback estimates — not provider-measured)"),
+            "measured usage must not include fallback disclosure: {measured_quit}"
+        );
+
+        let fallback_quit = SessionUsage::default()
+            .with_task_estimated(&task, true)
+            .render_quit_line(1_500)
+            .expect("non-zero usage renders quit line");
+        assert!(
+            fallback_quit
+                .ends_with(" (includes tokenizer fallback estimates — not provider-measured)"),
+            "fallback usage must disclose tokenizer fallback estimates in /quit line: {fallback_quit}"
+        );
+    }
+}

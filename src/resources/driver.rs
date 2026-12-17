@@ -221,22 +221,32 @@ impl SystemDriver {
             .with_context(|| format!("run {program}"))
     }
 
-    fn compose_cmd<'a>(
-        runtime: &'a str,
+    async fn compose_cmd<'a>(
+        runtime: &str,
         file: Option<&'a str>,
         tail: &[&'a str],
-    ) -> (&'a str, Vec<&'a str>) {
-        let (program, mut args) = if runtime == "podman" {
-            ("podman-compose", Vec::new())
+    ) -> (&'static str, Vec<&'a str>) {
+        let rt = if std::path::Path::new(runtime)
+            .file_name()
+            .and_then(|s| s.to_str())
+            == Some("podman")
+            || runtime == "podman"
+        {
+            crate::tools::container::ContainerRuntime::Podman
         } else {
-            ("docker", vec!["compose"])
+            crate::tools::container::ContainerRuntime::Docker
         };
+        let resolved = crate::tools::container::resolve_compose_command(rt).await;
+        let mut args = Vec::new();
+        if let Some(sub) = resolved.subcommand {
+            args.push(sub);
+        }
         if let Some(f) = file {
             args.push("-f");
             args.push(f);
         }
         args.extend_from_slice(tail);
-        (program, args)
+        (resolved.program, args)
     }
 
     async fn probe_container(&self, runtime: &str, id: &str, task_label: &str) -> Probe {
@@ -288,7 +298,8 @@ impl ResourceDriver for SystemDriver {
                 ..
             } => self.probe_container(runtime, id, task_label).await,
             ResourceHandle::Compose { runtime, dir, file } => {
-                let (program, args) = Self::compose_cmd(runtime, file.as_deref(), &["ps", "-q"]);
+                let (program, args) =
+                    Self::compose_cmd(runtime, file.as_deref(), &["ps", "-q"]).await;
                 match self.run(program, &args, Some(dir)).await {
                     Ok(out) if out.status.success() => {
                         if String::from_utf8_lossy(&out.stdout).trim().is_empty() {
@@ -371,7 +382,7 @@ impl ResourceDriver for SystemDriver {
                 Ok(())
             }
             ResourceHandle::Compose { runtime, dir, file } => {
-                let (program, args) = Self::compose_cmd(runtime, file.as_deref(), &["down"]);
+                let (program, args) = Self::compose_cmd(runtime, file.as_deref(), &["down"]).await;
                 let out = self.run(program, &args, Some(dir)).await?;
                 anyhow::ensure!(
                     out.status.success(),
@@ -506,7 +517,7 @@ impl SystemDriver {
             }
             ResourceHandle::Compose { runtime, dir, file } => {
                 let tail: &[&str] = if force { &["kill"] } else { &["stop"] };
-                let (program, args) = Self::compose_cmd(runtime, file.as_deref(), tail);
+                let (program, args) = Self::compose_cmd(runtime, file.as_deref(), tail).await;
                 let out = self.run(program, &args, Some(dir)).await?;
                 anyhow::ensure!(
                     out.status.success(),

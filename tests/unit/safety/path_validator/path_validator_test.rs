@@ -880,6 +880,138 @@ mod fd_checked_io {
         let err = opened.expect_err("a FIFO must be refused for file I/O");
         assert!(err.contains("FIFO"), "error should name the FIFO: {err}");
     }
+
+    #[test]
+    fn rejects_in_workspace_credential_segments_and_symlinks_without_denied_globs() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = root.path().canonicalize().unwrap().join("ws");
+        for dir in [
+            "src",
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".kube",
+            ".docker",
+            ".azure",
+            "secrets",
+            ".config/gcloud",
+            "Library/Keychains",
+        ] {
+            std::fs::create_dir_all(ws.join(dir)).unwrap();
+        }
+        std::fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(ws.join("src/env.rs"), "pub fn env_ok() {}\n").unwrap();
+        std::fs::write(ws.join("src/my_secrets.rs"), "pub fn sec_ok() {}\n").unwrap();
+        std::fs::write(ws.join("src/secret_redactor.rs"), "pub fn red_ok() {}\n").unwrap();
+        std::fs::write(ws.join(".dockerignore"), "target\n").unwrap();
+        std::fs::write(ws.join(".env"), "API_KEY=secret\n").unwrap();
+        std::fs::write(ws.join(".env.production"), "PROD_KEY=secret\n").unwrap();
+        std::fs::write(ws.join("db.env"), "DB_PASS=secret\n").unwrap();
+        std::fs::write(ws.join("secrets/api_key.txt"), "top-secret\n").unwrap();
+        std::fs::write(ws.join(".ssh/id_ed25519"), "KEY\n").unwrap();
+        std::fs::write(ws.join(".aws/credentials"), "[default]\n").unwrap();
+        std::fs::write(ws.join(".gnupg/secring.gpg"), "gpg\n").unwrap();
+        std::fs::write(ws.join(".kube/config"), "apiVersion: v1\n").unwrap();
+        std::fs::write(ws.join(".docker/config.json"), "{}\n").unwrap();
+        std::fs::write(ws.join(".azure/accessTokens.json"), "[]\n").unwrap();
+        std::fs::write(ws.join(".netrc"), "machine x\n").unwrap();
+        std::fs::write(ws.join(".npmrc"), "//registry/:_authToken=x\n").unwrap();
+        std::fs::write(ws.join(".pypirc"), "[pypi]\n").unwrap();
+        std::fs::write(ws.join(".config/gcloud/credentials.db"), "db\n").unwrap();
+        std::fs::write(ws.join("Library/Keychains/login.keychain-db"), "kc\n").unwrap();
+
+        // Even with empty `denied_paths`, PathValidator must reject every credential segment.
+        let validator = PathValidator::new(&make_config(vec![], vec![]), ws.clone());
+
+        for rel in [
+            ".ssh/id_ed25519",
+            ".aws/credentials",
+            ".AWS/credentials",
+            ".gnupg/secring.gpg",
+            ".kube/config",
+            ".docker/config.json",
+            ".azure/accessTokens.json",
+            ".netrc",
+            ".npmrc",
+            ".NPMRC",
+            ".pypirc",
+            ".env",
+            ".ENV",
+            ".env.production",
+            "db.env",
+            "DB.ENV",
+            "secrets",
+            "secrets/api_key.txt",
+            "SECRETS/api_key.txt",
+            ".config/gcloud/credentials.db",
+            "Library/Keychains/login.keychain-db",
+        ] {
+            assert!(
+                validator.validate(rel).is_err(),
+                "validate must reject direct in-workspace credential path `{rel}`"
+            );
+            assert!(
+                validator.validate_for_write(rel).is_err(),
+                "validate_for_write must reject direct in-workspace credential path `{rel}`"
+            );
+        }
+
+        // Workspace symlinks pointing to `.aws`, `.aws/credentials`, `.npmrc`, `.env`, or `secrets`
+        // must be rejected by both `check_symlink_safety` and `validate` / `validate_for_write`.
+        symlink(ws.join(".aws"), ws.join("src/aws_dir_link")).unwrap();
+        symlink(ws.join(".aws/credentials"), ws.join("src/aws_creds_link")).unwrap();
+        symlink(ws.join(".npmrc"), ws.join("src/npmrc_link")).unwrap();
+        symlink(ws.join(".env"), ws.join("src/dotenv_link")).unwrap();
+        symlink(ws.join("db.env"), ws.join("src/db_env_link")).unwrap();
+        symlink(ws.join("secrets"), ws.join("src/secrets_dir_link")).unwrap();
+
+        for sym in [
+            ws.join("src/aws_dir_link"),
+            ws.join("src/aws_creds_link"),
+            ws.join("src/npmrc_link"),
+            ws.join("src/dotenv_link"),
+            ws.join("src/db_env_link"),
+            ws.join("src/secrets_dir_link"),
+        ] {
+            assert!(
+                validator.check_symlink_safety(&sym).is_err(),
+                "check_symlink_safety must reject symlink to credential target `{}`",
+                sym.display()
+            );
+            assert!(
+                validator.validate(&sym.to_string_lossy()).is_err(),
+                "validate must reject symlink to credential target `{}`",
+                sym.display()
+            );
+            assert!(
+                validator
+                    .validate_for_write(&sym.to_string_lossy())
+                    .is_err(),
+                "validate_for_write must reject symlink to credential target `{}`",
+                sym.display()
+            );
+        }
+        assert!(
+            validator.validate("src/aws_dir_link/credentials").is_err(),
+            "validate must reject file accessed through directory symlink to `.aws`"
+        );
+        assert!(
+            validator
+                .validate("src/secrets_dir_link/api_key.txt")
+                .is_err(),
+            "validate must reject file accessed through directory symlink to `secrets`"
+        );
+
+        // Benign siblings (`.dockerignore`, `src/lib.rs`, `src/env.rs`, `src/my_secrets.rs`,
+        // `src/secret_redactor.rs`, `.config/app.toml`) stay allowed.
+        std::fs::write(ws.join(".config/app.toml"), "ok = true\n").unwrap();
+        assert!(validator.validate(".dockerignore").is_ok());
+        assert!(validator.validate("src/lib.rs").is_ok());
+        assert!(validator.validate("src/env.rs").is_ok());
+        assert!(validator.validate("src/my_secrets.rs").is_ok());
+        assert!(validator.validate("src/secret_redactor.rs").is_ok());
+        assert!(validator.validate(".config/app.toml").is_ok());
+    }
 }
 
 #[cfg(windows)]

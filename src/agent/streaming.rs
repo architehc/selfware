@@ -9,10 +9,20 @@ use crate::session::cache::LlmCacheEntry;
 
 /// Providers may repeat cumulative snapshots or briefly send smaller ones.
 /// Session counters and events must add only new tokens, like the run ledger.
+#[cfg(test)]
 fn streaming_usage_delta(
     previous: &mut crate::api::Usage,
     current: &crate::api::Usage,
 ) -> (u64, u64) {
+    let (prompt, completion, _) = streaming_usage_delta_with_total(previous, current);
+    (prompt, completion)
+}
+
+fn streaming_usage_delta_with_total(
+    previous: &mut crate::api::Usage,
+    current: &crate::api::Usage,
+) -> (u64, u64, u64) {
+    let prev_total = previous.total_tokens;
     let prompt = current.prompt_tokens.saturating_sub(previous.prompt_tokens) as u64;
     let completion = current
         .completion_tokens
@@ -24,6 +34,7 @@ fn streaming_usage_delta(
             .prompt_tokens
             .saturating_add(previous.completion_tokens),
     );
+    let total = previous.total_tokens.saturating_sub(prev_total) as u64;
     previous.cost = current.cost;
     previous.reasoning_tokens = match (previous.reasoning_tokens, current.reasoning_tokens) {
         (Some(a), Some(b)) => Some(a.max(b)),
@@ -37,7 +48,7 @@ fn streaming_usage_delta(
         previous.prompt_tokens_details.as_ref(),
         current.prompt_tokens_details.as_ref(),
     );
-    (prompt, completion)
+    (prompt, completion, total)
 }
 
 /// Char budget for one streaming response on a mutation task (~8k tokens).
@@ -1037,6 +1048,7 @@ impl Agent {
         let mut reasoning_ended_at: Option<std::time::Instant> = None;
         let mut native_tool_text = String::new();
         let mut active_native_tool_name: Option<String> = None;
+        let mut saw_incomplete_usage_chunk = false;
 
         loop {
             // Use select to check cancellation even when recv is waiting
@@ -1362,8 +1374,8 @@ impl Agent {
                         "Token usage: {} prompt, {} completion",
                         u.prompt_tokens, u.completion_tokens
                     );
-                    let (prompt_delta, completion_delta) =
-                        streaming_usage_delta(&mut reported_usage, &u);
+                    let (prompt_delta, completion_delta, total_delta) =
+                        streaming_usage_delta_with_total(&mut reported_usage, &u);
                     sticky_state.add_tokens(completion_delta);
                     output::record_tokens(prompt_delta, completion_delta);
                     self.session_main_loop_tokens.fetch_add(
@@ -1388,10 +1400,23 @@ impl Agent {
                         captured_cost = reported_usage.cost;
                     }
 
-                    self.emit_event(AgentEvent::TokenUsage {
-                        prompt_tokens: prompt_delta,
-                        completion_tokens: completion_delta,
-                    });
+                    let chunk_complete =
+                        coverage.is_complete() && u.total_tokens > 0 && u.is_complete_for_budget();
+                    if !chunk_complete {
+                        saw_incomplete_usage_chunk = true;
+                    }
+                    if saw_incomplete_usage_chunk {
+                        self.emit_event(AgentEvent::TokenUsageIncomplete {
+                            prompt_tokens: prompt_delta,
+                            completion_tokens: completion_delta,
+                        });
+                    } else {
+                        self.emit_event(AgentEvent::TokenUsageWithTotal {
+                            prompt_tokens: prompt_delta,
+                            completion_tokens: completion_delta,
+                            total_tokens: total_delta,
+                        });
+                    }
                 }
                 StreamChunk::Logprobs(lp) => {
                     if let Some(existing) = &mut captured_logprobs {
@@ -1518,6 +1543,7 @@ impl Agent {
         if tui_active && tui_spinner_active {
             self.emit_event(AgentEvent::SpinnerStop);
         }
+        drop(rx);
 
         // Flush the display filter: a held partial token that never became
         // markup is shown; an unclosed region stays hidden.
@@ -1662,12 +1688,32 @@ impl Agent {
 
         let expected_prompt_floor =
             crate::api::types::expected_prompt_floor_for(prompt_tokens_estimate);
-        let ledger_attempt = self
+        let stream_attempts: Vec<_> = self
             .client
             .usage_attempts()
             .into_iter()
             .skip(attempts_before)
-            .last();
+            .collect();
+        let ledger_attempt = stream_attempts.last();
+        let stream_accounted_usage = stream_attempts
+            .iter()
+            .any(|a| a.reported_fields.is_complete() || a.estimated_usage.is_some())
+            .then(|| {
+                let mut total = crate::api::types::Usage {
+                    cost: Some(0.0),
+                    ..Default::default()
+                };
+                for attempt in &stream_attempts {
+                    let mut usage = attempt.usage.clone().unwrap_or_default();
+                    if let Some(ref estimated) = attempt.estimated_usage {
+                        let cost = usage.cost;
+                        crate::api::usage::add_usage(&mut usage, estimated);
+                        usage.cost = cost;
+                    }
+                    crate::api::usage::add_response_usage(&mut total, &usage);
+                }
+                total
+            });
         let ledger_floor_verified = ledger_attempt
             .as_ref()
             .and_then(|a| a.prompt_floor_verified);
@@ -1713,7 +1759,7 @@ impl Agent {
                 completion_tokens: captured_completion_tokens,
                 total_tokens: captured_total_tokens,
                 cost: captured_cost,
-                accounted_usage: None,
+                accounted_usage: stream_accounted_usage,
                 logprobs: captured_logprobs,
                 requested_max_tokens: request_meta.requested_max_tokens,
                 effective_max_tokens: request_meta.effective_max_tokens,
@@ -1765,6 +1811,28 @@ impl Agent {
                 expected_floor,
             }
             .into());
+        }
+
+        let (est_prompt, est_completion) = stream_attempts
+            .iter()
+            .filter_map(|a| a.estimated_usage.as_ref())
+            .fold((0u64, 0u64), |(p, c), est| {
+                (
+                    p.saturating_add(est.prompt_tokens as u64),
+                    c.saturating_add(est.completion_tokens as u64),
+                )
+            });
+        let any_incomplete_attempt = stream_attempts
+            .iter()
+            .any(|a| !a.reported_fields.is_complete() || a.estimated_usage.is_some());
+        if est_prompt > 0
+            || est_completion > 0
+            || (any_incomplete_attempt && !saw_incomplete_usage_chunk)
+        {
+            self.emit_event(AgentEvent::TokenUsageIncomplete {
+                prompt_tokens: est_prompt,
+                completion_tokens: est_completion,
+            });
         }
 
         Ok((
@@ -1983,6 +2051,87 @@ mod sticky_prompt_floor_guard_tests {
                 .and_then(|a| a.prompt_floor_verified),
             Some(false)
         );
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn streaming_omitted_usage_charges_fallback_once_and_emits_incomplete_token_usage() {
+        #[derive(Default)]
+        struct Events(std::sync::Mutex<Vec<super::AgentEvent>>);
+        impl super::super::tui_events::EventEmitter for Events {
+            fn emit(&self, event: super::AgentEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        const SSE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"single fallback charge reply\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let (endpoint, _, server) =
+            crate::api::client::review_regressions::server(vec![(200, SSE)]).await;
+        let events = std::sync::Arc::new(Events::default());
+        let mut config = crate::config::Config {
+            endpoint,
+            ..Default::default()
+        };
+        config.cache.enabled = false;
+        config.agent.streaming = true;
+        let mut agent = super::Agent::new(config)
+            .await
+            .unwrap()
+            .with_event_emitter(events.clone());
+        agent.messages = vec![crate::api::types::Message::user("check single charge")];
+
+        let resp = agent.get_assistant_step_response(false).await.unwrap();
+        assert_eq!(resp.content, "single fallback charge reply");
+        let meta = resp.metadata.expect("streaming metadata must be captured");
+        assert_eq!(meta.prompt_tokens, None);
+        assert_eq!(meta.completion_tokens, None);
+        assert_eq!(meta.total_tokens, None);
+        let accounted = meta
+            .accounted_usage
+            .expect("streaming metadata must carry accounted_usage from attempt ledger");
+
+        let expected_output =
+            crate::token_count::estimate_content_tokens("single fallback charge reply");
+        let usage = agent.cumulative_token_usage();
+        assert_eq!(
+            usage.output, expected_output,
+            "omitted streaming completion tokens must be charged once ({expected_output}), never double-charged ({})",
+            usage.output
+        );
+        assert_eq!(usage.input, accounted.prompt_tokens);
+        assert_eq!(usage.output, accounted.completion_tokens);
+        assert_eq!(usage.total, accounted.total_tokens);
+        assert!(
+            agent.current_task_has_estimated_fallback(),
+            "omitted streaming usage must still mark has_estimated_fallback = true"
+        );
+
+        let recorded = events.0.lock().unwrap().clone();
+        assert!(
+            !recorded.iter().any(|e| matches!(
+                e,
+                super::AgentEvent::TokenUsage { .. }
+                    | super::AgentEvent::TokenUsageWithTotal { .. }
+            )),
+            "omitted streaming usage must never emit complete AgentEvent::TokenUsage/TokenUsageWithTotal: {recorded:?}"
+        );
+        let (inc_prompt, inc_completion, inc_count) =
+            recorded
+                .iter()
+                .fold((0u64, 0u64, 0usize), |(p, c, n), e| match e {
+                    super::AgentEvent::TokenUsageIncomplete {
+                        prompt_tokens,
+                        completion_tokens,
+                    } => (p + prompt_tokens, c + completion_tokens, n + 1),
+                    _ => (p, c, n),
+                });
+        assert_eq!(
+            inc_count, 1,
+            "expected one TokenUsageIncomplete event: {recorded:?}"
+        );
+        assert_eq!(inc_prompt, usage.input as u64);
+        assert_eq!(inc_completion, usage.output as u64);
 
         server.await.unwrap();
     }

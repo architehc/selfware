@@ -454,6 +454,7 @@ pub(crate) async fn snapshot_improve_tree(
 pub(crate) struct ImproveRollback {
     pub(crate) restored_tracked: bool,
     pub(crate) removed_untracked: Vec<std::path::PathBuf>,
+    pub(crate) failed_untracked: Vec<(std::path::PathBuf, String)>,
     pub(crate) deleted_pre_existing_untracked: Vec<std::path::PathBuf>,
     pub(crate) committed_since_head: usize,
     pub(crate) notes: Vec<String>,
@@ -476,6 +477,18 @@ impl ImproveRollback {
             bits.push(format!(
                 "{} new untracked file(s) the agent created were removed: {}",
                 self.removed_untracked.len(),
+                listed.join(", ")
+            ));
+        }
+        if !self.failed_untracked.is_empty() {
+            let listed: Vec<String> = self
+                .failed_untracked
+                .iter()
+                .map(|(p, err)| format!("{} ({err})", p.display()))
+                .collect();
+            bits.push(format!(
+                "WARNING: {} new untracked path(s) the agent created could NOT be removed and remain on disk: {}",
+                self.failed_untracked.len(),
                 listed.join(", ")
             ));
         }
@@ -502,6 +515,78 @@ impl ImproveRollback {
         bits.extend(self.notes.iter().cloned());
         bits.join("; ")
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReplayCorpusVerdict {
+    ReadyBanner(String),
+    BlockedBanner(String),
+}
+
+pub(crate) fn load_replay_attempt_trees(
+    log_files: &[std::path::PathBuf],
+) -> (
+    Vec<(std::path::PathBuf, crate::evolution::tree_log::AttemptTree)>,
+    Vec<(std::path::PathBuf, String)>,
+) {
+    use crate::evolution::tree_log::AttemptTree;
+    let mut loaded_trees = Vec::new();
+    let mut skipped_or_corrupt_trees = Vec::new();
+    for f in log_files {
+        match AttemptTree::load_from_jsonl(f) {
+            Ok(t) if !t.is_empty() => loaded_trees.push((f.clone(), t)),
+            Ok(_) => {
+                eprintln!("   Warning: skipping empty attempt tree {}", f.display());
+                skipped_or_corrupt_trees.push((f.clone(), "empty JSONL attempt tree".to_string()));
+            }
+            Err(e) => {
+                eprintln!(
+                    "   Warning: skipping corrupted attempt tree {}: {}",
+                    f.display(),
+                    e
+                );
+                skipped_or_corrupt_trees.push((f.clone(), e.to_string()));
+            }
+        }
+    }
+    (loaded_trees, skipped_or_corrupt_trees)
+}
+
+pub(crate) fn evaluate_replay_corpus_gate(
+    winner_name: &str,
+    validation_objective: f64,
+    incumbent_objective: f64,
+    kendall_w: f64,
+    beta: f64,
+    skipped_or_corrupt_trees: &[(std::path::PathBuf, String)],
+) -> ReplayCorpusVerdict {
+    use crate::ui::style::Glyphs;
+    if !skipped_or_corrupt_trees.is_empty() {
+        let listed: Vec<String> = skipped_or_corrupt_trees
+            .iter()
+            .map(|(p, reason)| format!("{} ({reason})", p.display()))
+            .collect();
+        return ReplayCorpusVerdict::BlockedBanner(format!(
+            "\n   {} Promotion BLOCKED by incomplete replay corpus: Candidate '{}' won on loaded trees (Val Obj: {:.4} vs Incumbent {:.4}, W = {:.4}, Beta = {:.2}), but {} JSONL file(s) in .selfware/attempts/ were empty or corrupt: {}. Retaining incumbent without writing active_policy.json.",
+            Glyphs::frost(),
+            winner_name,
+            validation_objective,
+            incumbent_objective,
+            kendall_w,
+            beta,
+            skipped_or_corrupt_trees.len(),
+            listed.join(", "),
+        ));
+    }
+    ReplayCorpusVerdict::ReadyBanner(format!(
+        "\n   {} Policy '{}' won on held-out validation (Val Obj: {:.4} vs Incumbent {:.4}, W = {:.4}, Beta = {:.2}). Ready for promotion.",
+        Glyphs::bloom(),
+        winner_name,
+        validation_objective,
+        incumbent_objective,
+        kendall_w,
+        beta,
+    ))
 }
 
 /// Restore the live checkout to the pre-run snapshot captured by
@@ -580,36 +665,42 @@ pub(crate) async fn rollback_improve_tree(
     .filter(|o| o.status.success())
     .map(|o| parse_untracked_nul_list(&o.stdout))
     .unwrap_or_default();
-    rollback.removed_untracked =
+    let created_untracked =
         untracked_created_during_run(&snapshot.untracked_before, &untracked_after);
-    for created in &rollback.removed_untracked {
-        let full = project_root.join(created);
-        let is_real_dir = std::fs::symlink_metadata(&full)
-            .map(|m| m.file_type().is_dir())
-            .unwrap_or(false);
-        if is_real_dir {
-            let _ = std::fs::remove_dir_all(&full);
-        } else {
-            let _ = std::fs::remove_file(&full);
-        }
-        // Prune directories the removed file populated: an agent that wrote
-        // `deep/dir/file.py` leaves an empty `deep/dir/` skeleton behind.
-        // Walking up, only directories that are genuinely empty are removed,
-        // so a pre-existing directory that happens to contain a new file keeps
-        // its other contents (it will not be empty) and is left alone.
-        let mut parent = full.parent();
-        while let Some(dir) = parent {
-            if dir == project_root {
-                break;
+    for created in created_untracked {
+        let full = project_root.join(&created);
+        let unlink_result = match std::fs::symlink_metadata(&full) {
+            Ok(m) if m.file_type().is_dir() => std::fs::remove_dir_all(&full),
+            Ok(_) => std::fs::remove_file(&full),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+        match unlink_result {
+            Ok(()) => {
+                rollback.removed_untracked.push(created);
+                // Prune directories the removed file populated: an agent that wrote
+                // `deep/dir/file.py` leaves an empty `deep/dir/` skeleton behind.
+                // Walking up, only directories that are genuinely empty are removed,
+                // so a pre-existing directory that happens to contain a new file keeps
+                // its other contents (it will not be empty) and is left alone.
+                let mut parent = full.parent();
+                while let Some(dir) = parent {
+                    if dir == project_root {
+                        break;
+                    }
+                    let empty = std::fs::read_dir(dir)
+                        .map(|mut entries| entries.next().is_none())
+                        .unwrap_or(false);
+                    if !empty {
+                        break;
+                    }
+                    let _ = std::fs::remove_dir(dir);
+                    parent = dir.parent();
+                }
             }
-            let empty = std::fs::read_dir(dir)
-                .map(|mut entries| entries.next().is_none())
-                .unwrap_or(false);
-            if !empty {
-                break;
+            Err(e) => {
+                rollback.failed_untracked.push((created, e.to_string()));
             }
-            let _ = std::fs::remove_dir(dir);
-            parent = dir.parent();
         }
     }
     rollback.deleted_pre_existing_untracked =
@@ -1140,20 +1231,7 @@ pub(crate) async fn handle_evolve_command(
             return Ok(());
         }
 
-        let mut loaded_trees = Vec::new();
-        for f in &log_files {
-            match AttemptTree::load_from_jsonl(f) {
-                Ok(t) if !t.is_empty() => loaded_trees.push((f.clone(), t)),
-                Ok(_) => {}
-                Err(e) => {
-                    eprintln!(
-                        "   Warning: skipping corrupted attempt tree {}: {}",
-                        f.display(),
-                        e
-                    );
-                }
-            }
-        }
+        let (loaded_trees, skipped_or_corrupt_trees) = load_replay_attempt_trees(&log_files);
 
         if loaded_trees.is_empty() {
             println!(
@@ -1230,10 +1308,10 @@ pub(crate) async fn handle_evolve_command(
             ),
         ];
 
-        let outcome = ReplaySimulator::evaluate_candidates_full(
+        let outcome = ReplaySimulator::evaluate_candidates_full_with_baseline(
             &discovery_trees,
             &validation_trees,
-            0.0,
+            None,
             parallel,
             &candidate_factories,
             0.2,
@@ -1244,23 +1322,7 @@ pub(crate) async fn handle_evolve_command(
         println!("│ Policy                      │ Disc Probes  │ Disc Tokens  │ Val Score    │ Val Obj J    │ Incumbent?  │");
         println!("├─────────────────────────────┼──────────────┼──────────────┼──────────────┼──────────────┼─────────────┤");
         for s in summaries {
-            let status = if s.policy_name.contains("Incumbent") {
-                "Baseline"
-            } else if s.beats_incumbent {
-                "★ Beats Inc"
-            } else {
-                "Sub-optimal"
-            };
-
-            println!(
-                "│ {:<27} │ {:>12} │ {:>12} │ {:>12.4} │ {:>12.4} │ {:<11} │",
-                s.policy_name,
-                s.discovery_probes,
-                s.discovery_tokens,
-                s.validation_terminal_score,
-                s.validation_objective,
-                status
-            );
+            println!("{}", format_replay_summary_row(s));
         }
         println!("└─────────────────────────────┴──────────────┴──────────────┴──────────────┴──────────────┴─────────────┘");
 
@@ -1309,76 +1371,98 @@ pub(crate) async fn handle_evolve_command(
                 kendall_w,
                 beta,
             } => {
-                println!(
-                    "\n   {} Policy '{}' won on held-out validation (Val Obj: {:.4} vs Incumbent {:.4}, W = {:.4}, Beta = {:.2}). Ready for promotion.",
-                    Glyphs::bloom(),
-                    winner_name,
-                    validation_objective,
-                    incumbent_objective,
-                    kendall_w,
-                    beta,
-                );
-                let mut tree_digests = Vec::new();
-                let mut tree_files = Vec::new();
-                for (p, _) in &loaded_trees {
-                    match crate::tools::file::read_to_string_capped(p, 16 * 1024 * 1024) {
-                        Ok(content) => {
-                            tree_digests.push(crate::evolution::tree_log::compute_sha256(
-                                content.as_bytes(),
-                            ));
-                            tree_files.push(p.to_string_lossy().to_string());
-                        }
-                        Err(e) => {
-                            anyhow::bail!(
-                                "Promotion aborted: cannot read tree file {}: {}",
-                                p.display(),
-                                e
-                            );
-                        }
-                    }
-                }
-                let report_digest = outcome.report_digest();
-                let evidence_hash = crate::evolution::replay::compute_policy_evidence_hash(
+                match evaluate_replay_corpus_gate(
                     &winner_name,
                     validation_objective,
                     incumbent_objective,
                     kendall_w,
                     beta,
-                    &tree_digests,
-                    &report_digest,
-                );
-                let payload = serde_json::json!({
-                    "policy_name": winner_name,
-                    "promoted_at": std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs(),
-                    "validation_objective": validation_objective,
-                    "incumbent_objective": incumbent_objective,
-                    "kendall_w": kendall_w,
-                    "beta": beta,
-                    "tree_files": tree_files,
-                    "tree_digests": tree_digests,
-                    "report_digest": report_digest,
-                    "evidence_hash": evidence_hash,
-                });
-                if dry_run {
-                    println!("   [dry-run] Skipping writing active policy to disk.");
-                } else if let Ok(json_str) = serde_json::to_string_pretty(&payload) {
-                    match write_selfware_artifact_checked(
-                        &repo_root,
-                        std::path::Path::new("active_policy.json"),
-                        json_str,
-                    ) {
-                        Ok(active_policy_path) => {
-                            println!(
-                                "   {} Persisted promoted policy to {}",
-                                Glyphs::leaf(),
-                                active_policy_path.display()
+                    &skipped_or_corrupt_trees,
+                ) {
+                    ReplayCorpusVerdict::BlockedBanner(msg) => {
+                        println!("{msg}");
+                    }
+                    ReplayCorpusVerdict::ReadyBanner(msg) => {
+                        println!("{msg}");
+                        if outcome
+                            .validation_stability
+                            .as_ref()
+                            .is_none_or(|s| s.tree_count != validation_trees.len())
+                            || outcome
+                                .discovery_stability
+                                .as_ref()
+                                .is_some_and(|s| s.tree_count != discovery_trees.len())
+                        {
+                            anyhow::bail!(
+                                "Promotion aborted: evaluated replay tree count does not match requested held-out validation set"
                             );
                         }
-                        Err(e) => {
-                            anyhow::bail!("Failed to persist promoted active policy: {}", e);
+                        let mut tree_digests = Vec::new();
+                        let mut tree_files = Vec::new();
+                        for (p, _) in &loaded_trees {
+                            match crate::tools::file::read_to_string_capped(p, 16 * 1024 * 1024) {
+                                Ok(content) => {
+                                    tree_digests.push(crate::evolution::tree_log::compute_sha256(
+                                        content.as_bytes(),
+                                    ));
+                                    tree_files.push(p.to_string_lossy().to_string());
+                                }
+                                Err(e) => {
+                                    anyhow::bail!(
+                                        "Promotion aborted: cannot read tree file {}: {}",
+                                        p.display(),
+                                        e
+                                    );
+                                }
+                            }
+                        }
+                        let report_digest = outcome.report_digest();
+                        let evidence_hash = crate::evolution::replay::compute_policy_evidence_hash(
+                            &winner_name,
+                            validation_objective,
+                            incumbent_objective,
+                            kendall_w,
+                            beta,
+                            &tree_digests,
+                            &report_digest,
+                        );
+                        let payload = serde_json::json!({
+                            "policy_name": winner_name,
+                            "promoted_at": std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs(),
+                            "validation_objective": validation_objective,
+                            "incumbent_objective": incumbent_objective,
+                            "kendall_w": kendall_w,
+                            "beta": beta,
+                            "tree_files": tree_files,
+                            "tree_digests": tree_digests,
+                            "report_digest": report_digest,
+                            "evidence_hash": evidence_hash,
+                        });
+                        if dry_run {
+                            println!("   [dry-run] Skipping writing active policy to disk.");
+                        } else if let Ok(json_str) = serde_json::to_string_pretty(&payload) {
+                            match write_selfware_artifact_checked(
+                                &repo_root,
+                                std::path::Path::new("active_policy.json"),
+                                json_str,
+                            ) {
+                                Ok(active_policy_path) => {
+                                    println!(
+                                        "   {} Persisted promoted policy to {}",
+                                        Glyphs::leaf(),
+                                        active_policy_path.display()
+                                    );
+                                }
+                                Err(e) => {
+                                    anyhow::bail!(
+                                        "Failed to persist promoted active policy: {}",
+                                        e
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -1519,18 +1603,13 @@ pub(crate) async fn handle_evolve_command(
                 dossier.degrees.degree_2_syntax.files_touched
             );
             println!(
-                "Status:      {:?} (Score: {:.4})",
+                "Status:      {:?} (Score: {})",
                 dossier.degrees.degree_4_empirical.status,
-                dossier
-                    .degrees
-                    .degree_4_empirical
-                    .composite_score
-                    .unwrap_or(0.0)
+                format_investigative_score(dossier.degrees.degree_4_empirical.composite_score)
             );
             println!(
-                "Consensus:   {} ({:.1}% approval [4-check static governance model (compile, safety, complexity, provenance)])",
-                dossier.consensus.decision,
-                dossier.consensus.consensus_score * 100.0
+                "{}",
+                format_investigative_consensus_line(&dossier.consensus)
             );
             if !dossier.findings.is_empty() {
                 println!(
@@ -1739,16 +1818,109 @@ pub(crate) async fn handle_evolve_command(
                 result.improvements.len()
             );
         }
-        println!(
-            "   SAB: {:.0} → {:.0} ({:+.1})",
-            result.initial_sab_score,
-            result.final_sab_score,
-            result.final_sab_score - result.initial_sab_score
-        );
+        println!("{}", format_evolve_score_summary_line(&result));
         println!("   Duration: {:.0}s", result.total_duration.as_secs_f64());
     }
 
     Ok(())
+}
+
+pub(crate) fn format_replay_summary_row(
+    s: &crate::evolution::replay::PolicyValidationSummary,
+) -> String {
+    let disc_tokens = if s.discovery_tokens_measured {
+        s.discovery_tokens.to_string()
+    } else {
+        "unmeasured".to_string()
+    };
+    let (val_score, val_obj, status) = if s.validation_score_measured {
+        let status = if s.policy_name.contains("Incumbent") {
+            "Baseline"
+        } else if s.beats_incumbent {
+            "★ Beats Inc"
+        } else {
+            "Sub-optimal"
+        };
+        (
+            format!("{:.4}", s.validation_terminal_score),
+            format!("{:.4}", s.validation_objective),
+            status,
+        )
+    } else {
+        (
+            "unmeasured".to_string(),
+            "unmeasured".to_string(),
+            "Unmeasured",
+        )
+    };
+
+    format!(
+        "│ {:<27} │ {:>12} │ {:>12} │ {:>12} │ {:>12} │ {:<11} │",
+        s.policy_name, s.discovery_probes, disc_tokens, val_score, val_obj, status
+    )
+}
+
+pub(crate) fn format_evolve_score_summary_line(
+    result: &crate::evolution::daemon::EvolutionResult,
+) -> String {
+    let label = if result.sab_evaluated {
+        "SAB"
+    } else {
+        "Compile+Test Pass %"
+    };
+    if !result.sab_scores_measured {
+        return format!("   {label}: unmeasured");
+    }
+    format!(
+        "   {label}: {:.0} → {:.0} ({:+.1})",
+        result.initial_sab_score,
+        result.final_sab_score,
+        result.final_sab_score - result.initial_sab_score
+    )
+}
+
+fn format_investigative_score(composite_score: Option<f64>) -> String {
+    match composite_score {
+        Some(score) => format!("{score:.4}"),
+        None => "unmeasured".to_string(),
+    }
+}
+
+fn format_investigative_consensus_line(
+    consensus: &crate::evolution::investigate::ReviewerConsensus,
+) -> String {
+    let unmeasured_panels: Vec<&str> = consensus
+        .perspectives
+        .iter()
+        .filter(|p| {
+            p.assessment.starts_with("UNMEASURED:") || p.assessment.starts_with("UNVERIFIED:")
+        })
+        .map(|p| p.name.as_str())
+        .collect();
+    let panel_note = if unmeasured_panels.is_empty() {
+        format!(
+            "4-check governance panel: {}/{} approve, {} clarify, {} quarantine, {} veto",
+            consensus.votes_approve,
+            consensus.total_reviewers,
+            consensus.votes_clarification,
+            consensus.votes_quarantine,
+            consensus.votes_veto
+        )
+    } else {
+        format!(
+            "4-check governance panel: {}/{} approve, {} unmeasured/unverified ({})",
+            consensus.votes_approve,
+            consensus.total_reviewers,
+            unmeasured_panels.len(),
+            unmeasured_panels.join(", ")
+        )
+    };
+    format!(
+        "Consensus:   {} ({:.1}% approval [{}])",
+        consensus.decision,
+        consensus.consensus_score * 100.0,
+        panel_note
+    )
 }
 
 #[cfg(all(test, unix))]
@@ -1806,5 +1978,265 @@ mod symlink_safety_tests {
             write_selfware_artifact_checked(&real_repo, Path::new("planted.json"), b"bad").is_err()
         );
         assert_eq!(std::fs::read(&outside_file).unwrap(), b"OUTSIDE_SENTINEL");
+    }
+
+    #[tokio::test]
+    async fn rollback_improve_tree_reports_failed_untracked_unlinks_honestly() {
+        use super::{
+            current_head_sha, evaluate_replay_corpus_gate, load_replay_attempt_trees,
+            rollback_improve_tree, snapshot_improve_tree, ImproveRollback, ReplayCorpusVerdict,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+
+        // 1. Render contract: failed_untracked is never claimed as removed.
+        let synthetic = ImproveRollback {
+            restored_tracked: true,
+            removed_untracked: vec![PathBuf::from("clean.txt")],
+            failed_untracked: vec![(
+                PathBuf::from("locked/stuck.txt"),
+                "Permission denied".into(),
+            )],
+            ..Default::default()
+        };
+        let rendered = synthetic.render();
+        assert!(
+            rendered.contains("1 new untracked file(s) the agent created were removed: clean.txt")
+        );
+        assert!(rendered.contains("WARNING: 1 new untracked path(s) the agent created could NOT be removed and remain on disk: locked/stuck.txt (Permission denied)"));
+
+        // 2. End-to-end filesystem unlink failure when non-root.
+        if unsafe { nix::libc::geteuid() } != 0 {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+                .args(["init"])
+                .output()
+                .unwrap();
+            crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+                .args(["config", "user.email", "test@selfware.local"])
+                .output()
+                .unwrap();
+            crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+                .args(["config", "user.name", "Test"])
+                .output()
+                .unwrap();
+            std::fs::write(root.join("tracked.txt"), "v1\n").unwrap();
+            crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+                .args(["add", "tracked.txt"])
+                .output()
+                .unwrap();
+            crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+                .args(["commit", "-m", "init"])
+                .output()
+                .unwrap();
+
+            let head = current_head_sha(root).await;
+            let snapshot = snapshot_improve_tree(root, head.as_deref()).await;
+
+            std::fs::write(root.join("removable.txt"), "bye\n").unwrap();
+            let locked_dir = root.join("locked_dir");
+            std::fs::create_dir_all(&locked_dir).unwrap();
+            let stuck_file = locked_dir.join("stuck.txt");
+            std::fs::write(&stuck_file, "still here\n").unwrap();
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+            let rb = rollback_improve_tree(root, &snapshot).await;
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            assert_eq!(rb.removed_untracked, vec![PathBuf::from("removable.txt")]);
+            assert!(!root.join("removable.txt").exists());
+            assert!(stuck_file.exists());
+            assert_eq!(rb.failed_untracked.len(), 1);
+            assert_eq!(
+                rb.failed_untracked[0].0,
+                PathBuf::from("locked_dir/stuck.txt")
+            );
+            assert!(rb.render().contains("could NOT be removed"));
+        }
+
+        // 3. Replay corpus gate blocks "Ready for promotion" on empty or corrupt JSONL trees.
+        let corpus = tempfile::tempdir().unwrap();
+        let empty_jsonl = corpus.path().join("01_empty.jsonl");
+        let corrupt_jsonl = corpus.path().join("02_corrupt.jsonl");
+        std::fs::write(&empty_jsonl, "").unwrap();
+        std::fs::write(&corrupt_jsonl, "{not-valid-json\n").unwrap();
+
+        let (loaded, skipped) =
+            load_replay_attempt_trees(&[empty_jsonl.clone(), corrupt_jsonl.clone()]);
+        assert!(loaded.is_empty());
+        assert_eq!(skipped.len(), 2);
+        let verdict =
+            evaluate_replay_corpus_gate("ParetoAdaptivePolicy", 0.91, 0.72, 0.88, 0.2, &skipped);
+        match verdict {
+            ReplayCorpusVerdict::BlockedBanner(msg) => {
+                assert!(!msg.contains("Ready for promotion"), "{msg}");
+                assert!(msg.contains("01_empty.jsonl"), "{msg}");
+                assert!(msg.contains("02_corrupt.jsonl"), "{msg}");
+            }
+            other => panic!("expected BlockedBanner, got {other:?}"),
+        }
+        assert!(matches!(
+            evaluate_replay_corpus_gate("ParetoAdaptivePolicy", 0.91, 0.72, 0.88, 0.2, &[]),
+            ReplayCorpusVerdict::ReadyBanner(ref msg) if msg.contains("Ready for promotion.")
+        ));
+    }
+}
+
+#[cfg(test)]
+mod investigative_cli_format_tests {
+    use super::{format_investigative_consensus_line, format_investigative_score};
+
+    #[test]
+    fn investigative_cli_formats_unmeasured_score_and_unmeasured_governance_honestly() {
+        use crate::evolution::investigate::investigate_attempt;
+        use crate::evolution::tree_log::{compute_sha256, AttemptNode, AttemptStatus};
+
+        assert_eq!(format_investigative_score(None), "unmeasured");
+        assert_eq!(format_investigative_score(Some(0.875)), "0.8750");
+
+        let unmeasured_node = AttemptNode {
+            id: "att-cli-unmeasured".into(),
+            parent_id: None,
+            generation: 1,
+            branch_id: "b1".into(),
+            hypothesis_id: "h1".into(),
+            description: "unmeasured attempt".into(),
+            diff_sha256: compute_sha256(b""),
+            patch: None,
+            sab_report_path: None,
+            metrics: None,
+            composite_score: None,
+            tokens_used: None,
+            wall_time_ms: 0,
+            status: AttemptStatus::CompileFailed,
+            failure_class: None,
+            failure_reason: None,
+            output_tail: None,
+            binary_sha256: None,
+            base_commit: None,
+            committed_commit: None,
+            action_type: None,
+            git_tree_id: None,
+            created_at: "2026-10-20T00:00:00Z".into(),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let fail_dossier = investigate_attempt(&unmeasured_node, tmp.path());
+        assert_eq!(
+            format_investigative_score(fail_dossier.degrees.degree_4_empirical.composite_score),
+            "unmeasured"
+        );
+        let fail_consensus_line = format_investigative_consensus_line(&fail_dossier.consensus);
+        assert!(
+            !fail_consensus_line.contains("(compile, safety, complexity, provenance)"),
+            "CLI consensus line must not claim compile/provenance model passed: {fail_consensus_line}"
+        );
+
+        let mut partial_eval = unmeasured_node;
+        let patch = "--- a/src/foo.rs\n+++ b/src/foo.rs\n@@ -1 +1 @@\n-// a\n+// b\n";
+        partial_eval.diff_sha256 = compute_sha256(patch.as_bytes());
+        partial_eval.patch = Some(patch.into());
+        partial_eval.status = AttemptStatus::Evaluated;
+        partial_eval.composite_score = Some(0.82);
+        partial_eval.wall_time_ms = 500;
+        partial_eval.metrics = Some(crate::evolution::FitnessMetrics {
+            sab_score: 82.0,
+            tokens_used: Some(1000),
+            token_budget: 100_000,
+            wall_clock_secs: 0.5,
+            timeout_secs: 60.0,
+            full_evaluation_secs: Some(0.5),
+            test_pass_pct: 100.0,
+            binary_size_mb: 10.0,
+            max_binary_size_mb: 50.0,
+            tests_passed: 10,
+            tests_total: 10,
+            visual_score: 0.0,
+            compile_verified: None,
+            test_verified: Some(true),
+            clippy_verified: None,
+            rustfmt_verified: Some(true),
+        });
+        let partial_dossier = investigate_attempt(&partial_eval, tmp.path());
+        let partial_line = format_investigative_consensus_line(&partial_dossier.consensus);
+        assert!(
+            partial_line.contains("unmeasured/unverified"),
+            "CLI consensus line must flag unmeasured panels: {partial_line}"
+        );
+        assert!(
+            partial_line.contains("Software Architecture & Code Quality")
+                && partial_line.contains("Empirical Provenance & Reproducibility"),
+            "CLI consensus line must name the unmeasured panels: {partial_line}"
+        );
+    }
+
+    #[test]
+    fn evolve_and_replay_cli_format_mode_labels_and_unmeasured_metrics_honestly() {
+        use super::{format_evolve_score_summary_line, format_replay_summary_row};
+        use crate::evolution::daemon::EvolutionResult;
+        use crate::evolution::replay::PolicyValidationSummary;
+        use std::time::Duration;
+
+        // 1. Compile-test mode (`sab_evaluated = false`) prints `Compile+Test Pass %:`, never `SAB:`.
+        let compile_test_res = EvolutionResult {
+            generations_run: 2,
+            improvements: vec![],
+            final_sab_score: 100.0,
+            initial_sab_score: 100.0,
+            total_duration: Duration::from_secs(12),
+            aborted: None,
+            outcome: "completed".into(),
+            stop_reason: None,
+            sab_evaluated: false,
+            sab_scores_measured: true,
+        };
+        let compile_line = format_evolve_score_summary_line(&compile_test_res);
+        assert_eq!(compile_line, "   Compile+Test Pass %: 100 → 100 (+0.0)");
+        assert!(!compile_line.contains("SAB:"));
+
+        // 2. Full SAB mode (`sab_evaluated = true`) prints `SAB:`.
+        let sab_res = EvolutionResult {
+            sab_evaluated: true,
+            initial_sab_score: 75.0,
+            final_sab_score: 84.0,
+            ..compile_test_res
+        };
+        let sab_line = format_evolve_score_summary_line(&sab_res);
+        assert_eq!(sab_line, "   SAB: 75 → 84 (+9.0)");
+
+        // 3. Replay table row renders `"unmeasured"` when discovery tokens or validation scores
+        //    were not observed, instead of printing `"0"` or `"0.0000"`.
+        let unmeasured_row = format_replay_summary_row(&PolicyValidationSummary {
+            policy_name: "ParetoAdaptivePolicy".into(),
+            discovery_probes: 3,
+            discovery_tokens: 0,
+            discovery_tokens_measured: false,
+            discovery_objective: -0.15,
+            validation_terminal_score: 0.0,
+            validation_objective: -0.10,
+            validation_score_measured: false,
+            beats_incumbent: false,
+        });
+        assert!(
+            unmeasured_row.contains("│   unmeasured │   unmeasured │   unmeasured │ Unmeasured  │"),
+            "expected honest unmeasured columns, got: {unmeasured_row}"
+        );
+        assert!(!unmeasured_row.contains(" 0 "));
+
+        let measured_row = format_replay_summary_row(&PolicyValidationSummary {
+            policy_name: "ParetoAdaptivePolicy".into(),
+            discovery_probes: 3,
+            discovery_tokens: 1450,
+            discovery_tokens_measured: true,
+            discovery_objective: 0.80,
+            validation_terminal_score: 0.85,
+            validation_objective: 0.82,
+            validation_score_measured: true,
+            beats_incumbent: true,
+        });
+        assert!(
+            measured_row.contains("│         1450 │       0.8500 │       0.8200 │ ★ Beats Inc │"),
+            "got: {measured_row}"
+        );
     }
 }

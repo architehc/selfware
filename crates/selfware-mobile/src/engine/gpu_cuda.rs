@@ -64,12 +64,17 @@ impl CudaDeviceInfo {
         format!("sm_{}{}", self.sm_major, self.sm_minor)
     }
 
-    /// Return usable VRAM bytes.
+    /// Honest usable VRAM in bytes: returns `min(free_mem_bytes, total_mem_bytes)`
+    /// when free VRAM was measured directly, else `0` (`AGENTS.md` Rule 4).
     pub const fn usable_vram_bytes(&self) -> u64 {
         if self.free_mem_measured {
-            self.free_mem_bytes
+            if self.free_mem_bytes < self.total_mem_bytes {
+                self.free_mem_bytes
+            } else {
+                self.total_mem_bytes
+            }
         } else {
-            self.total_mem_bytes
+            0
         }
     }
 }
@@ -104,6 +109,24 @@ impl CudaDeviceBuffer {
     pub const fn device_ptr(&self) -> u64 {
         0
     }
+}
+
+/// Batched CUDA quantized matvec job descriptor stub matching desktop `gpu_cuda::CudaMatvecJob`.
+pub struct CudaMatvecJob<'a> {
+    /// Quantization format of the slice.
+    pub qtype: GgmlType,
+    /// Resident device buffer containing the weights.
+    pub weights: &'a CudaDeviceBuffer,
+    /// Byte offset into `weights`.
+    pub byte_offset: usize,
+    /// Output rows.
+    pub out_rows: usize,
+    /// Input columns.
+    pub in_cols: usize,
+    /// Input vector slice.
+    pub x: &'a [f32],
+    /// Mutable output vector slice.
+    pub out: &'a mut [f32],
 }
 
 /// Unreachable CUDA backend handle stub on mobile.
@@ -159,6 +182,27 @@ impl CudaComputeBackend {
     ) -> Result<()> {
         bail!("NVIDIA CUDA is unavailable in selfware-mobile")
     }
+
+    /// Fail closed on multi-token matvec dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_quant_multi_token(
+        &self,
+        _qtype: GgmlType,
+        _weights: &CudaDeviceBuffer,
+        _byte_offset: usize,
+        _out_rows: usize,
+        _in_cols: usize,
+        _batch_size: usize,
+        _x: &[f32],
+        _out: &mut [f32],
+    ) -> Result<()> {
+        bail!("NVIDIA CUDA is unavailable in selfware-mobile")
+    }
+
+    /// Fail closed on batched matvec dispatch.
+    pub fn matvec_quant_batch_at_offsets(&self, _jobs: &mut [CudaMatvecJob<'_>]) -> Result<()> {
+        bail!("NVIDIA CUDA is unavailable in selfware-mobile")
+    }
 }
 
 /// Rank candidate CUDA devices (always returns error on mobile).
@@ -173,4 +217,41 @@ pub fn rank_cuda_devices(
 /// Format CUDA device list for diagnostics.
 pub fn format_cuda_devices_summary(_devs: &[CudaDeviceInfo]) -> String {
     "none (mobile build)".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_cuda_info(total: u64, free: u64, measured: bool) -> CudaDeviceInfo {
+        CudaDeviceInfo {
+            ordinal: 0,
+            name: "Stub GPU".to_string(),
+            sm_major: 8,
+            sm_minor: 9,
+            multiprocessor_count: 16,
+            total_mem_bytes: total,
+            free_mem_bytes: free,
+            free_mem_measured: measured,
+            driver_cuda_version: None,
+            warp_size: 32,
+            supports_dp4a: false,
+            nvrtc_available: false,
+        }
+    }
+
+    #[test]
+    fn unmeasured_free_vram_reports_zero_usable_bytes() {
+        let info = sample_cuda_info(16 * 1024 * 1024 * 1024, 12 * 1024 * 1024 * 1024, false);
+        assert_eq!(info.usable_vram_bytes(), 0);
+    }
+
+    #[test]
+    fn measured_free_vram_clamps_to_total_bytes() {
+        let measured = sample_cuda_info(16 * 1024 * 1024 * 1024, 10 * 1024 * 1024 * 1024, true);
+        assert_eq!(measured.usable_vram_bytes(), 10 * 1024 * 1024 * 1024);
+
+        let over_reported = sample_cuda_info(8 * 1024 * 1024 * 1024, 12 * 1024 * 1024 * 1024, true);
+        assert_eq!(over_reported.usable_vram_bytes(), 8 * 1024 * 1024 * 1024);
+    }
 }

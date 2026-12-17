@@ -113,16 +113,18 @@ fn test_metrics_from_sab_result() {
         wall_clock: std::time::Duration::from_secs(1200),
         rating: GenerationRating::Bloom,
         binary_sha256: "test".to_string(),
+        pinned_binary_bytes: Some(8 * 1024 * 1024),
         model: None,
         endpoint: None,
         run_id: "test".to_string(),
         report_path: PathBuf::from("reports/sab-test/sab_report.json"),
     };
-    let metrics = metrics_from_sab_result(&sab, Path::new("target/release/selfware"), 50.0);
+    let metrics = metrics_from_sab_result(&sab, 50.0);
     assert_eq!(metrics.sab_score, 88.5);
     assert_eq!(metrics.tokens_used, Some(250_000));
     assert_eq!(metrics.token_budget, DEFAULT_TOKEN_BUDGET);
     assert!((metrics.wall_clock_secs - 1200.0).abs() < 0.01);
+    assert!((metrics.binary_size_mb - 8.0).abs() < 1e-9);
     assert_eq!(metrics.max_binary_size_mb, 50.0);
 }
 
@@ -354,10 +356,10 @@ fn test_winner_base_revision_gate_mismatch_fails_closed() {
     assert!(err.contains("aaaa111"), "got: {err}");
     assert!(err.contains("not be like-for-like"), "got: {err}");
 
-    // Unresolvable on either side: nothing to compare, so do not fail closed.
-    assert!(winner_base_revision_gate(None, None).is_ok());
-    assert!(winner_base_revision_gate(Some("aaaa111"), None).is_ok());
-    assert!(winner_base_revision_gate(None, Some("bbbb222")).is_ok());
+    // Unresolvable on either or both sides fails closed to enforce verified like-for-like promotion.
+    assert!(winner_base_revision_gate(None, None).is_err());
+    assert!(winner_base_revision_gate(Some("aaaa111"), None).is_err());
+    assert!(winner_base_revision_gate(None, Some("bbbb222")).is_err());
 }
 
 /// Regression (C-6): when the repository `HEAD` advances during hypothesis
@@ -561,6 +563,8 @@ fn test_evolution_result_fields() {
         aborted: None,
         outcome: "completed".to_string(),
         stop_reason: None,
+        sab_evaluated: false,
+        sab_scores_measured: false,
         generations_run: 0,
         improvements: vec![],
         final_sab_score: 0.0,
@@ -578,6 +582,8 @@ fn test_evolution_result_policy_stopped_clean_exit() {
         aborted: None,
         outcome: "policy_stopped".to_string(),
         stop_reason: Some("Incumbent fixed population reached (2/2)".to_string()),
+        sab_evaluated: true,
+        sab_scores_measured: true,
         generations_run: 1,
         improvements: vec![],
         final_sab_score: 85.0,
@@ -611,6 +617,10 @@ fn make_metrics(tests_passed: usize, tests_total: usize) -> FitnessMetrics {
         tests_passed,
         tests_total,
         visual_score: 0.0,
+        compile_verified: None,
+        test_verified: None,
+        clippy_verified: None,
+        rustfmt_verified: None,
     }
 }
 
@@ -661,6 +671,7 @@ fn make_sab(scores: Vec<(&str, f64, bool)>) -> crate::evolution::fitness::SabRes
         wall_clock: Duration::from_secs(1),
         rating: GenerationRating::Grow,
         binary_sha256: "dummy".to_string(),
+        pinned_binary_bytes: Some(12 * 1024 * 1024),
         model: Some("qwen-test".to_string()),
         endpoint: Some("http://localhost:11434".to_string()),
         run_id: "test".to_string(),
@@ -756,8 +767,9 @@ fn test_evaluate_candidate_promotion_gates() {
     ));
 
     // 4. Valid winner with capability gain -> Promote
+    // Paired scenario deltas [0.0, 5.0] yield empirical SE = 2.5, so delta = 3.0 exceeds SE.
     let mut cand_metrics_capability = cand_metrics_ok.clone();
-    cand_metrics_capability.sab_score = 102.0; // capability gain exceeds SAB_NOISE_MARGIN
+    cand_metrics_capability.sab_score = 103.0; // capability gain exceeds empirical SE (2.5)
     let decision = evaluate_candidate_promotion(
         0.8,
         0.85,
@@ -6159,4 +6171,241 @@ fn test_classify_failed_candidate_test_output_records_malformed_summary_as_repai
         !blacklisted.contains("sha-harness-crash"),
         "summary-less harness failure must not be blacklisted: {blacklisted:?}"
     );
+}
+
+#[test]
+fn test_winner_baseline_provenance_gate_refuses_external_or_unbuilt_sab_binary() {
+    let commit_sha = "1111222233334444555566667777888899990000";
+    let bin_sha = "a".repeat(64);
+
+    // 1. SAB baseline freshly built from `baseline_base_commit` shadow worktree passes.
+    let verified_sab_prov = BaselineProvenance {
+        sab_mode: true,
+        baseline_built_from_commit: true,
+        baseline_provenance_verified: true,
+        baseline_binary_sha256: Some(bin_sha.clone()),
+        base_commit: Some(commit_sha.to_string()),
+    };
+    assert!(winner_baseline_provenance_gate(
+        &verified_sab_prov,
+        Some(commit_sha),
+        Some(commit_sha),
+    )
+    .is_ok());
+
+    // 2. Forced external `SELFWARE_BINARY` (`baseline_provenance_verified = false`,
+    // `baseline_built_from_commit = false`) must refuse promotion even when git SHAs match!
+    let forced_external_prov = BaselineProvenance {
+        sab_mode: true,
+        baseline_built_from_commit: false,
+        baseline_provenance_verified: false,
+        baseline_binary_sha256: Some(bin_sha),
+        base_commit: Some(commit_sha.to_string()),
+    };
+    let err =
+        winner_baseline_provenance_gate(&forced_external_prov, Some(commit_sha), Some(commit_sha))
+            .expect_err("forced external SELFWARE_BINARY must refuse promotion");
+    assert!(
+        err.contains("baseline binary provenance is unverified"),
+        "got: {err}"
+    );
+
+    // 3. SAB baseline missing binary SHA-256 digest must also refuse promotion.
+    let missing_sha_prov = BaselineProvenance {
+        sab_mode: true,
+        baseline_built_from_commit: true,
+        baseline_provenance_verified: true,
+        baseline_binary_sha256: None,
+        base_commit: Some(commit_sha.to_string()),
+    };
+    let sha_err =
+        winner_baseline_provenance_gate(&missing_sha_prov, Some(commit_sha), Some(commit_sha))
+            .expect_err("SAB baseline without binary SHA-256 must refuse promotion");
+    assert!(
+        sha_err.contains("SHA-256 provenance is missing"),
+        "got: {sha_err}"
+    );
+}
+
+#[test]
+fn test_promotion_gate_rejects_unclean_exit_on_candidate_sab_scenario() {
+    let base_metrics = make_metrics(100, 100);
+    let mut cand_metrics = make_metrics(100, 100);
+    cand_metrics.sab_score = 106.0; // well above empirical noise margin
+
+    let base_sab = make_sab(vec![("sc1", 80.0, true), ("sc2", 80.0, true)]);
+    let mut cand_sab_unclean = make_sab(vec![("sc1", 95.0, true), ("sc2", 95.0, true)]);
+    cand_sab_unclean.scenario_scores[1].clean_exit = false;
+
+    let gate_err = winner_darwinx_gate(Some(&base_sab), Some(&cand_sab_unclean))
+        .expect_err("clean_exit=false must fail winner_darwinx_gate");
+    assert!(
+        gate_err.contains("clean_exit=false") && gate_err.contains("sc2"),
+        "got: {gate_err}"
+    );
+
+    let decision = evaluate_candidate_promotion(
+        0.80,
+        0.92,
+        Some(&base_sab),
+        Some(&cand_sab_unclean),
+        &base_metrics,
+        &cand_metrics,
+        &[Some(700), Some(710)],
+    );
+    assert!(
+        matches!(decision, PromotionDecision::Reject(ref r) if r.contains("clean_exit=false")),
+        "clean_exit=false must block PromotionDecision::Promote: {decision:?}"
+    );
+}
+
+#[test]
+fn test_replicated_baseline_token_gate_blocks_noisy_single_draw_baseline() {
+    let mut base = make_metrics(100, 100);
+    base.tokens_used = Some(1200);
+    let mut cand = make_metrics(100, 100);
+    cand.tokens_used = Some(980);
+
+    // 1. Single-draw baseline (`len == 1`) is untrusted even if both candidate arms look >5% lower.
+    assert_eq!(
+        evaluate_replicated_token_term(&[Some(1200)], &[Some(980), Some(990)]),
+        None
+    );
+    let single_base_dec = evaluate_candidate_promotion_replicated(
+        0.80,
+        0.85,
+        None,
+        None,
+        &base,
+        &cand,
+        &[Some(1200)],
+        &[Some(980), Some(990)],
+    );
+    assert!(
+        matches!(single_base_dec, PromotionDecision::Reject(ref r) if r.contains("NOT trusted") && r.contains("baseline_replicates=1")),
+        "single baseline token draw must not promote within-noise candidate: {single_base_dec:?}"
+    );
+
+    // 2. Noisy high first baseline draw (1200) + normal second baseline draw (950) vs candidate [980, 990]
+    // must NOT falsely promote!
+    assert_eq!(
+        evaluate_replicated_token_term(&[Some(1200), Some(950)], &[Some(980), Some(990)]),
+        None
+    );
+    let noisy_base_dec = evaluate_candidate_promotion_replicated(
+        0.80,
+        0.85,
+        None,
+        None,
+        &base,
+        &cand,
+        &[Some(1200), Some(950)],
+        &[Some(980), Some(990)],
+    );
+    assert!(
+        matches!(noisy_base_dec, PromotionDecision::Reject(ref r) if r.contains("NOT trusted")),
+        "noisy disagreeing baseline replicates must not falsely promote: {noisy_base_dec:?}"
+    );
+
+    // 3. Two agreeing baseline replicates [1020, 1000] vs two agreeing candidate replicates [800, 820]
+    // clear >5% on every pair and promote!
+    assert_eq!(
+        evaluate_replicated_token_term(&[Some(1020), Some(1000)], &[Some(800), Some(820)]),
+        Some(true)
+    );
+    let replicated_ok = evaluate_candidate_promotion_replicated(
+        0.80,
+        0.85,
+        None,
+        None,
+        &base,
+        &cand,
+        &[Some(1020), Some(1000)],
+        &[Some(800), Some(820)],
+    );
+    assert_eq!(replicated_ok, PromotionDecision::Promote);
+}
+
+#[test]
+fn test_compile_test_baseline_provenance_requires_resolved_commit_and_created_worktree() {
+    let sha = "deadbeefcafebabe111122223333444455556666";
+
+    // 1. Both commit resolved AND shadow worktree created -> verified and passes gate.
+    let ok_prov = compile_test_baseline_provenance(Some(sha), true, None);
+    assert!(ok_prov.baseline_built_from_commit);
+    assert!(ok_prov.baseline_provenance_verified);
+    assert_eq!(ok_prov.base_commit.as_deref(), Some(sha));
+    assert!(winner_baseline_provenance_gate(&ok_prov, Some(sha), Some(sha)).is_ok());
+
+    // 2. Commit resolved, but shadow worktree creation failed -> unverified, refuses Promote!
+    let no_wt_prov = compile_test_baseline_provenance(Some(sha), false, None);
+    assert!(!no_wt_prov.baseline_built_from_commit);
+    assert!(!no_wt_prov.baseline_provenance_verified);
+    let err_no_wt = winner_baseline_provenance_gate(&no_wt_prov, Some(sha), Some(sha))
+        .expect_err("failed worktree creation must refuse promotion");
+    assert!(
+        err_no_wt.contains("baseline binary provenance is unverified"),
+        "{err_no_wt}"
+    );
+
+    // 3. Unresolvable HEAD (`baseline_base_commit = None`) and `baseline_worktree = None`
+    //    (the Grok Slice 6 Issue 1 case) -> MUST leave both flags false AND fail closed!
+    let no_head_prov = compile_test_baseline_provenance(None, false, None);
+    assert!(!no_head_prov.baseline_built_from_commit);
+    assert!(!no_head_prov.baseline_provenance_verified);
+    assert!(winner_baseline_provenance_gate(&no_head_prov, None, None).is_err());
+
+    // 4. Unresolvable HEAD even if a caller somehow passed `worktree_created = true` -> still false!
+    let unanchored_wt_prov = compile_test_baseline_provenance(None, true, None);
+    assert!(!unanchored_wt_prov.baseline_built_from_commit);
+    assert!(!unanchored_wt_prov.baseline_provenance_verified);
+    assert!(winner_baseline_provenance_gate(&unanchored_wt_prov, None, None).is_err());
+
+    // 5. Even if provenance flags were manually forced true, `(None, None)` in
+    //    `winner_base_revision_gate` fails closed.
+    let manual_prov = BaselineProvenance {
+        sab_mode: false,
+        baseline_built_from_commit: true,
+        baseline_provenance_verified: true,
+        baseline_binary_sha256: None,
+        base_commit: None,
+    };
+    let rev_err = winner_baseline_provenance_gate(&manual_prov, None, None)
+        .expect_err("missing revisions on both arms must fail closed");
+    assert!(rev_err.contains("like-for-like"), "{rev_err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_run_lock_guard_drop_preserves_lock_file_when_replaced_inode_is_locked() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo_root = temp.path();
+    let guard = RunLockGuard::acquire(repo_root, "run-race-safe").unwrap();
+    let lock_path = guard.lock_path.clone();
+
+    // Simulate inode replacement before `RunLockGuard::drop` runs its re-lock unlink check:
+    // the new inode is held under `LOCK_EX` by another descriptor and must survive `drop(guard)`.
+    std::fs::remove_file(&lock_path).unwrap();
+    let replacement = std::fs::File::create(&lock_path).unwrap();
+    let rc = unsafe {
+        nix::libc::flock(
+            replacement.as_raw_fd(),
+            nix::libc::LOCK_EX | nix::libc::LOCK_NB,
+        )
+    };
+    assert_eq!(rc, 0);
+    let rep_meta = replacement.metadata().unwrap();
+    let rep_dev_ino = (rep_meta.dev(), rep_meta.ino());
+
+    drop(guard);
+
+    let after_meta = std::fs::symlink_metadata(&lock_path)
+        .expect("replacement locked per-run lock file must not be unlinked by stale drop");
+    assert_eq!((after_meta.dev(), after_meta.ino()), rep_dev_ino);
+    unsafe {
+        nix::libc::flock(replacement.as_raw_fd(), nix::libc::LOCK_UN);
+    }
 }

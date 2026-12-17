@@ -2,6 +2,11 @@ package design.selfware.substrate.bridge
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.nio.charset.StandardCharsets
+import java.security.KeyFactory
+import java.security.MessageDigest
+import java.security.Signature
+import java.security.spec.X509EncodedKeySpec
 import java.util.Locale
 
 /** Safe `#RRGGBB` hex parser falling back deterministically to Selfware Amber (`#E07A24`). */
@@ -71,23 +76,58 @@ enum class KvPrecision(val wireValue: Byte, val label: String) {
     AUTO(0, "Auto (RotatedQ4_0 Preferred)"),
     ROTATED_Q4_0(1, "RotatedQ4_0 (4-bit FWHT)"),
     Q8_0(2, "Q8_0 (8-bit)"),
-    F16(3, "F16 (16-bit)");
+    F16(3, "F16 (16-bit)"),
+    Q4_0(4, "4-BIT Q4_0"),
+    GSQ_Q4_0(5, "4-BIT GSQ Q4_0"),
+    ROTATED_Q4K2V(6, "RotatedQ4K2V (K4/V2 TurboQuant)");
 
     companion object {
-        fun fromWire(value: Int): KvPrecision =
-            entries.firstOrNull { it.wireValue.toInt() == value } ?: ROTATED_Q4_0
+        val RotatedQ4K2V: KvPrecision
+            get() = ROTATED_Q4K2V
 
-        fun fromJsonAny(raw: Any?): KvPrecision = when (raw) {
-            is Number -> fromWire(raw.toInt())
-            is String -> when (raw.lowercase()) {
+        fun fromWire(value: Int): KvPrecision =
+            fromWireOrNull(value) ?: ROTATED_Q4_0
+
+        fun fromWireOrNull(value: Int): KvPrecision? =
+            entries.firstOrNull { it.wireValue.toInt() == value }
+
+        fun fromJsonAnyOrNull(raw: Any?): KvPrecision? = when (raw) {
+            null, JSONObject.NULL -> null
+            is Boolean, is JSONObject, is JSONArray -> null
+            is Int -> fromWireOrNull(raw)
+            is Long -> if (raw in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) fromWireOrNull(raw.toInt()) else null
+            is Double -> if (raw.isFinite() && raw % 1.0 == 0.0 && raw >= Int.MIN_VALUE.toDouble() && raw <= Int.MAX_VALUE.toDouble()) {
+                fromWireOrNull(raw.toInt())
+            } else {
+                null
+            }
+            is Float -> if (raw.isFinite() && raw % 1.0f == 0.0f && raw >= Int.MIN_VALUE.toFloat() && raw <= Int.MAX_VALUE.toFloat()) {
+                fromWireOrNull(raw.toInt())
+            } else {
+                null
+            }
+            is Number -> {
+                val d = raw.toDouble()
+                if (d.isFinite() && d % 1.0 == 0.0 && d >= Int.MIN_VALUE.toDouble() && d <= Int.MAX_VALUE.toDouble()) {
+                    fromWireOrNull(d.toInt())
+                } else {
+                    null
+                }
+            }
+            is String -> when (raw.trim().lowercase(Locale.US)) {
                 "auto" -> AUTO
-                "rotatedq4_0", "rotated_q4_0", "q4_0" -> ROTATED_Q4_0
+                "rotatedq4_0", "rotated_q4_0" -> ROTATED_Q4_0
+                "rotated_q4k2v", "rotatedq4k2v" -> ROTATED_Q4K2V
+                "q4_0" -> Q4_0
+                "gsq_q4_0", "gsqq4_0" -> GSQ_Q4_0
                 "q8_0", "q8" -> Q8_0
                 "f16", "fp16" -> F16
-                else -> ROTATED_Q4_0
+                else -> null
             }
-            else -> ROTATED_Q4_0
+            else -> null
         }
+
+        fun fromJsonAny(raw: Any?): KvPrecision? = fromJsonAnyOrNull(raw)
     }
 }
 
@@ -104,10 +144,11 @@ enum class MobileThermalLevel(val wireValue: Byte, val label: String) {
     NOMINAL(0, "Nominal"),
     FAIR(1, "Fair"),
     SERIOUS(2, "Serious"),
-    CRITICAL(3, "Critical")
+    CRITICAL(3, "Critical"),
+    UNMEASURED(-1, "Unmeasured")
 }
 
-/** All 24 native Jetpack Compose declarative widget primitives (15 original + 9 Phase 4 interactive). */
+/** All 27 native Jetpack Compose declarative widget primitives (15 original + 9 Phase 4 interactive + 3 M2.2 adaptive). */
 enum class UiNodeKind(val wireName: String) {
     // Original 15
     VStack("VStack"),
@@ -134,7 +175,11 @@ enum class UiNodeKind(val wireName: String) {
     NumberInput("NumberInput"),
     SegmentedControl("SegmentedControl"),
     DatePicker("DatePicker"),
-    SearchBar("SearchBar");
+    SearchBar("SearchBar"),
+    // M2.2 Adaptive 3
+    SuggestionChips("SuggestionChips"),
+    KanbanBoard("KanbanBoard"),
+    FlashcardDeck("FlashcardDeck");
 
     companion object {
         fun fromWire(name: String): UiNodeKind =
@@ -203,7 +248,19 @@ data class UiNode(
     val options: List<String> = emptyList(),
     val selected: String? = null,
     val includeTime: Boolean? = null,
-    val filterFields: List<String> = emptyList()
+    val filterFields: List<String> = emptyList(),
+    // M2.2 SuggestionChips / KanbanBoard / FlashcardDeck properties
+    val sourceKey: String? = null,
+    val maxChips: Int? = null,
+    val titleField: String? = null,
+    val statusField: String? = null,
+    val moveActionId: String? = null,
+    val frontField: String? = null,
+    val backField: String? = null,
+    val stabilityField: String? = null,
+    val difficultyField: String? = null,
+    val dueField: String? = null,
+    val reviewActionId: String? = null
 ) {
     fun distinctKinds(maxDepth: Int = 32): Set<UiNodeKind> {
         val acc = mutableSetOf(kind)
@@ -269,18 +326,47 @@ data class VerifiedModelEntry(
     val loaded: Boolean
 )
 
+enum class LedgerSecurityStatus(val wireValue: String, val displayBadge: String) {
+    MEASURED("measured", "MEASURED"),
+    UNKNOWN_BLOCKED("unknown_blocked", "UNKNOWN / BLOCKED")
+}
+
 data class PrivacyLedger(
     val privacyMode: PrivacyMode,
     val airGapLocked: Boolean,
     val cloudBytesSent: Long,
     val lanBytesSent: Long,
-    val kvPrecision: KvPrecision,
-    val kvCacheBytes: Long,
-    val kvCompressionRatio: Double,
-    val vaultEncrypted: Boolean,
+    val kvPrecision: KvPrecision? = null,
+    val kvCacheBytes: Long? = null,
+    val kvCompressionRatio: Double? = null,
+    val vaultEncrypted: Boolean? = null,
     val activeModels: List<VerifiedModelEntry>,
-    val lastAuditTimestamp: String? = null
-)
+    val lastAuditTimestamp: String? = null,
+    val cloudBytesMeasured: Boolean = true,
+    val lanBytesMeasured: Boolean = true,
+    val egressBlocks: Long = 0L,
+    val consentBlocks: Long = 0L,
+    val securityStatus: LedgerSecurityStatus = LedgerSecurityStatus.MEASURED
+) {
+    val isFailClosedBlocked: Boolean
+        get() = securityStatus == LedgerSecurityStatus.UNKNOWN_BLOCKED ||
+            !cloudBytesMeasured ||
+            !lanBytesMeasured
+
+    val cloudBytesDisplay: String
+        get() = if (!cloudBytesMeasured || isFailClosedBlocked || cloudBytesSent < 0L) {
+            "UNKNOWN / BLOCKED"
+        } else {
+            "$cloudBytesSent B"
+        }
+
+    val lanBytesDisplay: String
+        get() = if (!lanBytesMeasured || isFailClosedBlocked || lanBytesSent < 0L) {
+            "UNKNOWN / BLOCKED"
+        } else {
+            "$lanBytesSent B"
+        }
+}
 
 data class VoiceIntentResult(
     val intent: String,
@@ -294,7 +380,7 @@ data class DeviceProbeReport(
     val totalRamBytes: Long,
     val availableRamBytes: Long,
     val deviceTier: String,
-    val recommendedKvPrecision: KvPrecision,
+    val recommendedKvPrecision: KvPrecision? = null,
     val recommendedMaxContext: Int,
     val gpuBackend: String
 )
@@ -306,16 +392,52 @@ data class LoadedModelsReport(
     val routerReady: Boolean,
     val builderReady: Boolean,
     val backend: String,
-    val kvPrecision: KvPrecision,
+    val kvPrecision: KvPrecision? = null,
     val verifiedModels: List<VerifiedModelEntry> = emptyList(),
     val memoryMode: String = "offline",
-    val error: String? = null
+    val error: String? = null,
+    val routerVerified: Boolean? = null
 ) {
+    private val hasExplicitUnverifiedRouterEntry: Boolean
+        get() = verifiedModels.any { entry ->
+            val key = "${entry.id} ${entry.filename} ${entry.role}".lowercase(Locale.US)
+            val isRouterModel = key.contains("functiongemma") || key.contains("router")
+            isRouterModel && entry.role != "unverified-local-model" && !entry.sha256Verified
+        }
+
+    val hasVerifiedRouter: Boolean
+        get() = routerVerified == true || verifiedModels.any { entry ->
+            val key = "${entry.id} ${entry.filename} ${entry.role}".lowercase(Locale.US)
+            (key.contains("functiongemma") || key.contains("router")) && entry.sha256Verified
+        }
+
+    val hasVerifiedBuilder: Boolean
+        get() = verifiedModels.any { entry ->
+            val key = "${entry.id} ${entry.filename} ${entry.role}".lowercase(Locale.US)
+            (key.contains("lfm") || key.contains("builder")) && entry.sha256Verified
+        }
+
     val isNeuralLiveReady: Boolean
-        get() = (routerReady && builderReady) ||
-            (ok && builderReady &&
-                memoryMode.equals("single_resident_swap", ignoreCase = true) &&
-                verifiedModels.any { it.sha256Verified })
+        get() {
+            if (routerVerified == false || hasExplicitUnverifiedRouterEntry) return false
+            return (routerReady && builderReady) ||
+                (ok && builderReady &&
+                    memoryMode.equals("single_resident_swap", ignoreCase = true) &&
+                    verifiedModels.any { it.sha256Verified })
+        }
+
+    /**
+     * Strict production Neural Live gate (`P1 #7`): requires BOTH a SHA-256 verified router
+     * AND a SHA-256 verified builder before claiming `NEURAL LIVE`.
+     */
+    val isVerifiedNeuralLiveReady: Boolean
+        get() = ok &&
+            routerVerified != false &&
+            !hasExplicitUnverifiedRouterEntry &&
+            builderReady &&
+            (routerReady || memoryMode.equals("single_resident_swap", ignoreCase = true)) &&
+            hasVerifiedRouter &&
+            hasVerifiedBuilder
 
     /** Alias for `memoryMode` reflecting Rust's `residency_policy` (`dual_resident`, `single_resident_swap`, etc.). */
     val residency: String
@@ -342,6 +464,25 @@ data class VoiceCommandResult(
     val error: String? = null
 )
 
+/** Completion fence token preventing stale async/widget completions from clobbering newer app/version state (`P1 #7`). */
+data class WidgetOperationFence(
+    val opGeneration: Long,
+    val appId: String,
+    val expectedVersion: Int
+) {
+    fun acceptsCompletion(
+        currentGeneration: Long,
+        activeAppId: String?,
+        currentVersion: Int?
+    ): Boolean {
+        if (opGeneration <= 0L || expectedVersion < 1) return false
+        if (opGeneration != currentGeneration) return false
+        if (activeAppId == null || activeAppId != appId) return false
+        if (currentVersion == null || currentVersion != expectedVersion) return false
+        return true
+    }
+}
+
 /** Response from `sw_mobile_dispatch_action`. */
 data class ActionDispatchResult(
     val ok: Boolean,
@@ -350,8 +491,396 @@ data class ActionDispatchResult(
     val renderedState: RenderedAppState,
     val spokenReply: String? = null,
     val exportPath: String? = null,
-    val error: String? = null
+    val error: String? = null,
+    val expectedVersion: Int? = null,
+    val opGeneration: Long? = null
 )
+
+/** Prosody-planned spoken clause emitted by the encoder-only JEPA voice planner. */
+data class JepaSpokenClause(
+    val text: String,
+    val pitchMultiplier: Double = 1.0,
+    val rateMultiplier: Double = 1.0,
+    val pauseAfterMs: Int = 0,
+    val visemeHint: String = "rest"
+)
+
+/** Low-latency conversational voice acknowledgment plan returned by `sw_mobile_jepa_suggest_next_steps`. */
+data class JepaNaturalVoicePlan(
+    val fullText: String,
+    val clauses: List<JepaSpokenClause> = emptyList(),
+    val estimatedTotalMs: Int = 0,
+    val planningLatencyUs: Long = 0L
+)
+
+/** Single next-step Micro-App chip predicted by `sw_mobile_jepa_suggest_next_steps`. */
+data class JepaNextStepSuggestion(
+    val id: String,
+    val chipLabel: String,
+    val voicePrompt: String,
+    val rationale: String,
+    val confidence: Double,
+    val energyScore: Double
+)
+
+/** Complete honest telemetry and next-step output returned by `sw_mobile_jepa_suggest_next_steps`. */
+data class JepaPredictionReport(
+    val suggestions: List<JepaNextStepSuggestion> = emptyList(),
+    val speculativeVoiceAck: JepaNaturalVoicePlan = JepaNaturalVoicePlan(fullText = ""),
+    val encoderLatencyUs: Long = 0L,
+    val generatedTokens: Int = 0,
+    val modelFootprintBytes: Int = 0,
+    val neuralFusionUsed: Boolean = false,
+    val latentDim: Int = 128
+)
+
+/** Tactile haptic pattern emitted by Airlock or Seeker preflight blocks (`warning_double`). */
+data class HapticTriggerSpec(
+    val pattern: String,
+    val intensity: Double = 0.9,
+    val durationMs: Int = 120
+)
+
+/** Finding emitted by `sw_mobile_airlock_sanitize_outbound_share`. */
+data class AirlockFinding(
+    val code: String,
+    val count: Int,
+    val summary: String
+)
+
+/** Verdict and sanitized output returned by `sw_mobile_airlock_sanitize_outbound_share`. */
+data class AirlockShareReport(
+    val sanitizedText: String,
+    val blocked: Boolean,
+    val modified: Boolean,
+    val secretsRedacted: Int = 0,
+    val piiRedacted: Int = 0,
+    val urlTrackersStripped: Int = 0,
+    val exifTagsStripped: Int = 0,
+    val gpsTagsRemaining: Int = 0,
+    val findings: List<AirlockFinding> = emptyList(),
+    val sanitizedAttachmentBase64: String? = null,
+    val hapticTrigger: HapticTriggerSpec? = null
+)
+
+/** Finding emitted by `sw_mobile_seeker_tx_preflight`. */
+data class PreflightFinding(
+    val code: String,
+    val severity: String,
+    val summary: String,
+    val instructionIndex: Int? = null,
+    val programId: String? = null,
+    val detail: String? = null
+)
+
+enum class PreflightSecurityVerdict(val wireValue: String, val displayBadge: String) {
+    SAFE("safe", "SAFE"),
+    WARN("warn", "WARNING"),
+    BLOCK("block", "BLOCKED"),
+    UNKNOWN_BLOCKED("unknown_blocked", "UNKNOWN / BLOCKED");
+
+    companion object {
+        fun fromStrictWire(raw: String?): PreflightSecurityVerdict? =
+            when (raw?.trim()?.lowercase(Locale.US)) {
+                "safe" -> SAFE
+                "warn", "warning" -> WARN
+                "block", "blocked" -> BLOCK
+                else -> null
+            }
+    }
+}
+
+/** Offline Solana MWA 2.0 preflight report returned by `sw_mobile_seeker_tx_preflight`. */
+data class SeekerTxPreflightReport(
+    val riskLevel: String,
+    val verdict: String,
+    val requiresExplicitBlock: Boolean,
+    val findings: List<PreflightFinding> = emptyList(),
+    val explanation: String = "",
+    val hapticTrigger: HapticTriggerSpec? = null,
+    val decodedInstructionCount: Int = 0,
+    val securityVerdict: PreflightSecurityVerdict =
+        PreflightSecurityVerdict.fromStrictWire(verdict) ?: PreflightSecurityVerdict.UNKNOWN_BLOCKED
+) {
+    val isFailClosedBlocked: Boolean
+        get() = requiresExplicitBlock ||
+            securityVerdict == PreflightSecurityVerdict.BLOCK ||
+            securityVerdict == PreflightSecurityVerdict.UNKNOWN_BLOCKED
+}
+
+/** Validated `selfware://mesh/pair?...` metadata returned by `sw_mobile_mesh_parse_pairing_uri`. */
+data class MeshParsedPairingUri(
+    val version: Int,
+    val endpoint: String,
+    val desktopPublicKeyHex: String,
+    val fingerprint: String,
+    val fingerprintVerified: Boolean,
+    val privacyTier: String,
+    val totpCode: String,
+    val timestampMs: Long
+)
+
+/** Signed pairing handshake returned by `sw_mobile_pair_lan_node`. */
+data class MeshPairHandshakeBundle(
+    val endpoint: String,
+    val pairUrl: String,
+    val desktopPublicKeyHex: String,
+    val desktopFingerprintHex: String,
+    val deviceId: String,
+    val devicePublicKeyHex: String,
+    val deviceFingerprintHex: String,
+    val totpCode: String,
+    val timestampMs: Long,
+    val requestBodyJson: String,
+    val cloudBytesSent: Long = 0L
+)
+
+/** Signed remote tool approval decision returned by `sw_mobile_decide_remote_approval`. */
+data class MeshApprovalDecisionBundle(
+    val approvalId: String,
+    val decision: String,
+    val biometricModality: String,
+    val deviceId: String,
+    val devicePublicKeyHex: String,
+    val timestampMs: Long,
+    val requestBodyJson: String,
+    val cloudBytesSent: Long = 0L,
+    val biometricChallengeNonce: String = "",
+    val biometricPubkeyHex: String = "",
+    val biometricAssertionSigHex: String = ""
+)
+
+/** Hex & slug validation helpers matching `src/evolve/server/device_mesh.rs`. */
+object MeshWireValidator {
+    private val ED25519_SPKI_PREFIX = byteArrayOf(
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00
+    )
+
+    fun isValidHex(raw: String, expectedBytes: Int? = null): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.length % 2 != 0) return false
+        if (expectedBytes != null && trimmed.length != expectedBytes * 2) return false
+        return trimmed.all { ch ->
+            ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
+        }
+    }
+
+    fun decodeHexOrNull(raw: String, expectedBytes: Int? = null): ByteArray? {
+        val trimmed = raw.trim()
+        if (!isValidHex(trimmed, expectedBytes)) return null
+        return ByteArray(trimmed.length / 2) { idx ->
+            val hi = Character.digit(trimmed[idx * 2], 16)
+            val lo = Character.digit(trimmed[idx * 2 + 1], 16)
+            if (hi < 0 || lo < 0) return null
+            ((hi shl 4) or lo).toByte()
+        }
+    }
+
+    fun encodeHex(bytes: ByteArray): String =
+        bytes.joinToString("") { b -> String.format(Locale.US, "%02x", b.toInt() and 0xff) }
+
+    fun sha256Hex(bytes: ByteArray): String =
+        encodeHex(MessageDigest.getInstance("SHA-256").digest(bytes))
+
+    fun isValidMeshSlug(raw: String, minLen: Int = 2, maxLen: Int = 64): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.length < minLen || trimmed.length > maxLen) return false
+        if (trimmed.contains("..") || trimmed.contains(':')) return false
+        val first = trimmed[0]
+        if (!first.isLetterOrDigit() || first.code >= 128) return false
+        return trimmed.all { ch ->
+            (ch in '0'..'9') || (ch in 'a'..'z') || (ch in 'A'..'Z') || ch == '-' || ch == '_' || ch == '.'
+        }
+    }
+
+    fun buildPairedAckTranscript(
+        deviceId: String,
+        devicePublicKeyHex: String,
+        timestampMs: Long
+    ): String =
+        "selfware-mesh-paired-ack:v1:${deviceId.trim()}:${devicePublicKeyHex.trim().lowercase(Locale.US)}:$timestampMs"
+
+    fun buildPollApprovalsTranscript(
+        deviceId: String,
+        timestampMs: Long
+    ): String =
+        "selfware-mesh-poll-approvals:v1:${deviceId.trim()}:$timestampMs"
+
+    fun buildBiometricAssertionTranscript(
+        deviceId: String,
+        approvalId: String,
+        biometricChallengeNonce: String,
+        payloadSha256: String,
+        decision: String,
+        timestampMs: Long,
+        biometricModality: String
+    ): String {
+        val dev = deviceId.trim()
+        val appr = approvalId.trim()
+        val nonce = biometricChallengeNonce.trim().lowercase(Locale.US)
+        val sha = payloadSha256.trim().lowercase(Locale.US)
+        val dec = decision.trim().lowercase(Locale.US)
+        val mod = biometricModality.trim().lowercase(Locale.US)
+        return "selfware-mesh-biometric-assertion:v1:$dev:$appr:$nonce:$sha:$dec:$timestampMs:$mod"
+    }
+
+    /**
+     * Verifies a 64-byte RFC 8032 Ed25519 signature over `messageUtf8` using JCA `Ed25519` (JDK 15+ / Android API 33+).
+     * Returns `null` only if the host JCA runtime lacks an `Ed25519` provider (in which case JNI Rust verification must confirm).
+     */
+    fun verifyEd25519SignatureOrNull(
+        publicKey32: ByteArray,
+        messageUtf8: ByteArray,
+        signature64: ByteArray
+    ): Boolean? {
+        if (publicKey32.size != 32 || signature64.size != 64) return false
+        return try {
+            val spki = ByteArray(ED25519_SPKI_PREFIX.size + 32)
+            System.arraycopy(ED25519_SPKI_PREFIX, 0, spki, 0, ED25519_SPKI_PREFIX.size)
+            System.arraycopy(publicKey32, 0, spki, ED25519_SPKI_PREFIX.size, 32)
+            val keyFactory = KeyFactory.getInstance("Ed25519")
+            val pubKey = keyFactory.generatePublic(X509EncodedKeySpec(spki))
+            val verifier = Signature.getInstance("Ed25519")
+            verifier.initVerify(pubKey)
+            verifier.update(messageUtf8)
+            verifier.verify(signature64)
+        } catch (_: java.security.NoSuchAlgorithmException) {
+            null
+        } catch (_: Exception) {
+            false
+        }
+    }
+}
+
+/** Authenticated headers attached to `GET /api/mesh/approvals`. */
+data class MeshSignedPollHeaders(
+    val deviceId: String,
+    val timestampMs: Long,
+    val signatureHex: String
+) {
+    init {
+        require(MeshWireValidator.isValidMeshSlug(deviceId, 2, 64)) {
+            "Invalid mesh poll header device_id '$deviceId'"
+        }
+        require(timestampMs > 0L) {
+            "Invalid mesh poll header timestamp_ms ($timestampMs)"
+        }
+        require(MeshWireValidator.isValidHex(signatureHex, 64)) {
+            "Mesh poll header signature_hex must be 128 hex characters (64 bytes)"
+        }
+    }
+
+    val httpHeaders: Map<String, String>
+        get() = mapOf(
+            HEADER_DEVICE to deviceId,
+            HEADER_TIMESTAMP to timestampMs.toString(),
+            HEADER_SIGNATURE to signatureHex.lowercase(Locale.US)
+        )
+
+    companion object {
+        const val HEADER_DEVICE: String = "x-selfware-mesh-device"
+        const val HEADER_TIMESTAMP: String = "x-selfware-mesh-ts"
+        const val HEADER_SIGNATURE: String = "x-selfware-mesh-sig"
+    }
+}
+
+/** Remote pending approval card returned in `GET /api/mesh/approvals` matching `PendingApprovalCard` in `device_mesh.rs`. */
+data class MeshRemoteApprovalCard(
+    val approvalId: String,
+    val toolName: String,
+    val riskLabel: String,
+    val summary: String,
+    val diffOrPreview: String,
+    val payloadSha256: String,
+    val biometricChallengeNonce: String,
+    val createdAtMs: Long = 0L,
+    val expiresAtMs: Long = 0L
+) {
+    val hasValidWireFields: Boolean
+        get() = MeshWireValidator.isValidMeshSlug(approvalId, 4, 64) &&
+            toolName.isNotBlank() &&
+            MeshWireValidator.isValidHex(payloadSha256, 32) &&
+            MeshWireValidator.isValidMeshSlug(biometricChallengeNonce, 8, 128)
+}
+
+/** Decoded `{ approvals: [...], count: Int, cloud_bytes_sent: 0 }` envelope from `GET /api/mesh/approvals`. */
+data class MeshPollApprovalsEnvelope(
+    val approvals: List<MeshRemoteApprovalCard>,
+    val count: Int,
+    val cloudBytesSent: Long = 0L
+)
+
+/** Verified desktop response from `POST /api/mesh/pair`. */
+data class MeshPairServerAck(
+    val status: String,
+    val hubId: String,
+    val deviceId: String,
+    val deviceFingerprintHex: String,
+    val desktopPublicKeyHex: String,
+    val desktopFingerprintHex: String,
+    val desktopSignatureHex: String,
+    val upstreamPrivacyTier: String,
+    val stateVersion: Long,
+    val cloudBytesSent: Long,
+    val biometricHardwareAttested: Boolean = false
+)
+
+/** Verified desktop response from `POST /api/mesh/approvals/{id}/decide`. */
+data class MeshDecisionServerAck(
+    val status: String,
+    val approvalId: String,
+    val decision: String,
+    val permissionAnswer: String,
+    val payloadSha256: String,
+    val toctouVerified: Boolean,
+    val biometricKeySignatureValid: Boolean,
+    val hardwareAttestationVerified: Boolean,
+    val biometricVerified: Boolean,
+    val cloudBytesSent: Long
+)
+
+/** Measured socket outcome recorded via `sw_mobile_record_network_outcome`. */
+data class NetworkSocketOutcome(
+    val purpose: String,
+    val url: String,
+    val resolvedIp: String? = null,
+    val method: String = "GET",
+    val statusCode: Int? = null,
+    val txBytes: Long = 0L,
+    val rxBytes: Long = 0L,
+    val blocked: Boolean = false,
+    val blockReason: String? = null,
+    val hardLocked: Boolean = false,
+    val deviceId: String? = null,
+    val devicePublicKeyHex: String? = null,
+    val timestampMs: Long? = null,
+    val desktopPublicKeyHex: String? = null,
+    val desktopFingerprintHex: String? = null,
+    val desktopSignatureHex: String? = null
+) {
+    fun toJsonString(): String = JSONObject().apply {
+        put("purpose", purpose)
+        put("endpoint", url)
+        put("url", url)
+        put("method", method)
+        put("tx_bytes", txBytes.coerceAtLeast(0L))
+        put("rx_bytes", rxBytes.coerceAtLeast(0L))
+        put("lan_bytes_sent", txBytes.coerceAtLeast(0L))
+        put("lan_bytes_received", rxBytes.coerceAtLeast(0L))
+        put("blocked", blocked)
+        put("egress_blocked", blocked)
+        put("hard_locked", hardLocked)
+        if (!resolvedIp.isNullOrBlank()) put("resolved_ip", resolvedIp)
+        if (statusCode != null) put("status_code", statusCode)
+        if (!blockReason.isNullOrBlank()) put("block_reason", blockReason)
+        if (!deviceId.isNullOrBlank()) put("device_id", deviceId)
+        if (!devicePublicKeyHex.isNullOrBlank()) put("device_public_key_hex", devicePublicKeyHex)
+        if (timestampMs != null && timestampMs > 0L) put("timestamp_ms", timestampMs)
+        if (!desktopPublicKeyHex.isNullOrBlank()) put("desktop_public_key_hex", desktopPublicKeyHex)
+        if (!desktopFingerprintHex.isNullOrBlank()) put("desktop_fingerprint_hex", desktopFingerprintHex)
+        if (!desktopSignatureHex.isNullOrBlank()) put("desktop_signature_hex", desktopSignatureHex)
+    }.toString()
+}
 
 internal fun formatScalarValue(raw: Any?): String = when (raw) {
     null, JSONObject.NULL -> ""
@@ -583,11 +1112,7 @@ object SelfwareJsonParser {
             valueKey != null -> valueKey
             else -> null
         }
-        val duration = when {
-            obj.has("duration_seconds") -> obj.optInt("duration_seconds")
-            obj.has("durationSeconds") -> obj.optInt("durationSeconds")
-            else -> null
-        }
+        val duration = obj.firstNullableInt("duration_seconds", "durationSeconds")
 
         return UiNode(
             id = id,
@@ -637,7 +1162,18 @@ object SelfwareJsonParser {
             options = options,
             selected = obj.firstString("selected"),
             includeTime = obj.firstNullableBool("include_time", "includeTime"),
-            filterFields = filterFields
+            filterFields = filterFields,
+            sourceKey = obj.firstString("source_key", "sourceKey", "key", "value_key", "valueKey"),
+            maxChips = obj.firstNullableInt("max_chips", "maxChips"),
+            titleField = obj.firstString("title_field", "titleField"),
+            statusField = obj.firstString("status_field", "statusField"),
+            moveActionId = obj.firstString("move_action_id", "moveActionId"),
+            frontField = obj.firstString("front_field", "frontField"),
+            backField = obj.firstString("back_field", "backField"),
+            stabilityField = obj.firstString("stability_field", "stabilityField"),
+            difficultyField = obj.firstString("difficulty_field", "difficultyField"),
+            dueField = obj.firstString("due_field", "dueField"),
+            reviewActionId = obj.firstString("review_action_id", "reviewActionId")
         )
     }
 
@@ -726,12 +1262,12 @@ object SelfwareJsonParser {
                             id = raw,
                             name = raw,
                             filename = if (raw.endsWith(".gguf")) raw else "$raw.gguf",
-                            role = "verified-local-model",
+                            role = "unverified-local-model",
                             quantization = "gguf",
                             sizeBytes = 0L,
                             sha256 = "",
-                            sha256Verified = true,
-                            loaded = true
+                            sha256Verified = false,
+                            loaded = false
                         )
                     )
                 }
@@ -785,6 +1321,14 @@ object SelfwareJsonParser {
         val rawKvPrecision = src.firstNonNullAny("kv_precision", "kvPrecision")
             ?: root.firstNonNullAny("kv_precision", "kvPrecision")
 
+        val explicitRouterVerified = src.firstNullableBool(
+            "router_verified", "routerVerified",
+            "router_available", "routerAvailable"
+        ) ?: root.firstNullableBool(
+            "router_verified", "routerVerified",
+            "router_available", "routerAvailable"
+        )
+
         return LoadedModelsReport(
             ok = root.optBoolean("ok", src.optBoolean("ok", false)),
             modelsDir = src.firstNonBlankString("models_dir", "modelsDir")
@@ -793,10 +1337,11 @@ object SelfwareJsonParser {
             routerReady = routerReady,
             builderReady = builderReady,
             backend = backend,
-            kvPrecision = KvPrecision.fromJsonAny(rawKvPrecision),
+            kvPrecision = KvPrecision.fromJsonAnyOrNull(rawKvPrecision),
             verifiedModels = models,
             memoryMode = residency,
-            error = root.firstNonBlankString("error") ?: src.firstNonBlankString("error")
+            error = root.firstNonBlankString("error") ?: src.firstNonBlankString("error"),
+            routerVerified = explicitRouterVerified
         )
     }
 
@@ -857,9 +1402,24 @@ object SelfwareJsonParser {
             obj.firstNullableInt("generated_tokens", "generatedTokens") ?: telemetryGenerated
         ).coerceAtLeast(0)
 
+        val rawMode = InferenceMode.fromWire(obj.firstString("inference_mode", "inferenceMode"))
+        val routerModeRaw = routerTelemetry?.firstNonBlankString("inference_mode", "inferenceMode")
+        val builderModeRaw = builderTelemetry?.firstNonBlankString("inference_mode", "inferenceMode")
+        val explicitRouterVerified = obj.firstNullableBool("router_verified", "routerVerified")
+            ?: routerTelemetry?.firstNullableBool("router_verified", "routerVerified", "sha256_verified", "sha256Verified")
+        val routerDisqualifiesLive =
+            explicitRouterVerified == false ||
+                (routerModeRaw != null && InferenceMode.fromWire(routerModeRaw) != InferenceMode.NEURAL_LIVE) ||
+                (builderModeRaw != null && InferenceMode.fromWire(builderModeRaw) != InferenceMode.NEURAL_LIVE)
+        val effectiveInferenceMode = if (rawMode == InferenceMode.NEURAL_LIVE && routerDisqualifiesLive) {
+            InferenceMode.OFFLINE_DETERMINISTIC
+        } else {
+            rawMode
+        }
+
         return VoiceCommandResult(
             ok = obj.optBoolean("ok", false),
-            inferenceMode = InferenceMode.fromWire(obj.firstString("inference_mode", "inferenceMode")),
+            inferenceMode = effectiveInferenceMode,
             toolName = obj.firstString("tool_name", "toolName", "tool") ?: "",
             spokenReply = obj.firstString("spoken_reply", "spokenReply") ?: "",
             activeAppId = obj.firstString("active_app_id", "activeAppId") ?: bundle?.appId ?: renderedState?.appId,
@@ -905,7 +1465,11 @@ object SelfwareJsonParser {
                 ?: inner?.firstString("spoken_reply", "spokenReply"),
             exportPath = obj.firstString("export_path", "exportPath")
                 ?: inner?.firstString("export_path", "exportPath"),
-            error = obj.firstNonBlankString("error") ?: inner?.firstNonBlankString("error")
+            error = obj.firstNonBlankString("error") ?: inner?.firstNonBlankString("error"),
+            expectedVersion = obj.firstNullableInt("expected_version", "expectedVersion")
+                ?: inner?.firstNullableInt("expected_version", "expectedVersion"),
+            opGeneration = obj.firstNullableLong("op_generation", "opGeneration")
+                ?: inner?.firstNullableLong("op_generation", "opGeneration")
         )
     }
 
@@ -937,17 +1501,45 @@ object SelfwareJsonParser {
         return parsePrivacyLedgerObject(root, obj)
     }
 
-    private fun parsePrivacyLedgerObject(root: JSONObject, obj: JSONObject): PrivacyLedger {
-        val rawMode = obj.opt("privacy_mode") ?: obj.opt("privacyMode")
-        val mode = when (rawMode) {
-            is Number -> PrivacyMode.fromWire(rawMode.toInt())
-            is String -> if (rawMode.lowercase().contains("lan")) {
-                PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING
-            } else {
-                PrivacyMode.SOVEREIGN_DEVICE_ONLY
-            }
-            else -> PrivacyMode.SOVEREIGN_DEVICE_ONLY
+    private fun parsePrivacyModeStrict(rawMode: Any?): PrivacyMode? = when (rawMode) {
+        null, JSONObject.NULL, is Boolean, is JSONObject, is JSONArray -> null
+        is Int -> when (rawMode) {
+            0 -> PrivacyMode.SOVEREIGN_DEVICE_ONLY
+            1 -> PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING
+            else -> null
         }
+        is Long -> when (rawMode) {
+            0L -> PrivacyMode.SOVEREIGN_DEVICE_ONLY
+            1L -> PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING
+            else -> null
+        }
+        is Number -> {
+            val d = rawMode.toDouble()
+            when {
+                !d.isFinite() || d % 1.0 != 0.0 -> null
+                d.toInt() == 0 -> PrivacyMode.SOVEREIGN_DEVICE_ONLY
+                d.toInt() == 1 -> PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING
+                else -> null
+            }
+        }
+        is String -> when (rawMode.trim().lowercase(Locale.US)) {
+            "sovereign_device_only", "sovereigndeviceonly", "air_gap", "airgap", "0" ->
+                PrivacyMode.SOVEREIGN_DEVICE_ONLY
+            "allow_private_lan_pairing", "allowprivatelanpairing", "private_lan", "private_lan_pairing", "1" ->
+                PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING
+            else -> null
+        }
+        else -> null
+    }
+
+    private fun parsePrivacyLedgerObject(root: JSONObject, obj: JSONObject): PrivacyLedger {
+        val rawMode = obj.firstNonNullAny("privacy_mode", "privacyMode")
+            ?: root.firstNonNullAny("privacy_mode", "privacyMode")
+        val strictMode = parsePrivacyModeStrict(rawMode)
+        val strictCloudBytes = obj.firstNullableLong("cloud_bytes_sent", "cloudBytesSent")
+            ?.takeIf { it >= 0L }
+        val strictLanBytes = obj.firstNullableLong("lan_bytes_sent", "lanBytesSent")
+            ?.takeIf { it >= 0L }
 
         val models = mutableListOf<VerifiedModelEntry>()
         (obj.optJSONArray("verified_models") ?: obj.optJSONArray("active_models") ?: obj.optJSONArray("activeModels"))?.let { arr ->
@@ -957,26 +1549,66 @@ object SelfwareJsonParser {
             }
         }
 
+        val egressBlocks = obj.firstNullableLong("egress_blocks", "egressBlocks")?.coerceAtLeast(0L) ?: 0L
+        val consentBlocks = obj.firstNullableLong("consent_blocks", "consentBlocks")?.coerceAtLeast(0L) ?: 0L
+        val allSecurityFieldsValid = strictMode != null && strictCloudBytes != null && strictLanBytes != null
+
+        if (!allSecurityFieldsValid) {
+            return PrivacyLedger(
+                privacyMode = strictMode ?: PrivacyMode.SOVEREIGN_DEVICE_ONLY,
+                airGapLocked = false,
+                cloudBytesSent = strictCloudBytes ?: -1L,
+                lanBytesSent = strictLanBytes ?: -1L,
+                kvPrecision = KvPrecision.fromJsonAnyOrNull(obj.opt("kv_precision") ?: obj.opt("kvPrecision")),
+                kvCacheBytes = obj.firstNullableLong("kv_cache_bytes", "kvCacheBytes")?.takeIf { it >= 0L },
+                kvCompressionRatio = obj.firstNullableDouble("kv_compression_ratio", "kvCompressionRatio"),
+                vaultEncrypted = obj.firstNullableBool("vault_encrypted", "vaultEncrypted"),
+                activeModels = models,
+                lastAuditTimestamp = obj.firstString("last_audit_timestamp", "lastAuditTimestamp"),
+                cloudBytesMeasured = strictCloudBytes != null,
+                lanBytesMeasured = strictLanBytes != null,
+                egressBlocks = egressBlocks,
+                consentBlocks = consentBlocks,
+                securityStatus = LedgerSecurityStatus.UNKNOWN_BLOCKED
+            )
+        }
+
+        val resolvedMode = strictMode!!
+        val airGapLocked = root.firstNullableBool("airgapped")
+            ?: obj.firstNullableBool("air_gap_locked", "airGapLocked")
+            ?: (resolvedMode == PrivacyMode.SOVEREIGN_DEVICE_ONLY)
+
         return PrivacyLedger(
-            privacyMode = mode,
-            airGapLocked = root.firstBool(
-                "airgapped",
-                defaultValue = obj.firstBool("air_gap_locked", "airGapLocked", defaultValue = mode == PrivacyMode.SOVEREIGN_DEVICE_ONLY)
-            ),
-            cloudBytesSent = obj.firstLong("cloud_bytes_sent", "cloudBytesSent", defaultValue = 0L),
-            lanBytesSent = obj.firstLong("lan_bytes_sent", "lanBytesSent", defaultValue = 0L),
-            kvPrecision = KvPrecision.fromJsonAny(obj.opt("kv_precision") ?: obj.opt("kvPrecision")),
-            kvCacheBytes = obj.firstLong("kv_cache_bytes", "kvCacheBytes", defaultValue = 0L),
-            kvCompressionRatio = obj.firstDouble("kv_compression_ratio", "kvCompressionRatio", defaultValue = 3.56),
-            vaultEncrypted = obj.firstBool("vault_encrypted", "vaultEncrypted", defaultValue = true),
+            privacyMode = resolvedMode,
+            airGapLocked = airGapLocked,
+            cloudBytesSent = strictCloudBytes!!,
+            lanBytesSent = strictLanBytes!!,
+            kvPrecision = KvPrecision.fromJsonAnyOrNull(obj.opt("kv_precision") ?: obj.opt("kvPrecision")),
+            kvCacheBytes = obj.firstNullableLong("kv_cache_bytes", "kvCacheBytes")?.takeIf { it >= 0L },
+            kvCompressionRatio = obj.firstNullableDouble("kv_compression_ratio", "kvCompressionRatio"),
+            vaultEncrypted = obj.firstNullableBool("vault_encrypted", "vaultEncrypted"),
             activeModels = models,
-            lastAuditTimestamp = obj.firstString("last_audit_timestamp", "lastAuditTimestamp")
+            lastAuditTimestamp = obj.firstString("last_audit_timestamp", "lastAuditTimestamp"),
+            cloudBytesMeasured = true,
+            lanBytesMeasured = true,
+            egressBlocks = egressBlocks,
+            consentBlocks = consentBlocks,
+            securityStatus = LedgerSecurityStatus.MEASURED
         )
     }
 
     private fun parseVerifiedModelEntry(m: JSONObject, idx: Int): VerifiedModelEntry {
         val modelId = m.firstString("model_id", "id") ?: "local-model-$idx"
         val filename = m.optString("filename", "$modelId.gguf")
+        val hasExplicitSha256Key = m.has("sha256")
+        val sha256 = if (hasExplicitSha256Key && !m.isNull("sha256")) {
+            m.optString("sha256", "").trim()
+        } else {
+            ""
+        }
+        val rawVerified = m.firstNullableBool("sha256_verified", "sha256Verified") ?: false
+        val sha256Verified = if (hasExplicitSha256Key && sha256.isEmpty()) false else rawVerified
+        val loaded = m.firstNullableBool("loaded") ?: sha256Verified
         return VerifiedModelEntry(
             id = modelId,
             name = m.firstString("name") ?: modelId,
@@ -984,9 +1616,9 @@ object SelfwareJsonParser {
             role = m.optString("role", "verified-local-model"),
             quantization = m.firstString("quantization", "quant_format") ?: "unknown",
             sizeBytes = m.firstLong("size_bytes", "sizeBytes", defaultValue = 0L),
-            sha256 = m.optString("sha256", ""),
-            sha256Verified = m.firstBool("sha256_verified", "sha256Verified", defaultValue = false),
-            loaded = m.optBoolean("loaded", true)
+            sha256 = sha256,
+            sha256Verified = sha256Verified,
+            loaded = loaded
         )
     }
 
@@ -1034,11 +1666,502 @@ object SelfwareJsonParser {
             totalRamBytes = totalRamBytes,
             availableRamBytes = availableRamBytes,
             deviceTier = deviceTier,
-            recommendedKvPrecision = KvPrecision.fromJsonAny(recommendedKv),
+            recommendedKvPrecision = KvPrecision.fromJsonAnyOrNull(recommendedKv),
             recommendedMaxContext = maxContext,
             gpuBackend = gpuBackend
         )
     }
+
+    fun parseJepaPredictionReport(json: String): JepaPredictionReport {
+        val root = JSONObject(json)
+        if (root.has("ok") && !root.optBoolean("ok", true)) {
+            throw IllegalStateException(root.optString("error", "sw_mobile_jepa_suggest_next_steps failed"))
+        }
+        val obj = root.optJSONObject("report") ?: root
+        val sugArr = obj.optJSONArray("suggestions") ?: JSONArray()
+        val suggestions = List(sugArr.length()) { idx ->
+            val s = sugArr.getJSONObject(idx)
+            JepaNextStepSuggestion(
+                id = s.firstString("id") ?: "chip-$idx",
+                chipLabel = s.firstString("chip_label", "chipLabel") ?: "",
+                voicePrompt = s.firstString("voice_prompt", "voicePrompt") ?: "",
+                rationale = s.firstString("rationale") ?: "",
+                confidence = s.firstDouble("confidence", defaultValue = 0.0),
+                energyScore = s.firstDouble("energy_score", "energyScore", defaultValue = 1.0)
+            )
+        }
+        val ackObj = obj.optJSONObject("speculative_voice_ack") ?: obj.optJSONObject("speculativeVoiceAck")
+        val ack = if (ackObj != null) {
+            val clauseArr = ackObj.optJSONArray("clauses") ?: JSONArray()
+            val clauses = List(clauseArr.length()) { idx ->
+                val c = clauseArr.getJSONObject(idx)
+                JepaSpokenClause(
+                    text = c.firstString("text") ?: "",
+                    pitchMultiplier = c.firstDouble("pitch_multiplier", "pitchMultiplier", defaultValue = 1.0),
+                    rateMultiplier = c.firstDouble("rate_multiplier", "rateMultiplier", defaultValue = 1.0),
+                    pauseAfterMs = c.firstInt("pause_after_ms", "pauseAfterMs", defaultValue = 0),
+                    visemeHint = c.firstString("viseme_hint", "visemeHint") ?: "rest"
+                )
+            }
+            JepaNaturalVoicePlan(
+                fullText = ackObj.firstString("full_text", "fullText") ?: "",
+                clauses = clauses,
+                estimatedTotalMs = ackObj.firstInt("estimated_total_ms", "estimatedTotalMs", defaultValue = 0),
+                planningLatencyUs = ackObj.firstLong("planning_latency_us", "planningLatencyUs", defaultValue = 0L)
+            )
+        } else {
+            JepaNaturalVoicePlan(fullText = "")
+        }
+        return JepaPredictionReport(
+            suggestions = suggestions,
+            speculativeVoiceAck = ack,
+            encoderLatencyUs = obj.firstLong("encoder_latency_us", "encoderLatencyUs", defaultValue = 0L),
+            generatedTokens = obj.firstInt("generated_tokens", "generatedTokens", defaultValue = 0),
+            modelFootprintBytes = obj.firstInt("model_footprint_bytes", "modelFootprintBytes", defaultValue = 0),
+            neuralFusionUsed = obj.firstBool("neural_fusion_used", "neuralFusionUsed", defaultValue = false),
+            latentDim = obj.firstInt("latent_dim", "latentDim", defaultValue = 128)
+        )
+    }
+
+    fun parseAirlockShareReport(json: String): AirlockShareReport {
+        val root = JSONObject(json)
+        if (root.has("ok") && !root.optBoolean("ok", true)) {
+            throw IllegalStateException(root.optString("error", "sw_mobile_airlock_sanitize_outbound_share failed"))
+        }
+        val obj = root.optJSONObject("report") ?: root
+        val findingsArr = obj.optJSONArray("findings") ?: JSONArray()
+        val findings = MutableList(findingsArr.length()) { idx ->
+            val f = findingsArr.getJSONObject(idx)
+            AirlockFinding(
+                code = f.firstString("code") ?: "finding",
+                count = f.firstInt("count", defaultValue = 1),
+                summary = f.firstString("summary") ?: ""
+            )
+        }
+        val haptic = (obj.optJSONObject("haptic_trigger") ?: obj.optJSONObject("hapticTrigger"))
+            ?.let { parseHapticTrigger(it) }
+
+        val explicitBlocked = obj.firstNullableBool("blocked")
+        val hasSanitizedTextKey =
+            (obj.has("sanitized_text") && !obj.isNull("sanitized_text") && obj.opt("sanitized_text") is String) ||
+                (obj.has("sanitizedText") && !obj.isNull("sanitizedText") && obj.opt("sanitizedText") is String)
+
+        if (explicitBlocked == null || !hasSanitizedTextKey) {
+            findings.add(
+                AirlockFinding(
+                    code = "unknown_blocked_missing_security_verdict",
+                    count = 1,
+                    summary = "UNKNOWN / BLOCKED: Airlock response omitted required blocked or sanitized_text fields"
+                )
+            )
+            return AirlockShareReport(
+                sanitizedText = "",
+                blocked = true,
+                modified = obj.firstNullableBool("modified") ?: false,
+                secretsRedacted = obj.firstInt("secrets_redacted", "secretsRedacted", defaultValue = 0),
+                piiRedacted = obj.firstInt("pii_redacted", "piiRedacted", defaultValue = 0),
+                urlTrackersStripped = obj.firstInt("url_trackers_stripped", "urlTrackersStripped", defaultValue = 0),
+                exifTagsStripped = obj.firstInt("exif_tags_stripped", "exifTagsStripped", defaultValue = 0),
+                gpsTagsRemaining = obj.firstInt("gps_tags_remaining", "gpsTagsRemaining", defaultValue = 0),
+                findings = findings,
+                sanitizedAttachmentBase64 = null,
+                hapticTrigger = haptic ?: HapticTriggerSpec(pattern = "warning_double", intensity = 0.9, durationMs = 120)
+            )
+        }
+
+        val sanitizedText = if (obj.has("sanitized_text") && !obj.isNull("sanitized_text")) {
+            obj.optString("sanitized_text", "")
+        } else {
+            obj.optString("sanitizedText", "")
+        }
+
+        return AirlockShareReport(
+            sanitizedText = sanitizedText,
+            blocked = explicitBlocked,
+            modified = obj.firstBool("modified", defaultValue = false),
+            secretsRedacted = obj.firstInt("secrets_redacted", "secretsRedacted", defaultValue = 0),
+            piiRedacted = obj.firstInt("pii_redacted", "piiRedacted", defaultValue = 0),
+            urlTrackersStripped = obj.firstInt("url_trackers_stripped", "urlTrackersStripped", defaultValue = 0),
+            exifTagsStripped = obj.firstInt("exif_tags_stripped", "exifTagsStripped", defaultValue = 0),
+            gpsTagsRemaining = obj.firstInt("gps_tags_remaining", "gpsTagsRemaining", defaultValue = 0),
+            findings = findings,
+            sanitizedAttachmentBase64 = obj.firstNonBlankString("sanitized_attachment_base64", "sanitizedAttachmentBase64"),
+            hapticTrigger = haptic
+        )
+    }
+
+    fun parseSeekerTxPreflightReport(json: String): SeekerTxPreflightReport {
+        val root = JSONObject(json)
+        if (root.has("ok") && !root.optBoolean("ok", true)) {
+            throw IllegalStateException(root.optString("error", "sw_mobile_seeker_tx_preflight failed"))
+        }
+        val obj = root.optJSONObject("report") ?: root
+        val findingsArr = obj.optJSONArray("findings") ?: JSONArray()
+        val findings = List(findingsArr.length()) { idx ->
+            val f = findingsArr.getJSONObject(idx)
+            PreflightFinding(
+                code = f.firstString("code") ?: "unknown",
+                severity = f.firstString("severity") ?: "warn",
+                summary = f.firstString("summary") ?: "",
+                instructionIndex = f.firstNullableInt("instruction_index", "instructionIndex"),
+                programId = f.firstNonBlankString("program_id", "programId"),
+                detail = f.firstNonBlankString("detail")
+            )
+        }
+        val haptic = (obj.optJSONObject("haptic_trigger") ?: obj.optJSONObject("hapticTrigger"))
+            ?.let { parseHapticTrigger(it) }
+
+        val rawVerdict = obj.firstNonBlankString("verdict")?.lowercase(Locale.US)
+        val rawRiskLevel = obj.firstNonBlankString("risk_level", "riskLevel")?.lowercase(Locale.US)
+        val rawExplicitBlock = obj.firstNullableBool("requires_explicit_block", "requiresExplicitBlock")
+        val strictSecurityVerdict = PreflightSecurityVerdict.fromStrictWire(rawVerdict)
+
+        // Fail closed (`P1 #7`): missing or unrecognized verdict, risk_level, or requires_explicit_block -> UNKNOWN_BLOCKED!
+        if (strictSecurityVerdict == null || rawRiskLevel.isNullOrEmpty() || rawExplicitBlock == null) {
+            val rawExplanation = obj.firstString("explanation").orEmpty()
+            return SeekerTxPreflightReport(
+                riskLevel = PreflightSecurityVerdict.UNKNOWN_BLOCKED.wireValue,
+                verdict = PreflightSecurityVerdict.UNKNOWN_BLOCKED.wireValue,
+                requiresExplicitBlock = true,
+                findings = findings,
+                explanation = rawExplanation.ifBlank {
+                    "UNKNOWN / BLOCKED: preflight response omitted required security verdict fields."
+                },
+                hapticTrigger = haptic ?: HapticTriggerSpec(pattern = "warning_double", intensity = 0.9, durationMs = 120),
+                decodedInstructionCount = obj.firstInt("decoded_instruction_count", "decodedInstructionCount", defaultValue = 0),
+                securityVerdict = PreflightSecurityVerdict.UNKNOWN_BLOCKED
+            )
+        }
+
+        return SeekerTxPreflightReport(
+            riskLevel = rawRiskLevel,
+            verdict = rawVerdict ?: strictSecurityVerdict.wireValue,
+            requiresExplicitBlock = rawExplicitBlock || strictSecurityVerdict == PreflightSecurityVerdict.BLOCK,
+            findings = findings,
+            explanation = obj.firstString("explanation") ?: "",
+            hapticTrigger = haptic,
+            decodedInstructionCount = obj.firstInt("decoded_instruction_count", "decodedInstructionCount", defaultValue = 0),
+            securityVerdict = strictSecurityVerdict
+        )
+    }
+
+    fun parseMeshPairingUriReport(json: String): MeshParsedPairingUri {
+        val root = JSONObject(json)
+        if (root.has("ok") && !root.optBoolean("ok", true)) {
+            throw IllegalStateException(root.optString("error", "sw_mobile_mesh_parse_pairing_uri failed"))
+        }
+        return MeshParsedPairingUri(
+            version = root.firstInt("version", defaultValue = 1),
+            endpoint = root.firstString("endpoint") ?: "",
+            desktopPublicKeyHex = root.firstString("desktop_public_key_hex", "desktopPublicKeyHex") ?: "",
+            fingerprint = root.firstString("fingerprint") ?: "",
+            fingerprintVerified = root.firstBool("fingerprint_verified", "fingerprintVerified", defaultValue = false),
+            privacyTier = root.firstString("privacy_tier", "privacyTier") ?: "private_lan_compute",
+            totpCode = root.firstString("totp_code", "totpCode") ?: "",
+            timestampMs = root.firstLong("timestamp_ms", "timestampMs", defaultValue = 0L)
+        )
+    }
+
+    fun parseMeshPairHandshakeBundle(json: String): MeshPairHandshakeBundle {
+        val root = JSONObject(json)
+        if (root.has("ok") && !root.optBoolean("ok", true)) {
+            throw IllegalStateException(root.optString("error", "sw_mobile_pair_lan_node failed"))
+        }
+        val reqBody = root.optJSONObject("request_body") ?: JSONObject()
+        return MeshPairHandshakeBundle(
+            endpoint = root.firstString("endpoint") ?: "",
+            pairUrl = root.firstString("pair_url", "pairUrl") ?: "",
+            desktopPublicKeyHex = root.firstString("desktop_public_key_hex", "desktopPublicKeyHex") ?: "",
+            desktopFingerprintHex = root.firstString("desktop_fingerprint_hex", "desktopFingerprintHex") ?: "",
+            deviceId = root.firstString("device_id", "deviceId") ?: "",
+            devicePublicKeyHex = root.firstString("device_public_key_hex", "devicePublicKeyHex") ?: "",
+            deviceFingerprintHex = root.firstString("device_fingerprint_hex", "deviceFingerprintHex") ?: "",
+            totpCode = root.firstString("totp_code", "totpCode") ?: "",
+            timestampMs = root.firstLong("timestamp_ms", "timestampMs", defaultValue = 0L),
+            requestBodyJson = reqBody.toString(),
+            cloudBytesSent = root.firstLong("cloud_bytes_sent", "cloudBytesSent", defaultValue = 0L)
+        )
+    }
+
+    fun parseMeshApprovalDecisionBundle(json: String): MeshApprovalDecisionBundle {
+        val root = JSONObject(json)
+        if (root.has("ok") && !root.optBoolean("ok", true)) {
+            val err = root.firstNonBlankString("error") ?: "sw_mobile_decide_remote_approval failed"
+            val detail = root.firstNonBlankString("detail")
+            throw IllegalStateException(if (detail != null && detail != err) "$err: $detail" else err)
+        }
+        val reqBody = root.optJSONObject("request_body") ?: JSONObject()
+        return MeshApprovalDecisionBundle(
+            approvalId = root.firstString("approval_id", "approvalId") ?: "",
+            decision = root.firstString("decision") ?: "",
+            biometricModality = root.firstString("biometric_modality", "biometricModality") ?: "",
+            deviceId = root.firstString("device_id", "deviceId") ?: "",
+            devicePublicKeyHex = root.firstString("device_public_key_hex", "devicePublicKeyHex") ?: "",
+            timestampMs = root.firstLong("timestamp_ms", "timestampMs", defaultValue = 0L),
+            requestBodyJson = reqBody.toString(),
+            cloudBytesSent = root.firstLong("cloud_bytes_sent", "cloudBytesSent", defaultValue = 0L),
+            biometricChallengeNonce = root.firstString("biometric_challenge_nonce", "biometricChallengeNonce")
+                ?: reqBody.firstString("biometric_challenge_nonce").orEmpty(),
+            biometricPubkeyHex = root.firstString("biometric_pubkey_hex", "biometricPubkeyHex")
+                ?: reqBody.firstString("biometric_pubkey_hex", "biometric_p256_pubkey_hex").orEmpty(),
+            biometricAssertionSigHex = root.firstString("biometric_assertion_sig_hex", "biometricAssertionSigHex")
+                ?: reqBody.firstString("biometric_assertion_sig_hex", "biometric_p256_sig_der_hex").orEmpty()
+        )
+    }
+
+    fun parseMeshSignedPollHeaders(json: String): MeshSignedPollHeaders {
+        val root = JSONObject(json)
+        if (root.has("ok") && !root.optBoolean("ok", true)) {
+            val err = root.firstNonBlankString("error") ?: "sw_mobile_sign_mesh_poll_headers failed"
+            val detail = root.firstNonBlankString("detail")
+            throw IllegalStateException(if (detail != null && detail != err) "$err: $detail" else err)
+        }
+        val nested = root.optJSONObject("headers")
+        val deviceId = nested?.firstNonBlankString(MeshSignedPollHeaders.HEADER_DEVICE)
+            ?: root.firstNonBlankString(MeshSignedPollHeaders.HEADER_DEVICE, "device_id", "deviceId")
+            ?: throw IllegalArgumentException("Missing x-selfware-mesh-device in signed poll headers")
+        val tsMs = root.firstNullableLong("timestamp_ms", "timestampMs", MeshSignedPollHeaders.HEADER_TIMESTAMP)
+            ?: nested?.firstNullableLong(MeshSignedPollHeaders.HEADER_TIMESTAMP)
+            ?: throw IllegalArgumentException("Missing x-selfware-mesh-ts in signed poll headers")
+        val sigHex = nested?.firstNonBlankString(MeshSignedPollHeaders.HEADER_SIGNATURE)
+            ?: root.firstNonBlankString(MeshSignedPollHeaders.HEADER_SIGNATURE, "signature_hex", "signatureHex")
+            ?: throw IllegalArgumentException("Missing x-selfware-mesh-sig in signed poll headers")
+        return MeshSignedPollHeaders(
+            deviceId = deviceId.trim(),
+            timestampMs = tsMs,
+            signatureHex = sigHex.trim().lowercase(Locale.US)
+        )
+    }
+
+    fun parseMeshPollApprovalsEnvelope(json: String): MeshPollApprovalsEnvelope {
+        val root = JSONObject(json)
+        if (root.has("error") && !root.isNull("error") && !root.has("approvals")) {
+            val err = root.firstNonBlankString("error") ?: "mesh_poll_error"
+            val detail = root.firstNonBlankString("detail")
+            throw IllegalStateException(if (detail != null) "$err: $detail" else err)
+        }
+        val arr = root.optJSONArray("approvals")
+            ?: throw IllegalArgumentException("Desktop approvals response missing 'approvals' array")
+        val declaredCount = root.firstNullableInt("count")
+            ?: throw IllegalArgumentException("Desktop approvals response missing 'count' integer")
+        if (declaredCount != arr.length()) {
+            throw IllegalArgumentException(
+                "Desktop approvals envelope count mismatch: declared $declaredCount, actual ${arr.length()}"
+            )
+        }
+        val cloudBytes = if (root.has("cloud_bytes_sent") && !root.isNull("cloud_bytes_sent")) {
+            root.firstNullableLong("cloud_bytes_sent")
+                ?: throw IllegalArgumentException("Malformed cloud_bytes_sent in mesh approvals envelope")
+        } else {
+            0L
+        }
+        if (cloudBytes != 0L) {
+            throw IllegalStateException("Desktop mesh approvals envelope reported non-zero cloud_bytes_sent ($cloudBytes)")
+        }
+
+        val cards = List(arr.length()) { idx ->
+            val c = arr.optJSONObject(idx)
+                ?: throw IllegalArgumentException("Malformed approval card at index $idx")
+            val approvalId = c.firstNonBlankString("approval_id", "approvalId")?.trim()
+                ?: throw IllegalArgumentException("Approval card at index $idx missing approval_id")
+            if (!MeshWireValidator.isValidMeshSlug(approvalId, 4, 64)) {
+                throw IllegalArgumentException("Invalid approval_id slug '$approvalId'")
+            }
+            val toolName = c.firstNonBlankString("tool_name", "toolName")?.trim()
+                ?: throw IllegalArgumentException("Approval card '$approvalId' missing tool_name")
+            val payloadSha256 = c.firstNonBlankString("payload_sha256", "payloadSha256")
+                ?.trim()
+                ?.lowercase(Locale.US)
+                ?: throw IllegalArgumentException("Approval card '$approvalId' missing payload_sha256")
+            if (!MeshWireValidator.isValidHex(payloadSha256, 32)) {
+                throw IllegalArgumentException("Approval card '$approvalId' has invalid 64-hex payload_sha256")
+            }
+            val challengeNonce = c.firstNonBlankString("biometric_challenge_nonce", "biometricChallengeNonce")
+                ?.trim()
+                ?.lowercase(Locale.US)
+                ?: throw IllegalArgumentException("Approval card '$approvalId' missing biometric_challenge_nonce")
+            if (!MeshWireValidator.isValidMeshSlug(challengeNonce, 8, 128)) {
+                throw IllegalArgumentException("Approval card '$approvalId' has invalid biometric_challenge_nonce")
+            }
+            MeshRemoteApprovalCard(
+                approvalId = approvalId,
+                toolName = toolName,
+                riskLabel = c.firstNonBlankString("risk_label", "riskLabel") ?: "[review]",
+                summary = c.firstString("summary") ?: "",
+                diffOrPreview = c.firstString("diff_or_preview", "diffOrPreview") ?: "",
+                payloadSha256 = payloadSha256,
+                biometricChallengeNonce = challengeNonce,
+                createdAtMs = c.firstLong("created_at_ms", "createdAtMs", defaultValue = 0L),
+                expiresAtMs = c.firstLong("expires_at_ms", "expiresAtMs", defaultValue = 0L)
+            )
+        }
+
+        return MeshPollApprovalsEnvelope(
+            approvals = cards,
+            count = declaredCount,
+            cloudBytesSent = cloudBytes
+        )
+    }
+
+    fun parseAndVerifyMeshPairServerAck(
+        json: String,
+        expectedHandshake: MeshPairHandshakeBundle,
+        requireJcaSignatureIfNoNative: Boolean = true
+    ): MeshPairServerAck {
+        val root = JSONObject(json)
+        val status = root.firstNonBlankString("status")
+            ?: throw IllegalStateException("Desktop pairing response missing 'status'")
+        if (status != "paired") {
+            val detail = root.firstNonBlankString("detail", "error") ?: status
+            throw IllegalStateException("Desktop pairing rejected: expected status 'paired', got '$detail'")
+        }
+        val deviceId = root.firstNonBlankString("device_id", "deviceId")
+            ?: throw IllegalStateException("Desktop pairing ack missing device_id")
+        if (deviceId != expectedHandshake.deviceId) {
+            throw IllegalStateException(
+                "Desktop pairing ack device_id '$deviceId' != expected '${expectedHandshake.deviceId}'"
+            )
+        }
+        val cloudBytes = root.firstNullableLong("cloud_bytes_sent", "cloudBytesSent")
+            ?: throw IllegalStateException("Desktop pairing ack missing cloud_bytes_sent")
+        if (cloudBytes != 0L) {
+            throw IllegalStateException("Desktop pairing ack reported non-zero cloud_bytes_sent ($cloudBytes)")
+        }
+        val desktopPkHex = root.firstNonBlankString("desktop_public_key_hex", "desktopPublicKeyHex")
+            ?.lowercase(Locale.US)
+            ?: throw IllegalStateException("Desktop pairing ack missing desktop_public_key_hex")
+        if (!desktopPkHex.equals(expectedHandshake.desktopPublicKeyHex, ignoreCase = true)) {
+            throw IllegalStateException("Desktop public key mismatch against pairing URI")
+        }
+        val desktopPkBytes = MeshWireValidator.decodeHexOrNull(desktopPkHex, 32)
+            ?: throw IllegalStateException("Malformed 32-byte desktop_public_key_hex")
+        val computedFp = MeshWireValidator.sha256Hex(desktopPkBytes)
+        val desktopFpHex = root.firstNonBlankString("desktop_fingerprint_hex", "desktopFingerprintHex")
+            ?.lowercase(Locale.US)
+            ?: throw IllegalStateException("Desktop pairing ack missing desktop_fingerprint_hex")
+        if (!computedFp.startsWith(expectedHandshake.desktopFingerprintHex.lowercase(Locale.US)) ||
+            !desktopFpHex.startsWith(expectedHandshake.desktopFingerprintHex.lowercase(Locale.US))
+        ) {
+            throw IllegalStateException("Desktop public key SHA-256 fingerprint mismatch")
+        }
+        val desktopSigHex = root.firstNonBlankString("desktop_signature_hex", "desktopSignatureHex")
+            ?.lowercase(Locale.US)
+            ?: throw IllegalStateException("Desktop pairing ack missing desktop_signature_hex")
+        val desktopSigBytes = MeshWireValidator.decodeHexOrNull(desktopSigHex, 64)
+            ?: throw IllegalStateException("Malformed 64-byte desktop_signature_hex")
+
+        val transcript = MeshWireValidator.buildPairedAckTranscript(
+            deviceId = expectedHandshake.deviceId,
+            devicePublicKeyHex = expectedHandshake.devicePublicKeyHex,
+            timestampMs = expectedHandshake.timestampMs
+        )
+        val jcaVerified = MeshWireValidator.verifyEd25519SignatureOrNull(
+            publicKey32 = desktopPkBytes,
+            messageUtf8 = transcript.toByteArray(StandardCharsets.UTF_8),
+            signature64 = desktopSigBytes
+        )
+        if (jcaVerified == false) {
+            throw IllegalStateException("Desktop Ed25519 signature over paired-ack transcript failed verification")
+        }
+        if (jcaVerified == null && requireJcaSignatureIfNoNative) {
+            throw IllegalStateException("Ed25519 signature verifier unavailable for desktop_signature_hex")
+        }
+
+        return MeshPairServerAck(
+            status = status,
+            hubId = root.firstNonBlankString("hub_id", "hubId") ?: "",
+            deviceId = deviceId,
+            deviceFingerprintHex = root.firstNonBlankString("device_fingerprint_hex", "deviceFingerprintHex") ?: "",
+            desktopPublicKeyHex = desktopPkHex,
+            desktopFingerprintHex = desktopFpHex,
+            desktopSignatureHex = desktopSigHex,
+            upstreamPrivacyTier = root.firstNonBlankString("upstream_privacy_tier", "upstreamPrivacyTier")
+                ?: "private_lan_compute",
+            stateVersion = root.firstLong("state_version", "stateVersion", defaultValue = 1L),
+            cloudBytesSent = cloudBytes,
+            biometricHardwareAttested = root.firstBool("biometric_hardware_attested", "biometricHardwareAttested", defaultValue = false)
+        )
+    }
+
+    fun parseAndVerifyMeshDecisionServerAck(
+        json: String,
+        expectedApprovalId: String,
+        expectedPayloadSha256: String,
+        requestedDecision: String
+    ): MeshDecisionServerAck {
+        val canonicalRequested = when (requestedDecision.trim().lowercase(Locale.US)) {
+            "once", "approve_once" -> "once"
+            "deny", "reject" -> "deny"
+            else -> throw IllegalArgumentException("Unsupported remote approval decision '$requestedDecision'")
+        }
+        val root = JSONObject(json)
+        val status = root.firstNonBlankString("status")
+            ?: throw IllegalStateException("Desktop decision response missing 'status'")
+        if (status != "decided") {
+            val detail = root.firstNonBlankString("detail", "error") ?: status
+            throw IllegalStateException("Desktop decision not committed: expected 'decided', got '$detail'")
+        }
+        val approvalId = root.firstNonBlankString("approval_id", "approvalId")
+            ?: throw IllegalStateException("Desktop decision ack missing approval_id")
+        if (approvalId != expectedApprovalId) {
+            throw IllegalStateException("Desktop decision ack approval_id '$approvalId' != '$expectedApprovalId'")
+        }
+        val decision = root.firstNonBlankString("decision")?.lowercase(Locale.US)
+            ?: throw IllegalStateException("Desktop decision ack missing decision")
+        val permissionAnswer = root.firstNonBlankString("permission_answer", "permissionAnswer")
+            ?.lowercase(Locale.US)
+            ?: decision
+        if (decision != canonicalRequested || permissionAnswer != canonicalRequested) {
+            throw IllegalStateException(
+                "Desktop decision ack '$decision/$permissionAnswer' != requested '$canonicalRequested'"
+            )
+        }
+        val payloadSha = root.firstNonBlankString("payload_sha256", "payloadSha256")?.lowercase(Locale.US)
+            ?: throw IllegalStateException("Desktop decision ack missing payload_sha256")
+        if (!payloadSha.equals(expectedPayloadSha256, ignoreCase = true)) {
+            throw IllegalStateException("Desktop decision ack payload_sha256 diverged from staged approval digest")
+        }
+        val cloudBytes = if (root.has("cloud_bytes_sent") && !root.isNull("cloud_bytes_sent")) {
+            root.firstNullableLong("cloud_bytes_sent")
+                ?: throw IllegalStateException("Malformed cloud_bytes_sent in desktop decision ack")
+        } else {
+            0L
+        }
+        if (cloudBytes != 0L) {
+            throw IllegalStateException("Desktop decision ack reported non-zero cloud_bytes_sent ($cloudBytes)")
+        }
+        val bioSigValid = root.firstNullableBool("biometric_key_signature_valid", "biometricKeySignatureValid") ?: false
+        val hwAttested = root.firstNullableBool("hardware_attestation_verified", "hardwareAttestationVerified") ?: false
+        val bioVerified = root.firstNullableBool("biometric_verified", "biometricVerified") ?: hwAttested
+        val toctouVerified = root.firstNullableBool("toctou_verified", "toctouVerified") ?: false
+
+        if (canonicalRequested == "once") {
+            if (!bioSigValid || !hwAttested || !bioVerified) {
+                throw IllegalStateException(
+                    "Desktop hub did not confirm hardware_attestation_verified == true for 'once' decision; keeping approval pending"
+                )
+            }
+        }
+
+        return MeshDecisionServerAck(
+            status = status,
+            approvalId = approvalId,
+            decision = decision,
+            permissionAnswer = permissionAnswer,
+            payloadSha256 = payloadSha,
+            toctouVerified = toctouVerified,
+            biometricKeySignatureValid = bioSigValid,
+            hardwareAttestationVerified = hwAttested,
+            biometricVerified = bioVerified,
+            cloudBytesSent = cloudBytes
+        )
+    }
+
+    private fun parseHapticTrigger(obj: JSONObject): HapticTriggerSpec = HapticTriggerSpec(
+        pattern = obj.firstString("pattern") ?: "warning_double",
+        intensity = obj.firstDouble("intensity", defaultValue = 0.9),
+        durationMs = obj.firstInt("duration_ms", "durationMs", defaultValue = 120)
+    )
 
     private fun toJsonCompatible(value: Any?): Any = when (value) {
         null -> JSONObject.NULL
@@ -1116,16 +2239,77 @@ object SelfwareJsonParser {
         return defaultValue
     }
 
-    private fun JSONObject.firstInt(vararg keys: String, defaultValue: Int): Int {
-        for (k in keys) {
-            if (has(k) && !isNull(k)) return optInt(k, defaultValue)
+    private fun parseStrictLong(raw: Any?): Long? = when (raw) {
+        null, JSONObject.NULL -> null
+        is Boolean, is JSONObject, is JSONArray -> null
+        is Int -> raw.toLong()
+        is Long -> raw
+        is Double -> if (raw.isFinite() && raw % 1.0 == 0.0 && raw >= Long.MIN_VALUE.toDouble() && raw <= Long.MAX_VALUE.toDouble()) {
+            raw.toLong()
+        } else {
+            null
         }
-        return defaultValue
+        is Float -> if (raw.isFinite() && raw % 1.0f == 0.0f && raw >= Long.MIN_VALUE.toFloat() && raw <= Long.MAX_VALUE.toFloat()) {
+            raw.toLong()
+        } else {
+            null
+        }
+        is Number -> {
+            val d = raw.toDouble()
+            if (d.isFinite() && d % 1.0 == 0.0 && d >= Long.MIN_VALUE.toDouble() && d <= Long.MAX_VALUE.toDouble()) {
+                raw.toLong()
+            } else {
+                null
+            }
+        }
+        is String -> raw.trim().toLongOrNull()
+        else -> null
     }
+
+    private fun JSONObject.firstNullableLong(vararg keys: String): Long? {
+        for (k in keys) {
+            if (has(k) && !isNull(k)) {
+                parseStrictLong(opt(k))?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun parseStrictInt(raw: Any?): Int? = when (raw) {
+        null, JSONObject.NULL -> null
+        is Boolean, is JSONObject, is JSONArray -> null
+        is Int -> raw
+        is Long -> if (raw in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) raw.toInt() else null
+        is Double -> if (raw.isFinite() && raw % 1.0 == 0.0 && raw >= Int.MIN_VALUE.toDouble() && raw <= Int.MAX_VALUE.toDouble()) {
+            raw.toInt()
+        } else {
+            null
+        }
+        is Float -> if (raw.isFinite() && raw % 1.0f == 0.0f && raw >= Int.MIN_VALUE.toFloat() && raw <= Int.MAX_VALUE.toFloat()) {
+            raw.toInt()
+        } else {
+            null
+        }
+        is Number -> {
+            val d = raw.toDouble()
+            if (d.isFinite() && d % 1.0 == 0.0 && d >= Int.MIN_VALUE.toDouble() && d <= Int.MAX_VALUE.toDouble()) {
+                d.toInt()
+            } else {
+                null
+            }
+        }
+        is String -> raw.trim().toIntOrNull()
+        else -> null
+    }
+
+    private fun JSONObject.firstInt(vararg keys: String, defaultValue: Int): Int =
+        firstNullableInt(*keys) ?: defaultValue
 
     private fun JSONObject.firstNullableInt(vararg keys: String): Int? {
         for (k in keys) {
-            if (has(k) && !isNull(k)) return optInt(k)
+            if (has(k) && !isNull(k)) {
+                parseStrictInt(opt(k))?.let { return it }
+            }
         }
         return null
     }
@@ -1140,8 +2324,14 @@ object SelfwareJsonParser {
     private fun JSONObject.firstNullableDouble(vararg keys: String): Double? {
         for (k in keys) {
             if (has(k) && !isNull(k)) {
-                val v = optDouble(k, Double.NaN)
-                if (!v.isNaN()) return v
+                val raw = opt(k)
+                val v = when (raw) {
+                    is Boolean, is JSONObject, is JSONArray, null, JSONObject.NULL -> Double.NaN
+                    is Number -> raw.toDouble()
+                    is String -> raw.trim().toDoubleOrNull() ?: Double.NaN
+                    else -> Double.NaN
+                }
+                if (v.isFinite()) return v
             }
         }
         return null
@@ -1156,7 +2346,10 @@ object SelfwareJsonParser {
 
     private fun JSONObject.firstNullableBool(vararg keys: String): Boolean? {
         for (k in keys) {
-            if (has(k) && !isNull(k)) return optBoolean(k)
+            if (has(k) && !isNull(k)) {
+                val raw = opt(k)
+                if (raw is Boolean) return raw
+            }
         }
         return null
     }

@@ -252,6 +252,12 @@ impl YoloConfig {
             || lower.contains("/.git/modules/")
             || lower.starts_with(".git/worktrees/")
             || lower.contains("/.git/worktrees/")
+            || lower.split('/').any(|seg| {
+                matches!(
+                    seg,
+                    ".claude" | ".codex" | ".agents" | ".qwen" | ".superpowers"
+                )
+            })
     }
 
     /// Check whether a path matches any configured `denied_paths` glob pattern.
@@ -488,6 +494,21 @@ impl YoloManager {
         &self.config.protected_paths
     }
 
+    /// The denied-path glob list currently enforced by this manager.
+    pub fn denied_paths(&self) -> &[String] {
+        &self.config.denied_paths
+    }
+
+    /// Hot-reload `denied_paths` in-place when `SafetyConfig` changes at runtime (`ML-01`).
+    pub fn reload_denied_paths(&mut self, denied_paths: Vec<String>) {
+        self.config.denied_paths = denied_paths;
+    }
+
+    /// Convenience wrapper reloading `denied_paths` directly from a `SafetyConfig`.
+    pub fn reload_safety_config(&mut self, safety: &crate::config::SafetyConfig) {
+        self.reload_denied_paths(safety.denied_paths.clone());
+    }
+
     /// Check if an operation should be auto-approved
     pub fn should_auto_approve(&self, tool_name: &str, args: &serde_json::Value) -> YoloDecision {
         if !self.is_active() {
@@ -581,6 +602,66 @@ impl YoloManager {
             }
         }
 
+        // Check `computer_keyboard` action-selected and all present `text` / `keys` / `key` fields
+        if tool_name == "computer_keyboard" {
+            let primary_field = match args.get("action").and_then(|v| v.as_str()) {
+                Some("type") => Some("text"),
+                Some("press") => Some("key"),
+                Some("combo") => Some("keys"),
+                _ => None,
+            };
+            let mut fields_to_check: Vec<&str> = Vec::with_capacity(3);
+            if let Some(primary) = primary_field {
+                fields_to_check.push(primary);
+            }
+            for field in ["text", "keys", "key"] {
+                if !fields_to_check.contains(&field) {
+                    fields_to_check.push(field);
+                }
+            }
+            for field in fields_to_check {
+                if let Some(text) = args.get(field).and_then(|v| v.as_str()) {
+                    for line in text.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let Ok(decoded) =
+                            crate::safety::checker::validation::decode_shell_dollar_quotes(trimmed)
+                        else {
+                            return YoloDecision::Block(
+                                "Keyboard payload contains malformed ANSI-C or locale quoting"
+                                    .to_string(),
+                            );
+                        };
+                        if self.config.is_forbidden(trimmed) || self.config.is_forbidden(&decoded) {
+                            return YoloDecision::Block(
+                                "Operation is in forbidden list".to_string(),
+                            );
+                        }
+                        if let Some(p) =
+                            targets_protected_path(trimmed, &self.config.protected_paths)
+                        {
+                            return YoloDecision::Block(format!(
+                                "Keyboard payload targets protected path '{p}'"
+                            ));
+                        }
+                        if let Some(secret) = reads_sensitive_path(trimmed) {
+                            return YoloDecision::RequireConfirmation(format!(
+                                "Keyboard payload reads a sensitive path ({secret}) — requires confirmation."
+                            ));
+                        }
+                        if let Some(pattern) = reads_denied_path(trimmed, &self.config.denied_paths)
+                        {
+                            return YoloDecision::RequireConfirmation(format!(
+                                "Keyboard payload reads a path matching a denied glob ('{pattern}') — requires confirmation."
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         // Check container_run / compose_up volume mounts and compose project files
         if matches!(tool_name, "container_run" | "compose_up") {
             if let Some(volumes) = args.get("volumes").and_then(|v| v.as_array()) {
@@ -588,6 +669,14 @@ impl YoloManager {
                     if let Some(mount) = vol.as_str() {
                         if let Some(reason) = check_volume_mount(mount) {
                             return YoloDecision::Block(reason);
+                        }
+                    } else if let Some(obj) = vol.as_object() {
+                        for k in ["host", "source", "src"] {
+                            if let Some(src) = obj.get(k).and_then(|v| v.as_str()) {
+                                if let Some(reason) = check_volume_mount_host_only(src) {
+                                    return YoloDecision::Block(reason);
+                                }
+                            }
                         }
                     }
                 }
@@ -696,10 +785,11 @@ impl YoloManager {
                                 "Force git push requires confirmation (requires allow_git_push and --allow-destructive)".to_string(),
                             );
                         }
-                    } else if !self.allows_destructive_shell() && !self.allows_sandbox_destructive()
+                    } else if !(self.allows_destructive_shell()
+                        || (tool_name == "shell_exec" && self.allows_sandbox_destructive()))
                     {
                         return YoloDecision::RequireConfirmation(
-                            "Destructive shell command requires confirmation (pass --sandbox or --allow-destructive in isolated environments)".to_string(),
+                            "Destructive shell command requires confirmation (pass --sandbox for shell_exec or --allow-destructive in isolated environments)".to_string(),
                         );
                     }
                 }
@@ -707,6 +797,11 @@ impl YoloManager {
         }
 
         // Check any tool classified as destructive (file_delete, container_remove, etc.).
+        // Note: `allow_sandbox_destructive` ONLY applies to `shell_exec` above because
+        // container sandboxing only wraps `shell_exec`; host-side destructive tools
+        // (`file_delete`, `container_*`, `compose_*`, `models_upgrade`, `schedule_remove`,
+        // `computer_mouse`, `computer_keyboard`, `computer_window`, etc.) execute on the
+        // host and require `allow_destructive_shell`.
         // Tools with a more specific per-argument check above (shell_exec,
         // pty_shell, git_push) are excluded here: those tools are broadly
         // classified `destructive: true` in tool_metadata regardless of the
@@ -717,12 +812,9 @@ impl YoloManager {
         // config in this repo uses for headless/unattended runs.
         if !matches!(tool_name, "shell_exec" | "pty_shell" | "git_push") {
             let metadata = crate::safety::default_tool_metadata(tool_name);
-            if metadata.destructive
-                && !self.allows_destructive_shell()
-                && !self.allows_sandbox_destructive()
-            {
+            if metadata.destructive && !self.allows_destructive_shell() {
                 return YoloDecision::RequireConfirmation(
-                    "Destructive operation requires confirmation (pass --sandbox or --allow-destructive in isolated environments)".to_string(),
+                    "Destructive operation requires confirmation (pass --allow-destructive in isolated environments)".to_string(),
                 );
             }
         }
@@ -1005,6 +1097,15 @@ fn is_path_like_key(key: &str) -> bool {
             | "file_uris"
             | "fileuri"
             | "fileuris"
+            | "target_dir"
+            | "config_path"
+            | "boot_dir"
+            | "workdir"
+            | "working_dir"
+            | "workspace"
+            | "workspace_root"
+            | "cwd"
+            | "model_path"
     )
 }
 
@@ -1142,14 +1243,23 @@ fn extract_path(args: &serde_json::Value) -> Option<String> {
 /// Mirrors `SafetyChecker::check_volume_mount` from `src/safety/checker/validation.rs`.
 /// Returns `Some(reason)` if the mount should be blocked.
 fn check_volume_mount(mount: &str) -> Option<String> {
-    let host_path = mount.split(':').next().unwrap_or("");
+    let (host_path, is_host_bind) =
+        crate::safety::checker::validation::split_volume_spec_host(mount);
+    check_volume_mount_inner(mount, host_path, is_host_bind)
+}
+
+fn check_volume_mount_host_only(host_path: &str) -> Option<String> {
+    check_volume_mount_inner(host_path, host_path, true)
+}
+
+fn check_volume_mount_inner(mount: &str, host_path: &str, is_host_bind: bool) -> Option<String> {
     if host_path.replace('\\', "/").starts_with('~') {
         return Some(format!("Volume mount '{}' is not allowed", mount));
     }
     let expanded = expand_home(host_path);
     let workspace = crate::tools::workspace_root::current_path();
     let root = workspace.canonicalize().unwrap_or(workspace);
-    if volume_host_path_is_dangerous(&expanded, &root, false) {
+    if volume_host_path_is_dangerous(&expanded, &root, false, is_host_bind) {
         return Some(format!("Volume mount '{}' is not allowed", mount));
     }
     let mut spelled = expanded.trim().replace('\\', "/").to_ascii_lowercase();
@@ -1158,7 +1268,7 @@ fn check_volume_mount(mount: &str) -> Option<String> {
     }
     let spelled_is_tmp = spelled.trim_end_matches('/') == "/tmp";
     let resolved = crate::safety::checker::validation::resolve_volume_host_path(&expanded, &root);
-    if volume_host_path_is_dangerous(&resolved, &root, spelled_is_tmp) {
+    if volume_host_path_is_dangerous(&resolved, &root, spelled_is_tmp, is_host_bind) {
         return Some(format!("Volume mount '{}' is not allowed", mount));
     }
     None
@@ -1169,38 +1279,32 @@ fn volume_host_path_is_dangerous(
     expanded: &str,
     workspace_root: &std::path::Path,
     allow_canonical_private_tmp_root: bool,
+    is_host_bind: bool,
 ) -> bool {
     let norm = expanded.replace('\\', "/");
     let lower = norm.to_ascii_lowercase();
     let segs: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
 
     if segs.iter().any(|s| {
-        matches!(
-            *s,
-            ".ssh"
-                | ".aws"
-                | ".gnupg"
-                | ".git"
-                | ".selfware"
-                | ".kube"
-                | ".docker"
-                | ".azure"
-                | ".claude"
-                | ".codex"
-                | ".agents"
-                | ".qwen"
-                | ".superpowers"
-        )
+        *s == ".ssh"
+            || crate::tools::container::validation::is_base_volume_credential_segment(s)
+            || (is_host_bind
+                && crate::tools::container::validation::is_host_bind_env_or_secrets_segment(s))
     }) {
         return true;
     }
     let trimmed = lower.trim_end_matches('/');
-    for multi in [".config/gcloud", "library/keychains"] {
-        if trimmed == multi
-            || trimmed.starts_with(&format!("{multi}/"))
-            || trimmed.ends_with(&format!("/{multi}"))
-            || lower.contains(&format!("/{multi}/"))
-        {
+    if crate::tools::container::validation::has_multi_segment_credential_path(&segs) {
+        return true;
+    }
+    if is_host_bind {
+        let safety = crate::tools::file::resolve_safety_config(None);
+        if crate::tools::container::validation::path_matches_denied_patterns(
+            expanded,
+            workspace_root,
+            workspace_root,
+            &safety.denied_paths,
+        ) {
             return true;
         }
     }
@@ -2929,5 +3033,22 @@ mod g3_4_reserved_audit_tests {
         );
         assert_eq!(entries[0].duration_ms, 42);
         assert!(entries[0].auto_approved);
+    }
+
+    #[test]
+    fn reload_denied_paths_immediately_gates_new_denied_globs() {
+        let mut manager = YoloManager::new(YoloConfig::fully_autonomous());
+        let args = serde_json::json!({"path": "docs/private_report.txt"});
+        assert_eq!(
+            manager.should_auto_approve("file_read", &args),
+            YoloDecision::AutoApprove
+        );
+
+        manager.reload_denied_paths(vec!["**/private_*.txt".to_string()]);
+        assert_eq!(manager.denied_paths(), &["**/private_*.txt".to_string()]);
+        assert!(matches!(
+            manager.should_auto_approve("file_read", &args),
+            YoloDecision::Block(_)
+        ));
     }
 }

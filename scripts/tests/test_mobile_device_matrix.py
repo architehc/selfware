@@ -7,10 +7,15 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import stat
+import subprocess
 import sys
+import tempfile
 from typing import Dict, List, Sequence, Tuple
 import unittest
 from unittest import mock
+import zipfile
 
 # Support running both from `scripts/tests/` and from scratch staging.
 _THIS_DIR = Path(__file__).resolve().parent
@@ -31,7 +36,7 @@ class MobileDeviceMatrixTests(unittest.TestCase):
             "samsung_galaxy_s24",
             "google_pixel_9_pro",
             "google_pixel_8",
-            "samsung_galaxy_z_fold_6",
+            "samsung_galaxy_tab_s10_plus",
             "iphone_16_pro",
             "iphone_15",
             "iphone_14",
@@ -47,7 +52,12 @@ class MobileDeviceMatrixTests(unittest.TestCase):
             inv = prof.to_peripheral_inventory_json()
             self.assertEqual(inv["platform"], prof.platform)
             self.assertFalse(inv["verified_live"])
-            self.assertTrue(inv["airgap_verified"])
+            self.assertFalse(inv["airgap_verified"])
+            self.assertEqual(inv["ble_state"], "unmeasured")
+            self.assertEqual(inv["nfc_state"], "unmeasured")
+            self.assertIsNone(inv["attached_usb_count"])
+            self.assertFalse(inv["ram_measured"])
+            self.assertEqual(inv["sensor_names"], [], f"unprobed catalog profile '{slug}' must not synthesize sensor_names")
             iface_names = tuple(row["interface"] for row in inv["interfaces"])
             self.assertEqual(iface_names, mdm.ALL_PERIPHERAL_INTERFACES)
 
@@ -55,23 +65,51 @@ class MobileDeviceMatrixTests(unittest.TestCase):
                 self.assertFalse(inv["usb_host_supported"], slug)
                 usb_row = next(r for r in inv["interfaces"] if r["interface"] == "usb_host")
                 self.assertEqual(usb_row["availability"], "hardware_absent")
-                self.assertEqual(inv["solana_mobile"]["seed_vault_tee"], "hardware_absent")
             else:
                 self.assertTrue(inv["usb_host_supported"], slug)
+                usb_row = next(r for r in inv["interfaces"] if r["interface"] == "usb_host")
+                self.assertEqual(usb_row["availability"], "unmeasured")
+            self.assertEqual(prof.web.webgpu, "unmeasured", slug)
+            self.assertIsNone(prof.web.webaudio_pcm, slug)
+            self.assertIsNone(prof.web.speech_synthesis, slug)
+            self.assertIsNone(prof.web.webauthn_passkeys, slug)
+            self.assertEqual(prof.solana.seed_vault_tee, "unmeasured", slug)
+            self.assertEqual(prof.solana.seeker_genesis_token, "unmeasured", slug)
+            self.assertIsNone(prof.solana.solana_dapp_store, slug)
+            self.assertIsNone(prof.solana.seed_vault_package, slug)
+            self.assertEqual(inv["solana_mobile"]["seed_vault_tee"], "unmeasured", slug)
+            self.assertEqual(inv["solana_mobile"]["seeker_genesis_token"], "unmeasured", slug)
+            self.assertIsNone(inv["solana_mobile"]["solana_dapp_store"], slug)
+            self.assertIsNone(inv["solana_mobile"]["seed_vault_package"], slug)
+            self.assertEqual(prof.interface_availability("missing_unread_iface"), "unmeasured", slug)
 
         seeker = fleet["solana_seeker"]
         self.assertEqual(seeker.display_name, "Solana Seeker (Chapter 2)")
         self.assertIsNone(seeker.browserstack_device_name)
-        self.assertEqual(seeker.solana.seed_vault_tee, "available")
-        self.assertEqual(seeker.solana.mobile_wallet_adapter_2, "available")
-        self.assertEqual(seeker.solana.seeker_genesis_token, "available")
-        self.assertTrue(seeker.solana.solana_dapp_store)
-        self.assertEqual(seeker.solana.seed_vault_package, "com.solanamobile.seedvaultimpl")
+        self.assertEqual(seeker.solana.seed_vault_tee, "unmeasured")
+        self.assertEqual(seeker.solana.mobile_wallet_adapter_2, "unmeasured")
+        self.assertEqual(seeker.solana.seeker_genesis_token, "unmeasured")
+        self.assertIsNone(seeker.solana.solana_dapp_store)
+        self.assertIsNone(seeker.solana.seed_vault_package)
 
-        # Non-Seeker Androids do not claim hardware Seed Vault TEE or Seeker Genesis Token.
-        for slug in ("samsung_galaxy_s24_ultra", "google_pixel_9_pro", "samsung_galaxy_z_fold_6"):
-            self.assertEqual(fleet[slug].solana.seed_vault_tee, "hardware_absent")
-            self.assertEqual(fleet[slug].solana.seeker_genesis_token, "hardware_absent")
+        # Unprobed non-Seeker Androids also keep Seed Vault TEE and Seeker Genesis Token unmeasured until probed.
+        for slug in ("samsung_galaxy_s24_ultra", "google_pixel_9_pro", "samsung_galaxy_tab_s10_plus"):
+            self.assertEqual(fleet[slug].solana.seed_vault_tee, "unmeasured")
+            self.assertEqual(fleet[slug].solana.seeker_genesis_token, "unmeasured")
+
+        # Live BrowserStack catalog & IPHONEOS_DEPLOYMENT_TARGET >= 17.0 alignments
+        self.assertEqual(fleet["iphone_14"].os_version, "17")
+        self.assertEqual(fleet["iphone_14"].browserstack_os_version, "17")
+        self.assertEqual(fleet["iphone_se_2022"].os_version, "17")
+        self.assertEqual(fleet["iphone_se_2022"].browserstack_os_version, "17")
+        tab = fleet["samsung_galaxy_tab_s10_plus"]
+        self.assertEqual(tab.display_name, "Samsung Galaxy Tab S10 Plus")
+        self.assertEqual(tab.os_version, "15.0")
+        self.assertEqual(tab.browserstack_device_name, "Samsung Galaxy Tab S10 Plus")
+        self.assertEqual(tab.browserstack_os_version, "15.0")
+        self.assertEqual(tab.web.viewport_logical_px, (800, 1280))
+        self.assertEqual(tab.web.viewport_class, "tablet")
+        self.assertNotIn("2-3 column Grid", " ".join(tab.notes))
 
     def test_probe_solana_seeker_via_mocked_adb_marks_verified_live(self) -> None:
         calls: List[List[str]] = []
@@ -94,12 +132,17 @@ class MobileDeviceMatrixTests(unittest.TestCase):
                 ("getprop", "ro.build.version.release"): "16\n",
                 ("getprop", "ro.build.version.sdk"): "36\n",
                 ("getprop", "ro.soc.model"): "MT6878\n",
+                ("getprop", "ro.solanamobile.genesis"): "1\n",
                 ("pm", "list", "features"): "\n".join(
                     [
+                        "feature:android.hardware.microphone",
+                        "feature:android.hardware.audio.output",
                         "feature:android.hardware.camera",
                         "feature:android.hardware.camera.front",
                         "feature:android.hardware.camera.flash",
                         "feature:android.hardware.sensor.accelerometer",
+                        "feature:android.hardware.sensor.gyroscope",
+                        "feature:android.hardware.sensor.compass",
                         "feature:android.hardware.sensor.barometer",
                         "feature:android.hardware.bluetooth_le",
                         "feature:android.hardware.nfc",
@@ -112,9 +155,20 @@ class MobileDeviceMatrixTests(unittest.TestCase):
                     ]
                 )
                 + "\n",
+                ("pm", "list", "packages"): (
+                    "package:com.android.chrome\n"
+                    "package:com.google.android.webview\n"
+                    "package:com.solanamobile.seedvaultimpl\n"
+                    "package:com.solanamobile.wallet\n"
+                    "package:com.solanamobile.genesis\n"
+                    "package:com.solanamobile.dappstore\n"
+                    "package:com.solanamobile.rewards\n"
+                    "package:design.selfware.substrate\n"
+                ),
                 ("pm", "list", "packages", "com.solanamobile"): (
                     "package:com.solanamobile.seedvaultimpl\n"
                     "package:com.solanamobile.wallet\n"
+                    "package:com.solanamobile.genesis\n"
                     "package:com.solanamobile.dappstore\n"
                     "package:com.solanamobile.rewards\n"
                 ),
@@ -123,6 +177,8 @@ class MobileDeviceMatrixTests(unittest.TestCase):
                 ("cat", "/proc/cpuinfo"): "Features : fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp asimddp\n",
                 ("wm", "size"): "Physical size: 1200x2670\n",
                 ("wm", "density"): "Physical density: 480\n",
+                ("dumpsys", "vibrator_manager"): "VibratorManagerService:\n  vibratorIds: [0]\n",
+                ("dumpsys", "battery"): "Current Battery Service state:\n  level: 88\n",
             }
             out = table.get(tuple(shell_cmd), "")
             return 0, out, ""
@@ -138,14 +194,168 @@ class MobileDeviceMatrixTests(unittest.TestCase):
 
         inv = res["peripheral_inventory"]
         self.assertTrue(inv["verified_live"])
+        self.assertFalse(inv["airgap_verified"])
+        self.assertFalse(inv["hardware_biometric_enrolled"])
+        self.assertEqual(inv["ble_state"], "unmeasured")
+        self.assertEqual(inv["nfc_state"], "unmeasured")
+        self.assertIsNone(inv["attached_usb_count"])
         self.assertEqual(inv["measurement_source"], "adb_live_probe")
         self.assertEqual(inv["solana_mobile"]["seed_vault_tee"], "available")
         self.assertEqual(inv["solana_mobile"]["seeker_genesis_token"], "available")
+        self.assertEqual(inv["solana_mobile"]["seed_vault_package"], "com.solanamobile.seedvaultimpl")
+        self.assertIs(inv["solana_mobile"]["solana_dapp_store"], True)
+        for iface_row in inv["interfaces"]:
+            self.assertNotEqual(
+                iface_row["permission"],
+                "granted",
+                f"ADB probe without dumpsys/appops permission read must not claim granted: {iface_row}",
+            )
         self.assertEqual(res["profile"]["gpu_backend"], "vulkan_1_3")
         self.assertEqual(res["profile"]["biometric_modality"], "strongbox_biometric")
+        self.assertEqual(res["profile"]["web"]["browser_engine"], "blink_chrome")
+        self.assertEqual(res["profile"]["web"]["webgpu"], "unmeasured")
+        self.assertIsNone(res["profile"]["web"]["webaudio_pcm"])
         self.assertEqual(res["profile"]["web"]["viewport_logical_px"], (400, 890))
+        self.assertIsNone(res["profile"]["web"]["speech_synthesis"])
+        self.assertIsNone(res["profile"]["web"]["webauthn_passkeys"])
+        self.assertIsNone(res["profile"]["web"]["refresh_rate_hz"])
         self.assertEqual(res["profile"]["cpu_simd"], ["neon", "dotprod", "fp16"])
         self.assertGreaterEqual(len(calls), 9)
+
+        # Verify Vulkan 1.1 version integer (4198400) parses to vulkan_1_1 rather than assuming vulkan_1_3
+        def vulkan_1_1_runner(cmd: Sequence[str], timeout: float) -> Tuple[int, str, str]:
+            rc, out, err = fake_runner(cmd, timeout)
+            if list(cmd[4:]) == ["pm", "list", "features"]:
+                out = out.replace("vulkan.version=4206592", "vulkan.version=4198400")
+            return rc, out, err
+
+        res_v11 = mdm.probe_android_device_via_adb(runner=vulkan_1_1_runner)
+        self.assertEqual(res_v11["profile"]["gpu_backend"], "vulkan_1_1")
+
+    def test_probe_sparse_adb_leaves_unread_hardware_unmeasured(self) -> None:
+        def make_sparse_runner(
+            *,
+            model: str = "Seeker",
+            features: str = "feature:android.hardware.camera\nfeature:android.hardware.nfc\n",
+            solana_pkgs: str = "package:com.solanamobile.seedvaultimpl\npackage:com.solanamobile.rewards\n",
+            packages_rc: int = 0,
+            cpuinfo_rc: int = 1,
+            cpuinfo_out: str = "",
+        ):
+            def runner(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+                argv = list(cmd)
+                if argv == ["adb", "devices", "-l"]:
+                    return 0, f"List of devices attached\nSPARSE01\tdevice usb:1-2 model:{model}\n", ""
+                tail = tuple(argv[4:])
+                if tail == ("cat", "/proc/cpuinfo"):
+                    return cpuinfo_rc, cpuinfo_out, ""
+                if tail[:3] == ("pm", "list", "packages") and packages_rc != 0:
+                    return packages_rc, "", "Can't find service: package\n"
+                table: Dict[Tuple[str, ...], str] = {
+                    ("getprop", "ro.product.manufacturer"): "GenericCorp\n",
+                    ("getprop", "ro.product.model"): f"{model}\n",
+                    ("getprop", "ro.build.version.release"): "15\n",
+                    ("getprop", "ro.build.version.sdk"): "35\n",
+                    ("getprop", "ro.soc.model"): "   \n",
+                    ("pm", "list", "features"): features,
+                    ("pm", "list", "packages", "com.solanamobile"): solana_pkgs,
+                }
+                return 0, table.get(tail, ""), ""
+
+            return runner
+
+        # Even when model name contains "Seeker" and Seed Vault is present,
+        # unread SoC, SIMD, Vulkan/WebGPU, Chrome/WebView browser_engine, viewport,
+        # speaker/haptics/telemetry, mic, biometric, StrongBox, genesis token,
+        # WebAudio PCM, permissions, and sensor_names stay unmeasured / null / not_determined.
+        res = mdm.probe_android_device_via_adb(runner=make_sparse_runner())
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["verified_live"])
+        self.assertIs(res["substrate_installed"], False)
+        prof = res["profile"]
+        inv = res["peripheral_inventory"]
+
+        self.assertEqual(prof["soc"], "unmeasured")
+        self.assertEqual(prof["cpu_simd"], [])
+        self.assertEqual(prof["gpu_backend"], "unmeasured")
+        self.assertEqual(prof["web"]["browser_engine"], "unmeasured")
+        self.assertEqual(prof["web"]["webgpu"], "unmeasured")
+        self.assertIsNone(prof["web"]["webaudio_pcm"])
+        self.assertEqual(prof["web"]["viewport_logical_px"], (0, 0))
+        self.assertEqual(prof["web"]["viewport_class"], "unmeasured")
+
+        self.assertEqual(prof["interfaces"]["audio_mic"], "hardware_absent")
+        self.assertEqual(prof["interfaces"]["audio_speaker"], "unmeasured")
+        self.assertEqual(prof["interfaces"]["haptics"], "unmeasured")
+        self.assertEqual(prof["interfaces"]["system_telemetry"], "unmeasured")
+        self.assertEqual(prof["interfaces"]["biometric_hsm"], "hardware_absent")
+        nfc_row = next(r for r in inv["interfaces"] if r["interface"] == "nfc_ndef")
+        self.assertEqual(nfc_row["availability"], "available")
+        self.assertEqual(nfc_row["permission"], "not_determined")
+        for unmeasured_iface in ("audio_speaker", "haptics", "system_telemetry"):
+            u_row = next(r for r in inv["interfaces"] if r["interface"] == unmeasured_iface)
+            self.assertEqual(u_row["availability"], "unmeasured")
+            self.assertEqual(u_row["permission"], "not_determined", f"{unmeasured_iface} must report not_determined when unmeasured")
+
+        self.assertEqual(prof["biometric_modality"], "none")
+        self.assertFalse(prof["strongbox_or_secure_enclave"])
+        self.assertEqual(prof["solana"]["seed_vault_tee"], "available")
+        self.assertEqual(prof["solana"]["seed_vault_package"], "com.solanamobile.seedvaultimpl")
+        self.assertEqual(prof["solana"]["mobile_wallet_adapter_2"], "optional_wallet_app")
+        self.assertEqual(prof["solana"]["seeker_genesis_token"], "unmeasured")
+        self.assertIs(prof["solana"]["solana_dapp_store"], False)
+        self.assertEqual(inv["sensor_names"], [])
+
+        # Feature-only Seed Vault + failed `pm list packages` must leave seed_vault_package,
+        # substrate_installed, solana_dapp_store as None and mobile_wallet_adapter_2 as "unmeasured".
+        res_pkg_fail = mdm.probe_android_device_via_adb(
+            runner=make_sparse_runner(
+                model="DevBoard",
+                features="feature:com.solanamobile.seedvault\n",
+                solana_pkgs="",
+                packages_rc=1,
+            )
+        )
+        self.assertTrue(res_pkg_fail["ok"])
+        self.assertIsNone(res_pkg_fail["substrate_installed"])
+        self.assertEqual(res_pkg_fail["profile"]["solana"]["seed_vault_tee"], "available")
+        self.assertIsNone(res_pkg_fail["profile"]["solana"]["seed_vault_package"])
+        self.assertEqual(res_pkg_fail["profile"]["solana"]["mobile_wallet_adapter_2"], "unmeasured")
+        self.assertIsNone(res_pkg_fail["profile"]["solana"]["solana_dapp_store"])
+
+        # Audio output feature alone must NOT fabricate microphone availability.
+        res_spk_only = mdm.probe_android_device_via_adb(
+            runner=make_sparse_runner(features="feature:android.hardware.audio.output\n")
+        )
+        self.assertEqual(res_spk_only["profile"]["interfaces"]["audio_speaker"], "available")
+        self.assertEqual(res_spk_only["profile"]["interfaces"]["audio_mic"], "hardware_absent")
+
+        # Biometric sensor without StrongBox reports "biometric" and leaves biometric_hsm "unmeasured",
+        # and StrongBox without biometric reports biometric_modality "none" and biometric_hsm "unmeasured".
+        res_bio = mdm.probe_android_device_via_adb(
+            runner=make_sparse_runner(
+                model="DevBoard",
+                features="feature:android.hardware.biometrics.face\n",
+                solana_pkgs="",
+                cpuinfo_rc=0,
+                cpuinfo_out="Features : fp asimd aes\n",
+            )
+        )
+        self.assertEqual(res_bio["profile"]["biometric_modality"], "biometric")
+        self.assertFalse(res_bio["profile"]["strongbox_or_secure_enclave"])
+        self.assertEqual(res_bio["profile"]["interfaces"]["biometric_hsm"], "unmeasured")
+        self.assertEqual(res_bio["profile"]["cpu_simd"], ["neon"])
+
+        res_sb_only = mdm.probe_android_device_via_adb(
+            runner=make_sparse_runner(
+                model="DevBoard",
+                features="feature:android.hardware.strongbox_keystore=300\n",
+                solana_pkgs="",
+            )
+        )
+        self.assertEqual(res_sb_only["profile"]["biometric_modality"], "none")
+        self.assertTrue(res_sb_only["profile"]["strongbox_or_secure_enclave"])
+        self.assertEqual(res_sb_only["profile"]["interfaces"]["biometric_hsm"], "unmeasured")
 
     def test_probe_unauthorized_or_flag_serial_fails_closed_honestly(self) -> None:
         # Reject flag-like `--serial` before invoking adb (`AGENTS.md` Rule 5).
@@ -227,6 +437,74 @@ class MobileDeviceMatrixTests(unittest.TestCase):
         self.assertEqual(len(plan["physical_usb_targets"]), 1)
         self.assertEqual(plan["physical_usb_targets"][0]["slug"], "solana_seeker")
 
+        fleet = mdm.default_mobile_fleet()
+        for target in plan["automate_mobile_web_targets"]:
+            dev = fleet[target["slug"]]
+            expected_browser = "iphone" if dev.platform == "ios" else "android"
+            self.assertEqual(target["browserName"], expected_browser)
+            opts = target["bstack:options"]
+            self.assertIsInstance(opts["realMobile"], str)
+            self.assertEqual(opts["realMobile"], "true")
+            self.assertNotIn("browserVersion", target)
+            self.assertNotIn("browserVersion", opts)
+            self.assertIn("horizontalOverflow", target["probe_script"])
+            self.assertIn("phiOverlapPx", target["probe_script"])
+
+        self.assertIn("horizontalOverflow", mdm.MOBILE_WEB_CAPABILITY_PROBE_JS)
+        self.assertIn("phiOverlapPx", mdm.MOBILE_WEB_CAPABILITY_PROBE_JS)
+        self.assertIn("viewportClass = width < 390 ? 'compact' : (width >= 700 ? 'tablet' : 'flagship')", mdm.MOBILE_WEB_CAPABILITY_PROBE_JS)
+
+        desktop = plan["desktop_web_targets"]
+        oses = {row["os"] for row in desktop}
+        self.assertIn("Windows", oses)
+        self.assertIn("OS X", oses)
+        self.assertIn("Linux (local/container)", oses)
+        linux_row = next(row for row in desktop if row["os"] == "Linux (local/container)")
+        self.assertFalse(linux_row["browserstack_supported"])
+        self.assertEqual(linux_row["runner"], "local_or_container_playwright_chromium")
+
+        safari_rules = plan["ios_safari_webdriver_rules"]
+        self.assertEqual(len(safari_rules), 3)
+        joined_rules = "\n".join(safari_rules)
+        self.assertIn("get_element_attribute", joined_rules)
+        self.assertIn("click_element", joined_rules)
+        self.assertIn("scroll_to_element", joined_rules)
+
+    def test_declarative_ui_widgets_locked_to_rust_grammar(self) -> None:
+        grammar_rs = Path(__file__).resolve().parents[2] / "crates" / "selfware-mobile" / "src" / "grammar.rs"
+        self.assertTrue(grammar_rs.is_file(), f"Missing Rust grammar.rs at {grammar_rs}")
+        src = grammar_rs.read_text(encoding="utf-8")
+        start = src.find("pub const ALLOWED_UI_NODE_TYPES")
+        self.assertNotEqual(start, -1)
+        after_eq = src[start:]
+        open_idx = after_eq.find("= &[")
+        self.assertNotEqual(open_idx, -1)
+        block_start = open_idx + 4
+        close_idx = after_eq.find("];", block_start)
+        self.assertNotEqual(close_idx, -1)
+        block = after_eq[block_start:close_idx]
+        grammar_widgets = [
+            line.strip().rstrip(",").strip('"')
+            for line in block.splitlines()
+            if line.strip().rstrip(",").startswith('"')
+        ]
+
+        self.assertEqual(len(mdm.DECLARATIVE_UI_WIDGETS), 27)
+        self.assertEqual(list(mdm.DECLARATIVE_UI_WIDGETS), grammar_widgets)
+        self.assertNotIn("Grid", mdm.DECLARATIVE_UI_WIDGETS)
+        for expected in ("SuggestionChips", "KanbanBoard", "FlashcardDeck"):
+            self.assertIn(expected, mdm.DECLARATIVE_UI_WIDGETS)
+
+        rendered = mdm.render_mobile_agent_prompt()
+        self.assertTrue(rendered["fits"])
+        prompt = rendered["prompt"]
+        self.assertIn("27 Native 120 Hz Widgets", prompt)
+        self.assertNotIn("25 Native", prompt)
+        widget_line = next(ln for ln in prompt.splitlines() if "Native 120 Hz Widgets" in ln)
+        layout_line = next(ln for ln in prompt.splitlines() if "Responsive Layout" in ln)
+        self.assertNotIn("Grid", widget_line)
+        self.assertNotIn("Grid", layout_line)
+
     def test_prompt_constructor_includes_all_tools_and_fails_closed_over_budget(self) -> None:
         rendered = mdm.render_mobile_agent_prompt()
         self.assertTrue(rendered["fits"])
@@ -267,6 +545,1358 @@ class MobileDeviceMatrixTests(unittest.TestCase):
         self.assertEqual(rc_over, 1)
         over_payload = json.loads(err_buf.getvalue())
         self.assertFalse(over_payload["fits"])
+
+    def test_check_app_ingest_browserstack_and_align_cli_parity(self) -> None:
+        # 1. `check-app` accepts all 27 widgets and rejects removed `Grid`.
+        ok_spec = {
+            "app_id": "top100-parity-check",
+            "router_tools": ["create_micro_app"],
+            "ui_nodes": [
+                {"kind": w, "children_count": 4, "wrap_on_compact": True, "respects_phi_safe_area": True}
+                for w in mdm.DECLARATIVE_UI_WIDGETS
+            ],
+            "swl_actions": ["AppendRecord"],
+            "peripheral_commands": [],
+            "grants": [],
+            "solana_features": [],
+            "fallbacks": [],
+            "model_tier": "tier1_router_only",
+            "app_in_foreground": True,
+        }
+        buf_ok = io.StringIO()
+        fake_stdin_ok = mock.MagicMock()
+        fake_stdin_ok.buffer = io.BytesIO(json.dumps(ok_spec).encode("utf-8"))
+        with mock.patch("sys.stdin", fake_stdin_ok), mock.patch("sys.stdout", buf_ok):
+            rc_ok = mdm.main(["check-app", "-", "--json"])
+        self.assertEqual(rc_ok, 0)
+        rep_ok = json.loads(buf_ok.getvalue())
+        self.assertTrue(rep_ok["overall_ok"])
+        self.assertEqual(rep_ok["supported_native_count"], 0)
+        self.assertEqual(rep_ok["blocked_device_count"], 0)
+        self.assertTrue(all(v["status"] == "unverified_reference" for v in rep_ok["device_verdicts"]))
+
+        # Hardware-assuming spec without fallbacks must fail closed (`overall_ok: False`, `blocked`) on unprobed fleet,
+        # and earn `supported_native` ONLY when `verified_live == True` and hardware was measured `"available"`.
+        hw_spec = {
+            **ok_spec,
+            "app_id": "seeker-usb-seedvault-hw",
+            "peripheral_commands": [{"cmd": "usb_enumerate"}],
+            "grants": [{"interface": "usb_host", "user_confirmed": True, "allowed_usb_vids": [11415]}],
+            "solana_features": ["seed_vault_tee"],
+            "fallbacks": [],
+            "model_tier": "tier2_builder_1gb",
+        }
+        unprobed_hw = mdm.audit_mobile_app_spec(hw_spec, list(mdm.default_mobile_fleet().values()))
+        self.assertFalse(unprobed_hw["overall_ok"])
+        self.assertEqual(unprobed_hw["supported_native_count"], 0)
+        self.assertEqual(unprobed_hw["blocked_device_count"], 10)
+
+        live_seeker = mdm.default_mobile_fleet()["solana_seeker"]
+        live_seeker.verified_live = True
+        live_seeker.ram_measured = True
+        live_seeker.measurement_source = "adb_live_probe"
+        live_seeker.interfaces["usb_host"] = "available"
+        live_seeker.solana = mdm.SolanaMobileCapabilities(
+            seed_vault_tee="available",
+            mobile_wallet_adapter_2="available",
+            seeker_genesis_token="available",
+            solana_dapp_store=True,
+            seed_vault_package="com.solanamobile.seedvaultimpl",
+        )
+        probed_hw = mdm.audit_mobile_app_spec(hw_spec, [live_seeker])
+        self.assertTrue(probed_hw["overall_ok"])
+        self.assertEqual(probed_hw["supported_native_count"], 1)
+        self.assertEqual(probed_hw["device_verdicts"][0]["status"], "supported_native")
+
+        grid_spec = {**ok_spec, "app_id": "grid-blocked", "ui_nodes": [{"kind": "Grid", "children_count": 2, "wrap_on_compact": True}]}
+        buf_grid = io.StringIO()
+        fake_stdin_grid = mock.MagicMock()
+        fake_stdin_grid.buffer = io.BytesIO(json.dumps(grid_spec).encode("utf-8"))
+        with mock.patch("sys.stdin", fake_stdin_grid), mock.patch("sys.stdout", buf_grid):
+            rc_grid = mdm.main(["check-app", "-", "--json"])
+        self.assertEqual(rc_grid, 1)
+        rep_grid = json.loads(buf_grid.getvalue())
+        self.assertFalse(rep_grid["overall_ok"])
+        self.assertTrue(any("Grid" in err for err in rep_grid["global_errors"]))
+
+        # 2. `ingest-browserstack` fails closed on missing overflow/overlap, unverified app_automate, zero ts, or Linux cloud claim.
+        fleet = mdm.default_mobile_fleet()
+        s24u_inv = fleet["samsung_galaxy_s24_ultra"].to_peripheral_inventory_json()
+        self.assertFalse(s24u_inv["airgap_verified"])
+        s24u_inv["verified_live"] = True
+        s24u_inv["airgap_verified"] = True
+        s24u_inv["probed_at_ms"] = 1765700000000
+        s24u_inv["ram_mib"] = 99999
+        bad_inv = dict(s24u_inv)
+        bad_inv["verified_live"] = False
+        bad_forged_zero_ts = dict(s24u_inv)
+        bad_forged_zero_ts["probed_at_ms"] = 0
+        bad_forged_unverified_airgap = dict(s24u_inv)
+        bad_forged_unverified_airgap["verified_live"] = False
+        bad_forged_unverified_airgap["airgap_verified"] = True
+
+        mixed_receipts = [
+            {
+                "slug": "samsung_galaxy_tab_s10_plus",
+                "session_id": "bs_tab_1",
+                "kind": "mobile_web",
+                "status": "passed",
+                "probed_at_ms": 1765700000100,
+                "web_probe": {
+                    "userAgent": "Mozilla/5.0 (Linux; Android 15) Chrome/131.0",
+                    "platform": "Linux armv81",
+                    "viewport": {"width": 800, "height": 1280, "dpr": 2, "viewportClass": "tablet"},
+                    "horizontalOverflow": False,
+                    "phiOverlapPx": 0,
+                    "capabilities": {"webassembly": True, "webaudio_pcm": True, "webauthn_passkeys": True},
+                },
+                "horizontal_overflow": False,
+                "phi_overlap_px": 0,
+            },
+            {
+                "slug": "samsung_galaxy_s24_ultra",
+                "session_id": "bs_app_1",
+                "kind": "app_automate",
+                "status": "passed",
+                "peripheral_inventory": s24u_inv,
+            },
+            {
+                "slug": "linux_local_chromium",
+                "session_id": "local_linux_1",
+                "kind": "desktop_web",
+                "status": "passed",
+                "os": "Linux (local/container)",
+                "probed_at_ms": 1765700000200,
+                "provenance": "local_container",
+                "runner": "local_or_container_playwright_chromium",
+                "horizontal_overflow": False,
+                "phi_overlap_px": 0,
+                "web_probe": {"viewport": {"width": 1920, "height": 1080}},
+            },
+            # Rejects:
+            {
+                "slug": "iphone_16_pro",
+                "session_id": "bs_none_ov",
+                "kind": "mobile_web",
+                "status": "passed",
+                "horizontal_overflow": None,
+                "phi_overlap_px": 0,
+                "web_probe": {"viewport": {"width": 402, "height": 874}, "capabilities": {"webassembly": True, "webaudio_pcm": True, "webauthn_passkeys": True}},
+            },
+            {
+                "slug": "iphone_15",
+                "session_id": "bs_none_phi",
+                "kind": "mobile_web",
+                "status": "passed",
+                "horizontal_overflow": False,
+                "phi_overlap_px": None,
+                "web_probe": {"viewport": {"width": 393, "height": 852}, "capabilities": {"webassembly": True, "webaudio_pcm": True, "webauthn_passkeys": True}},
+            },
+            {
+                "slug": "samsung_galaxy_s24",
+                "session_id": "bs_unverified",
+                "kind": "app_automate",
+                "status": "passed",
+                "peripheral_inventory": bad_inv,
+            },
+            {
+                "slug": "linux_fake",
+                "session_id": "bs_linux_fake",
+                "kind": "desktop_web",
+                "status": "passed",
+                "os": "Linux",
+                "probed_at_ms": 1765700000300,
+                "provenance": "browserstack_cloud",
+                "horizontal_overflow": False,
+                "phi_overlap_px": 0,
+                "web_probe": {"viewport": {"width": 1920, "height": 1080}},
+            },
+            {
+                "slug": "samsung_galaxy_s24",
+                "session_id": "bs_forged_zero_ts_airgap",
+                "kind": "app_automate",
+                "status": "passed",
+                "peripheral_inventory": bad_forged_zero_ts,
+            },
+            {
+                "slug": "samsung_galaxy_s24",
+                "session_id": "bs_forged_unverified_airgap",
+                "kind": "app_automate",
+                "status": "passed",
+                "peripheral_inventory": bad_forged_unverified_airgap,
+            },
+        ]
+        buf_ing = io.StringIO()
+        fake_stdin_ing = mock.MagicMock()
+        fake_stdin_ing.buffer = io.BytesIO(json.dumps(mixed_receipts).encode("utf-8"))
+        with mock.patch("sys.stdin", fake_stdin_ing), mock.patch("sys.stdout", buf_ing):
+            rc_ing = mdm.main(["ingest-browserstack", "-", "--json"])
+        self.assertEqual(rc_ing, 1)
+        ing_payload = json.loads(buf_ing.getvalue())
+        self.assertFalse(ing_payload["ok"])
+        self.assertEqual(ing_payload["ingestion"]["accepted_count"], 3)
+        self.assertEqual(ing_payload["ingestion"]["rejected_count"], 6)
+        tab_dev = ing_payload["verified_devices"]["samsung_galaxy_tab_s10_plus"]
+        self.assertEqual(tab_dev["web_companion"]["viewport_class"], "tablet")
+        self.assertEqual(tab_dev["web_companion"]["webgpu"], "unmeasured")
+        self.assertEqual(tab_dev["web_companion"]["browser_engine"], "unmeasured")
+        self.assertIs(tab_dev["web_companion"]["webaudio_pcm"], True)
+        self.assertIs(tab_dev["web_companion"]["webauthn_passkeys"], True)
+        self.assertIsNone(tab_dev["web_companion"]["speech_synthesis"])
+        self.assertIsNone(tab_dev["web_companion"]["refresh_rate_hz"])
+        self.assertFalse(tab_dev["verified_live"])
+        self.assertFalse(tab_dev["airgap_verified"])
+        self.assertFalse(tab_dev["ram_measured"])
+        self.assertTrue(tab_dev["measurement_source"].startswith("receipt_ingested:browserstack_web:"))
+        s24u_dev = ing_payload["verified_devices"]["samsung_galaxy_s24_ultra"]
+        self.assertFalse(s24u_dev["verified_live"])
+        self.assertFalse(s24u_dev["airgap_verified"])
+        self.assertFalse(s24u_dev["ram_measured"])
+        self.assertEqual(s24u_dev["ram_mib"], 12288)
+        self.assertTrue(s24u_dev["measurement_source"].startswith("receipt_ingested:browserstack_app:"))
+
+        # 3. `align --json` matches Rust `build_native_alignment_bundle`.
+        buf_align = io.StringIO()
+        with mock.patch("sys.stdout", buf_align):
+            rc_align = mdm.main(["align", "--engine-port", "8787", "--phi-port", "7777", "--json"])
+        self.assertEqual(rc_align, 0)
+        align_payload = json.loads(buf_align.getvalue())
+        self.assertTrue(align_payload["ok"])
+        self.assertEqual(align_payload["architecture"], "zero_middleware_native_rust_stack")
+        self.assertEqual(align_payload["engine_endpoint"], "http://127.0.0.1:8787/v1")
+        self.assertIn("mcpServers", align_payload["neon_and_peer_mcp_config"])
+
+        # 4. `prompt --include-live-adb` fails closed when no authorized ADB device exists.
+        err_adb = io.StringIO()
+        with mock.patch.object(mdm, "probe_android_device_via_adb", return_value={"ok": False, "measurement_source": "no_authorized_adb_device", "error": "none"}):
+            with mock.patch("sys.stderr", err_adb):
+                rc_prompt_adb = mdm.main(["prompt", "--include-live-adb", "--serial", "SEEKER_1"])
+        self.assertEqual(rc_prompt_adb, 1)
+        self.assertIn("no_authorized_adb_device", err_adb.getvalue())
+
+    def test_m21_polish_private_dirs_and_probe_js_query_selector_all(self) -> None:
+        expected_dirs = frozenset({
+            ".claude",
+            ".codex",
+            ".agents",
+            ".qwen",
+            ".superpowers",
+            ".git",
+            ".selfware",
+        })
+        self.assertEqual(mdm._PRIVATE_DISCOVERY_DIRS, expected_dirs)
+
+        for d in expected_dirs:
+            for variant in (d, d.upper(), d.capitalize()):
+                with self.assertRaises(ValueError, msg=f"expected private dir rejection for {variant}"):
+                    mdm._read_cli_json_input(f"/tmp/fake/{variant}/payload.json")
+
+        # Component matching must still allow lookalike non-private filenames like `.claude-example.json`.
+        with tempfile.TemporaryDirectory() as td:
+            safe_file = Path(td) / ".claude-example.json"
+            safe_file.write_text('{"ok": true}', encoding="utf-8")
+            self.assertEqual(mdm._read_cli_json_input(str(safe_file)), '{"ok": true}')
+
+        # MOBILE_WEB_CAPABILITY_PROBE_JS uses querySelectorAll + !mascot.contains(caption) and matches Rust 1:1.
+        js = mdm.MOBILE_WEB_CAPABILITY_PROBE_JS
+        self.assertIn("doc.querySelectorAll('.phi-mascot-wrapper')", js)
+        self.assertIn("doc.querySelectorAll('.narration-panel, #transcript, [data-phi-caption]')", js)
+        self.assertIn("mascot.contains(caption)", js)
+        self.assertNotIn("doc.querySelector(", js)
+
+        mobile_cmd_rs = Path(__file__).resolve().parents[2] / "src" / "cli" / "mobile_cmd.rs"
+        self.assertTrue(mobile_cmd_rs.is_file(), f"Missing Rust mobile_cmd.rs at {mobile_cmd_rs}")
+        rs_src = mobile_cmd_rs.read_text(encoding="utf-8")
+        marker = 'pub(crate) const MOBILE_WEB_CAPABILITY_PROBE_JS: &str = r#"'
+        start = rs_src.find(marker)
+        self.assertNotEqual(start, -1)
+        js_start = start + len(marker)
+        js_end = rs_src.find('"#;', js_start)
+        self.assertNotEqual(js_end, -1)
+        self.assertEqual(js, rs_src[js_start:js_end])
+
+        # Verify actual JS pairwise overlap accumulation and descendant skipping when node is available.
+        node_bin = shutil.which("node")
+        if node_bin:
+            node_check = (
+                "const probeSrc = process.argv[1];\n"
+                "const makeRect = (l, t, r, b) => ({ left: l, top: t, right: r, bottom: b, width: r - l, height: b - t });\n"
+                "const mascot = { getBoundingClientRect: () => makeRect(0, 0, 100, 100), contains: (el) => el === insideCap };\n"
+                "const insideCap = { getBoundingClientRect: () => makeRect(10, 10, 50, 50) };\n"
+                "const cap1 = { getBoundingClientRect: () => makeRect(80, 0, 110, 10) };\n"
+                "const cap2 = { getBoundingClientRect: () => makeRect(0, 90, 20, 120) };\n"
+                "global.navigator = {}; global.window = { innerWidth: 400, innerHeight: 800 };\n"
+                "global.document = { documentElement: { clientWidth: 400, scrollWidth: 400 }, querySelectorAll: (sel) => sel.includes('phi-mascot-wrapper') ? [mascot] : [insideCap, cap1, cap2] };\n"
+                "const res = eval(probeSrc);\n"
+                "if (res.phiOverlapPx !== 400) { console.error('unexpected overlap', res.phiOverlapPx); process.exit(1); }\n"
+            )
+            proc = subprocess.run([node_bin, "-e", node_check, js], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
+    def test_m21_polish_receipt_edge_cases_null_caps_nonfinite_failed_cases_and_null_aliases(self) -> None:
+        fleet = mdm.default_mobile_fleet()
+        ts = 1765700123456
+        base_desktop = lambda sid, probe: {
+            "slug": sid,
+            "session_id": sid,
+            "kind": "desktop_web",
+            "status": "passed",
+            "os": "Windows",
+            "probed_at_ms": ts,
+            "horizontal_overflow": False,
+            "phi_overlap_px": 0,
+            "web_probe": probe,
+        }
+        receipts = [
+            # Accepted: desktop_web with omitted capabilities
+            base_desktop("desk_omit_caps", {"viewport": {"width": 1280, "height": 800}}),
+            # Rejected: desktop_web with capabilities: null
+            base_desktop("desk_null_caps", {"viewport": {"width": 1280, "height": 800}, "capabilities": None}),
+            # Rejected: desktop_web with capabilities: "bad"
+            base_desktop("desk_bad_caps", {"viewport": {"width": 1280, "height": 800}, "capabilities": "bad"}),
+            # Rejected: load_test with NaN / Inf / -Inf p95 or error_rate
+            {
+                "slug": "load_nan_p95",
+                "session_id": "load_nan_p95",
+                "kind": "load_test",
+                "status": "passed",
+                "os": "Windows",
+                "probed_at_ms": ts,
+                "metrics": {"requests_total": 100, "error_rate_pct": 0.1, "p95_latency_ms": float("nan")},
+            },
+            {
+                "slug": "load_inf_p95",
+                "session_id": "load_inf_p95",
+                "kind": "load_test",
+                "status": "passed",
+                "os": "Windows",
+                "probed_at_ms": ts,
+                "metrics": {"requests_total": 100, "error_rate_pct": 0.1, "p95_latency_ms": float("inf")},
+            },
+            {
+                "slug": "load_nan_err",
+                "session_id": "load_nan_err",
+                "kind": "load_test",
+                "status": "passed",
+                "os": "Windows",
+                "probed_at_ms": ts,
+                "metrics": {"requests_total": 100, "error_rate_pct": float("nan"), "p95_latency_ms": 20.0},
+            },
+            {
+                "slug": "load_inf_err",
+                "session_id": "load_inf_err",
+                "kind": "load_test",
+                "status": "passed",
+                "os": "Windows",
+                "probed_at_ms": ts,
+                "metrics": {"requests_total": 100, "error_rate_pct": float("inf"), "p95_latency_ms": 20.0},
+            },
+            # Accepted: test_management with failed_cases omitted or 0
+            {
+                "slug": "tm_omit_failed",
+                "session_id": "tm_omit_failed",
+                "kind": "test_management",
+                "status": "passed",
+                "os": "OS X",
+                "probed_at_ms": ts,
+                "metrics": {"test_run_id": "run_1", "test_case_id": "tc_1"},
+            },
+            # Rejected: test_management with malformed failed_cases ("2", -1, True, None, 1.5)
+            *[
+                {
+                    "slug": f"tm_bad_failed_{idx}",
+                    "session_id": f"tm_bad_failed_{idx}",
+                    "kind": "test_management",
+                    "status": "passed",
+                    "os": "OS X",
+                    "probed_at_ms": ts,
+                    "metrics": {"test_run_id": "run_1", "test_case_id": "tc_1", "failed_cases": bad_val},
+                }
+                for idx, bad_val in enumerate(("2", -1, True, None, 1.5))
+            ],
+            # Null-alias shadowing:
+            # Rejected: percy diff_count=null shadows unapproved_diffs=3
+            {
+                "slug": "percy_null_alias_fail",
+                "session_id": "percy_null_alias_fail",
+                "kind": "percy",
+                "status": "passed",
+                "os": "OS X",
+                "probed_at_ms": ts,
+                "metrics": {"snapshots_count": 5, "diff_count": None, "unapproved_diffs": 3},
+            },
+            # Accepted: percy primary keys null, valid alias keys
+            {
+                "slug": "percy_null_alias_ok",
+                "session_id": "percy_null_alias_ok",
+                "kind": "percy",
+                "status": "passed",
+                "os": "OS X",
+                "probed_at_ms": ts,
+                "metrics": {"snapshots_count": None, "snapshots": 5, "diff_count": None, "unapproved_diffs": 0},
+            },
+            # Rejected: accessibility critical_issues=null shadows critical=2
+            {
+                "slug": "a11y_null_alias_fail",
+                "session_id": "a11y_null_alias_fail",
+                "kind": "accessibility",
+                "status": "passed",
+                "os": "Windows",
+                "probed_at_ms": ts,
+                "metrics": {"critical_issues": None, "critical": 2, "serious_issues": 0},
+            },
+            # Accepted: accessibility primary keys null, valid alias keys
+            {
+                "slug": "a11y_null_alias_ok",
+                "session_id": "a11y_null_alias_ok",
+                "kind": "accessibility",
+                "status": "passed",
+                "os": "Windows",
+                "probed_at_ms": ts,
+                "metrics": {"critical_issues": None, "critical": 0, "serious_issues": None, "serious": 0},
+            },
+            # Rejected: load_test error_rate_pct=null shadows error_rate=8.0
+            {
+                "slug": "load_null_alias_fail",
+                "session_id": "load_null_alias_fail",
+                "kind": "load_test",
+                "status": "passed",
+                "os": "Windows",
+                "probed_at_ms": ts,
+                "metrics": {"requests_total": None, "requests": 100, "error_rate_pct": None, "error_rate": 8.0, "p95_latency_ms": 20.0},
+            },
+            # Accepted: load_test primary keys null, valid alias keys
+            {
+                "slug": "load_null_alias_ok",
+                "session_id": "load_null_alias_ok",
+                "kind": "load_test",
+                "status": "passed",
+                "os": "Windows",
+                "probed_at_ms": ts,
+                "metrics": {"requests_total": None, "requests": 100, "error_rate_pct": None, "error_rate": 0.5, "p95_latency_ms": 20.0},
+            },
+        ]
+        rep = mdm.ingest_browserstack_receipts(fleet, receipts)
+        self.assertEqual(
+            rep["accepted_slugs"],
+            ["desk_omit_caps", "tm_omit_failed", "percy_null_alias_ok", "a11y_null_alias_ok", "load_null_alias_ok"],
+        )
+        self.assertEqual(rep["rejected_count"], 14, rep["rejections"])
+        rejected_ids = {r["session_id"]: r["reason"] for r in rep["rejections"]}
+        self.assertIn("capability check failed", rejected_ids["desk_null_caps"])
+        self.assertIn("capability check failed", rejected_ids["desk_bad_caps"])
+        self.assertIn("diff_count=3", rejected_ids["percy_null_alias_fail"])
+        self.assertIn("critical=2", rejected_ids["a11y_null_alias_fail"])
+        self.assertIn("exceeds 5.0% ceiling", rejected_ids["load_null_alias_fail"])
+
+    def test_tier5_gap3_and_gap5_symlinks_and_contradictory_receipts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            priv_claude = root / "priv" / ".claude"
+            priv_git = root / "priv" / ".git"
+            priv_claude.mkdir(parents=True)
+            priv_git.mkdir(parents=True)
+            secret_claude = priv_claude / "bs_secret.json"
+            secret_git = priv_git / "config.json"
+            secret_claude.write_text('[{"slug": "iphone_16_pro"}]', encoding="utf-8")
+            secret_git.write_text('[{"slug": "iphone_16_pro"}]', encoding="utf-8")
+
+            links_dir = root / "links"
+            links_dir.mkdir()
+            file_link = links_dir / "safe_receipts.json"
+            file_link.symlink_to(secret_claude)
+            dir_link = links_dir / "git_link"
+            dir_link.symlink_to(priv_git)
+
+            with self.assertRaises(ValueError):
+                mdm._read_cli_json_input(str(file_link))
+            with self.assertRaises(ValueError):
+                mdm._read_cli_json_input(str(dir_link / "config.json"))
+
+        fleet = mdm.default_mobile_fleet()
+        ts = 1765700000000
+        ifaces_absent = [
+            {
+                "interface": name,
+                "availability": "hardware_absent" if name == "usb_host" else "available",
+            }
+            for name in mdm.ALL_PERIPHERAL_INTERFACES
+        ]
+        ifaces_avail = [
+            {
+                "interface": name,
+                "availability": "available" if name == "usb_host" else "permission_required",
+            }
+            for name in mdm.ALL_PERIPHERAL_INTERFACES
+        ]
+        receipts = [
+            {
+                "slug": "mac_safari",
+                "session_id": "desk_nested_zero",
+                "kind": "desktop_web",
+                "status": "passed",
+                "os": "OS X",
+                "probed_at_ms": ts,
+                "horizontal_overflow": False,
+                "phi_overlap_px": 0,
+                "web_probe": {"probed_at_ms": 0, "viewport": {"width": 1440, "height": 900}},
+            },
+            {
+                "slug": "win_edge",
+                "session_id": "desk_nested_mismatch",
+                "kind": "desktop_web",
+                "status": "passed",
+                "os": "Windows",
+                "probed_at_ms": ts,
+                "horizontal_overflow": False,
+                "phi_overlap_px": 0,
+                "web_probe": {"probed_at_ms": ts + 500, "viewport": {"width": 1920, "height": 1080}},
+            },
+            {
+                "slug": "win_a11y",
+                "session_id": "a11y_metrics_zero",
+                "kind": "accessibility",
+                "status": "passed",
+                "os": "Windows",
+                "probed_at_ms": ts,
+                "metrics": {"probed_at_ms": 0, "critical_issues": 0, "serious_issues": 0},
+            },
+            {
+                "slug": "samsung_galaxy_s24_ultra",
+                "session_id": "app_usb_true_absent",
+                "kind": "app_automate",
+                "status": "passed",
+                "peripheral_inventory": {
+                    "platform": "android",
+                    "airgap_verified": True,
+                    "verified_live": True,
+                    "probed_at_ms": ts,
+                    "usb_host_supported": True,
+                    "interfaces": ifaces_absent,
+                },
+            },
+            {
+                "slug": "samsung_galaxy_s24_ultra",
+                "session_id": "app_usb_false_avail",
+                "kind": "app_automate",
+                "status": "passed",
+                "peripheral_inventory": {
+                    "platform": "android",
+                    "airgap_verified": True,
+                    "verified_live": True,
+                    "probed_at_ms": ts,
+                    "usb_host_supported": False,
+                    "interfaces": ifaces_avail,
+                },
+            },
+        ]
+        rep = mdm.ingest_browserstack_receipts(fleet, receipts)
+        self.assertEqual(rep["accepted_count"], 0, rep["accepted_slugs"])
+        self.assertEqual(rep["rejected_count"], 5, rep["rejections"])
+        by_id = {r["session_id"]: r["reason"] for r in rep["rejections"]}
+        self.assertIn("web_probe.probed_at_ms", by_id["desk_nested_zero"])
+        self.assertIn("mismatches", by_id["desk_nested_mismatch"])
+        self.assertIn("metrics.probed_at_ms", by_id["a11y_metrics_zero"])
+        self.assertIn("usb_host_supported", by_id["app_usb_true_absent"])
+        self.assertIn("usb_host_supported", by_id["app_usb_false_avail"])
+
+    def test_simulator_release_and_ci_harnesses_fail_closed_honestly(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        rel_script = repo_root / "scripts" / "release_device_validation.sh"
+        sim_script = repo_root / "scripts" / "mobile_simulator_validation.sh"
+        ci_workflow = repo_root / ".github" / "workflows" / "mobile-ci.yml"
+
+        # 1. mobile-ci.yml requires SelfwareSubstrateUITests and non-zero Executed test counts for both bundles.
+        ci_src = ci_workflow.read_text(encoding="utf-8")
+        self.assertIn('if [ "$HAS_UI_TEST_TARGET" != "1" ]; then', ci_src)
+        self.assertIn('"-only-testing:SelfwareSubstrateTests"', ci_src)
+        self.assertIn('"-only-testing:SelfwareSubstrateUITests"', ci_src)
+        self.assertIn("SelfwareSubstrateTests.xctest", ci_src)
+        self.assertIn("SelfwareSubstrateUITests.xctest", ci_src)
+        self.assertIn("Executed\\s+([1-9][0-9]*)\\s+tests?", ci_src)
+
+        # 2. release_device_validation.sh requires positive decode_tps, non-empty boot --auto model, and exits 2 on skips.
+        with tempfile.TemporaryDirectory(prefix="sw_rel_val_test_") as td:
+            tmp = Path(td)
+            fake_bin = tmp / "fake_selfware"
+            fake_bin.write_text(
+                "#!/usr/bin/env bash\n"
+                "if [[ \"${1:-}\" == \"--version\" ]]; then echo 'selfware 0.9.19'; exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"boot\" && \"${2:-}\" == \"--bench\" ]]; then\n"
+                "  printf '%s\\n' \"${FAKE_BENCH_JSON}\"\n"
+                "  exit 0\n"
+                "fi\n"
+                "if [[ \"${1:-}\" == \"-c\" && \"${3:-}\" == \"boot\" && \"${4:-}\" == \"--auto\" ]]; then\n"
+                "  printf '%s\\n' \"${FAKE_AUTO_TOML}\" > \"$2\"\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(0o755)
+
+            base_bench = {
+                "axis1_passed": 12,
+                "axis2_passed": 16,
+                "zero_fabrication_passed": 8,
+                "tool_routing_passed": 8,
+                "tool_routing_total": 8,
+                "required_tool_routing_passed": 4,
+                "required_tool_routing_total": 4,
+                "total_elapsed_ms": 42,
+            }
+
+            def run_rel(perf_matrix, auto_toml: str) -> subprocess.CompletedProcess:
+                env = os.environ.copy()
+                payload = dict(base_bench)
+                if perf_matrix is not None:
+                    payload["perf_matrix"] = perf_matrix
+                env["FAKE_BENCH_JSON"] = json.dumps(payload)
+                env["FAKE_AUTO_TOML"] = auto_toml
+                return subprocess.run(
+                    ["bash", str(rel_script), "--bin", str(fake_bin)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            # Empty or zero-tps perf_matrix fails closed before PASS.
+            r_empty = run_rel([], 'model = "qwen3-4b"\n')
+            self.assertNotEqual(r_empty.returncode, 0)
+            self.assertNotIn("Local host: PASS", r_empty.stdout)
+
+            r_zero_tps = run_rel([{"decode_tps": 0.0}], 'model = "qwen3-4b"\n')
+            self.assertNotEqual(r_zero_tps.returncode, 0)
+            self.assertNotIn("Local host: PASS", r_zero_tps.stdout)
+
+            # Missing or empty model in auto.toml fails closed before boot --auto PASS.
+            r_no_model = run_rel([{"decode_tps": 128.4}], 'endpoint = "http://127.0.0.1:8787/v1"\n')
+            self.assertNotEqual(r_no_model.returncode, 0)
+            self.assertNotIn("Local boot --auto: PASS", r_no_model.stdout)
+
+            r_blank_model = run_rel([{"decode_tps": 128.4}], 'model = "   "\n')
+            self.assertNotEqual(r_blank_model.returncode, 0)
+            self.assertNotIn("Local boot --auto: PASS", r_blank_model.stdout)
+
+            # Valid bench + valid auto model prints model and exits 2 because Docker/EPYC/ADB/iOS were skipped.
+            r_skipped = run_rel([{"decode_tps": 128.4}], 'model = "lfm3-1.7b-gsq-1gb"\n')
+            self.assertEqual(r_skipped.returncode, 2, r_skipped.stderr)
+            self.assertIn("Local host: PASS", r_skipped.stdout)
+            self.assertIn('Local boot --auto: PASS (model = "lfm3-1.7b-gsq-1gb")', r_skipped.stdout)
+            self.assertIn("incomplete (fail-closed)", r_skipped.stderr)
+
+        # 3. mobile_simulator_validation.sh fails closed non-zero on skipped stages (even without --strict or with --report-only).
+        with tempfile.TemporaryDirectory(prefix="sw_sim_skip_test_") as td:
+            tmp = Path(td)
+            empty_bin = tmp / "bin"
+            empty_bin.mkdir()
+            for tool in (
+                "bash", "sh", "env", "mktemp", "python3", "uname", "mkdir", "rm", "cp", "mv",
+                "cat", "dirname", "basename", "rmdir", "touch", "chmod", "date", "tr", "sed",
+                "awk", "grep", "find", "sort", "tail",
+            ):
+                found = shutil.which(tool)
+                if found:
+                    (empty_bin / tool).symlink_to(found)
+            env = {
+                "PATH": str(empty_bin),
+                "HOME": str(tmp / "home"),
+                "ANDROID_HOME": str(tmp / "no_sdk"),
+            }
+            os.makedirs(env["HOME"], exist_ok=True)
+
+            for idx, extra_flags in enumerate(([], ["--report-only"])):
+                art_dir = tmp / f"art_{idx}"
+                proc = subprocess.run(
+                    ["bash", str(sim_script), "--android", "--artifacts-dir", str(art_dir), *extra_flags],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+                self.assertTrue((art_dir / "mobile_validation_report.json").is_file())
+
+        # 4. Android S3 requires executed_tests > 0 (OK (0 tests) or missing summary -> FAIL) AND SWMV vault verification before PASS.
+        with tempfile.TemporaryDirectory(prefix="sw_android_s3_test_") as td:
+            root = Path(td)
+            (root / "scripts").mkdir(parents=True)
+            shutil.copy2(sim_script, root / "scripts" / "mobile_simulator_validation.sh")
+            (root / "crates/selfware-mobile/include").mkdir(parents=True)
+            (root / "crates/selfware-mobile/src").mkdir(parents=True)
+            (root / "crates/selfware-mobile/Cargo.toml").write_text("[package]\nname='selfware-mobile'\n", encoding="utf-8")
+            (root / "crates/selfware-mobile/include/selfware_mobile.h").write_text("", encoding="utf-8")
+            (root / "crates/selfware-mobile/src/lib.rs").write_text("", encoding="utf-8")
+
+            android_proj = root / "mobile/android/SelfwareSubstrate"
+            (android_proj / "app/src/androidTest").mkdir(parents=True)
+            (android_proj / "app/src/androidTest/SampleTest.kt").write_text("class SampleTest\n", encoding="utf-8")
+
+            valid_apk = root / "app-debug.apk"
+            with zipfile.ZipFile(valid_apk, "w") as zf:
+                zf.writestr("lib/arm64-v8a/libselfware_mobile.so", b"ELF_CORE")
+                zf.writestr("lib/arm64-v8a/libselfware_mobile_jni.so", b"ELF_JNI")
+
+            sdk_dir = root / "sdk"
+            (sdk_dir / "platforms/android-35").mkdir(parents=True)
+
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            for tool in (
+                "bash", "sh", "env", "mktemp", "python3", "uname", "mkdir", "rm", "cp", "mv",
+                "cat", "dirname", "basename", "rmdir", "touch", "chmod", "date", "tr", "sed",
+                "awk", "grep", "find", "sort", "tail", "unzip",
+            ):
+                found = shutil.which(tool)
+                if found and not (bin_dir / tool).exists():
+                    (bin_dir / tool).symlink_to(found)
+
+            def write_stub(path: Path, body: str) -> None:
+                path.write_text(body, encoding="utf-8")
+                path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+            write_stub(bin_dir / "sleep", "#!/usr/bin/env bash\nexit 0\n")
+            write_stub(bin_dir / "git", "#!/usr/bin/env bash\necho deadbeefcafe\n")
+            write_stub(
+                bin_dir / "gradle",
+                "#!/usr/bin/env bash\n"
+                "for arg in \"$@\"; do\n"
+                "  if [[ \"$arg\" == \":app:testDebugUnitTest\" ]]; then\n"
+                "    unit_mode=\"${UNIT_MODE:-xml_pass}\"\n"
+                "    if [[ \"$unit_mode\" == \"xml_pass\" ]]; then\n"
+                "      mkdir -p app/build/test-results/testDebugUnitTest\n"
+                "      printf '<testsuite name=\"UiNodeParsingTest\" tests=\"8\" skipped=\"0\" failures=\"0\" errors=\"0\"/>\\n' > app/build/test-results/testDebugUnitTest/TEST-unit.xml\n"
+                "    elif [[ \"$unit_mode\" == \"xml_zero\" ]]; then\n"
+                "      mkdir -p app/build/test-results/testDebugUnitTest\n"
+                "      printf '<testsuite name=\"UiNodeParsingTest\" tests=\"0\" skipped=\"0\" failures=\"0\" errors=\"0\"/>\\n' > app/build/test-results/testDebugUnitTest/TEST-unit.xml\n"
+                "    elif [[ \"$unit_mode\" == \"xml_skipped\" ]]; then\n"
+                "      mkdir -p app/build/test-results/testDebugUnitTest\n"
+                "      printf '<testsuite name=\"UiNodeParsingTest\" tests=\"4\" skipped=\"1\" failures=\"0\" errors=\"0\"/>\\n' > app/build/test-results/testDebugUnitTest/TEST-unit.xml\n"
+                "    elif [[ \"$unit_mode\" == \"xml_failed\" ]]; then\n"
+                "      mkdir -p app/build/test-results/testDebugUnitTest\n"
+                "      printf '<testsuite name=\"UiNodeParsingTest\" tests=\"4\" skipped=\"0\" failures=\"1\" errors=\"0\"/>\\n' > app/build/test-results/testDebugUnitTest/TEST-unit.xml\n"
+                "    fi\n"
+                "  fi\n"
+                "  if [[ \"$arg\" == \":app:connectedDebugAndroidTest\" ]]; then\n"
+                "    if [[ \"${INSTR_MODE:-}\" == \"xml_pass\" ]]; then\n"
+                "      mkdir -p app/build/outputs/androidTest-results/connected\n"
+                "      printf '<testsuite name=\"Selfware\" tests=\"6\" skipped=\"0\" failures=\"0\" errors=\"0\"/>\\n' > app/build/outputs/androidTest-results/connected/TEST-emu.xml\n"
+                "    elif [[ \"${INSTR_MODE:-}\" == \"xml_zero\" ]]; then\n"
+                "      mkdir -p app/build/outputs/androidTest-results/connected\n"
+                "      printf '<testsuite name=\"Selfware\" tests=\"0\" skipped=\"0\" failures=\"0\" errors=\"0\"/>\\n' > app/build/outputs/androidTest-results/connected/TEST-emu.xml\n"
+                "    elif [[ \"${INSTR_MODE:-}\" == \"am_zero\" ]]; then\n"
+                "      echo 'OK (0 tests)'\n"
+                "    fi\n"
+                "    exit 0\n"
+                "  fi\n"
+                "done\n"
+                "exit 0\n",
+            )
+            # Minimal valid 1x1 PNG (67 bytes; script verify_png_file requires >= 1024 B padded PNG).
+            import struct
+            import zlib
+
+            def minimal_png_1k() -> bytes:
+                sig = b"\x89PNG\r\n\x1a\n"
+                ihdr = struct.pack(">IIBBBBB", 16, 16, 8, 2, 0, 0, 0)
+                def chunk(tag: bytes, data: bytes) -> bytes:
+                    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+                raw = b"".join(b"\x00" + (b"\x10\x14\x18" * 16) for _ in range(16))
+                pad = chunk(b"tEXt", b"comment\x00" + (b"S" * 1100))
+                return sig + chunk(b"IHDR", ihdr) + pad + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+            png_file = root / "screen.png"
+            png_file.write_bytes(minimal_png_1k())
+            write_stub(
+                bin_dir / "adb",
+                "#!/usr/bin/env bash\n"
+                "if [[ \"${1:-}\" == \"version\" ]]; then echo 'Android Debug Bridge version 1.0.41'; exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"start-server\" ]]; then exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"devices\" ]]; then printf 'List of devices attached\\nemulator-5554\\tdevice\\n'; exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"-s\" ]]; then shift 2; fi\n"
+                "if [[ \"${1:-}\" == \"get-state\" ]]; then echo 'device'; exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"install\" ]]; then echo 'Success'; exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"logcat\" ]]; then exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"exec-out\" && \"${2:-}\" == \"screencap\" ]]; then cat \"" + str(png_file) + "\"; exit 0; fi\n"
+                "if [[ \"${1:-}\" == \"shell\" ]]; then\n"
+                "  shift\n"
+                "  cmd=\"$*\"\n"
+                "  if [[ \"$cmd\" == \"pidof design.selfware.substrate\" ]]; then echo '4242'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == *\"am start\"* ]]; then echo 'Status: ok'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == *\"ls no_backup\"* ]]; then echo 'vault'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == *\"find no_backup/vault -type f\"* ]]; then\n"
+                "    if [[ \"${VAULT_COUNT:-1}\" == \"1\" ]]; then echo 'no_backup/vault/apps/a/data.enc'; fi\n"
+                "    exit 0\n"
+                "  fi\n"
+                "  if [[ \"$cmd\" == *\"head -c 4\"* ]]; then printf 'SWMV'; exit 0; fi\n"
+                "  if [[ \"$cmd\" == *\"-name '*.key'\"* ]]; then exit 0; fi\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 0\n",
+            )
+
+            def run_s3(instr_mode: str, vault_count: str, tag: str) -> Tuple[int, Dict]:
+                art = root / f"art_{tag}"
+                run_env = {
+                    "PATH": str(bin_dir),
+                    "HOME": str(root / "home"),
+                    "ANDROID_HOME": str(sdk_dir),
+                    "ANDROID_SDK_ROOT": str(sdk_dir),
+                    "INSTR_MODE": instr_mode,
+                    "VAULT_COUNT": vault_count,
+                }
+                os.makedirs(run_env["HOME"], exist_ok=True)
+                proc = subprocess.run(
+                    [
+                        "bash",
+                        str(root / "scripts" / "mobile_simulator_validation.sh"),
+                        "--android",
+                        "--apk",
+                        str(valid_apk),
+                        "--artifacts-dir",
+                        str(art),
+                    ],
+                    env=run_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                rep = json.loads((art / "mobile_validation_report.json").read_text(encoding="utf-8"))
+                return proc.returncode, rep
+
+            for bad_mode in ("no_summary", "xml_zero", "am_zero"):
+                rc_bad, rep_bad = run_s3(bad_mode, "1", bad_mode)
+                self.assertNotEqual(rc_bad, 0, f"mode={bad_mode} must exit non-zero")
+                s3_bad = next(s for s in rep_bad["stages"] if s["id"] == "android.s3")
+                self.assertEqual(s3_bad["status"], "FAIL", f"mode={bad_mode}: {s3_bad}")
+                self.assertIn("Android instrumentation executed 0 tests or emitted no test summary", s3_bad["details"])
+
+            # Executed tests > 0 but 0 SWMV vault files -> SKIP (never PASS), exit non-zero.
+            rc_no_vault, rep_no_vault = run_s3("xml_pass", "0", "no_vault")
+            self.assertNotEqual(rc_no_vault, 0)
+            s3_no_vault = next(s for s in rep_no_vault["stages"] if s["id"] == "android.s3")
+            self.assertEqual(s3_no_vault["status"], "SKIP")
+
+            # Executed tests > 0 AND >= 1 SWMV vault file -> PASS and exit 0.
+            rc_ok, rep_ok = run_s3("xml_pass", "1", "all_ok")
+            self.assertEqual(rc_ok, 0, rep_ok)
+            s1_ok = next(s for s in rep_ok["stages"] if s["id"] == "android.s1")
+            self.assertEqual(s1_ok["status"], "PASS")
+            self.assertIn("8 passed", s1_ok["details"])
+            s3_ok = next(s for s in rep_ok["stages"] if s["id"] == "android.s3")
+            self.assertEqual(s3_ok["status"], "PASS")
+            self.assertIn("Executed 6 test(s)", s3_ok["details"])
+
+            # 5. Android S1 clears stale testDebugUnitTest XML and fails closed on missing/zero/skipped/failed JUnit XML.
+            stale_dir = android_proj / "app/build/test-results/testDebugUnitTest"
+            for unit_bad in ("no_xml", "xml_zero", "xml_skipped", "xml_failed"):
+                stale_dir.mkdir(parents=True, exist_ok=True)
+                (stale_dir / "TEST-stale-green.xml").write_text(
+                    '<testsuite name="StaleGreen" tests="12" skipped="0" failures="0" errors="0"/>\n',
+                    encoding="utf-8",
+                )
+                art_u = root / f"art_s1_{unit_bad}"
+                u_env = {
+                    "PATH": str(bin_dir),
+                    "HOME": str(root / "home"),
+                    "ANDROID_HOME": str(sdk_dir),
+                    "ANDROID_SDK_ROOT": str(sdk_dir),
+                    "UNIT_MODE": unit_bad,
+                    "INSTR_MODE": "xml_pass",
+                    "VAULT_COUNT": "1",
+                }
+                proc_u = subprocess.run(
+                    [
+                        "bash",
+                        str(root / "scripts" / "mobile_simulator_validation.sh"),
+                        "--android",
+                        "--apk",
+                        str(valid_apk),
+                        "--artifacts-dir",
+                        str(art_u),
+                    ],
+                    env=u_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc_u.returncode, 0, f"unit_mode={unit_bad} must exit non-zero")
+                rep_u = json.loads((art_u / "mobile_validation_report.json").read_text(encoding="utf-8"))
+                s1_u = next(s for s in rep_u["stages"] if s["id"] == "android.s1")
+                self.assertEqual(s1_u["status"], "FAIL", f"unit_mode={unit_bad}: {s1_u}")
+                self.assertFalse((stale_dir / "TEST-stale-green.xml").exists())
+
+            # 6. `rust.core` skips the 2 release-only microbenches and fails closed on 0 passed, ignored > 0, or unparsed summary.
+            write_stub(
+                bin_dir / "cargo",
+                "#!/usr/bin/env bash\n"
+                "printf '%s\\n' \"$*\" > \"" + str(root / "last_cargo_args.txt") + "\"\n"
+                "case \"${RUST_MODE:-pass}\" in\n"
+                "  pass)\n"
+                "    echo 'running 42 tests'\n"
+                "    echo 'test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.05s'\n"
+                "    exit 0 ;;\n"
+                "  zero)\n"
+                "    echo 'running 0 tests'\n"
+                "    echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'\n"
+                "    exit 0 ;;\n"
+                "  ignored)\n"
+                "    echo 'test result: ok. 10 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out'\n"
+                "    exit 0 ;;\n"
+                "  unparsed)\n"
+                "    echo 'Finished test profile'\n"
+                "    exit 0 ;;\n"
+                "esac\n"
+                "exit 1\n",
+            )
+
+            def run_rust_stage(mode: str) -> Tuple[int, Dict]:
+                art_r = root / f"art_rust_{mode}"
+                r_env = {
+                    "PATH": str(bin_dir),
+                    "HOME": str(root / "home"),
+                    "RUST_MODE": mode,
+                }
+                proc_r = subprocess.run(
+                    [
+                        "bash",
+                        str(root / "scripts" / "mobile_simulator_validation.sh"),
+                        "--rust",
+                        "--strict",
+                        "--artifacts-dir",
+                        str(art_r),
+                    ],
+                    env=r_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                rep_r = json.loads((art_r / "mobile_validation_report.json").read_text(encoding="utf-8"))
+                return proc_r.returncode, rep_r
+
+            for bad_rust in ("zero", "ignored", "unparsed"):
+                rc_r, rep_r = run_rust_stage(bad_rust)
+                self.assertNotEqual(rc_r, 0, f"rust_mode={bad_rust} must fail closed")
+                st_r = next(s for s in rep_r["stages"] if s["id"] == "rust.core")
+                self.assertEqual(st_r["status"], "FAIL", f"rust_mode={bad_rust}: {st_r}")
+
+            rc_r_ok, rep_r_ok = run_rust_stage("pass")
+            self.assertEqual(rc_r_ok, 0, rep_r_ok)
+            st_r_ok = next(s for s in rep_r_ok["stages"] if s["id"] == "rust.core")
+            self.assertEqual(st_r_ok["status"], "PASS")
+            cargo_args_used = (root / "last_cargo_args.txt").read_text(encoding="utf-8")
+            self.assertIn("--skip bench_matvec_batch_q8_0_b8_vs_b1_speedup", cargo_args_used)
+            self.assertIn("--skip bench_kv_compression_and_flash_attention_matrix", cargo_args_used)
+
+    def test_mobile_web_receipt_copies_only_present_probe_keys_and_resets_unread_catalog_fields(self) -> None:
+        fleet = mdm.default_mobile_fleet()
+        # Sanity-check unprobed catalog concretes before receipt ingestion.
+        self.assertEqual(fleet["iphone_16_pro"].web.browser_engine, "webkit_safari")
+        self.assertIsNone(fleet["iphone_16_pro"].web.speech_synthesis)
+        self.assertIsNone(fleet["iphone_16_pro"].web.webaudio_pcm)
+        self.assertIsNone(fleet["iphone_16_pro"].web.webauthn_passkeys)
+        self.assertEqual(fleet["iphone_16_pro"].web.refresh_rate_hz, 120)
+
+        receipts = [
+            {
+                "slug": "iphone_16_pro",
+                "session_id": "bs_ip16_partial_probe",
+                "kind": "mobile_web",
+                "status": "passed",
+                "probed_at_ms": 1765700200001,
+                "horizontal_overflow": False,
+                "phi_overlap_px": 0,
+                "web_probe": {
+                    "userAgent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148",
+                    "viewport": {"width": 402, "height": 874},
+                    "capabilities": {
+                        "webassembly": True,
+                        "webaudio_pcm": True,
+                        "webauthn_passkeys": True,
+                    },
+                },
+            },
+            {
+                "slug": "iphone_15",
+                "session_id": "bs_ip15_explicit_false",
+                "kind": "mobile_web",
+                "status": "passed",
+                "probed_at_ms": 1765700200002,
+                "horizontal_overflow": False,
+                "phi_overlap_px": 0,
+                "web_probe": {
+                    "browser_engine": "webkit_safari",
+                    "refresh_rate_hz": 60,
+                    "viewport": {"width": 393, "height": 852},
+                    "capabilities": {
+                        "webgpu": False,
+                        "webassembly": True,
+                        "webaudio_pcm": True,
+                        "speech_synthesis": False,
+                        "webauthn_passkeys": True,
+                    },
+                },
+            },
+            {
+                "slug": "google_pixel_8",
+                "session_id": "bs_p8_nonbool_webgpu",
+                "kind": "mobile_web",
+                "status": "passed",
+                "probed_at_ms": 1765700200003,
+                "horizontal_overflow": False,
+                "phi_overlap_px": 0,
+                "web_probe": {
+                    "viewport": {"width": 412, "height": 915},
+                    "capabilities": {
+                        "webgpu": "not-a-bool",
+                        "webassembly": True,
+                        "webaudio_pcm": True,
+                        "webauthn_passkeys": True,
+                    },
+                },
+            },
+        ]
+        rep = mdm.ingest_browserstack_receipts(fleet, receipts)
+        self.assertEqual(rep["accepted_count"], 3, rep["rejections"])
+
+        ip16_web = fleet["iphone_16_pro"].web
+        self.assertEqual(ip16_web.webgpu, "unmeasured")
+        self.assertEqual(ip16_web.browser_engine, "unmeasured")
+        self.assertIs(ip16_web.webaudio_pcm, True)
+        self.assertIs(ip16_web.webauthn_passkeys, True)
+        self.assertIsNone(ip16_web.speech_synthesis)
+        self.assertIsNone(ip16_web.refresh_rate_hz)
+
+        ip15_web = fleet["iphone_15"].web
+        self.assertEqual(ip15_web.webgpu, "unavailable")
+        self.assertEqual(ip15_web.browser_engine, "webkit_safari")
+        self.assertIs(ip15_web.speech_synthesis, False)
+        self.assertEqual(ip15_web.refresh_rate_hz, 60)
+
+        p8_web = fleet["google_pixel_8"].web
+        self.assertEqual(p8_web.webgpu, "unmeasured")
+        self.assertEqual(p8_web.browser_engine, "unmeasured")
+        self.assertIsNone(p8_web.speech_synthesis)
+        self.assertIsNone(p8_web.refresh_rate_hz)
+
+        # Unverified caller receipts must NOT promote `webgpu: True` or `app_automate` `"available"` interfaces,
+        # and must preserve explicit `viewportClass` even when `width >= 700`.
+        s24_avail_inv = fleet["samsung_galaxy_s24"].to_peripheral_inventory_json()
+        s24_avail_inv["verified_live"] = True
+        s24_avail_inv["airgap_verified"] = True
+        s24_avail_inv["probed_at_ms"] = 1765700200004
+        for row in s24_avail_inv["interfaces"]:
+            row["availability"] = "available"
+        extra_receipts = [
+            {
+                "slug": "samsung_galaxy_s24",
+                "session_id": "bs_s24_wide_explicit_flagship",
+                "kind": "mobile_web",
+                "status": "passed",
+                "probed_at_ms": 1765700200004,
+                "horizontal_overflow": False,
+                "phi_overlap_px": 0,
+                "web_probe": {
+                    "viewport": {"width": 740, "height": 900, "viewportClass": "flagship"},
+                    "capabilities": {
+                        "webgpu": True,
+                        "webassembly": True,
+                        "webaudio_pcm": True,
+                        "webauthn_passkeys": True,
+                    },
+                },
+            },
+            {
+                "slug": "samsung_galaxy_s24",
+                "session_id": "bs_s24_app_unverified_clamp",
+                "kind": "app_automate",
+                "status": "passed",
+                "peripheral_inventory": s24_avail_inv,
+            },
+        ]
+        rep_extra = mdm.ingest_browserstack_receipts(fleet, extra_receipts)
+        self.assertEqual(rep_extra["accepted_count"], 2, rep_extra["rejections"])
+        s24_after = fleet["samsung_galaxy_s24"]
+        self.assertFalse(s24_after.verified_live)
+        self.assertEqual(s24_after.web.viewport_class, "flagship")
+        self.assertEqual(s24_after.web.webgpu, "unmeasured")
+        for iface_name, avail_val in s24_after.interfaces.items():
+            self.assertNotEqual(
+                avail_val,
+                "available",
+                f"unverified app_automate receipt must not promote {iface_name} to available",
+            )
+
+    def test_all_ios_targets_enforce_min_ios_major_17_across_matrix(self) -> None:
+        self.assertEqual(mdm.MIN_IOS_DEPLOYMENT_MAJOR, 17)
+        fleet = mdm.default_mobile_fleet()
+        ios_profiles = [p for p in fleet.values() if p.platform == "ios"]
+        self.assertGreaterEqual(len(ios_profiles), 4)
+
+        os_majors = []
+        for prof in ios_profiles:
+            major = mdm.parse_ios_major_version(prof.os_version)
+            bs_major = mdm.parse_ios_major_version(prof.browserstack_os_version)
+            self.assertIsNotNone(major, f"{prof.slug} missing parseable iOS os_version")
+            self.assertIsNotNone(bs_major, f"{prof.slug} missing parseable BrowserStack iOS os_version")
+            assert major is not None and bs_major is not None
+            self.assertGreaterEqual(major, 17, f"{prof.slug} os_version {prof.os_version} < iOS 17.0")
+            self.assertGreaterEqual(bs_major, 17, f"{prof.slug} browserstack_os_version {prof.browserstack_os_version} < iOS 17.0")
+            self.assertTrue(mdm.is_supported_ios_deployment_profile(prof), prof.slug)
+            os_majors.extend([major, bs_major])
+
+        min_ios_major = min(os_majors)
+        self.assertGreaterEqual(min_ios_major, 17)
+
+        plan = mdm.build_browserstack_test_plan(fleet=fleet)
+        self.assertEqual(plan["min_ios_deployment_target"], "17.0")
+        self.assertEqual(plan["excluded_unsupported_ios_targets"], [])
+
+        for batch in plan["app_automate_xcuitest_batches"]:
+            for item in batch:
+                item_major = mdm.parse_ios_major_version(item["osVersion"])
+                self.assertIsNotNone(item_major)
+                self.assertGreaterEqual(item_major or 0, 17, item)
+
+        for cap in plan["appium_capabilities"]:
+            if cap["platformName"] == "ios":
+                cap_major = mdm.parse_ios_major_version(cap["bstack:options"]["osVersion"])
+                self.assertGreaterEqual(cap_major or 0, 17, cap)
+
+        for web_target in plan["automate_mobile_web_targets"]:
+            if web_target["browserName"] == "iphone":
+                web_major = mdm.parse_ios_major_version(web_target["bstack:options"]["osVersion"])
+                self.assertGreaterEqual(web_major or 0, 17, web_target)
+
+        # Custom fleet with legacy iOS 15 and iOS 16 profiles filters them out of BrowserStack batches strictly.
+        legacy_fleet = mdm.default_mobile_fleet()
+        legacy_fleet["iphone_14"].os_version = "16"
+        legacy_fleet["iphone_14"].browserstack_os_version = "16"
+        legacy_fleet["iphone_se_2022"].os_version = "15"
+        legacy_fleet["iphone_se_2022"].browserstack_os_version = "15"
+        filtered_plan = mdm.build_browserstack_test_plan(fleet=legacy_fleet)
+        excluded_slugs = {e["slug"] for e in filtered_plan["excluded_unsupported_ios_targets"]}
+        self.assertEqual(excluded_slugs, {"iphone_14", "iphone_se_2022"})
+        emitted_ios_slugs = {
+            cap["slug"] for cap in filtered_plan["appium_capabilities"] if cap["platformName"] == "ios"
+        }
+        self.assertEqual(emitted_ios_slugs, {"iphone_16_pro", "iphone_15"})
+
+        # Receipt ingestion also rejects < iOS 17 app_automate and mobile_web receipts fail-closed.
+        ip15_inv = mdm.default_mobile_fleet()["iphone_15"].to_peripheral_inventory_json()
+        ip15_inv["verified_live"] = True
+        ip15_inv["airgap_verified"] = True
+        ip15_inv["probed_at_ms"] = 1765700500000
+        ip15_inv["os_version"] = "16.4"
+        bad_ios_receipts = [
+            {
+                "slug": "iphone_15",
+                "session_id": "bs_ios16_app_rejected",
+                "kind": "app_automate",
+                "status": "passed",
+                "os_version": "16",
+                "peripheral_inventory": ip15_inv,
+            },
+            {
+                "slug": "iphone_se_2022",
+                "session_id": "bs_ios15_web_rejected",
+                "kind": "mobile_web",
+                "status": "passed",
+                "os_version": "15",
+                "probed_at_ms": 1765700500001,
+                "horizontal_overflow": False,
+                "phi_overlap_px": 0,
+                "web_probe": {
+                    "viewport": {"width": 375, "height": 667},
+                    "capabilities": {"webassembly": True, "webaudio_pcm": True, "webauthn_passkeys": True},
+                },
+            },
+        ]
+        bad_ing = mdm.ingest_browserstack_receipts(mdm.default_mobile_fleet(), bad_ios_receipts)
+        self.assertEqual(bad_ing["accepted_count"], 0)
+        self.assertEqual(bad_ing["rejected_count"], 2)
+
+    def test_artifact_bound_receipts_sha256_digests_and_ci_contracts(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        ci_src = (repo_root / ".github" / "workflows" / "mobile-ci.yml").read_text(encoding="utf-8")
+        proj_src = (repo_root / "mobile" / "ios" / "SelfwareSubstrateApp" / "project.yml").read_text(encoding="utf-8")
+
+        # Verify mobile-ci.yml enforces 26 C99 / 25 JNI parity, SwiftPM swift test, connectedDebugAndroidTest, and SHA-256 binding.
+        for expected_c in (
+            "sw_mobile_voice_command_v2",
+            "sw_mobile_build_or_edit_micro_app_v2",
+            "sw_mobile_cancel_operation",
+            "sw_mobile_sign_mesh_poll_headers",
+            "sw_mobile_record_network_outcome",
+            "sw_mobile_build_widget_action_json",
+        ):
+            self.assertIn(expected_c, ci_src)
+        for expected_jni in (
+            "nativeVoiceCommandV2",
+            "nativeBuildOrEditMicroAppV2",
+            "nativeCancelOperation",
+            "nativeSignMeshPollHeaders",
+            "nativeRecordNetworkOutcome",
+            "nativeBuildWidgetActionJson",
+        ):
+            self.assertIn(expected_jni, ci_src)
+        self.assertIn("swift test", ci_src)
+        self.assertIn("connectedDebugAndroidTest", ci_src)
+        self.assertIn("hash-artifact", ci_src)
+
+        # Verify project.yml targets iOS 17.0 across all targets and aligns MARKETING_VERSION to 0.10.0-alpha.1.
+        self.assertIn('MARKETING_VERSION: "0.10.0-alpha.1"', proj_src)
+        self.assertIn('iOS: "17.0"', proj_src)
+        self.assertGreaterEqual(proj_src.count('deploymentTarget: "17.0"'), 3)
+
+        with tempfile.TemporaryDirectory(prefix="sw_art_sha256_") as td:
+            root = Path(td)
+            apk = root / "app-debug.apk"
+            test_apk = root / "app-debug-androidTest.apk"
+            ipa = root / "SelfwareSubstrate.ipa"
+            xcfw = root / "SelfwareCore.xcframework"
+            (xcfw / "ios-arm64").mkdir(parents=True)
+            apk.write_bytes(b"PK\x03\x04DEBUG_APK_PAYLOAD")
+            test_apk.write_bytes(b"PK\x03\x04ANDROID_TEST_APK_PAYLOAD")
+            ipa.write_bytes(b"PK\x03\x04IOS_IPA_PAYLOAD")
+            (xcfw / "Info.plist").write_text("<plist>SelfwareCore</plist>\n", encoding="utf-8")
+            (xcfw / "ios-arm64" / "libselfware_mobile.a").write_bytes(b"!<arch>\nrust_core_ios")
+
+            apk_info = mdm.compute_artifact_sha256(apk)
+            test_apk_info = mdm.compute_artifact_sha256(test_apk)
+            ipa_info = mdm.compute_artifact_sha256(ipa)
+            xcfw_info = mdm.compute_artifact_sha256(xcfw)
+            self.assertEqual(len(apk_info["sha256"]), 64)
+            self.assertEqual(xcfw_info["kind"], "directory_tree")
+            self.assertEqual(xcfw_info["file_count"], 2)
+
+            # Mutating a nested file inside xcframework MUST change its directory tree SHA-256.
+            (xcfw / "ios-arm64" / "libselfware_mobile.a").write_bytes(b"!<arch>\nrust_core_ios_v2")
+            xcfw_info_v2 = mdm.compute_artifact_sha256(xcfw)
+            self.assertNotEqual(xcfw_info["sha256"], xcfw_info_v2["sha256"])
+
+            # Empty file and symlinked artifact fail closed.
+            empty_file = root / "empty.apk"
+            empty_file.write_bytes(b"")
+            with self.assertRaises(ValueError):
+                mdm.compute_artifact_sha256(empty_file)
+            sym_apk = root / "sym.apk"
+            sym_apk.symlink_to(apk)
+            with self.assertRaises(ValueError):
+                mdm.compute_artifact_sha256(sym_apk)
+
+            fleet = mdm.default_mobile_fleet()
+            s24u_inv = fleet["samsung_galaxy_s24_ultra"].to_peripheral_inventory_json()
+            s24u_inv["verified_live"] = True
+            s24u_inv["airgap_verified"] = True
+            s24u_inv["probed_at_ms"] = 1765700600000
+
+            ip16_inv = fleet["iphone_16_pro"].to_peripheral_inventory_json()
+            ip16_inv["verified_live"] = True
+            ip16_inv["airgap_verified"] = True
+            ip16_inv["probed_at_ms"] = 1765700600001
+
+            # Honest passing receipts require exit_code == 0, build_status == "passed", passed_tests > 0, failed_tests == 0, and measured hashes.
+            ok_android_rec = mdm.build_artifact_bound_browserstack_receipt(
+                slug="samsung_galaxy_s24_ultra",
+                session_id="bs_s24u_bound_ok",
+                exit_code=0,
+                build_status="passed",
+                passed_tests=14,
+                failed_tests=0,
+                artifacts={"apk": apk, "android_test_apk": test_apk},
+                probed_at_ms=1765700600000,
+                peripheral_inventory=s24u_inv,
+            )
+            self.assertEqual(ok_android_rec["status"], "passed")
+            self.assertTrue(ok_android_rec["verified"])
+            self.assertEqual(ok_android_rec["artifacts"]["apk"]["sha256"], apk_info["sha256"])
+            self.assertEqual(ok_android_rec["artifacts"]["android_test_apk"]["sha256"], test_apk_info["sha256"])
+
+            ok_ios_rec = mdm.build_artifact_bound_browserstack_receipt(
+                slug="iphone_16_pro",
+                session_id="bs_ip16_bound_ok",
+                exit_code=0,
+                build_status="passed",
+                passed_tests=12,
+                failed_tests=0,
+                artifacts={"ipa": ipa, "xcframework": xcfw},
+                probed_at_ms=1765700600001,
+                peripheral_inventory=ip16_inv,
+            )
+            self.assertEqual(ok_ios_rec["status"], "passed")
+            self.assertTrue(ok_ios_rec["verified"])
+            self.assertEqual(ok_ios_rec["artifacts"]["ipa"]["sha256"], ipa_info["sha256"])
+            self.assertEqual(ok_ios_rec["artifacts"]["xcframework"]["sha256"], xcfw_info_v2["sha256"])
+
+            # Non-zero exit_code, failed build_status, failed_tests > 0, passed_tests == 0, or missing artifact NEVER emits passed/verified.
+            for bad_kwargs in (
+                {"exit_code": 1},
+                {"build_status": "failed"},
+                {"failed_tests": 1},
+                {"passed_tests": 0},
+                {"artifacts": {"apk": apk}},  # missing android_test_apk
+                {"artifacts": {"apk": root / "missing.apk", "android_test_apk": test_apk}},
+            ):
+                params = {
+                    "slug": "samsung_galaxy_s24_ultra",
+                    "session_id": "bs_s24u_bound_fail",
+                    "exit_code": 0,
+                    "build_status": "passed",
+                    "passed_tests": 10,
+                    "failed_tests": 0,
+                    "artifacts": {"apk": apk, "android_test_apk": test_apk},
+                    "probed_at_ms": 1765700600000,
+                    "peripheral_inventory": s24u_inv,
+                }
+                params.update(bad_kwargs)
+                bad_rec = mdm.build_artifact_bound_browserstack_receipt(**params)
+                self.assertEqual(bad_rec["status"], "failed", bad_kwargs)
+                self.assertFalse(bad_rec["verified"], bad_kwargs)
+                self.assertTrue(bad_rec["failure_reasons"], bad_kwargs)
+
+            # Strict ingestion accepts matching SHA-256 receipts and rejects forged status='passed' with bad exit_code/failed/hash mismatch.
+            strict_ok = mdm.ingest_browserstack_receipts(
+                mdm.default_mobile_fleet(),
+                [ok_android_rec, ok_ios_rec],
+                require_artifact_hashes=True,
+                expected_artifact_hashes={
+                    "apk": apk_info["sha256"],
+                    "android_test_apk": test_apk_info["sha256"],
+                    "ipa": ipa_info["sha256"],
+                    "xcframework": xcfw_info_v2["sha256"],
+                },
+            )
+            self.assertEqual(strict_ok["accepted_count"], 2, strict_ok["rejections"])
+            self.assertEqual(strict_ok["rejected_count"], 0)
+
+            forged_exit = dict(ok_android_rec, session_id="forged_exit", exit_code=2, status="passed")
+            forged_build = dict(ok_android_rec, session_id="forged_build", build_status="error", status="passed")
+            forged_fail = dict(ok_android_rec, session_id="forged_fail", failed=1, status="passed")
+            forged_no_hash = {
+                "slug": "samsung_galaxy_s24_ultra",
+                "session_id": "forged_no_hash",
+                "kind": "app_automate",
+                "status": "passed",
+                "peripheral_inventory": s24u_inv,
+            }
+            strict_bad = mdm.ingest_browserstack_receipts(
+                mdm.default_mobile_fleet(),
+                [forged_exit, forged_build, forged_fail, forged_no_hash],
+                require_artifact_hashes=True,
+            )
+            self.assertEqual(strict_bad["accepted_count"], 0)
+            self.assertEqual(strict_bad["rejected_count"], 4)
+
+            mismatch_ing = mdm.ingest_browserstack_receipts(
+                mdm.default_mobile_fleet(),
+                [ok_android_rec],
+                require_artifact_hashes=True,
+                expected_artifact_hashes={"apk": "a" * 64},
+            )
+            self.assertEqual(mismatch_ing["accepted_count"], 0)
+            self.assertEqual(mismatch_ing["rejected_count"], 1)
 
 
 if __name__ == "__main__":

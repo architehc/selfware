@@ -330,8 +330,21 @@ fn log_location(log: &super::EventLog) -> String {
         .unwrap_or_else(|| format!("(disabled via {})", super::EVENT_LOG_ENV))
 }
 
-fn failed_log_reason(skipped: usize, read_errors: &[String]) -> Option<String> {
+fn failed_log_reason(
+    log: &super::EventLog,
+    skipped: usize,
+    read_errors: &[String],
+) -> Option<String> {
     let mut reasons = Vec::new();
+    if log.is_persistence_degraded() {
+        let detail = log
+            .last_write_error()
+            .unwrap_or_else(|| "earlier lifecycle write failed".to_string());
+        reasons.push(format!(
+            "persistence degraded ({} failed write(s): {detail})",
+            log.write_failures()
+        ));
+    }
     if !read_errors.is_empty() {
         reasons.push(read_errors.join("; "));
     }
@@ -353,7 +366,7 @@ pub fn tasks_command_output(
     tree: bool,
 ) -> Result<String, String> {
     let (records, skipped, read_errors) = log.read_all_detailed();
-    if let Some(reason) = failed_log_reason(skipped, &read_errors) {
+    if let Some(reason) = failed_log_reason(log, skipped, &read_errors) {
         return Err(format!(
             "Failed to read lifecycle event log {}: {reason}",
             log_location(log),
@@ -393,7 +406,7 @@ pub fn task_show_output_with(
     description_of: &dyn Fn(&str) -> Option<(String, Option<String>)>,
 ) -> Result<String, String> {
     let (records, skipped, read_errors) = log.read_all_detailed();
-    if let Some(reason) = failed_log_reason(skipped, &read_errors) {
+    if let Some(reason) = failed_log_reason(log, skipped, &read_errors) {
         return Err(format!(
             "Failed to read lifecycle event log {} while looking up `{query}`: {reason}",
             log_location(log),
@@ -741,7 +754,7 @@ pub fn agents_command_output(
     limit: usize,
 ) -> Result<String, String> {
     let (records, skipped, read_errors) = log.read_all_detailed();
-    if let Some(reason) = failed_log_reason(skipped, &read_errors) {
+    if let Some(reason) = failed_log_reason(log, skipped, &read_errors) {
         return Err(format!(
             "Failed to read lifecycle event log {}: {reason}",
             log_location(log),

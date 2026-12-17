@@ -7,7 +7,7 @@
 //! On macOS, actions return an explicit "not supported" error rather than
 //! silently succeeding without performing the action.
 
-#[cfg(all(target_os = "linux", not(test)))]
+#[cfg(all(any(target_os = "linux", target_os = "windows"), not(test)))]
 use anyhow::Context;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,9 @@ use tracing::debug;
 
 #[cfg(target_os = "linux")]
 use super::xdotool::run_xdotool;
-use super::xdotool::{can_use_wsl_powershell, xdotool_available};
+use super::xdotool::{
+    can_use_native_windows_powershell, can_use_wsl_powershell, xdotool_available,
+};
 use super::{ActionRateLimiter, MovementProfile};
 
 /// Backend used for mouse control.
@@ -24,6 +26,7 @@ use super::{ActionRateLimiter, MovementProfile};
 pub(crate) enum MouseBackend {
     Xdotool,
     WindowsWsl,
+    WindowsNative,
 }
 
 impl MouseBackend {
@@ -32,6 +35,7 @@ impl MouseBackend {
         match self {
             Self::Xdotool => "xdotool",
             Self::WindowsWsl => "windows_wsl",
+            Self::WindowsNative => "windows_powershell",
         }
     }
 
@@ -40,6 +44,7 @@ impl MouseBackend {
         match self {
             Self::Xdotool => "Mouse control available via xdotool",
             Self::WindowsWsl => "Mouse control available via Windows fallback (WSL)",
+            Self::WindowsNative => "Mouse control available via Windows Win32 PowerShell",
         }
     }
 }
@@ -48,7 +53,9 @@ impl MouseBackend {
 fn detect_backend() -> Option<MouseBackend> {
     static BACKEND: OnceLock<Option<MouseBackend>> = OnceLock::new();
     *BACKEND.get_or_init(|| {
-        if xdotool_available() {
+        if can_use_native_windows_powershell() {
+            Some(MouseBackend::WindowsNative)
+        } else if xdotool_available() {
             Some(MouseBackend::Xdotool)
         } else if can_use_wsl_powershell() {
             Some(MouseBackend::WindowsWsl)
@@ -136,9 +143,9 @@ fn build_scroll_args(delta_x: i32, delta_y: i32) -> Vec<Vec<String>> {
     let delta_y = delta_y.clamp(-100, 100);
     let mut commands = Vec::new();
 
-    // Vertical scroll: negative delta_y = scroll up (button 4), positive = scroll down (button 5)
+    // Vertical scroll: positive delta_y = scroll up (button 4), negative = scroll down (button 5)
     if delta_y != 0 {
-        let button = if delta_y < 0 { "4" } else { "5" };
+        let button = if delta_y > 0 { "4" } else { "5" };
         let count = delta_y.unsigned_abs();
         for _ in 0..count {
             commands.push(vec!["click".to_string(), button.to_string()]);
@@ -252,6 +259,8 @@ fn ps_double_click() -> String {
 }
 
 /// Build a PowerShell script for mouse wheel scrolling.
+/// Win32 `MOUSEEVENTF_WHEEL`: positive `dwData` rotates forward (scroll up),
+/// negative rotates backward (scroll down), matching `delta_y` schema semantics.
 #[allow(dead_code)]
 fn ps_scroll(delta_x: i32, delta_y: i32) -> String {
     let mut script = String::new();
@@ -259,7 +268,7 @@ fn ps_scroll(delta_x: i32, delta_y: i32) -> String {
     script.push('\n');
 
     if delta_y != 0 {
-        let dw_data = delta_y * -120;
+        let dw_data = delta_y.saturating_mul(120);
         script.push_str(&format!(
             "[WinMouse]::mouse_event(0x0800, 0, 0, {}, [IntPtr]::Zero)\n",
             dw_data
@@ -267,7 +276,7 @@ fn ps_scroll(delta_x: i32, delta_y: i32) -> String {
     }
 
     if delta_x != 0 {
-        let dw_data = delta_x * 120;
+        let dw_data = delta_x.saturating_mul(120);
         script.push_str(&format!(
             "[WinMouse]::mouse_event(0x1000, 0, 0, {}, [IntPtr]::Zero)\n",
             dw_data
@@ -305,7 +314,7 @@ fn ps_drag(from: Point, to: Point, button: &MouseButton) -> String {
 }
 
 /// Run a PowerShell script via powershell.exe.
-#[cfg(all(target_os = "linux", not(test)))]
+#[cfg(all(any(target_os = "linux", target_os = "windows"), not(test)))]
 async fn run_powershell_script(script: &str) -> Result<()> {
     use tokio::process::Command;
 
@@ -330,7 +339,7 @@ async fn run_powershell_script(script: &str) -> Result<()> {
 }
 
 /// No-op PowerShell stub for tests.
-#[cfg(all(target_os = "linux", test))]
+#[cfg(all(any(target_os = "linux", target_os = "windows"), test))]
 async fn run_powershell_script(_script: &str) -> Result<()> {
     Ok(())
 }
@@ -364,11 +373,17 @@ impl MouseController {
                     let args = build_mousemove_args(x, y);
                     run_xdotool(&args).await?;
                 }
-                Some(MouseBackend::WindowsWsl) => {
+                Some(MouseBackend::WindowsWsl) | Some(MouseBackend::WindowsNative) => {
                     let script = ps_move_to(x, y);
                     run_powershell_script(&script).await?;
                 }
             }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let script = ps_move_to(x, y);
+            run_powershell_script(&script).await?;
         }
 
         #[cfg(target_os = "macos")]
@@ -383,12 +398,12 @@ impl MouseController {
             );
         }
 
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             bail!("mouse move_to is not supported on this platform");
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         Ok(())
     }
 
@@ -406,11 +421,17 @@ impl MouseController {
                     let args = build_click_args(button.xdotool_button());
                     run_xdotool(&args).await?;
                 }
-                Some(MouseBackend::WindowsWsl) => {
+                Some(MouseBackend::WindowsWsl) | Some(MouseBackend::WindowsNative) => {
                     let script = ps_click(&button);
                     run_powershell_script(&script).await?;
                 }
             }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let script = ps_click(&button);
+            run_powershell_script(&script).await?;
         }
 
         #[cfg(target_os = "macos")]
@@ -421,12 +442,12 @@ impl MouseController {
             );
         }
 
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             bail!("mouse click is not supported on this platform");
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         Ok(())
     }
 
@@ -444,11 +465,17 @@ impl MouseController {
                     let args = build_double_click_args();
                     run_xdotool(&args).await?;
                 }
-                Some(MouseBackend::WindowsWsl) => {
+                Some(MouseBackend::WindowsWsl) | Some(MouseBackend::WindowsNative) => {
                     let script = ps_double_click();
                     run_powershell_script(&script).await?;
                 }
             }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let script = ps_double_click();
+            run_powershell_script(&script).await?;
         }
 
         #[cfg(target_os = "macos")]
@@ -458,12 +485,12 @@ impl MouseController {
             );
         }
 
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             bail!("mouse double_click is not supported on this platform");
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         Ok(())
     }
 
@@ -473,13 +500,32 @@ impl MouseController {
         self.click(button).await
     }
 
-    /// Scroll the mouse wheel.
+    /// Maximum allowed scroll delta magnitude per axis in a single action.
+    pub const MIN_SCROLL_DELTA: i32 = -100;
+    pub const MAX_SCROLL_DELTA: i32 = 100;
+
+    /// Validate that scroll deltas lie within `[MIN_SCROLL_DELTA, MAX_SCROLL_DELTA]`.
+    pub fn validate_scroll_deltas(&self, delta_x: i32, delta_y: i32) -> Result<()> {
+        if !(Self::MIN_SCROLL_DELTA..=Self::MAX_SCROLL_DELTA).contains(&delta_x)
+            || !(Self::MIN_SCROLL_DELTA..=Self::MAX_SCROLL_DELTA).contains(&delta_y)
+        {
+            bail!(
+                "Scroll delta ({}, {}) out of range [{}, {}]",
+                delta_x,
+                delta_y,
+                Self::MIN_SCROLL_DELTA,
+                Self::MAX_SCROLL_DELTA
+            );
+        }
+        Ok(())
+    }
+
+    /// Scroll the mouse wheel (`delta_y > 0` = scroll up, `delta_y < 0` = scroll down).
     pub async fn scroll(&self, delta_x: i32, delta_y: i32) -> Result<()> {
+        self.validate_scroll_deltas(delta_x, delta_y)?;
         if !self.rate_limiter.check() {
             bail!("Mouse action rate limit exceeded");
         }
-        let delta_x = delta_x.clamp(-100, 100);
-        let delta_y = delta_y.clamp(-100, 100);
         debug!("Mouse scroll: dx={}, dy={}", delta_x, delta_y);
 
         #[cfg(target_os = "linux")]
@@ -491,11 +537,17 @@ impl MouseController {
                         run_xdotool(args).await?;
                     }
                 }
-                Some(MouseBackend::WindowsWsl) => {
+                Some(MouseBackend::WindowsWsl) | Some(MouseBackend::WindowsNative) => {
                     let script = ps_scroll(delta_x, delta_y);
                     run_powershell_script(&script).await?;
                 }
             }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let script = ps_scroll(delta_x, delta_y);
+            run_powershell_script(&script).await?;
         }
 
         #[cfg(target_os = "macos")]
@@ -507,12 +559,12 @@ impl MouseController {
             );
         }
 
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             bail!("mouse scroll is not supported on this platform");
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         Ok(())
     }
 
@@ -535,11 +587,17 @@ impl MouseController {
                     let args = build_drag_args(from, to, button.xdotool_button());
                     run_xdotool(&args).await?;
                 }
-                Some(MouseBackend::WindowsWsl) => {
+                Some(MouseBackend::WindowsWsl) | Some(MouseBackend::WindowsNative) => {
                     let script = ps_drag(from, to, &button);
                     run_powershell_script(&script).await?;
                 }
             }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let script = ps_drag(from, to, &button);
+            run_powershell_script(&script).await?;
         }
 
         #[cfg(target_os = "macos")]
@@ -550,12 +608,12 @@ impl MouseController {
             );
         }
 
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             bail!("mouse drag is not supported on this platform");
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         Ok(())
     }
 

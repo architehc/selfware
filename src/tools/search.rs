@@ -16,17 +16,61 @@ use crate::tools::grep_search::cached_regex;
 #[cfg(test)]
 use crate::tools::grep_search::MAX_PATTERN_LENGTH;
 
-/// Apply the shared repository directory-pruning policy to selected roots and
-/// to directories found beneath them, while allowing non-directory candidates
-/// (including symlinks and hard-linked files) to reach the walk loop so their
-/// refusal is accounted for in `incomplete_corpus` / `truncated`.
-fn retain_search_entry(entry: &walkdir::DirEntry) -> bool {
-    if entry.depth() == 0 {
-        return !crate::safety::source_context::discovery_root_is_private(entry.path());
+#[derive(Default)]
+struct SearchPruneStats {
+    pruned_private_dirs: std::cell::Cell<usize>,
+    first_error: std::cell::RefCell<Option<String>>,
+}
+
+impl SearchPruneStats {
+    /// Apply the shared repository directory-pruning policy to selected roots
+    /// and to directories found beneath them, counting child private-discovery
+    /// and dot-directories (except the active worktree's own root `.git`) while
+    /// keeping non-dot build/dependency/virtualenv exclusions silent.
+    fn retain_entry(&self, entry: &walkdir::DirEntry) -> bool {
+        if entry.depth() == 0 {
+            return !crate::safety::source_context::discovery_root_is_private(entry.path());
+        }
+        if !entry.file_type().is_dir() {
+            return true;
+        }
+        if crate::safety::source_context::is_private_discovery_dir_name(entry.file_name())
+            || crate::evolve::graph::is_dot_directory_name(entry.file_name())
+        {
+            let is_active_worktree_git =
+                entry.depth() == 1 && entry.file_type().is_dir() && entry.file_name() == ".git";
+            if !is_active_worktree_git {
+                self.pruned_private_dirs
+                    .set(self.pruned_private_dirs.get().saturating_add(1));
+                let mut first = self.first_error.borrow_mut();
+                if first.is_none() {
+                    let kind = if crate::safety::source_context::is_private_discovery_dir_name(
+                        entry.file_name(),
+                    ) {
+                        "private discovery directory"
+                    } else {
+                        "dot-directory"
+                    };
+                    *first = Some(format!("pruned {kind} '{}'", entry.path().display()));
+                }
+            }
+            return false;
+        }
+        !crate::evolve::graph::is_excluded_repository_directory(entry.file_name())
+            && !entry.path().join("pyvenv.cfg").is_file()
     }
-    !entry.file_type().is_dir()
-        || (!crate::evolve::graph::is_excluded_repository_directory(entry.file_name())
-            && !entry.path().join("pyvenv.cfg").is_file())
+}
+
+fn is_active_worktree_git_dir(base_dir: &Path, candidate: &Path) -> bool {
+    let rel = match candidate.strip_prefix(base_dir) {
+        Ok(rel) => rel,
+        Err(_) if base_dir == Path::new(".") => candidate,
+        Err(_) => return false,
+    };
+    let mut comps = rel.components();
+    matches!(comps.next(), Some(std::path::Component::Normal(name)) if name == ".git")
+        && comps.next().is_none()
+        && std::fs::symlink_metadata(candidate).is_ok_and(|m| m.file_type().is_dir())
 }
 
 fn has_relative_noise_component(root: &Path, candidate: &Path, dirs: &[&str]) -> bool {
@@ -213,12 +257,13 @@ impl Tool for GlobFind {
             }
 
             let base_dir = Path::new(base_path);
+            let prune_stats = SearchPruneStats::default();
 
             // Walk directory and match against pattern
             for entry in WalkDir::new(base_path)
                 .follow_links(false)
                 .into_iter()
-                .filter_entry(retain_search_entry)
+                .filter_entry(|e| prune_stats.retain_entry(e))
             {
                 let entry = match entry {
                     Ok(entry) => entry,
@@ -251,6 +296,16 @@ impl Tool for GlobFind {
                     GlobCandidateDisposition::PolicyIgnored | GlobCandidateDisposition::NoMatch => {
                         continue;
                     }
+                    GlobCandidateDisposition::PrivateDiscoveryOmitted => {
+                        walk_errors = walk_errors.saturating_add(1);
+                        if first_walk_error.is_none() {
+                            first_walk_error = Some(format!(
+                                "omitted private discovery path '{}'",
+                                path.display()
+                            ));
+                        }
+                        continue;
+                    }
                     GlobCandidateDisposition::NonUtf8 => {
                         skipped_non_utf8 = skipped_non_utf8.saturating_add(1);
                         continue;
@@ -269,6 +324,13 @@ impl Tool for GlobFind {
                 }
             }
 
+            let pruned_private = prune_stats.pruned_private_dirs.get();
+            if pruned_private > 0 {
+                walk_errors = walk_errors.saturating_add(pruned_private);
+                if first_walk_error.is_none() {
+                    first_walk_error = prune_stats.first_error.into_inner();
+                }
+            }
             let omitted_entries = skipped_symlinks
                 .saturating_add(skipped_unsafe_files)
                 .saturating_add(skipped_non_utf8);
@@ -392,12 +454,13 @@ impl Tool for SymbolSearch {
             }
 
             let base_dir = Path::new(base_path);
+            let prune_stats = SearchPruneStats::default();
 
             // Walk Rust files
             for entry in WalkDir::new(base_path)
                 .follow_links(false)
                 .into_iter()
-                .filter_entry(retain_search_entry)
+                .filter_entry(|e| prune_stats.retain_entry(e))
             {
                 let entry = match entry {
                     Ok(entry) => entry,
@@ -429,11 +492,21 @@ impl Tool for SymbolSearch {
                     SymbolPathDisposition::PolicyIgnored | SymbolPathDisposition::NonRust => {
                         continue;
                     }
+                    SymbolPathDisposition::PrivateDiscoveryOmitted => {
+                        walk_errors = walk_errors.saturating_add(1);
+                        if first_walk_error.is_none() {
+                            first_walk_error = Some(format!(
+                                "omitted private discovery path '{}'",
+                                path.display()
+                            ));
+                        }
+                        continue;
+                    }
                     SymbolPathDisposition::NonUtf8 => {
                         skipped_non_utf8 = skipped_non_utf8.saturating_add(1);
                         continue;
                     }
-                    SymbolPathDisposition::UnsafeNonRust => {
+                    SymbolPathDisposition::UnsafeOrUnreadable => {
                         unreadable_files = unreadable_files.saturating_add(1);
                         continue;
                     }
@@ -486,6 +559,13 @@ impl Tool for SymbolSearch {
                 }
             }
 
+            let pruned_private = prune_stats.pruned_private_dirs.get();
+            if pruned_private > 0 {
+                walk_errors = walk_errors.saturating_add(pruned_private);
+                if first_walk_error.is_none() {
+                    first_walk_error = prune_stats.first_error.into_inner();
+                }
+            }
             let omitted_entries = skipped_symlinks.saturating_add(skipped_non_utf8);
             let incomplete_corpus = skipped_large_files > 0
                 || unreadable_files > 0
@@ -524,6 +604,7 @@ impl Tool for SymbolSearch {
 #[derive(Debug)]
 enum GlobCandidateDisposition {
     PolicyIgnored,
+    PrivateDiscoveryOmitted,
     NonUtf8,
     UnsafeOrUnreadable,
     NoMatch,
@@ -537,18 +618,26 @@ fn evaluate_glob_file_path(
     glob_options: glob::MatchOptions,
     safety: &SafetyConfig,
 ) -> GlobCandidateDisposition {
+    if is_active_worktree_git_dir(base_dir, path) {
+        return GlobCandidateDisposition::PolicyIgnored;
+    }
+    if crate::safety::source_context::path_contains_private_discovery_state(path) {
+        return GlobCandidateDisposition::PrivateDiscoveryOmitted;
+    }
     if has_relative_noise_component(
         base_dir,
         path,
         &[".git", "target", "node_modules", "build", "dist"],
-    ) || crate::safety::source_context::path_contains_private_discovery_state(path)
-    {
+    ) {
         return GlobCandidateDisposition::PolicyIgnored;
     }
     let Some(path_str) = path.to_str() else {
         return GlobCandidateDisposition::NonUtf8;
     };
     if validate_tool_path(path_str, safety).is_err() {
+        if !crate::tools::grep_search::is_single_link_regular_file(path) {
+            return GlobCandidateDisposition::UnsafeOrUnreadable;
+        }
         return GlobCandidateDisposition::PolicyIgnored;
     }
     let Ok(opened) = crate::safety::source_context::open_broad_discovery_regular(path) else {
@@ -575,8 +664,9 @@ fn evaluate_glob_file_path(
 #[derive(Debug, PartialEq, Eq)]
 enum SymbolPathDisposition<'a> {
     PolicyIgnored,
+    PrivateDiscoveryOmitted,
     NonUtf8,
-    UnsafeNonRust,
+    UnsafeOrUnreadable,
     NonRust,
     RustCandidate(&'a str),
 }
@@ -586,31 +676,35 @@ fn classify_symbol_search_file_path<'a>(
     path: &'a Path,
     safety: &SafetyConfig,
 ) -> SymbolPathDisposition<'a> {
+    if is_active_worktree_git_dir(base_dir, path) {
+        return SymbolPathDisposition::PolicyIgnored;
+    }
+    if crate::safety::source_context::path_contains_private_discovery_state(path) {
+        return SymbolPathDisposition::PrivateDiscoveryOmitted;
+    }
     if has_relative_noise_component(
         base_dir,
         path,
         &["target", "build", "dist", ".git", "node_modules"],
-    ) || crate::safety::source_context::path_contains_private_discovery_state(path)
-    {
+    ) {
         return SymbolPathDisposition::PolicyIgnored;
     }
     let Some(path_str) = path.to_str() else {
         return SymbolPathDisposition::NonUtf8;
     };
     if validate_tool_path(path_str, safety).is_err() {
+        if !crate::tools::grep_search::is_single_link_regular_file(path) {
+            return SymbolPathDisposition::UnsafeOrUnreadable;
+        }
         return SymbolPathDisposition::PolicyIgnored;
     }
     if path.extension() != Some(std::ffi::OsStr::new("rs")) {
         if !crate::safety::source_context::broad_discovery_file_is_safe(path) {
-            return SymbolPathDisposition::UnsafeNonRust;
+            return SymbolPathDisposition::UnsafeOrUnreadable;
         }
         return SymbolPathDisposition::NonRust;
     }
     SymbolPathDisposition::RustCandidate(path_str)
-}
-
-fn split_rust_masked_line_clauses(masked_line: &str) -> Vec<(usize, &str)> {
-    crate::tools::introspect::parser::split_rust_masked_line_clauses(masked_line)
 }
 
 fn extract_rust_symbols_from_content(
@@ -620,92 +714,97 @@ fn extract_rust_symbols_from_content(
     name_pattern_lower: &str,
     max_remaining: usize,
 ) -> (Vec<Symbol>, usize, bool) {
-    // Mask comments, string/char literals, and balanced Rust attributes (`#[...]` / `#![...]`)
-    // while preserving exact 1:1 line numbering and byte layout so `// fn foo`, `"fn foo"`,
-    // and same-line attributes like `#[inline] pub fn only_decl()` are handled accurately.
     let masked = crate::tools::introspect::parser::mask_code_preserving_layout(
         content,
         crate::tools::introspect::parser::Language::Rust,
     );
     let (attr_masked, has_unclosed_attr) =
         crate::tools::introspect::parser::mask_rust_attributes_preserving_layout(&masked);
-    let mut file_partial = has_unclosed_attr;
-    let mut line_starts = vec![0usize];
-    for (idx, b) in attr_masked.bytes().enumerate() {
-        if b == b'\n' {
-            line_starts.push(idx + 1);
-        }
-    }
+    let (attr_masked, has_unbalanced_macro) =
+        crate::tools::introspect::parser::mask_rust_macro_bodies_preserving_layout(&attr_masked);
+    let (clauses, has_unbalanced_group) =
+        crate::tools::introspect::parser::split_rust_masked_clauses(&attr_masked);
+    let mut file_partial = has_unclosed_attr || has_unbalanced_macro || has_unbalanced_group;
 
+    let raw_lines: Vec<&str> = content.lines().collect();
     let all_patterns = all_symbol_patterns();
     let mut symbols = Vec::new();
     let mut matches_found = 0usize;
 
-    for (line_num, (raw_line, masked_line)) in content.lines().zip(attr_masked.lines()).enumerate()
-    {
-        if masked_line.trim().is_empty() {
-            continue;
-        }
-        let line_offset = line_starts.get(line_num).copied().unwrap_or(0);
+    for clause_entry in clauses {
+        let line_num = clause_entry.line_idx;
+        let clause_abs_offset = clause_entry.abs_offset;
+        let clause = clause_entry.text;
+        let leading_ws = clause.len() - clause.trim_start().len();
+        let raw_line = raw_lines.get(line_num).copied().unwrap_or("");
+        let is_existential_impl = crate::tools::introspect::parser::is_existential_impl_position(
+            &attr_masked[..clause_abs_offset],
+        );
+        let mut extracted_in_clause: Option<(&'static str, String, usize)> = None;
 
-        for (clause_offset, clause) in split_rust_masked_line_clauses(masked_line) {
-            let clause_abs_offset = line_offset + clause_offset;
-            let mut extracted_in_clause: Option<(&'static str, String, usize)> = None;
-
-            for (regex, sym_type) in &all_patterns {
-                if let Some(caps) = regex.captures(clause) {
-                    let (symbol_name, scan_after) = if *sym_type == "impl" {
-                        let name = crate::tools::introspect::parser::parse_rust_impl_targets(
-                            &attr_masked,
-                            clause_abs_offset,
-                        )
-                        .map(|(_, target)| target)
-                        .unwrap_or_default();
-                        let after_impl = clause.find("impl").map(|idx| idx + 4).unwrap_or(0);
-                        (name, after_impl)
-                    } else if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
-                        let is_raw = m.start() >= 2 && &clause[m.start() - 2..m.start()] == "r#";
-                        let allow_underscore = *sym_type == "const";
-                        let name =
-                            if is_valid_rust_symbol_ident(is_raw, m.as_str(), allow_underscore) {
-                                m.as_str().to_string()
-                            } else {
-                                String::new()
-                            };
-                        (name, m.end())
+        for (regex, sym_type) in &all_patterns {
+            if *sym_type == "impl" && is_existential_impl {
+                continue;
+            }
+            if let Some(caps) = regex.captures(clause) {
+                let (symbol_name, scan_after) = if *sym_type == "impl" {
+                    let name = crate::tools::introspect::parser::parse_rust_impl_targets(
+                        &attr_masked,
+                        clause_abs_offset,
+                    )
+                    .map(|(_, target)| target)
+                    .unwrap_or_default();
+                    let after_impl = clause.find("impl").map(|idx| idx + 4).unwrap_or(0);
+                    (name, after_impl)
+                } else if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
+                    let is_raw = m.start() >= 2 && &clause[m.start() - 2..m.start()] == "r#";
+                    let allow_underscore = *sym_type == "const";
+                    let name = if is_valid_rust_symbol_ident(is_raw, m.as_str(), allow_underscore) {
+                        m.as_str().to_string()
                     } else {
-                        (String::new(), 0)
+                        String::new()
                     };
+                    (name, m.end())
+                } else {
+                    (String::new(), 0)
+                };
 
-                    if !symbol_name.is_empty() {
-                        extracted_in_clause = Some((*sym_type, symbol_name, scan_after));
-                        break;
-                    }
+                if !symbol_name.is_empty() {
+                    extracted_in_clause = Some((*sym_type, symbol_name, scan_after));
+                    break;
                 }
             }
+        }
 
-            if let Some((sym_type, symbol_name, scan_after)) = extracted_in_clause {
-                if crate::tools::introspect::parser::clause_has_trailing_unparsed_rust_decl(
-                    clause, scan_after,
-                ) {
-                    file_partial = true;
+        if let Some((sym_type, symbol_name, scan_after)) = extracted_in_clause {
+            if crate::tools::introspect::parser::clause_has_trailing_unparsed_rust_decl(
+                clause, scan_after,
+            ) {
+                file_partial = true;
+            }
+            let wanted = wanted_patterns.iter().any(|(_, kind)| *kind == sym_type);
+            if wanted && symbol_name.to_lowercase().contains(name_pattern_lower) {
+                matches_found = matches_found.saturating_add(1);
+                if symbols.len() < max_remaining {
+                    symbols.push(Symbol {
+                        name: symbol_name,
+                        symbol_type: sym_type.to_string(),
+                        file: path_str.to_string(),
+                        line: (line_num + 1) as u32,
+                        signature: raw_line.trim().to_string(),
+                    });
                 }
-                let wanted = wanted_patterns.iter().any(|(_, kind)| *kind == sym_type);
-                if wanted && symbol_name.to_lowercase().contains(name_pattern_lower) {
-                    matches_found = matches_found.saturating_add(1);
-                    if symbols.len() < max_remaining {
-                        symbols.push(Symbol {
-                            name: symbol_name,
-                            symbol_type: sym_type.to_string(),
-                            file: path_str.to_string(),
-                            line: (line_num + 1) as u32,
-                            signature: raw_line.trim().to_string(),
-                        });
-                    }
-                }
-            } else if line_has_unextracted_rust_declaration(clause)
+            }
+        } else {
+            let fallback_scan = if is_existential_impl && clause.trim_start().starts_with("impl") {
+                leading_ws + 4
+            } else {
+                0
+            };
+            if (!is_existential_impl && line_has_unextracted_rust_declaration(clause))
                 || crate::tools::introspect::parser::clause_has_trailing_unparsed_rust_decl(
-                    clause, 0,
+                    clause,
+                    fallback_scan,
                 )
             {
                 file_partial = true;
@@ -1189,6 +1288,244 @@ mod private_state_walk_tests {
         let grep_out = grep_search("qualified_fn", repo.to_str().unwrap(), true, 20, 0);
         assert_eq!(grep_out.file_count, 1);
     }
+
+    #[tokio::test]
+    async fn pruned_child_private_dir_marks_glob_and_symbol_search_truncated_while_active_git_stays_clean(
+    ) {
+        let clean = tempfile::tempdir().expect("clean tempdir");
+        write(
+            &clean.path().join("src/lib.rs"),
+            "pub fn clean_symbol_entry() {}\n",
+        );
+        write(&clean.path().join(".git/HEAD"), "ref: refs/heads/main\n");
+        write(
+            &clean.path().join("target/gen.rs"),
+            "pub fn clean_symbol_entry() {}\n",
+        );
+        write(
+            &clean.path().join("node_modules/pkg/mod.rs"),
+            "pub fn clean_symbol_entry() {}\n",
+        );
+
+        let glob = GlobFind::with_safety_config(permissive_safety());
+        let clean_glob = glob
+            .execute(json!({"pattern": "**/*.rs", "path": clean.path()}))
+            .await
+            .expect("clean glob");
+        assert_eq!(clean_glob["count"], 1, "{clean_glob}");
+        assert_eq!(clean_glob["truncated"], false, "{clean_glob}");
+        assert_eq!(clean_glob["incomplete_corpus"], false, "{clean_glob}");
+
+        let symbols = SymbolSearch::with_safety_config(permissive_safety());
+        let clean_sym = symbols
+            .execute(json!({"name": "clean_symbol_entry", "path": clean.path()}))
+            .await
+            .expect("clean symbol search");
+        assert_eq!(clean_sym["count"], 1, "{clean_sym}");
+        assert_eq!(clean_sym["truncated"], false, "{clean_sym}");
+        assert_eq!(clean_sym["incomplete_corpus"], false, "{clean_sym}");
+
+        let with_private = tempfile::tempdir().expect("private child tempdir");
+        write(
+            &with_private.path().join("src/lib.rs"),
+            "pub fn public_fn() {}\n",
+        );
+        write(
+            &with_private.path().join(".claude/hidden.rs"),
+            "pub fn hidden_fn() {}\n",
+        );
+
+        let priv_glob = glob
+            .execute(json!({"pattern": "**/*.rs", "path": with_private.path()}))
+            .await
+            .expect("glob with private child");
+        assert_eq!(priv_glob["count"], 1, "{priv_glob}");
+        assert_eq!(priv_glob["truncated"], true, "{priv_glob}");
+        assert_eq!(priv_glob["incomplete_corpus"], true, "{priv_glob}");
+        assert!(priv_glob["walk_errors"].as_u64().unwrap_or(0) >= 1);
+
+        let priv_sym = symbols
+            .execute(json!({"name": "hidden_fn", "path": with_private.path()}))
+            .await
+            .expect("symbol search with private child");
+        assert_eq!(priv_sym["count"], 0, "{priv_sym}");
+        assert_eq!(priv_sym["truncated"], true, "{priv_sym}");
+        assert_eq!(priv_sym["incomplete_corpus"], true, "{priv_sym}");
+        assert!(priv_sym["walk_errors"].as_u64().unwrap_or(0) >= 1);
+
+        for dot_rel in [".venv", ".worktrees", "src/.hidden"] {
+            let dot_dir = tempfile::tempdir().expect("dot dir tempdir");
+            write(
+                &dot_dir.path().join("src/lib.rs"),
+                "pub fn visible_dot_test_fn() {}\n",
+            );
+            if dot_rel == ".venv" {
+                write(&dot_dir.path().join(".venv/pyvenv.cfg"), "home = /usr\n");
+            }
+            write(
+                &dot_dir.path().join(dot_rel).join("hidden.rs"),
+                "pub fn hidden_dot_test_fn() {}\n",
+            );
+
+            let dot_glob = glob
+                .execute(json!({"pattern": "**/*.rs", "path": dot_dir.path()}))
+                .await
+                .expect("glob with dot dir");
+            assert_eq!(dot_glob["count"], 1, "{dot_rel}: {dot_glob}");
+            assert_eq!(dot_glob["truncated"], true, "{dot_rel}: {dot_glob}");
+            assert_eq!(dot_glob["incomplete_corpus"], true, "{dot_rel}: {dot_glob}");
+            assert!(dot_glob["walk_errors"].as_u64().unwrap_or(0) >= 1);
+
+            let dot_sym = symbols
+                .execute(json!({"name": "hidden_dot_test_fn", "path": dot_dir.path()}))
+                .await
+                .expect("symbol search with dot dir");
+            assert_eq!(dot_sym["count"], 0, "{dot_rel}: {dot_sym}");
+            assert_eq!(dot_sym["truncated"], true, "{dot_rel}: {dot_sym}");
+            assert_eq!(dot_sym["incomplete_corpus"], true, "{dot_rel}: {dot_sym}");
+            assert!(dot_sym["walk_errors"].as_u64().unwrap_or(0) >= 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn depth_one_gitfile_git_symlink_and_hardlinked_env_mark_glob_and_symbol_search_incomplete(
+    ) {
+        // 1. Depth-1 `.git` regular file (gitfile) marks `glob_find` and `symbol_search`
+        // `truncated: true, incomplete_corpus: true` (`walk_errors >= 1`).
+        let gitfile_dir = tempfile::tempdir().expect("gitfile tempdir");
+        write(
+            &gitfile_dir.path().join("src/lib.rs"),
+            "pub fn gitfile_search_sym() {}\n",
+        );
+        write(
+            &gitfile_dir.path().join(".git"),
+            "gitdir: /tmp/external_worktree\n",
+        );
+
+        let gf_safety = SafetyConfig {
+            allowed_paths: vec![format!("{}/**", gitfile_dir.path().display())],
+            ..SafetyConfig::default()
+        };
+        let gf_glob = GlobFind::with_safety_config(gf_safety.clone())
+            .execute(json!({"pattern": "**/*.rs", "path": gitfile_dir.path()}))
+            .await
+            .expect("glob gitfile");
+        assert_eq!(gf_glob["count"], 1, "{gf_glob}");
+        assert_eq!(gf_glob["truncated"], true, "{gf_glob}");
+        assert_eq!(gf_glob["incomplete_corpus"], true, "{gf_glob}");
+        assert_eq!(gf_glob["walk_errors"], 1, "{gf_glob}");
+
+        let gf_sym = SymbolSearch::with_safety_config(gf_safety)
+            .execute(json!({"name": "gitfile_search_sym", "path": gitfile_dir.path()}))
+            .await
+            .expect("symbol_search gitfile");
+        assert_eq!(gf_sym["count"], 1, "{gf_sym}");
+        assert_eq!(gf_sym["truncated"], true, "{gf_sym}");
+        assert_eq!(gf_sym["incomplete_corpus"], true, "{gf_sym}");
+        assert_eq!(gf_sym["walk_errors"], 1, "{gf_sym}");
+
+        // 2. Depth-1 `.git` symlink marks `glob_find` and `symbol_search` incomplete/truncated.
+        #[cfg(unix)]
+        {
+            let gitsym_dir = tempfile::tempdir().expect("gitsym tempdir");
+            let ext_git = tempfile::tempdir().expect("ext git tempdir");
+            write(&ext_git.path().join("HEAD"), "ref: refs/heads/main\n");
+            write(
+                &gitsym_dir.path().join("src/lib.rs"),
+                "pub fn gitsym_search_sym() {}\n",
+            );
+            std::os::unix::fs::symlink(ext_git.path(), gitsym_dir.path().join(".git"))
+                .expect("symlink .git");
+
+            let gs_safety = SafetyConfig {
+                allowed_paths: vec![format!("{}/**", gitsym_dir.path().display())],
+                ..SafetyConfig::default()
+            };
+            let gs_glob = GlobFind::with_safety_config(gs_safety.clone())
+                .execute(json!({"pattern": "**/*.rs", "path": gitsym_dir.path()}))
+                .await
+                .expect("glob gitsym");
+            assert_eq!(gs_glob["count"], 1, "{gs_glob}");
+            assert_eq!(gs_glob["truncated"], true, "{gs_glob}");
+            assert_eq!(gs_glob["incomplete_corpus"], true, "{gs_glob}");
+            assert_eq!(gs_glob["skipped_symlinks"], 1, "{gs_glob}");
+
+            let gs_sym = SymbolSearch::with_safety_config(gs_safety)
+                .execute(json!({"name": "gitsym_search_sym", "path": gitsym_dir.path()}))
+                .await
+                .expect("symbol_search gitsym");
+            assert_eq!(gs_sym["count"], 1, "{gs_sym}");
+            assert_eq!(gs_sym["truncated"], true, "{gs_sym}");
+            assert_eq!(gs_sym["incomplete_corpus"], true, "{gs_sym}");
+            assert_eq!(gs_sym["skipped_symlinks"], 1, "{gs_sym}");
+        }
+
+        // 3. Single-link regular `.env` stays silent under default deny policy, whereas
+        // hard-linked `.env` (`nlink > 1`) marks `glob_find` and `symbol_search` incomplete/truncated.
+        #[cfg(unix)]
+        {
+            let clean_env = tempfile::tempdir().expect("clean env tempdir");
+            write(
+                &clean_env.path().join("src/lib.rs"),
+                "pub fn clean_env_sym() {}\n",
+            );
+            write(&clean_env.path().join(".env"), "API_KEY=plain\n");
+            let clean_safety = SafetyConfig {
+                allowed_paths: vec![format!("{}/**", clean_env.path().display())],
+                ..SafetyConfig::default()
+            };
+
+            let clean_glob = GlobFind::with_safety_config(clean_safety.clone())
+                .execute(json!({"pattern": "**/*", "path": clean_env.path()}))
+                .await
+                .expect("clean env glob");
+            assert_eq!(clean_glob["count"], 1, "{clean_glob}");
+            assert_eq!(clean_glob["skipped_unsafe_files"], 0, "{clean_glob}");
+            assert_eq!(clean_glob["truncated"], false, "{clean_glob}");
+            assert_eq!(clean_glob["incomplete_corpus"], false, "{clean_glob}");
+
+            let clean_sym = SymbolSearch::with_safety_config(clean_safety)
+                .execute(json!({"name": "clean_env_sym", "path": clean_env.path()}))
+                .await
+                .expect("clean env symbol search");
+            assert_eq!(clean_sym["count"], 1, "{clean_sym}");
+            assert_eq!(clean_sym["unreadable_files"], 0, "{clean_sym}");
+            assert_eq!(clean_sym["truncated"], false, "{clean_sym}");
+            assert_eq!(clean_sym["incomplete_corpus"], false, "{clean_sym}");
+
+            let hl_env = tempfile::tempdir().expect("hl env tempdir");
+            let outside = tempfile::tempdir().expect("outside tempdir");
+            let ext_env = outside.path().join("ext.env");
+            write(&ext_env, "API_KEY=hardlinked\n");
+            write(
+                &hl_env.path().join("src/lib.rs"),
+                "pub fn hl_env_sym() {}\n",
+            );
+            std::fs::hard_link(&ext_env, hl_env.path().join(".env")).expect("hard_link .env");
+            let hl_safety = SafetyConfig {
+                allowed_paths: vec![format!("{}/**", hl_env.path().display())],
+                ..SafetyConfig::default()
+            };
+
+            let hl_glob = GlobFind::with_safety_config(hl_safety.clone())
+                .execute(json!({"pattern": "**/*.rs", "path": hl_env.path()}))
+                .await
+                .expect("hl env glob");
+            assert_eq!(hl_glob["count"], 1, "{hl_glob}");
+            assert_eq!(hl_glob["skipped_unsafe_files"], 1, "{hl_glob}");
+            assert_eq!(hl_glob["truncated"], true, "{hl_glob}");
+            assert_eq!(hl_glob["incomplete_corpus"], true, "{hl_glob}");
+
+            let hl_sym = SymbolSearch::with_safety_config(hl_safety)
+                .execute(json!({"name": "hl_env_sym", "path": hl_env.path()}))
+                .await
+                .expect("hl env symbol search");
+            assert_eq!(hl_sym["count"], 1, "{hl_sym}");
+            assert_eq!(hl_sym["unreadable_files"], 1, "{hl_sym}");
+            assert_eq!(hl_sym["truncated"], true, "{hl_sym}");
+            assert_eq!(hl_sym["incomplete_corpus"], true, "{hl_sym}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1215,4 +1552,53 @@ pub fn grep_search(
     offset: usize,
 ) -> GrepSearchResult {
     crate::tools::grep_search::grep_search(pattern, path, recursive, max_matches, offset)
+}
+
+#[cfg(test)]
+mod macro_masking_tests {
+    use super::*;
+
+    #[test]
+    fn symbol_search_suppresses_brace_and_rules_macro_bodies_and_flags_unclosed_macros() {
+        let code = r#"
+pub fn real_top_fn() {}
+macro_rules! gen_items {
+    () => {
+        pub fn fake_in_macro_rules() {}
+        pub struct FakeStructMr;
+    };
+}
+fn caller() {
+    quote! { pub fn fake_in_quote() {} pub struct FakeStructQuote; };
+    vec![pub const FAKE_CONST_VEC: usize = 1;];
+}
+"#;
+        let wanted = all_symbol_patterns();
+        let (syms, count, partial) =
+            extract_rust_symbols_from_content("src/lib.rs", code, &wanted, "", 64);
+        assert!(!partial, "{syms:?}");
+        assert!(count >= 3);
+        for ok in ["real_top_fn", "gen_items", "caller"] {
+            assert!(syms.iter().any(|s| s.name == ok), "missing {ok}");
+        }
+        for bad in [
+            "fake_in_macro_rules",
+            "FakeStructMr",
+            "fake_in_quote",
+            "FakeStructQuote",
+            "FAKE_CONST_VEC",
+        ] {
+            assert!(syms.iter().all(|s| s.name != bad), "leaked {bad}");
+        }
+
+        let (bad_syms, _, bad_partial) = extract_rust_symbols_from_content(
+            "src/bad.rs",
+            "pub fn ok_fn() {}\nquote! {\n    pub fn unclosed_fake() {}\n",
+            &wanted,
+            "",
+            64,
+        );
+        assert!(bad_partial);
+        assert!(bad_syms.iter().all(|s| s.name != "unclosed_fake"));
+    }
 }

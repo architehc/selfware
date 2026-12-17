@@ -226,6 +226,10 @@ fn shell_install_heuristics() {
 fn shell_network_git_delete_and_write_heuristics() {
     assert_eq!(shell("curl -sL https://example.com"), RiskTag::Network);
     assert_eq!(shell("wget https://x/y.tgz"), RiskTag::Network);
+    assert_eq!(shell("docker pull alpine:latest"), RiskTag::Network);
+    assert_eq!(shell("podman pull alpine:latest"), RiskTag::Network);
+    assert_eq!(shell("podman push ghcr.io/org/img:v1"), RiskTag::Network);
+    assert_eq!(shell("podman login ghcr.io"), RiskTag::Network);
     assert_eq!(shell("git clone https://x/y"), RiskTag::Network);
     assert_eq!(shell("git push origin main"), RiskTag::GitHistory);
     assert_eq!(shell("git commit -m wip"), RiskTag::GitHistory);
@@ -434,4 +438,48 @@ fn full_view_scroll_is_clamped() {
     assert_eq!(view.scroll, 3);
     view.scroll_by(isize::MAX);
     assert_eq!(view.scroll, 4);
+}
+
+#[test]
+fn models_tools_risk_tags_and_confirmation_banners() {
+    assert_eq!(
+        classify_risk("models_upgrade", &json!({})),
+        RiskTag::DeletesFiles
+    );
+    assert_eq!(
+        classify_risk("models_download", &json!({})),
+        RiskTag::Network
+    );
+    assert_eq!(classify_risk("models_search", &json!({})), RiskTag::Network);
+    assert_eq!(classify_risk("models_select", &json!({})), RiskTag::Reads);
+
+    let up_clean = render_tool_call(
+        "models_upgrade",
+        &json!({"target": "lfm3", "cleanup_superseded": true}).to_string(),
+        None,
+    );
+    assert_eq!(up_clean[0].kind, LineKind::Header);
+    assert!(
+        up_clean[0]
+            .text
+            .contains("DELETES superseded .gguf weights"),
+        "{:?}",
+        up_clean[0]
+    );
+
+    let up_plain = render_tool_call(
+        "models_upgrade",
+        &json!({"target": "lfm3"}).to_string(),
+        None,
+    );
+    assert!(up_plain[0].text.contains("Downloads verified GGUF weights"));
+
+    let dl = render_tool_call(
+        "models_download",
+        &json!({"slug": "gemma"}).to_string(),
+        None,
+    );
+    assert!(dl[0]
+        .text
+        .contains("Downloads GGUF model weights over network"));
 }

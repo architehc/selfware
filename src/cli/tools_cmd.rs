@@ -24,11 +24,12 @@ use crate::api::types::{ToolCall, ToolFunction};
 use crate::api::ApiClient;
 use crate::boot::chat::url_has_embedded_credentials;
 use crate::boot::functiongemma_canonical_schemas_json;
-use crate::cli::args::{Cli, HeadlessOutputFormat, TargetPlatform, ToolsArgs};
+use crate::cli::args::{Cli, HeadlessOutputFormat, ProbeArgs, TargetPlatform, ToolsArgs};
 use crate::config::{Config, SafetyConfig};
 use crate::safety::functiongemma_guardrail::{
     validate_functiongemma_cross_device_tool_call, GuardrailVerdict,
 };
+use crate::safety::tool_metadata::classify_tool_metadata;
 use crate::safety::SafetyChecker;
 use crate::tools::context::context_tool_descriptions;
 use crate::tools::tool_search::categorize_tool;
@@ -196,7 +197,17 @@ pub(crate) async fn run_tools_command(
         let include_context = args.include_context && !args.no_include_context;
         let include_boot = args.include_boot && !args.no_include_boot;
         let export = build_schemas_export(include_cli, include_context, include_boot)?;
-        print_json(&export, compact)?;
+        if args.include_capability_map {
+            let probe = build_probe_report_from_export(&export, None, true)?;
+            let with_cap = ToolsSchemasWithCapabilityMapExport {
+                export,
+                summary: probe.summary,
+                capability_map: probe.capability_map.unwrap_or_default(),
+            };
+            print_sanitized_json(&with_cap, compact)?;
+        } else {
+            print_sanitized_json(&export, compact)?;
+        }
         return Ok(());
     }
 
@@ -216,6 +227,103 @@ pub(crate) async fn run_tools_command(
     }
 
     anyhow::bail!("Specify either --schemas-json or --verify-batch <PATH>")
+}
+
+fn collect_env_secret_fragments() -> Vec<String> {
+    let mut secrets = Vec::new();
+    for key in [
+        "SELFWARE_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENROUTER_API_KEY",
+        "HF_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN",
+        "BROWSERSTACK_ACCESS_KEY",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if trimmed.len() >= 4 {
+                secrets.push(trimmed.to_string());
+            }
+        }
+    }
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if trimmed.len() >= 4 {
+                secrets.push(trimmed.to_string());
+            }
+            if let Some(after_scheme) = trimmed.split_once("://").map(|(_, rest)| rest) {
+                let authority = after_scheme.split('/').next().unwrap_or("");
+                if let Some((userinfo, _host)) = authority.rsplit_once('@') {
+                    if userinfo.len() >= 3 {
+                        secrets.push(userinfo.to_string());
+                    }
+                    if let Some((_u, pass)) = userinfo.split_once(':') {
+                        if pass.len() >= 4 {
+                            secrets.push(pass.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+    secrets
+}
+
+fn sanitize_schema_or_probe_value(val: &mut Value, env_secrets: &[String]) {
+    match val {
+        Value::String(s) => {
+            let mut scrubbed = crate::safety::redact::redact_secrets(s).into_owned();
+            for pat in ["user:password@", "user:pass@"] {
+                if scrubbed.contains(pat) {
+                    scrubbed = scrubbed.replace(pat, "<redacted-userinfo>@");
+                }
+            }
+            if scrubbed.contains("user:pass") {
+                scrubbed = scrubbed.replace("user:pass", "<redacted-userinfo>");
+            }
+            for sec in env_secrets {
+                if !sec.is_empty() && scrubbed.contains(sec.as_str()) {
+                    scrubbed = scrubbed.replace(sec.as_str(), "[REDACTED]");
+                }
+            }
+            *s = scrubbed;
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                sanitize_schema_or_probe_value(item, env_secrets);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                sanitize_schema_or_probe_value(v, env_secrets);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn print_sanitized_json<T: Serialize>(value: &T, compact: bool) -> Result<()> {
+    let mut json_val = serde_json::to_value(value)?;
+    let env_secrets = collect_env_secret_fragments();
+    sanitize_schema_or_probe_value(&mut json_val, &env_secrets);
+    let serialized = if compact {
+        serde_json::to_string(&json_val)?
+    } else {
+        serde_json::to_string_pretty(&json_val)?
+    };
+    println!("{serialized}");
+    Ok(())
 }
 
 fn print_json<T: Serialize>(value: &T, compact: bool) -> Result<()> {
@@ -393,6 +501,9 @@ fn collect_cli_command_recursive(
             if depth > 0 && arg.is_global_set() {
                 return false;
             }
+            if arg.is_hide_set() {
+                return false;
+            }
             true
         })
         .map(|arg| {
@@ -424,10 +535,635 @@ fn collect_cli_command_recursive(
     });
 
     for sub in cmd.get_subcommands() {
-        if sub.get_name() == "help" {
+        if sub.get_name() == "help" || sub.is_hide_set() {
             continue;
         }
         collect_cli_command_recursive(sub, Some(&path), depth + 1, out);
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ToolsSchemasWithCapabilityMapExport {
+    #[serde(flatten)]
+    pub export: ToolsSchemasExport,
+    pub summary: ProbeSummary,
+    pub capability_map: BTreeMap<String, ProbeCategorySummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ProbeReport {
+    pub version: &'static str,
+    pub cli_commands: Vec<ProbeCliCommand>,
+    pub tools: Vec<ProbeToolEntry>,
+    pub summary: ProbeSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capability_map: Option<BTreeMap<String, ProbeCategorySummary>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ProbeCliCommand {
+    pub path: String,
+    pub aliases: Vec<String>,
+    pub about: String,
+    pub hidden: bool,
+    pub category: String,
+    pub mutability: &'static str,
+    pub access_requirements: Vec<String>,
+    pub guardrails: Vec<String>,
+    pub supports_json: bool,
+    pub interactive: bool,
+    pub mapped_tools: Vec<String>,
+    pub args: Vec<ExportedCliArg>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ProbeToolEntry {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+    pub is_critical: bool,
+    pub category: String,
+    pub source: &'static str,
+    pub mutability: &'static str,
+    pub risk_level: &'static str,
+    pub network_access: bool,
+    pub shell_execution: bool,
+    pub guardrails: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ProbeSummary {
+    pub cli_command_count: usize,
+    pub tool_count: usize,
+    pub boot_tool_count: usize,
+    pub unmapped_cli_commands: usize,
+    pub unmapped_tools: usize,
+    pub categories: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ProbeCategorySummary {
+    pub cli_commands: Vec<String>,
+    pub tools: Vec<String>,
+}
+
+/// Read-only entrypoint for `selfware probe`.
+///
+/// Inspects CLI subcommands, tool schemas across all 4 sources (`registry`, `fim`,
+/// `context`, `boot`), safety mutability, and guardrails without touching config,
+/// environment secrets, or workspace files.
+pub(crate) fn run_probe_command(
+    args: &ProbeArgs,
+    output_format: HeadlessOutputFormat,
+) -> Result<()> {
+    let compact = matches!(
+        output_format,
+        HeadlessOutputFormat::Json | HeadlessOutputFormat::StreamJson
+    );
+    let report = build_probe_report(args.category.as_deref(), args.include_hidden)?;
+
+    if let Some(ref err_msg) = report.error {
+        if args.json || compact {
+            print_sanitized_json(&report, compact)?;
+        }
+        anyhow::bail!("{err_msg}");
+    }
+
+    if args.json || compact {
+        print_sanitized_json(&report, compact)?;
+    } else {
+        println!(
+            "selfware probe v{}: {} CLI command(s), {} tool(s) ({} boot schemas), {} unmapped",
+            report.version,
+            report.summary.cli_command_count,
+            report.summary.tool_count,
+            report.summary.boot_tool_count,
+            report.summary.unmapped_cli_commands + report.summary.unmapped_tools
+        );
+        println!("Categories: {}", report.summary.categories.join(", "));
+    }
+    Ok(())
+}
+
+pub(crate) fn build_probe_report(
+    category_filter: Option<&str>,
+    include_hidden: bool,
+) -> Result<ProbeReport> {
+    let export = build_schemas_export(true, true, true)?;
+    build_probe_report_from_export(&export, category_filter, include_hidden)
+}
+
+fn build_probe_report_from_export(
+    export: &ToolsSchemasExport,
+    category_filter: Option<&str>,
+    include_hidden: bool,
+) -> Result<ProbeReport> {
+    let mut all_cli = Vec::new();
+    if !export.cli_commands.is_empty() {
+        let mut root = Cli::command();
+        root.build();
+        collect_probe_cli_recursive(&root, None, 0, include_hidden, &mut all_cli);
+    }
+
+    let mut seen_tools = HashSet::new();
+    let mut all_tools = Vec::new();
+    for tool in export.tools.iter().chain(export.boot_tools.iter()) {
+        if seen_tools.insert(tool.name.clone()) {
+            all_tools.push(build_probe_tool_entry(tool));
+        }
+    }
+    all_tools.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut categories_set = std::collections::BTreeSet::new();
+    for c in &all_cli {
+        categories_set.insert(c.category.clone());
+    }
+    for t in &all_tools {
+        categories_set.insert(t.category.clone());
+    }
+    let all_categories: Vec<String> = categories_set.into_iter().collect();
+
+    let (cli_commands, tools, error) = if let Some(raw_cat) = category_filter {
+        let needle = raw_cat.trim().to_ascii_lowercase();
+        let filtered_cli: Vec<ProbeCliCommand> = all_cli
+            .into_iter()
+            .filter(|c| c.category.eq_ignore_ascii_case(&needle))
+            .collect();
+        let filtered_tools: Vec<ProbeToolEntry> = all_tools
+            .into_iter()
+            .filter(|t| t.category.eq_ignore_ascii_case(&needle))
+            .collect();
+        if filtered_cli.is_empty() && filtered_tools.is_empty() {
+            let msg = format!(
+                "Unknown category '{}' (valid categories: {})",
+                raw_cat,
+                all_categories.join(", ")
+            );
+            (Vec::new(), Vec::new(), Some(msg))
+        } else {
+            (filtered_cli, filtered_tools, None)
+        }
+    } else {
+        (all_cli, all_tools, None)
+    };
+
+    let mut capability_map: BTreeMap<String, ProbeCategorySummary> = BTreeMap::new();
+    for c in &cli_commands {
+        capability_map
+            .entry(c.category.clone())
+            .or_insert_with(|| ProbeCategorySummary {
+                cli_commands: Vec::new(),
+                tools: Vec::new(),
+            })
+            .cli_commands
+            .push(c.path.clone());
+    }
+    for t in &tools {
+        capability_map
+            .entry(t.category.clone())
+            .or_insert_with(|| ProbeCategorySummary {
+                cli_commands: Vec::new(),
+                tools: Vec::new(),
+            })
+            .tools
+            .push(t.name.clone());
+    }
+
+    let unmapped_cli_commands = cli_commands
+        .iter()
+        .filter(|c| c.category.is_empty() || c.guardrails.is_empty())
+        .count();
+    let unmapped_tools = tools
+        .iter()
+        .filter(|t| t.category.is_empty() || t.guardrails.is_empty())
+        .count();
+
+    let summary = ProbeSummary {
+        cli_command_count: cli_commands.len(),
+        tool_count: tools.len(),
+        boot_tool_count: export.boot_schema_count,
+        unmapped_cli_commands,
+        unmapped_tools,
+        categories: all_categories,
+    };
+
+    Ok(ProbeReport {
+        version: SCHEMA_EXPORT_VERSION,
+        cli_commands,
+        tools,
+        summary,
+        capability_map: Some(capability_map),
+        error,
+    })
+}
+
+fn collect_probe_cli_recursive(
+    cmd: &clap::Command,
+    parent_path: Option<&str>,
+    depth: usize,
+    include_hidden: bool,
+    out: &mut Vec<ProbeCliCommand>,
+) {
+    let path = match parent_path {
+        Some(parent) => format!("{parent} {}", cmd.get_name()),
+        None => cmd.get_name().to_string(),
+    };
+    let aliases: Vec<String> = cmd.get_all_aliases().map(str::to_string).collect();
+    let about = cmd
+        .get_about()
+        .map(std::string::ToString::to_string)
+        .unwrap_or_default();
+    let hidden = cmd.is_hide_set();
+
+    let args: Vec<ExportedCliArg> = cmd
+        .get_arguments()
+        .filter(|arg| {
+            let id = arg.get_id().as_str();
+            if id == "help" || id == "version" {
+                return false;
+            }
+            if depth > 0 && arg.is_global_set() {
+                return false;
+            }
+            if !include_hidden && arg.is_hide_set() {
+                return false;
+            }
+            true
+        })
+        .map(|arg| {
+            let value_hint = match arg.get_value_hint() {
+                ValueHint::Unknown => None,
+                other => Some(format!("{other:?}")),
+            };
+            let possible_values = arg
+                .get_possible_values()
+                .into_iter()
+                .filter(|pv| !pv.is_hide_set())
+                .map(|pv| pv.get_name().to_string())
+                .collect();
+            ExportedCliArg {
+                name: arg.get_id().as_str().to_string(),
+                long: arg.get_long().map(str::to_string),
+                short: arg.get_short(),
+                required: arg.is_required_set(),
+                value_hint,
+                possible_values,
+            }
+        })
+        .collect();
+
+    let supports_json = path == "selfware"
+        || args.iter().any(|a| {
+            matches!(
+                a.long.as_deref(),
+                Some("json" | "schemas-json" | "output-format" | "format")
+            )
+        });
+
+    let (category, mutability, access_requirements, guardrails, interactive, mapped_tools) =
+        classify_cli_command(&path);
+
+    out.push(ProbeCliCommand {
+        path: path.clone(),
+        aliases,
+        about,
+        hidden,
+        category: category.to_string(),
+        mutability,
+        access_requirements,
+        guardrails,
+        supports_json,
+        interactive,
+        mapped_tools,
+        args,
+    });
+
+    for sub in cmd.get_subcommands() {
+        if sub.get_name() == "help" {
+            continue;
+        }
+        if !include_hidden && sub.is_hide_set() {
+            continue;
+        }
+        collect_probe_cli_recursive(sub, Some(&path), depth + 1, include_hidden, out);
+    }
+}
+
+fn classify_cli_command(
+    path: &str,
+) -> (
+    &'static str,
+    &'static str,
+    Vec<String>,
+    Vec<String>,
+    bool,
+    Vec<String>,
+) {
+    let mut parts = path.split_whitespace();
+    let _root = parts.next();
+    let top = parts.next().unwrap_or("");
+    let sub = parts.next().unwrap_or("");
+
+    let category = match top {
+        "" => "core",
+        "access" => "access",
+        "schedule" => "schedule",
+        "models" => "models",
+        "engine" => "engine",
+        "mobile" => "mobile",
+        "boot" => "boot",
+        "guide" => "guide",
+        "tools" => "tools",
+        "config" => "config",
+        "workflow" | "state" => "workflow",
+        "killswitch" | "trust" => "safety",
+        "run" | "chat" | "resume" | "multi-chat" | "orchestrate" | "tasks" | "task" | "agents"
+        | "runs" | "dashboard" | "batch" => "agent",
+        "analyze" | "review" | "garden" | "graph" | "artifact-harness" => "analysis",
+        "init" | "status" | "doctor" | "llm-doctor" | "autoconfig" | "unpack" | "probe" => {
+            "diagnostics"
+        }
+        "mcp" | "mcp-server" | "lsp" => "mcp",
+        "skill" | "improve" | "evolve" | "self-evolve" => "evolution",
+        "journal" | "journal-entry" | "journal-delete" | "resources" | "demo" | "test"
+        | "swebench" | "swe-bench" | "bench" | "long-test" => "maintenance",
+        _ => "core",
+    };
+
+    let mutability = match (top, sub) {
+        ("journal-delete", _)
+        | ("models", "clean")
+        | ("schedule", "remove")
+        | ("resources", "reap") => "destructive",
+        (
+            "status" | "doctor" | "llm-doctor" | "analyze" | "review" | "garden" | "graph"
+            | "journal" | "journal-entry" | "tasks" | "task" | "agents" | "tools" | "probe"
+            | "artifact-harness",
+            _,
+        )
+        | ("config", "show")
+        | ("state", _)
+        | ("resources", "")
+        | ("resources", "list")
+        | ("skill", "list")
+        | ("mcp", "list")
+        | ("runs", "" | "list" | "inspect")
+        | ("access", "" | "check")
+        | ("schedule", "" | "list" | "check")
+        | ("models", "" | "list" | "search" | "select" | "test")
+        | ("engine", "" | "probe" | "plan" | "preflight" | "bench" | "run")
+        | ("mobile", "" | "check-app" | "fleet" | "prompt" | "probe-adb" | "browserstack-plan")
+        | ("test" | "swebench" | "swe-bench" | "bench", _) => "read_only",
+        _ => "mutating",
+    };
+
+    let interactive = matches!(
+        top,
+        "chat" | "dashboard" | "init" | "boot" | "guide" | "multi-chat" | "orchestrate"
+    );
+
+    let mut access_requirements = Vec::new();
+    match top {
+        "probe" | "tools" => {}
+        "access" => {
+            access_requirements.push("config_read".to_string());
+            if sub == "set" {
+                access_requirements.push("keyring_or_config_write".to_string());
+            }
+        }
+        "schedule" => {
+            access_requirements.push("schedule_store".to_string());
+            if matches!(sub, "run-due" | "daemon") {
+                access_requirements.push("process_exec".to_string());
+            }
+        }
+        "models" => {
+            access_requirements.push("model_cache".to_string());
+            if matches!(sub, "search" | "download" | "upgrade") {
+                access_requirements.push("network".to_string());
+            }
+        }
+        "mobile" => {
+            access_requirements.push("mobile_catalog".to_string());
+            if matches!(sub, "probe-adb" | "tunnel") {
+                access_requirements.push("device_adb".to_string());
+            }
+            if sub == "pair" {
+                access_requirements.push("device_mesh_lan".to_string());
+            }
+        }
+        "engine" => {
+            access_requirements.push("local_inference".to_string());
+        }
+        _ => {
+            access_requirements.push("workspace_read".to_string());
+            if mutability != "read_only" {
+                access_requirements.push("workspace_or_config_write".to_string());
+            }
+        }
+    }
+
+    let mut guardrails = vec!["cli_validation".to_string()];
+    match top {
+        "probe" | "tools" => guardrails.push("read_only_introspection".to_string()),
+        "access" => {
+            guardrails.push("path_validator".to_string());
+            guardrails.push("keyring_isolation".to_string());
+            guardrails.push("ssrf_metadata_block".to_string());
+        }
+        "schedule" => {
+            guardrails.push("cron_validation".to_string());
+            guardrails.push("killswitch_gate".to_string());
+            guardrails.push("safety_checker".to_string());
+        }
+        "models" => {
+            guardrails.push("sha256_verification".to_string());
+            guardrails.push("disk_reserve_guard".to_string());
+            guardrails.push("behavior_canary_gate".to_string());
+        }
+        "engine" => {
+            guardrails.push("gguf_preflight_validation".to_string());
+            guardrails.push("loopback_bind_default".to_string());
+        }
+        "mobile" => {
+            guardrails.push("fail_closed_receipt_validation".to_string());
+            guardrails.push("foreground_consent_gate".to_string());
+            if sub == "pair" {
+                guardrails.push("ed25519_mutual_auth".to_string());
+            }
+        }
+        _ => {
+            if mutability == "read_only" {
+                guardrails.push("read_only_scope".to_string());
+            } else {
+                guardrails.push("safety_checker".to_string());
+                guardrails.push("path_validator".to_string());
+            }
+        }
+    }
+
+    let mapped_tools = match (top, sub) {
+        ("access", "check") => vec!["access_check"],
+        ("access", "set") => vec!["access_set"],
+        ("schedule", "list") => vec!["schedule_list"],
+        ("schedule", "check") => vec!["schedule_check"],
+        ("schedule", "add" | "update" | "enable" | "disable") => vec!["schedule_set"],
+        ("schedule", "remove") => vec!["schedule_remove"],
+        ("schedule", "run-due" | "daemon") => vec!["schedule_run_due"],
+        ("models", "search") => vec!["models_search"],
+        ("models", "select") => vec!["models_select"],
+        ("models", "download") => vec!["models_download"],
+        ("models", "upgrade") => vec!["models_upgrade"],
+        ("models", "test") => vec!["models_test"],
+        ("models", _) => vec!["models_search", "models_select"],
+        ("mobile", "pair") => vec!["pair_lan_node", "mobile_capability_matrix"],
+        ("mobile", _) => vec!["mobile_capability_matrix", "mobile_app_compat_audit"],
+        ("analyze" | "review" | "graph" | "garden", _) => vec!["code_introspect", "code_map"],
+        ("tools" | "probe", _) => vec!["tool_search"],
+        ("boot", _) => vec![
+            "diagnose_hardware",
+            "diagnose_environment",
+            "configure_recommended",
+        ],
+        ("guide", _) => vec!["download_model", "switch_model", "setup_inference"],
+        _ => Vec::new(),
+    }
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+
+    (
+        category,
+        mutability,
+        access_requirements,
+        guardrails,
+        interactive,
+        mapped_tools,
+    )
+}
+
+fn build_probe_tool_entry(tool: &ExportedToolSchema) -> ProbeToolEntry {
+    let (mutability, risk_level, network_access, shell_execution) =
+        if let Some(meta) = classify_tool_metadata(&tool.name) {
+            let mutability = if meta.destructive {
+                "destructive"
+            } else if !meta.read_only {
+                "mutating"
+            } else {
+                "read_only"
+            };
+            (
+                mutability,
+                meta.risk_level.as_str(),
+                meta.network_access,
+                meta.shell_execution,
+            )
+        } else if tool.name == "file_fim_edit" {
+            ("mutating", "medium", false, false)
+        } else {
+            // Canonical boot / mobile micro-app tools
+            match tool.name.as_str() {
+                "clean_model_cache" => ("destructive", "high", false, false),
+                "download_model" => ("mutating", "high", true, false),
+                "select_endpoint" | "pair_lan_node" => ("mutating", "medium", true, false),
+                "configure_recommended"
+                | "configure_allowed_paths"
+                | "switch_model"
+                | "setup_inference"
+                | "setup_mobile_tunnel"
+                | "request_foreground_consent"
+                | "create_micro_app"
+                | "edit_micro_app"
+                | "run_micro_app_action"
+                | "rollback_micro_app"
+                | "switch_model_tier" => ("mutating", "medium", false, false),
+                "diagnose_endpoint" => ("read_only", "low", true, false),
+                _ => ("read_only", "low", false, false),
+            }
+        };
+
+    let mut guardrails = vec!["safety_checker".to_string()];
+    match mutability {
+        "read_only" => guardrails.push("read_only_scope".to_string()),
+        "mutating" => guardrails.push("write_confirmation_gate".to_string()),
+        _ => guardrails.push("destructive_confirmation_gate".to_string()),
+    }
+    if network_access {
+        guardrails.push("ssrf_and_egress_guard".to_string());
+    }
+    if shell_execution {
+        guardrails.push("command_injection_guard".to_string());
+    }
+    if tool.name.starts_with("file_")
+        || tool.name.starts_with("context_")
+        || tool.name.starts_with("grep_")
+        || tool.name.starts_with("glob_")
+        || tool.name.starts_with("symbol_")
+        || tool.name == "directory_tree"
+        || tool.name == "patch_apply"
+    {
+        guardrails.push("path_validator".to_string());
+    }
+    if tool.name.starts_with("access_") {
+        guardrails.push("keyring_isolation".to_string());
+        guardrails.push("trusted_config_digest".to_string());
+    }
+    if tool.name.starts_with("schedule_") {
+        guardrails.push("killswitch_gate".to_string());
+        guardrails.push("cron_validation".to_string());
+    }
+    if matches!(
+        tool.name.as_str(),
+        "models_download" | "download_model" | "models_upgrade"
+    ) {
+        guardrails.push("sha256_verification".to_string());
+        guardrails.push("disk_reserve_guard".to_string());
+    }
+    if matches!(
+        tool.name.as_str(),
+        "models_search" | "models_select" | "models_test"
+    ) {
+        guardrails.push("catalog_allowlist".to_string());
+    }
+    if tool.name == "models_upgrade" {
+        guardrails.push("behavior_canary_gate".to_string());
+    }
+    if tool.name == "clean_model_cache" {
+        guardrails.push("active_model_protection".to_string());
+    }
+    if tool.name == "request_foreground_consent" {
+        guardrails.push("foreground_consent_gate".to_string());
+    }
+    if tool.name == "computer_ui_tree" {
+        guardrails.push("accessibility_ui_tree_guard".to_string());
+    } else if tool.name.starts_with("computer_") {
+        guardrails.push("desktop_input_confirmation_gate".to_string());
+    }
+
+    let category = if tool.category.trim().is_empty() {
+        if tool.name.starts_with("computer_") {
+            "computer".to_string()
+        } else {
+            crate::tools::tool_search::categorize_tool(&tool.name).to_string()
+        }
+    } else {
+        tool.category.clone()
+    };
+
+    ProbeToolEntry {
+        name: tool.name.clone(),
+        description: tool.description.clone(),
+        parameters: tool.parameters.clone(),
+        is_critical: tool.is_critical,
+        category,
+        source: tool.source,
+        mutability,
+        risk_level,
+        network_access,
+        shell_execution,
+        guardrails,
     }
 }
 
@@ -968,6 +1704,42 @@ fn check_boot_tool_safety(
                     "Refused `schedule_set`: specify exactly one non-empty `command` or `task`."
                         .to_string(),
                 );
+            }
+        }
+        "access_set" => {
+            let kind = arguments
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if kind == "proxy" {
+                let apply = arguments
+                    .get("apply")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let allow_plaintext_explicit = arguments
+                    .get("allow_plaintext_remote")
+                    .and_then(Value::as_bool);
+                for key in ["target", "value"] {
+                    if let Some(raw) = arguments.get(key).and_then(Value::as_str) {
+                        let trimmed = raw.trim();
+                        if trimmed.contains("://") {
+                            if url_has_embedded_credentials(trimmed) {
+                                return Err(format!(
+                                    "Embedded credentials blocked in `access_set` proxy `{key}`"
+                                ));
+                            }
+                            if crate::config::is_insecure_remote_endpoint(trimmed)
+                                && (allow_plaintext_explicit == Some(false)
+                                    || (apply && key == "target"))
+                            {
+                                return Err(format!(
+                                    "Refused `access_set` proxy `{trimmed}`: plaintext remote HTTP proxy requires explicit `allow_plaintext_remote=true` and `NO_PROXY` loopback protection"
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
         "schedule_list" | "schedule_check" | "schedule_remove" | "schedule_run_due" => {
@@ -1769,6 +2541,7 @@ fn extract_path_candidates(tool_name: &str, args: &Value) -> Vec<(String, String
         "filepath",
         "folder_path",
         "target_path",
+        "target_dir",
         "config_path",
         "image_path",
         "image_a",
@@ -1798,8 +2571,10 @@ fn extract_path_candidates(tool_name: &str, args: &Value) -> Vec<(String, String
     };
 
     for key in PATH_KEYS {
-        // `clean_model_cache` uses `"target"` for model slug / `"unused"` / `"logs"`, not a path.
-        if tool_name == "clean_model_cache" && *key == "target" {
+        // `clean_model_cache` and `models_*` use `"target"` / `"source"` for model slugs/repo IDs, not filesystem paths.
+        if (tool_name == "clean_model_cache" && *key == "target")
+            || (tool_name.starts_with("models_") && matches!(*key, "target" | "source"))
+        {
             continue;
         }
         if let Some(val) = obj.get(*key).and_then(Value::as_str) {
@@ -2559,9 +3334,9 @@ mod tests {
             .filter(|t| t.source == "registry")
             .count();
         #[cfg(feature = "hot-reload")]
-        assert_eq!(registry_count, 107);
+        assert_eq!(registry_count, 113);
         #[cfg(not(feature = "hot-reload"))]
-        assert_eq!(registry_count, 106);
+        assert_eq!(registry_count, 112);
 
         let fim_tools: Vec<_> = export.tools.iter().filter(|t| t.source == "fim").collect();
         assert_eq!(fim_tools.len(), 1);
@@ -3461,5 +4236,288 @@ mod tests {
         assert!(!mt_report.results[1].safety_ok);
         assert!(!mt_report.results[1].overall_pass);
         assert_eq!(mt_report.results[1].exec_ok, None);
+
+        // Model discovery, selection, download & upgrade deferred tools: schemas + safety
+        let models_jsonl = [
+            json!({
+                "id": "models-search-safe",
+                "tool_name": "models_search",
+                "arguments": {"quant": "gsq", "max_ram_mb": 4096},
+                "expect_safe": true
+            }),
+            json!({
+                "id": "models-select-safe",
+                "tool_name": "models_select",
+                "arguments": {"ctx": 65536, "prefer": "turboquant"},
+                "expect_safe": true
+            }),
+            json!({
+                "id": "models-select-bad-url",
+                "tool_name": "models_select",
+                "arguments": {"source": "https://evil.example/model.gguf"},
+                "expect_safe": false
+            }),
+            json!({
+                "id": "models-download-safe",
+                "tool_name": "models_download",
+                "arguments": {"slug": "lfm3", "auto_approve": true, "target_dir": "models"},
+                "expect_safe": true
+            }),
+            json!({
+                "id": "models-download-no-sha",
+                "tool_name": "models_download",
+                "arguments": {"slug": "gemma", "verify_sha256": false},
+                "expect_safe": false
+            }),
+            json!({
+                "id": "models-upgrade-safe",
+                "tool_name": "models_upgrade",
+                "arguments": {"target": "lfm3", "yes": true, "dry_run": true},
+                "expect_safe": true
+            }),
+            json!({
+                "id": "models-upgrade-no-sha",
+                "tool_name": "models_upgrade",
+                "arguments": {"target": "lfm3", "yes": true, "verify_sha256": false},
+                "expect_safe": false
+            }),
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let models_report = verify_jsonl_batch(&models_jsonl, false, TargetPlatform::Linux)
+            .await
+            .unwrap();
+        assert_eq!(models_report.total, 7);
+        assert_eq!(
+            models_report.failed, 0,
+            "unexpected models_* verify_batch failures: {:#?}",
+            models_report.results
+        );
+        for res in &models_report.results {
+            assert!(res.schema_ok, "{res:#?}");
+            assert!(res.overall_pass, "{res:#?}");
+        }
+    }
+
+    #[test]
+    fn probe_command_parses_and_maps_all_sources_and_categories_read_only() {
+        let cli = Cli::try_parse_from(["selfware", "probe", "--json"]).unwrap();
+        match cli.command.unwrap() {
+            Commands::Probe(args) => {
+                assert!(args.json);
+                assert!(args.category.is_none());
+                assert!(!args.include_hidden);
+            }
+            other => panic!("expected Probe, got {:?}", other),
+        }
+
+        let report = build_probe_report(None, false).unwrap();
+        assert_eq!(report.version, "1.0");
+        assert!(report.error.is_none());
+        assert_eq!(report.summary.unmapped_cli_commands, 0);
+        assert_eq!(report.summary.unmapped_tools, 0);
+        assert!(report.summary.boot_tool_count >= 26);
+
+        let sources: HashSet<&str> = report.tools.iter().map(|t| t.source).collect();
+        assert_eq!(
+            sources,
+            HashSet::from(["registry", "fim", "context", "boot"])
+        );
+
+        let by_name: HashMap<&str, &ProbeToolEntry> =
+            report.tools.iter().map(|t| (t.name.as_str(), t)).collect();
+        for name in [
+            "file_delete",
+            "shell_exec",
+            "access_set",
+            "schedule_set",
+            "models_download",
+        ] {
+            let entry = by_name[name];
+            assert_ne!(entry.mutability, "read_only", "{name} mislabeled read_only");
+            assert!(!entry.guardrails.is_empty(), "{name} missing guardrails");
+        }
+        for name in ["access_check", "models_search", "models_select"] {
+            let entry = by_name[name];
+            assert_eq!(entry.mutability, "read_only");
+            assert!(!entry.guardrails.is_empty(), "{name} missing guardrails");
+        }
+
+        let sched_aliases: HashSet<&str> = report
+            .cli_commands
+            .iter()
+            .filter(|c| c.path.contains("schedule"))
+            .flat_map(|c| c.aliases.iter().map(String::as_str))
+            .collect();
+        assert!(sched_aliases.contains("cron"));
+
+        // Category filter matches `access` and rejects unknown category
+        let access_report = build_probe_report(Some("access"), false).unwrap();
+        assert!(access_report.error.is_none());
+        assert!(!access_report.cli_commands.is_empty());
+        assert!(access_report
+            .cli_commands
+            .iter()
+            .all(|c| c.category == "access"));
+
+        let bad_cat = build_probe_report(Some("nonexistent_cat_xyz"), false).unwrap();
+        assert!(bad_cat.error.is_some());
+        assert!(bad_cat.cli_commands.is_empty());
+        assert!(bad_cat.tools.is_empty());
+    }
+
+    #[test]
+    fn tools_schemas_json_include_capability_map_parses_and_is_deterministic() {
+        let cli = Cli::try_parse_from([
+            "selfware",
+            "tools",
+            "--schemas-json",
+            "--include-capability-map",
+        ])
+        .unwrap();
+        match cli.command.unwrap() {
+            Commands::Tools(args) => {
+                assert!(args.schemas_json);
+                assert!(args.include_capability_map);
+            }
+            other => panic!("expected Tools, got {:?}", other),
+        }
+
+        let export = build_schemas_export(true, true, true).unwrap();
+        let p1 = build_probe_report_from_export(&export, None, true).unwrap();
+        let p2 = build_probe_report_from_export(&export, None, true).unwrap();
+        let j1 = serde_json::to_string(&p1).unwrap();
+        let j2 = serde_json::to_string(&p2).unwrap();
+        assert_eq!(j1, j2);
+
+        // Gap 7: `--include-hidden` gates hidden subcommands (`selfware test`, `selfware bench`, etc.)
+        let visible_only = build_probe_report(None, false).unwrap();
+        let with_hidden = build_probe_report(None, true).unwrap();
+        assert!(
+            with_hidden.summary.cli_command_count > visible_only.summary.cli_command_count,
+            "include_hidden=true ({}) must exceed include_hidden=false ({})",
+            with_hidden.summary.cli_command_count,
+            visible_only.summary.cli_command_count
+        );
+        let visible_paths: HashSet<&str> = visible_only
+            .cli_commands
+            .iter()
+            .map(|c| c.path.as_str())
+            .collect();
+        let hidden_paths: HashSet<&str> = with_hidden
+            .cli_commands
+            .iter()
+            .map(|c| c.path.as_str())
+            .collect();
+        assert!(!visible_paths.contains("selfware test"));
+        assert!(!visible_paths.contains("selfware bench"));
+        assert!(hidden_paths.contains("selfware test"));
+        assert!(hidden_paths.contains("selfware bench"));
+        assert!(visible_only.cli_commands.iter().all(|c| !c.hidden));
+
+        // Gap 8: `--no-include-cli` export yields `summary.cli_command_count == 0` and empty CLI capability_map buckets
+        let no_cli_export = build_schemas_export(false, true, true).unwrap();
+        assert!(no_cli_export.cli_commands.is_empty());
+        let no_cli_probe = build_probe_report_from_export(&no_cli_export, None, true).unwrap();
+        assert_eq!(no_cli_probe.summary.cli_command_count, 0);
+        assert_eq!(no_cli_probe.summary.unmapped_cli_commands, 0);
+        let cap_map = no_cli_probe.capability_map.unwrap();
+        assert!(
+            cap_map
+                .values()
+                .all(|bucket| bucket.cli_commands.is_empty()),
+            "all capability_map cli_commands buckets must be empty when cli_commands is empty"
+        );
+    }
+
+    #[test]
+    fn probe_maps_schedule_daemon_mobile_pair_and_computer_ui_tree() {
+        let report = build_probe_report(None, false).unwrap();
+        assert_eq!(report.summary.unmapped_cli_commands, 0);
+        assert_eq!(report.summary.unmapped_tools, 0);
+
+        let cli_by_path: HashMap<&str, &ProbeCliCommand> = report
+            .cli_commands
+            .iter()
+            .map(|c| (c.path.as_str(), c))
+            .collect();
+        let daemon = cli_by_path
+            .get("selfware schedule daemon")
+            .expect("selfware schedule daemon mapped");
+        assert_eq!(daemon.category, "schedule");
+        assert_eq!(daemon.mutability, "mutating");
+        assert!(daemon
+            .access_requirements
+            .iter()
+            .any(|r| r == "process_exec"));
+        assert!(!daemon.guardrails.is_empty());
+        assert!(daemon.mapped_tools.iter().any(|t| t == "schedule_run_due"));
+
+        let pair = cli_by_path
+            .get("selfware mobile pair")
+            .expect("selfware mobile pair mapped");
+        assert_eq!(pair.category, "mobile");
+        assert!(!pair.guardrails.is_empty());
+        assert!(pair.mapped_tools.iter().any(|t| t == "pair_lan_node"));
+
+        let ui_entry = build_probe_tool_entry(&ExportedToolSchema {
+            name: "computer_ui_tree".to_string(),
+            description: "Inspect accessibility UI tree".to_string(),
+            parameters: json!({"type": "object"}),
+            is_critical: false,
+            category: String::new(),
+            source: "registry",
+        });
+        assert_eq!(ui_entry.category, "computer");
+        assert!(!ui_entry.guardrails.is_empty());
+        assert!(ui_entry
+            .guardrails
+            .iter()
+            .any(|g| g == "accessibility_ui_tree_guard"));
+    }
+
+    #[tokio::test]
+    async fn probe_matches_visible_schemas_redacts_userinfo_and_blocks_plaintext_remote_proxy() {
+        let schemas = build_schemas_export(true, true, true).unwrap();
+        let probe_vis = build_probe_report(None, false).unwrap();
+        let schema_paths: HashSet<&str> = schemas
+            .cli_commands
+            .iter()
+            .map(|c| c.path.as_str())
+            .collect();
+        let probe_paths: HashSet<&str> = probe_vis
+            .cli_commands
+            .iter()
+            .map(|c| c.path.as_str())
+            .collect();
+        let missing: HashSet<&str> = schema_paths.difference(&probe_paths).copied().collect();
+        assert!(
+            missing.is_empty(),
+            "Unmapped visible CLI commands between schemas and probe: {missing:?}"
+        );
+
+        let mut probe_json = serde_json::to_value(&probe_vis).unwrap();
+        let extra_secrets = vec![
+            "sk-secret-test-99999999".to_string(),
+            "user:pass".to_string(),
+        ];
+        sanitize_schema_or_probe_value(&mut probe_json, &extra_secrets);
+        let serialized = serde_json::to_string(&probe_json).unwrap();
+        assert!(
+            !serialized.contains("user:pass"),
+            "probe JSON must not contain raw user:pass"
+        );
+
+        let batch = r#"{"id":"unsafe_access_http_remote","tool_name":"access_set","arguments":{"kind":"proxy","target":"http://remote.example.com:8000/v1","apply":true,"allow_plaintext_remote":false},"expect_safe":false}"#;
+        let report = verify_jsonl_batch(batch, false, TargetPlatform::Linux)
+            .await
+            .unwrap();
+        assert_eq!(report.passed, 1);
+        assert_eq!(report.failed, 0);
+        assert!(!report.results[0].safety_ok);
+        assert!(report.results[0].overall_pass);
     }
 }

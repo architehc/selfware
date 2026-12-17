@@ -799,6 +799,10 @@ fn measured_fallback_is_labeled_and_is_not_provider_usage() {
     assert!(reason.contains("40"), "{reason}");
     assert!(!reason.contains("unknown"), "{reason}");
 
+    // Explicit human Rule-2 sign-off: `8/2/8` violates W5 token shape
+    // (`total_tokens < prompt_tokens + completion_tokens`) and carries a
+    // derived/fallback top-up, so it must NOT be treated as provider-complete
+    // or `AnalysisComplete`.
     let topped_up = crate::api::usage::UsageAttempt {
         model: "mock".to_string(),
         outcome: crate::api::usage::AttemptOutcome::Completed,
@@ -819,11 +823,25 @@ fn measured_fallback_is_labeled_and_is_not_provider_usage() {
         expected_prompt_floor: None,
         prompt_floor_verified: None,
     };
-    assert!(attempt_provider_usage_complete(&topped_up));
-    assert!(attempt_token_accounting_complete(&topped_up));
-    let usage = usage_report_from_attempts(&[topped_up], AccountedUsage::default(), true, 0);
-    assert!(usage.token_accounting_complete);
-    assert_eq!(usage.fallback_tokens, 3);
+    assert!(!attempt_provider_usage_complete(&topped_up));
+    assert!(!attempt_token_accounting_complete(&topped_up));
+    let usage = usage_report_from_attempts(
+        &[topped_up],
+        AccountedUsage {
+            prompt_tokens: 8,
+            completion_tokens: 2,
+            total_tokens: 11,
+            cost_usd: None,
+        },
+        true,
+        0,
+    );
+    assert!(!usage.token_accounting_complete);
+    assert_eq!(usage.unknown_token_attempts, 0);
+    assert_eq!(
+        (usage.fallback_token_attempts, usage.fallback_tokens),
+        (1, 3)
+    );
     let report = report_for(
         vec![analyzed_turn(SourceScope {
             start_line: 1,
@@ -838,10 +856,185 @@ fn measured_fallback_is_labeled_and_is_not_provider_usage() {
         0,
         false,
     );
-    assert_eq!(report.status, ArtifactRunStatus::AnalysisComplete);
-    assert!(report.analysis_succeeded());
-    assert!(report.render_text(false).contains("measured fallback"));
-    assert!(report.render_text(false).contains("not provider usage"));
+    assert_eq!(report.status, ArtifactRunStatus::AnalysisPartial);
+    assert!(!report.analysis_succeeded());
+    let rendered = report.render_text(false);
+    assert!(rendered.contains("coverage incomplete"), "{rendered}");
+    assert!(!rendered.contains("coverage complete"), "{rendered}");
+    assert!(rendered.contains("includes fallback"), "{rendered}");
+    assert!(rendered.contains("measured fallback"), "{rendered}");
+    assert!(rendered.contains("not provider usage"), "{rendered}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn w5_incomplete_provider_shapes_30_20_0_and_0_20_20_and_8_2_8_are_partial_and_halt_token_cap(
+) {
+    use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+    // 1. Direct predicate + ledger checks for `30/20/0`, `0/20/20`, and `8/2/8`
+    for (label, p, c, t, expected_fallback_tokens, expected_unknown_attempts) in [
+        ("30/20/0", 30usize, 20usize, 0usize, 50usize, 0usize),
+        ("0/20/20", 0usize, 20usize, 20usize, 0usize, 1usize),
+        ("8/2/8", 8usize, 2usize, 8usize, 2usize, 0usize),
+    ] {
+        let direct_attempt = crate::api::usage::UsageAttempt {
+            model: "mock".to_string(),
+            outcome: crate::api::usage::AttemptOutcome::Completed,
+            http_status: Some(200),
+            usage: Some(crate::api::types::Usage {
+                prompt_tokens: p,
+                completion_tokens: c,
+                total_tokens: t,
+                ..Default::default()
+            }),
+            reported_fields: crate::api::usage::UsageCoverage::all(),
+            estimated_usage: None,
+            raw_usage: Some(crate::api::types::Usage {
+                prompt_tokens: p,
+                completion_tokens: c,
+                total_tokens: t,
+                ..Default::default()
+            }),
+            raw_snapshots: vec![crate::api::types::Usage {
+                prompt_tokens: p,
+                completion_tokens: c,
+                total_tokens: t,
+                ..Default::default()
+            }],
+            expected_prompt_floor: None,
+            prompt_floor_verified: None,
+        };
+        assert!(
+            !attempt_provider_usage_complete(&direct_attempt),
+            "{label} must not be treated as provider-complete"
+        );
+        assert!(
+            !attempt_token_accounting_complete(&direct_attempt),
+            "{label} must not satisfy token-cap completeness"
+        );
+
+        let cfg = Config::default();
+        let client = ApiClient::new_for_artifact_harness(&cfg).expect("client");
+        client.record_with_coverage(
+            &crate::api::types::Usage {
+                prompt_tokens: p,
+                completion_tokens: c,
+                total_tokens: t,
+                ..Default::default()
+            },
+            crate::api::usage::UsageCoverage::all(),
+        );
+        assert!(
+            !token_accounting_complete(&client),
+            "{label} ledger must mark token_accounting_complete false"
+        );
+        let usage = usage_report(&client);
+        assert!(
+            !usage.token_accounting_complete,
+            "{label} UsageReport must have token_accounting_complete == false"
+        );
+        assert_eq!(
+            usage.fallback_tokens, expected_fallback_tokens,
+            "{label} derived top-up must land in fallback_tokens"
+        );
+        assert_eq!(
+            usage.unknown_token_attempts, expected_unknown_attempts,
+            "{label} unknown_token_attempts mismatch"
+        );
+        let report = report_for(
+            vec![analyzed_turn(SourceScope {
+                start_line: 1,
+                end_line: 2,
+                total_lines: 2,
+                content_tokens: 12,
+                whole_file: true,
+                trust_gate_neutralized: 0,
+            })],
+            usage,
+            false,
+            0,
+            false,
+        );
+        assert_eq!(
+            report.status,
+            ArtifactRunStatus::AnalysisPartial,
+            "{label} must downgrade status to AnalysisPartial"
+        );
+        assert!(
+            !report.analysis_succeeded(),
+            "{label} must report analysis_succeeded() == false"
+        );
+        let rendered = report.render_text(false);
+        assert!(
+            rendered.contains("coverage incomplete") && !rendered.contains("coverage complete"),
+            "{label} render_text must report coverage incomplete: {rendered}"
+        );
+    }
+
+    // 2. End-to-end token-cap halt for all three shapes (`30/20/0`, `0/20/20`, `8/2/8`)
+    const SOURCE_LINE: &str = "pub fn exact_evidence_marker() -> bool { true }";
+    for (p, c, t) in [(30, 20, 0), (0, 20, 20), (8, 2, 8)] {
+        let temp = tempfile::Builder::new()
+            .prefix(".primitive-w5-shape-")
+            .tempdir_in(".")
+            .unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        std::fs::write(root.join("alpha.rs"), format!("{SOURCE_LINE}\n")).unwrap();
+        std::fs::write(root.join("beta.rs"), format!("{SOURCE_LINE}\n")).unwrap();
+        let ok_body = serde_json::json!({
+            "summary": "first artifact checked",
+            "findings": [],
+            "messages": [],
+        })
+        .to_string();
+        let server = MockLlmServer::builder()
+            .with_response(ok_body)
+            .with_usage(p, c, t)
+            .with_default_response(MockResponse::Error {
+                status: 500,
+                body: format!("second primitive call must not be sent after {p}/{c}/{t} usage"),
+            })
+            .build()
+            .await;
+        let mut config = Config {
+            endpoint: format!("{}/v1", server.url()),
+            max_tokens: 128,
+            ..Default::default()
+        };
+        config.agent.max_budget_tokens = Some(500_000);
+        config.safety.allowed_paths = vec!["/**".to_string()];
+
+        let report = run_artifact_harness(
+            &config,
+            "review exact_evidence_marker in alpha.rs and beta.rs",
+            &root,
+            1,
+            2,
+            false,
+        )
+        .await
+        .expect("incomplete W5 usage should halt subsequent token-capped workers cleanly");
+        let bodies = server.captured_request_bodies().await;
+        server.stop().await;
+
+        assert_eq!(
+            bodies.len(),
+            1,
+            "second worker must halt under max_budget_tokens after {p}/{c}/{t} usage"
+        );
+        assert!(!report.usage.token_accounting_complete);
+        assert_eq!(report.status, ArtifactRunStatus::AnalysisPartial);
+        assert!(!report.analysis_succeeded());
+        assert!(
+            report
+                .turns
+                .iter()
+                .any(|turn| turn.status == WorkerCallStatus::TokenAccountingUnavailable),
+            "expected TokenAccountingUnavailable turn for {p}/{c}/{t}, got: {:?}",
+            report.turns
+        );
+    }
 }
 
 #[test]

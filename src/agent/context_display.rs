@@ -141,13 +141,26 @@ impl Agent {
         self.compressor.compression_threshold()
     }
 
+    /// Status-bar monetary label: either the provider-reported session cost
+    /// (`status_bar_cost`) or, when no direct cost was billed, a measured
+    /// OpenRouter savings badge requiring BOTH an identified model price tier
+    /// AND positive provider-reported `cached_tokens > 0`.
+    pub(crate) fn status_bar_cost_or_savings(&self) -> Option<String> {
+        self.session_usage().status_bar_cost().or_else(|| {
+            self.session_openrouter_savings()
+                .filter(|s| s.cached_input_tokens > 0 && s.total_saved_usd > 0.0)
+                .map(|s| s.status_bar_badge())
+        })
+    }
+
     /// Print the status line before the prompt:
     ///
     /// ` [normal] ? for shortcuts      ██░░░░░░░░ 21.7k of 164k context (13%) · compaction at 106k [model]`
     ///
     /// A dollar amount appears only when the provider reported a cost (the
-    /// same session fold as `/cost`); it used to come from a hard-coded
-    /// price table and showed `$0.07` for an endpoint that bills nothing.
+    /// same session fold as `/cost`), or when BOTH an identified OpenRouter
+    /// reference model price tier AND positive provider-reported `cached_tokens`
+    /// were measured on completed wire receipts.
     pub(super) fn print_status_bar(&self) {
         use colored::*;
 
@@ -169,10 +182,7 @@ impl Agent {
             bar.bright_green()
         };
 
-        let cost = self.session_usage().status_bar_cost().or_else(|| {
-            self.session_openrouter_savings()
-                .map(|s| s.status_bar_badge())
-        });
+        let cost = self.status_bar_cost_or_savings();
         let label = self.context_usage_text();
         let middle = match &cost {
             Some(c) => format!("{label} {c}"),

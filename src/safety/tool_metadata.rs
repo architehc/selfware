@@ -439,10 +439,15 @@ pub fn classify_tool_metadata(tool_name: &str) -> Option<ToolMetadata> {
         }
         "knowledge_auto_extract" => ToolMetadata::read_only(),
 
-        // Computer control (high risk)
-        "computer_mouse" | "computer_keyboard" | "computer_screen" | "computer_window" => {
-            ToolMetadata::custom(false, false, RiskLevel::High, false, false)
+        // Computer control (high risk): mouse, keyboard, and window operations mutate
+        // live desktop state and are destructive (gated in YOLO unless
+        // allow_destructive_shell is enabled); computer_screen is observation-only.
+        "computer_mouse" | "computer_keyboard" | "computer_window" => {
+            ToolMetadata::custom(false, true, RiskLevel::High, false, false)
         }
+        "computer_screen" => ToolMetadata::custom(false, false, RiskLevel::High, false, false),
+        // Local UI accessibility tree inspection (read-only, password-redacted, no network/files)
+        "computer_ui_tree" => ToolMetadata::read_only(),
 
         // Screen capture — reads the screen but SENDS the image to a remote
         // model endpoint (network egress of potentially private content):
@@ -528,6 +533,14 @@ pub fn classify_tool_metadata(tool_name: &str) -> Option<ToolMetadata> {
         "access_check" => ToolMetadata::read_only(),
         "access_set" => ToolMetadata::custom(false, false, RiskLevel::High, false, false),
 
+        // Model discovery, selection, verified download, atomic upgrade & behavior audit tools.
+        "models_search" | "models_test" => {
+            ToolMetadata::custom(true, false, RiskLevel::Low, true, false)
+        }
+        "models_select" => ToolMetadata::read_only(),
+        "models_download" => ToolMetadata::custom(false, false, RiskLevel::High, true, false),
+        "models_upgrade" => ToolMetadata::custom(false, true, RiskLevel::High, true, false),
+
         // Cronjob & scheduled-function tools.
         "schedule_list" | "schedule_check" => ToolMetadata::read_only(),
         "schedule_set" => ToolMetadata::custom(false, false, RiskLevel::High, false, false),
@@ -540,12 +553,33 @@ pub fn classify_tool_metadata(tool_name: &str) -> Option<ToolMetadata> {
     Some(meta)
 }
 
+/// Safety metadata for an MCP tool (`mcp_*`).
+///
+/// External/default MCP tools are classified as `RiskLevel::High` with
+/// `network_access: true` and `read_only: false` so the taint airlock and
+/// confirmation gates treat untrusted MCP endpoints as network-capable
+/// external sources/sinks unless `trusted_local_readonly` is explicitly set.
+pub fn classify_mcp_tool_metadata(trusted_local_readonly: bool) -> ToolMetadata {
+    if trusted_local_readonly {
+        ToolMetadata::read_only()
+    } else {
+        ToolMetadata::custom(false, false, RiskLevel::High, true, false)
+    }
+}
+
 /// Safety metadata for a tool, falling back to a conservative default for any
-/// name not explicitly classified. Prefer `classify_tool_metadata` when you
-/// need to know whether the tool was explicitly listed.
+/// name not explicitly classified (`RiskLevel::High` + `network_access: true`
+/// for dynamic `mcp_*` tools, `RiskLevel::Medium` otherwise). Prefer
+/// `classify_tool_metadata` when you need to know whether the tool was
+/// explicitly listed.
 pub fn default_tool_metadata(tool_name: &str) -> ToolMetadata {
-    classify_tool_metadata(tool_name)
-        .unwrap_or_else(|| ToolMetadata::custom(false, false, RiskLevel::Medium, false, false))
+    classify_tool_metadata(tool_name).unwrap_or_else(|| {
+        if tool_name.trim().starts_with("mcp_") {
+            classify_mcp_tool_metadata(false)
+        } else {
+            ToolMetadata::custom(false, false, RiskLevel::Medium, false, false)
+        }
+    })
 }
 
 /// Normal-mode confirmation decision driven by tool metadata.
@@ -574,13 +608,30 @@ pub fn normal_mode_needs_confirmation(
     require_confirmation: &[String],
     grants: &crate::safety::permissions::PermissionStore,
 ) -> bool {
+    normal_mode_needs_confirmation_with_metadata(
+        tool_name,
+        classify_tool_metadata(tool_name),
+        require_confirmation,
+        grants,
+    )
+}
+
+/// Like [`normal_mode_needs_confirmation`], consulting an explicit or registry-resolved
+/// [`ToolMetadata`] override (e.g. a registered `McpTool` with `trusted_local_readonly = true`)
+/// before falling back to [`classify_tool_metadata`].
+pub fn normal_mode_needs_confirmation_with_metadata(
+    tool_name: &str,
+    resolved_metadata: Option<ToolMetadata>,
+    require_confirmation: &[String],
+    grants: &crate::safety::permissions::PermissionStore,
+) -> bool {
     if grants.is_authorized(tool_name, None) {
         return false;
     }
     if require_confirmation.iter().any(|t| t == tool_name) {
         return true;
     }
-    match classify_tool_metadata(tool_name) {
+    match resolved_metadata.or_else(|| classify_tool_metadata(tool_name)) {
         Some(meta) => !(meta.read_only && meta.risk_level == RiskLevel::Low),
         None => true,
     }
@@ -679,6 +730,25 @@ pub fn normal_mode_call_needs_confirmation(
     require_confirmation: &[String],
     grants: &crate::safety::permissions::PermissionStore,
 ) -> bool {
+    normal_mode_call_needs_confirmation_with_metadata(
+        tool_name,
+        args,
+        classify_tool_metadata(tool_name),
+        require_confirmation,
+        grants,
+    )
+}
+
+/// Like [`normal_mode_call_needs_confirmation`], honoring registered
+/// [`crate::tools::Tool::metadata`] (e.g. `trusted_local_readonly = true` MCP
+/// tools) when supplied by the dispatcher.
+pub fn normal_mode_call_needs_confirmation_with_metadata(
+    tool_name: &str,
+    args: &Value,
+    resolved_metadata: Option<ToolMetadata>,
+    require_confirmation: &[String],
+    grants: &crate::safety::permissions::PermissionStore,
+) -> bool {
     if grants.is_authorized(tool_name, None) {
         return false;
     }
@@ -693,7 +763,12 @@ pub fn normal_mode_call_needs_confirmation(
     {
         return false;
     }
-    normal_mode_needs_confirmation(tool_name, require_confirmation, grants)
+    normal_mode_needs_confirmation_with_metadata(
+        tool_name,
+        resolved_metadata,
+        require_confirmation,
+        grants,
+    )
 }
 
 /// [`normal_mode_call_needs_confirmation`] without the plain-verification
@@ -703,6 +778,23 @@ pub fn normal_mode_call_needs_confirmation(
 pub fn normal_mode_call_needs_confirmation_without_verification(
     tool_name: &str,
     args: &Value,
+    require_confirmation: &[String],
+    grants: &crate::safety::permissions::PermissionStore,
+) -> bool {
+    normal_mode_call_needs_confirmation_without_verification_with_metadata(
+        tool_name,
+        args,
+        classify_tool_metadata(tool_name),
+        require_confirmation,
+        grants,
+    )
+}
+
+/// Metadata-aware counterpart of [`normal_mode_call_needs_confirmation_without_verification`].
+pub fn normal_mode_call_needs_confirmation_without_verification_with_metadata(
+    tool_name: &str,
+    args: &Value,
+    resolved_metadata: Option<ToolMetadata>,
     require_confirmation: &[String],
     grants: &crate::safety::permissions::PermissionStore,
 ) -> bool {
@@ -717,7 +809,13 @@ pub fn normal_mode_call_needs_confirmation_without_verification(
     if verification_call_auto_allowed(tool_name, args) {
         return true;
     }
-    normal_mode_call_needs_confirmation(tool_name, args, require_confirmation, grants)
+    normal_mode_call_needs_confirmation_with_metadata(
+        tool_name,
+        args,
+        resolved_metadata,
+        require_confirmation,
+        grants,
+    )
 }
 
 #[cfg(test)]
@@ -759,5 +857,45 @@ mod hot_reload_and_protected_path_regression_tests {
         assert!(crate::evolve::is_protected_path(Path::new(
             "src/safety/checker/mod.rs"
         )));
+    }
+
+    #[test]
+    fn test_mcp_default_high_risk_network_and_computer_ui_tree_readonly() {
+        let ui_meta =
+            classify_tool_metadata("computer_ui_tree").expect("computer_ui_tree classified");
+        assert_eq!(ui_meta, ToolMetadata::read_only());
+
+        // Dynamic `mcp_*` tools remain None in `classify_tool_metadata` (preserving
+        // `RiskTag::Unclassified` in `confirm_view::classify_risk`) while
+        // `default_tool_metadata` enforces `RiskLevel::High` + `network_access: true`.
+        assert!(classify_tool_metadata("mcp_github_create_issue").is_none());
+        let mcp_meta = default_tool_metadata("mcp_github_create_issue");
+        assert!(!mcp_meta.read_only);
+        assert_eq!(mcp_meta.risk_level, RiskLevel::High);
+        assert!(mcp_meta.network_access);
+
+        let grants = crate::safety::permissions::PermissionStore::new();
+        assert!(normal_mode_call_needs_confirmation_with_metadata(
+            "mcp_github_create_issue",
+            &serde_json::json!({}),
+            Some(classify_mcp_tool_metadata(false)),
+            &[],
+            &grants,
+        ));
+        assert!(!normal_mode_call_needs_confirmation_with_metadata(
+            "mcp_local_sqlite_query",
+            &serde_json::json!({}),
+            Some(classify_mcp_tool_metadata(true)),
+            &[],
+            &grants,
+        ));
+        // Explicit `safety.require_confirmation` still wins over `trusted_local_readonly`.
+        assert!(normal_mode_call_needs_confirmation_with_metadata(
+            "mcp_local_sqlite_query",
+            &serde_json::json!({}),
+            Some(classify_mcp_tool_metadata(true)),
+            &["mcp_local_sqlite_query".to_string()],
+            &grants,
+        ));
     }
 }

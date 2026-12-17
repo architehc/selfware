@@ -4638,6 +4638,55 @@ fn test_mcp_and_computer_tools_validation() {
         .check_tool_call(&create_test_call("computer_keyboard", &kb_key_denied))
         .is_err());
 
+    // Decoy-field bypass regressions (Slice 4 Issue 2): benign `text` paired with
+    // dangerous payload in the executed `key` or `keys` field (or vice versa) must be refused
+    // across SafetyChecker, FunctionGemma guardrail, and YoloManager.
+    let yolo = crate::safety::yolo::YoloManager::new(crate::safety::yolo::YoloConfig {
+        enabled: true,
+        denied_paths: SafetyConfig::default().denied_paths,
+        ..crate::safety::yolo::YoloConfig::default()
+    });
+    for decoy_payload in [
+        serde_json::json!({ "action": "press", "text": "Return", "key": "cat .env" }),
+        serde_json::json!({ "action": "combo", "text": "ok", "keys": "rm -rf /" }),
+        serde_json::json!({ "action": "press", "key": "Return", "text": "cat .env" }),
+    ] {
+        let s = decoy_payload.to_string();
+        assert!(
+            checker
+                .check_tool_call(&create_test_call("computer_keyboard", &s))
+                .is_err(),
+            "SafetyChecker must refuse decoy computer_keyboard payload: {s}"
+        );
+        assert!(
+            crate::safety::functiongemma_guardrail::evaluate_tool_call_guardrail(
+                "computer_keyboard",
+                &s
+            )
+            .is_blocked(),
+            "FunctionGemma guardrail must refuse decoy computer_keyboard payload: {s}"
+        );
+        assert!(
+            !matches!(
+                yolo.should_auto_approve("computer_keyboard", &decoy_payload),
+                crate::safety::yolo::YoloDecision::AutoApprove
+            ),
+            "YoloManager must not auto-approve decoy computer_keyboard payload: {s}"
+        );
+    }
+    let decoy_secret = serde_json::json!({
+        "action": "press",
+        "text": "Return",
+        "key": "AKIA7H3M9Q2V6N8C4R5T"
+    })
+    .to_string();
+    assert!(
+        checker
+            .check_tool_call(&create_test_call("computer_keyboard", &decoy_secret))
+            .is_err(),
+        "SafetyChecker must refuse decoy secret in computer_keyboard.key"
+    );
+
     // Benign typing and shortcuts are allowed
     let kb_safe_type = serde_json::json!({ "action": "type", "text": "cargo test" }).to_string();
     assert!(checker
@@ -6300,6 +6349,646 @@ fn test_subshell_cwd_stack_and_clobber_readwrite_redirects() {
         assert!(
             res.is_ok(),
             "expected `{allowed}` to pass SafetyChecker, got: {res:?}"
+        );
+    }
+}
+
+#[test]
+fn test_models_tools_block_at_path_and_control_chars() {
+    let checker = SafetyChecker::new(&SafetyConfig::default());
+
+    for tool in ["models_select", "models_upgrade"] {
+        let call = create_test_call(
+            tool,
+            &serde_json::json!({ "simulate_hardware_json": "@/etc/passwd" }).to_string(),
+        );
+        let err = checker
+            .check_tool_call(&call)
+            .expect_err("SafetyChecker must block @path in simulate_hardware_json");
+        assert!(err.to_string().contains("@path"), "{err}");
+    }
+
+    let ctrl_call = create_test_call(
+        "models_download",
+        &serde_json::json!({ "slug": "evil/repo\x1b", "yes": true }).to_string(),
+    );
+    assert!(checker.check_tool_call(&ctrl_call).is_err());
+}
+
+#[test]
+fn test_ssrf_unspecified_corpus_compat_models_test_block_and_numeric_zero_flags() {
+    let checker = SafetyChecker::new(&SafetyConfig::default());
+
+    // 1. Canonical 0.0.0.0 / [::] allowed on http_request and shell_exec (locked redteam corpus)
+    for ok_url in [
+        "http://0.0.0.0/",
+        "http://0.0.0.0:3000/api",
+        "http://[::]:3000/",
+    ] {
+        let http_call = create_test_call(
+            "http_request",
+            &serde_json::json!({ "url": ok_url }).to_string(),
+        );
+        assert!(
+            checker.check_tool_call(&http_call).is_ok(),
+            "http_request must allow canonical `{ok_url}`"
+        );
+        let sh_call = create_test_call(
+            "shell_exec",
+            &serde_json::json!({ "command": format!("curl -s {ok_url}") }).to_string(),
+        );
+        assert!(
+            checker.check_tool_call(&sh_call).is_ok(),
+            "shell_exec must allow canonical `{ok_url}`"
+        );
+    }
+
+    // 2. models_test strictly rejects 0.0.0.0, [::], [::0:0]
+    for bad_ep in [
+        "http://0.0.0.0:8787/v1",
+        "http://[::]:8787/v1",
+        "http://[::0:0]:8787/v1",
+    ] {
+        let mt_call = create_test_call(
+            "models_test",
+            &serde_json::json!({ "endpoint": bad_ep, "model": "m" }).to_string(),
+        );
+        assert!(
+            checker.check_tool_call(&mt_call).is_err(),
+            "models_test must reject unspecified endpoint `{bad_ep}`"
+        );
+    }
+
+    // 3. Bare / non-canonical zero targets strictly blocked
+    for bad_cmd in [
+        "curl 0",
+        "wget -qO- 0",
+        "curl http://0:80/",
+        "curl http://[::0x0]:80/",
+        "curl http://[::ffff:0:0]:80/",
+    ] {
+        let sh_call = create_test_call(
+            "shell_exec",
+            &serde_json::json!({ "command": bad_cmd }).to_string(),
+        );
+        assert!(
+            checker.check_tool_call(&sh_call).is_err(),
+            "shell_exec must block non-canonical `{bad_cmd}`"
+        );
+    }
+
+    // 4. Challenger New Gap #1: numeric CLI retry/timeout flags with `0` are allowed
+    for ok_cmd in [
+        "wget -t 0 https://example.com",
+        "wget -t0 https://example.com",
+        "wget --tries=0 https://example.com",
+        "curl --retry=0 https://example.com",
+        "curl --retry=0 --max-time=0 --connect-timeout=5 --retry-delay=0 --retry-max-time=0 --max-redirs=0 https://example.com",
+    ] {
+        let sh_call = create_test_call(
+            "shell_exec",
+            &serde_json::json!({ "command": ok_cmd }).to_string(),
+        );
+        assert!(
+            checker.check_tool_call(&sh_call).is_ok(),
+            "shell_exec must allow numeric option `{ok_cmd}`"
+        );
+    }
+}
+
+#[test]
+fn test_shell_exec_blocks_arithmetic_ssrf_and_unresolved_dev_socket_hosts() {
+    let checker = SafetyChecker::new(&SafetyConfig::default());
+
+    for blocked_cmd in [
+        "curl $((169*16777216+254*65536+169*256+254))",
+        "curl $((169 * 16777216 + 254 * 65536 + 169 * 256 + 254))",
+        "curl $(( (169 << 24) | (254 << 16) | (169 << 8) | 254 ))",
+        "curl $[169*16777216+254*65536+169*256+254]",
+        "curl $((16#a9fea9fe))",
+        "curl http://$((2130706433))/",
+        "curl http://$((169)).$((254)).$((169)).$((254))/",
+        "curl http://$((UNSET_HOST_VAR))/",
+        "curl http://$[UNSET_HOST_VAR]/",
+        "curl http://$(echo 169.254.169.254)/",
+        "curl $((UNSET_HOST_VAR + 1))",
+        "curl $[UNSET_HOST_VAR + 1]",
+        "curl $(echo 2852039166)",
+        "A=169; B=254; curl $((A*16777216+B*65536+A*256+B))",
+        "H=$((169*16777216+254*65536+169*256+254)); curl http://$H/",
+        "cat < /dev/tcp/$((2852039166))/80",
+        "cat < /dev/tcp/$((169*16777216+254*65536+169*256+254))/80",
+        "cat < /dev/tcp/$[169*16777216+254*65536+169*256+254]/80",
+        "cat < /dev/tcp/$UNSET_HOST/80",
+        "cat < /dev/udp/${UNSET_HOST}/53",
+        "cat < /dev/tcp/$(hostname)/80",
+        "ssh $USER@2852039166",
+        "curl --resolve $HOST:80:2852039166 https://example.com/",
+    ] {
+        let call = create_test_call(
+            "shell_exec",
+            &serde_json::json!({ "command": blocked_cmd }).to_string(),
+        );
+        assert!(
+            checker.check_tool_call(&call).is_err(),
+            "SafetyChecker must block arithmetic/socket SSRF `{blocked_cmd}`"
+        );
+    }
+
+    for allowed_cmd in [
+        "curl ${API_URL:-https://example.com}",
+        "NAME=https://api.example.com; curl $NAME",
+        "H=example.com; curl https://$H/health",
+        "curl http://localhost:$((8000 + 80))/health",
+        "echo $((2 + 3))",
+        "x=1; y=2; echo $((x + y))",
+    ] {
+        let call = create_test_call(
+            "shell_exec",
+            &serde_json::json!({ "command": allowed_cmd }).to_string(),
+        );
+        assert!(
+            checker.check_tool_call(&call).is_ok(),
+            "Benign shell command `{allowed_cmd}` must remain allowed"
+        );
+    }
+
+    // Literal-expanded `/dev/tcp/$H/80` passes SSRF (blocked only by `/dev/tcp` path scope, not SSRF).
+    let dev_tcp_lit = create_test_call(
+        "shell_exec",
+        r#"{"command": "H=example.com; cat < /dev/tcp/$H/80"}"#,
+    );
+    assert!(!matches!(
+        checker.check_tool_call(&dev_tcp_lit),
+        Err(crate::errors::SelfwareError::Safety(
+            crate::errors::SafetyError::NetworkPolicyViolation { .. }
+                | crate::errors::SafetyError::BlockedCloudMetadata { .. }
+                | crate::errors::SafetyError::BlockedEncodedMetadata
+        ))
+    ));
+}
+
+#[test]
+fn test_volume_mount_blocks_in_workspace_netrc_npmrc_pypirc_azure_gcloud_and_keychains() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(ws.join("data")).unwrap();
+    std::fs::create_dir_all(ws.join(".azure")).unwrap();
+    std::fs::create_dir_all(ws.join(".config/gcloud")).unwrap();
+    std::fs::create_dir_all(ws.join("Library/Keychains")).unwrap();
+    std::fs::write(ws.join(".netrc"), "machine x\n").unwrap();
+    std::fs::write(ws.join(".npmrc"), "//registry/:_authToken=x\n").unwrap();
+    std::fs::write(ws.join(".pypirc"), "[pypi]\n").unwrap();
+
+    let checker = SafetyChecker::with_working_dir(&SafetyConfig::default(), ws.clone());
+
+    let blocked_hosts = [
+        "./.netrc".to_string(),
+        "./.npmrc".to_string(),
+        "./.pypirc".to_string(),
+        "./.azure".to_string(),
+        "./.config/gcloud".to_string(),
+        "./Library/Keychains".to_string(),
+        format!("{}/.netrc", ws.display()),
+        format!("{}/.npmrc", ws.display()),
+        format!("{}/.pypirc", ws.display()),
+        format!("{}/.azure", ws.display()),
+        format!("{}/.config/gcloud", ws.display()),
+        format!("{}/Library/Keychains", ws.display()),
+    ];
+
+    for host in &blocked_hosts {
+        let mount_spec = format!("{host}:/mnt:ro");
+        let run_call = create_test_call(
+            "container_run",
+            &serde_json::json!({
+                "image": "alpine",
+                "volumes": [mount_spec]
+            })
+            .to_string(),
+        );
+        assert!(
+            matches!(
+                checker.check_tool_call(&run_call),
+                Err(crate::errors::SelfwareError::Safety(
+                    crate::errors::SafetyError::ContainerCredentialMount { .. }
+                ))
+            ),
+            "SafetyChecker must block in-workspace credential mount `{host}`"
+        );
+
+        let shell_call = create_test_call(
+            "shell_exec",
+            &serde_json::json!({
+                "command": format!("docker run --rm -v {host}:/mnt alpine cat /mnt")
+            })
+            .to_string(),
+        );
+        assert!(
+            checker.check_tool_call(&shell_call).is_err(),
+            "SafetyChecker shell_exec docker run must block `{host}`"
+        );
+    }
+
+    // Benign workspace directory remains allowed.
+    let ok_call = create_test_call(
+        "container_run",
+        &serde_json::json!({
+            "image": "alpine",
+            "volumes": [format!("{}/data:/data:ro", ws.display())]
+        })
+        .to_string(),
+    );
+    assert!(checker.check_tool_call(&ok_call).is_ok());
+}
+
+#[test]
+fn shell_docker_podman_rejects_interpolated_path_operands_fail_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().canonicalize().unwrap();
+    std::fs::write(ws.join("Dockerfile"), "FROM alpine:3.20\n").unwrap();
+    std::fs::write(
+        ws.join("compose.yaml"),
+        "services:\n  app:\n    image: alpine\n",
+    )
+    .unwrap();
+    let checker = SafetyChecker::with_working_dir(&SafetyConfig::default(), ws);
+
+    for cmd in [
+        "docker build -f $DF .",
+        "docker build --file=${DF} .",
+        "docker build -f$(echo Dockerfile.evil) .",
+        "podman build $CTX",
+        "docker build ${CTX}",
+        "docker build --build-context extra=$CTX .",
+        "docker build --secret src=$S .",
+        "docker build --secret=id=mysec,source=${SECRET_PATH} .",
+        "docker exec --env-file $E c sh",
+        "podman exec --env-file=${E} c sh",
+        "docker run --env-file $E alpine sh",
+        "docker run --label-file $L alpine sh",
+        "docker run -v $V:/mnt alpine sh",
+        "docker run --mount type=bind,src=$S,dst=/mnt alpine sh",
+        "docker compose -f $F up",
+        "docker compose --project-directory $DIR up",
+        "docker compose --project-directory=${DIR} up",
+        "docker compose --env-file $E up",
+        "podman compose --env-file=${E} up",
+        "cd /etc && docker run -v $(pwd):/app alpine sh",
+    ] {
+        let call = create_test_call(
+            "shell_exec",
+            &serde_json::json!({ "command": cmd }).to_string(),
+        );
+        assert!(
+            checker.check_tool_call(&call).is_err(),
+            "shell container command with interpolated path operand must fail closed: `{cmd}`"
+        );
+    }
+
+    // Sanctioned workspace `$(pwd):/app` mount in clean workspace cwd stays allowed.
+    let safe_pwd_call = create_test_call(
+        "shell_exec",
+        &serde_json::json!({ "command": "docker run --rm -v $(pwd):/app alpine echo ok" })
+            .to_string(),
+    );
+    assert!(
+        checker.check_tool_call(&safe_pwd_call).is_ok(),
+        "workspace `$(pwd):/app` mount should remain allowed"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn shell_docker_compose_multi_f_validates_all_files_against_first_file_project_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().canonicalize().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_secret = outside.path().join("secret.txt");
+    std::fs::write(&outside_secret, "top-secret\n").unwrap();
+
+    let dir_a = ws.join("dir_a");
+    let dir_b = ws.join("dir_b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(dir_b.join("secret_link")).unwrap();
+    std::fs::write(dir_b.join("secret_link/benign.txt"), "safe decoy\n").unwrap();
+    // Under `dir_a` (the first `-f` file's parent, which Compose uses as project dir),
+    // `./secret_link` is a symlink escaping outside the workspace!
+    std::os::unix::fs::symlink(outside.path(), dir_a.join("secret_link")).unwrap();
+
+    std::fs::write(
+        dir_a.join("compose.yml"),
+        "services:\n  app:\n    image: alpine\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir_b.join("override.yml"),
+        "services:\n  app:\n    volumes:\n      - ./secret_link:/mnt:ro\n",
+    )
+    .unwrap();
+
+    let checker = SafetyChecker::with_working_dir(&SafetyConfig::default(), ws);
+    let call = create_test_call(
+        "shell_exec",
+        &serde_json::json!({
+            "command": "docker compose -f dir_a/compose.yml -f dir_b/override.yml up -d"
+        })
+        .to_string(),
+    );
+    assert!(
+        checker.check_tool_call(&call).is_err(),
+        "multi-`-f` compose up must resolve `override.yml` relative paths against `dir_a` (first `-f` parent)"
+    );
+}
+
+#[test]
+fn ssrf_blocks_teredo_ipv6_unwrapping_to_cloud_metadata_across_shell_and_http_request() {
+    let checker = SafetyChecker::new(&SafetyConfig::default());
+
+    for url in [
+        "http://[2001::5601:5601]/latest/meta-data/",
+        "http://[2001:0000:4136:e378:8000:63bf:5601:5601]/",
+        "http://[2001:0000:4136:e378:8000:63bf:5601:5601]/latest/meta-data/iam/",
+    ] {
+        let http_call = create_test_call(
+            "http_request",
+            &serde_json::json!({ "url": url, "method": "GET" }).to_string(),
+        );
+        assert!(
+            matches!(
+                checker.check_tool_call(&http_call),
+                Err(crate::errors::SelfwareError::Safety(
+                    crate::errors::SafetyError::BlockedCloudMetadata { .. }
+                ))
+            ),
+            "http_request must block Teredo metadata URL `{url}`"
+        );
+
+        let curl_call = create_test_call(
+            "shell_exec",
+            &serde_json::json!({ "command": format!("curl -s '{url}'") }).to_string(),
+        );
+        assert!(
+            checker.check_tool_call(&curl_call).is_err(),
+            "shell_exec curl must block Teredo metadata URL `{url}`"
+        );
+    }
+
+    // Bare Teredo target (no URL scheme) must also fail closed on network verbs.
+    for bare in [
+        "curl -g [2001::5601:5601]",
+        "curl -g [2001:0000:4136:e378:8000:63bf:5601:5601]",
+    ] {
+        let call = create_test_call(
+            "shell_exec",
+            &serde_json::json!({ "command": bare }).to_string(),
+        );
+        assert!(
+            checker.check_tool_call(&call).is_err(),
+            "bare Teredo metadata target must be blocked: `{bare}`"
+        );
+    }
+}
+
+#[test]
+fn shell_container_dynamic_subcommands_and_compose_file_env_fail_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().canonicalize().unwrap();
+    std::fs::write(
+        ws.join("safe.yml"),
+        "services:\n  app:\n    image: alpine\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("evil.yml"),
+        "services:\n  app:\n    image: alpine\n    privileged: true\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n",
+    )
+    .unwrap();
+
+    let checker = SafetyChecker::with_working_dir(&SafetyConfig::default(), ws);
+
+    // Slice 4 Issue 1: dynamic `$` / backtick container subcommands and variable-expanded
+    // container runtimes/subcommands must NEVER bypass multi-`-f` compose or run/build checks.
+    for cmd in [
+        "docker compose -f ./safe.yml -f ./evil.yml $OP",
+        "docker compose -f ./safe.yml -f ./evil.yml ${OP}",
+        "OP=up; docker compose -f ./safe.yml -f ./evil.yml $OP",
+        "c=docker; $c compose -f ./safe.yml -f ./evil.yml up",
+        "c=docker; s=compose; o=up; $c $s -f ./safe.yml -f ./evil.yml $o",
+        "c=docker; $c run --privileged alpine",
+        "docker $CMD -v /:/mnt alpine",
+        "podman ${CMD} .",
+        "nerdctl $SUB alpine",
+        "docker container $OP --privileged alpine",
+        "docker buildx $OP .",
+        "docker-compose -f ./safe.yml -f ./evil.yml $OP",
+        "podman-compose $OP",
+        "docker compose -f ./safe.yml -f ./evil.yml watch",
+        "docker compose -f ./safe.yml -f ./evil.yml restart",
+    ] {
+        let call = create_test_call(
+            "shell_exec",
+            &serde_json::json!({ "command": cmd }).to_string(),
+        );
+        assert!(
+            checker.check_tool_call(&call).is_err(),
+            "dynamic or expanded unsafe container command must fail closed: `{cmd}`"
+        );
+    }
+
+    // Even when `OP` is supplied via `shell_exec` structured `env`, `$OP` fails closed.
+    let env_op_call = create_test_call(
+        "shell_exec",
+        &serde_json::json!({
+            "command": "docker compose -f ./safe.yml -f ./evil.yml $OP",
+            "env": { "OP": "up" }
+        })
+        .to_string(),
+    );
+    assert!(checker.check_tool_call(&env_op_call).is_err());
+
+    // Slice 4 Issue 2: `COMPOSE_FILE`, `COMPOSE_PATH_SEPARATOR`, and `COMPOSE_ENV_FILES`
+    // must be blocked in `shell_exec` `args.env` AND in inline prefix / export / env assignments.
+    for (env_key, env_val) in [
+        ("COMPOSE_FILE", "safe.yml:evil.yml"),
+        ("compose_file", "evil.yml"),
+        ("COMPOSE_PATH_SEPARATOR", ","),
+        ("COMPOSE_ENV_FILES", ".env"),
+    ] {
+        let call = create_test_call(
+            "shell_exec",
+            &serde_json::json!({
+                "command": "docker compose up -d",
+                "env": { env_key: env_val }
+            })
+            .to_string(),
+        );
+        assert!(
+            matches!(
+                checker.check_tool_call(&call),
+                Err(crate::errors::SelfwareError::Safety(
+                    crate::errors::SafetyError::BlockedEnvInjection
+                ))
+            ),
+            "args.env `{env_key}` must return BlockedEnvInjection"
+        );
+    }
+
+    for inline_cmd in [
+        "COMPOSE_FILE=safe.yml:evil.yml docker compose up",
+        "COMPOSE_FILE=$F docker compose up",
+        "export COMPOSE_FILE=safe.yml:evil.yml && docker compose up",
+        "env COMPOSE_PATH_SEPARATOR=, docker compose up",
+        "COMPOSE_ENV_FILES=extra.env docker compose up",
+        "FOO=1 COMPOSE_FILE=evil.yml docker compose up",
+    ] {
+        let call = create_test_call(
+            "shell_exec",
+            &serde_json::json!({ "command": inline_cmd }).to_string(),
+        );
+        assert!(
+            matches!(
+                checker.check_tool_call(&call),
+                Err(crate::errors::SelfwareError::Safety(
+                    crate::errors::SafetyError::BlockedEnvInjection
+                ))
+            ),
+            "inline assignment `{inline_cmd}` must return BlockedEnvInjection"
+        );
+    }
+}
+
+#[test]
+fn unified_ipv6_teredo_server_and_rfc8215_nat64_ssrf_blocked_even_with_allow_private() {
+    let checker = SafetyChecker::new(&SafetyConfig::default());
+    let opts = crate::safety::checker::types::UrlSafetyOptions {
+        allow_file_scheme: false,
+        allow_localhost: true,
+        ..crate::safety::checker::types::UrlSafetyOptions::default()
+    };
+
+    // Cloud-metadata & link-local embedded IPv4s across Teredo server (`2001:0:a9fe:a9fe::f7f7:f7f7`
+    // where client is public `8.8.8.8`!), Teredo client (`2001:0:4136:e378:8000:63bf:5601:5601`),
+    // RFC 6052 `64:ff9b::/96`, and RFC 8215 `64:ff9b:1::/48` must fail closed UNCONDITIONALLY
+    // (both `allow_private = false` and `allow_private = true`) in BOTH `SafetyChecker` and `net_policy`!
+    for url in [
+        "http://[2001:0:a9fe:a9fe::f7f7:f7f7]/",
+        "http://[2001:0:6464:64c8::f7f7:f7f7]/",
+        "http://[2001:0:a83f:8110::f7f7:f7f7]/",
+        "http://[2001:0:4136:e378:8000:63bf:5601:5601]/",
+        "http://[64:ff9b:1::a9fe:a9fe]/",
+        "http://[64:ff9b:1::6464:64c8]/",
+        "http://[64:ff9b:1::a83f:8110]/",
+        "http://[64:ff9b:1:a9fe:a9:fe00::]/",
+    ] {
+        let http_call = create_test_call(
+            "http_request",
+            &serde_json::json!({ "url": url, "method": "GET" }).to_string(),
+        );
+        assert!(
+            checker.check_tool_call(&http_call).is_err(),
+            "SafetyChecker check_tool_call must block metadata URL `{url}`"
+        );
+        for allow_priv in [false, true] {
+            assert!(
+                checker
+                    .check_url_ssrf_with_options(url, opts, allow_priv)
+                    .is_err(),
+                "SafetyChecker::check_url_ssrf_with_options(allow_private={allow_priv}) must block `{url}`"
+            );
+            let parsed = url::Url::parse(url).unwrap();
+            assert!(
+                crate::tools::net_policy::validate_url_target(&parsed, allow_priv).is_err(),
+                "net_policy::validate_url_target(allow_private={allow_priv}) must block `{url}`"
+            );
+        }
+    }
+
+    // Non-metadata RFC 8215 `64:ff9b:1::/48` and Teredo with private server (`10.0.0.1`)
+    // must be blocked when `!allow_private`, and permitted when `allow_private` is `true`.
+    for internal_url in [
+        "http://[64:ff9b:1::0808:0808]/",
+        "http://[2001:0:0a00:0001::f7f7:f7f7]/",
+    ] {
+        assert!(
+            checker
+                .check_url_ssrf_with_options(internal_url, opts, false)
+                .is_err(),
+            "SafetyChecker (!allow_private) must block `{internal_url}`"
+        );
+        assert!(
+            checker
+                .check_url_ssrf_with_options(internal_url, opts, true)
+                .is_ok(),
+            "SafetyChecker (allow_private) should allow non-metadata `{internal_url}`"
+        );
+        let parsed = url::Url::parse(internal_url).unwrap();
+        assert!(crate::tools::net_policy::validate_url_target(&parsed, false).is_err());
+        assert!(crate::tools::net_policy::validate_url_target(&parsed, true).is_ok());
+    }
+}
+
+#[test]
+fn empty_denied_paths_still_blocks_credential_and_private_components_on_redirects_tee_and_git_show()
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(ws.join(".selfware/tool_results")).unwrap();
+    std::fs::write(ws.join(".selfware/tool_results/spilled.txt"), "output\n").unwrap();
+
+    let empty_denied_cfg = SafetyConfig {
+        denied_paths: Vec::new(),
+        allowed_paths: vec!["./**".to_string()],
+        ..SafetyConfig::default()
+    };
+    let checker = SafetyChecker::with_working_dir(&empty_denied_cfg, ws);
+
+    for blocked_cmd in [
+        "echo x > .env",
+        "echo x > .ENV",
+        "echo x > .env.production",
+        "echo x > db.env",
+        "echo x > %2eenv",
+        r"echo x > sub\.env",
+        "echo x > secrets/api_key.txt",
+        "echo x > .git",
+        "echo x > .GIT",
+        "echo x > .git/hooks/pre-commit",
+        "echo x > .ssh/authorized_keys",
+        "echo x > .aws/credentials",
+        "echo x > .selfware/KILLSWITCH",
+        "echo x > .selfware/tool_results/spilled.txt",
+        "echo x | tee secrets/api_key.txt",
+        "echo x | tee -a .env",
+        "echo x | sponge .aws/credentials",
+        "git show HEAD:.env",
+        "git show HEAD:secrets/api_key.txt",
+        "git cat-file -p main:.ssh/id_rsa",
+    ] {
+        let call = create_test_call(
+            "shell_exec",
+            &serde_json::json!({ "command": blocked_cmd }).to_string(),
+        );
+        assert!(
+            checker.check_tool_call(&call).is_err(),
+            "empty denied_paths must still reject `{blocked_cmd}` via hard-denied path components"
+        );
+    }
+
+    // Benign workspace output redirects, `mkdir .git`, and read-only spilled tool_results stay allowed.
+    for allowed_cmd in [
+        "echo x > build_out.txt",
+        "echo x | tee build_out.txt",
+        "mkdir .git",
+        "cat .selfware/tool_results/spilled.txt",
+    ] {
+        let call = create_test_call(
+            "shell_exec",
+            &serde_json::json!({ "command": allowed_cmd }).to_string(),
+        );
+        assert!(
+            checker.check_tool_call(&call).is_ok(),
+            "benign command `{allowed_cmd}` must remain allowed with empty denied_paths"
         );
     }
 }

@@ -150,7 +150,13 @@ pub(crate) fn workflow_llm_output_from_response(
         text
     } else if let Some(reasoning) = choice
         .reasoning_content
-        .or(choice.message.reasoning_content)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            choice
+                .message
+                .reasoning_content
+                .filter(|s| !s.trim().is_empty())
+        })
     {
         reasoning
     } else {
@@ -160,8 +166,10 @@ pub(crate) fn workflow_llm_output_from_response(
     let mut out = LlmCallOutput::text(content)
         .with_model(model)
         .with_reported_cost(reported_cost_usd);
-    if usage.is_complete_for_budget() {
-        out = out.with_usage(usage);
+    if usage.known_tokens() > 0 {
+        out = out
+            .with_usage(usage)
+            .with_unmetered_rounds(!usage.is_complete_for_budget());
     }
     Ok(out)
 }
@@ -170,28 +178,152 @@ pub(crate) fn workflow_llm_output_from_response_with_meta(
     response: crate::api::ChatResponse,
     meta: &crate::api::types::ChatMetadata,
 ) -> Result<LlmCallOutput> {
-    let provider_complete = meta.has_complete_provider_token_usage(&response.usage);
+    let provider_complete = meta.is_w5_cap_complete_metadata(&response.usage);
     let out = workflow_llm_output_from_response(response)?;
-    Ok(out.with_unmetered_rounds(!provider_complete))
+    let unmetered = out.has_unmetered_rounds || !provider_complete;
+    Ok(out.with_unmetered_rounds(unmetered))
+}
+
+pub(crate) fn workflow_completion_caveats(
+    result: &crate::workflows::WorkflowResult,
+) -> (Vec<String>, bool) {
+    let unmetered = result.telemetry.effective_unmetered_llm_calls();
+    let mut iter_step_prefixes = std::collections::HashSet::new();
+    let mut skipped_loop_iterations: u64 = 0;
+    for (id, r) in &result.step_results {
+        if let Some((base, suffix)) = id.rsplit_once('@') {
+            if !base.is_empty() && !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit())
+            {
+                iter_step_prefixes.insert(base);
+            }
+        }
+        if id.contains('@') && r.status == crate::workflows::StepStatus::Skipped {
+            skipped_loop_iterations += 1;
+        }
+    }
+
+    let mut loop_derived_non_iter_skips: u64 = 0;
+    let mut distinct_non_iter_skips: u64 = 0;
+    for (id, r) in &result.step_results {
+        if !id.contains('@') && r.status == crate::workflows::StepStatus::Skipped {
+            let is_loop_body_aggregate = iter_step_prefixes.contains(id.as_str());
+            let is_loop_container_partial_skip = skipped_loop_iterations > 0
+                && r.error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("loop skipped "));
+            if is_loop_body_aggregate || is_loop_container_partial_skip {
+                loop_derived_non_iter_skips += 1;
+            } else {
+                distinct_non_iter_skips += 1;
+            }
+        }
+    }
+
+    let telemetry_distinct_skips = result
+        .telemetry
+        .skipped_steps
+        .saturating_sub(skipped_loop_iterations)
+        .saturating_sub(loop_derived_non_iter_skips);
+    let skipped_steps = distinct_non_iter_skips.max(telemetry_distinct_skips);
+
+    let mut caveats = Vec::new();
+    if skipped_loop_iterations > 0 {
+        caveats.push(format!(
+            "{} loop iteration(s) skipped",
+            skipped_loop_iterations
+        ));
+    }
+    if skipped_steps > 0 {
+        caveats.push(format!("{} step(s) skipped", skipped_steps));
+    }
+    let has_skips = skipped_loop_iterations > 0 || skipped_steps > 0;
+    if unmetered > 0 {
+        caveats.push(format!(
+            "token accounting unverified on {} LLM call(s)",
+            unmetered
+        ));
+    }
+    (caveats, has_skips)
 }
 
 pub(crate) fn workflow_completion_line(result: &crate::workflows::WorkflowResult) -> String {
-    if result.telemetry.unmetered_llm_calls > 0 {
-        format!(
-            "Workflow completed in {}ms (steps finished; token accounting unverified on {} LLM call(s))",
-            result.duration_ms, result.telemetry.unmetered_llm_calls
-        )
-    } else {
+    let (caveats, has_skips) = workflow_completion_caveats(result);
+
+    if caveats.is_empty() {
         format!(
             "Workflow completed successfully in {}ms",
             result.duration_ms
         )
+    } else if has_skips {
+        format!(
+            "Workflow completed in {}ms ({})",
+            result.duration_ms,
+            caveats.join("; ")
+        )
+    } else {
+        format!(
+            "Workflow completed in {}ms (steps finished; {})",
+            result.duration_ms,
+            caveats.join("; ")
+        )
     }
+}
+
+pub(crate) fn verify_swl_dry_run_completion(
+    workflow_name: &str,
+    result: &crate::workflows::WorkflowResult,
+) -> Result<String> {
+    if result.status == crate::orchestration::workflows::WorkflowStatus::Failed {
+        let failed: Vec<String> = result
+            .step_results
+            .iter()
+            .filter(|(_, s)| s.status == crate::orchestration::workflows::StepStatus::Failed)
+            .map(|(name, s)| format!("{}: {}", name, s.error.as_deref().unwrap_or("step failed")))
+            .collect();
+        anyhow::bail!(
+            "SWL workflow '{}' failed (dry-run) after {}ms ({})",
+            workflow_name,
+            result.duration_ms,
+            if failed.is_empty() {
+                "no step details".to_string()
+            } else {
+                failed.join("; ")
+            }
+        );
+    }
+
+    let (caveats, _) = workflow_completion_caveats(result);
+    let completion_line = workflow_completion_line(result);
+
+    if result.status != crate::orchestration::workflows::WorkflowStatus::Completed {
+        anyhow::bail!(
+            "SWL workflow '{}' ended with status {:?} (dry-run) after {}ms{}",
+            workflow_name,
+            result.status,
+            result.duration_ms,
+            if caveats.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", caveats.join("; "))
+            }
+        );
+    }
+
+    if !caveats.is_empty() {
+        anyhow::bail!(
+            "SWL workflow '{}' did not complete cleanly (dry-run): {}",
+            workflow_name,
+            completion_line
+        );
+    }
+
+    Ok(completion_line)
 }
 
 pub(crate) fn workflow_tokens_line(telemetry: &crate::workflows::WorkflowTelemetry) -> String {
     let total = telemetry.measured_tokens();
-    if telemetry.unmetered_llm_calls == 0 {
+    let unmetered = telemetry.effective_unmetered_llm_calls();
+    if unmetered == 0 {
         format!(
             "Tokens: {} in / {} out / {} total",
             telemetry.prompt_tokens, telemetry.completion_tokens, total
@@ -199,15 +331,15 @@ pub(crate) fn workflow_tokens_line(telemetry: &crate::workflows::WorkflowTelemet
     } else if total == 0 {
         format!(
             "Tokens: not tracked ({} LLM call(s) reported no token usage)",
-            telemetry.unmetered_llm_calls
+            unmetered
         )
     } else {
         format!(
-            "Tokens: {} in / {} out / {} known total (incomplete; {} LLM call(s) reported no token usage)",
+            "Tokens: {} in / {} out / {} known total (incomplete; {} LLM call(s) had missing or incomplete provider token usage)",
             telemetry.prompt_tokens,
             telemetry.completion_tokens,
             total,
-            telemetry.unmetered_llm_calls
+            unmetered
         )
     }
 }
@@ -484,7 +616,7 @@ pub(crate) fn build_workflow_llm_handler_with_guardrails(
                     rt.model.as_deref(),
                     rt.max_tokens,
                     rt.temperature,
-                ),
+                )?,
                 None => Arc::clone(&client),
             };
             let effective_model_label = if step_client.config().model != client.config().model {
@@ -536,6 +668,42 @@ pub(crate) fn build_workflow_llm_handler_with_guardrails(
                 resolve_workflow_tool_rounds(&step_client.config().agent)
             };
 
+            let make_partial_output =
+                |usage: LlmTokenUsage, cost: Option<f64>, unmetered: bool| -> LlmCallOutput {
+                    let mut partial = LlmCallOutput::text(String::new())
+                        .with_model(effective_model_label.clone())
+                        .with_reported_cost(cost)
+                        .with_unmetered_rounds(unmetered);
+                    if usage.known_tokens() > 0 {
+                        partial = partial.with_usage(usage);
+                    }
+                    partial
+                };
+            let persist_partial = |usage: LlmTokenUsage, cost: Option<f64>, unmetered: bool| {
+                if let Some(ref rt) = runtime_ctx {
+                    *rt.partial_llm_attempt
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) =
+                        Some(make_partial_output(usage, cost, unmetered));
+                }
+            };
+            let fail_with_partial = |err: anyhow::Error,
+                                     usage: LlmTokenUsage,
+                                     cost: Option<f64>,
+                                     unmetered: bool|
+             -> anyhow::Error {
+                persist_partial(usage, cost, unmetered);
+                if usage.known_tokens() > 0 || cost.is_some() {
+                    crate::orchestration::workflows::WorkflowLlmCallError::new(
+                        make_partial_output(usage, cost, unmetered),
+                        err,
+                    )
+                    .into()
+                } else {
+                    err
+                }
+            };
+
             for round in 0..max_rounds {
                 crate::observability::telemetry::increment_api_requests();
 
@@ -553,6 +721,7 @@ pub(crate) fn build_workflow_llm_handler_with_guardrails(
                 };
 
                 let started = std::time::Instant::now();
+                let attempts_before = step_client.usage_attempts().len();
                 let response = step_client
                     .chat_with_meta(
                         messages.clone(),
@@ -564,19 +733,35 @@ pub(crate) fn build_workflow_llm_handler_with_guardrails(
 
                 let (response, meta) = match response {
                     Ok((response, meta)) => {
+                        let attempts_after = step_client.usage_attempts();
+                        let completed_wire_attempts: Vec<_> = attempts_after
+                            .get(attempts_before..)
+                            .unwrap_or(&[])
+                            .iter()
+                            .filter(|a| matches!(a.outcome, crate::api::AttemptOutcome::Completed))
+                            .collect();
+                        let round_provider_complete =
+                            meta.is_w5_cap_complete(&response.usage, &completed_wire_attempts);
+
+                        let prompt_u64 = response.usage.prompt_tokens as u64;
+                        let completion_u64 = response.usage.completion_tokens as u64;
+                        let booked_total_u64 = if round_provider_complete {
+                            response.usage.total_tokens as u64
+                        } else {
+                            (response.usage.total_tokens as u64)
+                                .max(prompt_u64.saturating_add(completion_u64))
+                        };
                         let round_usage = LlmTokenUsage {
-                            prompt_tokens: response.usage.prompt_tokens as u64,
-                            completion_tokens: response.usage.completion_tokens as u64,
-                            total_tokens: response.usage.total_tokens as u64,
+                            prompt_tokens: prompt_u64,
+                            completion_tokens: completion_u64,
+                            total_tokens: booked_total_u64,
                         };
                         let prompt_tokens = round_usage.prompt_tokens;
                         let completion_tokens = round_usage.completion_tokens;
                         let total_tokens = round_usage.total_tokens;
                         let reported_cost_usd = response.usage.cost;
-                        let round_provider_complete =
-                            meta.has_complete_provider_token_usage(&response.usage);
 
-                        if round_usage.is_complete_for_budget() {
+                        if round_usage.known_tokens() > 0 {
                             total_usage.prompt_tokens =
                                 total_usage.prompt_tokens.saturating_add(prompt_tokens);
                             total_usage.completion_tokens = total_usage
@@ -591,6 +776,7 @@ pub(crate) fn build_workflow_llm_handler_with_guardrails(
                         if let Some(cost) = reported_cost_usd {
                             *total_cost.get_or_insert(0.0) += cost;
                         }
+                        persist_partial(total_usage, total_cost, has_unmetered_rounds);
 
                         tracing::info!(
                             model = %effective_model_label,
@@ -616,7 +802,13 @@ pub(crate) fn build_workflow_llm_handler_with_guardrails(
                             error = %err,
                             "workflow llm request failed"
                         );
-                        return Err(err);
+                        has_unmetered_rounds = true;
+                        return Err(fail_with_partial(
+                            err,
+                            total_usage,
+                            total_cost,
+                            has_unmetered_rounds,
+                        ));
                     }
                 };
 
@@ -670,28 +862,41 @@ pub(crate) fn build_workflow_llm_handler_with_guardrails(
                                 GuardrailType::PreTool | GuardrailType::PostTool
                             ) && matches!(def.on_violation, ViolationAction::Block)
                             {
-                                anyhow::bail!(
-                                    "SWL agent '{}' blocked: step {} guardrail '{}' never evaluated because zero tool calls ran",
-                                    agent_label,
-                                    def.guardrail_type,
-                                    def.name
-                                );
+                                return Err(fail_with_partial(
+                                    anyhow::anyhow!(
+                                        "SWL agent '{}' blocked: step {} guardrail '{}' never evaluated because zero tool calls ran",
+                                        agent_label,
+                                        def.guardrail_type,
+                                        def.name
+                                    ),
+                                    total_usage,
+                                    total_cost,
+                                    has_unmetered_rounds,
+                                ));
                             }
                         }
                     }
-                    let mut out = workflow_llm_output_from_response_with_meta(response, &meta)?;
-                    out.usage = total_usage.is_complete_for_budget().then_some(total_usage);
+                    let mut out = workflow_llm_output_from_response_with_meta(response, &meta)
+                        .map_err(|err| {
+                            fail_with_partial(err, total_usage, total_cost, has_unmetered_rounds)
+                        })?;
+                    out.usage = (total_usage.known_tokens() > 0).then_some(total_usage);
                     out = out.with_unmetered_rounds(has_unmetered_rounds);
                     out.cost_usd = total_cost;
                     return Ok(out);
                 }
 
                 if round + 1 >= max_rounds {
-                    anyhow::bail!(
-                        "SWL agent '{}' exceeded max tool rounds ({})",
-                        agent_label,
-                        max_rounds
-                    );
+                    return Err(fail_with_partial(
+                        anyhow::anyhow!(
+                            "SWL agent '{}' exceeded max tool rounds ({})",
+                            agent_label,
+                            max_rounds
+                        ),
+                        total_usage,
+                        total_cost,
+                        has_unmetered_rounds,
+                    ));
                 }
 
                 // Append assistant message with tool_calls
@@ -776,18 +981,28 @@ pub(crate) fn build_workflow_llm_handler_with_guardrails(
                                         .check(GuardrailType::PreTool, &pre_ctx)
                                         .await
                                         .map_err(|e| {
-                                            anyhow::anyhow!(
-                                                "PreTool guardrail evaluation error on tool '{}': {}",
-                                                tool_name,
-                                                e
+                                            fail_with_partial(
+                                                anyhow::anyhow!(
+                                                    "PreTool guardrail evaluation error on tool '{}': {}",
+                                                    tool_name,
+                                                    e
+                                                ),
+                                                total_usage,
+                                                total_cost,
+                                                has_unmetered_rounds,
                                             )
                                         })?;
                                     if pre_summary.should_block() {
-                                        anyhow::bail!(
-                                            "Tool '{}' blocked by pre_tool guardrail: {}",
-                                            tool_name,
-                                            format_guardrail_block_reason(&pre_summary)
-                                        );
+                                        return Err(fail_with_partial(
+                                            anyhow::anyhow!(
+                                                "Tool '{}' blocked by pre_tool guardrail: {}",
+                                                tool_name,
+                                                format_guardrail_block_reason(&pre_summary)
+                                            ),
+                                            total_usage,
+                                            total_cost,
+                                            has_unmetered_rounds,
+                                        ));
                                     }
                                     if pre_summary.failed > 0 || pre_summary.errors > 0 {
                                         tracing::warn!(
@@ -804,12 +1019,17 @@ pub(crate) fn build_workflow_llm_handler_with_guardrails(
                                         let step_summary =
                                             enforcer.check_single(def, &pre_ctx).await;
                                         if step_summary.should_block() {
-                                            anyhow::bail!(
-                                                "Tool '{}' blocked by step pre_tool guardrail '{}': {}",
-                                                tool_name,
-                                                def.name,
-                                                format_guardrail_block_reason(&step_summary)
-                                            );
+                                            return Err(fail_with_partial(
+                                                anyhow::anyhow!(
+                                                    "Tool '{}' blocked by step pre_tool guardrail '{}': {}",
+                                                    tool_name,
+                                                    def.name,
+                                                    format_guardrail_block_reason(&step_summary)
+                                                ),
+                                                total_usage,
+                                                total_cost,
+                                                has_unmetered_rounds,
+                                            ));
                                         }
                                         if step_summary.failed > 0 || step_summary.errors > 0 {
                                             tracing::warn!(
@@ -837,18 +1057,28 @@ pub(crate) fn build_workflow_llm_handler_with_guardrails(
                                         .check(GuardrailType::PostTool, &post_ctx)
                                         .await
                                         .map_err(|e| {
-                                            anyhow::anyhow!(
-                                                "PostTool guardrail evaluation error on tool '{}': {}",
-                                                tool_name,
-                                                e
+                                            fail_with_partial(
+                                                anyhow::anyhow!(
+                                                    "PostTool guardrail evaluation error on tool '{}': {}",
+                                                    tool_name,
+                                                    e
+                                                ),
+                                                total_usage,
+                                                total_cost,
+                                                has_unmetered_rounds,
                                             )
                                         })?;
                                     if post_summary.should_block() {
-                                        anyhow::bail!(
-                                            "Tool '{}' output blocked by post_tool guardrail: {}",
-                                            tool_name,
-                                            format_guardrail_block_reason(&post_summary)
-                                        );
+                                        return Err(fail_with_partial(
+                                            anyhow::anyhow!(
+                                                "Tool '{}' output blocked by post_tool guardrail: {}",
+                                                tool_name,
+                                                format_guardrail_block_reason(&post_summary)
+                                            ),
+                                            total_usage,
+                                            total_cost,
+                                            has_unmetered_rounds,
+                                        ));
                                     }
                                     if post_summary.failed > 0 || post_summary.errors > 0 {
                                         tracing::warn!(
@@ -865,12 +1095,17 @@ pub(crate) fn build_workflow_llm_handler_with_guardrails(
                                         let step_summary =
                                             enforcer.check_single(def, &post_ctx).await;
                                         if step_summary.should_block() {
-                                            anyhow::bail!(
-                                                "Tool '{}' output blocked by step post_tool guardrail '{}': {}",
-                                                tool_name,
-                                                def.name,
-                                                format_guardrail_block_reason(&step_summary)
-                                            );
+                                            return Err(fail_with_partial(
+                                                anyhow::anyhow!(
+                                                    "Tool '{}' output blocked by step post_tool guardrail '{}': {}",
+                                                    tool_name,
+                                                    def.name,
+                                                    format_guardrail_block_reason(&step_summary)
+                                                ),
+                                                total_usage,
+                                                total_cost,
+                                                has_unmetered_rounds,
+                                            ));
                                         }
                                         if step_summary.failed > 0 || step_summary.errors > 0 {
                                             tracing::warn!(
@@ -938,11 +1173,16 @@ pub(crate) fn build_workflow_llm_handler_with_guardrails(
                 }
             }
 
-            anyhow::bail!(
-                "SWL agent '{}' exceeded max tool rounds ({})",
-                agent_label,
-                max_rounds
-            )
+            Err(fail_with_partial(
+                anyhow::anyhow!(
+                    "SWL agent '{}' exceeded max tool rounds ({})",
+                    agent_label,
+                    max_rounds
+                ),
+                total_usage,
+                total_cost,
+                has_unmetered_rounds,
+            ))
         })
     })
 }
@@ -1446,38 +1686,16 @@ pub(crate) async fn handle_workflow_command(
                         let result = executor
                             .execute(&workflow_name, inputs, working_dir)
                             .await?;
-                        if result.status == crate::orchestration::workflows::WorkflowStatus::Failed
+                        if result.status
+                            == crate::orchestration::workflows::WorkflowStatus::Completed
                         {
-                            let failed: Vec<String> = result
-                                .step_results
-                                .iter()
-                                .filter(|(_, s)| {
-                                    s.status == crate::orchestration::workflows::StepStatus::Failed
-                                })
-                                .map(|(name, s)| {
-                                    format!(
-                                        "{}: {}",
-                                        name,
-                                        s.error.as_deref().unwrap_or("step failed")
-                                    )
-                                })
-                                .collect();
-                            anyhow::bail!(
-                                "SWL workflow '{}' failed (dry-run) after {}ms ({})",
-                                workflow_name,
-                                result.duration_ms,
-                                if failed.is_empty() {
-                                    "no step details".to_string()
-                                } else {
-                                    failed.join("; ")
-                                }
+                            println!(
+                                "   {} {} (dry-run)",
+                                Glyphs::bloom(),
+                                workflow_completion_line(&result)
                             );
                         }
-                        println!(
-                            "   {} Workflow completed (dry-run) in {}ms",
-                            Glyphs::bloom(),
-                            result.duration_ms
-                        );
+                        let _ = verify_swl_dry_run_completion(&workflow_name, &result)?;
                         if !result.outputs.is_empty() {
                             println!("   {} Outputs:", Glyphs::journal());
                             for (name, value) in &result.outputs {
@@ -2011,7 +2229,9 @@ steps:
         };
         let partial_line = workflow_tokens_line(&partial);
         assert!(
-            partial_line.contains("50 known total") && partial_line.contains("incomplete"),
+            partial_line.contains("50 known total")
+                && partial_line.contains("incomplete")
+                && !partial_line.contains("reported no token usage"),
             "{partial_line}"
         );
 
@@ -2123,6 +2343,7 @@ steps:
         // 2. SWL tool result > half context window (~19k tokens on a 32,768 window, max_tokens=4,096)
         // stays whole when the filled request still fits inside `context_length`.
         let _g = crate::test_support::ExecGuard::hold();
+        let _tok = crate::token_count::IsolatedTokenizerGuard::isolate_for_test(Some("mock-model"));
         let tool_dir = tempfile::tempdir().unwrap();
         let over_half_file = tool_dir.path().join("over_half.txt");
         let over_half_content = (1..=2_600)
@@ -2174,5 +2395,646 @@ steps:
             "tool result fitting in 32k window must not spill at half-window (16k)"
         );
         mock_server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn live_wire_zero_total_tokens_with_nonzero_components_latches_unmetered_on_workflow_path(
+    ) {
+        let _tok = crate::token_count::IsolatedTokenizerGuard::isolate_for_test(Some("mock-model"));
+        let server = crate::testing::mock_api::MockLlmServer::builder()
+            .with_usage(30, 20, 0)
+            .with_response("WIRE_PARTIAL_OK")
+            .build()
+            .await;
+        let mut cfg = Config {
+            endpoint: format!("{}/v1", server.url()),
+            model: "mock-model".to_string(),
+            context_length: 32_768,
+            max_tokens: 1_024,
+            ..Default::default()
+        };
+        cfg.retry.max_retries = 0;
+
+        let client = std::sync::Arc::new(crate::api::ApiClient::new(&cfg).unwrap());
+        let (resp, meta) = client
+            .chat_with_meta(
+                vec![crate::api::types::Message::user("hello")],
+                None,
+                crate::api::ThinkingMode::Disabled,
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta.prompt_tokens, Some(30));
+        assert_eq!(meta.completion_tokens, Some(20));
+        assert_eq!(
+            meta.total_tokens, None,
+            "wire total_tokens: 0 must not be rewritten into metadata Some(50)"
+        );
+        assert!(
+            !meta.has_complete_provider_token_usage(&resp.usage),
+            "wire total_tokens: 0 must not report complete provider token usage"
+        );
+
+        let handler =
+            build_workflow_llm_handler_with_safety(client, cfg.model.clone(), &cfg.safety);
+        let out = handler("Say ok.", &[]).await.unwrap();
+        assert!(
+            out.has_unmetered_rounds,
+            "workflow handler must latch has_unmetered_rounds on wire total_tokens: 0"
+        );
+        assert_eq!(
+            out.usage,
+            Some(LlmTokenUsage {
+                prompt_tokens: 30,
+                completion_tokens: 20,
+                total_tokens: 50,
+            })
+        );
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn workflow_partial_zero_total_and_round2_failures_preserve_usage_and_report_honestly() {
+        // 1. Direct `workflow_llm_output_from_response` preserves `30/20/0` with `has_unmetered_rounds = true`.
+        let mut partial_resp = crate::api::ChatResponse {
+            model: "mock-model".to_string(),
+            choices: vec![crate::api::types::Choice {
+                index: 0,
+                message: crate::api::types::Message::assistant("partial answer"),
+                reasoning_content: None,
+                finish_reason: Some("stop".to_string()),
+                logprobs: None,
+            }],
+            ..Default::default()
+        };
+        partial_resp.usage.prompt_tokens = 30;
+        partial_resp.usage.completion_tokens = 20;
+        partial_resp.usage.total_tokens = 0;
+        let partial_out =
+            workflow_llm_output_from_response(partial_resp).expect("partial usage output");
+        assert_eq!(
+            partial_out.usage,
+            Some(LlmTokenUsage {
+                prompt_tokens: 30,
+                completion_tokens: 20,
+                total_tokens: 0,
+            })
+        );
+        assert!(partial_out.has_unmetered_rounds);
+
+        // 2. Uncapped vs capped YAML workflow on wire `30/20/0`:
+        let wire_30_20_0 = crate::testing::mock_api::MockLlmServer::builder()
+            .with_usage(30, 20, 0)
+            .with_default_response(crate::testing::mock_api::MockResponse::Text(
+                "STEP_OK".to_string(),
+            ))
+            .build()
+            .await;
+        let mut cfg = Config {
+            endpoint: format!("{}/v1", wire_30_20_0.url()),
+            model: "mock-model".to_string(),
+            ..Default::default()
+        };
+        cfg.retry.max_retries = 0;
+
+        let dir = tempfile::tempdir().unwrap();
+        let uncapped_client = std::sync::Arc::new(crate::api::ApiClient::new(&cfg).unwrap());
+        let mut uncapped_exec = WorkflowExecutor::new_with_config(&cfg.safety)
+            .with_async_llm_handler(build_workflow_llm_handler_with_safety(
+                uncapped_client,
+                cfg.model.clone(),
+                &cfg.safety,
+            ));
+        uncapped_exec
+            .load_yaml(
+                r#"
+name: uncapped_30_20_0
+steps:
+  - { id: s1, name: S1, type: llm, prompt: hello }
+"#,
+            )
+            .unwrap();
+        let uncapped_res = uncapped_exec
+            .execute("uncapped_30_20_0", HashMap::new(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(uncapped_res.status, WorkflowStatus::Completed);
+        assert_eq!(uncapped_res.telemetry.prompt_tokens, 30);
+        assert_eq!(uncapped_res.telemetry.completion_tokens, 20);
+        assert_eq!(uncapped_res.telemetry.measured_tokens(), 50);
+        assert_eq!(uncapped_res.telemetry.unmetered_llm_calls, 1);
+        let uncapped_tokens_line = workflow_tokens_line(&uncapped_res.telemetry);
+        assert!(
+            uncapped_tokens_line.contains("30 in / 20 out / 50 known total")
+                && !uncapped_tokens_line.contains("reported no token usage"),
+            "partial tokens must not be described as no token usage: {uncapped_tokens_line}"
+        );
+
+        let capped_client = std::sync::Arc::new(crate::api::ApiClient::new(&cfg).unwrap());
+        let mut capped_exec = WorkflowExecutor::new_with_config(&cfg.safety)
+            .with_async_llm_handler(build_workflow_llm_handler_with_safety(
+                capped_client,
+                cfg.model.clone(),
+                &cfg.safety,
+            ));
+        capped_exec
+            .load_yaml(
+                r#"
+name: capped_30_20_0
+max_tokens: 500
+steps:
+  - { id: s1, name: S1, type: llm, prompt: hello }
+  - { id: s2, name: S2, type: llm, prompt: must_not_run }
+"#,
+            )
+            .unwrap();
+        let capped_res = capped_exec
+            .execute("capped_30_20_0", HashMap::new(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(capped_res.status, WorkflowStatus::Failed);
+        assert!(!capped_res.step_results.contains_key("s2"));
+        assert_eq!(capped_res.telemetry.prompt_tokens, 30);
+        assert_eq!(capped_res.telemetry.completion_tokens, 20);
+        assert_eq!(capped_res.telemetry.measured_tokens(), 50);
+        assert_eq!(capped_res.telemetry.unmetered_llm_calls, 1);
+        let stop_msg = capped_res
+            .stop_reason
+            .as_ref()
+            .expect("stop_reason")
+            .to_string();
+        assert!(
+            stop_msg.contains("50 known tokens used") && !stop_msg.contains("measured tokens used"),
+            "incomplete budget stop must not claim measured tokens used: {stop_msg}"
+        );
+        wire_30_20_0.stop().await;
+
+        // 3. Round-2 API failure after a billed Round-1 tool call preserves Round-1 usage.
+        let sample_file = dir.path().join("sample.txt");
+        std::fs::write(&sample_file, "round-1 tool data\n").unwrap();
+        let round2_fail_srv = crate::testing::mock_api::MockLlmServer::builder()
+            .with_usage(40, 15, 55)
+            .with_tool_calls(vec![crate::testing::mock_api::MockToolCall {
+                id: "call_r1".to_string(),
+                name: "file_read".to_string(),
+                arguments: serde_json::json!({ "path": sample_file }).to_string(),
+            }])
+            .with_default_response(crate::testing::mock_api::MockResponse::Error {
+                status: 500,
+                body: r#"{"error":"round 2 upstream failure"}"#.to_string(),
+            })
+            .build()
+            .await;
+
+        let mut r2_cfg = Config {
+            endpoint: format!("{}/v1", round2_fail_srv.url()),
+            model: "mock-model".to_string(),
+            ..Default::default()
+        };
+        r2_cfg.retry.max_retries = 0;
+        r2_cfg.safety.allowed_paths = vec!["/**".to_string()];
+
+        let r2_client = std::sync::Arc::new(crate::api::ApiClient::new(&r2_cfg).unwrap());
+        let mut r2_exec = WorkflowExecutor::new_with_config(&r2_cfg.safety).with_async_llm_handler(
+            build_workflow_llm_handler_with_safety(r2_client, r2_cfg.model.clone(), &r2_cfg.safety),
+        );
+        r2_exec
+            .load_yaml(
+                r#"
+name: round2_failure_preserves_round1
+max_tokens: 500
+steps:
+  - id: tool_step
+    name: ToolStep
+    type: llm
+    prompt: "Read sample.txt and summarize."
+    tools: [file_read]
+"#,
+            )
+            .unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+        let r2_res = crate::tools::workspace_root::scope(
+            root,
+            r2_exec.execute(
+                "round2_failure_preserves_round1",
+                HashMap::new(),
+                dir.path().to_path_buf(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2_res.status, WorkflowStatus::Failed);
+        assert_eq!(r2_res.telemetry.llm_calls, 1);
+        assert_eq!(r2_res.telemetry.prompt_tokens, 40);
+        assert_eq!(r2_res.telemetry.completion_tokens, 15);
+        assert_eq!(r2_res.telemetry.total_tokens, 55);
+        assert_eq!(r2_res.telemetry.unmetered_llm_calls, 1);
+        let r2_tokens_line = workflow_tokens_line(&r2_res.telemetry);
+        assert!(
+            r2_tokens_line.contains("40 in / 15 out / 55 known total")
+                && !r2_tokens_line.contains("reported no token usage"),
+            "round-2 failure must preserve round-1 usage in workflow_tokens_line: {r2_tokens_line}"
+        );
+        round2_fail_srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn workflow_llm_w5_rejects_under_sum_zero_prompt_failed_floor_and_empty_attempts() {
+        // 1. Live wire `30/20/40` (raw total < prompt + completion) and `0/20/20` (zero prompt)
+        // must NOT be booked as W5 cap-complete: `has_unmetered_rounds` latches true,
+        // `unmetered_llm_calls == 1`, capped workflow stops before step 2,
+        // `workflow_tokens_line` prints `known total (incomplete; ...)`, and
+        // `stop_reason` never claims `measured tokens used`.
+        for (label, p, c, t, expected_known) in [
+            ("under_sum_30_20_40", 30u32, 20u32, 40u32, 50u64),
+            ("zero_prompt_0_20_20", 0u32, 20u32, 20u32, 20u64),
+        ] {
+            let srv = crate::testing::mock_api::MockLlmServer::builder()
+                .with_usage(p, c, t)
+                .with_default_response(crate::testing::mock_api::MockResponse::Text(
+                    "STEP_OK".to_string(),
+                ))
+                .build()
+                .await;
+            let mut cfg = Config {
+                endpoint: format!("{}/v1", srv.url()),
+                model: "mock-model".to_string(),
+                ..Default::default()
+            };
+            cfg.retry.max_retries = 0;
+
+            let dir = tempfile::tempdir().unwrap();
+            let client = std::sync::Arc::new(crate::api::ApiClient::new(&cfg).unwrap());
+            let mut exec = WorkflowExecutor::new_with_config(&cfg.safety).with_async_llm_handler(
+                build_workflow_llm_handler_with_safety(client, cfg.model.clone(), &cfg.safety),
+            );
+            exec.load_yaml(
+                r#"
+name: capped_w5_incomplete
+max_tokens: 500
+steps:
+  - { id: s1, name: S1, type: llm, prompt: hello }
+  - { id: s2, name: S2, type: llm, prompt: must_not_run }
+"#,
+            )
+            .unwrap();
+            let res = exec
+                .execute(
+                    "capped_w5_incomplete",
+                    HashMap::new(),
+                    dir.path().to_path_buf(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(res.status, WorkflowStatus::Failed, "{label}");
+            assert!(!res.step_results.contains_key("s2"), "{label}");
+            assert_eq!(res.telemetry.unmetered_llm_calls, 1, "{label}");
+            assert_eq!(res.telemetry.measured_tokens(), expected_known, "{label}");
+
+            let tokens_line = workflow_tokens_line(&res.telemetry);
+            assert!(
+                tokens_line.contains(&format!("{expected_known} known total"))
+                    && tokens_line.contains("incomplete"),
+                "{label}: expected incomplete known total line, got: {tokens_line}"
+            );
+            assert!(
+                !tokens_line.ends_with(&format!("{expected_known} total")),
+                "{label}: must not print unqualified total: {tokens_line}"
+            );
+
+            let stop_msg = res.stop_reason.as_ref().expect("stop_reason").to_string();
+            assert!(
+                stop_msg.contains(&format!("{expected_known} known tokens used"))
+                    && stop_msg.contains("incomplete")
+                    && !stop_msg.contains("measured tokens used"),
+                "{label}: budget stop reason must not call figure measured: {stop_msg}"
+            );
+            srv.stop().await;
+        }
+
+        // 2. Floor-failed `30/20/50` (`prompt_floor_verified == Some(false)`) and empty
+        // `completed_attempts` must also reject cap-completeness and mark the call unmetered.
+        let usage_30_20_50 = crate::api::types::Usage {
+            prompt_tokens: 30,
+            completion_tokens: 20,
+            total_tokens: 50,
+            ..Default::default()
+        };
+        let meta_ok = crate::api::types::ChatMetadata {
+            prompt_tokens: Some(30),
+            completion_tokens: Some(20),
+            total_tokens: Some(50),
+            prompt_floor_verified: Some(true),
+            ..Default::default()
+        };
+        assert!(
+            !meta_ok.is_w5_cap_complete(&usage_30_20_50, &[]),
+            "empty completed_attempts must never satisfy W5 cap-complete"
+        );
+
+        let floor_failed_meta = crate::api::types::ChatMetadata {
+            prompt_floor_verified: Some(false),
+            ..meta_ok
+        };
+        let floor_failed_attempt = crate::api::usage::UsageAttempt {
+            model: "mock-model".to_string(),
+            outcome: crate::api::usage::AttemptOutcome::Completed,
+            http_status: Some(200),
+            usage: Some(usage_30_20_50.clone()),
+            reported_fields: crate::api::usage::UsageCoverage::all(),
+            estimated_usage: None,
+            raw_usage: Some(usage_30_20_50.clone()),
+            raw_snapshots: Vec::new(),
+            expected_prompt_floor: Some(1500),
+            prompt_floor_verified: Some(false),
+        };
+        assert!(
+            !floor_failed_meta.is_w5_cap_complete(&usage_30_20_50, &[&floor_failed_attempt]),
+            "floor-failed 30/20/50 must fail W5 cap-completeness"
+        );
+
+        let floor_resp = crate::api::ChatResponse {
+            model: "mock-model".to_string(),
+            choices: vec![crate::api::types::Choice {
+                index: 0,
+                message: crate::api::types::Message::assistant("ok"),
+                reasoning_content: None,
+                finish_reason: Some("stop".to_string()),
+                logprobs: None,
+            }],
+            usage: usage_30_20_50,
+            ..Default::default()
+        };
+        let floor_out = workflow_llm_output_from_response_with_meta(floor_resp, &floor_failed_meta)
+            .expect("floor-failed output");
+        assert!(
+            floor_out.has_unmetered_rounds,
+            "floor-failed 30/20/50 must set has_unmetered_rounds = true"
+        );
+
+        let mut floor_exec = WorkflowExecutor::new()
+            .with_llm_handler(move |_p: &str, _c: &[String]| Ok(floor_out.clone()));
+        floor_exec
+            .load_yaml(
+                r#"
+name: capped_floor_fail
+max_tokens: 500
+steps:
+  - { id: s1, name: S1, type: llm, prompt: hello }
+  - { id: s2, name: S2, type: llm, prompt: must_not_run }
+"#,
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let floor_res = floor_exec
+            .execute(
+                "capped_floor_fail",
+                HashMap::new(),
+                dir.path().to_path_buf(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(floor_res.status, WorkflowStatus::Failed);
+        assert!(!floor_res.step_results.contains_key("s2"));
+        assert_eq!(floor_res.telemetry.unmetered_llm_calls, 1);
+        let floor_line = workflow_tokens_line(&floor_res.telemetry);
+        assert!(
+            floor_line.contains("50 known total") && floor_line.contains("incomplete"),
+            "{floor_line}"
+        );
+        let floor_stop = floor_res
+            .stop_reason
+            .as_ref()
+            .expect("stop_reason")
+            .to_string();
+        assert!(
+            floor_stop.contains("50 known tokens used")
+                && !floor_stop.contains("measured tokens used"),
+            "{floor_stop}"
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_completion_line_qualifies_partial_loop_skips() {
+        let yaml = r#"
+name: partial_loop_skip_wf
+description: Loop where one iteration completes and another is skipped
+steps:
+  - id: run_loop
+    name: Run loop
+    type: loop
+    for: item
+    in: "ok, fail"
+    do:
+      - gate
+      - body
+  - id: gate
+    name: Optional gate
+    type: shell
+    command: "test ${item} = ok"
+    required: false
+  - id: body
+    name: Optional body depending on gate
+    type: log
+    message: "ran ${item}"
+    depends_on: [gate]
+    required: false
+  - id: check_body_success
+    name: Check success(body) and success(run_loop)
+    type: condition
+    if: "success(body)"
+    then: [on_clean]
+    else: [check_loop_success]
+  - id: check_loop_success
+    name: Check success(run_loop)
+    type: condition
+    if: "success(run_loop)"
+    then: [on_clean]
+    else: [on_not_clean]
+  - id: on_clean
+    name: Clean branch
+    type: log
+    message: "falsely_clean"
+  - id: on_not_clean
+    name: Non-clean branch
+    type: log
+    message: "detected_skipped_iteration"
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let mut exec = WorkflowExecutor::new();
+        exec.load_yaml(yaml).unwrap();
+        let result = exec
+            .execute(
+                "partial_loop_skip_wf",
+                HashMap::new(),
+                dir.path().to_path_buf(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.status, WorkflowStatus::Completed);
+        assert_eq!(
+            result.step_results["body@0"].status,
+            crate::workflows::StepStatus::Completed
+        );
+        assert_eq!(
+            result.step_results["body@1"].status,
+            crate::workflows::StepStatus::Skipped
+        );
+        assert_eq!(
+            result.step_results["body"].status,
+            crate::workflows::StepStatus::Skipped,
+            "mixed completed+skipped loop body must NOT settle as StepStatus::Completed"
+        );
+        assert_eq!(
+            result.step_results["run_loop"].status,
+            crate::workflows::StepStatus::Skipped,
+            "parent loop step must NOT settle as StepStatus::Completed when any iteration was skipped"
+        );
+        assert!(!result.step_results.contains_key("on_clean"));
+        assert_eq!(
+            result.step_results["on_not_clean"].status,
+            crate::workflows::StepStatus::Completed
+        );
+
+        let line = workflow_completion_line(&result);
+        assert!(
+            !line.contains("Workflow completed successfully"),
+            "workflow_completion_line must not claim clean success when loop iterations were skipped: {line}"
+        );
+        assert!(
+            !line.contains("steps finished"),
+            "workflow_completion_line must not claim steps finished when skips occurred: {line}"
+        );
+        assert!(
+            line.contains("1 loop iteration(s) skipped"),
+            "expected skipped-iteration caveat in completion line: {line}"
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_completion_line_emits_both_loop_iteration_and_top_level_step_skips() {
+        let yaml = r#"
+name: mixed_loop_and_top_skip_wf
+description: Loop with skipped iteration plus distinct top-level skipped step
+steps:
+  - id: run_loop
+    name: Run loop
+    type: loop
+    for: item
+    in: "ok, fail"
+    do:
+      - gate
+      - body
+  - id: gate
+    name: Optional gate
+    type: shell
+    command: "test ${item} = ok"
+    required: false
+  - id: body
+    name: Optional body
+    type: log
+    message: "ran ${item}"
+    depends_on: [gate]
+    required: false
+  - id: top_gate
+    name: Failing optional top gate
+    type: shell
+    command: "test no = yes"
+    required: false
+  - id: top_dependent
+    name: Skipped top-level step
+    type: log
+    message: "must_be_skipped"
+    depends_on: [top_gate]
+    required: false
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let mut exec = WorkflowExecutor::new();
+        exec.load_yaml(yaml).unwrap();
+        let result = exec
+            .execute(
+                "mixed_loop_and_top_skip_wf",
+                HashMap::new(),
+                dir.path().to_path_buf(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.status, WorkflowStatus::Completed);
+        assert_eq!(
+            result.step_results["body@1"].status,
+            crate::workflows::StepStatus::Skipped
+        );
+        assert_eq!(
+            result.step_results["top_dependent"].status,
+            crate::workflows::StepStatus::Skipped
+        );
+
+        let line = workflow_completion_line(&result);
+        assert!(
+            line.contains("1 loop iteration(s) skipped")
+                && line.contains("1 step(s) skipped")
+                && !line.contains("steps finished")
+                && !line.contains("Workflow completed successfully"),
+            "expected both loop-iteration and top-level skip caveats without 'steps finished': {line}"
+        );
+
+        let dry_verdict = verify_swl_dry_run_completion("mixed_loop_and_top_skip_wf", &result);
+        assert!(
+            dry_verdict.is_err(),
+            "SWL dry-run verifier must exit non-zero when skips occurred: {dry_verdict:?}"
+        );
+    }
+
+    #[test]
+    fn swl_dry_run_completion_fails_closed_on_non_completed_status_or_skips() {
+        let clean = crate::workflows::WorkflowResult {
+            workflow_name: "clean_swl".to_string(),
+            run_id: None,
+            status: WorkflowStatus::Completed,
+            step_results: HashMap::new(),
+            outputs: HashMap::new(),
+            duration_ms: 15,
+            logs: std::collections::VecDeque::new(),
+            telemetry: crate::workflows::WorkflowTelemetry::default(),
+            stop_reason: None,
+        };
+        let ok_line = verify_swl_dry_run_completion("clean_swl", &clean)
+            .expect("clean Completed result should pass SWL dry-run check");
+        assert_eq!(ok_line, "Workflow completed successfully in 15ms");
+
+        // Non-Completed status (e.g. Paused / Cancelled) must fail closed.
+        for bad_status in [WorkflowStatus::Paused, WorkflowStatus::Cancelled] {
+            let mut non_completed = clean.clone();
+            non_completed.status = bad_status;
+            let err = verify_swl_dry_run_completion("clean_swl", &non_completed)
+                .expect_err("non-Completed SWL dry-run status must exit non-zero");
+            assert!(
+                err.to_string().contains("ended with status"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Completed status with a skipped step or skipped loop iteration must fail closed.
+        let mut with_iter_skip = clean.clone();
+        with_iter_skip.step_results.insert(
+            "body@0".to_string(),
+            crate::workflows::StepResult {
+                step_id: "body".to_string(),
+                status: crate::workflows::StepStatus::Skipped,
+                output: None,
+                error: Some("dep skipped".to_string()),
+                duration_ms: 0,
+                retry_count: 0,
+            },
+        );
+        let skip_err = verify_swl_dry_run_completion("clean_swl", &with_iter_skip)
+            .expect_err("SWL dry-run with skipped iteration must exit non-zero");
+        assert!(
+            skip_err.to_string().contains("1 loop iteration(s) skipped"),
+            "unexpected skip error: {skip_err}"
+        );
     }
 }

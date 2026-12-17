@@ -3613,13 +3613,12 @@ impl Agent {
         // Leak check (deterministic, once per mutation snapshot):
         // census-discovered sensitive identifiers must not appear in files
         // changed this run — the sourcemap private-* failure class, caught
-        // with zero model calls. The latch is the mutation sequence the last
-        // scan covered, NOT a global once-per-task bool: re-completing at the
-        // same snapshot skips the rescan (so a model that justified a hit is
-        // not re-blocked and the gate cannot livelock), but any mutation
-        // after a scan — e.g. a rebuild that embeds a census identifier —
-        // advances the sequence and the new snapshot is scanned on the next
-        // completion attempt (review finding #13).
+        // with zero model calls. The latch records the mutation sequence of a
+        // CLEAN scan ONLY (`hits.is_empty()`): a scan that finds a leak leaves
+        // `leak_check_scanned_mutation_sequence` unlatched so repeated
+        // completion attempts at the same snapshot keep blocking until a
+        // mutation removes the leak, while an unchanged clean snapshot is not
+        // rescanned until a later mutation advances `mutation_sequence`.
         if !is_read_only
             && self
                 .leak_check_scanned_mutation_sequence
@@ -3692,20 +3691,23 @@ impl Agent {
                         .to_string(),
                 );
             }
-            self.leak_check_scanned_mutation_sequence
-                .store(scanned_sequence, std::sync::atomic::Ordering::Relaxed);
             if !hits.is_empty() {
+                // Never latch `leak_check_scanned_mutation_sequence` when a
+                // leak was found: subsequent completion attempts at the same
+                // snapshot must continue to block until a mutation removes the
+                // leaked census identifier from output artifacts.
                 return Some(format!(
-                    "LEAK CHECK — completion blocked (fires once per code snapshot). Output artifacts \
+                    "LEAK CHECK — completion blocked. Output artifacts \
                      contain input-side sensitive identifiers:\n{}\n\
-                     Remove each leak (or state precisely why the identifier is safe to \
-                     publish), then complete.",
+                     Remove each leak from the output artifacts, then complete.",
                     hits.iter()
                         .map(|h| format!("- {h}"))
                         .collect::<Vec<_>>()
                         .join("\n")
                 ));
             }
+            self.leak_check_scanned_mutation_sequence
+                .store(scanned_sequence, std::sync::atomic::Ordering::Relaxed);
         }
 
         // Audit ledger (deterministic, every completion attempt): findings
@@ -4128,6 +4130,7 @@ impl Agent {
         if self.is_cancelled() {
             return Some("cancelled".to_string());
         }
+        let attempts_before = self.client.usage_attempts().len();
         let response = match self.cancelable_side_chat(messages, spec).await {
             Ok(resp) => resp,
             Err(e) => {
@@ -4154,10 +4157,49 @@ impl Agent {
             response.usage.prompt_tokens as u64,
             response.usage.completion_tokens as u64,
         );
-        self.emit_event(AgentEvent::TokenUsage {
-            prompt_tokens: response.usage.prompt_tokens as u64,
-            completion_tokens: response.usage.completion_tokens as u64,
-        });
+        let all_attempts = self.client.usage_attempts();
+        let side_attempts = all_attempts.get(attempts_before..).unwrap_or(&[]);
+        let usage_complete = !side_attempts.is_empty()
+            && side_attempts
+                .iter()
+                .all(|a| a.reported_fields.is_complete() && a.estimated_usage.is_none())
+            && response.usage.total_tokens > 0
+            && response.usage.is_complete_for_budget();
+        if usage_complete {
+            self.emit_event(AgentEvent::TokenUsageWithTotal {
+                prompt_tokens: response.usage.prompt_tokens as u64,
+                completion_tokens: response.usage.completion_tokens as u64,
+                total_tokens: response.usage.total_tokens as u64,
+            });
+        } else {
+            let (acct_prompt, acct_completion) = if side_attempts.is_empty() {
+                (
+                    response.usage.prompt_tokens as u64,
+                    response.usage.completion_tokens as u64,
+                )
+            } else {
+                side_attempts.iter().fold((0u64, 0u64), |(p, c), a| {
+                    let rep_p = a.usage.as_ref().map_or(0, |u| u.prompt_tokens as u64);
+                    let rep_c = a.usage.as_ref().map_or(0, |u| u.completion_tokens as u64);
+                    let est_p = a
+                        .estimated_usage
+                        .as_ref()
+                        .map_or(0, |u| u.prompt_tokens as u64);
+                    let est_c = a
+                        .estimated_usage
+                        .as_ref()
+                        .map_or(0, |u| u.completion_tokens as u64);
+                    (
+                        p.saturating_add(rep_p).saturating_add(est_p),
+                        c.saturating_add(rep_c).saturating_add(est_c),
+                    )
+                })
+            };
+            self.emit_event(AgentEvent::TokenUsageIncomplete {
+                prompt_tokens: acct_prompt,
+                completion_tokens: acct_completion,
+            });
+        }
         let text = response
             .choices
             .first()

@@ -20,17 +20,62 @@
 //! - Code verification with `cargo_check` tool
 //! - Test execution with `cargo_test` tool (if tests are created)
 
-use anyhow::Result;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
 use selfware::agent::Agent;
 use selfware::config::{AgentConfig, Config, ExecutionMode, SafetyConfig};
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    println!("=== Selfware Run Task Example ===\n");
+struct IsolatedTaskWorkspace {
+    original_cwd: PathBuf,
+    /// Dropped AFTER `original_cwd` is restored so Windows/Unix never deletes the active CWD.
+    temp_dir: tempfile::TempDir,
+    canonical_path: PathBuf,
+}
 
-    // Create configuration programmatically
-    // This is useful when you want to override defaults
-    let config = Config {
+impl IsolatedTaskWorkspace {
+    fn enter() -> Result<Self> {
+        let original_cwd =
+            std::env::current_dir().context("failed to read caller working directory")?;
+        let temp_dir =
+            tempfile::tempdir().context("failed to create isolated task temporary directory")?;
+        let canonical_path = temp_dir
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| temp_dir.path().to_path_buf());
+        std::env::set_current_dir(&canonical_path).with_context(|| {
+            format!(
+                "failed to enter isolated task directory {}",
+                canonical_path.display()
+            )
+        })?;
+        Ok(Self {
+            original_cwd,
+            temp_dir,
+            canonical_path,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.canonical_path
+    }
+
+    fn allowed_glob(&self) -> String {
+        format!("{}/**", self.canonical_path.display())
+    }
+}
+
+impl Drop for IsolatedTaskWorkspace {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.original_cwd);
+        // `self.temp_dir` drops immediately after `drop()` completes, cleaning up
+        // only the isolated temporary workspace and never touching `original_cwd`.
+        let _ = self.temp_dir.path();
+    }
+}
+
+fn build_example_config(workspace: &IsolatedTaskWorkspace) -> Config {
+    Config {
         // LLM endpoint - change this to your backend
         endpoint: std::env::var("SELFWARE_ENDPOINT")
             .unwrap_or_else(|_| "http://localhost:8000/v1".to_string()),
@@ -49,10 +94,9 @@ async fn main() -> Result<()> {
             .ok()
             .map(selfware::config::RedactedString::new),
 
-        // Safety configuration
+        // Safety configuration scoped strictly to the isolated TempDir
         safety: SafetyConfig {
-            // Allow operations in current directory and subdirectories
-            allowed_paths: vec!["./**".to_string()],
+            allowed_paths: vec![workspace.allowed_glob()],
             // Prevent access to sensitive files
             denied_paths: vec!["**/.env".to_string(), "**/secrets/**".to_string()],
             // Protect main branches from direct pushes
@@ -83,31 +127,20 @@ async fn main() -> Result<()> {
             ..Default::default()
         },
 
-        // Use YOLO mode for this example so verification tools can run
-        // in non-interactive environments.
+        // Use YOLO mode inside the isolated TempDir so verification tools can run
+        // in non-interactive environments without touching the caller's working tree.
         execution_mode: ExecutionMode::Yolo,
 
         resources: selfware::config::ResourcesConfig::default(),
-
-        // YOLO mode settings (not used in AutoEdit mode)
         yolo: Default::default(),
-
-        // UI settings
         ui: Default::default(),
-
-        // Continuous-work settings
         continuous_work: Default::default(),
-
-        // API retry settings
         retry: Default::default(),
-
         concurrency: Default::default(),
         evolution: Default::default(),
         models: Default::default(),
         context_mode: Default::default(),
         context_fit_ratio: Default::default(),
-
-        // CLI-only flags (not persisted in config)
         compact_mode: false,
         verbose_mode: false,
         show_tokens: false,
@@ -117,6 +150,7 @@ async fn main() -> Result<()> {
         hooks: Vec::new(),
         computer: Default::default(),
         review: Default::default(),
+        phi: Default::default(),
         cache: Default::default(),
         plan_mode: false,
         debug: Default::default(),
@@ -125,19 +159,28 @@ async fn main() -> Result<()> {
         workloads: Default::default(),
         workload_overrides: Vec::new(),
         sources: Default::default(),
-    };
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    println!("=== Selfware Run Task Example ===\n");
+
+    let workspace = IsolatedTaskWorkspace::enter()?;
+    let config = build_example_config(&workspace);
 
     println!("Configuration:");
     println!("  Endpoint: {}", config.endpoint);
     println!("  Model: {}", config.model);
     println!("  Mode: {:?}", config.execution_mode);
+    println!("  Isolated workspace: {}", workspace.path().display());
     println!("  Max iterations: {}", config.agent.max_iterations);
     println!();
 
-    // Create the agent with our configuration
+    // Create the agent with our isolated configuration
     let mut agent = Agent::new(config).await?;
 
-    // Define the task
+    // Define the task (executed inside the isolated TempDir)
     let task = r#"
         Create a simple Rust module that implements a basic calculator.
         The module should:
@@ -152,20 +195,13 @@ async fn main() -> Result<()> {
     println!("Running task:\n{}\n", task.trim());
     println!("--- Agent Output ---\n");
 
-    // Run the task
-    // The agent will:
-    // 1. Plan the approach
-    // 2. Create the calculator.rs file
-    // 3. Verify compilation
-    // 4. Report completion
     let start = std::time::Instant::now();
     let task_result = agent.run_task(task).await;
     let duration = start.elapsed();
 
-    // Always clean up generated file, even on failure.
-    if std::path::Path::new("calculator.rs").exists() {
-        let _ = std::fs::remove_file("calculator.rs");
-    }
+    // Restore caller CWD and drop the isolated TempDir cleanly (never deleting files
+    // in the caller's original working directory).
+    drop(workspace);
 
     task_result?;
 
@@ -173,4 +209,58 @@ async fn main() -> Result<()> {
     println!("Duration: {:.2}s", duration.as_secs_f64());
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolated_workspace_never_deletes_caller_calculator_rs() {
+        let caller_dir = tempfile::tempdir().expect("caller tempdir");
+        let caller_canonical = caller_dir
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| caller_dir.path().to_path_buf());
+        let preexisting_calc = caller_canonical.join("calculator.rs");
+        std::fs::write(
+            &preexisting_calc,
+            "// user's precious work\npub fn keep() {}\n",
+        )
+        .expect("write preexisting calculator.rs");
+
+        let prior_process_cwd = std::env::current_dir().expect("process cwd");
+        std::env::set_current_dir(&caller_canonical).expect("enter caller dir");
+
+        let isolated_path = {
+            let ws = IsolatedTaskWorkspace::enter().expect("enter isolated workspace");
+            let ws_path = ws.path().to_path_buf();
+            assert_ne!(ws_path, caller_canonical);
+
+            let cfg = build_example_config(&ws);
+            assert_eq!(
+                cfg.safety.allowed_paths,
+                vec![format!("{}/**", ws_path.display())]
+            );
+
+            // Simulate the agent writing `calculator.rs` inside the isolated workspace.
+            std::fs::write(ws_path.join("calculator.rs"), "pub fn generated() {}\n")
+                .expect("write generated calculator.rs");
+            ws_path
+        };
+
+        // Restored back to caller CWD; isolated workspace removed; user's calculator.rs intact.
+        let restored_cwd = std::env::current_dir()
+            .expect("restored cwd")
+            .canonicalize()
+            .unwrap();
+        std::env::set_current_dir(&prior_process_cwd).expect("restore test runner cwd");
+
+        assert_eq!(restored_cwd, caller_canonical);
+        assert!(!isolated_path.exists());
+        assert_eq!(
+            std::fs::read_to_string(&preexisting_calc).expect("user calculator.rs must survive"),
+            "// user's precious work\npub fn keep() {}\n"
+        );
+    }
 }

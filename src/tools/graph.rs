@@ -104,6 +104,12 @@ fn merge_scan_omissions(
             json!(omissions.invalid_utf8_files),
         );
     }
+    if omissions.pruned_private_dirs > 0 {
+        dropped.insert(
+            "pruned_private_dirs".into(),
+            json!(omissions.pruned_private_dirs),
+        );
+    }
     if omissions.private_root_refused {
         dropped.insert("private_root_refused".into(), json!(true));
     }

@@ -214,6 +214,12 @@ enum LoopMode {
     Resume,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopSegmentExit {
+    Finished,
+    AutoContinue,
+}
+
 pub(super) fn is_fatal_loop_error(error: &anyhow::Error) -> bool {
     if super::assistant_response::is_terminal_api_client_error(error) {
         return true;
@@ -426,6 +432,13 @@ pub(super) fn credited_verification_verdict(
 /// "outcome: completed" and exit 0 for a task that did not get done
 /// (AGENTS.md rule 3). Non-failure verdicts (`Success`, `NoChange`) and
 /// existing errors pass through unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NaturalProgressAction {
+    FinishAll,
+    CompleteCurrentPhase,
+    None,
+}
+
 pub(super) fn failure_verdict_as_error(
     result: Result<()>,
     verdict: Option<&FailureMode>,
@@ -809,14 +822,29 @@ impl Agent {
         }
     }
 
+    /// True when any LLM call in the current task contributed tokenizer
+    /// fallback estimates instead of complete provider-reported token counts.
+    pub(crate) fn current_task_has_estimated_fallback(&self) -> bool {
+        let agent_key = std::sync::Arc::as_ptr(&self.esc_paused) as usize;
+        super::session_usage::agent_task_has_estimated_fallback(agent_key)
+            || self.client.usage_attempts().iter().any(|a| {
+                a.estimated_usage.as_ref().is_some_and(|e| {
+                    e.prompt_tokens > 0 || e.completion_tokens > 0 || e.total_tokens > 0
+                })
+            })
+    }
+
     /// Session-wide usage: every finished task plus the current one.
     pub(crate) fn session_usage(&self) -> super::session_usage::SessionUsage {
-        self.session_usage_prior
-            .with_task(&self.current_task_usage())
+        self.session_usage_prior.with_task_estimated(
+            &self.current_task_usage(),
+            self.current_task_has_estimated_fallback(),
+        )
     }
 
     /// OpenRouter-equivalent dollar value saved and token speed (`tok/s`) for
-    /// the current task, or `None` when no tokens were consumed.
+    /// the current task, or `None` unless the model is in the explicit reference
+    /// pricing table AND completed provider usage receipts reported `cached_tokens > 0`.
     pub(crate) fn current_openrouter_savings(
         &self,
         task_usage: &super::session_usage::TaskUsage,
@@ -828,18 +856,22 @@ impl Agent {
         let attempts = self.client.usage_attempts();
         let (cached, tok_per_sec) =
             super::session_usage::measure_cache_and_speed(&shapes, &attempts);
-        Some(super::session_usage::OpenRouterSavings::compute(
+        if cached == 0 {
+            return None;
+        }
+        super::session_usage::OpenRouterSavings::compute(
             &self.config.model,
             task_usage.prompt_tokens,
             cached,
             task_usage.completion_tokens,
             task_usage.cost_usd,
             tok_per_sec,
-        ))
+        )
     }
 
     /// OpenRouter-equivalent dollar value saved and token speed (`tok/s`) across
-    /// the interactive session, or `None` when no tokens were consumed.
+    /// the interactive session, or `None` unless the model is in the explicit
+    /// reference pricing table AND completed provider usage receipts reported `cached_tokens > 0`.
     pub(crate) fn session_openrouter_savings(
         &self,
     ) -> Option<super::session_usage::OpenRouterSavings> {
@@ -851,14 +883,17 @@ impl Agent {
         let attempts = self.client.usage_attempts();
         let (cached, tok_per_sec) =
             super::session_usage::measure_cache_and_speed(&shapes, &attempts);
-        Some(super::session_usage::OpenRouterSavings::compute(
+        if cached == 0 {
+            return None;
+        }
+        super::session_usage::OpenRouterSavings::compute(
             &self.config.model,
             usage.prompt_tokens,
             cached,
             usage.completion_tokens,
             usage.cost_usd,
             tok_per_sec,
-        ))
+        )
     }
 
     /// Main-loop share of `session_usage` (provider-reported).
@@ -1009,11 +1044,15 @@ impl Agent {
         // (`preexisting_failure_notes`), never as a pass.
         let gate = self.credited_gate_report().and_then(|report| {
             gate_verdict_from_checks_that_ran(report).map(|(passed, n)| {
-                let only_preexisting_failed = report
+                let any_not_run = report.checks.iter().any(|c| c.not_run);
+                let mut ran_failed = report
                     .checks
                     .iter()
                     .filter(|c| !c.not_run && !c.passed)
-                    .all(|c| {
+                    .peekable();
+                let only_preexisting_failed = !any_not_run
+                    && ran_failed.peek().is_some()
+                    && ran_failed.all(|c| {
                         let id = format!("gate:{}", c.check_type.as_str());
                         preexisting.iter().any(|r| r.check_id == id)
                     });
@@ -1234,10 +1273,7 @@ impl Agent {
         let owner = crate::resources::Owner::new().with_agent(self.agent_id.clone());
         let result = crate::resources::context::scope(
             owner.clone(),
-            Box::pin(crate::tools::workspace_root::scope(
-                root,
-                self.run_task_in_root(task),
-            )),
+            self.run_task_in_root_boxed(root, task),
         )
         .await;
         let effects = self.lifecycle_finish(&result);
@@ -1526,6 +1562,9 @@ impl Agent {
         // accumulators and the API ledger are reset below; otherwise /cost
         // and /quit in a multi-task REPL only ever saw the last task.
         self.session_usage_prior = self.session_usage();
+        super::session_usage::clear_agent_task_estimated_fallback(std::sync::Arc::as_ptr(
+            &self.esc_paused,
+        ) as usize);
         self.cumulative_token_usage = crate::observability::dashboard::TokenUsage::default();
         self.cumulative_cost_usd = 0.0;
         self.task_start_time = std::time::Instant::now();
@@ -1795,21 +1834,25 @@ impl Agent {
         let census_requested = super::input_census::task_requests_data_inventory(task);
         if census_requested && super::input_census::census_applies(task) {
             let census = super::input_census::census_task_inputs(&super::current_project_root());
+            let census_empty =
+                census.key_paths.is_empty() && census.suspicious_identifiers.is_empty();
             self.input_census_suspicious = census.suspicious_identifiers.clone();
-            self.input_census_truncated =
-                if !self.input_census_suspicious.is_empty() || census.suspicious_truncated {
-                    census.truncated || census.suspicious_truncated
-                } else {
-                    false
-                };
+            self.input_census_truncated = census.truncated || census.suspicious_truncated;
             self.input_census_note = census.render();
-            if let Some(note) = &self.input_census_note {
+            let detail = if let Some(note) = &self.input_census_note {
                 self.messages
                     .push(Message::user(super::input_census::census_directive(note)));
-            }
+                if census_empty && self.input_census_truncated {
+                    "truncated_empty (truncation warning injected)".to_string()
+                } else {
+                    "applied".to_string()
+                }
+            } else {
+                "empty (no data inputs found)".to_string()
+            };
             self.emit_progress(super::progress::ProgressEvent::TurnDecision {
                 decision: "input_census".to_string(),
-                detail: "applied".to_string(),
+                detail,
             });
         } else if census_requested {
             // The task asked for an inventory but carries its own payload:
@@ -2120,6 +2163,43 @@ impl Agent {
     /// 3-deep auto-continue chain never reserve the recursive child future on
     /// the caller's stack before moving it into `Box`.
     #[inline(never)]
+    fn run_task_in_root_boxed<'a>(
+        &'a mut self,
+        root: crate::tools::workspace_root::WorkspaceRoot,
+        task: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(crate::tools::workspace_root::scope(
+            root,
+            self.run_task_in_root(task),
+        ))
+    }
+
+    #[inline(never)]
+    fn continue_execution_in_root_boxed(
+        &mut self,
+        root: crate::tools::workspace_root::WorkspaceRoot,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(crate::tools::workspace_root::scope(
+            root,
+            self.continue_execution_in_root(),
+        ))
+    }
+
+    #[inline(never)]
+    fn run_execution_loop_inner_boxed<'a>(
+        &'a mut self,
+        root: crate::tools::workspace_root::WorkspaceRoot,
+        task_description: &'a str,
+        mode: LoopMode,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<LoopSegmentExit>> + Send + 'a>>
+    {
+        Box::pin(crate::tools::workspace_root::scope(
+            root,
+            self.run_execution_loop_inner(task_description, mode),
+        ))
+    }
+
+    #[inline(never)]
     fn continue_execution_segment_boxed(
         &mut self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
@@ -2174,10 +2254,10 @@ impl Agent {
     async fn continue_execution_segment(&mut self) -> Result<()> {
         // See `run_task`: resolve against this agent's workspace root.
         let root = self.tools.workspace_root().clone();
-        crate::tools::workspace_root::scope(root, self.continue_execution_in_root()).await
+        self.continue_execution_in_root_boxed(root).await
     }
 
-    async fn continue_execution_in_root(&mut self) -> Result<()> {
+    async fn prepare_continue_execution_in_root(&mut self) -> String {
         // Reset the wall-clock budget baseline to the resume point. Without this,
         // the loop's max-seconds timeout is measured from the ORIGINAL run_task
         // start (or agent creation if resumed in a fresh process), so a task
@@ -2229,7 +2309,11 @@ impl Agent {
                     steps
                 });
         }
+        task_description
+    }
 
+    async fn continue_execution_in_root(&mut self) -> Result<()> {
+        let task_description = self.prepare_continue_execution_in_root().await;
         self.run_execution_loop_boxed(&task_description, LoopMode::Resume)
             .await
     }
@@ -2399,16 +2483,11 @@ impl Agent {
                 });
             }
             record_state_transition("Failed", "Completed");
-            if let Some(progress) = progress {
-                progress.finish_all();
-            }
-            self.finalize_natural_completion(task_description).await;
+            let fm = self.finalize_natural_completion(task_description).await;
             if self.is_cancelled() {
                 return false;
             }
-            if let Err(e) = self.complete_checkpoint() {
-                warn!("Failed to save completed checkpoint: {}", e);
-            }
+            self.settle_natural_completion(&fm, progress, NaturalProgressAction::FinishAll);
             true
         })
     }
@@ -2428,48 +2507,32 @@ impl Agent {
     /// when no continuation should fire (the run is unproductive, or the
     /// adaptive-extension ceiling was not actually reached) and the caller
     /// falls through to the existing typed-failure path.
-    async fn maybe_auto_continue(&mut self, task_description: &str) -> Option<Result<()>> {
+    /// Prepare an auto-checkpoint-and-continue transition (long-task caps,
+    /// USER-APPROVED policy).
+    ///
+    /// Returns `true` when the boundary checkpoint was persisted and the loop
+    /// budget was reset for an immediate iterative continuation segment inside
+    /// [`Self::run_execution_loop`] (popping the finished segment's poll frame
+    /// instead of recursing 3 levels deep on the C call stack).
+    fn prepare_auto_continue(&mut self, task_description: &str) -> bool {
         // Same progress criterion as the adaptive extension (loop 13): the
         // last turns must each show a non-error tool result with no repeated
         // identical call. Anything less is not progress and keeps the
         // existing MaxIterations failure for unproductive runs.
         const PROGRESS_WINDOW: usize = 5;
         if !super::loop_control::productive_streak(&self.recent_turn_progress, PROGRESS_WINDOW) {
-            return None;
+            return false;
         }
         if self.finish_stall_withholds_budget() {
-            return None;
+            return false;
         }
-        // Only chain after the cheaper in-place mechanism is spent: while any
-        // +25% adaptive grant is still available the pre-arm extension check
-        // consumes it instead. This guard is defensive — the pre-arm check
-        // runs first, so a productive cap-hit with room left never reaches
-        // here — and keeps the +25%×4 grant behavior byte-for-byte intact.
         if !self.loop_control.extension_ceiling_reached() {
-            return None;
+            return false;
         }
 
-        // Fold the current segment's wall time into the cumulative counter
-        // AND re-baseline the per-segment clock TOGETHER, THEN persist the
-        // boundary checkpoint: the wall budget is measured as
-        // `prior_elapsed_secs + task_start_time.elapsed()`, so folding
-        // without resetting the clock would count the closing segment once
-        // in the fold and AGAIN in the persisted `elapsed_wall_secs` (and in
-        // the chained segment's in-process enforcement) — the double-count
-        // review finding. The later `continue_execution` re-baseline is
-        // harmless: the accumulated total already lives in
-        // `prior_elapsed_secs`, and a manual `Agent::resume` receives the
-        // same total via the checkpoint.
         self.prior_elapsed_secs = self.budget_elapsed_secs();
         self.task_start_time = std::time::Instant::now();
 
-        // Register the chain BEFORE the write so the persisted checkpoint
-        // carries the count INCLUDING this continuation (a crash mid-chain
-        // must restore a budget that already accounts for it). If the write
-        // fails, the chain never ran: revert the registration and stop — the
-        // run falls back to the existing typed failure WITHOUT the
-        // "checkpointed and continuing" claim (honest status, AGENTS.md rule
-        // 3: never claim a checkpoint that was not persisted).
         let chain_number = self.loop_control.register_auto_continue();
         if let Err(e) = self.save_checkpoint_forced(task_description) {
             self.loop_control.unregister_auto_continue();
@@ -2477,7 +2540,7 @@ impl Agent {
                 "Auto-continue aborted: failed to persist the boundary checkpoint ({}) — stopping instead of continuing without a resume point",
                 e
             );
-            return None;
+            return false;
         }
 
         info!(
@@ -2509,22 +2572,44 @@ impl Agent {
         // budget (iteration → 0, cap → original, adaptive extensions → fresh)
         // while the step counter keeps counting across the chain.
         self.loop_control.reset_budget_for_resume();
+        true
+    }
 
-        // `continue_execution` re-enters `run_execution_loop_inner`, whose
-        // `Failed` arm calls back into this helper — a type-level recursive
-        // future. Box the edge via an `#[inline(never)]` constructor so the
-        // future is built directly on the heap; runtime depth stays bounded by
-        // [`MAX_AUTO_CONTINUES`] (3 chains per task).
+    #[cfg(test)]
+    async fn maybe_auto_continue(&mut self, task_description: &str) -> Option<Result<()>> {
+        if !self.prepare_auto_continue(task_description) {
+            return None;
+        }
         Some(self.continue_execution_segment_boxed().await)
     }
 
     async fn run_execution_loop(&mut self, task_description: &str, mode: LoopMode) -> Result<()> {
-        // Each segment classifies its own outcome; a stale verdict from a
-        // previous segment must not decide this one's exit status.
-        self.last_run_failure_mode = None;
-        // A resumed loop may start directly in Executing.
-        self.lifecycle_note_loop_state();
-        let result = self.run_execution_loop_inner(task_description, mode).await;
+        let mut current_task = task_description.to_string();
+        let mut current_mode = mode;
+        let result = loop {
+            // Each segment classifies its own outcome; a stale verdict from a
+            // previous segment must not decide this one's exit status.
+            self.last_run_failure_mode = None;
+            // A resumed loop may start directly in Executing.
+            self.lifecycle_note_loop_state();
+            let root = self.tools.workspace_root().clone();
+            match self
+                .run_execution_loop_inner_boxed(root, &current_task, current_mode)
+                .await
+            {
+                Ok(LoopSegmentExit::AutoContinue) => {
+                    let next_root = self.tools.workspace_root().clone();
+                    current_task = crate::tools::workspace_root::scope(
+                        next_root,
+                        self.prepare_continue_execution_in_root(),
+                    )
+                    .await;
+                    current_mode = LoopMode::Resume;
+                }
+                Ok(LoopSegmentExit::Finished) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
         // The client raises typed budget stops mid-call: WallClockBudgetExceeded
         // (deadline hit an in-flight call), CallTimeBudgetExceeded (one call
         // past agent.max_call_secs) and UsageBudgetExceeded (token/cost cap).
@@ -2547,7 +2632,7 @@ impl Agent {
                 }
             });
             if let Some(reason) = budget_reason.filter(|_| !self.failure_mode_finalized) {
-                self.record_task_outcome(
+                self.record_typed_task_outcome(
                     task_description,
                     Outcome::Partial,
                     OutcomeDetail::Failure(&reason),
@@ -2562,9 +2647,35 @@ impl Agent {
                 // Carry the final answer (may be empty if it already streamed
                 // live and was committed turn-by-turn — the TUI treats an empty
                 // message as "just finalize", avoiding a duplicate/placeholder
-                // line).
+                // line). Emit `AgentEvent::Completed` ONLY when `is_clean_success()`
+                // is true; caveated non-failures emit `CompletedWithCaveat`.
                 let message = self.last_assistant_response.trim().to_string();
-                self.emit_terminal_event_once(AgentEvent::Completed { message });
+                match self.last_run_failure_mode.as_ref() {
+                    Some(fm) if fm.is_clean_success() => {
+                        self.emit_terminal_event_once(AgentEvent::Completed { message });
+                    }
+                    Some(fm) => {
+                        let caveat = fm
+                            .clean_success_caveat()
+                            .unwrap_or_else(|| "outcome not verified clean".to_string());
+                        self.emit_micro_tip_once(
+                            crate::cli::tour_cmd::MicroTipKind::CompletedWithCaveat,
+                        );
+                        self.emit_terminal_event_once(AgentEvent::CompletedWithCaveat {
+                            message,
+                            caveat,
+                        });
+                    }
+                    None => {
+                        self.emit_micro_tip_once(
+                            crate::cli::tour_cmd::MicroTipKind::CompletedWithCaveat,
+                        );
+                        self.emit_terminal_event_once(AgentEvent::CompletedWithCaveat {
+                            message,
+                            caveat: "outcome not classified".to_string(),
+                        });
+                    }
+                }
             }
             Err(e) => {
                 // A cancellation can be raised from deep in the loop (e.g. a
@@ -2613,7 +2724,7 @@ impl Agent {
             if total >= max_budget {
                 let reason = format!("Token budget exhausted: {} >= {} tokens", total, max_budget);
                 warn!("{}", reason);
-                self.record_task_outcome(
+                self.record_typed_task_outcome(
                     task_description,
                     Outcome::Partial,
                     OutcomeDetail::Failure(&reason),
@@ -2632,7 +2743,7 @@ impl Agent {
                     self.cumulative_cost_usd, max_cost
                 );
                 warn!("{}", reason);
-                self.record_task_outcome(
+                self.record_typed_task_outcome(
                     task_description,
                     Outcome::Partial,
                     OutcomeDetail::Failure(&reason),
@@ -2649,7 +2760,7 @@ impl Agent {
             if elapsed >= max_secs {
                 let reason = format!("Wall-clock timeout: {}s >= {}s", elapsed, max_secs);
                 warn!("{}", reason);
-                self.record_task_outcome(
+                self.record_typed_task_outcome(
                     task_description,
                     Outcome::Partial,
                     OutcomeDetail::Failure(&reason),
@@ -2684,7 +2795,7 @@ impl Agent {
         self.messages.push(Message::user(user_msg));
         // An external stop is the run's outcome, not an error the
         // agent made: a status, so it never reaches the error learner.
-        self.record_task_outcome(
+        self.record_typed_task_outcome(
             task_description,
             Outcome::Abandoned,
             OutcomeDetail::Status(outcome_msg),
@@ -2696,7 +2807,7 @@ impl Agent {
         &mut self,
         task_description: &str,
         mode: LoopMode,
-    ) -> Result<()> {
+    ) -> Result<LoopSegmentExit> {
         #[cfg(feature = "resilience")]
         let mut recovery_attempts = 0u32;
         // Ungated hard backstop: count error-recovery entries between successful
@@ -2826,17 +2937,16 @@ impl Agent {
                     }
                     output::final_answer(&draft);
                     record_state_transition("Executing", "Completed");
-                    if mode == LoopMode::NewTask {
-                        progress.finish_all();
-                    }
-                    self.finalize_natural_completion(task_description).await;
+                    let fm = self.finalize_natural_completion(task_description).await;
                     if self.is_cancelled() {
                         return Err(self.cancellation_loop_exit(task_description));
                     }
-                    if let Err(e) = self.complete_checkpoint() {
-                        warn!("Failed to save completed checkpoint: {}", e);
-                    }
-                    return Ok(());
+                    self.settle_natural_completion(
+                        &fm,
+                        (mode == LoopMode::NewTask).then_some(&mut progress),
+                        NaturalProgressAction::FinishAll,
+                    );
+                    return Ok(LoopSegmentExit::Finished);
                 }
                 if self.is_cancelled() {
                     return Err(self.cancellation_loop_exit(task_description));
@@ -2911,17 +3021,14 @@ impl Agent {
                                 Err(e) => {
                                     if !planning_endpoint_scout_used
                                         && !self.is_cancelled()
+                                        && !self.offline_fallback.is_active()
+                                        && !crate::boot::offline_fallback::is_offline_forced(
+                                            &self.config,
+                                        )
                                         && crate::boot::endpoint_scout::is_endpoint_down_error(
                                             &format!("{e:#}"),
                                         )
-                                        && std::env::var("SELFWARE_FUNCTIONGEMMA_SCOUT")
-                                            .ok()
-                                            .is_some_and(|v| {
-                                                matches!(
-                                                    v.trim().to_ascii_lowercase().as_str(),
-                                                    "1" | "true" | "yes" | "on"
-                                                )
-                                            })
+                                        && endpoint_scout_opted_in()
                                     {
                                         planning_endpoint_scout_used = true;
                                         if let Ok(Some(report)) = self
@@ -2935,6 +3042,38 @@ impl Agent {
                                                 message: summary,
                                             });
                                             continue;
+                                        }
+                                    }
+                                    if !self.offline_fallback.is_active()
+                                        && !self.is_cancelled()
+                                        && crate::boot::offline_fallback::should_auto_offline_fallback(
+                                            &self.config,
+                                        )
+                                        && crate::boot::offline_fallback::is_offline_connectivity_error(
+                                            &format!("{e:#}"),
+                                        )
+                                    {
+                                        let air_gap =
+                                            crate::boot::offline_fallback::is_offline_forced(
+                                                &self.config,
+                                            );
+                                        match self.activate_offline_fallback_live(None, air_gap).await
+                                        {
+                                            Ok(banner) => {
+                                                self.offline_fallback
+                                                    .queue_deep_synthesis_task(task_description);
+                                                warn!("{banner}");
+                                                cli_println!("  {}", banner);
+                                                self.emit_event(AgentEvent::Status {
+                                                    message: banner,
+                                                });
+                                                continue;
+                                            }
+                                            Err(fallback_err) => {
+                                                warn!(
+                                                    "Offline neural fallback unavailable: {fallback_err:#}"
+                                                );
+                                            }
                                         }
                                     }
                                     if (crate::errors::is_gateway_timeout_error(&e)
@@ -3023,7 +3162,7 @@ impl Agent {
                                                 message: format!("Planning failed: {}", e),
                                             });
                                         }
-                                        self.record_task_outcome(
+                                        self.record_typed_task_outcome(
                                             task_description,
                                             Outcome::Failure,
                                             OutcomeDetail::Failure(&e.to_string()),
@@ -3091,17 +3230,16 @@ impl Agent {
                                 output::final_answer(&answer);
                                 self.last_assistant_response = answer;
                                 record_state_transition("Planning", "Completed");
-                                if mode == LoopMode::NewTask {
-                                    progress.complete_phase();
-                                }
-                                self.finalize_natural_completion(task_description).await;
+                                let fm = self.finalize_natural_completion(task_description).await;
                                 if self.is_cancelled() {
                                     return Err(self.cancellation_loop_exit(task_description));
                                 }
-                                if let Err(e) = self.complete_checkpoint() {
-                                    warn!("Failed to save completed checkpoint: {}", e);
-                                }
-                                return Ok(());
+                                self.settle_natural_completion(
+                                    &fm,
+                                    (mode == LoopMode::NewTask).then_some(&mut progress),
+                                    NaturalProgressAction::CompleteCurrentPhase,
+                                );
+                                return Ok(LoopSegmentExit::Finished);
                             }
                             if self.is_cancelled() {
                                 return Err(self.cancellation_loop_exit(task_description));
@@ -3186,12 +3324,24 @@ impl Agent {
                             // emits the single terminal `Error` event.
                             if fm.kind.is_nonfailure() {
                                 let message = self.last_assistant_response.trim().to_string();
-                                self.emit_terminal_event_once(AgentEvent::Completed { message });
+                                if fm.is_clean_success() {
+                                    self.emit_terminal_event_once(AgentEvent::Completed {
+                                        message,
+                                    });
+                                } else {
+                                    let caveat = fm.clean_success_caveat().unwrap_or_else(|| {
+                                        "outcome not verified clean".to_string()
+                                    });
+                                    self.emit_micro_tip_once(
+                                        crate::cli::tour_cmd::MicroTipKind::CompletedWithCaveat,
+                                    );
+                                    self.emit_terminal_event_once(
+                                        AgentEvent::CompletedWithCaveat { message, caveat },
+                                    );
+                                }
                             }
-                            if let Err(e) = self.complete_checkpoint() {
-                                warn!("Failed to save completed checkpoint: {}", e);
-                            }
-                            return Ok(());
+                            self.settle_natural_completion(&fm, None, NaturalProgressAction::None);
+                            return Ok(LoopSegmentExit::Finished);
                         }
                         Ok(PlannedToolExecution::Continued) => {
                             #[cfg(feature = "resilience")]
@@ -3472,17 +3622,16 @@ impl Agent {
                                 output::final_answer(&answer);
                                 self.last_assistant_response = answer;
                                 record_state_transition("Executing", "Completed");
-                                if mode == LoopMode::NewTask {
-                                    progress.complete_phase();
-                                }
-                                self.finalize_natural_completion(task_description).await;
+                                let fm = self.finalize_natural_completion(task_description).await;
                                 if self.is_cancelled() {
                                     return Err(self.cancellation_loop_exit(task_description));
                                 }
-                                if let Err(e) = self.complete_checkpoint() {
-                                    warn!("Failed to save completed checkpoint: {}", e);
-                                }
-                                return Ok(());
+                                self.settle_natural_completion(
+                                    &fm,
+                                    (mode == LoopMode::NewTask).then_some(&mut progress),
+                                    NaturalProgressAction::CompleteCurrentPhase,
+                                );
+                                return Ok(LoopSegmentExit::Finished);
                             }
                             Ok(None) => {
                                 info!("Synthesis returned empty — continuing normal loop");
@@ -3522,17 +3671,16 @@ impl Agent {
                                     return Err(self.cancellation_loop_exit(task_description));
                                 }
                                 record_state_transition("Executing", "Completed");
-                                if mode == LoopMode::NewTask {
-                                    progress.complete_phase();
-                                }
-                                self.finalize_natural_completion(task_description).await;
+                                let fm = self.finalize_natural_completion(task_description).await;
                                 if self.is_cancelled() {
                                     return Err(self.cancellation_loop_exit(task_description));
                                 }
-                                if let Err(e) = self.complete_checkpoint() {
-                                    warn!("Failed to save completed checkpoint: {}", e);
-                                }
-                                return Ok(());
+                                self.settle_natural_completion(
+                                    &fm,
+                                    (mode == LoopMode::NewTask).then_some(&mut progress),
+                                    NaturalProgressAction::CompleteCurrentPhase,
+                                );
+                                return Ok(LoopSegmentExit::Finished);
                             }
                             self.loop_control.increment_step()?;
                             self.reflect_on_step(step + 1).await;
@@ -3774,16 +3922,12 @@ impl Agent {
                                     }
                                 }
                                 Err(e) => {
-                                    let scout_opted_in =
-                                        std::env::var("SELFWARE_FUNCTIONGEMMA_SCOUT")
-                                            .or_else(|_| {
-                                                std::env::var("SELFWARE_ENDPOINT_FALLBACK")
-                                            })
-                                            .ok()
-                                            .is_some_and(|v| {
-                                                matches!(v.trim(), "1" | "true" | "yes" | "on")
-                                            });
+                                    let scout_opted_in = endpoint_scout_opted_in();
                                     if scout_opted_in
+                                        && !self.offline_fallback.is_active()
+                                        && !crate::boot::offline_fallback::is_offline_forced(
+                                            &self.config,
+                                        )
                                         && crate::boot::endpoint_scout::is_endpoint_down_error(
                                             &error,
                                         )
@@ -3858,6 +4002,32 @@ impl Agent {
                             step: self.loop_control.current_step(),
                         })?;
                         continue;
+                    }
+
+                    if !self.offline_fallback.is_active()
+                        && !self.is_cancelled()
+                        && crate::boot::offline_fallback::should_auto_offline_fallback(&self.config)
+                        && crate::boot::offline_fallback::is_offline_connectivity_error(&error)
+                    {
+                        let air_gap =
+                            crate::boot::offline_fallback::is_offline_forced(&self.config);
+                        match self.activate_offline_fallback_live(None, air_gap).await {
+                            Ok(banner) => {
+                                self.offline_fallback
+                                    .queue_deep_synthesis_task(task_description);
+                                warn!("{banner}");
+                                cli_println!("  {}", banner);
+                                self.emit_event(AgentEvent::Status { message: banner });
+                                record_state_transition("ErrorRecovery", "Executing");
+                                self.set_loop_state(AgentState::Executing {
+                                    step: self.loop_control.current_step(),
+                                })?;
+                                continue;
+                            }
+                            Err(fallback_err) => {
+                                warn!("Offline neural fallback unavailable: {fallback_err:#}");
+                            }
+                        }
                     }
 
                     // Context overflow: the message history is too large.
@@ -3984,19 +4154,16 @@ impl Agent {
                         return Err(self.cancellation_loop_exit(task_description));
                     }
                     record_state_transition("Executing", "Completed");
-                    if mode == LoopMode::NewTask {
-                        // Close any phase the run never explicitly completed, so
-                        // a successful run cannot be summarised as partly done.
-                        progress.finish_all();
-                    }
-                    self.finalize_natural_completion(task_description).await;
+                    let fm = self.finalize_natural_completion(task_description).await;
                     if self.is_cancelled() {
                         return Err(self.cancellation_loop_exit(task_description));
                     }
-                    if let Err(e) = self.complete_checkpoint() {
-                        warn!("Failed to save completed checkpoint: {}", e);
-                    }
-                    return Ok(());
+                    self.settle_natural_completion(
+                        &fm,
+                        (mode == LoopMode::NewTask).then_some(&mut progress),
+                        NaturalProgressAction::FinishAll,
+                    );
+                    return Ok(LoopSegmentExit::Finished);
                 }
                 AgentState::Failed { mut reason } => {
                     // Auto-checkpoint-and-continue (long-task caps,
@@ -4031,7 +4198,7 @@ impl Agent {
                         if self.is_cancelled() {
                             return Err(self.cancellation_loop_exit(task_description));
                         }
-                        return Ok(());
+                        return Ok(LoopSegmentExit::Finished);
                     }
                     if self.is_cancelled() {
                         return Err(self.cancellation_loop_exit(task_description));
@@ -4049,14 +4216,8 @@ impl Agent {
                                 "AUTO_CONTINUE_LIMIT: automatic continuation chained {} times on this task and the iteration cap was reached again",
                                 super::loop_control::MAX_AUTO_CONTINUES
                             );
-                        } else if let Some(chained) =
-                            self.maybe_auto_continue(task_description).await
-                        {
-                            // The chain already emitted the single terminal
-                            // event and recorded the run outcome — propagate
-                            // exactly what it produced instead of re-running
-                            // the failure machinery here.
-                            return chained;
+                        } else if self.prepare_auto_continue(task_description) {
+                            return Ok(LoopSegmentExit::AutoContinue);
                         }
                     }
                     record_state_transition("Executing", "Failed");
@@ -4076,7 +4237,7 @@ impl Agent {
                         message: format!("Task aborted ({}): {}", fm.kind.tag(), fm.evidence),
                     });
                     if !already_finalized {
-                        self.record_task_outcome(
+                        self.record_typed_task_outcome(
                             task_description,
                             Outcome::Failure,
                             OutcomeDetail::Failure(&format!("{} [{}]", reason, fm.kind.tag())),
@@ -4121,8 +4282,13 @@ impl Agent {
         } else {
             OutcomeDetail::Failure(&detail)
         };
-        self.record_task_outcome(task_description, Outcome::Partial, detail);
-        Ok(())
+        self.record_typed_task_outcome(task_description, Outcome::Partial, detail);
+        self.settle_natural_completion(
+            &fm,
+            (mode == LoopMode::NewTask).then_some(&mut progress),
+            NaturalProgressAction::None,
+        );
+        Ok(LoopSegmentExit::Finished)
     }
 
     /// Derive a concrete failure-mode advice string for the current mid-recovery
@@ -4185,8 +4351,40 @@ impl Agent {
         } else {
             OutcomeDetail::Failure(&detail)
         };
-        self.record_task_outcome(task_description, outcome, detail);
+        self.record_typed_task_outcome(task_description, outcome, detail);
         fm
+    }
+
+    pub(super) fn settle_natural_completion(
+        &mut self,
+        fm: &FailureMode,
+        progress: Option<&mut output::TaskProgress>,
+        progress_action: NaturalProgressAction,
+    ) {
+        if !fm.kind.is_nonfailure() {
+            if let Some(p) = progress {
+                p.fail_phase();
+            }
+            let reason = format!("task incomplete ({}): {}", fm.kind.tag(), fm.evidence);
+            if let Err(e) = self.fail_checkpoint(&reason) {
+                warn!("Failed to save failed checkpoint: {}", e);
+            }
+            return;
+        }
+        if fm.is_clean_success() {
+            if let Some(p) = progress {
+                match progress_action {
+                    NaturalProgressAction::FinishAll => p.finish_all(),
+                    NaturalProgressAction::CompleteCurrentPhase => p.complete_phase(),
+                    NaturalProgressAction::None => {}
+                }
+            }
+            if let Err(e) = self.complete_checkpoint() {
+                warn!("Failed to save completed checkpoint: {}", e);
+            }
+        } else if let Err(e) = self.complete_checkpoint_with_caveat() {
+            warn!("Failed to save caveated checkpoint: {}", e);
+        }
     }
 
     /// The end-of-run outcome banner to print, or `None` when it would only
@@ -4282,14 +4480,19 @@ impl Agent {
             ));
         }
         // Emit a structured progress event so non-TUI consumers can see the
-        // run's terminal state. Successful runs emit `TaskCompleted`; every
-        // other classification emits `TaskFailed { reason }`.
-        // NoChange is an honest non-failure (its banner is "✅ Completed — no
-        // file changes"), so it must emit TaskCompleted, not TaskFailed —
-        // keeping the banner, the exit status, and the event stream consistent.
-        if mode.kind.is_nonfailure() {
+        // run's terminal state. Clean ✅ runs (`FailureMode::is_clean_success`)
+        // emit `TaskCompleted`; caveated or failed runs emit `TaskFailed` so
+        // the banner, session log, and headless event stream never disagree.
+        if mode.is_clean_success() {
             self.emit_progress(super::progress::ProgressEvent::TaskCompleted {
                 outcome: mode.kind.tag().to_string(),
+            });
+        } else if let Some(caveat) = mode
+            .clean_success_caveat()
+            .filter(|_| mode.kind.is_nonfailure())
+        {
+            self.emit_progress(super::progress::ProgressEvent::TaskFailed {
+                reason: format!("{} (not clean): {}", mode.kind.tag(), caveat),
             });
         } else {
             self.emit_progress(super::progress::ProgressEvent::TaskFailed {
@@ -4380,12 +4583,42 @@ fn swarm_phases() -> Vec<SwarmPhase> {
 /// Outcome of a single swarm phase, aggregated into the final task verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PhaseOutcome {
-    /// The phase ran and its agent run succeeded.
+    /// The phase ran and its agent run earned a clean ✅ (`is_clean_success()`).
     Success,
+    /// The phase exited `Ok(())` without earning a clean ✅ verdict; the caveat
+    /// text is retained as evidence so `swarm_verdict` never reports green.
+    Partial(String),
     /// The phase ran and failed; the error text is retained as evidence.
     Failed(String),
     /// The phase was not run because a phase it depends on did not succeed.
     Blocked { dependency: AgentRole },
+}
+
+/// Clean-success probe for the agent driving [`run_swarm_phases`].
+trait SwarmPhaseAgent {
+    /// `None` when the latest phase completed cleanly (`is_clean_success()`),
+    /// or `Some(caveat)` naming why clean success was not earned.
+    fn phase_clean_success_caveat(&self) -> Option<String>;
+}
+
+impl SwarmPhaseAgent for Agent {
+    fn phase_clean_success_caveat(&self) -> Option<String> {
+        match self.last_run_failure_mode.as_ref() {
+            Some(fm) if fm.is_clean_success() => None,
+            Some(fm) => Some(
+                fm.clean_success_caveat()
+                    .unwrap_or_else(|| format!("{}: {}", fm.kind.tag(), fm.evidence)),
+            ),
+            None => Some("phase exited Ok(()) without a clean-success verdict".to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+impl SwarmPhaseAgent for () {
+    fn phase_clean_success_caveat(&self) -> Option<String> {
+        None
+    }
 }
 
 /// First dependency of `role` (if any) whose phase did not succeed.
@@ -4403,8 +4636,8 @@ fn phase_blocked_by(
 }
 
 /// Aggregate per-phase outcomes into the task verdict. `Ok` only when every
-/// phase ran and succeeded; otherwise the error names each failed, blocked,
-/// or never-run phase with its evidence.
+/// phase ran and succeeded cleanly; otherwise the error names each caveated,
+/// failed, blocked, or never-run phase with its evidence.
 fn swarm_verdict(
     phases: &[SwarmPhase],
     outcomes: &[(AgentRole, PhaseOutcome)],
@@ -4413,6 +4646,11 @@ fn swarm_verdict(
         .iter()
         .filter_map(|(role, outcome)| match outcome {
             PhaseOutcome::Success => None,
+            PhaseOutcome::Partial(caveat) => Some(format!(
+                "phase '{}' COMPLETED WITH CAVEAT: {}",
+                role.name(),
+                caveat
+            )),
             PhaseOutcome::Failed(evidence) => {
                 Some(format!("phase '{}' FAILED: {}", role.name(), evidence))
             }
@@ -4449,6 +4687,7 @@ async fn run_swarm_phases<A, F>(
     mut run_phase: F,
 ) -> Vec<(AgentRole, PhaseOutcome)>
 where
+    A: SwarmPhaseAgent,
     F: for<'a> FnMut(
         &'a mut A,
         String,
@@ -4553,31 +4792,40 @@ where
         );
 
         let result = run_phase(agent, role_prompt).await;
+        let phase_caveat = agent.phase_clean_success_caveat();
+        let phase_clean = result.is_ok() && phase_caveat.is_none();
 
-        // Record completion back in the swarm
-        let (success, result_msg) = match &result {
-            Ok(()) => (true, "Phase completed successfully".to_string()),
-            Err(e) => (false, e.to_string()),
+        // Record completion back in the swarm: `PhaseOutcome::Success` and
+        // `"Phase completed successfully"` are earned ONLY when `phase_clean`
+        // is true (`is_clean_success()`).
+        let (phase_outcome, result_msg) = match &result {
+            Ok(()) if phase_clean => (
+                PhaseOutcome::Success,
+                "Phase completed successfully".to_string(),
+            ),
+            Ok(()) => {
+                let caveat = phase_caveat
+                    .unwrap_or_else(|| "phase exited without clean-success verdict".to_string());
+                let msg = format!("Phase completed with caveat: {caveat}");
+                (PhaseOutcome::Partial(caveat), msg)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                (PhaseOutcome::Failed(msg.clone()), msg)
+            }
         };
 
         for agent_id in &assigned {
-            swarm.complete_task(&task_id, agent_id, &result_msg, success);
+            swarm.complete_task(&task_id, agent_id, &result_msg, phase_clean);
         }
 
         if let Some(role) = role {
-            outcomes.push((
-                role,
-                if success {
-                    PhaseOutcome::Success
-                } else {
-                    PhaseOutcome::Failed(result_msg.clone())
-                },
-            ));
+            outcomes.push((role, phase_outcome));
         }
 
-        if !success {
+        if !phase_clean {
             warn!(
-                "Swarm phase '{}' failed: {}; continuing with remaining phases",
+                "Swarm phase '{}' did not achieve clean success: {}; continuing with remaining phases",
                 role_name, result_msg
             );
         }
@@ -4617,6 +4865,68 @@ pub(super) fn natural_completion_record(fm: &FailureMode) -> (Outcome, String) {
     }
 }
 
+fn endpoint_scout_opted_in() -> bool {
+    std::env::var("SELFWARE_FUNCTIONGEMMA_SCOUT")
+        .or_else(|_| std::env::var("SELFWARE_ENDPOINT_FALLBACK"))
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/agent/task_runner/task_runner_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod mixed_verification_and_scout_tests {
+    use super::*;
+    use crate::testing::verification::{CustomCheck, VerificationConfig, VerificationGate};
+
+    #[tokio::test]
+    async fn mixed_ran_passed_and_not_run_gate_report_never_credits_verification_passed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("a.rs");
+        std::fs::write(&file, "pub fn ok() {}\n").unwrap();
+
+        let cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        let mut agent = Agent::new(cfg).await.unwrap();
+        agent.task_verification_root = Some(tmp.path().to_path_buf());
+        agent.verification_gate = VerificationGate::new(
+            tmp.path(),
+            VerificationConfig {
+                check_on_edit: false,
+                test_on_edit: true,
+                lint_on_edit: false,
+                format_on_edit: false,
+                exclude_patterns: Vec::new(),
+                custom_checks: vec![CustomCheck {
+                    name: "always_pass".to_string(),
+                    command: "true".to_string(),
+                    args: Vec::new(),
+                    run_on: vec!["*.rs".to_string()],
+                }],
+                ..Default::default()
+            },
+        );
+        let report = agent
+            .verification_gate
+            .verify_change(&[file.display().to_string()], "file_write:a.rs")
+            .await
+            .unwrap();
+        assert!(!report.overall_passed, "{report:?}");
+        assert!(report.checks.iter().any(|c| c.passed && !c.not_run));
+        assert!(report.checks.iter().any(|c| c.not_run));
+
+        agent.mutation_sequence = 1;
+        agent.post_edit_report_mutation_sequence = Some(1);
+        assert_eq!(
+            agent.credited_verification_summary(),
+            Some((false, 1)),
+            "mixed ran-pass + not_run report with overall_passed=false must never upgrade to passed"
+        );
+    }
+}

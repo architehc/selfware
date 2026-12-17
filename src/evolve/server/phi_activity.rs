@@ -93,19 +93,9 @@ struct Capture {
 pub(super) fn routes() -> Router<Arc<EvolveServer>> {
     Router::new()
         .route("/api/phi/activity", get(activity))
-        .route("/api/phi/policy", get(policy))
         .route("/api/phi/chat", post(chat))
         .route("/api/phi/arena", get(arena_status))
         .route("/api/phi/arena/drill", post(arena_drill))
-}
-
-async fn policy(
-    State(server): State<Arc<EvolveServer>>,
-    headers: HeaderMap,
-) -> ApiResult<Json<Value>> {
-    require_session(&headers, &server)?;
-    let current = crate::phi::policy::PhiPolicy::from_env();
-    Ok(Json(serde_json::to_value(current).unwrap_or_default()))
 }
 
 async fn activity(
@@ -165,9 +155,108 @@ fn open_child(parent: &File, name: &std::ffi::OsStr, directory: bool) -> std::io
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+fn is_macos_system_root_symlink(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        (path == Path::new("/var")
+            && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/var")))
+            || (path == Path::new("/tmp")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/tmp")))
+            || (path == Path::new("/etc")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/etc")))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Validate `workspace_root` and every ancestor prefix with `symlink_metadata`,
+/// refusing any symlink except macOS `/var -> private/var`, `/tmp -> private/tmp`,
+/// and `/etc -> private/etc` firmlinks before `canonicalize` or directory opens.
+fn validate_workspace_root_ancestors(workspace_root: &Path) -> std::io::Result<std::path::PathBuf> {
+    let abs = if workspace_root.is_absolute() {
+        workspace_root.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(workspace_root)
+    };
+    let mut cur = std::path::PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::Prefix(p) => {
+                cur.push(p.as_os_str());
+                continue;
+            }
+            std::path::Component::RootDir => {
+                cur.push(comp.as_os_str());
+                continue;
+            }
+            std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir => {
+                cur.pop();
+            }
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+            }
+        }
+        if cur.as_os_str().is_empty() || cur == Path::new("/") {
+            continue;
+        }
+        if is_macos_system_root_symlink(&cur) {
+            let meta = std::fs::metadata(&cur)?;
+            if !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("workspace ancestor {} is not a directory", cur.display()),
+                ));
+            }
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&cur)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing symlink or non-directory workspace ancestor {}",
+                    cur.display()
+                ),
+            ));
+        }
+    }
+    Ok(cur)
+}
+
+#[cfg(unix)]
+fn open_root_nofollow(root: &Path) -> std::io::Result<File> {
+    let mut directory = File::open("/")?;
+    for component in root.components() {
+        match component {
+            std::path::Component::RootDir => {}
+            std::path::Component::Normal(name) => {
+                directory = open_child(&directory, name, true)?;
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid Phi workspace root component",
+                ));
+            }
+        }
+    }
+    Ok(directory)
+}
+
 #[cfg(not(unix))]
 fn read_activity(root: &Path, now: u64) -> Value {
-    let Ok(root) = root.canonicalize() else {
+    let validated = match validate_workspace_root_ancestors(root) {
+        Ok(p) => p,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return empty(now, "workspace_unavailable")
+        }
+        Err(_) => return empty(now, "unsafe_capture"),
+    };
+    let Ok(root) = validated.canonicalize() else {
         return empty(now, "workspace_unavailable");
     };
     let mut path = root.clone();
@@ -274,15 +363,31 @@ fn read_activity(root: &Path, now: u64) -> Value {
     assemble_activity_response(&root, candidates, truncated, rejected, now)
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    static AFTER_ACTIVITY_DIR_PINNED_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
 #[cfg(unix)]
 fn read_activity(root: &Path, now: u64) -> Value {
-    let Ok(root) = root.canonicalize() else {
+    use nix::libc;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let validated = match validate_workspace_root_ancestors(root) {
+        Ok(p) => p,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return empty(now, "workspace_unavailable")
+        }
+        Err(_) => return empty(now, "unsafe_capture"),
+    };
+    let Ok(root) = validated.canonicalize() else {
         return empty(now, "workspace_unavailable");
     };
-    let Ok(mut directory) = File::open(&root) else {
-        return empty(now, "workspace_unavailable");
+    let Ok(mut directory) = open_root_nofollow(&root) else {
+        return empty(now, "unsafe_capture");
     };
-    let mut path = root.clone();
     for part in [".selfware", "phi", "activity"] {
         directory = match open_child(&directory, part.as_ref(), true) {
             Ok(dir) => dir,
@@ -297,22 +402,58 @@ fn read_activity(root: &Path, now: u64) -> Value {
                 )
             }
         };
-        path.push(part);
     }
-    let Ok(entries) = std::fs::read_dir(&path) else {
+
+    #[cfg(all(test, unix))]
+    if let Some(hook) = AFTER_ACTIVITY_DIR_PINNED_HOOK.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+
+    // List directory entries directly from a duplicate of the pinned `directory` fd
+    // via `fdopendir`/`readdir` + `fstatat(AT_SYMLINK_NOFOLLOW)` — never by path string,
+    // which could be redirected if an ancestor was replaced with a symlink after open.
+    let dup_fd = unsafe { libc::fcntl(directory.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
         return empty(now, "capture_read_failed");
-    };
+    }
+    let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+    if dir_ptr.is_null() {
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return empty(now, "capture_read_failed");
+    }
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+    let _dir_guard = DirGuard(dir_ptr);
+
     let mut json_files = Vec::new();
+    let mut total_json_seen = 0usize;
     let mut truncated = false;
     let mut rejected = false;
     let now_time = std::time::SystemTime::now();
 
-    for entry in entries {
-        let Ok(entry) = entry else {
-            rejected = true;
+    loop {
+        nix::errno::Errno::clear();
+        let entry = unsafe { libc::readdir(dir_ptr) };
+        if entry.is_null() {
+            if nix::errno::Errno::last_raw() != 0 {
+                rejected = true;
+            }
+            break;
+        }
+        let c_name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let name_bytes = c_name.to_bytes();
+        if name_bytes == b"." || name_bytes == b".." || name_bytes == b".lock" {
             continue;
-        };
-        let file_name = entry.file_name();
+        }
+        let file_name = std::ffi::OsStr::from_bytes(name_bytes).to_os_string();
         let name_str = file_name.to_string_lossy();
 
         // Ignore temporary files
@@ -320,15 +461,53 @@ fn read_activity(root: &Path, now: u64) -> Value {
             continue;
         }
 
-        if entry.path().extension().and_then(|s| s.to_str()) != Some("json") {
+        if Path::new(&file_name).extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
 
-        let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
+        total_json_seen += 1;
+
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        let stat_rc = unsafe {
+            libc::fstatat(
+                directory.as_raw_fd(),
+                c_name.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if stat_rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                continue;
+            }
+            rejected = true;
+            continue;
+        }
+        if stat.st_nlink == 0 {
+            continue;
+        }
+        if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG
+            || stat.st_nlink != 1
+            || stat.st_size < 0
+            || (stat.st_size as u64) > MAX_FILE
+        {
+            rejected = true;
+            continue;
+        }
+
+        let mtime = if stat.st_mtime >= 0 {
+            let nsec = u32::try_from(stat.st_mtime_nsec)
+                .unwrap_or(0)
+                .min(999_999_999);
+            UNIX_EPOCH.checked_add(std::time::Duration::new(stat.st_mtime as u64, nsec))
+        } else {
+            None
+        };
         json_files.push((mtime, file_name));
     }
 
-    if json_files.len() > MAX_SCAN {
+    if total_json_seen > MAX_SCAN || json_files.len() > MAX_SCAN {
         truncated = true;
     }
     // Two-pass: sort all json receipts descending by modified time BEFORE capping
@@ -458,10 +637,13 @@ fn summarize(capture: Capture, now: u64) -> Value {
     let age = now.saturating_sub(capture.recorded_at_ms);
     let mut status = "available";
     let mut reason = None;
-    let mut posture_counts = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut posture_counts = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut journal_signal_class = crate::phi::observer::ObservedSignalClass::Observed;
     let evidence = capture.evidence.map(|ce| {
         let explicit_removals = ce.removal_obligations;
         let e = ce.snapshot;
+        journal_signal_class =
+            crate::phi::observer::aggregate_observation_signal_class(&e.observations);
         let removal_obligations = explicit_removals.unwrap_or_else(|| {
             if e.removal_obligations > 0 {
                 e.removal_obligations
@@ -480,6 +662,10 @@ fn summarize(capture: Capture, now: u64) -> Value {
         let passed = runs
             .iter()
             .filter(|r| r.outcome.as_deref() == Some("Passed"))
+            .count();
+        let verified_passed = runs
+            .iter()
+            .filter(|r| r.kind == "run_finished" && r.outcome.as_deref() == Some("Passed"))
             .count();
         let failed = runs
             .iter()
@@ -509,7 +695,8 @@ fn summarize(capture: Capture, now: u64) -> Value {
             e.untested_lines,
             removal_obligations,
             e.unknown_size_obligations,
-            passed,
+            verified_passed,
+            failed,
         );
         json!({"outstanding":e.outstanding,"unreviewed_lines":e.unreviewed_lines,
             "untested_lines":e.untested_lines,"removal_obligations":removal_obligations,
@@ -531,20 +718,36 @@ fn summarize(capture: Capture, now: u64) -> Value {
         status = "incomplete";
         reason = Some("capture_in_future");
     }
+    let obs_complete = status == "available";
+    let signal_state = if !obs_complete
+        || journal_signal_class == crate::phi::observer::ObservedSignalClass::Degraded
+    {
+        crate::phi::policy::PhiSignalState::Degraded.as_str()
+    } else if posture_counts.6 > 0
+        || posture_counts.0 > 0
+        || journal_signal_class == crate::phi::observer::ObservedSignalClass::Warning
+    {
+        crate::phi::policy::PhiSignalState::Warning.as_str()
+    } else {
+        crate::phi::policy::PhiSignalState::ObservedSignals.as_str()
+    };
     let policy = crate::phi::policy::PhiPolicy::from_env();
-    let fox_posture = crate::phi::policy::derive_fox_posture_from_counts_with_removals(
+    let fox_posture = crate::phi::policy::derive_fox_posture_from_counts_with_completeness(
         posture_counts.0,
         posture_counts.1,
         posture_counts.2,
         posture_counts.3,
         posture_counts.4,
         posture_counts.5,
+        posture_counts.6,
+        obs_complete,
         capture.phase.to_activity_phase(),
         &policy,
         crate::phi::policy::PresenceChannel::Ambient,
     );
     json!({"agent_id":opaque(&format!("{}\0{}", capture.session_id, capture.agent_id)),"task_id":opaque(&capture.task_id),
         "session_id":opaque(&capture.session_id),"status":status,"reason":reason,
+        "signal_state":signal_state,
         "recorded_at_ms":capture.recorded_at_ms,"age_ms":age,
         "phase":capture.phase.label(),"evidence":evidence,"fox_posture":fox_posture})
 }
@@ -605,11 +808,52 @@ struct ObservedSignalSummary {
     failed_runs: usize,
     passed_runs: usize,
     unknown_runs: usize,
+    unknown_size_obligations: usize,
+    unattributed_mutations: usize,
+    possible_unrecorded_mutations: usize,
     outstanding: usize,
     unreviewed_lines: usize,
     untested_lines: usize,
     gate_passed: bool,
     gate_findings: Vec<String>,
+}
+
+impl ObservedSignalSummary {
+    fn has_degraded_signals(&self) -> bool {
+        self.activity_status == "incomplete"
+            || matches!(
+                self.activity_reason.as_deref(),
+                Some(
+                    "unsafe_path"
+                        | "unreadable_dir"
+                        | "capture_limit"
+                        | "rejected_captures"
+                        | "uncertain_evidence"
+                )
+            )
+            || self.incomplete_agents > 0
+            || self.unknown_runs > 0
+            || self.unknown_size_obligations > 0
+            || self.unattributed_mutations > 0
+            || self.possible_unrecorded_mutations > 0
+    }
+
+    fn signal_state(&self) -> &'static str {
+        if self.has_degraded_signals() {
+            crate::phi::policy::PhiSignalState::Degraded.as_str()
+        } else if !self.gate_passed
+            || self.failed_agents > 0
+            || self.failed_runs > 0
+            || self.outstanding > 0
+            || self.unreviewed_lines > 0
+            || self.untested_lines > 0
+            || self.stale_agents > 0
+        {
+            crate::phi::policy::PhiSignalState::Warning.as_str()
+        } else {
+            crate::phi::policy::PhiSignalState::ObservedSignals.as_str()
+        }
+    }
 }
 
 fn summarize_observed_signals(
@@ -651,6 +895,18 @@ fn summarize_observed_signals(
                     ev.get("passed_runs").and_then(Value::as_u64).unwrap_or(0) as usize;
                 summary.unknown_runs +=
                     ev.get("unknown_runs").and_then(Value::as_u64).unwrap_or(0) as usize;
+                summary.unknown_size_obligations += ev
+                    .get("unknown_size_obligations")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                summary.unattributed_mutations += ev
+                    .get("unattributed_mutations")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                summary.possible_unrecorded_mutations += ev
+                    .get("possible_unrecorded_mutations")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
                 summary.outstanding +=
                     ev.get("outstanding").and_then(Value::as_u64).unwrap_or(0) as usize;
                 summary.unreviewed_lines += ev
@@ -858,7 +1114,7 @@ fn extract_notable_declarations(
                     id: format!("E{}", out.len() + 1),
                     path: chunk.path.clone(),
                     start_line: line_no,
-                    end_line: (line_no + 4).min(chunk.end_line).max(line_no),
+                    end_line: line_no,
                     excerpt: single_excerpt,
                     content_hash: chunk.content_hash.clone(),
                     source: "workspace_snapshot".to_string(),
@@ -1028,15 +1284,22 @@ fn resolve_graph_mention(
                 };
                 if is_match {
                     let start_line = lm.line_no.max(1);
-                    let max_line = crate::evolve::graph::read_broad_discovery_utf8(
+                    let next_landmark_line = landmarks
+                        .iter()
+                        .filter(|other| other.rel_path == lm.rel_path && other.line_no > start_line)
+                        .map(|other| other.line_no)
+                        .min();
+                    let end_line = crate::evolve::graph::read_broad_discovery_utf8(
                         &project_root.join(&lm.rel_path),
                     )
                     .ok()
-                    .map(|c| c.lines().count().max(start_line))
-                    .unwrap_or(start_line + 12);
+                    .map(|content| {
+                        compute_rust_landmark_end_line(&content, start_line, next_landmark_line)
+                    })
+                    .unwrap_or(start_line);
                     let sel = Some(PhiLineSelection {
                         start_line,
-                        end_line: (start_line + 12).min(max_line),
+                        end_line,
                     });
                     return Some((lm.rel_path.clone(), sel, Some(lm.symbol.clone())));
                 }
@@ -1045,6 +1308,63 @@ fn resolve_graph_mention(
     }
 
     matched_file.map(|f| (f, None, None))
+}
+
+fn compute_rust_landmark_end_line(
+    content: &str,
+    start_line: usize,
+    next_landmark_line: Option<usize>,
+) -> usize {
+    let total_lines = content.lines().count().max(start_line);
+    let fallback_end = next_landmark_line
+        .map(|next| next.saturating_sub(1).max(start_line).min(total_lines))
+        .unwrap_or(total_lines);
+    let masked = crate::tools::introspect::parser::mask_code_preserving_layout(
+        content,
+        crate::tools::introspect::parser::Language::Rust,
+    );
+    let bytes = masked.as_bytes();
+    let mut current_line = 1usize;
+    let mut start_byte = 0usize;
+    while current_line < start_line && start_byte < bytes.len() {
+        if bytes[start_byte] == b'\n' {
+            current_line += 1;
+        }
+        start_byte += 1;
+    }
+    if start_byte >= bytes.len() {
+        return fallback_end;
+    }
+    let mut i = start_byte;
+    let mut line_at_i = current_line;
+    let mut brace_depth = 0usize;
+    let mut paren_or_bracket_depth = 0usize;
+    let mut saw_open_brace = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => line_at_i += 1,
+            b'(' | b'[' if !saw_open_brace => paren_or_bracket_depth += 1,
+            b')' | b']' if !saw_open_brace => {
+                paren_or_bracket_depth = paren_or_bracket_depth.saturating_sub(1);
+            }
+            b';' if !saw_open_brace && paren_or_bracket_depth == 0 => {
+                return line_at_i.max(start_line).min(total_lines);
+            }
+            b'{' if saw_open_brace || paren_or_bracket_depth == 0 => {
+                saw_open_brace = true;
+                brace_depth += 1;
+            }
+            b'}' if saw_open_brace => {
+                brace_depth = brace_depth.saturating_sub(1);
+                if brace_depth == 0 {
+                    return line_at_i.max(start_line).min(total_lines);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    fallback_end
 }
 
 /// Build a grounded citation by reading the real workspace file at `rel_path`,
@@ -1093,6 +1413,93 @@ fn build_file_symbol_citation(
     Some(ev)
 }
 
+fn citation_matches_excerpt_range(cite: &GroundingEvidence) -> bool {
+    if cite.start_line == 0 || cite.end_line < cite.start_line || cite.excerpt.is_empty() {
+        return false;
+    }
+    let expected_lines = cite.end_line - cite.start_line + 1;
+    let excerpt_lines: Vec<&str> = cite.excerpt.split('\n').collect();
+    if excerpt_lines.len() != expected_lines {
+        return false;
+    }
+    excerpt_lines.iter().enumerate().all(|(offset, line)| {
+        let expected_no = cite.start_line + offset;
+        line.split_once(" | ")
+            .and_then(|(num, _)| num.trim().parse::<usize>().ok())
+            .is_some_and(|parsed_no| parsed_no == expected_no)
+    })
+}
+
+fn derive_grounded_model_verification_note(
+    model_trust_state: &str,
+    citation_valid: bool,
+    evidence_complete: bool,
+    has_citations: bool,
+    citations_match_ranges: bool,
+) -> &'static str {
+    match model_trust_state {
+        "structural"
+            if citation_valid && evidence_complete && has_citations && citations_match_ranges =>
+        {
+            "Structural citation check passed; no code tests were executed during this chat turn."
+        }
+        "withheld" => {
+            "Evidence contained redacted secrets and trust state is withheld; no code tests were executed during this chat turn."
+        }
+        "unverified" => {
+            "One or more citations failed structural verification; no code tests were executed during this chat turn."
+        }
+        "structural" if !citation_valid => {
+            "One or more citations failed structural verification; no code tests were executed during this chat turn."
+        }
+        "degraded" if evidence_complete && !has_citations => {
+            "Evidence was complete, but no structural citations were returned; no code tests were executed during this chat turn."
+        }
+        "degraded" if evidence_complete && !citations_match_ranges => {
+            "Evidence was complete, but one or more citation excerpts did not match their cited line ranges; no code tests were executed during this chat turn."
+        }
+        _ => {
+            "Evidence was truncated or prompt-floor verification degraded; structural coverage is partial and no code tests were executed during this chat turn."
+        }
+    }
+}
+
+fn derive_local_chat_verification_note(
+    trust_state: &str,
+    evidence_complete: bool,
+    intent: &str,
+) -> &'static str {
+    if trust_state == "withheld" {
+        return "Workspace evidence contained redacted secrets and trust state is withheld; no new test runs were executed by this chat turn.";
+    }
+    if trust_state == "unverified" {
+        return "One or more workspace citations failed structural verification and trust state is unverified; no new test runs were executed by this chat turn.";
+    }
+    if !evidence_complete || trust_state == "degraded" {
+        if intent == "check_formal" {
+            return "Workspace evidence was truncated or clamped (or live formal table conformance degraded), so coverage is partial and trust state is degraded; no new test runs were executed by this chat turn.";
+        }
+        if !evidence_complete {
+            return "Workspace evidence was truncated or clamped, so coverage is partial and trust state is degraded; no new test runs were executed by this chat turn.";
+        }
+        return "Workspace evidence was truncated or clamped or observed activity signals were incomplete/uncertain, so coverage is partial and trust state is degraded; no new test runs were executed by this chat turn.";
+    }
+    match trust_state {
+        "partial_table_conformance_unverified" => {
+            "Live formal conformance evaluated only a subset of exported table domains (remaining domains unevaluated), so coverage remains partial; no new test runs were executed by this chat turn."
+        }
+        "table_conformance_verified" => {
+            "Live formal conformance verified all exported table rows against in-process production helpers; Lean 4 kernel elaboration and full test runs were not executed by this chat turn."
+        }
+        "structural" => {
+            "Grounded in complete local workspace snapshots and observed activity captures (structural citation range verified); no new test runs were executed by this chat turn."
+        }
+        _ => {
+            "Derived from observed local workspace and activity signals; no new test runs were executed by this chat turn."
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn synthesize_local_bot_turn(
     project_root: &Path,
@@ -1116,7 +1523,7 @@ fn synthesize_local_bot_turn(
     let mut citations = Vec::new();
     let mut claims = Vec::new();
     let mut actions = Vec::new();
-    let mut formal_all_passed: Option<bool> = None;
+    let mut formal_trust_state: Option<&'static str> = None;
 
     let declarations = extract_notable_declarations(doc_evidence);
     if selection.is_some() {
@@ -1201,9 +1608,16 @@ fn synthesize_local_bot_turn(
             let formal = crate::phi::arena::verify_phi_formal_invariants();
             let all_passed = formal["all_passed"].as_bool().unwrap_or(false);
             let verified_rows = formal["verified_rows"].as_u64().unwrap_or(0);
+            let unevaluated_rows = formal["unevaluated_rows"].as_u64().unwrap_or(0);
             let total_rows = formal["total_rows"].as_u64().unwrap_or(0);
             let failed_rows = formal["failed_rows"].as_u64().unwrap_or(0);
-            formal_all_passed = Some(all_passed);
+            formal_trust_state = Some(match formal["trust_state"].as_str() {
+                Some("table_conformance_verified") => "table_conformance_verified",
+                Some("partial_table_conformance_unverified") => {
+                    "partial_table_conformance_unverified"
+                }
+                _ => "degraded",
+            });
             if citations.is_empty() {
                 if let Some(arena_cite) = build_file_symbol_citation(
                     project_root,
@@ -1238,13 +1652,32 @@ fn synthesize_local_bot_turn(
                 format!(
                     "Lean 4 exported table conformance: `table_conformance_verified` across {verified_rows}/{total_rows} exported transition rows (`formal/PhiArenaAndTrustBounds.lean` + `formal/HarnessAndTwinBounds.lean`; Lean 4 kernel elaboration runs offline via `scripts/check_formal.sh`).{cite_summary}"
                 )
-            } else if all_passed && !evidence_complete {
+            } else if failed_rows == 0
+                && verified_rows > 0
+                && unevaluated_rows > 0
+                && evidence_complete
+            {
+                let sample_suffix = formal["unevaluated_domains"]
+                    .as_array()
+                    .map(|arr| {
+                        let names: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+                        if names.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", names.join(", "))
+                        }
+                    })
+                    .unwrap_or_default();
                 format!(
-                    "Lean 4 exported table check passed {verified_rows}/{total_rows} transition rows, but the attached document selection was truncated (`evidence_complete=false`), so `trust_state` is downgraded to `degraded`.{cite_summary}"
+                    "Lean 4 exported table conformance: `partial_table_conformance_unverified` (`verified_rows={verified_rows}`, `unevaluated_rows={unevaluated_rows}`, `failed_rows=0`, `total_rows={total_rows}`; {unevaluated_rows} rows across runtime domains not evaluated by the in-process Phi checker{sample_suffix}).{cite_summary}"
+                )
+            } else if failed_rows == 0 && !evidence_complete {
+                format!(
+                    "Lean 4 exported table check had 0 failures (`verified_rows={verified_rows}`, `unevaluated_rows={unevaluated_rows}`, `total_rows={total_rows}`), but the attached document selection was truncated (`evidence_complete=false`), so `trust_state` is downgraded to `degraded`.{cite_summary}"
                 )
             } else {
                 format!(
-                    "Lean 4 exported table conformance check did not pass (`verified_rows={verified_rows}`, `failed_rows={failed_rows}`, `total_rows={total_rows}`); `trust_state` is `degraded`.{cite_summary}"
+                    "Lean 4 exported table conformance check did not pass (`verified_rows={verified_rows}`, `unevaluated_rows={unevaluated_rows}`, `failed_rows={failed_rows}`, `total_rows={total_rows}`); `trust_state` is `degraded`.{cite_summary}"
                 )
             }
         }
@@ -1384,8 +1817,13 @@ fn synthesize_local_bot_turn(
                             .unwrap_or(sym);
                         let sig_preview: String = first_sig.chars().take(80).collect();
                         if cite.start_line != sel.start_line || cite.end_line != sel.end_line {
+                            let omitted_note = if cite.end_line < sel.end_line {
+                                format!("; omitted lines {}–{}", cite.end_line + 1, sel.end_line)
+                            } else {
+                                String::new()
+                            };
                             parts.push(format!(
-                                "Resolved symbol `{sym}` in `{path}:{}-{}` (clamped/sliced from requested `{path}:{}-{}`; `{sig_preview}`).",
+                                "Resolved symbol `{sym}` in `{path}:{}-{}` (clamped/sliced from requested `{path}:{}-{}`{omitted_note}; `{sig_preview}`).",
                                 cite.start_line,
                                 cite.end_line,
                                 sel.start_line,
@@ -1407,8 +1845,13 @@ fn synthesize_local_bot_turn(
                     let q_preview: String = message.chars().take(80).collect();
                     if let Some(cite) = citations.first() {
                         if cite.start_line != sel.start_line || cite.end_line != sel.end_line {
+                            let omitted_note = if cite.end_line < sel.end_line {
+                                format!("; omitted lines {}–{}", cite.end_line + 1, sel.end_line)
+                            } else {
+                                String::new()
+                            };
                             parts.push(format!(
-                                "Anchored to `{path}:{}-{}` (clamped/sliced from requested `{path}:{}-{}`) for your question (\"{q_preview}\").",
+                                "Anchored to `{path}:{}-{}` (clamped/sliced from requested `{path}:{}-{}`{omitted_note}) for your question (\"{q_preview}\").",
                                 cite.start_line,
                                 cite.end_line,
                                 sel.start_line,
@@ -1514,21 +1957,23 @@ fn synthesize_local_bot_turn(
             .first()
             .is_none_or(|c| c.start_line != sel.start_line || c.end_line != sel.end_line)
     });
+    let citations_range_consistent = citations.iter().all(citation_matches_excerpt_range);
     let emotion = derive_signal_emotion(signals, !citations.is_empty());
-    let trust_state = if !evidence_complete || selection_clamped_or_sliced {
+    let trust_state = if !evidence_complete
+        || selection_clamped_or_sliced
+        || (!citations.is_empty() && !citations_range_consistent)
+    {
         "degraded"
     } else if intent == "check_formal" {
-        if formal_all_passed == Some(true) {
-            "table_conformance_verified"
-        } else {
-            "degraded"
-        }
+        formal_trust_state.unwrap_or("degraded")
     } else if intent != "whats_red"
         && intent != "audit_unreviewed"
         && intent != "check_debt"
         && !citations.is_empty()
     {
         "structural"
+    } else if signals.has_degraded_signals() {
+        "degraded"
     } else {
         "observed_signals"
     };
@@ -1550,6 +1995,7 @@ async fn chat(
     Json(body): Json<PhiChatRequest>,
 ) -> ApiResult<Json<Value>> {
     require_session(&headers, &server)?;
+    super::require_loopback_origin(&headers, &server)?;
 
     let trimmed_message = body.message.trim();
     if trimmed_message.is_empty() {
@@ -1821,6 +2267,7 @@ async fn chat(
                 "grounded_model chat mode requires a readable workspace document path",
             ));
         }
+        let _task_permit = server.try_acquire_assistant_task_permit()?;
         let _assistant_guard = server.assistant_lock.lock().await;
         if let (Some(doc), Some(expected_hash)) =
             (doc_snapshot.as_ref(), body.expected_hash.as_deref())
@@ -1878,20 +2325,36 @@ async fn chat(
                 end_line: Some(first.end_line),
             });
         }
+        let has_citations = !citations.is_empty();
+        let citations_match_ranges = citations.iter().all(citation_matches_excerpt_range);
+        let model_trust_state =
+            if review.trust_state == "structural" && (!has_citations || !citations_match_ranges) {
+                "degraded"
+            } else {
+                review.trust_state.as_str()
+            };
+        let verification_note = derive_grounded_model_verification_note(
+            model_trust_state,
+            review.citation_valid,
+            review.evidence_complete && review.prompt_floor_verified,
+            has_citations,
+            citations_match_ranges,
+        );
         return Ok(Json(json!({
             "reply": reply,
             "emotion": emotion,
-            "trust_state": review.trust_state,
+            "trust_state": model_trust_state,
             "grounding_scope": review.grounding_scope,
             "semantic_validation": review.semantic_validation,
             "hallucination_free_guarantee": false,
-            "verification_note": "Structural citation check passed; no code tests were executed during this chat turn.",
+            "verification_note": verification_note,
             "citations": citations,
             "claims": review.claims,
             "recommendations": review.recommendations,
             "suggested_actions": suggested_actions,
             "signals": {
                 "activity_status": signals.activity_status,
+                "signal_state": signals.signal_state(),
                 "agent_count": signals.agent_count,
                 "running_agents": signals.running_agents,
                 "failed_runs": signals.failed_runs,
@@ -1931,13 +2394,18 @@ async fn chat(
         },
         "semantic_validation": "not_performed",
         "hallucination_free_guarantee": false,
-        "verification_note": "Grounded in local workspace snapshots and observed activity captures; no new test runs were executed by this chat turn.",
+        "verification_note": derive_local_chat_verification_note(
+            trust_state,
+            evidence_complete,
+            intent,
+        ),
         "citations": citations,
         "claims": claims,
         "recommendations": recommendations,
         "suggested_actions": suggested_actions,
         "signals": {
             "activity_status": signals.activity_status,
+            "signal_state": signals.signal_state(),
             "agent_count": signals.agent_count,
             "running_agents": signals.running_agents,
             "failed_runs": signals.failed_runs,
@@ -1987,6 +2455,7 @@ async fn arena_status(
         "rsi_umbrella": rsi_umbrella,
         "signals": {
             "activity_status": signals.activity_status,
+            "signal_state": signals.signal_state(),
             "agent_count": signals.agent_count,
             "running_agents": signals.running_agents,
             "failed_runs": signals.failed_runs,
@@ -2005,8 +2474,6 @@ struct ArenaDrillRequest {
     #[serde(default)]
     choice_index: Option<usize>,
     #[serde(default)]
-    correct_index: Option<usize>,
-    #[serde(default)]
     seed: Option<usize>,
 }
 
@@ -2016,6 +2483,7 @@ async fn arena_drill(
     Json(body): Json<ArenaDrillRequest>,
 ) -> ApiResult<Json<Value>> {
     require_session(&headers, &server)?;
+    super::require_loopback_origin(&headers, &server)?;
     let action = body.action.trim();
     if !matches!(
         action,
@@ -2055,28 +2523,19 @@ async fn arena_drill(
             let choice = body
                 .choice_index
                 .ok_or_else(|| bad_request("choice_index is required for answer_drill"))?;
+            let drill_seed = body
+                .seed
+                .ok_or_else(|| bad_request("seed is required for answer_drill"))?;
             let server_expected = if is_formal {
-                generate_formal_drill(current_seed).correct_index
+                generate_formal_drill(drill_seed).correct_index
             } else {
-                generate_graph_drill(&graph, current_seed)["correct_index"]
+                generate_graph_drill(&graph, drill_seed)["correct_index"]
                     .as_u64()
-                    .or_else(|| body.correct_index.map(|idx| idx as u64))
-                    .unwrap_or(0) as usize
+                    .ok_or_else(|| internal_error("generated graph drill missing correct_index"))?
+                    as usize
             };
-            let expected = match (body.correct_index, body.seed) {
-                (Some(idx), _) => idx,
-                (None, Some(_)) => server_expected,
-                (None, None) => {
-                    return Err(bad_request("correct_index is required for answer_drill"))
-                }
-            };
-            let expected_index = if body.seed.is_some() {
-                server_expected
-            } else {
-                expected
-            };
-            next_seed = current_seed.wrapping_add(1);
-            if choice == expected && choice == expected_index {
+            next_seed = drill_seed.wrapping_add(1);
+            if choice == server_expected {
                 correct = true;
                 xp_gained = if is_formal { 50 } else { 35 };
                 profile.drills_completed = profile.drills_completed.saturating_add(1);
@@ -2102,8 +2561,17 @@ async fn arena_drill(
     if should_save {
         let save_root = server.project_root.clone();
         let save_prof = profile.clone();
-        let _ =
-            tokio::task::spawn_blocking(move || save_arena_profile(&save_root, &save_prof)).await;
+        tokio::task::spawn_blocking(move || save_arena_profile(&save_root, &save_prof))
+            .await
+            .map_err(internal_error)?
+            .map_err(|err| {
+                tracing::error!(
+                    workspace = %server.project_root.display(),
+                    error = %err,
+                    "arena_drill failed to durably persist arena_profile.json"
+                );
+                internal_error(format!("failed to persist arena profile: {err}"))
+            })?;
     }
 
     let drill = if is_formal {
@@ -2721,15 +3189,23 @@ mod tests {
             .contains(&json!("first_laser_lock")));
         assert_eq!(
             arena_json["formal"]["trust_state"],
-            "table_conformance_verified"
+            "partial_table_conformance_unverified"
         );
-        assert_eq!(arena_json["formal"]["all_passed"], true);
+        assert_eq!(arena_json["formal"]["all_passed"], false);
+        assert_eq!(arena_json["formal"]["failed_rows"], 0);
+        assert!(arena_json["formal"]["verified_rows"].as_u64().unwrap_or(0) > 0);
+        assert!(
+            arena_json["formal"]["unevaluated_rows"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
         assert_eq!(
             arena_json["rsi_umbrella"]["trust_state"],
             "observed_signals"
         );
 
-        // 5. POST /api/phi/chat with check_formal intent -> returns table_conformance_verified
+        // 5. POST /api/phi/chat with check_formal intent -> returns partial_table_conformance_unverified
         let formal_chat_post = server
             .router()
             .oneshot(
@@ -2756,7 +3232,24 @@ mod tests {
         let formal_chat_json: Value = serde_json::from_slice(&formal_chat_bytes).unwrap();
         assert_eq!(
             formal_chat_json["trust_state"],
-            "table_conformance_verified"
+            "partial_table_conformance_unverified"
+        );
+        let formal_reply = formal_chat_json["reply"].as_str().unwrap();
+        assert!(
+            formal_reply.contains(
+                "rows across runtime domains not evaluated by the in-process Phi checker ("
+            ),
+            "{formal_reply}"
+        );
+        for phi_domain in ["presence_route", "phi_viseme", "phi_ledger_posture"] {
+            assert!(
+                !formal_reply.contains(phi_domain),
+                "Phi domain {phi_domain} must be evaluated by check_formal_table_row, not listed as unevaluated: {formal_reply}"
+            );
+        }
+        assert!(
+            !formal_reply.contains("feature-gated harness rows"),
+            "{formal_reply}"
         );
 
         // 6. POST /api/phi/arena/drill with formal_drill -> answer formal_proof -> unlocks formal_sentinel
@@ -2907,7 +3400,10 @@ mod tests {
         let ok_json: Value =
             serde_json::from_slice(&to_bytes(ok_resp.into_body(), 64 * 1024).await.unwrap())
                 .unwrap();
-        assert_eq!(ok_json["trust_state"], "table_conformance_verified");
+        assert_eq!(
+            ok_json["trust_state"],
+            "partial_table_conformance_unverified"
+        );
         let cites = ok_json["citations"].as_array().unwrap();
         assert_eq!(cites.len(), 1);
         assert_eq!(cites[0]["path"], "src/phi/arena.rs");
@@ -2944,7 +3440,10 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(full_sel_json["trust_state"], "table_conformance_verified");
+        assert_eq!(
+            full_sel_json["trust_state"],
+            "partial_table_conformance_unverified"
+        );
         let full_sel_cites = full_sel_json["citations"].as_array().unwrap();
         assert_eq!(full_sel_cites[0]["start_line"], 1);
         assert_eq!(full_sel_cites[0]["end_line"], 300);
@@ -2976,7 +3475,10 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(full_doc_json["trust_state"], "table_conformance_verified");
+        assert_eq!(
+            full_doc_json["trust_state"],
+            "partial_table_conformance_unverified"
+        );
 
         // Genuinely truncated document selection on a tight 2_048-token window keeps a fitting
         // partial prefix and sets evidence_complete=false -> degraded.
@@ -3357,6 +3859,724 @@ mod tests {
         assert!(
             blank_body.contains("is empty (0 lines) and produced no groundable evidence"),
             "{blank_body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn notable_declaration_pins_match_excerpt_1_to_1_and_landmarks_use_real_span() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        let mut lm_lines = vec![
+            "//! Landmark fixture".to_string(),
+            "".to_string(),
+            "pub fn twenty_eight_line_landmark(seed: usize) -> usize {".to_string(),
+        ];
+        for step in 1..=26 {
+            lm_lines.push(format!("    let v_{step} = seed.wrapping_add({step});"));
+        }
+        lm_lines.extend(["    v_26".into(), "}".into()]);
+        std::fs::write(
+            root.path().join("src/landmarks.rs"),
+            format!("{}\n", lm_lines.join("\n")),
+        )
+        .unwrap();
+        let graph = crate::evolve::Graph {
+            nodes: vec![crate::evolve::Node::code(
+                "crate::landmarks",
+                "src/landmarks.rs",
+            )],
+            edges: vec![],
+        };
+        let server =
+            EvolveServer::with_config(graph, root.path(), &crate::config::Config::default())
+                .unwrap();
+
+        let decl_resp = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/phi/chat")
+                    .header("content-type", "application/json")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "message": "Summarize this file.",
+                            "path": "src/landmarks.rs"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(decl_resp.status(), 200);
+        let decl_json: Value =
+            serde_json::from_slice(&to_bytes(decl_resp.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        for cite in decl_json["citations"].as_array().unwrap() {
+            let start = cite["start_line"].as_u64().unwrap() as usize;
+            let end = cite["end_line"].as_u64().unwrap() as usize;
+            assert_eq!(start, end, "1-line pin must have end_line == start_line");
+            assert_eq!(cite["excerpt"].as_str().unwrap().lines().count(), 1);
+        }
+
+        let fit_resp = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/phi/chat")
+                    .header("content-type", "application/json")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(
+                            &json!({ "message": "Explain twenty_eight_line_landmark" }),
+                        )
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let fit_json: Value =
+            serde_json::from_slice(&to_bytes(fit_resp.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(fit_json["trust_state"], "structural", "{fit_json}");
+        assert_eq!(fit_json["citations"][0]["start_line"], 3);
+        assert_eq!(fit_json["citations"][0]["end_line"], 31);
+    }
+
+    #[tokio::test]
+    async fn answer_drill_rejects_missing_seed_and_ignores_forged_client_correct_index() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(
+            root.path().join("src/lib.rs"),
+            "pub fn anchor() -> usize { 1 }\n",
+        )
+        .unwrap();
+        let graph = crate::evolve::Graph {
+            nodes: vec![crate::evolve::Node::code("src/lib.rs", "src/lib.rs")],
+            edges: vec![],
+        };
+        let server = EvolveServer::for_project(graph, root.path()).unwrap();
+
+        let no_seed = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/phi/arena/drill")
+                    .header("content-type", "application/json")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "action": "answer_drill",
+                            "choice_index": 2,
+                            "correct_index": 2
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_seed.status(), 400);
+
+        let expected_idx = crate::phi::arena::generate_formal_drill(3).correct_index;
+        let wrong_idx = (expected_idx + 1) % 3;
+        let forged = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/phi/arena/drill")
+                    .header("content-type", "application/json")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "action": "answer_drill",
+                            "kind": "formal_proof",
+                            "seed": 3,
+                            "choice_index": wrong_idx,
+                            "correct_index": wrong_idx
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forged.status(), 200);
+        let forged_json: Value =
+            serde_json::from_slice(&to_bytes(forged.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(forged_json["correct"], false, "{forged_json}");
+        assert_eq!(forged_json["xp_gained"], 0, "{forged_json}");
+    }
+
+    #[tokio::test]
+    async fn grounded_model_verification_note_reflects_trust_state_honestly() {
+        use axum::{routing::post, Json as AxumJson, Router};
+
+        assert_eq!(
+            derive_grounded_model_verification_note("structural", true, true, true, true),
+            "Structural citation check passed; no code tests were executed during this chat turn."
+        );
+        assert_eq!(
+            derive_grounded_model_verification_note("withheld", true, true, true, true),
+            "Evidence contained redacted secrets and trust state is withheld; no code tests were executed during this chat turn."
+        );
+        assert_eq!(
+            derive_grounded_model_verification_note("unverified", false, true, false, true),
+            "One or more citations failed structural verification; no code tests were executed during this chat turn."
+        );
+        assert_eq!(
+            derive_grounded_model_verification_note("degraded", true, true, false, true),
+            "Evidence was complete, but no structural citations were returned; no code tests were executed during this chat turn."
+        );
+        assert_eq!(
+            derive_grounded_model_verification_note("degraded", true, true, true, false),
+            "Evidence was complete, but one or more citation excerpts did not match their cited line ranges; no code tests were executed during this chat turn."
+        );
+        assert_eq!(
+            derive_grounded_model_verification_note("degraded", true, false, true, true),
+            "Evidence was truncated or prompt-floor verification degraded; structural coverage is partial and no code tests were executed during this chat turn."
+        );
+        assert_eq!(
+            derive_grounded_model_verification_note("structural", true, false, true, true),
+            "Evidence was truncated or prompt-floor verification degraded; structural coverage is partial and no code tests were executed during this chat turn."
+        );
+
+        // End-to-end HTTP check through POST /api/phi/chat ("mode": "grounded_model")
+        // against a local mock /v1/chat/completions endpoint.
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(|AxumJson(req): AxumJson<Value>| async move {
+                let user_msg = req["messages"]
+                    .as_array()
+                    .and_then(|msgs| msgs.last())
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("");
+                // Extract the first evidence id from the serialized Grounding evidence JSON array
+                let ev_id = user_msg
+                    .split("Grounding evidence:\n")
+                    .nth(1)
+                    .and_then(|raw_json| {
+                        serde_json::Deserializer::from_str(raw_json)
+                            .into_iter::<Value>()
+                            .next()
+                            .and_then(std::result::Result::ok)
+                    })
+                    .and_then(|arr| arr[0]["id"].as_str().map(str::to_string))
+                    .expect("prompt must carry Grounding evidence JSON array with id");
+                let include_bogus = user_msg.contains("TRIGGER_BOGUS_CITATION");
+                let empty_review = user_msg.contains("TRIGGER_EMPTY_REVIEW");
+                let content = if empty_review {
+                    serde_json::to_string(&json!({
+                        "claims": [],
+                        "recommendations": []
+                    }))
+                    .unwrap()
+                } else if include_bogus {
+                    serde_json::to_string(&json!({
+                        "claims": [
+                            { "text": "Valid grounded claim.", "evidence_ids": [ev_id] },
+                            { "text": "Hallucinated claim.", "evidence_ids": ["ev_nonexistent_999"] }
+                        ],
+                        "recommendations": []
+                    }))
+                    .unwrap()
+                } else {
+                    serde_json::to_string(&json!({
+                        "claims": [
+                            { "text": "Valid grounded claim.", "evidence_ids": [ev_id] }
+                        ],
+                        "recommendations": []
+                    }))
+                    .unwrap()
+                };
+                AxumJson(json!({
+                    "id": "chatcmpl-test",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": "mock-grounded",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": content },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70 }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(
+            root.path().join("src/clean.rs"),
+            "pub fn alpha() -> usize { 1 }\npub fn beta() -> usize { 2 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("src/secret.rs"),
+            "pub const KEY: &str = \"sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH\";\n",
+        )
+        .unwrap();
+
+        let cfg = crate::config::Config {
+            endpoint: format!("http://{addr}/v1"),
+            model: "mock-grounded".into(),
+            ..Default::default()
+        };
+        let graph = crate::evolve::Graph {
+            nodes: vec![
+                crate::evolve::Node::code("src/clean.rs", "src/clean.rs"),
+                crate::evolve::Node::code("src/secret.rs", "src/secret.rs"),
+            ],
+            edges: vec![],
+        };
+        let server = EvolveServer::with_config(graph, root.path(), &cfg).unwrap();
+
+        let send_chat = |payload: Value| {
+            let router = server.router();
+            let token = server.session_token().to_string();
+            async move {
+                let resp = router
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri("/api/phi/chat")
+                            .header("content-type", "application/json")
+                            .header(super::super::SESSION_HEADER, token)
+                            .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), 200);
+                serde_json::from_slice::<Value>(
+                    &to_bytes(resp.into_body(), 64 * 1024).await.unwrap(),
+                )
+                .unwrap()
+            }
+        };
+
+        // 1. Clean structural pass
+        let ok_json = send_chat(json!({
+            "message": "Inspect alpha",
+            "mode": "grounded_model",
+            "path": "src/clean.rs"
+        }))
+        .await;
+        assert_eq!(ok_json["trust_state"], "structural", "{ok_json}");
+        assert_eq!(
+            ok_json["verification_note"],
+            "Structural citation check passed; no code tests were executed during this chat turn."
+        );
+
+        // 2. Rejected bogus citation -> unverified
+        let unv_json = send_chat(json!({
+            "message": "Inspect alpha TRIGGER_BOGUS_CITATION",
+            "mode": "grounded_model",
+            "path": "src/clean.rs"
+        }))
+        .await;
+        assert_eq!(unv_json["trust_state"], "unverified", "{unv_json}");
+        assert_eq!(
+            unv_json["verification_note"],
+            "One or more citations failed structural verification; no code tests were executed during this chat turn."
+        );
+
+        // 3. Redacted secret -> withheld
+        let wh_json = send_chat(json!({
+            "message": "Inspect secret constant",
+            "mode": "grounded_model",
+            "path": "src/secret.rs"
+        }))
+        .await;
+        assert_eq!(wh_json["trust_state"], "withheld", "{wh_json}");
+        assert_eq!(
+            wh_json["verification_note"],
+            "Evidence contained redacted secrets and trust state is withheld; no code tests were executed during this chat turn."
+        );
+
+        // 4. Out-of-bounds clamped selection -> degraded (evidence truncated/partial)
+        let deg_json = send_chat(json!({
+            "message": "Inspect clamped span",
+            "mode": "grounded_model",
+            "path": "src/clean.rs",
+            "selection": { "start_line": 1, "end_line": 99 }
+        }))
+        .await;
+        assert_eq!(deg_json["trust_state"], "degraded", "{deg_json}");
+        assert_eq!(
+            deg_json["verification_note"],
+            "Evidence was truncated or prompt-floor verification degraded; structural coverage is partial and no code tests were executed during this chat turn."
+        );
+
+        // 5. Empty grounded review (`{"claims": [], "recommendations": []}`) fails closed at the
+        //    grounding gateway with HTTP 422 `empty_grounded_review` (never HTTP 200 `"structural"`),
+        //    while `derive_grounded_model_verification_note("degraded", true, true, false, true)` is
+        //    verified directly above for the defensive empty-citation branch.
+        let empty_resp = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/phi/chat")
+                    .header("content-type", "application/json")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "message": "Inspect alpha TRIGGER_EMPTY_REVIEW",
+                            "mode": "grounded_model",
+                            "path": "src/clean.rs"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_resp.status(), 422);
+        let empty_json = serde_json::from_slice::<Value>(
+            &to_bytes(empty_resp.into_body(), 64 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(empty_json["error"], "model_output_empty", "{empty_json}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_activity_refuses_non_system_ancestor_symlink() {
+        use crate::phi::activity::{ActivityCapture, ActivityPhase};
+
+        let base = tempfile::tempdir().unwrap();
+        let real_parent = base.path().join("real_parent");
+        let real_project = real_parent.join("project");
+        std::fs::create_dir_all(&real_project).unwrap();
+
+        let capture = ActivityCapture::new(&real_project, "sess-read", "agent-read").unwrap();
+        capture
+            .write(
+                "task-read",
+                ActivityPhase::Completed,
+                serde_json::Value::Null,
+                false,
+            )
+            .unwrap();
+
+        let now = now_ms();
+        let direct = read_activity(&real_project, now);
+        assert_eq!(direct["status"], "available", "{direct}");
+        assert_eq!(direct["agents"].as_array().unwrap().len(), 1);
+
+        let symlink_dir = base.path().join("symlink_dir");
+        std::os::unix::fs::symlink(&real_parent, &symlink_dir).unwrap();
+        let via_symlink = symlink_dir.join("project");
+
+        let refused = read_activity(&via_symlink, now);
+        assert_eq!(refused["status"], "unavailable", "{refused}");
+        assert_eq!(refused["reason"], "unsafe_capture", "{refused}");
+        assert!(refused["agents"].as_array().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_activity_lists_pinned_fd_even_when_ancestor_swapped_to_symlink_after_open() {
+        use crate::phi::activity::{ActivityCapture, ActivityPhase};
+
+        let base = tempfile::tempdir().unwrap();
+        let real_project = base.path().join("project");
+        let moved_project = base.path().join("moved_project");
+        let decoy_project = base.path().join("decoy_project");
+        let decoy_activity = decoy_project.join(".selfware/phi/activity");
+        std::fs::create_dir_all(&real_project).unwrap();
+        std::fs::create_dir_all(&decoy_activity).unwrap();
+
+        let capture = ActivityCapture::new(&real_project, "sess-pinned", "agent-pinned").unwrap();
+        capture
+            .write(
+                "task-pinned",
+                ActivityPhase::Completed,
+                serde_json::Value::Null,
+                false,
+            )
+            .unwrap();
+
+        // Decoy directory is empty (would yield `unavailable`/`no_capture` if `read_dir(&path)`
+        // followed the post-open ancestor symlink swap instead of `fdopendir` on the pinned fd).
+        let swap_src = real_project.clone();
+        let swap_moved = moved_project.clone();
+        let swap_decoy = decoy_project.clone();
+        AFTER_ACTIVITY_DIR_PINNED_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                std::fs::rename(&swap_src, &swap_moved).unwrap();
+                std::os::unix::fs::symlink(&swap_decoy, &swap_src).unwrap();
+            }));
+        });
+
+        let now = now_ms();
+        let res = read_activity(&real_project, now);
+        assert_eq!(
+            res["status"], "available",
+            "pinned fd listing must ignore post-open ancestor symlink swap: {res}"
+        );
+        let agents = res["agents"].as_array().unwrap();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0]["task_id"], opaque("task-pinned"));
+    }
+
+    #[tokio::test]
+    async fn local_chat_verification_note_reflects_trust_state_evidence_and_intent_honestly() {
+        // 1. Direct helper checks across all trust states and evidence completeness states.
+        assert!(
+            derive_local_chat_verification_note("degraded", false, "chat").contains("partial")
+                && derive_local_chat_verification_note("degraded", false, "chat")
+                    .contains("truncated or clamped")
+        );
+        assert!(
+            derive_local_chat_verification_note("structural", false, "chat").contains("partial")
+                && derive_local_chat_verification_note("structural", false, "chat")
+                    .contains("truncated or clamped")
+        );
+        assert!(
+            derive_local_chat_verification_note(
+                "partial_table_conformance_unverified",
+                true,
+                "check_formal"
+            )
+            .contains("subset")
+                && derive_local_chat_verification_note(
+                    "partial_table_conformance_unverified",
+                    true,
+                    "check_formal"
+                )
+                .contains("partial")
+        );
+        assert!(derive_local_chat_verification_note("withheld", true, "chat").contains("withheld"));
+        assert!(
+            derive_local_chat_verification_note("unverified", true, "chat").contains("unverified")
+        );
+        assert!(
+            derive_local_chat_verification_note("structural", true, "chat")
+                .contains("structural citation range verified")
+        );
+
+        // 2. End-to-end HTTP checks on non-`grounded_model` (`local_signals`) `/api/phi/chat`.
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(
+            root.path().join("src/clean.rs"),
+            "pub fn alpha() -> usize { 1 }\npub fn beta() -> usize { 2 }\n",
+        )
+        .unwrap();
+
+        let graph = crate::evolve::Graph {
+            nodes: vec![crate::evolve::Node::code("src/clean.rs", "src/clean.rs")],
+            edges: vec![],
+        };
+        let server =
+            EvolveServer::with_config(graph, root.path(), &crate::config::Config::default())
+                .unwrap();
+        let send_local_chat = |payload: Value| {
+            let router = server.router();
+            let token = server.session_token().to_string();
+            async move {
+                let resp = router
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri("/api/phi/chat")
+                            .header("content-type", "application/json")
+                            .header(super::super::SESSION_HEADER, token)
+                            .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), 200);
+                serde_json::from_slice::<Value>(
+                    &to_bytes(resp.into_body(), 64 * 1024).await.unwrap(),
+                )
+                .unwrap()
+            }
+        };
+
+        // (a) `check_formal` with complete evidence -> `partial_table_conformance_unverified`
+        //     must explicitly report partial domain coverage, NOT a completed grounding note.
+        let formal_partial = send_local_chat(json!({
+            "message": "Check formal invariants",
+            "mode": "local_signals",
+            "intent": "check_formal"
+        }))
+        .await;
+        assert_eq!(
+            formal_partial["trust_state"], "partial_table_conformance_unverified",
+            "{formal_partial}"
+        );
+        let formal_note = formal_partial["verification_note"].as_str().unwrap();
+        assert!(
+            formal_note.contains("subset") && formal_note.contains("partial"),
+            "expected partial formal coverage note, got: {formal_note}"
+        );
+
+        // (b) `check_formal` with truncated/clamped selection -> `degraded` note must state
+        //     truncated/clamped evidence and partial coverage.
+        let formal_degraded = send_local_chat(json!({
+            "message": "Check formal invariants",
+            "mode": "local_signals",
+            "intent": "check_formal",
+            "path": "src/clean.rs",
+            "selection": { "start_line": 1, "end_line": 99 }
+        }))
+        .await;
+        assert_eq!(
+            formal_degraded["trust_state"], "degraded",
+            "{formal_degraded}"
+        );
+        let formal_deg_note = formal_degraded["verification_note"].as_str().unwrap();
+        assert!(
+            formal_deg_note.contains("truncated or clamped") && formal_deg_note.contains("partial"),
+            "got: {formal_deg_note}"
+        );
+
+        // (c) Regular `local_signals` turn with clamped selection -> `degraded` note.
+        let clamped_local = send_local_chat(json!({
+            "message": "Explain clamped range",
+            "mode": "local_signals",
+            "path": "src/clean.rs",
+            "selection": { "start_line": 1, "end_line": 99 }
+        }))
+        .await;
+        assert_eq!(clamped_local["trust_state"], "degraded", "{clamped_local}");
+        let clamped_note = clamped_local["verification_note"].as_str().unwrap();
+        assert!(
+            clamped_note.contains("truncated or clamped") && clamped_note.contains("partial"),
+            "got: {clamped_note}"
+        );
+    }
+
+    #[tokio::test]
+    async fn phi_activity_preserves_warning_and_degraded_states_and_arena_drill_propagates_save_errors(
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(
+            root.path().join("src/lib.rs"),
+            "pub fn sample() -> usize { 42 }\n",
+        )
+        .unwrap();
+
+        let graph = crate::evolve::Graph {
+            nodes: vec![crate::evolve::Node::code("src/lib.rs", "src/lib.rs")],
+            edges: vec![],
+        };
+        let server =
+            EvolveServer::with_config(graph, root.path(), &crate::config::Config::default())
+                .unwrap();
+
+        // 1. Capture with opaque/unrecorded mutation (`possible_unrecorded_mutations: 1`) must NOT
+        //    receive `fox_posture.emotion == "flow"` or `trust_state == "observed_signals"` on
+        //    signal queries — it preserves `signal_state == "degraded"`, `emotion == "guard"`,
+        //    and `trust_state == "degraded"`.
+        let now = now_ms();
+        let uncertain_capture = json!({
+            "schema_version": 1,
+            "agent_id": "agent-uncertain",
+            "task_id": "task-uncertain",
+            "session_id": "session-uncertain",
+            "workspace_root": root.path().canonicalize().unwrap(),
+            "recorded_at_ms": now,
+            "phase": "completed",
+            "evidence": {
+                "outstanding": 0,
+                "unreviewed_lines": 0,
+                "untested_lines": 0,
+                "unknown_size_obligations": 0,
+                "unattributed": [],
+                "possible_unrecorded_mutations": 1,
+                "citations": [],
+                "observations": [{
+                    "turn": 1,
+                    "tool": "cargo_fmt",
+                    "command": "cargo_fmt",
+                    "kind": "opaque_run",
+                    "outcome": "Passed",
+                    "may_have_mutated": true,
+                    "reason": null,
+                    "call_id": "c-1"
+                }]
+            }
+        });
+        write(root.path(), 0, &uncertain_capture);
+        let act = read_activity(root.path(), now + 10);
+        assert_eq!(act["agents"][0]["signal_state"], "degraded");
+        assert_eq!(
+            act["agents"][0]["fox_posture"]["emotion"], "guard",
+            "incomplete/opaque-only capture must never collapse to flow"
+        );
+
+        let chat_resp = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/phi/chat")
+                    .header("content-type", "application/json")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "message": "What's red?",
+                            "intent": "whats_red"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(chat_resp.status(), 200);
+        let chat_json: Value =
+            serde_json::from_slice(&to_bytes(chat_resp.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(chat_json["trust_state"], "degraded");
+        assert_eq!(chat_json["signals"]["signal_state"], "degraded");
+
+        // 2. Corrupt `arena_profile.json` causes `POST /api/phi/arena/drill` (`laser_lock`) to
+        //    propagate the persistence failure (HTTP 500) rather than silently returning 200 OK.
+        std::fs::create_dir_all(root.path().join(".selfware/phi")).unwrap();
+        std::fs::write(
+            root.path().join(".selfware/phi/arena_profile.json"),
+            "{corrupt-json",
+        )
+        .unwrap();
+        let drill_resp = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/phi/arena/drill")
+                    .header("content-type", "application/json")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({ "action": "laser_lock" })).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            drill_resp.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "failed arena profile save must propagate HTTP 500 instead of pretending progress was saved"
         );
     }
 }

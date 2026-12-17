@@ -1861,10 +1861,12 @@ pub fn route_voice_intent_deterministic_with_active(
         ],
     );
 
-    // 5b. Deterministic item-append / check-off routing to an installed Micro-App
+    // 5b. Deterministic item-append / check-off routing to an installed or active Micro-App
     //     BEFORE edit verbs (`"add a ..."` must not hijack `"add a gallon of milk to my grocery list"`).
     if !has_explicit_create {
-        if let Some(cmd) = match_item_append_to_installed_app(trimmed, &lower, existing_app_ids) {
+        if let Some(cmd) =
+            match_item_append_to_installed_app(trimmed, &lower, active_app_id, existing_app_ids)
+        {
             return cmd;
         }
     }
@@ -1907,7 +1909,8 @@ pub fn route_voice_intent_deterministic_with_active(
         ],
     );
     let has_edit_verb = has_explicit_edit_or_theme
-        || (has_add_edit_verb && !add_targets_uninstalled_app(&lower, matched_app.as_deref()));
+        || (has_add_edit_verb
+            && !add_targets_uninstalled_app(&lower, matched_app.as_deref(), active_app_id));
     if !has_explicit_create
         && has_edit_verb
         && (context_app.is_some() || !existing_app_ids.is_empty())
@@ -2024,6 +2027,10 @@ fn contains_ui_schema_mutation_noun(item_lower: &str) -> bool {
         "fields",
         "toggles",
         "switches",
+        "screen",
+        "screens",
+        "app",
+        "apps",
     ];
     const AMBIGUOUS_UI_WORDS: &[&str] = &[
         "button", "field", "switch", "toggle", "progress", "search", "color",
@@ -2129,9 +2136,13 @@ fn strip_trailing_polite_suffix(mut s: &str) -> &str {
         let trimmed = s.trim().trim_end_matches(['.', '!', '?', ',']).trim();
         let mut changed = trimmed.len() != s.len();
         s = trimmed;
+        let s_lower = s.to_ascii_lowercase();
         for suf in [" thank you", " thanks", " please"] {
-            if let Some(prefix) = s.strip_suffix(suf) {
-                s = prefix.trim().trim_end_matches([',', '.', '!', '?']).trim();
+            if s_lower.ends_with(suf) {
+                s = s[..s.len() - suf.len()]
+                    .trim()
+                    .trim_end_matches([',', '.', '!', '?'])
+                    .trim();
                 changed = true;
                 break;
             }
@@ -2143,16 +2154,51 @@ fn strip_trailing_polite_suffix(mut s: &str) -> &str {
     s
 }
 
-fn add_targets_uninstalled_app(lower: &str, matched_app: Option<&str>) -> bool {
+fn is_deictic_active_target(target: &str) -> bool {
+    matches!(
+        target,
+        "this"
+            | "this list"
+            | "this app"
+            | "this tracker"
+            | "this checklist"
+            | "this log"
+            | "this board"
+            | "this page"
+            | "this screen"
+            | "current list"
+            | "current app"
+            | "the current list"
+            | "the current app"
+            | "active list"
+            | "active app"
+            | "the active list"
+            | "the active app"
+            | "here"
+            | "right here"
+            | "it"
+    )
+}
+
+fn add_targets_uninstalled_app(
+    lower: &str,
+    matched_app: Option<&str>,
+    active_app_id: Option<&str>,
+) -> bool {
     if matched_app.is_some() {
         return false;
     }
+    let active_clean = active_app_id.map(str::trim).filter(|s| !s.is_empty());
     const GENERIC_TARGETS: &[&str] = &[
         "app",
         "this app",
         "current app",
         "active app",
+        "this list",
+        "current list",
+        "active list",
         "it",
+        "here",
         "screen",
         "this screen",
         "page",
@@ -2168,11 +2214,30 @@ fn add_targets_uninstalled_app(lower: &str, matched_app: Option<&str>) -> bool {
     ];
     for prep in [" into ", " to ", " on ", " in "] {
         if let Some(idx) = lower.rfind(prep) {
-            let mut target = strip_trailing_polite_suffix(&lower[idx + prep.len()..]);
+            let raw_target = strip_trailing_polite_suffix(&lower[idx + prep.len()..]);
+            if is_deictic_active_target(raw_target) || GENERIC_TARGETS.contains(&raw_target) {
+                return false;
+            }
+            let mut target = raw_target;
             for art in ["my ", "the ", "this "] {
                 if let Some(stripped) = target.strip_prefix(art) {
                     target = stripped.trim();
                     break;
+                }
+            }
+            if let Some(act) = active_clean {
+                let act_lower = act.to_ascii_lowercase();
+                let act_norm = act_lower.replace(['_', '-'], " ");
+                let target_no_app = target
+                    .strip_suffix(" app")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if act_lower == target
+                    || act_norm == target.replace(['_', '-'], " ")
+                    || target_no_app
+                        .is_some_and(|t| act_lower == t || act_norm == t.replace(['_', '-'], " "))
+                {
+                    return false;
                 }
             }
             if !target.is_empty() && !GENERIC_TARGETS.contains(&target) {
@@ -2219,9 +2284,11 @@ fn strip_polite_prefix_pair<'a>(orig: &'a str, lower: &'a str) -> (&'a str, &'a 
 fn match_item_append_to_installed_app(
     trimmed: &str,
     lower: &str,
+    active_app_id: Option<&str>,
     existing_app_ids: &[String],
 ) -> Option<RoutedVoiceCommand> {
-    if existing_app_ids.is_empty() {
+    let active_clean = active_app_id.map(str::trim).filter(|s| !s.is_empty());
+    if existing_app_ids.is_empty() && active_clean.is_none() {
         return None;
     }
     let (after_pref_orig, after_pref_lower) = strip_polite_prefix_pair(trimmed, lower);
@@ -2258,7 +2325,25 @@ fn match_item_append_to_installed_app(
                 continue;
             }
 
-            let mut target = strip_trailing_polite_suffix(&rest_lower[prep_idx + prep.len()..]);
+            let raw_target = strip_trailing_polite_suffix(&rest_lower[prep_idx + prep.len()..]);
+            if raw_target.is_empty() {
+                continue;
+            }
+
+            if let Some(act) = active_clean {
+                if is_deictic_active_target(raw_target) {
+                    let score = act.len().max(raw_target.len());
+                    let replace = best.as_ref().is_none_or(|(b_score, b_idx, _, _)| {
+                        score > *b_score || (score == *b_score && prep_idx > *b_idx)
+                    });
+                    if replace {
+                        best = Some((score, prep_idx, act.to_string(), item_orig.to_string()));
+                    }
+                    continue;
+                }
+            }
+
+            let mut target = raw_target;
             for art in ["my ", "the "] {
                 if let Some(stripped) = target.strip_prefix(art) {
                     target = stripped.trim();
@@ -2269,17 +2354,69 @@ fn match_item_append_to_installed_app(
                 continue;
             }
             let target_norm = target.replace(['_', '-'], " ");
-            for app_id in existing_app_ids {
+            let target_no_app = target
+                .strip_suffix(" app")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let mut check_candidate = |app_id: &str| {
                 let id_lower = app_id.to_ascii_lowercase();
                 let id_norm = id_lower.replace(['_', '-'], " ");
-                if id_lower == target || id_norm == target_norm {
+                let matched = id_lower == target
+                    || id_norm == target_norm
+                    || target_no_app
+                        .is_some_and(|t| id_lower == t || id_norm == t.replace(['_', '-'], " "));
+                if matched {
                     let score = id_norm.len();
                     let replace = best.as_ref().is_none_or(|(b_score, b_idx, _, _)| {
                         score > *b_score || (score == *b_score && prep_idx > *b_idx)
                     });
                     if replace {
-                        best = Some((score, prep_idx, app_id.clone(), item_orig.to_string()));
+                        best = Some((score, prep_idx, app_id.to_string(), item_orig.to_string()));
                     }
+                }
+            };
+
+            for app_id in existing_app_ids {
+                check_candidate(app_id);
+            }
+            if let Some(act) = active_clean {
+                if !existing_app_ids.iter().any(|id| id == act) {
+                    check_candidate(act);
+                }
+            }
+        }
+    }
+
+    if best.is_none() {
+        if let Some(act) = active_clean {
+            let clean_orig = strip_trailing_polite_suffix(rest_orig);
+            let clean_lower = clean_orig.to_ascii_lowercase();
+            let deictic_here_len = if clean_lower.ends_with(" right here") {
+                Some(" right here".len())
+            } else if clean_lower.ends_with(" here") {
+                Some(" here".len())
+            } else {
+                None
+            };
+
+            if let Some(suf_len) = deictic_here_len {
+                let item_orig = clean_orig[..clean_orig.len() - suf_len].trim();
+                let item_lower = item_orig.to_ascii_lowercase();
+                let has_other_target_prep = preps.iter().any(|p| item_lower.contains(p));
+                if !item_orig.is_empty()
+                    && !has_other_target_prep
+                    && !contains_ui_schema_mutation_noun(&item_lower)
+                {
+                    best = Some((act.len(), 0, act.to_string(), item_orig.to_string()));
+                }
+            } else {
+                let has_target_prep = preps.iter().any(|p| clean_lower.contains(p));
+                if !clean_orig.is_empty()
+                    && !has_target_prep
+                    && !contains_ui_schema_mutation_noun(&clean_lower)
+                {
+                    best = Some((act.len(), 0, act.to_string(), clean_orig.to_string()));
                 }
             }
         }
@@ -3025,22 +3162,31 @@ pub enum ModelTier {
 pub struct MobileDeviceProfile {
     /// Operating system platform.
     pub platform: MobilePlatform,
-    /// Total physical RAM in MiB.
+    /// Total physical RAM in MiB (`0` when unmeasured).
     pub total_ram_mb: u64,
-    /// Currently available RAM headroom in MiB.
+    /// Currently available RAM headroom in MiB (`0` when `ram_measured == false`).
     pub available_ram_mb: u64,
+    /// Whether `available_ram_mb` was measured directly from the OS (Jetsam / `/proc/meminfo` / `HOST_VM_INFO64`).
+    #[serde(default)]
+    pub ram_measured: bool,
     /// Count of performance (P) CPU cores.
     pub performance_cores: u32,
     /// Count of efficiency (E) CPU cores.
     pub efficiency_cores: u32,
-    /// Whether Apple Metal is available.
+    /// Whether Apple Metal was discovered by a live GPU probe.
     pub has_metal: bool,
-    /// Whether Android Vulkan Compute is available.
+    /// Whether hardware Vulkan Compute was discovered by a live GPU probe.
     pub has_vulkan: bool,
-    /// Current thermal posture.
+    /// Current thermal posture (authoritative only when `thermal_measured == true`).
     pub thermal_state: ThermalState,
-    /// Whether OS low-power / battery-saver mode is active.
+    /// Whether `thermal_state` was measured directly by an OS thermal bridge.
+    #[serde(default)]
+    pub thermal_measured: bool,
+    /// Whether OS low-power / battery-saver mode is active (authoritative only when `low_power_measured == true`).
     pub low_power_mode: bool,
+    /// Whether `low_power_mode` was measured directly by an OS power bridge.
+    #[serde(default)]
+    pub low_power_measured: bool,
     /// Active privacy mode governing LAN offload eligibility.
     pub privacy_mode: PrivacyMode,
 }
@@ -3095,14 +3241,17 @@ pub fn plan_mobile_runtime(profile: &MobileDeviceProfile) -> MobileRuntimePlan {
     };
 
     let p_cores = profile.performance_cores.max(1);
-    let mut worker_threads = if profile.low_power_mode {
+    let mut worker_threads = if profile.low_power_measured && profile.low_power_mode {
         p_cores.min(2)
     } else {
         p_cores.min(8)
     };
 
+    let ram_unmeasured =
+        !profile.ram_measured || profile.available_ram_mb == 0 || profile.total_ram_mb == 0;
+
     let (mut tier, mut builder_id, mut builder_quant, mut builder_size, mut max_ctx, mut peak_rss) =
-        if profile.total_ram_mb <= 4_096 || profile.available_ram_mb < 1_600 {
+        if ram_unmeasured || profile.total_ram_mb <= 4_096 || profile.available_ram_mb < 1_600 {
             (
                 ModelTier::Tier1RouterOnly,
                 None,
@@ -3120,7 +3269,7 @@ pub fn plan_mobile_runtime(profile: &MobileDeviceProfile) -> MobileRuntimePlan {
                 8_192usize,
                 1_380u64,
             )
-        } else if profile.total_ram_mb <= 10_240 {
+        } else if profile.total_ram_mb <= 10_240 || !profile.thermal_measured {
             (
                 ModelTier::Tier2Builder1Gb,
                 Some(TIER2_BUILDER_MODEL_ID.to_string()),
@@ -3140,20 +3289,22 @@ pub fn plan_mobile_runtime(profile: &MobileDeviceProfile) -> MobileRuntimePlan {
             )
         };
 
-    match profile.thermal_state {
-        ThermalState::Nominal | ThermalState::Fair => {}
-        ThermalState::Serious => {
-            max_ctx = (max_ctx / 2).max(4_096);
-            worker_threads = worker_threads.min(2);
-        }
-        ThermalState::Critical => {
-            tier = ModelTier::Tier1RouterOnly;
-            builder_id = None;
-            builder_quant = None;
-            builder_size = None;
-            max_ctx = 2_048;
-            peak_rss = 476;
-            worker_threads = 1;
+    if profile.thermal_measured {
+        match profile.thermal_state {
+            ThermalState::Nominal | ThermalState::Fair => {}
+            ThermalState::Serious => {
+                max_ctx = (max_ctx / 2).max(4_096);
+                worker_threads = worker_threads.min(2);
+            }
+            ThermalState::Critical => {
+                tier = ModelTier::Tier1RouterOnly;
+                builder_id = None;
+                builder_quant = None;
+                builder_size = None;
+                max_ctx = 2_048;
+                peak_rss = 476;
+                worker_threads = 1;
+            }
         }
     }
 
@@ -3165,9 +3316,24 @@ pub fn plan_mobile_runtime(profile: &MobileDeviceProfile) -> MobileRuntimePlan {
         " 100% sovereign on-device execution."
     };
 
+    let thermal_note = if profile.thermal_measured {
+        format!("{:?}", profile.thermal_state)
+    } else {
+        "unmeasured".to_string()
+    };
+    let low_power_note = if profile.low_power_measured {
+        profile.low_power_mode.to_string()
+    } else {
+        "unmeasured".to_string()
+    };
+    let ram_note = if ram_unmeasured {
+        " available_ram_unmeasured: conservative Tier 1 fallback selected."
+    } else {
+        ""
+    };
+
     let notes = format!(
-        "tier={tier:?}, backend={backend:?}, kv={MOBILE_KV_PRECISION}, ctx={max_ctx}, p_threads={worker_threads}, thermal={:?}.{lan_note}",
-        profile.thermal_state
+        "tier={tier:?}, backend={backend:?}, kv={MOBILE_KV_PRECISION}, ctx={max_ctx}, p_threads={worker_threads}, thermal={thermal_note}, low_power={low_power_note}.{ram_note}{lan_note}"
     );
 
     MobileRuntimePlan {
@@ -3187,85 +3353,53 @@ pub fn plan_mobile_runtime(profile: &MobileDeviceProfile) -> MobileRuntimePlan {
     }
 }
 
-/// Probe current host device CPU/RAM capabilities safely without external crates.
+/// Probe current host device CPU/RAM/GPU capabilities via [`crate::engine::hardware_probe::probe_hardware`].
 pub fn probe_host_device_profile(privacy_mode: PrivacyMode) -> MobileDeviceProfile {
-    let total_cores = std::thread::available_parallelism()
-        .map(|n| u32::try_from(n.get()).unwrap_or(u32::MAX))
-        .unwrap_or(4)
-        .max(1);
+    let hw = crate::engine::hardware_probe::probe_hardware();
+    let total_cores = u32::try_from(hw.cpu_cores.max(1)).unwrap_or(u32::MAX);
     let detected_pcores = u32::try_from(crate::engine::quant_kernels::detect_mobile_pcore_threads(
-        crate::engine::hardware_probe::MobileThermalLevel::Nominal,
+        hw.thermal_level,
     ))
     .unwrap_or(total_cores);
     let performance_cores = detected_pcores.clamp(1, total_cores);
     let efficiency_cores = total_cores.saturating_sub(performance_cores);
-    let total_ram_mb = detect_total_ram_mb().unwrap_or(8_192);
-    // Conservative available RAM estimate (~55% of total physical RAM on mobile sandboxes).
-    let available_ram_mb = (total_ram_mb * 55) / 100;
+    let total_ram_mb = hw.ram_total_mb;
+    let ram_measured = hw.ram_available_measured;
+    let available_ram_mb = if ram_measured { hw.ram_available_mb } else { 0 };
 
-    let (platform, has_metal, has_vulkan) = if cfg!(target_os = "ios") {
-        (MobilePlatform::Ios, true, false)
+    let platform = if cfg!(target_os = "ios") {
+        MobilePlatform::Ios
     } else if cfg!(target_os = "android") {
-        (MobilePlatform::Android, false, true)
+        MobilePlatform::Android
     } else if cfg!(target_os = "macos") {
-        (MobilePlatform::MacOsSimulator, true, false)
+        MobilePlatform::MacOsSimulator
     } else {
-        (MobilePlatform::LinuxHost, false, false)
+        MobilePlatform::LinuxHost
+    };
+    let has_metal = hw.gpus.iter().any(|g| g.supports_metal);
+    let has_vulkan = hw.gpus.iter().any(|g| g.supports_vulkan);
+    let thermal_state = match hw.thermal_level {
+        crate::engine::hardware_probe::MobileThermalLevel::Nominal => ThermalState::Nominal,
+        crate::engine::hardware_probe::MobileThermalLevel::Fair => ThermalState::Fair,
+        crate::engine::hardware_probe::MobileThermalLevel::Serious => ThermalState::Serious,
+        crate::engine::hardware_probe::MobileThermalLevel::Critical => ThermalState::Critical,
     };
 
     MobileDeviceProfile {
         platform,
         total_ram_mb,
         available_ram_mb,
+        ram_measured,
         performance_cores,
         efficiency_cores,
         has_metal,
         has_vulkan,
-        thermal_state: ThermalState::Nominal,
+        thermal_state,
+        thermal_measured: hw.thermal_measured,
         low_power_mode: false,
+        low_power_measured: hw.low_power_measured,
         privacy_mode,
     }
-}
-
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-fn detect_total_ram_mb() -> Option<u64> {
-    let mut mem_bytes: u64 = 0;
-    let mut size = std::mem::size_of::<u64>();
-    let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
-    // SAFETY: `mib` has 2 valid `c_int` entries and `mem_bytes` matches `size`.
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            2,
-            (&mut mem_bytes as *mut u64).cast::<libc::c_void>(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc == 0 && mem_bytes > 0 {
-        Some(mem_bytes / (1024 * 1024))
-    } else {
-        None
-    }
-}
-
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
-fn detect_total_ram_mb() -> Option<u64> {
-    // SAFETY: `sysconf` is thread-safe for `_SC_PHYS_PAGES` and `_SC_PAGESIZE`.
-    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if pages > 0 && page_size > 0 {
-        let bytes = (pages as u64).saturating_mul(page_size as u64);
-        Some(bytes / (1024 * 1024))
-    } else {
-        None
-    }
-}
-
-#[cfg(not(unix))]
-fn detect_total_ram_mb() -> Option<u64> {
-    None
 }
 
 fn build_symptom_medication_tracker(prompt: &str, lower: &str, model_id: &str) -> MicroAppBundle {

@@ -33,7 +33,6 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
 use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -90,7 +89,7 @@ pub struct BonsaiConfig {
     pub ssm_group_count: usize,
     pub ssm_time_step_rank: usize,
     pub ssm_inner_size: usize,
-    pub context_length_train: usize,
+    pub context_length_train: Option<usize>,
     pub max_context: usize,
     pub vocab_size: usize,
     pub has_prism_hadamard: bool,
@@ -271,9 +270,11 @@ impl BonsaiConfig {
         let context_length_train = gguf
             .kv_u32("qwen35.context_length")
             .map(|v| v as usize)
-            .unwrap_or(262_144)
-            .max(1);
-        let max_context = requested_max_context.min(context_length_train);
+            .filter(|&v| v > 0);
+        let max_context = match context_length_train {
+            Some(train) => requested_max_context.min(train),
+            None => requested_max_context,
+        };
 
         let embd_info = gguf
             .tensor_info("token_embd.weight")
@@ -2032,19 +2033,19 @@ impl NativeBonsaiEngine {
             bail!("qwen35 requested max_context must be > 0 (got 0)");
         }
         let mut config = BonsaiConfig::from_gguf(&gguf, max_context)?;
-        if max_context > config.context_length_train {
-            if context_explicit {
-                bail!(
-                    "Explicitly configured context_length ({max_context}) exceeds model GGUF training context ({}) — pass `--ctx-size <= {}` or remove the explicit override",
-                    config.context_length_train,
-                    config.context_length_train,
+        if let Some(train) = config.context_length_train {
+            if max_context > train {
+                if context_explicit {
+                    bail!(
+                        "Explicitly configured context_length ({max_context}) exceeds model GGUF training context ({train}) — pass `--ctx-size <= {train}` or remove the explicit override",
+                    );
+                }
+                tracing::warn!(
+                    requested_context = max_context,
+                    effective_context = train,
+                    "Clamping unpinned context window to model GGUF training context"
                 );
             }
-            tracing::warn!(
-                requested_context = max_context,
-                effective_context = config.context_length_train,
-                "Clamping unpinned context window to model GGUF training context"
-            );
         }
         let prism = PrismHadamardRuntime::from_gguf(&gguf)?;
         let tokenizer = gguf.load_tokenizer()?;
@@ -4724,11 +4725,22 @@ impl NativeBonsaiEngine {
     /// Prefill a slice of prompt tokens starting at `start_pos`, automatically
     /// micro-batching chunks of up to `16` tokens on Metal single-CB or up to
     /// `8` tokens on CPU / legacy paths.
+    #[cfg(test)]
     fn forward_prefill_tokens(
         &mut self,
         tokens: &[u32],
         start_pos: usize,
         compute_last_logits: bool,
+    ) -> Result<()> {
+        self.forward_prefill_tokens_cancellable(tokens, start_pos, compute_last_logits, None)
+    }
+
+    fn forward_prefill_tokens_cancellable(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        compute_last_logits: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
         if tokens.is_empty() {
             return Ok(());
@@ -4763,6 +4775,12 @@ impl NativeBonsaiEngine {
 
         let mut offset = 0usize;
         while offset < tokens.len() {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(super::native_server::NativeInferenceError::Cancelled(
+                    "request cancelled during prompt prefill".to_string(),
+                )
+                .into());
+            }
             let end = (offset + chunk_size).min(tokens.len());
             let chunk = &tokens[offset..end];
             let is_last_chunk = end == tokens.len();
@@ -4894,6 +4912,26 @@ impl NativeBonsaiEngine {
         on_token: &mut dyn FnMut(&str) -> bool,
         enable_prefix_reuse: bool,
     ) -> Result<(NativeStreamResult, bool, usize)> {
+        self.generate_streaming_internal_cancellable(
+            prompt,
+            opts,
+            on_token,
+            enable_prefix_reuse,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn generate_streaming_internal_cancellable(
+        &mut self,
+        prompt: &str,
+        opts: &NativeGenOptions,
+        on_token: &mut dyn FnMut(&str) -> bool,
+        enable_prefix_reuse: bool,
+        mut logit_mask: Option<&mut dyn FnMut(&mut [f32], Option<u32>)>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(NativeStreamResult, bool, usize)> {
         let (prompt_ids, new_token_cache) = if enable_prefix_reuse {
             let prev = if !self.prefix_cache.cached_tokens.is_empty()
                 && !self.prefix_cache.token_cache.prompt_text.is_empty()
@@ -4963,8 +5001,18 @@ impl NativeBonsaiEngine {
         };
 
         let suffix = &prompt_ids[reuse_len..];
-        if !suffix.is_empty() {
-            if let Err(err) = self.forward_prefill_tokens(suffix, reuse_len, true) {
+        if suffix.is_empty() {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                self.reset_kv();
+                return Err(super::native_server::NativeInferenceError::Cancelled(
+                    "request cancelled during prompt prefill".to_string(),
+                )
+                .into());
+            }
+        } else {
+            if let Err(err) =
+                self.forward_prefill_tokens_cancellable(suffix, reuse_len, true, cancel)
+            {
                 self.reset_kv();
                 return Err(err);
             }
@@ -5029,6 +5077,10 @@ impl NativeBonsaiEngine {
             tok.is_eog(id) || extra.contains(&id)
         };
 
+        if let Some(mask) = logit_mask.as_deref_mut() {
+            mask(&mut self.scratch.logits, None);
+            self.prefix_cache.last_logits_valid = false;
+        }
         let mut next_tok = sample_logits_with_scratch(
             &self.scratch.logits,
             opts.temperature,
@@ -5076,6 +5128,10 @@ impl NativeBonsaiEngine {
             }
             decode_steps += 1;
             pos += 1;
+            if let Some(mask) = logit_mask.as_deref_mut() {
+                mask(&mut self.scratch.logits, Some(next_tok));
+                self.prefix_cache.last_logits_valid = false;
+            }
             next_tok = sample_logits_with_scratch(
                 &self.scratch.logits,
                 opts.temperature,
@@ -5147,6 +5203,12 @@ impl NativeCausalModel for NativeBonsaiEngine {
         self.config.max_context
     }
 
+    fn measured_max_context(&self) -> Option<usize> {
+        self.config
+            .context_length_train
+            .map(|_| self.config.max_context)
+    }
+
     fn kv_stats(&self) -> KvCacheStats {
         NativeBonsaiEngine::kv_stats(self)
     }
@@ -5209,6 +5271,74 @@ impl NativeCausalModel for NativeBonsaiEngine {
 
     fn reset_kv(&mut self) {
         NativeBonsaiEngine::reset_kv(self);
+    }
+
+    fn supports_native_prefill_cancellation(&self) -> bool {
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_streaming_cancellable(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        reuse_prefix: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+        grammar_mask: Option<&mut super::native_server::FunctionGemmaCallGrammarMask>,
+        on_piece: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(NativeStreamResult, usize)> {
+        let opts = NativeGenOptions {
+            max_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            include_special_tokens: false,
+            stop_token_ids: Vec::new(),
+        };
+        let mut wrapped_on_piece = |piece: &str| {
+            if cancel.load(Ordering::Acquire) {
+                return false;
+            }
+            on_piece(piece)
+        };
+        let outcome = if let Some(mask) = grammar_mask {
+            let res = {
+                let mut mask_fn = |logits: &mut [f32], prev: Option<u32>| {
+                    mask.apply_logits(logits, prev);
+                };
+                self.generate_streaming_internal_cancellable(
+                    prompt,
+                    &opts,
+                    &mut wrapped_on_piece,
+                    reuse_prefix,
+                    Some(&mut mask_fn),
+                    Some(cancel),
+                )
+            };
+            if let Some(mask_err) = mask.mask_error() {
+                return Err(
+                    super::native_server::NativeInferenceError::GrammarMaskFailed(mask_err.clone())
+                        .into(),
+                );
+            }
+            res
+        } else {
+            self.generate_streaming_internal_cancellable(
+                prompt,
+                &opts,
+                &mut wrapped_on_piece,
+                reuse_prefix,
+                None,
+                Some(cancel),
+            )
+        };
+        let (res, _, reused) = outcome?;
+        Ok((res, reused))
     }
 }
 
@@ -5648,64 +5778,35 @@ fn run_matvec_multi_token(
 
     if mat.gpu_eligible {
         if let Some(exec) = gpu.filter(|exec| !exec.has_runtime_fallback()) {
-            if let Some((metal, weight_region)) = exec.as_metal() {
-                let mut flat_x = Vec::with_capacity(batch_len * mat.in_cols);
-                for &x in xs {
-                    flat_x.extend_from_slice(x);
-                }
-                let mut flat_out = vec![0.0f32; batch_len * mat.out_rows];
-                match metal.matvec_quant_multi_token(
-                    mat.qtype,
-                    weight_region,
-                    mat.range.start,
-                    mat.out_rows,
-                    mat.in_cols,
-                    batch_len,
-                    &flat_x,
-                    &mut flat_out,
-                ) {
-                    Ok(()) => {
-                        for (t, out) in outs.iter_mut().enumerate() {
-                            let start = t * mat.out_rows;
-                            out.copy_from_slice(&flat_out[start..start + mat.out_rows]);
-                        }
-                        return Ok(());
+            let mut flat_x = Vec::with_capacity(batch_len * mat.in_cols);
+            for &x in xs {
+                flat_x.extend_from_slice(x);
+            }
+            let mut flat_out = vec![0.0f32; batch_len * mat.out_rows];
+            match exec.matvec_quant_multi_token(
+                mat.qtype,
+                mat.range.start,
+                mat.out_rows,
+                mat.in_cols,
+                batch_len,
+                &flat_x,
+                &mut flat_out,
+            ) {
+                Ok(()) => {
+                    for (t, out) in outs.iter_mut().enumerate() {
+                        let start = t * mat.out_rows;
+                        out.copy_from_slice(&flat_out[start..start + mat.out_rows]);
                     }
-                    Err(err) => {
-                        exec.latch_runtime_fallback();
-                        tracing::warn!(
-                            error = %err,
-                            qtype = mat.qtype.name(),
-                            batch_len,
-                            "NativeBonsaiEngine Metal multi-token matvec failed; falling back cleanly to CPU matvec_batch_q8_0"
-                        );
-                    }
-                }
-            } else {
-                let mut ok_all = true;
-                for (&x, out) in xs.iter().zip(outs.iter_mut()) {
-                    if let Err(err) = exec.matvec_quant(
-                        mat.qtype,
-                        mat.range.start,
-                        mat.out_rows,
-                        mat.in_cols,
-                        x,
-                        out,
-                    ) {
-                        exec.latch_runtime_fallback();
-                        tracing::warn!(
-                            backend = %exec.kind(),
-                            error = %err,
-                            qtype = mat.qtype.name(),
-                            batch_len,
-                            "NativeBonsaiEngine GPU multi-token matvec failed; falling back cleanly to CPU matvec_batch_q8_0"
-                        );
-                        ok_all = false;
-                        break;
-                    }
-                }
-                if ok_all {
                     return Ok(());
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        backend = %exec.kind(),
+                        error = %err,
+                        qtype = mat.qtype.name(),
+                        batch_len,
+                        "NativeBonsaiEngine GPU multi-token matvec failed; falling back cleanly to CPU matvec_batch_q8_0"
+                    );
                 }
             }
         }
@@ -6017,19 +6118,7 @@ fn resolve_bonsai_thread_count(cfg: &BonsaiConfig) -> usize {
     if cfg.vocab_size < 1024 && cfg.n_embd <= 256 {
         return 1;
     }
-    #[cfg(target_os = "android")]
-    {
-        super::k_quants::detect_mobile_pcore_threads(
-            super::hardware_probe::MobileThermalLevel::Nominal,
-        )
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            .clamp(1, 12)
-    }
+    super::k_quants::detect_physical_pcore_threads().clamp(1, 12)
 }
 
 #[inline]
@@ -6383,6 +6472,10 @@ mod tests {
     }
 
     fn build_micro_bonsai_gguf() -> GgufModelFile {
+        build_micro_bonsai_gguf_with_ctx(Some(1024))
+    }
+
+    fn build_micro_bonsai_gguf_with_ctx(context_length: Option<u32>) -> GgufModelFile {
         // 4 layers: 3 Gated DeltaNet (blk.0, blk.1, blk.2) + 1 Full Attention (blk.3).
         // All PTQ1_0 matrix input widths (128, 256) are multiples of QK_PTQ1_0 (128)
         // and prism.hadamard.block_size (64).
@@ -6426,7 +6519,9 @@ mod tests {
         b.kv_str("general.architecture", "qwen35");
         b.kv_str("general.name", "micro-bonsai-test");
         b.kv_u32("qwen35.block_count", n_layers as u32);
-        b.kv_u32("qwen35.context_length", 1024);
+        if let Some(ctx) = context_length {
+            b.kv_u32("qwen35.context_length", ctx);
+        }
         b.kv_u32("qwen35.embedding_length", n_embd as u32);
         b.kv_u32("qwen35.feed_forward_length", n_ff as u32);
         b.kv_u32("qwen35.attention.head_count", n_head as u32);
@@ -7646,5 +7741,87 @@ mod tests {
                 "NativeBonsaiEngine::from_gguf_with_kv must reject max_context == 0 (kv={kv:?})"
             );
         }
+    }
+
+    #[test]
+    fn bonsai_missing_or_zero_context_length_stays_unmeasured() {
+        for ctx in [None, Some(0)] {
+            let gguf = build_micro_bonsai_gguf_with_ctx(ctx);
+            let cfg = BonsaiConfig::from_gguf(&gguf, 64).expect("parse BonsaiConfig");
+            assert_eq!(cfg.context_length_train, None);
+            assert_eq!(cfg.max_context, 64);
+
+            let engine =
+                NativeBonsaiEngine::from_gguf_with_kv_opts(gguf, 64, Some(KvPrecision::Q8_0), true)
+                    .expect("explicit ctx allowed when GGUF context_length unmeasured");
+            assert_eq!(engine.config().context_length_train, None);
+            assert_eq!(engine.max_context(), 64);
+            assert_eq!(NativeCausalModel::measured_max_context(&engine), None);
+        }
+
+        let measured_gguf = build_micro_bonsai_gguf_with_ctx(Some(1024));
+        let measured_engine =
+            NativeBonsaiEngine::from_gguf_with_kv(measured_gguf, 64, Some(KvPrecision::Q8_0))
+                .expect("load measured micro bonsai");
+        assert_eq!(measured_engine.config().context_length_train, Some(1024));
+        assert_eq!(
+            NativeCausalModel::measured_max_context(&measured_engine),
+            Some(64)
+        );
+    }
+
+    #[test]
+    fn bonsai_supports_native_prefill_cancellation_and_resets_kv_on_mid_prefill_cancel() {
+        let gguf = build_micro_bonsai_gguf_with_ctx(Some(128));
+        let mut engine = NativeBonsaiEngine::from_gguf_with_kv(gguf, 128, Some(KvPrecision::Q8_0))
+            .expect("load micro bonsai");
+
+        assert!(NativeCausalModel::supports_native_prefill_cancellation(
+            &engine
+        ));
+
+        let mut noop = |_s: &str| true;
+        let _ = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "hello world",
+            1,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut noop,
+        )
+        .expect("seed prefix cache");
+        assert!(NativeCausalModel::cached_prefix_len(&engine) > 0);
+
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let long_prompt = "hello world ".repeat(8);
+        let err = NativeCausalModel::generate_streaming_cancellable(
+            &mut engine,
+            &long_prompt,
+            4,
+            0.0,
+            1,
+            1.0,
+            42,
+            true,
+            &cancel,
+            None,
+            &mut noop,
+        )
+        .expect_err("cancelled prefill must abort");
+        assert!(
+            matches!(
+                err.downcast_ref::<super::super::native_server::NativeInferenceError>(),
+                Some(super::super::native_server::NativeInferenceError::Cancelled(msg))
+                    if msg == "request cancelled during prompt prefill"
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            NativeCausalModel::cached_prefix_len(&engine),
+            0,
+            "prefill cancellation must reset KV cache cleanly"
+        );
     }
 }

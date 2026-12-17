@@ -95,7 +95,7 @@ pub fn resolve_cpu_isa(force_override: Option<&str>) -> CpuIsa {
 }
 
 /// Runtime CPUID check for the full AVX-512F + AVX-512BW + AVX-512VL +
-/// AVX-512VNNI feature set required by Selfware's 256/512-bit AVX-512 kernels.
+/// AVX-512VNNI + FMA + F16C feature set required by Selfware's 256/512-bit AVX-512 kernels.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 pub(crate) fn host_has_avx512_vnni() -> bool {
@@ -103,13 +103,15 @@ pub(crate) fn host_has_avx512_vnni() -> bool {
         && std::arch::is_x86_feature_detected!("avx512bw")
         && std::arch::is_x86_feature_detected!("avx512vl")
         && std::arch::is_x86_feature_detected!("avx512vnni")
+        && std::arch::is_x86_feature_detected!("fma")
+        && std::arch::is_x86_feature_detected!("f16c")
 }
 
 /// Hardware F16C `vcvtph2ps` conversion for AVX-512F kernels (IEEE-754
 /// bit-exact to [`f16_to_f32`] for all finite, subnormal, zero, and infinite
 /// binary16 values).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,f16c")]
 #[inline]
 pub(crate) unsafe fn f16_to_f32_avx512(bits: u16) -> f32 {
     use std::arch::x86_64::*;
@@ -382,7 +384,7 @@ pub fn vec_dot_ptq1_0_f32(weights: &[u8], activations: &[f32], isa: CpuIsa) -> R
 /// (`x[0..128]`). Shared by both 1-row and 4-row `PTQ1_0` AVX-512 kernels so
 /// single-row and 4-row paths produce bit-identical results.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 #[inline]
 pub(crate) unsafe fn ptq1_0_block_accum_avx512(
     w_ptr: *const u8,
@@ -494,7 +496,7 @@ pub(crate) unsafe fn ptq1_0_block_accum_avx512(
 /// Fused 512-bit AVX-512F+BW `PTQ1_0` × `f32` dot product (8 contiguous ZMM
 /// loads per 128-weight block, zero temporary stack dequantization buffers).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 pub(crate) unsafe fn vec_dot_ptq1_0_f32_avx512(
     weights: &[u8],
     activations: &[f32],
@@ -803,7 +805,7 @@ unsafe fn vec_dot_q8_0_f32_avx2_fma(weights: &[u8], activations: &[f32], n_block
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_q8_0_f32_avx512(weights: &[u8], activations: &[f32], n_blocks: usize) -> f32 {
     use std::arch::x86_64::*;
     let mut vtotal = _mm512_setzero_ps();
@@ -852,8 +854,11 @@ pub fn vec_dot_q4_0_f32(q4_bytes: &[u8], x: &[f32], isa: CpuIsa) -> Result<f32> 
     );
     #[cfg(target_arch = "x86_64")]
     {
-        if isa == CpuIsa::X86Avx512Vnni && std::arch::is_x86_feature_detected!("avx512f") {
-            // SAFETY: AVX-512F checked immediately above and buffer lengths validated.
+        if isa == CpuIsa::X86Avx512Vnni
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            // SAFETY: AVX-512F and F16C checked immediately above and buffer lengths validated.
             return Ok(unsafe { vec_dot_q4_0_f32_avx512(q4_bytes, x, n_blocks) });
         }
         if matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
@@ -984,7 +989,7 @@ unsafe fn vec_dot_q4_0_f32_avx2_fma(q4_bytes: &[u8], x: &[f32], n_blocks: usize)
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,f16c")]
 unsafe fn vec_dot_q4_0_f32_avx512(q4_bytes: &[u8], x: &[f32], n_blocks: usize) -> f32 {
     use std::arch::x86_64::*;
     let mut vtotal = _mm512_setzero_ps();
@@ -1077,8 +1082,11 @@ fn axpy_q4_0_f32_full_blocks(
 ) {
     #[cfg(target_arch = "x86_64")]
     {
-        if isa == CpuIsa::X86Avx512Vnni && std::arch::is_x86_feature_detected!("avx512f") {
-            // SAFETY: AVX-512F checked immediately above and `full_blocks` bounds verified.
+        if isa == CpuIsa::X86Avx512Vnni
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            // SAFETY: AVX-512F and F16C checked immediately above and `full_blocks` bounds verified.
             unsafe { axpy_q4_0_f32_avx512(q4_bytes, weight, out, full_blocks) };
             return;
         }
@@ -1211,7 +1219,7 @@ unsafe fn axpy_q4_0_f32_avx2_fma(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,f16c")]
 unsafe fn axpy_q4_0_f32_avx512(q4_bytes: &[u8], weight: f32, out: &mut [f32], full_blocks: usize) {
     use std::arch::x86_64::*;
     let mask0f_128 = _mm_set1_epi8(0x0f);
@@ -1293,8 +1301,11 @@ fn axpy_q8_0_f32_full_blocks(
 ) {
     #[cfg(target_arch = "x86_64")]
     {
-        if isa == CpuIsa::X86Avx512Vnni && std::arch::is_x86_feature_detected!("avx512f") {
-            // SAFETY: AVX-512F checked immediately above and `full_blocks` bounds verified.
+        if isa == CpuIsa::X86Avx512Vnni
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            // SAFETY: AVX-512F and F16C checked immediately above and `full_blocks` bounds verified.
             unsafe { axpy_q8_0_f32_avx512(q8_bytes, weight, out, full_blocks) };
             return;
         }
@@ -1420,7 +1431,7 @@ unsafe fn axpy_q8_0_f32_avx2_fma(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,f16c")]
 unsafe fn axpy_q8_0_f32_avx512(q8_bytes: &[u8], weight: f32, out: &mut [f32], full_blocks: usize) {
     use std::arch::x86_64::*;
     let mut w_ptr = q8_bytes.as_ptr();
@@ -3525,6 +3536,359 @@ pub fn detect_mobile_pcore_threads(
     }
 }
 
+/// Parse a Linux sysfs cpulist string (e.g. `"0-7,16,18-21"`) into a set of CPU IDs.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_cpulist(spec: &str) -> std::collections::HashSet<usize> {
+    let mut set = std::collections::HashSet::new();
+    for part in spec.trim().split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((start_s, end_s)) = part.split_once('-') {
+            if let (Ok(start), Ok(end)) = (
+                start_s.trim().parse::<usize>(),
+                end_s.trim().parse::<usize>(),
+            ) {
+                if start <= end && end.saturating_sub(start) <= 16_384 {
+                    for id in start..=end {
+                        set.insert(id);
+                    }
+                }
+            }
+        } else if let Ok(id) = part.parse::<usize>() {
+            set.insert(id);
+        }
+    }
+    set
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_trimmed_usize(path: &std::path::Path) -> Option<usize> {
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<usize>()
+        .ok()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_trimmed_u32(path: &std::path::Path) -> Option<u32> {
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn detect_linux_pcore_threads_from_sources(
+    sys_devices_dir: &std::path::Path,
+    allowed_cpus: Option<&std::collections::HashSet<usize>>,
+    available_parallelism: usize,
+) -> usize {
+    use std::collections::BTreeMap;
+
+    let avail = available_parallelism.max(1);
+    let sys_cpu_dir = sys_devices_dir.join("system").join("cpu");
+    let Ok(entries) = std::fs::read_dir(&sys_cpu_dir) else {
+        return avail;
+    };
+
+    #[derive(Default)]
+    struct PhysicalCoreInfo {
+        logical_cpus: Vec<usize>,
+        max_capacity: Option<u32>,
+        max_freq_khz: Option<u32>,
+    }
+
+    let mut cores: BTreeMap<(usize, usize), PhysicalCoreInfo> = BTreeMap::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(id_str) = name_str.strip_prefix("cpu") else {
+            continue;
+        };
+        let Ok(cpu_id) = id_str.parse::<usize>() else {
+            continue;
+        };
+        let cpu_path = entry.path();
+        if let Ok(online) = std::fs::read_to_string(cpu_path.join("online")) {
+            if online.trim() == "0" {
+                continue;
+            }
+        }
+        if allowed_cpus.is_some_and(|allowed| !allowed.contains(&cpu_id)) {
+            continue;
+        }
+
+        let topo_dir = cpu_path.join("topology");
+        let pkg_id = read_trimmed_usize(&topo_dir.join("physical_package_id")).unwrap_or(0);
+        let core_id = read_trimmed_usize(&topo_dir.join("core_id"))
+            .or_else(|| {
+                std::fs::read_to_string(topo_dir.join("core_cpus_list"))
+                    .ok()
+                    .and_then(|s| parse_linux_cpulist(&s).into_iter().min())
+            })
+            .or_else(|| {
+                std::fs::read_to_string(topo_dir.join("thread_siblings_list"))
+                    .ok()
+                    .and_then(|s| parse_linux_cpulist(&s).into_iter().min())
+            })
+            .unwrap_or(cpu_id);
+
+        let cap = read_trimmed_u32(&cpu_path.join("cpu_capacity")).filter(|&c| c > 0);
+        let freq =
+            read_trimmed_u32(&cpu_path.join("cpufreq").join("cpuinfo_max_freq")).filter(|&f| f > 0);
+
+        let entry = cores.entry((pkg_id, core_id)).or_default();
+        entry.logical_cpus.push(cpu_id);
+        if let Some(c) = cap {
+            entry.max_capacity = Some(entry.max_capacity.map_or(c, |prev| prev.max(c)));
+        }
+        if let Some(f) = freq {
+            entry.max_freq_khz = Some(entry.max_freq_khz.map_or(f, |prev| prev.max(f)));
+        }
+    }
+
+    if cores.is_empty() {
+        return avail;
+    }
+
+    // 1. Intel hybrid PMU sysfs (`/sys/devices/cpu_core/cpus`) directly lists P-core CPUs.
+    if let Ok(pmu_cpus_raw) = std::fs::read_to_string(sys_devices_dir.join("cpu_core").join("cpus"))
+    {
+        let pmu_pcores = parse_linux_cpulist(&pmu_cpus_raw);
+        if !pmu_pcores.is_empty() {
+            let count = cores
+                .values()
+                .filter(|c| c.logical_cpus.iter().any(|id| pmu_pcores.contains(id)))
+                .count();
+            if count > 0 {
+                return count.clamp(1, avail);
+            }
+        }
+    }
+
+    // 2. Heterogeneous ARM/RISC-V `cpu_capacity` (keep cores >= 60% of max capacity).
+    let caps: Vec<u32> = cores.values().filter_map(|c| c.max_capacity).collect();
+    if caps.len() == cores.len() {
+        let max_cap = caps.iter().copied().max().unwrap_or(0);
+        let min_cap = caps.iter().copied().min().unwrap_or(0);
+        if max_cap > min_cap && max_cap > 0 {
+            let count = caps
+                .iter()
+                .filter(|&&c| u64::from(c) * 100 >= u64::from(max_cap) * 60)
+                .count();
+            if count > 0 {
+                return count.clamp(1, avail);
+            }
+        }
+    }
+
+    // 3. Heterogeneous `cpuinfo_max_freq` (80% threshold excludes Intel E-cores at ~74%
+    //    while retaining homogeneous boost-binned P-cores).
+    let freqs: Vec<u32> = cores.values().filter_map(|c| c.max_freq_khz).collect();
+    if freqs.len() == cores.len() {
+        let max_freq = freqs.iter().copied().max().unwrap_or(0);
+        let min_freq = freqs.iter().copied().min().unwrap_or(0);
+        if max_freq > min_freq && max_freq > 0 {
+            let count = freqs
+                .iter()
+                .filter(|&&f| u64::from(f) * 100 >= u64::from(max_freq) * 80)
+                .count();
+            if count > 0 {
+                return count.clamp(1, avail);
+            }
+        }
+    }
+
+    // 4. Homogeneous or freq-agnostic topology: physical cores (SMT deduplicated).
+    cores.len().clamp(1, avail)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_sched_allowed_cpus() -> Option<std::collections::HashSet<usize>> {
+    // SAFETY: `cpu_set_t` is POD and zero-initialized before `sched_getaffinity`.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return None;
+        }
+        let mut allowed = std::collections::HashSet::new();
+        for cpu in 0..libc::CPU_SETSIZE as usize {
+            if libc::CPU_ISSET(cpu, &set) {
+                allowed.insert(cpu);
+            }
+        }
+        (!allowed.is_empty()).then_some(allowed)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn query_sysctl_u32(name: &std::ffi::CStr) -> Option<usize> {
+    let mut val: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>();
+    // SAFETY: `name` is NUL-terminated and `val`/`len` are valid stack pointers.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&mut val as *mut libc::c_int).cast::<libc::c_void>(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && len == std::mem::size_of::<libc::c_int>() && val > 0).then_some(val as usize)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn select_windows_pcore_efficiency_classes(classes: &[u8]) -> Option<usize> {
+    let max_eff = classes.iter().copied().max()?;
+    let count = classes.iter().filter(|&&eff| eff == max_eff).count();
+    (count > 0).then_some(count)
+}
+
+/// Parse raw `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` bytes returned by
+/// `GetLogicalProcessorInformationEx(RelationProcessorCore, ...)` on Windows.
+///
+/// Layout per record (`winnt.h` on 32-bit and 64-bit Windows):
+/// - `0..4`: `Relationship` (`u32`, `0 == RelationProcessorCore`)
+/// - `4..8`: `Size` (`u32`, `>= 32`)
+/// - `8`: `Processor.Flags` (`u8`)
+/// - `9`: `Processor.EfficiencyClass` (`u8`)
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn parse_windows_processor_core_info(buf: &[u8]) -> Option<usize> {
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    const MIN_RECORD_BYTES: usize = 32;
+
+    let mut classes = Vec::new();
+    let mut offset = 0usize;
+    while offset.checked_add(8).is_some_and(|end| end <= buf.len()) {
+        let relationship = u32::from_le_bytes([
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ]);
+        let size = u32::from_le_bytes([
+            buf[offset + 4],
+            buf[offset + 5],
+            buf[offset + 6],
+            buf[offset + 7],
+        ]) as usize;
+        if size < MIN_RECORD_BYTES || offset.checked_add(size).is_none_or(|end| end > buf.len()) {
+            break;
+        }
+        if relationship == RELATION_PROCESSOR_CORE {
+            classes.push(buf[offset + 9]);
+        }
+        offset += size;
+    }
+    select_windows_pcore_efficiency_classes(&classes)
+}
+
+#[cfg(target_os = "windows")]
+fn detect_windows_pcore_threads(avail: usize) -> usize {
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalProcessorInformationEx(
+            relationship_type: u32,
+            buffer: *mut u8,
+            returned_length: *mut u32,
+        ) -> i32;
+    }
+
+    let mut len: u32 = 0;
+    // SAFETY: First probe call with null buffer queries required byte count.
+    unsafe {
+        GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len);
+    }
+    if len == 0 {
+        return avail;
+    }
+    let mut words = vec![0u64; (len as usize).div_ceil(8)];
+    // SAFETY: `words` is 8-byte aligned and sized to `len` bytes.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(
+            RELATION_PROCESSOR_CORE,
+            words.as_mut_ptr().cast::<u8>(),
+            &mut len,
+        )
+    };
+    if ok == 0 || len == 0 {
+        return avail;
+    }
+    // SAFETY: `GetLogicalProcessorInformationEx` populated `len` bytes inside `words`.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            words.as_ptr().cast::<u8>(),
+            (len as usize).min(words.len() * 8),
+        )
+    };
+    parse_windows_processor_core_info(bytes)
+        .unwrap_or(avail)
+        .clamp(1, avail)
+}
+
+/// Detect the number of physical Performance cores (P-cores) available on the
+/// current OS/CPU topology, excluding SMT/Hyper-Threading siblings and
+/// lower-throughput Efficiency cores, clamped to `1..=available_parallelism()`.
+///
+/// - **Android**: delegates to [`detect_mobile_pcore_threads`] at nominal thermal level.
+/// - **macOS / iOS**: queries `sysctlbyname("hw.perflevel0.physicalcpu")`
+///   (Apple Silicon P-cores) falling back to `"hw.physicalcpu"`.
+/// - **Linux**: inspects `/sys/devices/cpu_core/cpus`, SMT `core_id` +
+///   `physical_package_id` deduplication, `cpu_capacity` / `cpuinfo_max_freq`,
+///   and `sched_getaffinity`.
+/// - **Windows**: queries `GetLogicalProcessorInformationEx(RelationProcessorCore)`
+///   via inline `extern "system"` FFI and counts physical cores at max `EfficiencyClass`.
+pub fn detect_physical_pcore_threads() -> usize {
+    let avail = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .max(1);
+    #[cfg(target_os = "android")]
+    {
+        detect_mobile_pcore_threads(crate::engine::hardware_probe::MobileThermalLevel::Nominal)
+            .clamp(1, avail)
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        query_sysctl_u32(c"hw.perflevel0.physicalcpu")
+            .or_else(|| query_sysctl_u32(c"hw.physicalcpu"))
+            .unwrap_or(avail)
+            .clamp(1, avail)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let allowed = linux_sched_allowed_cpus();
+        detect_linux_pcore_threads_from_sources(
+            std::path::Path::new("/sys/devices"),
+            allowed.as_ref(),
+            avail,
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        detect_windows_pcore_threads(avail)
+    }
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "windows"
+    )))]
+    {
+        avail
+    }
+}
+
 /// Advise the OS kernel (`libc::madvise(..., MADV_DONTNEED)` on Unix) that
 /// clean file-backed `mmap` pages in `[ptr .. ptr + len)` can be immediately
 /// reclaimed (for example when hot-swapping between FunctionGemma 270M and
@@ -4826,5 +5190,150 @@ mod tests {
         assert!(ext_geglu.iter().all(|v| v.is_finite()));
         assert!(ext_geglu[0].abs() < 1e-30);
         assert!((ext_geglu[6] - 120.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn parse_linux_cpulist_handles_ranges_and_singles() {
+        let parsed = parse_linux_cpulist("0-3, 8, 10-12");
+        let mut sorted: Vec<usize> = parsed.into_iter().collect();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![0, 1, 2, 3, 8, 10, 11, 12]);
+        assert!(parse_linux_cpulist("").is_empty());
+    }
+
+    #[test]
+    fn detect_linux_pcore_threads_handles_intel_hybrid_pmu_smt_and_arm_big_little() {
+        use std::fs;
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        let write_cpu = |root: &std::path::Path,
+                         id: usize,
+                         pkg: usize,
+                         core_id: usize,
+                         cap: Option<u32>,
+                         freq: Option<u32>,
+                         online: Option<&str>| {
+            let cpu_dir = root.join("system").join("cpu").join(format!("cpu{id}"));
+            fs::create_dir_all(cpu_dir.join("topology")).unwrap();
+            fs::write(
+                cpu_dir.join("topology").join("physical_package_id"),
+                pkg.to_string(),
+            )
+            .unwrap();
+            fs::write(
+                cpu_dir.join("topology").join("core_id"),
+                core_id.to_string(),
+            )
+            .unwrap();
+            if let Some(c) = cap {
+                fs::write(cpu_dir.join("cpu_capacity"), c.to_string()).unwrap();
+            }
+            if let Some(f) = freq {
+                fs::create_dir_all(cpu_dir.join("cpufreq")).unwrap();
+                fs::write(
+                    cpu_dir.join("cpufreq").join("cpuinfo_max_freq"),
+                    f.to_string(),
+                )
+                .unwrap();
+            }
+            if let Some(on) = online {
+                fs::write(cpu_dir.join("online"), on).unwrap();
+            }
+        };
+
+        // Case A: Intel 13900K (8 P-cores x 2 SMT = CPUs 0..15 + 16 E-cores = CPUs 16..31)
+        let intel_pmu = tmp.path().join("intel_pmu");
+        fs::create_dir_all(intel_pmu.join("cpu_core")).unwrap();
+        fs::write(intel_pmu.join("cpu_core").join("cpus"), "0-15").unwrap();
+        for p in 0..8 {
+            write_cpu(&intel_pmu, p * 2, 0, p, None, Some(5_800_000), None);
+            write_cpu(&intel_pmu, p * 2 + 1, 0, p, None, Some(5_800_000), None);
+        }
+        for e in 0..16 {
+            write_cpu(&intel_pmu, 16 + e, 0, 100 + e, None, Some(4_300_000), None);
+        }
+        assert_eq!(
+            detect_linux_pcore_threads_from_sources(&intel_pmu, None, 32),
+            8
+        );
+
+        // Case B: Intel hybrid without `cpu_core/cpus` (E-cores at ~74.1% of P-core max freq)
+        let intel_freq = tmp.path().join("intel_freq");
+        for p in 0..8 {
+            write_cpu(&intel_freq, p * 2, 0, p, None, Some(5_800_000), None);
+            write_cpu(&intel_freq, p * 2 + 1, 0, p, None, Some(5_800_000), None);
+        }
+        for e in 0..16 {
+            write_cpu(&intel_freq, 16 + e, 0, 100 + e, None, Some(4_300_000), None);
+        }
+        assert_eq!(
+            detect_linux_pcore_threads_from_sources(&intel_freq, None, 32),
+            8
+        );
+
+        // Case C: Homogeneous 8-core 16-thread SMT
+        let homo = tmp.path().join("homo");
+        for c in 0..8 {
+            write_cpu(&homo, c * 2, 0, c, None, Some(4_500_000), None);
+            write_cpu(&homo, c * 2 + 1, 0, c, None, Some(4_500_000), None);
+        }
+        assert_eq!(detect_linux_pcore_threads_from_sources(&homo, None, 16), 8);
+
+        // Case D: ARM big.LITTLE (`cpu_capacity` 1024 x 4 + 400 x 4)
+        let arm = tmp.path().join("arm");
+        for c in 0..4 {
+            write_cpu(&arm, c, 0, c, Some(400), None, None);
+        }
+        for c in 4..8 {
+            write_cpu(&arm, c, 0, c, Some(1024), None, None);
+        }
+        assert_eq!(detect_linux_pcore_threads_from_sources(&arm, None, 8), 4);
+
+        // Case E: `allowed_cpus` + cgroup `avail = 4` clamping
+        let allowed = parse_linux_cpulist("0-5,16-31");
+        assert_eq!(
+            detect_linux_pcore_threads_from_sources(&intel_pmu, Some(&allowed), 16),
+            3
+        );
+        assert_eq!(
+            detect_linux_pcore_threads_from_sources(&intel_pmu, None, 4),
+            4
+        );
+    }
+
+    #[test]
+    fn parse_windows_pcore_efficiency_classes_selects_max_class_physical_cores() {
+        assert_eq!(
+            select_windows_pcore_efficiency_classes(&[1, 1, 1, 1, 0, 0, 0, 0]),
+            Some(4)
+        );
+        assert_eq!(
+            select_windows_pcore_efficiency_classes(&[0, 0, 0, 0, 0, 0]),
+            Some(6)
+        );
+        assert_eq!(select_windows_pcore_efficiency_classes(&[]), None);
+
+        // Build synthetic `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` records (40 bytes each).
+        let mut raw = Vec::new();
+        for eff in [1u8, 1, 1, 1, 0, 0, 0, 0] {
+            let mut rec = vec![0u8; 40];
+            rec[0..4].copy_from_slice(&0u32.to_le_bytes()); // RelationProcessorCore
+            rec[4..8].copy_from_slice(&40u32.to_le_bytes());
+            rec[8] = 1; // SMT flag
+            rec[9] = eff;
+            raw.extend_from_slice(&rec);
+        }
+        assert_eq!(parse_windows_processor_core_info(&raw), Some(4));
+        assert_eq!(parse_windows_processor_core_info(&[]), None);
+    }
+
+    #[test]
+    fn detect_physical_pcore_threads_live_sanity() {
+        let avail = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .max(1);
+        let pcores = detect_physical_pcore_threads();
+        assert!((1..=avail).contains(&pcores));
     }
 }

@@ -6,6 +6,15 @@ fn test_detect_backend() {
     assert_eq!(detect_backend("sglang"), BackendType::Sglang);
     assert_eq!(detect_backend("ollama"), BackendType::Ollama);
     assert_eq!(detect_backend("openai"), BackendType::OpenAI);
+    assert_eq!(
+        detect_backend("selfware-rust-native"),
+        BackendType::InProcessRust
+    );
+    assert_eq!(
+        detect_backend("in-process-rust"),
+        BackendType::InProcessRust
+    );
+    assert_eq!(detect_backend("selfware"), BackendType::InProcessRust);
     assert_eq!(detect_backend("random"), BackendType::Unknown);
 }
 
@@ -13,6 +22,7 @@ fn test_detect_backend() {
 fn test_backend_name() {
     assert_eq!(BackendType::Vllm.name(), "vLLM");
     assert_eq!(BackendType::Sglang.name(), "SGLang");
+    assert_eq!(BackendType::InProcessRust.name(), "selfware-rust-native");
 }
 
 #[test]
@@ -366,4 +376,102 @@ async fn test_fetch_models_connect_and_parse_errors_redact_url_in_alternate_form
             "leaked query secret in body error: {rendered}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_detect_capabilities_classifies_in_process_rust_native_server() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            let mut reader = BufReader::new(stream);
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let body = if request_line.contains("/models") {
+                r#"{"data":[{"id":"boot-fg","root":"boot-fg","owned_by":"selfware-rust-native","max_model_len":32768}]}"#.to_string()
+            } else {
+                r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#.to_string()
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let mut stream = reader.into_inner();
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let url = format!("http://{addr}/v1");
+    let configurator = AutoConfigurator::new(&url, None);
+    let results = configurator.run_tests("boot-fg").await.unwrap();
+    assert_eq!(results.backend_type, Some(BackendType::InProcessRust));
+}
+
+#[tokio::test]
+async fn test_auto_configurator_rejects_ssrf_without_connecting() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    // Bind a real loopback listener to prove nonstandard loopback (`0x7f000001`)
+    // is rejected before any TCP connection attempt hits the socket.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let socket_hit = Arc::new(AtomicBool::new(false));
+    let hit_bg = Arc::clone(&socket_hit);
+    let accept_task = tokio::spawn(async move {
+        if listener.accept().await.is_ok() {
+            hit_bg.store(true, Ordering::SeqCst);
+        }
+    });
+
+    let hex_loopback = format!("http://0x7f000001:{port}/v1");
+    let hex_cfg = AutoConfigurator::new(&hex_loopback, None);
+    let hex_err = hex_cfg
+        .fetch_models()
+        .await
+        .expect_err("nonstandard hex loopback must fail closed before TCP connect");
+    assert!(
+        hex_err.to_string().contains("SSRF"),
+        "expected SSRF error for nonstandard loopback, got: {hex_err:#}"
+    );
+    assert!(
+        hex_cfg.run_tests("any-model").await.is_err(),
+        "run_tests must also fail closed on nonstandard loopback"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !socket_hit.load(Ordering::SeqCst),
+        "SSRF guard must block http://0x7f000001:<port>/v1 before opening a socket"
+    );
+    accept_task.abort();
+
+    // Link-local metadata IMDS URL with embedded credentials + query must fail closed and redact secrets.
+    let imds_url = "http://user:imdssecret99@169.254.169.254/latest/meta-data/v1?api_key=imdsq77";
+    let imds_cfg = AutoConfigurator::new(imds_url, None);
+    let imds_err = imds_cfg
+        .fetch_models()
+        .await
+        .expect_err("IMDS metadata URL must fail closed");
+    let rendered = format!("{imds_err:#}");
+    assert!(
+        rendered.contains("SSRF"),
+        "expected SSRF error for IMDS URL, got: {rendered}"
+    );
+    assert!(
+        !rendered.contains("imdssecret99") && !rendered.contains("imdsq77"),
+        "SSRF error must redact credentials and query secrets: {rendered}"
+    );
 }

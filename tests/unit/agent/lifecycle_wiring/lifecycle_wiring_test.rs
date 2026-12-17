@@ -62,40 +62,72 @@ fn checkpoint_id(agent: &Agent) -> String {
 
 #[test]
 fn run_end_maps_onto_task_events() {
+    use crate::agent::failure_mode::{FailureKind, FailureMode};
     use crate::ShutdownReason;
     let ok: anyhow::Result<()> = Ok(());
-    assert_eq!(terminal_event_for_run(&ok, None).0, TaskEvent::Succeed);
+    let clean_fm = FailureMode {
+        kind: FailureKind::Success,
+        evidence: "1 file modified; verification passed".to_string(),
+        advice: "none".to_string(),
+        restored_files: Vec::new(),
+    };
+    assert!(clean_fm.is_clean_success());
+    let caveated_fm = FailureMode {
+        kind: FailureKind::Success,
+        evidence: format!(
+            "1 file modified; {}",
+            crate::agent::failure_mode::VERIFICATION_NOT_PERFORMED_NOTE
+        ),
+        advice: "run tests".to_string(),
+        restored_files: Vec::new(),
+    };
+    assert!(!caveated_fm.is_clean_success());
+
     assert_eq!(
-        terminal_event_for_run(&ok, Some(ShutdownReason::UserInterrupt)).0,
+        terminal_event_for_run(&ok, None, Some(&clean_fm)),
+        (TaskEvent::Succeed, "outcome completed".to_string())
+    );
+    let (unclassified_ev, unclassified_cause) = terminal_event_for_run(&ok, None, None);
+    assert_eq!(unclassified_ev, TaskEvent::Fail);
+    assert_eq!(unclassified_cause, "outcome completed_with_caveat");
+    let (caveated_ev, caveated_cause) = terminal_event_for_run(&ok, None, Some(&caveated_fm));
+    assert_eq!(caveated_ev, TaskEvent::Fail);
+    assert!(
+        caveated_cause.starts_with("outcome completed_with_caveat"),
+        "{caveated_cause}"
+    );
+    assert_eq!(
+        terminal_event_for_run(&ok, Some(ShutdownReason::UserInterrupt), Some(&clean_fm)).0,
         TaskEvent::Interrupt
     );
-    let (e, cause) = terminal_event_for_run(&ok, Some(ShutdownReason::SignalTerminate));
+    let (e, cause) =
+        terminal_event_for_run(&ok, Some(ShutdownReason::SignalTerminate), Some(&clean_fm));
     assert_eq!(e, TaskEvent::Interrupt);
     assert!(cause.contains("SIGTERM"), "{cause}");
     // The run's own timeout is a deadline failure.
     assert_eq!(
-        terminal_event_for_run(&ok, Some(ShutdownReason::Timeout)).0,
+        terminal_event_for_run(&ok, Some(ShutdownReason::Timeout), Some(&clean_fm)).0,
         TaskEvent::Timeout
     );
 
     let cancelled: anyhow::Result<()> = Err(AgentError::Cancelled.into());
     assert_eq!(
-        terminal_event_for_run(&cancelled, None).0,
+        terminal_event_for_run(&cancelled, None, None).0,
         TaskEvent::Interrupt
     );
     let terminated: anyhow::Result<()> = Err(AgentError::Terminated("sigterm".into()).into());
     assert_eq!(
-        terminal_event_for_run(&terminated, None).0,
+        terminal_event_for_run(&terminated, None, None).0,
         TaskEvent::Interrupt
     );
     let timed_out: anyhow::Result<()> =
         Err(AgentError::CancelledWithReason("timeout".into()).into());
-    let (e, cause) = terminal_event_for_run(&timed_out, None);
+    let (e, cause) = terminal_event_for_run(&timed_out, None, None);
     assert_eq!(e, TaskEvent::Timeout);
     assert!(cause.starts_with("outcome failed (deadline)"), "{cause}");
 
     let boom: anyhow::Result<()> = Err(anyhow::anyhow!("boom\nstack line"));
-    let (e, cause) = terminal_event_for_run(&boom, None);
+    let (e, cause) = terminal_event_for_run(&boom, None, None);
     assert_eq!(e, TaskEvent::Fail);
     assert_eq!(cause, "outcome failed: boom");
 }
@@ -653,6 +685,12 @@ async fn the_terminal_cause_names_what_the_task_owns_to_drain() {
     agent.lifecycle_begin_task(&task, "start two servers");
     register_port_for(&task);
     register_port_for(&task);
+    agent.last_run_failure_mode = Some(crate::agent::failure_mode::FailureMode {
+        kind: crate::agent::failure_mode::FailureKind::Success,
+        evidence: "1 file modified; verification passed".to_string(),
+        advice: "none".to_string(),
+        restored_files: Vec::new(),
+    });
     let effects = agent.lifecycle_finish(&Ok(()));
     assert_eq!(effects, vec![crate::lifecycle::Effect::TeardownOwned]);
     let (records, _) = log.read_all();
@@ -884,4 +922,50 @@ async fn an_edited_description_is_what_every_report_shows_with_the_original_note
     let again = agent.edited_task_description().unwrap();
     assert_eq!(again.description, "only max_len");
     assert_eq!(again.original, "add max_words to slugify()");
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "mock TCP server unreliable on Windows CI"
+)]
+async fn caveated_ok_run_emits_fail_completed_with_caveat_instead_of_completed() {
+    let _state = crate::test_support::ExecGuard::hold();
+    let server = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text(
+            "In nonexistent_missing_file.rs:99, `missing_fn()` panics on empty input.".to_string(),
+        ))
+        .build()
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let log = EventLog::at(dir.path().join("events.jsonl"));
+    let mut agent = Agent::new(config_for(format!("{}/v1", server.url())))
+        .await
+        .unwrap();
+    agent.event_log = log.clone();
+
+    agent
+        .run_task("Explain why missing_fn panics.")
+        .await
+        .expect("caveated run still returns Ok(())");
+
+    assert_eq!(
+        agent.task_lifecycle_state(),
+        Some(TaskState::Failed),
+        "caveated Ok(()) run must not reach TaskState::Completed"
+    );
+    let (records, _) = log.read_all();
+    let last_task = records
+        .iter()
+        .rev()
+        .find(|r| r.entity == Entity::Task)
+        .expect("task terminal record");
+    assert_eq!(last_task.to, "failed");
+    assert_eq!(last_task.event.as_deref(), Some("fail"));
+    assert!(
+        last_task.cause.starts_with("outcome completed_with_caveat"),
+        "expected caveated cause, got: {}",
+        last_task.cause
+    );
+    server.stop().await;
 }

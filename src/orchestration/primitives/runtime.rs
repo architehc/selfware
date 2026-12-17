@@ -2302,15 +2302,15 @@ fn usage_report_from_attempts(
     let unknown_token_attempts = attempts
         .iter()
         .filter(|attempt| {
-            !attempt_provider_usage_complete(attempt) && attempt.estimated_usage.is_none()
+            !attempt_provider_usage_complete(attempt) && attempt_fallback_tokens(attempt).is_none()
         })
         .count();
     let mut fallback_token_attempts = 0usize;
     let mut fallback_tokens = 0usize;
     for attempt in attempts {
-        if let Some(estimated) = &attempt.estimated_usage {
+        if let Some(fallback) = attempt_fallback_tokens(attempt) {
             fallback_token_attempts = fallback_token_attempts.saturating_add(1);
-            fallback_tokens = fallback_tokens.saturating_add(estimated.total_tokens);
+            fallback_tokens = fallback_tokens.saturating_add(fallback);
         }
     }
     UsageReport {
@@ -2331,18 +2331,78 @@ fn token_accounting_complete(client: &ApiClient) -> bool {
         .all(attempt_token_accounting_complete)
 }
 
-/// Provider-reported prompt, completion, and total with non-zero usage.
-/// An explicit `0/0/0` report is not complete provider accounting.
-fn attempt_provider_usage_complete(attempt: &crate::api::usage::UsageAttempt) -> bool {
-    let provider_nonzero = attempt
+fn attempt_wire_usage(
+    attempt: &crate::api::usage::UsageAttempt,
+) -> Option<crate::api::types::Usage> {
+    if !attempt.raw_snapshots.is_empty() {
+        let mut wire = crate::api::types::Usage::default();
+        for snapshot in &attempt.raw_snapshots {
+            wire.prompt_tokens = wire.prompt_tokens.max(snapshot.prompt_tokens);
+            wire.completion_tokens = wire.completion_tokens.max(snapshot.completion_tokens);
+            wire.total_tokens = wire.total_tokens.max(snapshot.total_tokens);
+            wire.prompt_tokens_details = crate::api::types::merge_prompt_details_max(
+                wire.prompt_tokens_details.as_ref(),
+                snapshot.prompt_tokens_details.as_ref(),
+            );
+        }
+        if !attempt.reported_fields.total {
+            wire.total_tokens = 0;
+        }
+        Some(wire)
+    } else {
+        let mut wire = attempt
+            .raw_usage
+            .clone()
+            .or_else(|| attempt.usage.clone())?;
+        if !attempt.reported_fields.total {
+            wire.total_tokens = 0;
+        }
+        Some(wire)
+    }
+}
+
+fn attempt_derived_top_up_tokens(attempt: &crate::api::usage::UsageAttempt) -> usize {
+    if !(attempt.reported_fields.prompt && attempt.reported_fields.completion) {
+        return 0;
+    }
+    let wire_total = attempt_wire_usage(attempt).map_or(0, |u| u.total_tokens);
+    attempt
         .usage
         .as_ref()
-        .or(attempt.raw_usage.as_ref())
-        .is_some_and(crate::api::types::Usage::is_complete_for_budget);
-    attempt.reported_fields.prompt
-        && attempt.reported_fields.completion
-        && attempt.reported_fields.total
-        && provider_nonzero
+        .map_or(0, |u| u.total_tokens.saturating_sub(wire_total))
+}
+
+fn attempt_fallback_tokens(attempt: &crate::api::usage::UsageAttempt) -> Option<usize> {
+    let estimated = attempt.estimated_usage.as_ref().map(|u| u.total_tokens);
+    let derived_top_up = attempt_derived_top_up_tokens(attempt);
+    match (estimated, derived_top_up) {
+        (Some(est), top_up) => Some(est.saturating_add(top_up)),
+        (None, top_up) if top_up > 0 => Some(top_up),
+        (None, _) => None,
+    }
+}
+
+/// Provider-reported W5 cap-complete token usage (`prompt_tokens > 0`,
+/// `total_tokens > 0`, `total_tokens >= prompt_tokens + completion_tokens`,
+/// all three wire fields present, prompt floor verified, and no fallback/derived
+/// top-up). Matches `ChatMetadata::is_w5_cap_complete`.
+fn attempt_provider_usage_complete(attempt: &crate::api::usage::UsageAttempt) -> bool {
+    let floor_ok = attempt.prompt_floor_verified != Some(false)
+        && attempt
+            .expected_prompt_floor
+            .is_none_or(|floor| floor == 0 || attempt.prompt_floor_verified == Some(true));
+    let no_fallback = attempt
+        .estimated_usage
+        .as_ref()
+        .is_none_or(|est| !est.has_any_tokens())
+        && attempt_derived_top_up_tokens(attempt) == 0;
+    let w5_wire_ok = attempt_wire_usage(attempt).is_some_and(|wire| {
+        wire.has_w5_token_shape()
+            && attempt
+                .expected_prompt_floor
+                .is_none_or(|floor| wire.verifies_prompt_floor(floor))
+    });
+    attempt.reported_fields.is_complete() && floor_ok && no_fallback && w5_wire_ok
 }
 
 /// Complete provider token accounting is required to keep enforcing

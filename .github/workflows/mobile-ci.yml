@@ -7,7 +7,10 @@ on:
       - "crates/selfware-mobile/**"
       - "mobile/**"
       - "src/engine/**"
+      - "scripts/mobile_device_matrix.py"
+      - "scripts/tests/test_mobile_device_matrix.py"
       - "scripts/mobile_simulator_validation.sh"
+      - "scripts/release_device_validation.sh"
       - ".github/workflows/mobile-ci.yml"
   pull_request:
     branches: [main]
@@ -15,7 +18,10 @@ on:
       - "crates/selfware-mobile/**"
       - "mobile/**"
       - "src/engine/**"
+      - "scripts/mobile_device_matrix.py"
+      - "scripts/tests/test_mobile_device_matrix.py"
       - "scripts/mobile_simulator_validation.sh"
+      - "scripts/release_device_validation.sh"
       - ".github/workflows/mobile-ci.yml"
   workflow_dispatch:
 
@@ -63,12 +69,165 @@ jobs:
       - name: Run unit tests on selfware-mobile
         run: cargo test -p selfware-mobile --verbose
 
-      - name: Check mobile simulator validation harness script
+      - name: Verify 26 C99 FFI exports, 25 JNI exports, and iOS >= 17.0 deployment target parity
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          EXPECTED_C99 = (
+              "sw_mobile_init",
+              "sw_mobile_probe_device_json",
+              "sw_mobile_load_models",
+              "sw_mobile_route_voice_intent",
+              "sw_mobile_voice_command",
+              "sw_mobile_voice_command_v2",
+              "sw_mobile_dispatch_action",
+              "sw_mobile_build_widget_action_json",
+              "sw_mobile_build_or_edit_micro_app",
+              "sw_mobile_build_or_edit_micro_app_v2",
+              "sw_mobile_cancel_operation",
+              "sw_mobile_list_micro_apps_json",
+              "sw_mobile_get_micro_app_json",
+              "sw_mobile_rollback_micro_app",
+              "sw_mobile_privacy_ledger_json",
+              "sw_mobile_record_network_outcome",
+              "sw_mobile_on_lifecycle_event",
+              "sw_mobile_jepa_suggest_next_steps",
+              "sw_mobile_airlock_sanitize_outbound_share",
+              "sw_mobile_seeker_tx_preflight",
+              "sw_mobile_mesh_parse_pairing_uri",
+              "sw_mobile_pair_lan_node",
+              "sw_mobile_sign_mesh_poll_headers",
+              "sw_mobile_decide_remote_approval",
+              "sw_mobile_free_string",
+              "sw_mobile_destroy",
+          )
+          EXPECTED_JNI = (
+              "nativeInit",
+              "nativeProbeDeviceJson",
+              "nativeLoadModels",
+              "nativeRouteVoiceIntent",
+              "nativeVoiceCommand",
+              "nativeVoiceCommandV2",
+              "nativeDispatchAction",
+              "nativeBuildWidgetActionJson",
+              "nativeBuildOrEditMicroApp",
+              "nativeBuildOrEditMicroAppV2",
+              "nativeCancelOperation",
+              "nativeListMicroAppsJson",
+              "nativeGetMicroAppJson",
+              "nativeRollbackMicroApp",
+              "nativePrivacyLedgerJson",
+              "nativeRecordNetworkOutcome",
+              "nativeOnLifecycleEvent",
+              "nativeJepaSuggestNextSteps",
+              "nativeAirlockSanitizeOutboundShare",
+              "nativeSeekerTxPreflight",
+              "nativeMeshParsePairingUri",
+              "nativePairLanNode",
+              "nativeSignMeshPollHeaders",
+              "nativeDecideRemoteApproval",
+              "nativeDestroy",
+          )
+          assert len(EXPECTED_C99) == 26 and len(set(EXPECTED_C99)) == 26
+          assert len(EXPECTED_JNI) == 25 and len(set(EXPECTED_JNI)) == 25
+
+          def strip_c_comments(src: str) -> str:
+              src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+              return re.sub(r"//[^\n]*", "", src)
+
+          c_hdr = strip_c_comments(pathlib.Path("crates/selfware-mobile/include/selfware_mobile.h").read_text(encoding="utf-8"))
+          c_hdr_syms = re.findall(r"\b(sw_mobile_[a-z0-9_]+)\s*\(", c_hdr)
+
+          swift_hdr_raw = pathlib.Path(
+              "mobile/ios/SelfwareSubstrate/Sources/CSelfwareMobile/include/c_selfware_mobile.h"
+          ).read_text(encoding="utf-8")
+          fallback_idx = swift_hdr_raw.find("#ifndef SELFWARE_MOBILE_HEADER_INCLUDED")
+          if fallback_idx == -1:
+              print("Error: c_selfware_mobile.h missing #ifndef SELFWARE_MOBILE_HEADER_INCLUDED fallback block", file=sys.stderr)
+              sys.exit(1)
+          swift_hdr_syms = re.findall(r"\b(sw_mobile_[a-z0-9_]+)\s*\(", strip_c_comments(swift_hdr_raw[fallback_idx:]))
+
+          rust_syms = []
+          for rs_path in sorted(pathlib.Path("crates/selfware-mobile/src").rglob("*.rs")):
+              rs_clean = strip_c_comments(rs_path.read_text(encoding="utf-8"))
+              rust_syms.extend(
+                  re.findall(
+                      r"#\[(?:unsafe\s*\(\s*no_mangle\s*\)|no_mangle)\]\s*(?:#\[[^\]]*\]\s*)*pub\s+(?:unsafe\s+)?extern\s+\"C\"\s+fn\s+(sw_mobile_[a-z0-9_]+)\b",
+                      rs_clean,
+                  )
+              )
+
+          for label, found in (
+              ("include/selfware_mobile.h", c_hdr_syms),
+              ("c_selfware_mobile.h", swift_hdr_syms),
+              ("Rust #[no_mangle] exports", rust_syms),
+          ):
+              if len(found) != 26 or set(found) != set(EXPECTED_C99):
+                  missing = sorted(set(EXPECTED_C99) - set(found))
+                  extra = sorted(set(found) - set(EXPECTED_C99))
+                  print(
+                      f"Error: {label} C99 ABI mismatch: count={len(found)} (expected 26), missing={missing}, extra={extra}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+          jni_c = strip_c_comments(
+              pathlib.Path("mobile/android/SelfwareSubstrate/app/src/main/cpp/selfware_jni.c").read_text(encoding="utf-8")
+          )
+          jni_c_syms = re.findall(
+              r"\bJava_design_selfware_substrate_bridge_SelfwareCoreJni_(native[A-Za-z0-9_]+)\s*\(",
+              jni_c,
+          )
+          jni_kt = strip_c_comments(
+              pathlib.Path(
+                  "mobile/android/SelfwareSubstrate/app/src/main/java/design/selfware/substrate/bridge/SelfwareCoreJni.kt"
+              ).read_text(encoding="utf-8")
+          )
+          jni_kt_syms = re.findall(r"\bexternal\s+fun\s+(native[A-Za-z0-9_]+)\s*\(", jni_kt)
+
+          for label, found in (
+              ("selfware_jni.c", jni_c_syms),
+              ("SelfwareCoreJni.kt", jni_kt_syms),
+          ):
+              if len(found) != 25 or set(found) != set(EXPECTED_JNI):
+                  missing = sorted(set(EXPECTED_JNI) - set(found))
+                  extra = sorted(set(found) - set(EXPECTED_JNI))
+                  print(
+                      f"Error: {label} JNI ABI mismatch: count={len(found)} (expected 25), missing={missing}, extra={extra}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+          pkg_swift = pathlib.Path("mobile/ios/SelfwareSubstrate/Package.swift").read_text(encoding="utf-8")
+          m_pkg_ios = re.search(r"\.iOS\(\.v(\d+)", pkg_swift)
+          if not m_pkg_ios or int(m_pkg_ios.group(1)) < 17:
+              print("Error: Package.swift must declare .iOS(.v17) or newer", file=sys.stderr)
+              sys.exit(1)
+
+          proj_yml = pathlib.Path("mobile/ios/SelfwareSubstrateApp/project.yml").read_text(encoding="utf-8")
+          ios_versions = (
+              re.findall(r"IPHONEOS_DEPLOYMENT_TARGET:\s*\"?(\d+)(?:\.\d+)?\"?", proj_yml)
+              + re.findall(r"deploymentTarget:\s*\"(\d+)(?:\.\d+)?\"", proj_yml)
+              + re.findall(r"\biOS:\s*\"(\d+)(?:\.\d+)?\"", proj_yml)
+          )
+          if not ios_versions or any(int(v) < 17 for v in ios_versions):
+              print(f"Error: project.yml contains missing or < 17.0 iOS deployment target: {ios_versions}", file=sys.stderr)
+              sys.exit(1)
+
+          print("Verified exact ABI parity: 26 C99 exports, 25 JNI exports, and iOS >= 17.0 deployment targets.")
+          PY
+
+      - name: Run Python mobile device matrix tests and strict Rust simulator gate
         run: |
           set -euo pipefail
           test -x scripts/mobile_simulator_validation.sh
           bash -n scripts/mobile_simulator_validation.sh
+          bash -n scripts/release_device_validation.sh
           scripts/mobile_simulator_validation.sh --help >/dev/null
+          python3 -m unittest discover -s scripts/tests -p test_mobile_device_matrix.py -v
+          bash scripts/mobile_simulator_validation.sh --rust --strict --artifacts-dir "${{ runner.temp }}/mobile-val-rust"
 
   ios-xcframework:
     name: Build iOS SelfwareCore.xcframework & Xcode Project
@@ -90,13 +249,16 @@ jobs:
           key: mobile-ios-xcframework
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Build static library for macOS host SwiftPM test linking
+        run: cargo build --release -p selfware-mobile
+
       - name: Build static library for iOS device (aarch64-apple-ios)
         run: cargo build --release -p selfware-mobile --target aarch64-apple-ios
 
       - name: Build static library for iOS simulator (aarch64-apple-ios-sim)
         run: cargo build --release -p selfware-mobile --target aarch64-apple-ios-sim
 
-      - name: Package SelfwareCore.xcframework
+      - name: Package SelfwareCore.xcframework and record SHA-256 digest
         run: |
           set -euo pipefail
           test -f crates/selfware-mobile/include/selfware_mobile.h
@@ -121,16 +283,40 @@ jobs:
             -output build/SelfwareCore.xcframework
 
           ls -la build/SelfwareCore.xcframework
+          python3 scripts/mobile_device_matrix.py hash-artifact build/SelfwareCore.xcframework > build/xcframework_sha256.json
+          XCFW_SHA256="$(python3 -c 'import json; d = json.load(open("build/xcframework_sha256.json")); assert len(d["sha256"]) == 64; print(d["sha256"])')"
+          echo "XCFRAMEWORK_SHA256=${XCFW_SHA256}" >> "$GITHUB_ENV"
+          echo "Measured SelfwareCore.xcframework SHA-256: ${XCFW_SHA256}"
 
-      - name: Verify iOS Swift sources parse cleanly and build SwiftPM package
+      - name: Verify iOS >= 17.0 targets, parse Swift sources, build and run SwiftPM tests
         run: |
           set -euo pipefail
-          cd mobile/ios/SelfwareSubstrate
-          for f in Package.swift Sources/*/*.swift Tests/*/*.swift; do
-            swiftc -parse "$f"
-          done
-          swift package dump-package > /dev/null
-          swift build
+          export SELFWARE_MOBILE_LIB_DIR="${GITHUB_WORKSPACE}/target/release"
+          test -f "${SELFWARE_MOBILE_LIB_DIR}/libselfware_mobile.a"
+          SWIFTPM_TEST_LOG="${RUNNER_TEMP:-/tmp}/ios-swiftpm-test.log"
+          (
+            cd mobile/ios/SelfwareSubstrate
+            for f in Package.swift Sources/*/*.swift Tests/*/*.swift; do
+              swiftc -parse "$f"
+            done
+            swift package dump-package > /dev/null
+            swift build
+            swift test 2>&1 | tee "$SWIFTPM_TEST_LOG"
+          )
+          python3 - "$SWIFTPM_TEST_LOG" <<'PY'
+          import pathlib, re, sys
+          log = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+          xctest_runs = re.findall(r"Executed\s+([1-9][0-9]*)\s+tests?,\s+with\s+0\s+failures?", log)
+          swift_testing_runs = re.findall(r"Test run with\s+([1-9][0-9]*)\s+tests?\s+(?:in\s+\d+\s+suites?\s+)?passed", log)
+          if " failures" in log and re.search(r"with\s+[1-9][0-9]*\s+failures?", log):
+              print("Error: swift test reported non-zero failures", file=sys.stderr)
+              sys.exit(1)
+          if not xctest_runs and not swift_testing_runs:
+              print("Error: swift test did not report a positive executed test count with 0 failures", file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified SwiftPM tests passed (xctest={xctest_runs}, swift_testing={swift_testing_runs})")
+          PY
+          rm -rf mobile/ios/SelfwareSubstrate/.build
 
       - name: Generate and validate iOS Xcode project via XcodeGen
         run: |
@@ -164,21 +350,28 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             build
 
-      - name: Build and run iOS Simulator tests (SelfwareSubstrateTests) via xcodebuild
+      - name: Build and run iOS Simulator tests (SelfwareSubstrateTests / SelfwareSubstrateUITests) via xcodebuild
         run: |
           set -euo pipefail
-          HAS_TEST_TARGET="$(python3 - <<'PY'
+          TARGETS_PAIR="$(python3 - <<'PY'
           import json, subprocess
           raw = subprocess.check_output(
               ["xcodebuild", "-project", "mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj", "-list", "-json"],
               text=True,
           )
           targets = json.loads(raw).get("project", {}).get("targets", [])
-          print("1" if "SelfwareSubstrateTests" in targets else "0")
+          has_unit = "1" if "SelfwareSubstrateTests" in targets else "0"
+          has_ui = "1" if "SelfwareSubstrateUITests" in targets else "0"
+          print(f"{has_unit}|{has_ui}")
           PY
           )"
+          IFS='|' read -r HAS_TEST_TARGET HAS_UI_TEST_TARGET <<< "$TARGETS_PAIR"
           if [ "$HAS_TEST_TARGET" != "1" ]; then
             echo "Error: SelfwareSubstrateTests target not found in SelfwareSubstrate.xcodeproj" >&2
+            exit 1
+          fi
+          if [ "$HAS_UI_TEST_TARGET" != "1" ]; then
+            echo "Error: SelfwareSubstrateUITests target not found in SelfwareSubstrate.xcodeproj (fail-closed)" >&2
             exit 1
           fi
 
@@ -195,6 +388,8 @@ jobs:
               if not m:
                   continue
               ver = (int(m.group(1)), int(m.group(2)))
+              if ver[0] < 17:
+                  continue
               for d in devices:
                   if not d.get("isAvailable", False):
                       continue
@@ -213,31 +408,72 @@ jobs:
           PY
           )"
 
-          if [ -n "$SIM_UDID" ]; then
-            echo "Running SelfwareSubstrateTests on iOS Simulator ${SIM_UDID}"
-            trap 'xcrun simctl shutdown "$SIM_UDID" >/dev/null 2>&1 || true' EXIT
-            xcrun simctl boot "$SIM_UDID" >/dev/null 2>&1 || true
-            xcrun simctl bootstatus "$SIM_UDID" -b
-            xcodebuild \
-              -project mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj \
-              -scheme SelfwareSubstrate \
-              -configuration Debug \
-              -destination "platform=iOS Simulator,id=${SIM_UDID}" \
-              -only-testing:SelfwareSubstrateTests \
-              CODE_SIGNING_ALLOWED=NO \
-              CODE_SIGNING_REQUIRED=NO \
-              test
-          else
-            echo "No iPhone Simulator available on runner; building SelfwareSubstrateTests via build-for-testing"
-            xcodebuild \
-              -project mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj \
-              -scheme SelfwareSubstrate \
-              -configuration Debug \
-              -destination 'generic/platform=iOS Simulator' \
-              CODE_SIGNING_ALLOWED=NO \
-              CODE_SIGNING_REQUIRED=NO \
-              build-for-testing
+          if [ -z "$SIM_UDID" ]; then
+            echo "Error: No available iPhone Simulator found on macos-15 runner (fail-closed)" >&2
+            exit 1
           fi
+
+          ONLY_TESTING_ARGS=(
+            "-only-testing:SelfwareSubstrateTests"
+            "-only-testing:SelfwareSubstrateUITests"
+          )
+          XCODEBUILD_TEST_LOG="${RUNNER_TEMP:-/tmp}/ios-xcodebuild-test.log"
+          echo "Running ${ONLY_TESTING_ARGS[*]} on iOS Simulator ${SIM_UDID}"
+          trap 'xcrun simctl shutdown "$SIM_UDID" >/dev/null 2>&1 || true' EXIT
+          xcrun simctl boot "$SIM_UDID" >/dev/null 2>&1 || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          xcodebuild \
+            -project mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj \
+            -scheme SelfwareSubstrate \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            "${ONLY_TESTING_ARGS[@]}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            test 2>&1 | tee "$XCODEBUILD_TEST_LOG"
+
+          python3 - "$XCODEBUILD_TEST_LOG" "$SIM_UDID" "${XCFRAMEWORK_SHA256:-}" <<'PY'
+          import json, pathlib, re, subprocess, sys
+          log = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+          sim_udid, expected_sha = sys.argv[2], sys.argv[3].strip().lower()
+          if not re.match(r"^[0-9a-f]{64}$", expected_sha):
+              print("Error: missing or invalid XCFRAMEWORK_SHA256 env digest (fail-closed)", file=sys.stderr)
+              sys.exit(1)
+          staged_raw = subprocess.check_output(
+              [sys.executable, "scripts/mobile_device_matrix.py", "hash-artifact", "mobile/ios/SelfwareSubstrateApp/Frameworks/SelfwareCore.xcframework"],
+              text=True,
+          )
+          staged_info = json.loads(staged_raw)
+          if staged_info.get("sha256") != expected_sha:
+              print(
+                  f"Error: staged SelfwareCore.xcframework SHA-256 {staged_info.get('sha256')} != built {expected_sha} (fail-closed)",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if "** TEST FAILED **" in log:
+              print("Error: xcodebuild test log contains ** TEST FAILED **", file=sys.stderr)
+              sys.exit(1)
+          counts = {}
+          for bundle in ("SelfwareSubstrateTests.xctest", "SelfwareSubstrateUITests.xctest"):
+              pat = rf"Test Suite '{re.escape(bundle)}' passed[^\n]*\n\s*Executed\s+([1-9][0-9]*)\s+tests?,\s+with\s+0\s+failures?"
+              m = re.search(pat, log)
+              if not m:
+                  print(f"Error: missing non-zero Executed test count for {bundle}", file=sys.stderr)
+                  sys.exit(1)
+              counts[bundle] = int(m.group(1))
+              print(f"Verified {bundle}: Executed {m.group(1)} test(s), 0 failures")
+          evidence = {
+              "status": "passed",
+              "verified": True,
+              "git_sha": "${GITHUB_SHA:-unknown}",
+              "simulator_udid": sim_udid,
+              "xctest_counts": counts,
+              "artifacts": {
+                  "xcframework": staged_info,
+              },
+          }
+          pathlib.Path("build/ios_validation_evidence.json").write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+          PY
 
       - name: Upload SelfwareCore.xcframework and XcodeGen project artifacts
         uses: actions/upload-artifact@v4
@@ -245,6 +481,7 @@ jobs:
           name: SelfwareCore-xcframework
           path: |
             build/SelfwareCore.xcframework
+            build/ios_validation_evidence.json
             mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj
           if-no-files-found: error
 
@@ -289,6 +526,7 @@ jobs:
             exit 1
           fi
           echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
           echo "Using Android SDK at $SDK_PATH and NDK at $NDK_PATH"
 
       - name: Cache Rust build
@@ -302,10 +540,11 @@ jobs:
           set -euo pipefail
           cargo ndk \
             -t arm64-v8a \
+            -p 31 \
             -o mobile/android/SelfwareSubstrate/app/src/main/jniLibs \
             build --release -p selfware-mobile
 
-      - name: Verify libselfware_mobile.so ELF AArch64 header
+      - name: Verify libselfware_mobile.so ELF AArch64 header and all 26 C99 exports
         run: |
           set -euo pipefail
           SO_PATH="mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile.so"
@@ -314,8 +553,38 @@ jobs:
           readelf -h "$SO_PATH"
           readelf -h "$SO_PATH" | grep -E "Class:[[:space:]]+ELF64"
           readelf -h "$SO_PATH" | grep -E "Machine:[[:space:]]+AArch64"
+          for csym in \
+            sw_mobile_init \
+            sw_mobile_probe_device_json \
+            sw_mobile_load_models \
+            sw_mobile_route_voice_intent \
+            sw_mobile_voice_command \
+            sw_mobile_voice_command_v2 \
+            sw_mobile_dispatch_action \
+            sw_mobile_build_widget_action_json \
+            sw_mobile_build_or_edit_micro_app \
+            sw_mobile_build_or_edit_micro_app_v2 \
+            sw_mobile_cancel_operation \
+            sw_mobile_list_micro_apps_json \
+            sw_mobile_get_micro_app_json \
+            sw_mobile_rollback_micro_app \
+            sw_mobile_privacy_ledger_json \
+            sw_mobile_record_network_outcome \
+            sw_mobile_on_lifecycle_event \
+            sw_mobile_jepa_suggest_next_steps \
+            sw_mobile_airlock_sanitize_outbound_share \
+            sw_mobile_seeker_tx_preflight \
+            sw_mobile_mesh_parse_pairing_uri \
+            sw_mobile_pair_lan_node \
+            sw_mobile_sign_mesh_poll_headers \
+            sw_mobile_decide_remote_approval \
+            sw_mobile_free_string \
+            sw_mobile_destroy
+          do
+            nm -D --defined-only "$SO_PATH" | grep -Eq "[[:space:]]${csym}$"
+          done
 
-      - name: Compile and link Android arm64-v8a JNI bridge (libselfware_mobile_jni.so)
+      - name: Compile and link Android arm64-v8a JNI bridge (libselfware_mobile_jni.so, 25 JNI exports)
         run: |
           set -euo pipefail
           CLANG="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang"
@@ -334,18 +603,32 @@ jobs:
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeDeviceJson \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeLoadModels \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeVoiceCommand \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeVoiceCommandV2 \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDispatchAction \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeBuildWidgetActionJson \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRouteVoiceIntent \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeBuildOrEditMicroApp \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeBuildOrEditMicroAppV2 \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeCancelOperation \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeListMicroAppsJson \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeGetMicroAppJson \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRollbackMicroApp \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePrivacyLedgerJson \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRecordNetworkOutcome \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeOnLifecycleEvent \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeJepaSuggestNextSteps \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeAirlockSanitizeOutboundShare \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSeekerTxPreflight \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeMeshParsePairingUri \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePairLanNode \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSignMeshPollHeaders \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDecideRemoteApproval \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDestroy
           do
-            nm -D --defined-only "$JNI_SO" | grep -q "$sym"
+            nm -D --defined-only "$JNI_SO" | grep -Eq "[[:space:]]${sym}$"
           done
+          JNI_EXPORT_COUNT="$(nm -D --defined-only "$JNI_SO" | grep -cE "[[:space:]]Java_design_selfware_substrate_bridge_SelfwareCoreJni_native")"
+          test "$JNI_EXPORT_COUNT" -eq 25
 
       - name: Validate Android XML manifests and resources
         run: |
@@ -374,9 +657,37 @@ jobs:
         run: |
           set -euo pipefail
           cd mobile/android/SelfwareSubstrate
-          gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon --stacktrace
+          rm -rf app/build/test-results/testDebugUnitTest
+          if [ -x ./gradlew ]; then
+            ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon --stacktrace
+          else
+            gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon --stacktrace
+          fi
+          python3 - <<'PY'
+          import pathlib, sys, xml.etree.ElementTree as ET
+          xml_files = sorted(pathlib.Path("app/build/test-results/testDebugUnitTest").rglob("*.xml"))
+          if not xml_files:
+              print("Error: missing JUnit XML results from :app:testDebugUnitTest", file=sys.stderr)
+              sys.exit(1)
+          passed = failures = errors = 0
+          for xf in xml_files:
+              root = ET.parse(xf).getroot()
+              suites = [root] if root.tag == "testsuite" else list(root.findall(".//testsuite"))
+              for st in suites:
+                  t = int(st.attrib.get("tests", "0") or 0)
+                  f = int(st.attrib.get("failures", "0") or 0)
+                  e = int(st.attrib.get("errors", "0") or 0)
+                  sk = int(st.attrib.get("skipped", "0") or 0)
+                  passed += max(0, t - f - e - sk)
+                  failures += f
+                  errors += e
+          if passed <= 0 or failures > 0 or errors > 0:
+              print(f"Error: Android JVM unit test gate failed (passed={passed}, failures={failures}, errors={errors})", file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified :app:testDebugUnitTest: {passed} passed, 0 failures, 0 errors")
+          PY
 
-      - name: Verify sideloadable APK contents and stage artifact
+      - name: Verify sideloadable APK contents, bind SHA-256 digests, and stage artifacts
         run: |
           set -euo pipefail
           APK_SRC="mobile/android/SelfwareSubstrate/app/build/outputs/apk/debug/app-debug.apk"
@@ -389,7 +700,36 @@ jobs:
           unzip -l "$APK_SRC" | grep -E "lib/arm64-v8a/libselfware_mobile"
           cp "$APK_SRC" selfware-substrate-arm64-debug.apk
           cp "$TEST_APK_SRC" selfware-substrate-arm64-debug-androidTest.apk
-          ls -lh selfware-substrate-arm64-debug.apk selfware-substrate-arm64-debug-androidTest.apk
+          python3 - "$APK_SRC" "$TEST_APK_SRC" <<'PY'
+          import json, pathlib, subprocess, sys
+          apk_src, test_apk_src = sys.argv[1], sys.argv[2]
+          def measure(p: str) -> dict:
+              raw = subprocess.check_output([sys.executable, "scripts/mobile_device_matrix.py", "hash-artifact", p], text=True)
+              info = json.loads(raw)
+              assert info.get("ok") is True and len(info.get("sha256", "")) == 64
+              return info
+          src_apk_info = measure(apk_src)
+          src_test_info = measure(test_apk_src)
+          staged_apk_info = measure("selfware-substrate-arm64-debug.apk")
+          staged_test_info = measure("selfware-substrate-arm64-debug-androidTest.apk")
+          if src_apk_info["sha256"] != staged_apk_info["sha256"]:
+              print("Error: staged app-debug.apk SHA-256 mismatch (fail-closed)", file=sys.stderr)
+              sys.exit(1)
+          if src_test_info["sha256"] != staged_test_info["sha256"]:
+              print("Error: staged app-debug-androidTest.apk SHA-256 mismatch (fail-closed)", file=sys.stderr)
+              sys.exit(1)
+          manifest = {
+              "status": "passed",
+              "verified": True,
+              "artifacts": {
+                  "apk": staged_apk_info,
+                  "android_test_apk": staged_test_info,
+              },
+          }
+          pathlib.Path("android_apk_sha256_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(f"Bound APK SHA-256: apk={staged_apk_info['sha256']} androidTest={staged_test_info['sha256']}")
+          PY
+          ls -lh selfware-substrate-arm64-debug.apk selfware-substrate-arm64-debug-androidTest.apk android_apk_sha256_manifest.json
 
       - name: Upload Android arm64-v8a native library artifacts
         uses: actions/upload-artifact@v4
@@ -400,11 +740,163 @@ jobs:
             mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile_jni.so
           if-no-files-found: error
 
-      - name: Upload sideloadable Android arm64-v8a APKs (app + androidTest)
+      - name: Upload sideloadable Android arm64-v8a APKs and SHA-256 manifest
         uses: actions/upload-artifact@v4
         with:
           name: android-arm64-v8a-apk
           path: |
             selfware-substrate-arm64-debug.apk
             selfware-substrate-arm64-debug-androidTest.apk
+            android_apk_sha256_manifest.json
+          if-no-files-found: error
+
+  android-connected-instrumentation:
+    name: Run Connected Android arm64-v8a Instrumentation Tests
+    runs-on: macos-15
+    needs: android-arm64-aar
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Download Android arm64-v8a native libraries
+        uses: actions/download-artifact@v4
+        with:
+          name: android-arm64-v8a-libselfware-mobile
+          path: mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a
+
+      - name: Download built Android APKs and verify upstream SHA-256 manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: android-arm64-v8a-apk
+          path: ci-android-apks
+
+      - name: Fail-closed verify downloaded APK SHA-256 digests before booting emulator
+        run: |
+          set -euo pipefail
+          test -f mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile.so
+          test -f mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile_jni.so
+          python3 - <<'PY'
+          import json, pathlib, subprocess, sys
+          manifest_path = pathlib.Path("ci-android-apks/android_apk_sha256_manifest.json")
+          if not manifest_path.is_file():
+              print("Error: missing android_apk_sha256_manifest.json (fail-closed)", file=sys.stderr)
+              sys.exit(1)
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          arts = manifest.get("artifacts") or {}
+          for key, filename in (
+              ("apk", "ci-android-apks/selfware-substrate-arm64-debug.apk"),
+              ("android_test_apk", "ci-android-apks/selfware-substrate-arm64-debug-androidTest.apk"),
+          ):
+              expected = ((arts.get(key) or {}).get("sha256") or "").strip().lower()
+              if len(expected) != 64:
+                  print(f"Error: missing expected SHA-256 for {key} in manifest", file=sys.stderr)
+                  sys.exit(1)
+              measured = json.loads(
+                  subprocess.check_output([sys.executable, "scripts/mobile_device_matrix.py", "hash-artifact", filename], text=True)
+              )
+              if measured.get("sha256") != expected:
+                  print(
+                      f"Error: downloaded {filename} SHA-256 {measured.get('sha256')} != expected {expected} (fail-closed)",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              print(f"Verified downloaded {key} SHA-256: {expected}")
+          PY
+
+      - name: Execute connectedDebugAndroidTest on arm64-v8a Android Emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: arm64-v8a
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: |
+            set -euo pipefail
+            cd mobile/android/SelfwareSubstrate
+            rm -rf app/build/outputs/androidTest-results/connected
+            if [ -x ./gradlew ]; then
+              ./gradlew :app:connectedDebugAndroidTest -PskipCmakeJni=true --no-daemon --stacktrace
+            else
+              gradle :app:connectedDebugAndroidTest -PskipCmakeJni=true --no-daemon --stacktrace
+            fi
+
+      - name: Verify non-zero connected instrumentation results and emit SHA-256 bound evidence
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, pathlib, subprocess, sys, xml.etree.ElementTree as ET
+          manifest = json.loads(pathlib.Path("ci-android-apks/android_apk_sha256_manifest.json").read_text(encoding="utf-8"))
+          xml_dir = pathlib.Path("mobile/android/SelfwareSubstrate/app/build/outputs/androidTest-results/connected")
+          xml_files = sorted(xml_dir.rglob("*.xml")) if xml_dir.is_dir() else []
+          if not xml_files:
+              print("Error: connectedDebugAndroidTest emitted 0 XML result files (fail-closed)", file=sys.stderr)
+              sys.exit(1)
+          executed = failures = errors = 0
+          for xf in xml_files:
+              root = ET.parse(xf).getroot()
+              suites = [root] if root.tag == "testsuite" else list(root.findall(".//testsuite"))
+              for st in suites:
+                  t = int(st.attrib.get("tests", "0") or 0)
+                  f = int(st.attrib.get("failures", "0") or 0)
+                  e = int(st.attrib.get("errors", "0") or 0)
+                  sk = int(st.attrib.get("skipped", "0") or 0)
+                  executed += max(0, t - f - e - sk)
+                  failures += f
+                  errors += e
+          if executed <= 0 or failures > 0 or errors > 0:
+              print(
+                  f"Error: connectedDebugAndroidTest gate failed (executed={executed}, failures={failures}, errors={errors})",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          built_apk = json.loads(
+              subprocess.check_output(
+                  [sys.executable, "scripts/mobile_device_matrix.py", "hash-artifact", "mobile/android/SelfwareSubstrate/app/build/outputs/apk/debug/app-debug.apk"],
+                  text=True,
+              )
+          )
+          built_test_apk = json.loads(
+              subprocess.check_output(
+                  [sys.executable, "scripts/mobile_device_matrix.py", "hash-artifact", "mobile/android/SelfwareSubstrate/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"],
+                  text=True,
+              )
+          )
+          evidence = {
+              "status": "passed",
+              "verified": True,
+              "executed_tests": executed,
+              "failures": failures,
+              "errors": errors,
+              "upstream_manifest_artifacts": manifest["artifacts"],
+              "connected_tested_artifacts": {
+                  "apk": built_apk,
+                  "android_test_apk": built_test_apk,
+              },
+          }
+          pathlib.Path("android_connected_test_evidence.json").write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+          print(f"Verified connectedDebugAndroidTest: {executed} passed, 0 failures, APK sha256={built_apk['sha256']}")
+          PY
+
+      - name: Upload connected Android instrumentation evidence and XML reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64-v8a-connected-test-evidence
+          path: |
+            android_connected_test_evidence.json
+            mobile/android/SelfwareSubstrate/app/build/outputs/androidTest-results/connected/**
           if-no-files-found: error

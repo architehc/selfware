@@ -487,28 +487,45 @@ impl ContextMap {
         )
     }
 
-    /// Measure the token cost of a file's rendered L1 (`ContextMode::Map`) tree row.
-    pub fn measure_tree_row_tokens(path: &Path, file_size: u64) -> usize {
-        let initial = estimate_content_tokens(&Self::format_tree_row(
+    /// Measure calibrated content tokens along with `used_heuristic_fallback`
+    /// (`AGENTS.md` Rule 4).
+    fn measure_content_tokens_checked(text: &str) -> (usize, bool) {
+        let fit = crate::token_count::measure_message_tokens_for_fit(
+            &crate::api::types::Message::user(text),
+        );
+        (fit.tokens.saturating_sub(4), fit.used_heuristic_fallback)
+    }
+
+    /// Measure the token cost of a file's rendered L1 (`ContextMode::Map`) tree row,
+    /// returning `(tokens, used_heuristic_fallback)`.
+    fn measure_tree_row_tokens_checked(path: &Path, file_size: u64) -> (usize, bool) {
+        let (init_tok, h1) = Self::measure_content_tokens_checked(&Self::format_tree_row(
             path,
             &ContextMode::Map,
             file_size,
             0,
-        ))
-        .max(1);
-        estimate_content_tokens(&Self::format_tree_row(
+        ));
+        let initial = init_tok.max(1);
+        let (final_tok, h2) = Self::measure_content_tokens_checked(&Self::format_tree_row(
             path,
             &ContextMode::Map,
             file_size,
             initial,
-        ))
-        .max(1)
+        ));
+        (final_tok.max(1), h1 || h2)
+    }
+
+    /// Measure the token cost of a file's rendered L1 (`ContextMode::Map`) tree row.
+    pub fn measure_tree_row_tokens(path: &Path, file_size: u64) -> usize {
+        Self::measure_tree_row_tokens_checked(path, file_size).0
     }
 
     /// Estimate token cost for a file at a given level without loading it.
     /// Returns `(estimated_tokens, used_fallback)` where `used_fallback` is true
-    /// whenever the target file could not be read and measured.
+    /// whenever the target file could not be read on disk OR token counting fell
+    /// back to `TokenizerState::Heuristic` (`chars/N`).
     async fn estimate_level_tokens(&self, path: &Path, level: ContextMode) -> (usize, bool) {
+        let (_, heuristic_active) = Self::measure_content_tokens_checked("probe");
         // Only short-circuit before disk read when the requested representation is
         // currently resident in memory. Non-resident cached `costs.l2`/`costs.l3`
         // on downgraded/evicted entries can go stale if the disk file changed.
@@ -519,22 +536,23 @@ impl ContextMap {
                         && entry.skeleton.is_some()
                         && entry.costs.l2 > 0 =>
                 {
-                    return (entry.costs.l2, false);
+                    return (entry.costs.l2, heuristic_active);
                 }
                 ContextMode::Full
                     if entry.level == ContextMode::Full
                         && entry.full_content.is_some()
                         && entry.costs.l3 > 0 =>
                 {
-                    return (entry.costs.l3, false);
+                    return (entry.costs.l3, heuristic_active);
                 }
                 _ => {}
             }
         }
 
         // Measure from disk when the file exists (`AGENTS.md` Rule 4), marking
-        // `used_fallback = true` when the path is not readable on disk so callers
-        // never treat a heuristic as a measured fit.
+        // `used_fallback = true` when the path is not readable on disk or when
+        // token measurement used `chars/N` heuristic fallback so callers never
+        // treat a heuristic as a measured fit.
         let full_path = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -544,18 +562,22 @@ impl ContextMap {
         if let Ok(content) =
             crate::tools::file::read_to_string_capped_async(&full_path, 4 * 1024 * 1024).await
         {
-            let tokens = match level {
-                ContextMode::Map => Self::measure_tree_row_tokens(path, content.len() as u64),
-                ContextMode::Lite => {
-                    if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-                        extract_rust_skeleton(path, &content).token_count.max(1)
-                    } else {
-                        estimate_content_tokens(&content).max(1)
-                    }
+            let (tokens, used_heuristic) = match level {
+                ContextMode::Map => {
+                    Self::measure_tree_row_tokens_checked(path, content.len() as u64)
                 }
-                _ => estimate_content_tokens(&content).max(1),
+                ContextMode::Lite if path.extension().and_then(|e| e.to_str()) == Some("rs") => {
+                    let skel = extract_rust_skeleton(path, &content);
+                    let rendered = skel.render();
+                    let (tok, heur) = Self::measure_content_tokens_checked(&rendered);
+                    (skel.token_count.max(tok).max(1), heur)
+                }
+                _ => {
+                    let (tok, heur) = Self::measure_content_tokens_checked(&content);
+                    (tok.max(1), heur)
+                }
             };
-            return (tokens, false);
+            return (tokens, used_heuristic);
         }
 
         // Pure in-memory entries (no filesystem object at `full_path`) may reuse
@@ -565,10 +587,14 @@ impl ContextMap {
             if let Some(entry) = self.entries.get(path) {
                 match level {
                     ContextMode::Map if entry.costs.l2 > 0 || entry.costs.l3 > 0 => {
-                        return (entry.costs.l1, false);
+                        return (entry.costs.l1, heuristic_active);
                     }
-                    ContextMode::Lite if entry.costs.l2 > 0 => return (entry.costs.l2, false),
-                    ContextMode::Full if entry.costs.l3 > 0 => return (entry.costs.l3, false),
+                    ContextMode::Lite if entry.costs.l2 > 0 => {
+                        return (entry.costs.l2, heuristic_active);
+                    }
+                    ContextMode::Full if entry.costs.l3 > 0 => {
+                        return (entry.costs.l3, heuristic_active);
+                    }
                     _ => {}
                 }
             }

@@ -193,12 +193,16 @@ impl Agent {
             // Same counter as `SessionResult.usage.total` (synced above).
             self.cumulative_token_usage.total,
         );
-        // "Completed" for the usage analyzer: a positive outcome that is not
-        // a failure. `Partial` alone also covers budget and wall-clock stops
-        // (recorded with a `Failure` detail), which used to count as
-        // completed tasks.
-        self.self_improvement
-            .record_task(outcome.is_positive() && matches!(detail, OutcomeDetail::Status(_)));
+        // "Completed" for the usage analyzer: strictly a clean ✅ completion
+        // (`FailureMode::is_clean_success`). `Partial` covers both budget/wall
+        // stops (`OutcomeDetail::Failure`) and caveated completions whose
+        // banner withheld ✅ (`OutcomeDetail::Status`, kept out of `record_error`).
+        let clean_completed = self.is_clean_completed_task_outcome(
+            outcome,
+            Some(detail.text()),
+            matches!(detail, OutcomeDetail::Status(_)),
+        );
+        self.self_improvement.record_task(clean_completed);
 
         if let OutcomeDetail::Failure(err) = detail {
             self.self_improvement.record_error(
@@ -211,6 +215,31 @@ impl Agent {
         }
 
         self.self_improvement.end_session(None);
+    }
+
+    /// True iff a task outcome earned a clean ✅ completion (`FailureMode::is_clean_success`),
+    /// excluding failure details, cancelled/abandoned tasks, and caveated `Partial + Status`
+    /// natural completions (e.g. verification/audit not performed or unverified citations).
+    pub(super) fn is_clean_completed_task_outcome(
+        &self,
+        outcome: Outcome,
+        detail_text: Option<&str>,
+        is_status_detail: bool,
+    ) -> bool {
+        if !outcome.is_positive() || !is_status_detail {
+            return false;
+        }
+        if let Some(fm) = self.last_run_failure_mode.as_ref() {
+            return fm.is_clean_success();
+        }
+        let has_caveat_text = detail_text.is_some_and(|s| {
+            let trimmed = s.trim();
+            trimmed.starts_with("[not clean]")
+                || trimmed
+                    .strip_prefix("no file changes [NO_CHANGES]")
+                    .is_some_and(|rest| !rest.trim().is_empty())
+        });
+        !has_caveat_text
     }
 
     /// Where the persisted learning state lives: the test override, else the
@@ -542,7 +571,8 @@ pub(super) fn classify_terminal_outcome(
         Ok(()) => {
             return match verdict {
                 Some(fm) if !fm.kind.is_nonfailure() => TerminalOutcome::Failed,
-                _ => TerminalOutcome::Completed,
+                Some(fm) if fm.is_clean_success() => TerminalOutcome::Completed,
+                _ => TerminalOutcome::CompletedWithCaveat,
             }
         }
         Err(e) => e,
@@ -631,6 +661,17 @@ mod terminal_outcome_tests {
         assert_eq!(
             classify_terminal_outcome(&ok, false, Some(&verdict(FailureKind::NoChange))),
             TerminalOutcome::Completed
+        );
+        let mut caveated = verdict(FailureKind::Success);
+        caveated.evidence = super::super::failure_mode::VERIFICATION_NOT_PERFORMED_NOTE.to_string();
+        assert!(!caveated.is_clean_success());
+        assert_eq!(
+            classify_terminal_outcome(&ok, false, Some(&caveated)),
+            TerminalOutcome::CompletedWithCaveat
+        );
+        assert_eq!(
+            classify_terminal_outcome(&ok, false, None),
+            TerminalOutcome::CompletedWithCaveat
         );
         let failed: Result<()> = Err(anyhow::anyhow!("Agent failed: Max iterations exceeded"));
         assert_eq!(

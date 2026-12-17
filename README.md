@@ -250,22 +250,27 @@ a coding task verified. Secure artifact traversal is currently Unix-only. See
 
 ### 1. Install Selfware
 
-**Option A: Download prebuilt binary (recommended)**
+**Option A: Verified prebuilt binary installer (recommended)**
+
+The official installers verify both the `SHA256SUMS` digest and the Sigstore `cosign` keyless OIDC certificate (`release.yml`) before extracting any archive:
 
 ```bash
-# Linux one-liner
-ARCH=$(uname -m | sed 's/arm64/aarch64/')
-curl -fsSL "https://github.com/architehc/selfware/releases/latest/download/selfware-linux-${ARCH}.tar.gz" | tar -xz
-sudo mv selfware /usr/local/bin/
+# Linux & macOS (verifies SHA-256 + cosign OIDC signature before extraction)
+curl -fsSL https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.sh | bash
 
-# macOS one-liner
-ARCH=$(uname -m | sed 's/arm64/aarch64/')
-curl -fsSL -o /tmp/selfware.zip "https://github.com/architehc/selfware/releases/latest/download/selfware-macos-${ARCH}.zip"
-unzip -o /tmp/selfware.zip -d /tmp/selfware && sudo mv /tmp/selfware/selfware /usr/local/bin/
+# Pin an explicit version and SHA-256 digest:
+curl -fsSL https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.sh | bash -s -- \
+  --version v0.9.20 \
+  --sha256 <64-hex-sha256>
 ```
 
-| Platform | Architecture | Download |
-|----------|--------------|----------|
+```powershell
+# Windows PowerShell (x86_64 — verifies SHA-256 + cosign OIDC signature before Expand-Archive)
+irm https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.ps1 | iex
+```
+
+| Platform | Architecture | Release Archive (verified via `SHA256SUMS` + `.sig`/`.pem`) |
+|----------|--------------|-------------------------------------------------------------|
 | **Linux** | x86_64 (Intel/AMD) | [selfware-linux-x86_64.tar.gz](https://github.com/architehc/selfware/releases/latest) |
 | **Linux** | aarch64 (ARM64) | [selfware-linux-aarch64.tar.gz](https://github.com/architehc/selfware/releases/latest) |
 | **macOS** | Apple Silicon (M1–M4) | [selfware-macos-aarch64.zip](https://github.com/architehc/selfware/releases/latest) |
@@ -1800,9 +1805,19 @@ Full guides are available in the [`docs/`](docs/) directory:
 | [Hooks](docs/hooks.md) | Event-driven automation setup |
 | [MCP](docs/mcp.md) | MCP client and server configuration |
 | [Doctor](docs/doctor.md) | System and LLM diagnostics |
+| [Codegraph JSON Schema](docs/codegraph-schema.md) | Canonical `codegraph.json` v2 schema for CLI and editor plugins |
 | [Serving with SGLang](docs/serving-sglang.md) | Measured SGLang launch flags for `qwen38-flash-next`-class models |
 | [ZED Extension](docs/zed-extension.md) | IDE integration via ZED |
+| [Privacy Policy](PRIVACY.md) | Local-first defaults, opt-in OTLP/remote endpoints, and `--offline` zero-egress guarantees |
 | [Website Redesign Guidelines](docs/SELFWARE_DESIGN_WEBSITE_GUIDELINES.md) | Anti-slop engineering specification & blueprint for `selfware.design` |
+
+---
+
+## Privacy & Network Guarantees
+
+- **Local-first by default**: Selfware defaults to local loopback inference (`127.0.0.1`), collects **zero** background telemetry or analytics, and never phones home for updates.
+- **Opt-in external connections only**: Network traffic leaves your machine only when you explicitly configure a remote LLM `endpoint`, configure an OpenTelemetry OTLP collector (`OTEL_EXPORTER_OTLP_ENDPOINT`), run an explicit model/runtime download (`selfware boot`, `selfware guide --use`, `selfware models pull`), or invoke a configured MCP server / network tool. Untrusted repository `selfware.toml` files cannot redirect conversations or API keys to remote endpoints without `selfware trust`.
+- **Loopback-only `--offline` mode**: Passing `--offline` (or `SELFWARE_OFFLINE=1`) enforces zero internet egress — blocking all non-loopback LLM, Hugging Face, and OTLP connections before DNS or socket connect while keeping local `127.0.0.1` / `::1` / `localhost` inference available. See [PRIVACY.md](PRIVACY.md) for full details.
 
 ---
 

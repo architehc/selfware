@@ -12,6 +12,8 @@ services:
     container_name: selfware
     working_dir: /workspace
     environment:
+      # On Podman, point SELFWARE_ENDPOINT to http://host.containers.internal:8000/v1
+      # if host.docker.internal / host-gateway is unavailable.
       - SELFWARE_ENDPOINT=${SELFWARE_ENDPOINT:-http://host.docker.internal:8000/v1}
       - SELFWARE_MODEL=${SELFWARE_MODEL:-qwen3.5-27b}
       - SELFWARE_MAX_TOKENS=${SELFWARE_MAX_TOKENS:-131072}
@@ -20,7 +22,8 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      - .:/workspace:rw
+      # Set SELFWARE_VOLUME_OPTS=rw,Z on SELinux-enforcing Linux hosts.
+      - .:/workspace:${SELFWARE_VOLUME_OPTS:-rw}
     stdin_open: true
     tty: true
     entrypoint: ["sleep"]

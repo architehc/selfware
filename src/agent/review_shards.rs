@@ -292,7 +292,7 @@ impl RetryableShardError for String {}
 
 impl RetryableShardError for ShardError {
     fn is_retryable(&self) -> bool {
-        self.kind != ShardFailure::Cancelled
+        self.kind != ShardFailure::Cancelled && !self.no_retry
     }
 }
 
@@ -301,6 +301,7 @@ impl RetryableShardError for ShardError {
 pub(crate) struct ShardError {
     pub kind: ShardFailure,
     pub detail: String,
+    pub no_retry: bool,
 }
 
 impl ShardError {
@@ -308,8 +309,113 @@ impl ShardError {
         Self {
             kind,
             detail: detail.into(),
+            no_retry: false,
         }
     }
+
+    fn without_retry(mut self) -> Self {
+        self.no_retry = true;
+        self
+    }
+}
+
+pub(crate) fn shard_incomplete_provider_usage_reason(
+    meta: &crate::api::types::ChatMetadata,
+    usage: &crate::api::types::Usage,
+) -> Option<String> {
+    let mut missing = Vec::new();
+    if meta.prompt_tokens.is_none() {
+        missing.push("prompt_tokens");
+    }
+    if meta.completion_tokens.is_none() {
+        missing.push("completion_tokens");
+    }
+    if meta.total_tokens.is_none() {
+        missing.push("total_tokens");
+    }
+    if !missing.is_empty() {
+        return Some(if missing.len() == 3 {
+            "provider omitted token usage (estimated-only fallback cannot enforce max_budget_tokens)"
+                .to_string()
+        } else {
+            format!(
+                "provider omitted {} (incomplete usage cannot enforce max_budget_tokens)",
+                missing.join(", ")
+            )
+        });
+    }
+    if meta.prompt_floor_verified == Some(false) {
+        return Some(
+            "provider prompt_tokens failed prompt-floor verification (cannot enforce max_budget_tokens)"
+                .to_string(),
+        );
+    }
+    let (p, c, t) = (
+        meta.prompt_tokens.unwrap_or(0),
+        meta.completion_tokens.unwrap_or(0),
+        meta.total_tokens.unwrap_or(0),
+    );
+    if p == 0 || t == 0 || usage.prompt_tokens == 0 || usage.total_tokens == 0 {
+        return Some(
+            "provider reported zero token usage (cannot enforce max_budget_tokens)".to_string(),
+        );
+    }
+    if t < p.saturating_add(c) || !usage.is_complete_for_budget() {
+        return Some(format!(
+            "provider reported inconsistent token usage ({p}+{c} vs total {t}; cannot enforce max_budget_tokens)"
+        ));
+    }
+    None
+}
+
+fn shard_incomplete_attempt_usage_reason(
+    attempt: &crate::api::usage::UsageAttempt,
+) -> Option<String> {
+    if attempt.outcome == crate::api::usage::AttemptOutcome::InFlight {
+        return None;
+    }
+    if attempt.prompt_floor_verified == Some(false) {
+        return Some(
+            "provider prompt_tokens failed prompt-floor verification (cannot enforce max_budget_tokens)"
+                .to_string(),
+        );
+    }
+    let cov = attempt.reported_fields;
+    if !(cov.prompt && cov.completion && cov.total) {
+        let mut missing = Vec::new();
+        if !cov.prompt {
+            missing.push("prompt_tokens");
+        }
+        if !cov.completion {
+            missing.push("completion_tokens");
+        }
+        if !cov.total {
+            missing.push("total_tokens");
+        }
+        return Some(if missing.len() == 3 {
+            "provider omitted token usage (estimated-only fallback cannot enforce max_budget_tokens)"
+                .to_string()
+        } else {
+            format!(
+                "provider omitted {} (incomplete usage cannot enforce max_budget_tokens)",
+                missing.join(", ")
+            )
+        });
+    }
+    let valid = attempt
+        .raw_usage
+        .as_ref()
+        .or(attempt.usage.as_ref())
+        .is_some_and(|u| {
+            u.prompt_tokens > 0
+                && u.total_tokens > 0
+                && u.total_tokens >= u.prompt_tokens.saturating_add(u.completion_tokens)
+                && u.is_complete_for_budget()
+        });
+    (!valid).then(|| {
+        "provider reported zero or inconsistent token usage (cannot enforce max_budget_tokens)"
+            .to_string()
+    })
 }
 
 impl std::fmt::Display for ShardError {
@@ -569,11 +675,17 @@ where
         let next = tokio::select! {
             next = in_flight.next() => next,
             _ = tokio::time::sleep(tick) => {
-                if let Dispatch::Abort(why) = gate() {
-                    totals.stopped.get_or_insert(why);
-                    // Dropping the futures drops the requests.
-                    totals.not_run.append(&mut flying);
-                    break;
+                match gate() {
+                    Dispatch::Go => {}
+                    Dispatch::Stop(why) => {
+                        totals.stopped.get_or_insert(why);
+                    }
+                    Dispatch::Abort(why) => {
+                        totals.stopped.get_or_insert(why);
+                        // Dropping the futures drops the requests.
+                        totals.not_run.append(&mut flying);
+                        break;
+                    }
                 }
                 continue;
             }
@@ -729,6 +841,38 @@ pub(crate) enum QuoteVerdict {
     Unverified(std::borrow::Cow<'static, str>),
 }
 
+fn is_quote_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+pub(crate) fn contains_quote_fragment(line: &str, frag: &str) -> bool {
+    if frag.is_empty() {
+        return false;
+    }
+    let check_first = frag.chars().next().is_some_and(is_quote_ident_char);
+    let check_last = frag.chars().next_back().is_some_and(is_quote_ident_char);
+    let mut from = 0;
+    while let Some(pos) = line[from..].find(frag) {
+        let start = from + pos;
+        let end = start + frag.len();
+        let first_ok = !check_first
+            || line[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_quote_ident_char(c));
+        let last_ok = !check_last
+            || line[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !is_quote_ident_char(c));
+        if first_ok && last_ok {
+            return true;
+        }
+        from = start + line[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
 /// Check `quote` against `lines` (`(line number, text)` of the delivered
 /// slice) at `line`.
 pub(crate) fn verify_quote(lines: &[(usize, String)], line: usize, quote: &str) -> QuoteVerdict {
@@ -746,8 +890,8 @@ pub(crate) fn verify_quote(lines: &[(usize, String)], line: usize, quote: &str) 
         let mut matched = Vec::with_capacity(q.len());
         for (k, ql) in q.iter().enumerate() {
             let window_end = if k == 0 { pos + 1 } else { pos + 4 };
-            let found =
-                (pos..window_end.min(norm.len())).find(|&j| norm[j].1.contains(ql.as_str()));
+            let found = (pos..window_end.min(norm.len()))
+                .find(|&j| contains_quote_fragment(&norm[j].1, ql.as_str()));
             let j = found?;
             matched.push(norm[j].0);
             pos = j + 1;
@@ -962,6 +1106,49 @@ impl Drop for LongestGuard<'_> {
     }
 }
 
+async fn side_chat_cancelable_with_meta(
+    client: &crate::api::ApiClient,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    messages: Vec<crate::api::types::Message>,
+    spec: crate::api::client::SideCall,
+) -> anyhow::Result<(
+    crate::api::types::ChatResponse,
+    crate::api::types::ChatMetadata,
+)> {
+    use std::sync::atomic::Ordering;
+    let cancelled_now = || {
+        if crate::is_shutdown_requested() {
+            if let Some(token) = cancel {
+                token.store(true, Ordering::Relaxed);
+            }
+            true
+        } else {
+            cancel.is_some_and(|token| token.load(Ordering::Relaxed))
+        }
+    };
+    if cancelled_now() {
+        return Err(crate::errors::AgentError::for_current_shutdown().into());
+    }
+    let mut call_fut = Box::pin(client.side_chat_with_meta(messages, spec));
+    tokio::select! {
+        biased;
+        _ = async {
+            loop {
+                if cancelled_now() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        } => Err(crate::errors::AgentError::for_current_shutdown().into()),
+        res = &mut call_fut => {
+            if cancelled_now() {
+                return Err(crate::errors::AgentError::for_current_shutdown().into());
+            }
+            res
+        }
+    }
+}
+
 /// One delivered slice, ready for a shard prompt.
 #[derive(Debug, Clone)]
 struct Slice {
@@ -991,16 +1178,30 @@ struct ShardOutcome {
     unverified: Vec<String>,
 }
 
-fn match_slice<'a>(slices: &[&'a Slice], path: &str) -> Option<&'a Slice> {
+fn candidate_slices_for_path<'a>(slices: &[&'a Slice], path: &str) -> Vec<&'a Slice> {
     let p = path.trim().trim_start_matches("./").replace('\\', "/");
     if p.is_empty() {
-        return None;
+        return Vec::new();
+    }
+    let exact: Vec<&'a Slice> = slices.iter().copied().filter(|s| s.path == p).collect();
+    if !exact.is_empty() {
+        return exact;
     }
     slices
         .iter()
         .copied()
-        .filter(|s| s.path == p || s.path.ends_with(&format!("/{p}")) || p.ends_with(&s.path))
-        .max_by_key(|s| s.end - s.start)
+        .filter(|s| s.path.ends_with(&format!("/{p}")) || p.ends_with(&format!("/{}", s.path)))
+        .collect()
+}
+
+fn match_slice<'a>(slices: &[&'a Slice], path: &str) -> Option<&'a Slice> {
+    let candidates = candidate_slices_for_path(slices, path);
+    let first_path = &candidates.first()?.path;
+    if candidates.iter().all(|s| &s.path == first_path) {
+        candidates.into_iter().max_by_key(|s| s.end - s.start)
+    } else {
+        None
+    }
 }
 
 /// Verify a shard answer against the slices it was given.
@@ -1022,17 +1223,11 @@ fn verify_answer(slices: &[&Slice], answer: &ShardAnswer) -> ShardOutcome {
         }
         let sev = normalize_severity(&f.severity);
         let line = f.line_number().unwrap_or(0);
-        // Every slice of the cited file in this shard (a big file may come
-        // as several ranges of one shard).
-        let p = f.path.trim().trim_start_matches("./").replace('\\', "/");
-        let file_slices: Vec<&Slice> = slices
-            .iter()
-            .copied()
-            .filter(|s| {
-                !p.is_empty()
-                    && (s.path == p || s.path.ends_with(&format!("/{p}")) || p.ends_with(&s.path))
-            })
-            .collect();
+        // Every candidate slice matching the cited file in this shard. Each
+        // candidate is verified against its own delivered lines so a suffix
+        // match never attributes a quote from `vendor/src/a.rs` to `src/a.rs`
+        // or accepts an ambiguous match across distinct slices.
+        let file_slices = candidate_slices_for_path(slices, &f.path);
         if file_slices.is_empty() {
             out.unverified.push(format!(
                 "{} — [{sev}] {title} (claimed at a line of a file this shard did not read)",
@@ -1040,35 +1235,63 @@ fn verify_answer(slices: &[&Slice], answer: &ShardAnswer) -> ShardOutcome {
             ));
             continue;
         }
-        let path = file_slices[0].path.clone();
-        let lines: Vec<(usize, String)> = file_slices
-            .iter()
-            .flat_map(|s| numbered_lines(&s.content))
-            .collect();
         // The quote rides right after the citation, in backticks: the form
         // the final answer's citation check verifies content by.
         let quote = normalize(&f.evidence_quote).replace('`', "");
-        match verify_quote(&lines, line, &f.evidence_quote) {
-            QuoteVerdict::Verified => {
-                out.evidence
-                    .push((path.clone(), line, f.evidence_quote.clone()));
-                out.verified.push(format!(
-                    "FINDING: {path}:{line} `{quote}` — [{sev}] {title}"
-                ));
+        let mut verified_hits: Vec<(&str, usize, bool)> = Vec::new();
+        let mut first_unverified_why: Option<std::borrow::Cow<'static, str>> = None;
+        for s in &file_slices {
+            let lines = numbered_lines(&s.content);
+            match verify_quote(&lines, line, &f.evidence_quote) {
+                QuoteVerdict::Verified => {
+                    verified_hits.push((s.path.as_str(), line, false));
+                }
+                QuoteVerdict::Relocated(at) => {
+                    verified_hits.push((s.path.as_str(), at, true));
+                }
+                QuoteVerdict::Unverified(why) => {
+                    if first_unverified_why.is_none() {
+                        first_unverified_why = Some(why);
+                    }
+                }
             }
-            QuoteVerdict::Relocated(at) => {
-                out.evidence
-                    .push((path.clone(), at, f.evidence_quote.clone()));
-                out.relocated += 1;
-                out.verified
-                    .push(format!("FINDING: {path}:{at} `{quote}` — [{sev}] {title}"));
+        }
+        match verified_hits.as_slice() {
+            &[(matched_path, resolved_line, was_relocated)] => {
+                out.evidence.push((
+                    matched_path.to_string(),
+                    resolved_line,
+                    f.evidence_quote.clone(),
+                ));
+                if was_relocated {
+                    out.relocated += 1;
+                }
+                out.verified.push(format!(
+                    "FINDING: {matched_path}:{resolved_line} `{quote}` — [{sev}] {title}"
+                ));
             }
             // No `path:line` here: an unverified claim must not read like a
             // citation (0.9.5 live review: the answer copied one — a line
             // past the end of the file — and it counted as a wrong citation).
-            QuoteVerdict::Unverified(why) => out.unverified.push(format!(
-                "{path} — [{sev}] {title} ({why}; claimed line not confirmed)"
-            )),
+            [] => {
+                let why = first_unverified_why.unwrap_or(std::borrow::Cow::Borrowed(
+                    "evidence quote not found in the lines read",
+                ));
+                let display_path = if file_slices.iter().all(|s| s.path == file_slices[0].path) {
+                    file_slices[0].path.as_str()
+                } else {
+                    f.path.trim()
+                };
+                out.unverified.push(format!(
+                    "{display_path} — [{sev}] {title} ({why}; claimed line not confirmed)"
+                ));
+            }
+            _ => {
+                out.unverified.push(format!(
+                    "{} — [{sev}] {title} (ambiguous path matched multiple slices in shard; claimed file not unique)",
+                    f.path.trim()
+                ));
+            }
         }
     }
     out
@@ -1163,14 +1386,62 @@ fn render_shard_prompt(
     out
 }
 
-fn measure_shard_request_tokens(messages: &[Message]) -> usize {
+/// Measure calibrated content tokens plus whether `TokenizerState::Heuristic`
+/// (`chars/N`) fallback was used (`!fit.is_measured_for_fit()`).
+fn measure_content_for_fit(content: &str) -> (usize, bool) {
+    let msg_overhead =
+        crate::token_count::measure_message_tokens_for_fit(&Message::user("")).tokens;
+    let fit = crate::token_count::measure_message_tokens_for_fit(&Message::user(content));
+    (
+        fit.tokens.saturating_sub(msg_overhead),
+        !fit.is_measured_for_fit(),
+    )
+}
+
+fn measure_shard_request_tokens_for_fit(messages: &[Message]) -> (usize, bool) {
     // A shard side call may run with `Workload(Synthesis)` on attempt 0 and
     // `ThinkingMode::Disabled` (`thinking_off()`) on retry or under tight wall
     // clocks. Measuring with `Disabled` includes the disabled-thinking system
     // instruction overhead that `side_chat` adds when needed and bounds both
     // request modes as well as `estimate_messages_tokens`.
-    crate::api::estimate_request_message_tokens(messages, crate::api::ThinkingMode::Disabled)
-        .max(crate::token_count::estimate_messages_tokens(messages))
+    let fit = crate::token_count::measure_messages_tokens_for_fit(messages);
+    let tokens =
+        crate::api::estimate_request_message_tokens(messages, crate::api::ThinkingMode::Disabled)
+            .max(fit.tokens);
+    (tokens, !fit.is_measured_for_fit())
+}
+
+fn measure_shard_request_tokens(messages: &[Message]) -> usize {
+    measure_shard_request_tokens_for_fit(messages).0
+}
+
+fn format_review_shard_start_detail(
+    files_targeted: usize,
+    dispatched_slices: usize,
+    content_tokens: usize,
+    used_heuristic_fallback: bool,
+    shard_count: usize,
+    pack_budget: usize,
+    parallelism: usize,
+) -> String {
+    if used_heuristic_fallback {
+        format!(
+            "reading {} files ({} slices, ~{} tokens heuristic chars/N — unmeasured; withholding measured shard dispatch)",
+            files_targeted,
+            dispatched_slices,
+            crate::analysis::repo_inventory::group(content_tokens),
+        )
+    } else {
+        format!(
+            "reading {} files ({} slices, {} tokens measured) in {} shards of ≤{} tokens, {} in parallel",
+            files_targeted,
+            dispatched_slices,
+            crate::analysis::repo_inventory::group(content_tokens),
+            shard_count,
+            crate::analysis::repo_inventory::group(pack_budget),
+            parallelism
+        )
+    }
 }
 
 fn assemble_shard_messages<F>(
@@ -1295,7 +1566,17 @@ where
                 cfg.shard_output_reserve,
                 &mut render_inventory,
             );
-            let tok = measure_shard_request_tokens(&msgs);
+            let (tok, used_heuristic) = measure_shard_request_tokens_for_fit(&msgs);
+            if used_heuristic {
+                for &slice_idx in shards.iter().flatten() {
+                    let s = &slices[slice_idx];
+                    unreadable.push(format!(
+                        "{}:{}-{} — tokenizer fell back to heuristic chars/N estimate (measured prompt-budget fit required)",
+                        s.path, s.start, s.end
+                    ));
+                }
+                return (Vec::new(), Vec::new());
+            }
             prompts.push(msgs);
             measured_tokens.push(tok);
         }
@@ -1509,7 +1790,8 @@ impl Agent {
             .and_then(|c| c.as_str())
             .unwrap_or_default()
             .to_string();
-        let (s, e) = super::review_coverage::delivered_range(&args, &gate.content)
+        let (s, e) = super::review_coverage::inspect_delivered_payload(&args, &gate.content)
+            .map(|d| d.outer_range)
             .ok_or_else(|| "no content delivered".to_string())?;
         // Notes the sanitizer attached (redaction / trust gate) travel with
         // the content, as they would in a tool result.
@@ -1532,7 +1814,7 @@ impl Agent {
                     .collect()
             })
             .unwrap_or_default();
-        let tokens = estimate_content_tokens(&content);
+        let (tokens, _) = measure_content_for_fit(&content);
         Ok(Slice {
             path: rel.to_string(),
             start: s,
@@ -1639,6 +1921,7 @@ impl Agent {
         }
         let started = Instant::now();
         let usage_before = self.client.accounted_usage().total_tokens;
+        let attempts_before = self.client.usage_attempts().len();
         let cfg = self.config.review.clone();
         let budget = effective_shard_tokens(
             cfg.shard_tokens,
@@ -1669,6 +1952,41 @@ impl Agent {
         let mut slices = self
             .review_slices(&root, &targets, budget, &mut unreadable)
             .await;
+        let mut slice_content_tokens = 0usize;
+        let mut slice_used_heuristic = false;
+        for s in &slices {
+            let (tok, heur) = measure_content_for_fit(&s.content);
+            slice_content_tokens = slice_content_tokens.saturating_add(tok);
+            slice_used_heuristic |= heur;
+        }
+        let files_targeted = targets.len();
+        if slice_used_heuristic {
+            let start_detail = format_review_shard_start_detail(
+                files_targeted,
+                slices.len(),
+                slice_content_tokens,
+                true,
+                0,
+                budget,
+                parallelism,
+            );
+            self.review_shard_progress("review_shards", &start_detail);
+            let mut report = ShardRunReport {
+                files_targeted,
+                slices: slices.len(),
+                content_tokens: slice_content_tokens,
+                unreadable,
+                stopped: Some(
+                    "not started: tokenizer fell back to heuristic chars/N estimate (measured prompt-budget fit required)"
+                        .to_string(),
+                ),
+                ..Default::default()
+            };
+            report.render_line();
+            self.review_shard_progress("review_shards_done", &report.line);
+            self.with_review_session(|s| s.set_shard_report(report));
+            return;
+        }
         let metas: Vec<SliceMeta> = slices
             .iter()
             .map(|s| SliceMeta {
@@ -1679,7 +1997,7 @@ impl Agent {
         let total_slice_tokens: usize = slices.iter().map(|s| s.tokens).sum();
         let pack_budget = balanced_shard_tokens(total_slice_tokens, parallelism, budget);
         let pending_groups = pack_shards(&metas, pack_budget);
-        let task = self.task_context_for_classification().to_string();
+        let task = self.active_task_context_for_classification().to_string();
         let shard_output_reserve = cfg.shard_max_tokens.max(1024);
         let max_prompt_tokens = self
             .config
@@ -1707,18 +2025,43 @@ impl Agent {
             .await
         };
         let dispatched_slices: usize = shards.iter().map(Vec::len).sum();
-        let content_tokens: usize = shards.iter().flatten().map(|&j| slices[j].tokens).sum();
-        let files_targeted = targets.len();
-        let start_detail = format!(
-            "reading {} files ({} slices, {} tokens measured) in {} shards of ≤{} tokens, {} in parallel",
+        let mut content_tokens = 0usize;
+        let mut used_heuristic_fallback = false;
+        for &j in shards.iter().flatten() {
+            let (tok, heur) = measure_content_for_fit(&slices[j].content);
+            content_tokens = content_tokens.saturating_add(tok);
+            used_heuristic_fallback |= heur;
+        }
+        for prompt in &prompts {
+            used_heuristic_fallback |= measure_shard_request_tokens_for_fit(prompt).1;
+        }
+        let start_detail = format_review_shard_start_detail(
             files_targeted,
             dispatched_slices,
-            crate::analysis::repo_inventory::group(content_tokens),
+            content_tokens,
+            used_heuristic_fallback,
             shards.len(),
-            crate::analysis::repo_inventory::group(pack_budget),
-            parallelism
+            pack_budget,
+            parallelism,
         );
         self.review_shard_progress("review_shards", &start_detail);
+        if used_heuristic_fallback {
+            let mut report = ShardRunReport {
+                files_targeted,
+                slices: dispatched_slices,
+                content_tokens,
+                unreadable,
+                stopped: Some(
+                    "not started: tokenizer fell back to heuristic chars/N estimate (measured prompt-budget fit required)"
+                        .to_string(),
+                ),
+                ..Default::default()
+            };
+            report.render_line();
+            self.review_shard_progress("review_shards_done", &report.line);
+            self.with_review_session(|s| s.set_shard_report(report));
+            return;
+        }
 
         let pre_reserve_secs = self
             .config
@@ -1766,6 +2109,14 @@ impl Agent {
                     synthesis_reserve_secs(max, self.call_forecast().answer_secs()),
                 )
             });
+        let token_cap_active = self
+            .config
+            .agent
+            .max_budget_tokens
+            .filter(|&b| b > 0)
+            .is_some();
+        let incomplete_usage_stop = std::sync::Mutex::new(None::<String>);
+        let incomplete_usage_ref = &incomplete_usage_stop;
         let shard_cancel = self.cancel_token();
         let call = |i: usize, attempt: u8| {
             let client = client.clone();
@@ -1783,9 +2134,6 @@ impl Agent {
                 let spec = crate::api::client::SideCall::new("review_shard")
                     .max_tokens(max_tokens)
                     .time_cap_secs(cap);
-                // The retry (or first attempt when shard_thinking = false) goes
-                // with thinking switched off in the request: a first attempt
-                // that failed usually spent its whole budget reasoning.
                 let spec = if first && shard_thinking {
                     spec.thinking(crate::api::ThinkingMode::Workload(
                         crate::config::TurnWorkload::Synthesis,
@@ -1793,11 +2141,36 @@ impl Agent {
                 } else {
                     spec.thinking_off()
                 };
+                let call_attempts_before = client.usage_attempts().len();
                 let _longest = LongestGuard(longest_ref, tokio::time::Instant::now());
-                let response =
-                    super::side_chat_cancelable(&client, Some(cancel.as_ref()), messages, spec)
+                let (response, meta) =
+                    side_chat_cancelable_with_meta(&client, Some(cancel.as_ref()), messages, spec)
                         .await
                         .map_err(|e| {
+                            let mut stop_now = false;
+                            if token_cap_active {
+                                let attempts = client.usage_attempts();
+                                if let Some(why) = attempts
+                                    .get(call_attempts_before..)
+                                    .into_iter()
+                                    .flatten()
+                                    .find_map(shard_incomplete_attempt_usage_reason)
+                                {
+                                    let mut slot = incomplete_usage_ref
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner());
+                                    if slot.is_none() {
+                                        *slot = Some(why);
+                                    }
+                                    stop_now = true;
+                                } else if incomplete_usage_ref
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .is_some()
+                                {
+                                    stop_now = true;
+                                }
+                            }
                             let kind = if cancel.load(std::sync::atomic::Ordering::Relaxed)
                                 || super::is_cancellation_or_hard_budget_error(&e)
                             {
@@ -1810,8 +2183,40 @@ impl Agent {
                             } else {
                                 ShardFailure::Transport
                             };
-                            ShardError::new(kind, format!("{e:#}"))
+                            let err = ShardError::new(kind, format!("{e:#}"));
+                            if stop_now {
+                                err.without_retry()
+                            } else {
+                                err
+                            }
                         })?;
+                let mut stop_now = false;
+                if token_cap_active {
+                    let attempt_incomplete = client
+                        .usage_attempts()
+                        .get(call_attempts_before..)
+                        .into_iter()
+                        .flatten()
+                        .find_map(shard_incomplete_attempt_usage_reason);
+                    if let Some(why) =
+                        shard_incomplete_provider_usage_reason(&meta, &response.usage)
+                            .or(attempt_incomplete)
+                    {
+                        let mut slot = incomplete_usage_ref
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(why.clone());
+                        }
+                        return Err(ShardError::new(ShardFailure::Cancelled, why).without_retry());
+                    } else if incomplete_usage_ref
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .is_some()
+                    {
+                        stop_now = true;
+                    }
+                }
                 let text = response
                     .choices
                     .first()
@@ -1819,10 +2224,15 @@ impl Agent {
                     .unwrap_or_default();
                 parse_shard_answer(&text).ok_or_else(|| {
                     let head: String = text.chars().take(120).collect();
-                    ShardError::new(
+                    let err = ShardError::new(
                         ShardFailure::Format,
                         format!("answer is not the JSON object asked for: {head:?}"),
-                    )
+                    );
+                    if stop_now {
+                        err.without_retry()
+                    } else {
+                        err
+                    }
                 })
             })
         };
@@ -1845,8 +2255,27 @@ impl Agent {
             let all_unverified = &mut all_unverified;
             let completed = &mut completed;
             let longest = &longest_shard_secs;
-            let gate =
-                || this.review_shard_dispatch(longest.load(std::sync::atomic::Ordering::Relaxed));
+            let gate = || {
+                if token_cap_active {
+                    if let Some(why) = incomplete_usage_ref
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone()
+                    {
+                        return Dispatch::Stop(why);
+                    }
+                    let attempts = this.client.usage_attempts();
+                    if let Some(why) = attempts
+                        .get(attempts_before..)
+                        .into_iter()
+                        .flatten()
+                        .find_map(shard_incomplete_attempt_usage_reason)
+                    {
+                        return Dispatch::Stop(why);
+                    }
+                }
+                this.review_shard_dispatch(longest.load(std::sync::atomic::Ordering::Relaxed))
+            };
             let done = |i: usize, attempt: u8, result: &Result<ShardAnswer, ShardError>| {
                 let refs: Vec<&Slice> = shards[i].iter().map(|&j| &slices[j]).collect();
                 let status = match result {
@@ -1862,8 +2291,17 @@ impl Agent {
                         let delivered: super::review_coverage::DeliveredReads = refs
                             .iter()
                             .filter_map(|s| {
-                                super::review_coverage::delivered_range(&s.args, &s.payload)
-                                    .map(|range| (s.path.clone(), range))
+                                super::review_coverage::inspect_delivered_payload(
+                                    &s.args, &s.payload,
+                                )
+                                .map(|inspected| {
+                                    super::review_coverage::DeliveredRead {
+                                        path: s.path.clone(),
+                                        unredacted_ranges: inspected.unredacted_ranges,
+                                        trust_gate_removed_lines: inspected
+                                            .trust_gate_removed_lines,
+                                    }
+                                })
                             })
                             .collect();
                         this.review_commit_reads(&delivered);
@@ -1894,8 +2332,10 @@ impl Agent {
                             for e in evidence {
                                 session.add_shard_evidence(e);
                             }
-                            for (path, range) in &delivered {
-                                session.record_shard_delivery(path, *range);
+                            for delivery in &delivered {
+                                for range in &delivery.unredacted_ranges {
+                                    session.record_shard_delivery(&delivery.path, *range);
+                                }
                             }
                             for (path, note) in &outcome.notes {
                                 session.add_note(path, note);
@@ -1915,10 +2355,15 @@ impl Agent {
                             unverified
                         )
                     }
-                    Err(e) if e.kind == ShardFailure::Cancelled => {
+                    Err(e) if !RetryableShardError::is_retryable(e) => {
                         let detail: String = e.detail.chars().take(200).collect();
+                        let verb = if e.kind == ShardFailure::Cancelled {
+                            "cancelled"
+                        } else {
+                            "stopped"
+                        };
                         format!(
-                            "shard {}/{} cancelled ({detail}); not retried",
+                            "shard {}/{} {verb} ({detail}); not retried",
                             i + 1,
                             shards.len()
                         )
@@ -1986,7 +2431,33 @@ impl Agent {
         report.not_run = totals.not_run.len();
         report.retried = totals.retried;
         report.peak_in_flight = totals.peak_in_flight;
-        report.stopped = totals.stopped;
+        let latched_usage_stop = incomplete_usage_stop
+            .into_inner()
+            .unwrap_or_else(|p| p.into_inner());
+        report.stopped = totals
+            .stopped
+            .or(latched_usage_stop)
+            .or_else(|| self.client.budget_stop().map(|stop| format!("{stop}")))
+            .or_else(|| {
+                token_cap_active
+                    .then(|| {
+                        self.client
+                            .usage_attempts()
+                            .get(attempts_before..)
+                            .into_iter()
+                            .flatten()
+                            .find_map(shard_incomplete_attempt_usage_reason)
+                    })
+                    .flatten()
+            })
+            .or_else(|| {
+                let max = self.config.agent.max_wall_secs.filter(|&s| s > 0)?;
+                let remaining = max.saturating_sub(self.budget_elapsed_secs());
+                let answer = self.call_forecast().answer_secs();
+                let longest = longest_shard_secs.load(std::sync::atomic::Ordering::Relaxed);
+                wall_dispatch_stop(remaining, max, answer, longest)
+                    .map(|why| format!("{why} (kept for the final answer)"))
+            });
         report.tripped = totals.tripped;
         report.started = totals.started;
         (
@@ -2031,6 +2502,22 @@ impl Agent {
         }
         if let Some(stop) = self.client.budget_stop() {
             return Dispatch::Stop(format!("{stop}"));
+        }
+        if self
+            .config
+            .agent
+            .max_budget_tokens
+            .filter(|&b| b > 0)
+            .is_some()
+        {
+            if let Some(why) = self
+                .client
+                .usage_attempts()
+                .iter()
+                .find_map(shard_incomplete_attempt_usage_reason)
+            {
+                return Dispatch::Stop(why);
+            }
         }
         if let Some(max) = self.config.agent.max_wall_secs.filter(|&s| s > 0) {
             let remaining = max.saturating_sub(self.budget_elapsed_secs());
@@ -2228,6 +2715,102 @@ mod cancel_classification_tests {
         assert!(
             measure_shard_request_tokens(&shrunk_msgs) + shard_output_reserve <= sub_skeleton_ctx,
             "oversized-task shard prompt must shrink task to fit window"
+        );
+    }
+
+    #[test]
+    fn shard_incomplete_provider_usage_rejects_omitted_total_zero_and_fallback() {
+        use crate::api::types::{ChatMetadata, Usage};
+
+        let derived_meta = ChatMetadata {
+            prompt_tokens: Some(120),
+            completion_tokens: Some(40),
+            total_tokens: None,
+            ..Default::default()
+        };
+        let derived_usage = Usage {
+            prompt_tokens: 120,
+            completion_tokens: 40,
+            total_tokens: 160,
+            ..Default::default()
+        };
+        let why = shard_incomplete_provider_usage_reason(&derived_meta, &derived_usage)
+            .expect("omitted provider total must stop capped shards");
+        assert!(why.contains("total_tokens"), "{why}");
+
+        let zero_meta = ChatMetadata {
+            prompt_tokens: Some(0),
+            completion_tokens: Some(0),
+            total_tokens: Some(0),
+            ..Default::default()
+        };
+        assert!(shard_incomplete_provider_usage_reason(&zero_meta, &Usage::default()).is_some());
+        assert!(
+            shard_incomplete_provider_usage_reason(&ChatMetadata::default(), &derived_usage)
+                .is_some()
+        );
+
+        let full_meta = ChatMetadata {
+            prompt_tokens: Some(120),
+            completion_tokens: Some(40),
+            total_tokens: Some(160),
+            ..Default::default()
+        };
+        assert!(shard_incomplete_provider_usage_reason(&full_meta, &derived_usage).is_none());
+
+        // Zero prompt_tokens with positive completion (0/40/40) must be rejected under a token cap.
+        let zero_prompt_meta = ChatMetadata {
+            prompt_tokens: Some(0),
+            completion_tokens: Some(40),
+            total_tokens: Some(40),
+            ..Default::default()
+        };
+        let zero_prompt_usage = Usage {
+            prompt_tokens: 0,
+            completion_tokens: 40,
+            total_tokens: 40,
+            ..Default::default()
+        };
+        assert!(
+            shard_incomplete_provider_usage_reason(&zero_prompt_meta, &zero_prompt_usage).is_some(),
+            "0/40/40 must not satisfy capped shard usage"
+        );
+        let zero_prompt_attempt = crate::api::usage::UsageAttempt {
+            model: "m".to_string(),
+            outcome: crate::api::usage::AttemptOutcome::Completed,
+            http_status: Some(200),
+            usage: Some(zero_prompt_usage.clone()),
+            reported_fields: crate::api::usage::UsageCoverage::all(),
+            estimated_usage: None,
+            raw_usage: Some(zero_prompt_usage),
+            raw_snapshots: Vec::new(),
+            expected_prompt_floor: None,
+            prompt_floor_verified: None,
+        };
+        assert!(
+            shard_incomplete_attempt_usage_reason(&zero_prompt_attempt).is_some(),
+            "attempt 0/40/40 must not satisfy capped shard usage"
+        );
+
+        // prompt_floor_verified: Some(false) must be rejected even when 120/40/160 looks complete.
+        let collapsed_floor_meta = ChatMetadata {
+            prompt_floor_verified: Some(false),
+            ..full_meta
+        };
+        let floor_why =
+            shard_incomplete_provider_usage_reason(&collapsed_floor_meta, &derived_usage)
+                .expect("prompt_floor_verified: Some(false) must stop capped shards");
+        assert!(floor_why.contains("prompt-floor"), "{floor_why}");
+
+        let collapsed_floor_attempt = crate::api::usage::UsageAttempt {
+            usage: Some(derived_usage.clone()),
+            raw_usage: Some(derived_usage),
+            prompt_floor_verified: Some(false),
+            ..zero_prompt_attempt
+        };
+        assert!(
+            shard_incomplete_attempt_usage_reason(&collapsed_floor_attempt)
+                .is_some_and(|w| w.contains("prompt-floor"))
         );
     }
 }

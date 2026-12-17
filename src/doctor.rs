@@ -32,7 +32,8 @@ pub const MSRV: &str = env!("CARGO_PKG_RUST_VERSION");
 // ---------------------------------------------------------------------------
 
 /// Category of a doctor check.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Category {
     Core,
     Platform,
@@ -68,15 +69,26 @@ impl fmt::Display for Category {
 }
 
 /// Result status of a single check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CheckStatus {
     Ok,
     Warning,
     Missing,
 }
 
+impl CheckStatus {
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Ok => "pass",
+            Self::Warning => "warn",
+            Self::Missing => "fail",
+        }
+    }
+}
+
 /// A single diagnostic check result.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct DoctorCheck {
     pub name: String,
     pub category: Category,
@@ -88,7 +100,8 @@ pub struct DoctorCheck {
 }
 
 /// Overall health of the system.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OverallHealth {
     Healthy,
     Degraded,
@@ -118,7 +131,8 @@ pub struct DoctorReport {
 }
 
 /// A language whose optional toolchain doctor can check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProjectLanguage {
     Rust,
     Python,
@@ -228,8 +242,25 @@ fn probe_dir() -> Option<std::path::PathBuf> {
 /// only as trustworthy as `PATH`. Runs from [`probe_dir`], and is killed
 /// when the timeout drops the future instead of outliving the report.
 async fn run_cmd(program: &str, args: &[&str]) -> Option<String> {
+    run_cmd_with_preserve(program, args, &[]).await
+}
+
+async fn run_container_probe_cmd(program: &str, args: &[&str]) -> Option<String> {
+    run_cmd_with_preserve(
+        program,
+        args,
+        crate::safety::process_env::CONTAINER_RUNTIME_ENV,
+    )
+    .await
+}
+
+async fn run_cmd_with_preserve(program: &str, args: &[&str], preserve: &[&str]) -> Option<String> {
     let mut cmd = Command::new(program);
-    crate::safety::process_env::sanitize_command_env(&mut cmd);
+    if preserve.is_empty() {
+        crate::safety::process_env::sanitize_command_env(&mut cmd);
+    } else {
+        crate::safety::process_env::sanitize_command_env_preserve(&mut cmd, preserve);
+    }
     cmd.args(args).current_dir(probe_dir()?);
     let result = tokio::time::timeout(
         CHECK_TIMEOUT,
@@ -330,8 +361,29 @@ pub(crate) fn install_hint_for(_name: &str, programs: &[&str]) -> Option<String>
         "powershell" | "pwsh" => Some(
             "Windows: PowerShell ships with Windows 7+. Install PowerShell 7 with `winget install --id Microsoft.Powershell`.",
         ),
-        "docker" => Some(
-            "Install Docker Desktop (https://docker.com) or `sudo apt install docker.io` on Linux.",
+        "docker" => {
+            if cfg!(target_os = "macos") {
+                Some("macOS: install Docker Desktop (https://docker.com) or `brew install --cask docker`, or use Podman (`brew install podman`).")
+            } else if cfg!(target_os = "linux") {
+                Some("Linux: `sudo apt install docker.io` (Debian/Ubuntu) / `sudo dnf install docker-ce` (Fedora) or install Podman (`sudo apt install podman`).")
+            } else {
+                Some("Windows: install Docker Desktop (https://docker.com) or Podman (`winget install RedHat.Podman`).")
+            }
+        }
+        "podman" => {
+            if cfg!(target_os = "macos") {
+                Some("macOS: `brew install podman && podman machine init && podman machine start`")
+            } else if cfg!(target_os = "linux") {
+                Some("Linux: `sudo apt install podman` (Debian/Ubuntu) / `sudo dnf install podman` (Fedora) / `sudo pacman -S podman` (Arch)")
+            } else {
+                Some("Windows: `winget install RedHat.Podman && podman machine init && podman machine start`")
+            }
+        }
+        "docker-compose" => Some(
+            "Install Docker Compose v2 plugin (`docker compose`) or standalone `docker-compose`.",
+        ),
+        "podman-compose" => Some(
+            "Use Podman 4.7+ built-in `podman compose`, or install `podman-compose` (`pip install podman-compose` / `brew install podman-compose`).",
         ),
         "node" | "nodejs" => Some(
             "Install Node.js LTS: https://nodejs.org or use a version manager (`nvm`, `fnm`).",
@@ -343,6 +395,114 @@ pub(crate) fn install_hint_for(_name: &str, programs: &[&str]) -> Option<String>
     };
 
     s.map(|x| x.to_string())
+}
+
+pub(crate) fn container_daemon_hint(bin: &str) -> String {
+    match bin {
+        "podman" => {
+            if cfg!(target_os = "macos") || cfg!(target_os = "windows") {
+                "Start the Podman machine: `podman machine start` (or `podman machine init && podman machine start`).".to_string()
+            } else {
+                "Ensure rootless/user socket is available (`systemctl --user start podman.socket` or check `podman info`).".to_string()
+            }
+        }
+        _ => {
+            if cfg!(target_os = "macos") || cfg!(target_os = "windows") {
+                "Start Docker Desktop (or switch to Podman with `SELFWARE_CONTAINER_RUNTIME=podman`).".to_string()
+            } else {
+                "Start the Docker daemon: `sudo systemctl start docker` (or add your user to the `docker` group).".to_string()
+            }
+        }
+    }
+}
+
+pub(crate) fn evaluate_container_runtime_probe(
+    name: &str,
+    bin: &str,
+    version_output: Option<String>,
+    info_output: Option<String>,
+) -> DoctorCheck {
+    match version_output {
+        None => DoctorCheck {
+            name: name.to_string(),
+            category: Category::ContainerTools,
+            status: CheckStatus::Warning,
+            version: None,
+            message: "Not found (optional)".to_string(),
+            fix_hint: install_hint_for(name, &[bin]),
+        },
+        Some(ver_out) => {
+            let version = extract_version(&ver_out);
+            let first_line = ver_out.lines().next().unwrap_or(&ver_out);
+            match info_output {
+                Some(_) => DoctorCheck {
+                    name: name.to_string(),
+                    category: Category::ContainerTools,
+                    status: CheckStatus::Ok,
+                    version,
+                    message: format!("Found: {first_line} (daemon responsive)"),
+                    fix_hint: None,
+                },
+                None => DoctorCheck {
+                    name: name.to_string(),
+                    category: Category::ContainerTools,
+                    status: CheckStatus::Warning,
+                    version,
+                    message: format!(
+                        "CLI found ({first_line}), but daemon/machine is not responsive"
+                    ),
+                    fix_hint: Some(container_daemon_hint(bin)),
+                },
+            }
+        }
+    }
+}
+
+async fn check_container_runtime(name: &str, bin: &str) -> DoctorCheck {
+    let version_output = run_container_probe_cmd(bin, &["--version"]).await;
+    let info_output = if version_output.is_some() {
+        run_container_probe_cmd(bin, &["info"]).await
+    } else {
+        None
+    };
+    evaluate_container_runtime_probe(name, bin, version_output, info_output)
+}
+
+async fn check_container_compose(
+    name: &str,
+    primary: (&str, &[&str]),
+    fallback_name: &str,
+    fallback: (&str, &[&str]),
+    hint_key: &str,
+) -> DoctorCheck {
+    if let Some(output) = run_container_probe_cmd(primary.0, primary.1).await {
+        return DoctorCheck {
+            name: name.to_string(),
+            category: Category::ContainerTools,
+            status: CheckStatus::Ok,
+            version: extract_version(&output),
+            message: format!("Found: {}", output.lines().next().unwrap_or(&output)),
+            fix_hint: None,
+        };
+    }
+    if let Some(output) = run_container_probe_cmd(fallback.0, fallback.1).await {
+        return DoctorCheck {
+            name: fallback_name.to_string(),
+            category: Category::ContainerTools,
+            status: CheckStatus::Ok,
+            version: extract_version(&output),
+            message: format!("Found: {}", output.lines().next().unwrap_or(&output)),
+            fix_hint: None,
+        };
+    }
+    DoctorCheck {
+        name: fallback_name.to_string(),
+        category: Category::ContainerTools,
+        status: CheckStatus::Warning,
+        version: None,
+        message: "Not found (optional)".to_string(),
+        fix_hint: install_hint_for(hint_key, &[hint_key]),
+    }
 }
 
 /// Check a tool by running `program --version` (or custom args).
@@ -576,11 +736,51 @@ fn windows_gui_note() -> DoctorCheck {
 /// "rustc MSRV (1.96.0)" — the installed version, which read as the MSRV.
 pub const MSRV_CHECK_NAME: &str = "rustc vs selfware MSRV (minimum supported Rust)";
 
-/// Check that the installed `rustc` meets the project MSRV.
-async fn check_msrv() -> DoctorCheck {
-    let output = run_cmd("rustc", &["--version"]).await;
-    match output {
+/// Evaluate a `rustc` or `cargo` probe result for a workspace.
+///
+/// Rust toolchains are required ONLY when `Cargo.toml` is present in the target
+/// workspace (`is_rust_workspace == true`); non-Rust workspaces report an
+/// optional pass when Rust is not installed.
+pub fn evaluate_rust_core_tool_probe(
+    name: &str,
+    program: &str,
+    version_output: Option<String>,
+    is_rust_workspace: bool,
+) -> DoctorCheck {
+    match version_output {
+        Some(output) => DoctorCheck {
+            name: name.to_string(),
+            category: Category::Core,
+            status: CheckStatus::Ok,
+            version: extract_version(&output),
+            message: format!("Found: {}", output.lines().next().unwrap_or(&output)),
+            fix_hint: None,
+        },
+        None if is_rust_workspace => DoctorCheck {
+            name: name.to_string(),
+            category: Category::Core,
+            status: CheckStatus::Missing,
+            version: None,
+            message: format!(
+                "REQUIRED for Rust workspace (Cargo.toml present) — install `{program}`"
+            ),
+            fix_hint: install_hint_for(name, &[program]),
+        },
         None => DoctorCheck {
+            name: name.to_string(),
+            category: Category::Core,
+            status: CheckStatus::Ok,
+            version: Some("optional — non-Rust workspace".to_string()),
+            message: "Not installed (optional — no Cargo.toml in workspace)".to_string(),
+            fix_hint: None,
+        },
+    }
+}
+
+/// Evaluate the `rustc` MSRV probe for a workspace.
+pub fn evaluate_msrv_probe(version_output: Option<String>, is_rust_workspace: bool) -> DoctorCheck {
+    match version_output {
+        None if is_rust_workspace => DoctorCheck {
             name: MSRV_CHECK_NAME.to_string(),
             category: Category::Core,
             status: CheckStatus::Missing,
@@ -590,6 +790,14 @@ async fn check_msrv() -> DoctorCheck {
                 "Install Rust via rustup: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`"
                     .to_string(),
             ),
+        },
+        None => DoctorCheck {
+            name: MSRV_CHECK_NAME.to_string(),
+            category: Category::Core,
+            status: CheckStatus::Ok,
+            version: Some("optional — non-Rust workspace".to_string()),
+            message: "Skipped (optional — no Cargo.toml in workspace)".to_string(),
+            fix_hint: None,
         },
         Some(out) => match extract_version(&out) {
             Some(v) if version_at_least(&v, MSRV) => DoctorCheck {
@@ -602,7 +810,7 @@ async fn check_msrv() -> DoctorCheck {
                 message: format!("rustc {} satisfies MSRV >= {}", v, MSRV),
                 fix_hint: None,
             },
-            Some(v) => DoctorCheck {
+            Some(v) if is_rust_workspace => DoctorCheck {
                 name: MSRV_CHECK_NAME.to_string(),
                 category: Category::Core,
                 status: CheckStatus::Warning,
@@ -613,16 +821,50 @@ async fn check_msrv() -> DoctorCheck {
                     MSRV
                 )),
             },
+            Some(v) => DoctorCheck {
+                name: MSRV_CHECK_NAME.to_string(),
+                category: Category::Core,
+                status: CheckStatus::Ok,
+                version: Some(format!("{v} (optional — non-Rust workspace)")),
+                message: format!(
+                    "rustc {} detected (MSRV >= {} applies only to Rust workspaces)",
+                    v, MSRV
+                ),
+                fix_hint: None,
+            },
             None => DoctorCheck {
                 name: MSRV_CHECK_NAME.to_string(),
                 category: Category::Core,
-                status: CheckStatus::Warning,
-                version: None,
+                status: if is_rust_workspace {
+                    CheckStatus::Warning
+                } else {
+                    CheckStatus::Ok
+                },
+                version: if is_rust_workspace {
+                    None
+                } else {
+                    Some("optional — non-Rust workspace".to_string())
+                },
                 message: "Could not parse rustc version".to_string(),
                 fix_hint: None,
             },
         },
     }
+}
+
+async fn check_rust_core_tool(
+    name: &'static str,
+    program: &'static str,
+    is_rust_workspace: bool,
+) -> DoctorCheck {
+    let output = run_cmd(program, &["--version"]).await;
+    evaluate_rust_core_tool_probe(name, program, output, is_rust_workspace)
+}
+
+/// Check that the installed `rustc` meets the project MSRV when in a Rust workspace.
+async fn check_msrv(is_rust_workspace: bool) -> DoctorCheck {
+    let output = run_cmd("rustc", &["--version"]).await;
+    evaluate_msrv_probe(output, is_rust_workspace)
 }
 
 // ---------------------------------------------------------------------------
@@ -1071,6 +1313,198 @@ fn ck(
     Box::pin(check_tool(name, category, required, programs, version_args))
 }
 
+/// Pre-validate a candidate config file on disk so `Config::load(None)` never
+/// silently skips an unreadable, directory, symlinked, or oversized file and
+/// falls back to `Config::default()`.
+fn inspect_existing_config_candidate(path: &Path, must_exist: bool) -> Result<(), DoctorCheck> {
+    const MAX_DOCTOR_CONFIG_BYTES: u64 = 1024 * 1024;
+    let display = crate::config::display_config_path(path);
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !must_exist => return Ok(()),
+        Err(e) => {
+            return Err(DoctorCheck {
+                name: "config load".to_string(),
+                category: Category::Configuration,
+                status: CheckStatus::Missing,
+                version: None,
+                message: format!("cannot access config file '{}': {}", display, e),
+                fix_hint: Some(
+                    "Verify the `-c/--config` or `SELFWARE_CONFIG` path exists and is readable."
+                        .to_string(),
+                ),
+            });
+        }
+    };
+
+    if meta.file_type().is_symlink() {
+        return Err(DoctorCheck {
+            name: "config load".to_string(),
+            category: Category::Configuration,
+            status: CheckStatus::Missing,
+            version: None,
+            message: format!(
+                "refusing symlinked config file '{}' (config files must be regular files)",
+                display
+            ),
+            fix_hint: Some(format!(
+                "Replace symlink '{}' with a regular file (`chmod 600`).",
+                display
+            )),
+        });
+    }
+    if !meta.file_type().is_file() {
+        return Err(DoctorCheck {
+            name: "config load".to_string(),
+            category: Category::Configuration,
+            status: CheckStatus::Missing,
+            version: None,
+            message: format!("config path '{}' is not a regular file", display),
+            fix_hint: Some(format!(
+                "Point `-c/--config` at a regular TOML file instead of '{}'.",
+                display
+            )),
+        });
+    }
+    if meta.len() > MAX_DOCTOR_CONFIG_BYTES {
+        return Err(DoctorCheck {
+            name: "config load".to_string(),
+            category: Category::Configuration,
+            status: CheckStatus::Missing,
+            version: None,
+            message: format!(
+                "config file '{}' exceeds 1 MiB limit ({} bytes)",
+                display,
+                meta.len()
+            ),
+            fix_hint: Some("Reduce config file size below 1 MiB.".to_string()),
+        });
+    }
+    if let Err(e) = std::fs::read_to_string(path) {
+        return Err(DoctorCheck {
+            name: "config load".to_string(),
+            category: Category::Configuration,
+            status: CheckStatus::Missing,
+            version: None,
+            message: format!("cannot read config file '{}': {}", display, e),
+            fix_hint: Some(format!(
+                "Ensure '{}' is readable UTF-8 (`chmod 600 {}`).",
+                display, display
+            )),
+        });
+    }
+    Ok(())
+}
+
+/// Load and validate configuration explicitly for `selfware doctor` without
+/// ever silently falling back to `Config::default()` when an explicit or
+/// discovered config file is corrupt, unreadable, invalid, or untrusted.
+pub fn load_and_check_doctor_config(
+    config_path: Option<&str>,
+    cli_explicit: bool,
+    workspace_root: &Path,
+) -> (Option<crate::config::Config>, Vec<DoctorCheck>) {
+    let env_cfg = std::env::var("SELFWARE_CONFIG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(explicit) = config_path {
+        if let Err(fail_check) = inspect_existing_config_candidate(Path::new(explicit), true) {
+            return (None, vec![fail_check]);
+        }
+    } else if let Some(ref env_path) = env_cfg {
+        if let Err(fail_check) = inspect_existing_config_candidate(Path::new(env_path), true) {
+            return (None, vec![fail_check]);
+        }
+    } else {
+        let local_toml = workspace_root.join("selfware.toml");
+        if let Err(fail_check) = inspect_existing_config_candidate(&local_toml, false) {
+            return (None, vec![fail_check]);
+        }
+        if !local_toml.exists() {
+            if let Some(home_toml) =
+                dirs::home_dir().map(|h| h.join(".config/selfware/config.toml"))
+            {
+                if let Err(fail_check) = inspect_existing_config_candidate(&home_toml, false) {
+                    return (None, vec![fail_check]);
+                }
+            }
+        }
+    }
+
+    let line_was_suppressed = crate::config::config_line_suppressed();
+    crate::config::set_config_line_suppressed(true);
+    let loaded = match (config_path, cli_explicit) {
+        (Some(path), true) => crate::config::Config::load_explicit_cli_path(path),
+        _ => crate::config::Config::load(config_path),
+    };
+    crate::config::set_config_line_suppressed(line_was_suppressed);
+
+    match loaded {
+        Ok(cfg) => {
+            let mut checks = config_checks(&cfg);
+            if let Err(val_err) = cfg.validate() {
+                checks.push(DoctorCheck {
+                    name: "config validation".to_string(),
+                    category: Category::Configuration,
+                    status: CheckStatus::Missing,
+                    version: None,
+                    message: crate::observability::telemetry::redact_secrets(&format!(
+                        "{val_err:#}"
+                    )),
+                    fix_hint: Some(
+                        "Fix invalid settings in selfware.toml or verify with `selfware --validate-config`."
+                            .to_string(),
+                    ),
+                });
+                return (None, checks);
+            }
+            if !cli_explicit && env_cfg.is_none() {
+                if let Some(loaded_path) = cfg.loaded_config_path() {
+                    let home_cfg = dirs::home_dir().map(|h| h.join(".config/selfware/config.toml"));
+                    let is_home_cfg = home_cfg.as_deref() == Some(loaded_path);
+                    if !is_home_cfg && !crate::config::trust::is_config_trusted(loaded_path) {
+                        let shown = crate::config::display_config_path(loaded_path);
+                        checks.push(DoctorCheck {
+                            name: "config trust".to_string(),
+                            category: Category::Configuration,
+                            status: CheckStatus::Warning,
+                            version: None,
+                            message: format!(
+                                "{shown} is untrusted (privileged hooks/MCP/permissions are restricted)"
+                            ),
+                            fix_hint: Some(format!(
+                                "Review {shown} and run `selfware trust` to enable privileged project settings."
+                            )),
+                        });
+                    }
+                }
+            }
+            (Some(cfg), checks)
+        }
+        Err(e) => {
+            let detail = crate::observability::telemetry::redact_secrets(&format!("{e:#}"));
+            let hint = if detail.contains("selfware trust") || detail.contains("not trusted") {
+                "Review the repository's `selfware.toml` and run `selfware trust`, or pass `-c <path>` explicitly."
+            } else {
+                "Fix the error in your config file, or run `selfware init` to generate a fresh `selfware.toml`."
+            };
+            (
+                None,
+                vec![DoctorCheck {
+                    name: "config load".to_string(),
+                    category: Category::Configuration,
+                    status: CheckStatus::Missing,
+                    version: None,
+                    message: format!("could not load config: {detail}"),
+                    fix_hint: Some(hint.to_string()),
+                }],
+            )
+        }
+    }
+}
+
 /// Run the diagnostic checks for the current workspace: optional
 /// toolchains only for the languages detected in it (see
 /// [`run_doctor_scoped`]).
@@ -1082,15 +1516,28 @@ pub async fn run_doctor(config_path: Option<&str>) -> DoctorReport {
 /// optional checks for languages not detected in the current directory are
 /// left out and counted in `skipped_other_languages`.
 pub async fn run_doctor_scoped(config_path: Option<&str>, all: bool) -> DoctorReport {
-    // We group checks by category and run each category in parallel.
-    // Within each category, checks also run in parallel via join_all.
-    // All futures are boxed via `ck()` so they share a single type.
+    run_doctor_scoped_with_provenance(config_path, false, all)
+        .await
+        .0
+}
+
+/// Run all diagnostic checks with explicit CLI `--config` provenance and
+/// return both the [`DoctorReport`] and the validated [`crate::config::Config`]
+/// (when config loading and validation succeeded).
+pub async fn run_doctor_scoped_with_provenance(
+    config_path: Option<&str>,
+    cli_explicit: bool,
+    all: bool,
+) -> (DoctorReport, Option<crate::config::Config>) {
+    let workspace_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let detected_languages = detect_project_languages(&workspace_root);
+    let is_rust_workspace = detected_languages.contains(&ProjectLanguage::Rust);
 
     let core: Vec<CheckFut> = vec![
-        ck("rustc", Category::Core, true, &["rustc"], &["--version"]),
-        ck("cargo", Category::Core, true, &["cargo"], &["--version"]),
+        Box::pin(check_rust_core_tool("rustc", "rustc", is_rust_workspace)),
+        Box::pin(check_rust_core_tool("cargo", "cargo", is_rust_workspace)),
         ck("git", Category::Core, true, &["git"], &["--version"]),
-        Box::pin(check_msrv()),
+        Box::pin(check_msrv(is_rust_workspace)),
         #[cfg(feature = "log-analysis")]
         Box::pin(async move { check_log_health() }),
     ];
@@ -1240,20 +1687,22 @@ pub async fn run_doctor_scoped(config_path: Option<&str>, all: bool) -> DoctorRe
     ];
 
     let container: Vec<CheckFut> = vec![
-        ck(
-            "docker",
-            Category::ContainerTools,
-            false,
-            &["docker"],
-            &["--version"],
-        ),
-        ck(
+        Box::pin(check_container_runtime("docker", "docker")),
+        Box::pin(check_container_runtime("podman", "podman")),
+        Box::pin(check_container_compose(
+            "docker compose (v2)",
+            ("docker", &["compose", "version"]),
             "docker-compose",
-            Category::ContainerTools,
-            false,
-            &["docker-compose"],
-            &["--version"],
-        ),
+            ("docker-compose", &["--version"]),
+            "docker-compose",
+        )),
+        Box::pin(check_container_compose(
+            "podman compose",
+            ("podman", &["compose", "version"]),
+            "podman-compose",
+            ("podman-compose", &["--version"]),
+            "podman-compose",
+        )),
     ];
 
     let security: Vec<CheckFut> = vec![
@@ -1336,31 +1785,104 @@ pub async fn run_doctor_scoped(config_path: Option<&str>, all: bool) -> DoctorRe
         check_accessibility(),
     );
 
-    // Also check `docker compose` (v2 plugin) if docker-compose was missing
     let mut container_checks: Vec<DoctorCheck> = container_results;
     {
-        let dc_missing = container_checks
+        let docker_ok = container_checks
             .iter()
-            .find(|c| c.name == "docker-compose")
-            .map(|c| c.status != CheckStatus::Ok)
-            .unwrap_or(true);
-        if dc_missing {
-            // Try `docker compose version` (v2 plugin)
-            if let Some(output) = run_cmd("docker", &["compose", "version"]).await {
-                let version = extract_version(&output);
-                if let Some(existing) = container_checks
-                    .iter_mut()
-                    .find(|c| c.name == "docker-compose")
-                {
-                    existing.status = CheckStatus::Ok;
-                    existing.version = version;
-                    existing.message =
-                        format!("Found: {}", output.lines().next().unwrap_or(&output));
-                    existing.name = "docker compose (v2)".to_string();
-                    existing.fix_hint = None;
+            .any(|c| c.name == "docker" && c.status == CheckStatus::Ok);
+        let podman_ok = container_checks
+            .iter()
+            .any(|c| c.name == "podman" && c.status == CheckStatus::Ok);
+        let env_raw = std::env::var(crate::tools::container::CONTAINER_RUNTIME_OVERRIDE_ENV)
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let active_check = match crate::tools::container::resolve_runtime_preference(
+            None,
+            env_raw.as_deref(),
+        ) {
+            Err(e) => DoctorCheck {
+                name: "container runtime (active)".to_string(),
+                category: Category::ContainerTools,
+                status: CheckStatus::Warning,
+                version: None,
+                message: format!("Invalid runtime configuration: {e}"),
+                fix_hint: Some(
+                    "Set SELFWARE_CONTAINER_RUNTIME to 'auto', 'docker', or 'podman', or unset it."
+                        .to_string(),
+                ),
+            },
+            Ok(crate::tools::container::RuntimePreference::Docker) => DoctorCheck {
+                name: "container runtime (active)".to_string(),
+                category: Category::ContainerTools,
+                status: if docker_ok {
+                    CheckStatus::Ok
+                } else {
+                    CheckStatus::Warning
+                },
+                version: None,
+                message: if docker_ok {
+                    "Active: docker (pinned via SELFWARE_CONTAINER_RUNTIME=docker)".to_string()
+                } else {
+                    "Pinned runtime 'docker' is not responsive".to_string()
+                },
+                fix_hint: if docker_ok {
+                    None
+                } else {
+                    Some(container_daemon_hint("docker"))
+                },
+            },
+            Ok(crate::tools::container::RuntimePreference::Podman) => DoctorCheck {
+                name: "container runtime (active)".to_string(),
+                category: Category::ContainerTools,
+                status: if podman_ok {
+                    CheckStatus::Ok
+                } else {
+                    CheckStatus::Warning
+                },
+                version: None,
+                message: if podman_ok {
+                    "Active: podman (pinned via SELFWARE_CONTAINER_RUNTIME=podman)".to_string()
+                } else {
+                    "Pinned runtime 'podman' is not responsive".to_string()
+                },
+                fix_hint: if podman_ok {
+                    None
+                } else {
+                    Some(container_daemon_hint("podman"))
+                },
+            },
+            Ok(crate::tools::container::RuntimePreference::Auto) => {
+                if docker_ok {
+                    DoctorCheck {
+                        name: "container runtime (active)".to_string(),
+                        category: Category::ContainerTools,
+                        status: CheckStatus::Ok,
+                        version: None,
+                        message: "Active: docker (auto)".to_string(),
+                        fix_hint: None,
+                    }
+                } else if podman_ok {
+                    DoctorCheck {
+                        name: "container runtime (active)".to_string(),
+                        category: Category::ContainerTools,
+                        status: CheckStatus::Ok,
+                        version: None,
+                        message: "Active: podman (auto fallback)".to_string(),
+                        fix_hint: None,
+                    }
+                } else {
+                    DoctorCheck {
+                        name: "container runtime (active)".to_string(),
+                        category: Category::ContainerTools,
+                        status: CheckStatus::Warning,
+                        version: None,
+                        message: "No responsive container runtime (docker/podman)".to_string(),
+                        fix_hint: install_hint_for("docker", &["docker"]),
+                    }
                 }
             }
-        }
+        };
+        container_checks.push(active_check);
     }
 
     // Assemble all checks in category order.
@@ -1371,27 +1893,9 @@ pub async fn run_doctor_scoped(config_path: Option<&str>, all: bool) -> DoctorRe
     {
         checks.push(windows_gui_note());
     }
-    // Best-effort: load and validate the user's config. The "config file"
-    // row below reports the path, so the loader's own `config:` line is
-    // held back (it also leaked into the REPL on `/doctor`).
-    let line_was_suppressed = crate::config::config_line_suppressed();
-    crate::config::set_config_line_suppressed(true);
-    let loaded = crate::config::Config::load(config_path);
-    crate::config::set_config_line_suppressed(line_was_suppressed);
-    match loaded {
-        Ok(cfg) => checks.extend(config_checks(&cfg)),
-        Err(e) => checks.push(DoctorCheck {
-            name: "config load".to_string(),
-            category: Category::Configuration,
-            status: CheckStatus::Missing,
-            version: None,
-            message: format!("could not load selfware.toml: {}", e),
-            fix_hint: Some(
-                "Run `selfware init`, or copy `selfware.example.toml` → `selfware.toml`."
-                    .to_string(),
-            ),
-        }),
-    }
+    let (loaded_config, cfg_checks) =
+        load_and_check_doctor_config(config_path, cli_explicit, &workspace_root);
+    checks.extend(cfg_checks);
     checks.extend(lang_results);
     checks.extend(rust_results);
     checks.extend(py_results);
@@ -1404,10 +1908,8 @@ pub async fn run_doctor_scoped(config_path: Option<&str>, all: bool) -> DoctorRe
     checks.extend(browser_results);
     checks.extend(security_results);
 
-    let languages = std::env::current_dir()
-        .map(|d| detect_project_languages(&d))
-        .unwrap_or_default();
-    let (checks, skipped_other_languages) = scope_checks_to_languages(checks, &languages, all);
+    let (checks, skipped_other_languages) =
+        scope_checks_to_languages(checks, &detected_languages, all);
 
     // Determine overall health.
     let has_missing = checks.iter().any(|c| c.status == CheckStatus::Missing);
@@ -1420,12 +1922,15 @@ pub async fn run_doctor_scoped(config_path: Option<&str>, all: bool) -> DoctorRe
         OverallHealth::Healthy
     };
 
-    DoctorReport {
-        checks,
-        health,
-        languages,
-        skipped_other_languages,
-    }
+    (
+        DoctorReport {
+            checks,
+            health,
+            languages: detected_languages,
+            skipped_other_languages,
+        },
+        loaded_config,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1440,6 +1945,61 @@ impl DoctorReport {
         } else {
             0
         }
+    }
+
+    /// Serialize the diagnostic report (and optional live LLM endpoint probe)
+    /// as a structured JSON value for `selfware doctor --output-format json` / `--json`.
+    pub fn to_json_value(&self, llm_endpoint: Option<serde_json::Value>) -> serde_json::Value {
+        let total = self.checks.len();
+        let passed = self
+            .checks
+            .iter()
+            .filter(|c| c.status == CheckStatus::Ok)
+            .count();
+        let warnings = self
+            .checks
+            .iter()
+            .filter(|c| c.status == CheckStatus::Warning)
+            .count();
+        let failed = self
+            .checks
+            .iter()
+            .filter(|c| c.status == CheckStatus::Missing)
+            .count();
+        let llm_healthy = llm_endpoint
+            .as_ref()
+            .and_then(|v| v.get("healthy"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        let ok = self.exit_code() == 0 && llm_healthy;
+
+        serde_json::json!({
+            "ok": ok,
+            "health": self.health,
+            "exit_code": if ok { 0 } else { 1 },
+            "is_rust_workspace": self.languages.contains(&ProjectLanguage::Rust),
+            "workspace_languages": self.languages,
+            "skipped_other_languages": self.skipped_other_languages,
+            "summary": {
+                "total": total,
+                "passed": passed,
+                "warnings": warnings,
+                "failed": failed,
+            },
+            "checks": self.checks.iter().map(|c| {
+                serde_json::json!({
+                    "name": c.name,
+                    "category": c.category,
+                    "category_label": c.category.to_string(),
+                    "status": c.status.badge(),
+                    "passed": c.status == CheckStatus::Ok,
+                    "version": c.version,
+                    "message": c.message,
+                    "fix_hint": c.fix_hint,
+                })
+            }).collect::<Vec<_>>(),
+            "llm_endpoint": llm_endpoint,
+        })
     }
 
     /// Print a nicely formatted, colored report to stdout, using the unified
@@ -1595,3 +2155,90 @@ impl DoctorReport {
 #[cfg(test)]
 #[path = "../tests/unit/doctor/doctor_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod delivery_contract_tests {
+    use super::*;
+
+    #[test]
+    fn non_rust_workspace_treats_missing_rustc_and_cargo_as_optional_pass() {
+        let rustc_non_rust = evaluate_rust_core_tool_probe("rustc", "rustc", None, false);
+        assert_eq!(rustc_non_rust.status, CheckStatus::Ok);
+        assert_eq!(
+            rustc_non_rust.version.as_deref(),
+            Some("optional — non-Rust workspace")
+        );
+
+        let cargo_non_rust = evaluate_rust_core_tool_probe("cargo", "cargo", None, false);
+        assert_eq!(cargo_non_rust.status, CheckStatus::Ok);
+
+        let msrv_non_rust = evaluate_msrv_probe(None, false);
+        assert_eq!(msrv_non_rust.status, CheckStatus::Ok);
+
+        // Conversely, a Rust workspace (Cargo.toml present) requires rustc, cargo, and MSRV.
+        let rustc_rust = evaluate_rust_core_tool_probe("rustc", "rustc", None, true);
+        assert_eq!(rustc_rust.status, CheckStatus::Missing);
+
+        let cargo_rust = evaluate_rust_core_tool_probe("cargo", "cargo", None, true);
+        assert_eq!(cargo_rust.status, CheckStatus::Missing);
+
+        let msrv_rust = evaluate_msrv_probe(None, true);
+        assert_eq!(msrv_rust.status, CheckStatus::Missing);
+    }
+
+    #[test]
+    fn load_and_check_doctor_config_fails_closed_on_corrupt_symlink_or_missing_config() {
+        let _env = crate::test_support::EnvGuard::capture(&["SELFWARE_CONFIG"]);
+        std::env::remove_var("SELFWARE_CONFIG");
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Corrupt TOML via explicit `-c` -> must report `config load` FAIL, never default Config.
+        let broken_toml = dir.path().join("broken.toml");
+        std::fs::write(&broken_toml, "endpoint = [not valid toml\n").unwrap();
+        let (cfg, checks) =
+            load_and_check_doctor_config(Some(broken_toml.to_str().unwrap()), true, dir.path());
+        assert!(cfg.is_none());
+        assert!(checks
+            .iter()
+            .any(|c| c.name == "config load" && c.status == CheckStatus::Missing));
+
+        // 2. Directory named `selfware.toml` in workspace (where Config::load(None) previously
+        //    logged a warning and silently fell back to Config::default()) -> must report FAIL!
+        let ws_dir_cfg = tempfile::tempdir().unwrap();
+        std::fs::create_dir(ws_dir_cfg.path().join("selfware.toml")).unwrap();
+        let (cfg_dir, checks_dir) = load_and_check_doctor_config(None, false, ws_dir_cfg.path());
+        assert!(cfg_dir.is_none());
+        assert!(checks_dir
+            .iter()
+            .any(|c| c.name == "config load" && c.status == CheckStatus::Missing));
+
+        // 3. Symlinked `selfware.toml` in workspace -> must report FAIL, never default Config!
+        #[cfg(unix)]
+        {
+            let ws_sym = tempfile::tempdir().unwrap();
+            let target = dir.path().join("real.toml");
+            std::fs::write(&target, "endpoint = \"http://127.0.0.1:8000/v1\"\n").unwrap();
+            std::os::unix::fs::symlink(&target, ws_sym.path().join("selfware.toml")).unwrap();
+            let (cfg_sym, checks_sym) = load_and_check_doctor_config(None, false, ws_sym.path());
+            assert!(cfg_sym.is_none());
+            assert!(checks_sym
+                .iter()
+                .any(|c| c.name == "config load" && c.status == CheckStatus::Missing));
+        }
+
+        // 4. Report JSON serialization includes explicit fail status and exit_code = 1.
+        let report = DoctorReport {
+            checks,
+            health: OverallHealth::Broken,
+            languages: vec![ProjectLanguage::Python],
+            skipped_other_languages: 4,
+        };
+        let json = report.to_json_value(None);
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["health"], "broken");
+        assert_eq!(json["exit_code"], 1);
+        assert_eq!(json["is_rust_workspace"], false);
+        assert_eq!(json["summary"]["failed"], 1);
+    }
+}

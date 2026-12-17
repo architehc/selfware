@@ -621,13 +621,22 @@ pub(crate) fn build_stub(
             .and_then(|c| c.as_str())
         {
             let path = arg_path(&args_v).unwrap_or_else(|| "?".to_string());
-            let range = shown_range(&args_v, parsed.as_ref());
+            let delivered = parsed
+                .as_ref()
+                .and_then(|v| delivered_file_read_span(&args_v, v));
+            let range = match delivered {
+                Some(d) => d.ledger_range,
+                None => shown_range(&args_v, parsed.as_ref()),
+            };
             let total_lines = parsed
                 .as_ref()
                 .and_then(|v| v.get("total_lines"))
                 .and_then(|t| t.as_u64());
             let first_line = range.map_or(1, |r| r.0.max(1));
-            let lines_in_result = result_lines(parsed.as_ref(), content).len();
+            let lines_in_result = match delivered {
+                Some(d) => d.shipped_lines,
+                None => result_lines(parsed.as_ref(), content).len(),
+            };
             // A chunk's (or a truncated head's) own index covers lines its
             // content does not show: keep it.
             let symbols = merged_symbols(parsed.as_ref(), content, first_line);
@@ -667,6 +676,31 @@ pub(crate) fn build_stub(
                 "content_in_context": false,
                 "note": note,
             });
+            let is_chunked = parsed
+                .as_ref()
+                .and_then(|v| v.get(CHUNKED_WHOLE_READ_KEY))
+                .and_then(Value::as_bool)
+                == Some(true);
+            let is_truncated_payload = parsed.as_ref().is_some_and(|v| {
+                v.get("truncated").and_then(Value::as_bool) == Some(true)
+                    || v.get("has_more").and_then(Value::as_bool) == Some(true)
+                    || v.get(COMPACTED_RESULT_KEY).and_then(Value::as_str) == Some("truncated")
+                    || v.get("partial_read").and_then(Value::as_bool) == Some(true)
+            });
+            let partial_by_count = total_lines.is_some_and(|tot| (lines_in_result as u64) < tot);
+            let is_verified_whole = delivered.is_some_and(|d| d.whole_file);
+            let is_partial = is_chunked
+                || is_truncated_payload
+                || (arg_range(&args_v).is_none()
+                    && (!is_verified_whole || range.is_some() || partial_by_count));
+            if is_chunked {
+                stub[CHUNKED_WHOLE_READ_KEY] = json!(true);
+                stub["partial_read"] = json!(true);
+            } else if is_partial {
+                stub["partial_read"] = json!(true);
+            } else if is_verified_whole && range.is_none() {
+                stub["whole_read"] = json!(true);
+            }
             if let Some(f) = finding.filter(|f| !f.trim().is_empty()) {
                 stub["findings"] = Value::String(f.to_string());
             }
@@ -674,10 +708,9 @@ pub(crate) fn build_stub(
         }
         // An outline re-read note (tool dispatch) is already an outline:
         // compacted, it stays one (refitted), never a head of its JSON.
-        if let Some(v) = parsed
-            .as_ref()
-            .filter(|v| v.get(OUTLINE_REREAD_KEY).is_some())
-        {
+        if let Some(v) = parsed.as_ref().filter(|v| {
+            v.get(OUTLINE_REREAD_KEY).is_some() || v.get("unchanged_since_step").is_some()
+        }) {
             let symbols: Vec<(usize, String)> = v
                 .get("symbols")
                 .and_then(Value::as_array)
@@ -1134,6 +1167,127 @@ fn truncate_result_with(
             return build_stub(name, args, payload, max_tokens, None);
         }
     }
+    if let Some(v) = parsed.as_ref().filter(|v| {
+        (v.get(OUTLINE_REREAD_KEY).is_some() || v.get("unchanged_since_step").is_some())
+            && v.get("content").is_none()
+            && v.get("symbols").and_then(Value::as_array).is_some()
+    }) {
+        let orig_symbols = v
+            .get("symbols")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let base_omitted = v
+            .get("symbols_omitted")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let total_symbols = orig_symbols.len().saturating_add(base_omitted);
+        let path = v
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| arg_path(&args_v))
+            .unwrap_or_else(|| "?".to_string());
+        let prior_range = v
+            .get("prior_shown_line_range")
+            .or_else(|| v.get("shown_line_range"))
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                Some((
+                    arr.first()?.as_u64()? as usize,
+                    arr.get(1)?.as_u64()? as usize,
+                ))
+            });
+        let prior_clause = match prior_range {
+            Some((a, b)) => format!("unchanged on disk (prior chunk showed lines {a}-{b}); "),
+            None => "unchanged; ".to_string(),
+        };
+        let build_outline_cut = |keep: usize, phrase: &str| -> String {
+            let kept = keep.min(orig_symbols.len());
+            let omitted = base_omitted.saturating_add(orig_symbols.len() - kept);
+            let note = if omitted > 0 {
+                format!(
+                    "NO file content ({phrase}): `{path}` {prior_clause}`symbols` keeps {kept} of \
+                     {total_symbols} item(s) ({omitted} symbol(s) omitted). Use file_read \
+                     line_range [start, end]."
+                )
+            } else {
+                format!(
+                    "NO file content ({phrase}): `{path}` {prior_clause}`symbols` lists {kept} \
+                     item(s) with line numbers. Use file_read line_range [start, end]."
+                )
+            };
+            let mut out = json!({
+                COMPACTED_RESULT_KEY: "truncated",
+                "path": path,
+                "content_returned": false,
+                "content_in_context": false,
+                "note": note,
+                "symbols": orig_symbols[..kept],
+            });
+            if let Some(turn) = v.get(OUTLINE_REREAD_KEY) {
+                out[OUTLINE_REREAD_KEY] = turn.clone();
+            }
+            if let Some(step) = v.get("unchanged_since_step") {
+                out["unchanged_since_step"] = step.clone();
+            }
+            if let Some(total_lines) = v.get("total_lines") {
+                out["total_lines"] = total_lines.clone();
+            }
+            if let Some((a, b)) = prior_range {
+                out["prior_shown_line_range"] = json!([a, b]);
+            }
+            if let Some(form) = v.get("symbols_form").filter(|_| kept > 0) {
+                out["symbols_form"] = form.clone();
+            }
+            if omitted > 0 {
+                out["symbols_omitted"] = json!(omitted);
+            }
+            out.to_string()
+        };
+
+        if base_omitted == 0 && !orig_symbols.is_empty() {
+            let all_kept = build_outline_cut(orig_symbols.len(), CUT_TO_FIT_PHRASE);
+            if measure_candidate(&all_kept) <= max_tokens {
+                return all_kept;
+            }
+        }
+        let zero = build_outline_cut(0, CUT_TO_FIT_PHRASE);
+        if estimate_content_tokens(&zero) > max_tokens {
+            let rendered = build_outline_cut(0, PARTIAL_TRIM_PHRASE);
+            let _ = estimate_content_tokens(&rendered);
+            return rendered;
+        }
+        let upper = if base_omitted == 0 {
+            orig_symbols.len().saturating_sub(1)
+        } else {
+            orig_symbols.len()
+        };
+        let mut keep = {
+            #[cfg(test)]
+            if bisect {
+                bisect_fitting(upper, &mut |k| {
+                    measure_candidate(&build_outline_cut(k, CUT_TO_FIT_PHRASE)) <= max_tokens
+                })
+            } else {
+                largest_fitting(upper, upper / 2, &mut |k| {
+                    measure_candidate(&build_outline_cut(k, CUT_TO_FIT_PHRASE)) <= max_tokens
+                })
+            }
+            #[cfg(not(test))]
+            {
+                largest_fitting(upper, upper / 2, &mut |k| {
+                    measure_candidate(&build_outline_cut(k, CUT_TO_FIT_PHRASE)) <= max_tokens
+                })
+            }
+        };
+        let mut rendered = build_outline_cut(keep, CUT_TO_FIT_PHRASE);
+        while keep > 0 && estimate_content_tokens(&rendered) > max_tokens {
+            keep -= 1;
+            rendered = build_outline_cut(keep, CUT_TO_FIT_PHRASE);
+        }
+        return rendered;
+    }
     let args_short: String = args.chars().take(200).collect();
     let cut_note = format!(
         "This result was {CUT_TO_FIT_PHRASE}: only `head` is in your \
@@ -1252,6 +1406,14 @@ pub(crate) fn chunk_whole_read(payload: &str, room: usize) -> Option<String> {
     let all_symbols = symbol_digest(&raw, 1);
     let build = |keep: usize, outline: &Outline| -> Value {
         let content = crate::tools::line_numbers::number_lines(&lines[..keep].concat(), 1);
+        let symbols_clause = if outline.omitted > 0 {
+            format!(
+                "`symbols` lists a partial index ({} definitions omitted due to budget).",
+                outline.omitted
+            )
+        } else {
+            "`symbols` indexes the rest of the file with line numbers.".to_string()
+        };
         let mut v = json!({
             "content": content,
             crate::tools::line_numbers::LINE_NUMBERS_KEY: true,
@@ -1263,9 +1425,8 @@ pub(crate) fn chunk_whole_read(payload: &str, room: usize) -> Option<String> {
             "has_more": true,
             "note": format!(
                 "Whole file too large for the room left in your context: lines 1-{keep} of \
-                 {total_lines} shown (numbered). `symbols` indexes the rest of the file with \
-                 line numbers. Continue with file_read line_range [{}, ...] for the part you \
-                 need; do not re-read the whole file.",
+                 {total_lines} shown (numbered). {symbols_clause} Continue with file_read \
+                 line_range [{}, ...] for the part you need; do not re-read the whole file.",
                 keep + 1
             ),
         });
@@ -1294,6 +1455,52 @@ pub(crate) fn chunk_whole_read(payload: &str, room: usize) -> Option<String> {
         &mut |mid| measure_candidate(&build(mid, &reserve).to_string()),
     );
     if lo == 0 {
+        let build_compact = |keep: usize| -> String {
+            let content = crate::tools::line_numbers::number_lines(&lines[..keep].concat(), 1);
+            let rest_omitted = all_symbols.iter().filter(|(n, _)| *n > keep).count();
+            let mut v = json!({
+                "content": content,
+                crate::tools::line_numbers::LINE_NUMBERS_KEY: true,
+                CHUNKED_WHOLE_READ_KEY: true,
+                "total_lines": total_lines,
+                "shown_line_range": [1, keep],
+                "lines_returned": keep,
+                "truncated": true,
+                "has_more": true,
+                "symbols": [],
+                "note": if rest_omitted > 0 {
+                    format!(
+                        "Lines 1-{keep} of {total_lines} shown ({rest_omitted} definitions omitted due to budget); use file_read line_range [{}, ...].",
+                        keep + 1
+                    )
+                } else {
+                    format!(
+                        "Lines 1-{keep} of {total_lines} shown; use file_read line_range [{}, ...].",
+                        keep + 1
+                    )
+                },
+            });
+            if rest_omitted > 0 {
+                v["symbols_omitted"] = json!(rest_omitted);
+            }
+            v.to_string()
+        };
+        let compact_lo = largest_fitting_prefix(
+            &raw_lines,
+            lines.len() - 1,
+            room,
+            estimate_content_tokens(&raw).max(1) as f64 / raw.len().max(1) as f64,
+            &mut |mid| measure_candidate(&build_compact(mid)),
+        );
+        let mut keep = compact_lo;
+        while keep > 0 {
+            let out = build_compact(keep);
+            let tokens = estimate_content_tokens(&out);
+            if tokens <= room {
+                return (tokens < estimate_content_tokens(payload)).then_some(out);
+            }
+            keep -= 1;
+        }
         return None;
     }
     // ... then the index names only what the chunk does not show (the
@@ -1315,14 +1522,13 @@ pub(crate) fn chunk_whole_read(payload: &str, room: usize) -> Option<String> {
     None
 }
 
-/// The lines a `file_read` result shows: the call's `line_range`, else a
-/// chunked whole read's `shown_line_range`, else `None` (the whole file).
+/// The lines a `file_read` result shows: an explicit `shown_line_range`
+/// (chunked whole reads and truncated heads), else the call's `line_range`,
+/// else `None` (the whole file).
 fn shown_range(args: &Value, payload: Option<&Value>) -> Option<(usize, usize)> {
-    arg_range(args).or_else(|| {
-        let v = payload?;
-        v.get(CHUNKED_WHOLE_READ_KEY)?;
-        shown_line_range(v)
-    })
+    payload
+        .and_then(shown_line_range)
+        .or_else(|| arg_range(args))
 }
 
 /// A payload's own `shown_line_range` (chunked whole reads and truncated
@@ -1349,33 +1555,160 @@ fn shown_line_range(v: &Value) -> Option<(usize, usize)> {
 /// call's arguments alone, so a failed re-read, a stub, a note or a
 /// truncated head of the same path "superseded" (stubbed) the only intact
 /// copy of the file.
+/// Shipped-line clamped span of a `file_read` payload, shared between
+/// [`ContextPresence`] (`delivered_lines`) and [`super::context::WorkLedger`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeliveredFileReadSpan {
+    /// Range recorded in [`ContextPresence`] (`None` = whole file).
+    pub presence_range: Option<(usize, usize)>,
+    /// Range recorded in [`super::context::WorkLedger`] (`None` = verified whole file).
+    pub ledger_range: Option<(usize, usize)>,
+    /// Actual line count shipped in `content`.
+    pub shipped_lines: usize,
+    /// `true` strictly when `total_lines > 0`, the clamped span covers
+    /// `1..=total_lines`, and the delivery was not a partial chunk or truncated head.
+    pub whole_file: bool,
+    /// Whether non-partial ranged reads may promote a ledger entry to
+    /// `whole_file` once merged ranges cover `1..=total_lines`.
+    pub allow_whole_promotion: bool,
+}
+
+pub(crate) fn delivered_file_read_span(args_v: &Value, v: &Value) -> Option<DeliveredFileReadSpan> {
+    if v.get("error").is_some()
+        || v.get(super::context::UNCHANGED_REREAD_NOTE_KEY).is_some()
+        || v.get(OUTLINE_REREAD_KEY).is_some()
+    {
+        return None;
+    }
+    let content = v.get("content")?.as_str()?;
+    let req_range = arg_range(args_v);
+    let shown = shown_line_range(v);
+    let is_numbered = v
+        .get(crate::tools::line_numbers::LINE_NUMBERS_KEY)
+        .and_then(Value::as_bool)
+        == Some(true)
+        || v.get("_line_numbers").and_then(Value::as_bool) == Some(true)
+        || crate::tools::line_numbers::is_numbered_text(content);
+    let is_ranged_unnumbered = req_range.is_some() && !is_numbered && shown.is_none();
+    let shipped_lines = super::review_coverage::shipped_line_count(content, is_ranged_unnumbered);
+    if shipped_lines == 0 {
+        return None;
+    }
+    let total_lines = v
+        .get("total_lines")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let lines_returned = v
+        .get("lines_returned")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    if lines_returned == Some(0) {
+        return None;
+    }
+    let clamp_span =
+        |(start, end): (usize, usize), clamp_to_total: bool| -> Option<(usize, usize)> {
+            let s = start.max(1);
+            let mut max_end = s.saturating_add(shipped_lines - 1);
+            if let Some(ret) = lines_returned {
+                max_end = max_end.min(s.saturating_add(ret - 1));
+            }
+            let mut e = end.min(max_end);
+            if clamp_to_total {
+                if let Some(tot) = total_lines {
+                    if tot == 0 {
+                        return None;
+                    }
+                    e = e.min(tot);
+                }
+            }
+            (s <= e).then_some((s, e))
+        };
+    let cut = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
+    match v.get(COMPACTED_RESULT_KEY).and_then(Value::as_str) {
+        Some("truncated") => {
+            let r = shown.and_then(|s| clamp_span(s, true))?;
+            return Some(DeliveredFileReadSpan {
+                presence_range: Some(r),
+                ledger_range: Some(r),
+                shipped_lines,
+                whole_file: false,
+                allow_whole_promotion: false,
+            });
+        }
+        Some(_) => return None,
+        None => {}
+    }
+    if let Some(range) = shown {
+        let r = clamp_span(range, true)?;
+        let is_partial = cut(CHUNKED_WHOLE_READ_KEY)
+            || cut("truncated")
+            || cut("has_more")
+            || cut("partial_read")
+            || req_range.is_none();
+        return Some(DeliveredFileReadSpan {
+            presence_range: Some(r),
+            ledger_range: Some(r),
+            shipped_lines,
+            whole_file: false,
+            allow_whole_promotion: !is_partial && total_lines.is_some_and(|n| n > 0),
+        });
+    }
+    if let Some((req_start, req_end)) = req_range {
+        let start = req_start.max(1);
+        let r = clamp_span((start, req_end), false)?;
+        let is_partial = cut(CHUNKED_WHOLE_READ_KEY)
+            || cut("truncated")
+            || cut("has_more")
+            || cut("partial_read");
+        return Some(DeliveredFileReadSpan {
+            presence_range: Some(r),
+            ledger_range: Some(r),
+            shipped_lines,
+            whole_file: false,
+            allow_whole_promotion: !is_partial && total_lines.is_some_and(|n| n > 0),
+        });
+    }
+    if cut(CHUNKED_WHOLE_READ_KEY) || cut("truncated") || cut("has_more") || cut("partial_read") {
+        return None;
+    }
+    let effective_lines = lines_returned.map_or(shipped_lines, |ret| shipped_lines.min(ret));
+    if effective_lines == 0 {
+        return None;
+    }
+    match total_lines {
+        Some(0) => None,
+        Some(total) if total > effective_lines => Some(DeliveredFileReadSpan {
+            presence_range: Some((1, effective_lines)),
+            ledger_range: Some((1, effective_lines)),
+            shipped_lines: effective_lines,
+            whole_file: false,
+            allow_whole_promotion: false,
+        }),
+        Some(_) => Some(DeliveredFileReadSpan {
+            presence_range: None,
+            ledger_range: None,
+            shipped_lines: effective_lines,
+            whole_file: true,
+            allow_whole_promotion: true,
+        }),
+        None => Some(DeliveredFileReadSpan {
+            presence_range: None,
+            ledger_range: Some((1, effective_lines)),
+            shipped_lines: effective_lines,
+            whole_file: false,
+            allow_whole_promotion: false,
+        }),
+    }
+}
+
 fn delivered_lines(r: &PairedResult, messages: &[Message]) -> Option<Option<(usize, usize)>> {
     if r.name != "file_read" {
         return None;
     }
     let env = open_envelope(messages[r.idx].content.text(), r.xml)?;
     let v: Value = serde_json::from_str(&env.payload).ok()?;
-    if v.get("error").is_some() || v.get(super::context::UNCHANGED_REREAD_NOTE_KEY).is_some() {
-        return None;
-    }
-    v.get("content")?.as_str()?;
-    match v.get(COMPACTED_RESULT_KEY).and_then(Value::as_str) {
-        Some("truncated") => return shown_line_range(&v).map(Some),
-        Some(_) => return None,
-        None => {}
-    }
     let args_v: Value = serde_json::from_str(&r.args).unwrap_or_default();
-    if let Some(range) = arg_range(&args_v) {
-        return Some(Some(range));
-    }
-    if let Some(range) = shown_line_range(&v) {
-        return Some(Some(range));
-    }
-    let cut = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
-    if cut("truncated") || cut("has_more") {
-        return None;
-    }
-    Some(None)
+    delivered_file_read_span(&args_v, &v).map(|d| d.presence_range)
 }
 
 // ---------------------------------------------------------------------------
@@ -1558,7 +1891,30 @@ fn compacted_state(message: &Message, xml: bool) -> Option<Value> {
 /// A stub reduced to what identifies the read: its symbol index and
 /// findings are dropped (the work ledger keeps both per file). `superseded`
 /// says a later read shows the same lines.
+#[cfg(test)]
 pub(crate) fn slim_stub(name: &str, args: &str, superseded: bool) -> String {
+    slim_stub_with_value(name, args, None, superseded)
+}
+
+/// Build a slim stub preserving any delivered span (`shown_line_range` /
+/// `line_range`), `total_lines`, and partial/chunk/whole-file markers from
+/// an existing result or stub payload.
+pub(crate) fn slim_stub_from_payload(
+    name: &str,
+    args: &str,
+    existing_payload: Option<&str>,
+    superseded: bool,
+) -> String {
+    let parsed = existing_payload.and_then(|p| serde_json::from_str::<Value>(p).ok());
+    slim_stub_with_value(name, args, parsed.as_ref(), superseded)
+}
+
+pub(crate) fn slim_stub_with_value(
+    name: &str,
+    args: &str,
+    existing: Option<&Value>,
+    superseded: bool,
+) -> String {
     let args_v: Value = serde_json::from_str(args).unwrap_or_default();
     let mut stub = json!({
         COMPACTED_RESULT_KEY: "stub",
@@ -1566,10 +1922,113 @@ pub(crate) fn slim_stub(name: &str, args: &str, superseded: bool) -> String {
         "content_in_context": false,
     });
     if name == "file_read" {
-        stub["path"] = json!(arg_path(&args_v).unwrap_or_else(|| "?".to_string()));
-        stub["line_range"] = arg_range(&args_v)
-            .map(|(a, b)| json!([a, b]))
-            .unwrap_or(Value::Null);
+        let existing_delivered = existing
+            .filter(|v| v.get("content").and_then(Value::as_str).is_some())
+            .and_then(|v| delivered_file_read_span(&args_v, v));
+        let existing_line_range = existing
+            .and_then(|v| v.get("line_range"))
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                Some((
+                    arr.first()?.as_u64()? as usize,
+                    arr.get(1)?.as_u64()? as usize,
+                ))
+            });
+        let stub_shipped_count = existing
+            .and_then(|v| {
+                v.get("lines_in_result")
+                    .or_else(|| v.get("lines_returned"))
+                    .and_then(Value::as_u64)
+            })
+            .map(|n| n as usize);
+        let existing_total_lines = existing
+            .and_then(|v| v.get("total_lines"))
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let range = if let Some(d) = existing_delivered {
+            d.ledger_range
+        } else {
+            let raw_range = existing
+                .and_then(shown_line_range)
+                .or(existing_line_range)
+                .or_else(|| arg_range(&args_v));
+            match (raw_range, stub_shipped_count) {
+                (_, Some(0)) => None,
+                (Some((s, e)), Some(cnt)) => {
+                    let start = s.max(1);
+                    let mut end = e.min(start.saturating_add(cnt - 1));
+                    if existing.and_then(shown_line_range).is_some() {
+                        if let Some(tot) = existing_total_lines.filter(|&t| t > 0) {
+                            end = end.min(tot);
+                        }
+                    }
+                    (start <= end).then_some((start, end))
+                }
+                (None, Some(cnt)) if existing_total_lines.is_some_and(|tot| tot > cnt) => {
+                    Some((1, cnt))
+                }
+                (other, _) => other,
+            }
+        };
+        let path = existing
+            .and_then(|v| v.get("path").and_then(Value::as_str).map(str::to_string))
+            .or_else(|| arg_path(&args_v))
+            .unwrap_or_else(|| "?".to_string());
+        stub["path"] = json!(path);
+        stub["line_range"] = range.map(|(a, b)| json!([a, b])).unwrap_or(Value::Null);
+        if let Some(tot) = existing
+            .and_then(|v| v.get("total_lines"))
+            .and_then(Value::as_u64)
+        {
+            stub["total_lines"] = json!(tot);
+        }
+        let is_outline_only = existing.is_some_and(|v| {
+            v.get("outline_only").and_then(Value::as_bool) == Some(true)
+                || v.get(OUTLINE_REREAD_KEY).is_some()
+                || v.get(super::context::UNCHANGED_REREAD_NOTE_KEY).is_some()
+        });
+        if is_outline_only {
+            stub["outline_only"] = json!(true);
+        } else {
+            let is_chunked = existing
+                .and_then(|v| v.get(CHUNKED_WHOLE_READ_KEY))
+                .and_then(Value::as_bool)
+                == Some(true);
+            let partial_by_count = match (stub_shipped_count, existing_total_lines) {
+                (Some(cnt), Some(tot)) => cnt < tot,
+                _ => false,
+            };
+            let is_partial = is_chunked
+                || partial_by_count
+                || existing_delivered
+                    .is_some_and(|d| !d.whole_file && arg_range(&args_v).is_none())
+                || existing.is_some_and(|v| {
+                    v.get("partial_read").and_then(Value::as_bool) == Some(true)
+                        || v.get("truncated").and_then(Value::as_bool) == Some(true)
+                        || v.get("has_more").and_then(Value::as_bool) == Some(true)
+                        || v.get(COMPACTED_RESULT_KEY).and_then(Value::as_str) == Some("truncated")
+                        || (arg_range(&args_v).is_none() && shown_line_range(v).is_some())
+                });
+            let has_whole_proof = !is_partial
+                && range.is_none()
+                && existing_total_lines.is_some_and(|tot| tot > 0)
+                && match existing_delivered {
+                    Some(d) => d.whole_file,
+                    None => existing.is_some_and(|v| {
+                        v.get("whole_read").and_then(Value::as_bool) == Some(true)
+                            || (v.get(COMPACTED_RESULT_KEY).and_then(Value::as_str) == Some("stub")
+                                && v.get("content_hash").and_then(Value::as_str).is_some())
+                    }),
+                };
+            if is_chunked {
+                stub[CHUNKED_WHOLE_READ_KEY] = json!(true);
+                stub["partial_read"] = json!(true);
+            } else if is_partial {
+                stub["partial_read"] = json!(true);
+            } else if has_whole_proof {
+                stub["whole_read"] = json!(true);
+            }
+        }
     } else {
         let args_short: String = args.chars().take(120).collect();
         stub["args"] = json!(args_short);
@@ -1737,7 +2196,13 @@ pub(crate) fn compact_tool_results_to_budget_opts(
         if compacted_state(&messages[r.idx], r.xml).is_some_and(|v| v.get("superseded").is_some()) {
             continue;
         }
-        if replace_payload(messages, r, &slim_stub(&r.name, &r.args, true)) {
+        let existing_v = open_envelope(messages[r.idx].content.text(), r.xml)
+            .and_then(|env| serde_json::from_str::<Value>(&env.payload).ok());
+        if replace_payload(
+            messages,
+            r,
+            &slim_stub_with_value(&r.name, &r.args, existing_v.as_ref(), true),
+        ) {
             total = estimate_messages_tokens(messages);
             report.superseded.push(label(&r.name, &r.args));
         }
@@ -1766,7 +2231,11 @@ pub(crate) fn compact_tool_results_to_budget_opts(
                     {
                         continue;
                     }
-                    if replace_payload(messages, r, &slim_stub(&r.name, &r.args, false)) {
+                    if replace_payload(
+                        messages,
+                        r,
+                        &slim_stub_with_value(&r.name, &r.args, Some(&v), false),
+                    ) {
                         *total = estimate_messages_tokens(messages);
                         report.slimmed.push(label(&r.name, &r.args));
                     }
@@ -2179,6 +2648,89 @@ pub(crate) fn relabel_partial_budget_cuts(messages: &mut [Message]) {
                     }
                 }
             }
+            continue;
+        }
+
+        // Outline-only truncated payloads carry `"symbols"` without `"content"`.
+        if let Some(orig_symbols) = parsed.get("symbols").and_then(Value::as_array).cloned() {
+            let base_omitted = parsed
+                .get("symbols_omitted")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let total_symbols = orig_symbols.len().saturating_add(base_omitted);
+            let path = parsed
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+                .to_string();
+            let prior_range = parsed
+                .get("prior_shown_line_range")
+                .or_else(|| parsed.get("shown_line_range"))
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    Some((
+                        arr.first()?.as_u64()? as usize,
+                        arr.get(1)?.as_u64()? as usize,
+                    ))
+                });
+            let prior_clause = match prior_range {
+                Some((a, b)) => format!("unchanged on disk (prior chunk showed lines {a}-{b}); "),
+                None => "unchanged; ".to_string(),
+            };
+            let build_outline_cand = |keep_syms: usize| -> Value {
+                let kept = keep_syms.min(orig_symbols.len());
+                let omitted = base_omitted.saturating_add(orig_symbols.len() - kept);
+                let mut cand = parsed.clone();
+                cand["symbols"] = Value::Array(orig_symbols[..kept].to_vec());
+                if omitted > 0 {
+                    cand["symbols_omitted"] = json!(omitted);
+                    cand["note"] = Value::String(format!(
+                        "NO file content ({PARTIAL_TRIM_PHRASE}): `{path}` {prior_clause}`symbols` \
+                         keeps {kept} of {total_symbols} item(s) ({omitted} symbol(s) omitted). \
+                         Use file_read line_range [start, end]."
+                    ));
+                } else {
+                    cand["note"] = Value::String(format!(
+                        "NO file content ({PARTIAL_TRIM_PHRASE}): `{path}` {prior_clause}`symbols` \
+                         lists {kept} item(s) with line numbers. Use file_read line_range \
+                         [start, end]."
+                    ));
+                }
+                if let Some(obj) = cand.as_object_mut().filter(|_| kept == 0) {
+                    obj.remove("symbols_form");
+                }
+                cand
+            };
+            let mut probe_msg = messages[r.idx].clone();
+            let fits_cand = |cand: &Value, probe_msg: &mut Message| -> bool {
+                let closed = close_envelope(&env, &cand.to_string(), r.xml);
+                if estimate_content_tokens(&closed) > prev_text_tokens {
+                    return false;
+                }
+                probe_msg.content = MessageContent::Text(closed);
+                estimate_message_tokens(probe_msg) <= prev_msg_tokens
+            };
+            if fits_cand(&build_outline_cand(0), &mut probe_msg) {
+                let (mut lo, mut hi) = (0usize, orig_symbols.len());
+                while lo < hi {
+                    let mid = (lo + hi).div_ceil(2);
+                    if fits_cand(&build_outline_cand(mid), &mut probe_msg) {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                let cand = build_outline_cand(lo);
+                let _ = try_install(
+                    messages,
+                    r.idx,
+                    &env,
+                    r.xml,
+                    &cand,
+                    prev_text_tokens,
+                    prev_msg_tokens,
+                );
+            }
         }
     }
 }
@@ -2532,3 +3084,139 @@ impl ContextPresence {
 #[cfg(test)]
 #[path = "../../tests/unit/agent/result_compaction/result_compaction_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod short_slice_delivery_tests {
+    use super::*;
+
+    #[test]
+    fn short_ranged_read_clamps_delivered_lines_to_actual_delivered_count() {
+        let mut call = Message::assistant("");
+        call.tool_calls = Some(vec![crate::api::types::ToolCall {
+            id: "r1".to_string(),
+            call_type: "function".to_string(),
+            function: crate::api::types::ToolFunction {
+                name: "file_read".to_string(),
+                arguments: serde_json::json!({"path": "src/short.rs", "line_range": [100, 400]})
+                    .to_string(),
+            },
+        }]);
+        let body: String = (100..=150)
+            .map(|n| format!("{n}\tlet x = {n};\n"))
+            .collect();
+        let res = Message::tool(
+            serde_json::json!({
+                "content": body,
+                "lines_returned": 51,
+                "total_lines": 150,
+                "truncated": true
+            })
+            .to_string(),
+            "r1",
+        );
+        let msgs = vec![Message::system("s"), Message::user("u"), call, res];
+        let presence = ContextPresence::from_messages(&msgs, &|p| p.to_string());
+        assert_eq!(presence.ranges("src/short.rs"), vec![(100, 150)]);
+    }
+
+    #[test]
+    fn delivered_lines_clamps_wider_claims_to_actual_shipped_content() {
+        let make_msgs = |args: serde_json::Value, result: serde_json::Value| -> Vec<Message> {
+            let mut call = Message::assistant("");
+            call.tool_calls = Some(vec![crate::api::types::ToolCall {
+                id: "r_clamp".to_string(),
+                call_type: "function".to_string(),
+                function: crate::api::types::ToolFunction {
+                    name: "file_read".to_string(),
+                    arguments: args.to_string(),
+                },
+            }]);
+            let res = Message::tool(result.to_string(), "r_clamp");
+            vec![Message::system("s"), Message::user("u"), call, res]
+        };
+
+        // 1. shown_line_range [1, 300] with 1-line "x" -> clamps to (1, 1).
+        let msgs_shown = make_msgs(
+            serde_json::json!({"path": "src/a.rs"}),
+            serde_json::json!({"content": "x", "total_lines": 900, "shown_line_range": [1, 300]}),
+        );
+        let p_shown = ContextPresence::from_messages(&msgs_shown, &|p| p.to_string());
+        assert!(!p_shown.whole("src/a.rs"));
+        assert_eq!(p_shown.ranges("src/a.rs"), vec![(1, 1)]);
+
+        // 2. Ranged read [100, 400] with no lines_returned and 1-line "x" -> clamps to (100, 100).
+        let msgs_ranged = make_msgs(
+            serde_json::json!({"path": "src/a.rs", "line_range": [100, 400]}),
+            serde_json::json!({"content": "x"}),
+        );
+        let p_ranged = ContextPresence::from_messages(&msgs_ranged, &|p| p.to_string());
+        assert_eq!(p_ranged.ranges("src/a.rs"), vec![(100, 100)]);
+
+        // 3. Whole-file read claiming total_lines: 12 with 3-line content -> clamps to (1, 3), not whole.
+        let msgs_whole = make_msgs(
+            serde_json::json!({"path": "src/a.rs"}),
+            serde_json::json!({"content": "l1\nl2\nl3", "total_lines": 12}),
+        );
+        let p_whole = ContextPresence::from_messages(&msgs_whole, &|p| p.to_string());
+        assert!(!p_whole.whole("src/a.rs"));
+        assert_eq!(p_whole.ranges("src/a.rs"), vec![(1, 3)]);
+    }
+
+    #[test]
+    fn chunk_whole_read_note_discloses_omitted_symbols_when_outline_is_partial() {
+        // 1. When all rest-of-file symbols fit (`symbols_omitted` absent), note says
+        //    "`symbols` indexes the rest of the file with line numbers."
+        let mut moderate_src = String::new();
+        for i in 0..18 {
+            moderate_src.push_str(&format!(
+                "pub fn helper_fn_{i}(input_val: usize) -> usize {{\n    let a = input_val.wrapping_add({i});\n    let b = a.wrapping_mul(31);\n    b.wrapping_sub(7)\n}}\n"
+            ));
+        }
+        let moderate_payload = serde_json::json!({
+            "content": moderate_src,
+            "total_lines": 90,
+            "truncated": false
+        })
+        .to_string();
+        let full_index_chunk = chunk_whole_read(&moderate_payload, 700).expect("chunked");
+        let full_v: Value = serde_json::from_str(&full_index_chunk).unwrap();
+        assert!(full_v.get("symbols_omitted").is_none(), "{full_v}");
+        let full_note = full_v["note"].as_str().unwrap();
+        assert!(
+            full_note.contains("`symbols` indexes the rest of the file with line numbers."),
+            "{full_note}"
+        );
+
+        // 2. When many symbols exceed `room / CHUNK_SYMBOLS_SHARE_DIV`, `symbols_omitted > 0`
+        //    and the note explicitly discloses the partial index omission count.
+        let mut dense_symbols_src = String::new();
+        for i in 0..400 {
+            dense_symbols_src.push_str(&format!(
+                "pub fn very_long_exported_symbol_definition_number_{i:04}() {{}}\n"
+            ));
+        }
+        let dense_payload = serde_json::json!({
+            "content": dense_symbols_src,
+            "total_lines": 400,
+            "truncated": false
+        })
+        .to_string();
+        let partial_index_chunk = chunk_whole_read(&dense_payload, 600).expect("chunked");
+        let partial_v: Value = serde_json::from_str(&partial_index_chunk).unwrap();
+        let omitted = partial_v["symbols_omitted"]
+            .as_u64()
+            .expect("expected symbols_omitted > 0 under tight symbol budget");
+        assert!(omitted > 0);
+        let partial_note = partial_v["note"].as_str().unwrap();
+        assert!(
+            partial_note.contains(&format!(
+                "`symbols` lists a partial index ({omitted} definitions omitted due to budget)."
+            )),
+            "expected partial index disclosure in note, got: {partial_note}"
+        );
+        assert!(
+            !partial_note.contains("`symbols` indexes the rest of the file with line numbers."),
+            "must not claim full rest-of-file index when definitions were omitted: {partial_note}"
+        );
+    }
+}

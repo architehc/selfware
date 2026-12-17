@@ -166,13 +166,14 @@ def _passing_result(ident, item):
                 _require(result.get("stdout") == expected, ident + " returned the wrong control output")
 
 
-def _validate(receipt, run_id):
+def _validate(receipt, run_id, expected_arch=None):
     _run_id(run_id)
     _object(receipt, "Runtime receipt")
     _require(type(receipt.get("schema_version")) is int and receipt["schema_version"] == 1
              and receipt.get("run_id") == run_id, "Unbound or unsupported runtime receipt")
     platform = _object(receipt.get("platform"), "Runtime platform")
-    _require(platform.get("os") == "linux" and platform.get("arch") == "aarch64"
+    allowed_arches = (expected_arch,) if expected_arch else ("aarch64", "x86_64")
+    _require(platform.get("os") == "linux" and platform.get("arch") in allowed_arches
              and receipt.get("working_directory") == "/work", "Runtime platform/workspace differs from the experiment")
     _require(receipt.get("status") in STATUSES, "Runtime summary status is missing or invalid")
     config = _object(receipt.get("safety_config"), "Runtime safety configuration")
@@ -246,7 +247,7 @@ def _validate(receipt, run_id):
     return deepcopy(receipt)
 
 
-def validate_receipt(receipt, run_id):
+def validate_receipt(receipt, run_id, *, expected_arch=None):
     """Return a validated copy, or ValueError; never promote failed/error data.
 
     Complete failed/error receipts retain their original observations. Setup-only
@@ -254,6 +255,6 @@ def validate_receipt(receipt, run_id):
     raw transcript and classify the run as an error.
     """
     try:
-        return _validate(receipt, run_id)
+        return _validate(receipt, run_id, expected_arch=expected_arch)
     except (TypeError, KeyError, AttributeError, RecursionError, OverflowError) as exc:
         raise ValueError("Malformed runtime receipt: " + str(exc)) from exc

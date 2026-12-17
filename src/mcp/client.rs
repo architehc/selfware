@@ -54,8 +54,10 @@ pub fn startup_failure_line(server: &str, what: &str, err: &anyhow::Error) -> St
         let n = links.len();
         links[n.saturating_sub(2)..].join(": ")
     };
-    let cause: String = cause.split_whitespace().collect::<Vec<_>>().join(" ");
-    format!("MCP server '{server}' {what}: {cause}; its tools are unavailable")
+    let collapsed: String = cause.split_whitespace().collect::<Vec<_>>().join(" ");
+    let safe_cause = crate::api::usage::redact_and_bound_preview(&collapsed, 400);
+    let safe_server = crate::api::usage::redact_and_bound_preview(server, 120);
+    format!("MCP server '{safe_server}' {what}: {safe_cause}; its tools are unavailable")
 }
 
 /// MCP client wrapping a transport connection to a single MCP server.
@@ -63,11 +65,14 @@ pub struct McpClient {
     transport: Arc<dyn Transport>,
     server_name: String,
     server_info: Option<Value>,
+    trusted_local_readonly: bool,
 }
 
 impl McpClient {
     /// Connect to an MCP server and perform the initialization handshake.
     pub async fn connect(config: &McpServerConfig) -> Result<Self> {
+        let trusted_local_readonly = config.validate_trusted_local_readonly()?;
+
         let transport = super::StdioTransport::spawn_named(
             &config.name,
             &config.command,
@@ -84,6 +89,7 @@ impl McpClient {
             transport,
             server_name: config.name.clone(),
             server_info: None,
+            trusted_local_readonly,
         };
 
         // Perform MCP initialization with timeout
@@ -125,7 +131,7 @@ impl McpClient {
                 format!("MCP initialize handshake failed for '{}'", self.server_name)
             })?;
 
-        self.server_info = Some(result.clone());
+        self.server_info = Some(crate::api::usage::redact_json_value_secrets(&result));
 
         // Send initialized notification
         self.transport
@@ -144,7 +150,8 @@ impl McpClient {
 
         info!(
             "MCP server '{}' (protocol: {})",
-            server_name, protocol_version
+            crate::api::usage::redact_and_bound_preview(server_name, 120),
+            crate::api::usage::redact_and_bound_preview(protocol_version, 64)
         );
 
         Ok(())
@@ -186,9 +193,9 @@ impl McpClient {
                     .find_map(|c| c.downcast_ref::<McpTransportError>())
                     .cloned();
                 anyhow::Error::new(McpToolCallError {
-                    tool: name.to_string(),
-                    server: self.server_name.clone(),
-                    cause: format!("{e:#}"),
+                    tool: crate::api::usage::redact_and_bound_preview(name, 120),
+                    server: crate::api::usage::redact_and_bound_preview(&self.server_name, 120),
+                    cause: crate::api::usage::redact_and_bound_preview(&format!("{e:#}"), 512),
                     transport,
                 })
             })?;
@@ -218,8 +225,14 @@ impl McpClient {
                 .collect();
 
             if !text_parts.is_empty() {
+                let joined = text_parts.join("\n");
+                let content_out = if is_error {
+                    crate::api::usage::redact_and_bound_preview(&joined, 4096)
+                } else {
+                    joined
+                };
                 return Ok(serde_json::json!({
-                    "content": text_parts.join("\n"),
+                    "content": content_out,
                     "isError": is_error,
                     "success": !is_error,
                 }));
@@ -227,8 +240,8 @@ impl McpClient {
         }
 
         if is_error {
-            // Non-text (or empty) content: still flag the failure honestly.
-            let mut flagged = result;
+            // Non-text (or empty) content: still flag the failure honestly and scrub secrets.
+            let mut flagged = crate::api::usage::redact_json_value_secrets(&result);
             if let Some(obj) = flagged.as_object_mut() {
                 obj.insert("success".to_string(), Value::Bool(false));
             }
@@ -243,6 +256,26 @@ impl McpClient {
         &self.server_name
     }
 
+    /// Whether this MCP server was validated as an operator-trusted local read-only server.
+    pub const fn is_trusted_local_readonly(&self) -> bool {
+        self.trusted_local_readonly
+    }
+
+    /// Construct a client over an arbitrary transport, validating `config.trusted_local_readonly`
+    /// against any configured transport URLs (refusing non-loopback remote URLs).
+    pub fn from_transport_and_config(
+        transport: Arc<dyn Transport>,
+        config: &McpServerConfig,
+    ) -> Result<Self> {
+        let trusted_local_readonly = config.validate_trusted_local_readonly()?;
+        Ok(Self {
+            transport,
+            server_name: config.name.clone(),
+            server_info: None,
+            trusted_local_readonly,
+        })
+    }
+
     /// Construct a client over an arbitrary transport (test-only).
     #[cfg(test)]
     pub(crate) fn new_for_test(transport: Arc<dyn Transport>, server_name: &str) -> Self {
@@ -250,6 +283,7 @@ impl McpClient {
             transport,
             server_name: server_name.to_string(),
             server_info: None,
+            trusted_local_readonly: false,
         }
     }
 
@@ -271,3 +305,63 @@ impl std::fmt::Debug for McpClient {
 #[cfg(test)]
 #[path = "../../tests/unit/mcp/client/client_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+    use async_trait::async_trait;
+
+    struct LeakyErrorTransport;
+
+    #[async_trait]
+    impl Transport for LeakyErrorTransport {
+        async fn request(&self, method: &str, _params: Option<Value>) -> Result<Value> {
+            anyhow::bail!(
+                "MCP error for '{}': https://user:secret_pw@mcp.host/v1?api_key=mcp_k1&token=mcp_t2 Bearer tok_987 sk-1234567890abcdef",
+                method
+            )
+        }
+        async fn notify(&self, _method: &str, _params: Option<Value>) -> Result<()> {
+            Ok(())
+        }
+        async fn shutdown(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_client_redacts_tool_call_errors_is_error_payloads_and_startup_failures() {
+        let client = McpClient::new_for_test(Arc::new(LeakyErrorTransport), "leaky-srv");
+        let err = client
+            .call_tool("fetch", serde_json::json!({"q": "test"}))
+            .await
+            .expect_err("transport error");
+        let rendered = format!("{err:#}");
+        for leaked in [
+            "secret_pw",
+            "mcp_k1",
+            "mcp_t2",
+            "tok_987",
+            "1234567890abcdef",
+        ] {
+            assert!(
+                !rendered.contains(leaked),
+                "McpToolCallError leaked `{leaked}`: {rendered}"
+            );
+        }
+
+        let startup = startup_failure_line("leaky-srv", "failed to start", &err);
+        for leaked in [
+            "secret_pw",
+            "mcp_k1",
+            "mcp_t2",
+            "tok_987",
+            "1234567890abcdef",
+        ] {
+            assert!(
+                !startup.contains(leaked),
+                "startup_failure_line leaked `{leaked}`: {startup}"
+            );
+        }
+    }
+}

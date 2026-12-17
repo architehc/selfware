@@ -10,9 +10,9 @@ Selfware includes a Zed editor extension that launches `selfware lsp` for editor
 
 ## Prerequisites
 
-1. Install selfware:
+1. Install selfware via the signature/checksum-verifying installer (or Cargo):
    ```bash
-   cargo install --git https://github.com/architehc/selfware
+   curl -fsSL https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.sh | bash
    ```
 
 2. Have a running LLM backend (see [Getting Started](getting-started.md))
@@ -32,7 +32,7 @@ The extension is published as `selfware` in the ZED extension marketplace. Insta
 1. Build the extension:
    ```bash
    cd zed-extension
-   cargo build --release --target wasm32-wasi
+   cargo build --release --target wasm32-wasip1
    ```
 
 2. Install it into ZED's extension directory (see ZED docs for the exact path).
@@ -58,7 +58,8 @@ Add selfware configuration to your Zed `settings.json`:
 |---------|------|---------|-------------|
 | `endpoint` | string | `"http://localhost:8000/v1"` | LLM API endpoint URL |
 | `model` | string | `"Qwen/Qwen3-Coder-Next-FP8"` | Model identifier |
-| `binary_path` | string | none | Optional explicit path to the `selfware` binary |
+| `binary_path` | string | none | Optional explicit absolute path to a trusted `selfware` binary outside the opened worktree |
+| `allow_worktree_binary` | boolean | `false` | Explicitly permit an absolute `binary_path` inside the opened worktree (trusted repositories only) |
 
 The extension passes `endpoint` and `model` as environment variables (`SELFWARE_ENDPOINT`, `SELFWARE_MODEL`) to the `selfware lsp` process. You can also set `binary_path` or override the context-server command path if you need to point at a custom build.
 
@@ -70,7 +71,7 @@ Use `/selfware-graph` in the Assistant to render a workspace graph for the curre
 
 The extension starts `selfware lsp` as a background process. Communication happens over the LSP protocol (JSON-RPC over stdio). The extension:
 
-1. Resolves the `selfware` binary on your PATH (looks in common locations: `selfware`, `/usr/local/bin/selfware`, `/opt/homebrew/bin/selfware`)
+1. Resolves a verified absolute `selfware` binary outside the opened worktree (via `worktree.which("selfware")` or standard system paths `/opt/homebrew/bin/selfware`, `/usr/local/bin/selfware`, `/usr/bin/selfware`). It fails closed rather than falling back to a bare `selfware` `PATH` lookup or executing unverified binaries inside the opened worktree.
 2. Starts `selfware lsp` with the configured environment variables
 3. Passes initialization options including endpoint, model, and capabilities
 4. Routes `/selfware-graph` through the editor command path for workspace graph generation

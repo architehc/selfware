@@ -79,8 +79,18 @@ impl Tool for ComputerMouseTool {
                 "y": { "type": "integer", "description": "Y coordinate" },
                 "end_x": { "type": "integer", "description": "End X for drag" },
                 "end_y": { "type": "integer", "description": "End Y for drag" },
-                "delta_x": { "type": "integer", "description": "Scroll X delta" },
-                "delta_y": { "type": "integer", "description": "Scroll Y delta (positive=up, negative=down)" },
+                "delta_x": {
+                    "type": "integer",
+                    "minimum": -100,
+                    "maximum": 100,
+                    "description": "Scroll X delta (-100..=100)"
+                },
+                "delta_y": {
+                    "type": "integer",
+                    "minimum": -100,
+                    "maximum": 100,
+                    "description": "Scroll Y delta (-100..=100; positive=up, negative=down)"
+                },
                 "expected_visual": {
                     "type": "string",
                     "description": "Optional expected on-screen result after the action. Used for post-action visual verification."
@@ -122,8 +132,24 @@ impl Tool for ComputerMouseTool {
                 Ok(json!({"status": "ok", "action": "right_click", "x": x, "y": y}))
             }
             "scroll" => {
-                let delta_x = args["delta_x"].as_i64().unwrap_or(0) as i32;
-                let delta_y = args["delta_y"].as_i64().unwrap_or(0) as i32;
+                let parse_scroll_delta = |field: &str| -> Result<i32> {
+                    match args.get(field) {
+                        None | Some(Value::Null) => Ok(0),
+                        Some(v) => {
+                            let Some(raw) = v.as_i64() else {
+                                anyhow::bail!(
+                                    "Invalid '{field}' for scroll action: expected integer in [-100, 100]"
+                                );
+                            };
+                            if !(-100..=100).contains(&raw) {
+                                anyhow::bail!("Scroll '{field}' ({raw}) out of range [-100, 100]");
+                            }
+                            Ok(raw as i32)
+                        }
+                    }
+                };
+                let delta_x = parse_scroll_delta("delta_x")?;
+                let delta_y = parse_scroll_delta("delta_y")?;
                 controller.scroll(delta_x, delta_y).await?;
                 Ok(
                     json!({"status": "ok", "action": "scroll", "delta_x": delta_x, "delta_y": delta_y}),
@@ -141,6 +167,16 @@ impl Tool for ComputerMouseTool {
             }
             other => anyhow::bail!("Unknown mouse action: {}", other),
         }
+    }
+
+    fn metadata(&self) -> crate::safety::ToolMetadata {
+        crate::safety::ToolMetadata::custom(
+            false,
+            true,
+            crate::safety::RiskLevel::High,
+            false,
+            false,
+        )
     }
 }
 
@@ -216,6 +252,16 @@ impl Tool for ComputerKeyboardTool {
             }
             other => anyhow::bail!("Unknown keyboard action: {}", other),
         }
+    }
+
+    fn metadata(&self) -> crate::safety::ToolMetadata {
+        crate::safety::ToolMetadata::custom(
+            false,
+            true,
+            crate::safety::RiskLevel::High,
+            false,
+            false,
+        )
     }
 }
 
@@ -466,6 +512,152 @@ impl Tool for ComputerWindowTool {
             }
             other => anyhow::bail!("Unknown window action: {}", other),
         }
+    }
+
+    fn metadata(&self) -> crate::safety::ToolMetadata {
+        crate::safety::ToolMetadata::custom(
+            false,
+            true,
+            crate::safety::RiskLevel::High,
+            false,
+            false,
+        )
+    }
+}
+
+/// Validate explicit GUI display/session environment prerequisites (`ML-01`).
+pub fn preflight_gui_automation_with_env(
+    os: &str,
+    display: Option<&str>,
+    wayland_display: Option<&str>,
+) -> std::result::Result<(), String> {
+    if os.eq_ignore_ascii_case("linux") {
+        let has_x11 = display.is_some_and(|v| !v.trim().is_empty());
+        let has_wayland = wayland_display.is_some_and(|v| !v.trim().is_empty());
+        if !has_x11 && !has_wayland {
+            return Err(
+                "GUI automation preflight failed on headless Linux: neither DISPLAY nor \
+                 WAYLAND_DISPLAY is set (unknown display server). Start an X11/Xvfb display \
+                 (e.g. `Xvfb :99 -screen 0 1280x800x24 & export DISPLAY=:99`) or attach to an \
+                 active desktop session before running `computer_*` GUI tools."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Preflight host GUI automation availability before `computer_*` desktop operations (`ML-01`).
+///
+/// Under `#[cfg(test)]`, returns `Ok(())` so deterministic mock/dry-run computer tool unit
+/// tests execute cleanly in headless CI runners without `DISPLAY`.
+pub fn preflight_gui_automation() -> std::result::Result<(), String> {
+    #[cfg(test)]
+    {
+        Ok(())
+    }
+    #[cfg(not(test))]
+    {
+        let display = std::env::var("DISPLAY").ok();
+        let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+        preflight_gui_automation_with_env(
+            std::env::consts::OS,
+            display.as_deref(),
+            wayland.as_deref(),
+        )
+    }
+}
+
+/// Cross-platform UI accessibility tree inspection tool (`computer_ui_tree`, `ML-07`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ComputerUiTreeTool;
+
+impl ComputerUiTreeTool {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait]
+impl Tool for ComputerUiTreeTool {
+    fn name(&self) -> &str {
+        "computer_ui_tree"
+    }
+
+    fn description(&self) -> &str {
+        "Inspect the native desktop UI accessibility tree (roles, names, redacted values, \
+         screen bounds, focus/enabled state) for the active window or a matching window_title, \
+         bounded to 250 nodes and depth 1..=8."
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "window_title": {
+                    "type": "string",
+                    "description": "Optional case-insensitive window or application title substring filter (omit for active/frontmost window)."
+                },
+                "max_depth": {
+                    "type": "integer",
+                    "minimum": crate::computer::ui_tree::MIN_UI_TREE_DEPTH,
+                    "maximum": crate::computer::ui_tree::MAX_UI_TREE_DEPTH,
+                    "description": "Maximum accessibility tree traversal depth (clamped to 1..=8, default 4)."
+                }
+            }
+        })
+    }
+
+    async fn execute(&self, args: Value) -> Result<Value> {
+        preflight_gui_automation().map_err(|e| anyhow::anyhow!(e))?;
+
+        let window_title = match args.get("window_title") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => anyhow::bail!("'window_title' must be a string"),
+        };
+        let max_depth = match args.get("max_depth") {
+            None | Some(Value::Null) => crate::computer::ui_tree::DEFAULT_UI_TREE_DEPTH,
+            Some(v) => {
+                let raw = v
+                    .as_u64()
+                    .ok_or_else(|| anyhow::anyhow!("'max_depth' must be a positive integer"))?;
+                (raw as usize).clamp(
+                    crate::computer::ui_tree::MIN_UI_TREE_DEPTH,
+                    crate::computer::ui_tree::MAX_UI_TREE_DEPTH,
+                )
+            }
+        };
+
+        let snapshot = crate::computer::ui_tree::inspect_ui_tree(window_title, max_depth).await?;
+        let mut value = serde_json::to_value(snapshot)?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("status".to_string(), json!("ok"));
+        }
+        Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod ui_tree_and_preflight_tests {
+    use super::*;
+
+    #[test]
+    fn computer_ui_tree_tool_contract_and_linux_headless_preflight() {
+        let tool = ComputerUiTreeTool::new();
+        assert_eq!(tool.name(), "computer_ui_tree");
+        assert!(tool.is_readonly());
+        let schema = tool.schema();
+        assert_eq!(schema["type"], "object");
+        assert!(schema["properties"]["window_title"].is_object());
+        assert!(schema["properties"]["max_depth"].is_object());
+
+        assert!(preflight_gui_automation().is_ok());
+        assert!(preflight_gui_automation_with_env("linux", None, None).is_err());
+        assert!(preflight_gui_automation_with_env("linux", Some("   "), Some("")).is_err());
+        assert!(preflight_gui_automation_with_env("linux", Some(":0"), None).is_ok());
+        assert!(preflight_gui_automation_with_env("linux", None, Some("wayland-0")).is_ok());
+        assert!(preflight_gui_automation_with_env("macos", None, None).is_ok());
     }
 }
 

@@ -97,3 +97,61 @@ fn retarget_default_config_clears_deepseek_profile_limits() {
     super::retarget_default_config_to_boot_assistant(&mut explicit_cfg);
     assert_eq!(explicit_cfg.context_length, 131_072);
 }
+
+#[tokio::test]
+async fn canned_round_trip_passes_only_on_exact_boot_ok_and_fails_on_other_reply() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Direct unit checks on `evaluate_round_trip_reply`
+    assert_eq!(
+        super::evaluate_round_trip_reply(Ok("boot-ok".to_string())).status,
+        BootCheckStatus::Pass
+    );
+    assert_eq!(
+        super::evaluate_round_trip_reply(Ok("  boot-ok\n".to_string())).status,
+        BootCheckStatus::Pass
+    );
+    let wrong = super::evaluate_round_trip_reply(Ok("something-else".to_string()));
+    assert_eq!(wrong.status, BootCheckStatus::Fail);
+    assert!(wrong.detail.contains("expected exact reply `boot-ok`"));
+
+    let extra = super::evaluate_round_trip_reply(Ok("boot-ok extra text".to_string()));
+    assert_eq!(extra.status, BootCheckStatus::Fail);
+
+    let empty = super::evaluate_round_trip_reply(Ok("   \n".to_string()));
+    assert_eq!(empty.status, BootCheckStatus::Fail);
+
+    // 2. End-to-end HTTP round-trip check against mock OpenAI `/v1/chat/completions`
+    async fn spawn_one_reply_server(reply_content: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf).await;
+                let body = serde_json::json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": reply_content }
+                    }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    let ok_url = spawn_one_reply_server("  boot-ok\n").await;
+    let ok_check = super::check_round_trip_against_url(&ok_url).await;
+    assert_eq!(ok_check.status, BootCheckStatus::Pass);
+
+    let bad_url = spawn_one_reply_server("something-else").await;
+    let bad_check = super::check_round_trip_against_url(&bad_url).await;
+    assert_eq!(bad_check.status, BootCheckStatus::Fail);
+    assert!(bad_check.detail.contains("something-else"));
+}

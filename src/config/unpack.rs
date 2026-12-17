@@ -200,10 +200,12 @@ async fn probe_generic(port: u16) -> Option<DiscoveredEndpoint> {
                 .and_then(|v| v.as_u64())
         })
         .filter(|&n| n > 0);
-    let has_owner = first
+    let owned_by = first
         .get("owned_by")
         .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.trim().is_empty());
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_owner = owned_by.is_some();
     if !crate::boot::model::has_llama_model_entry_proof(first)
         && !has_owner
         && reported_ctx.is_none()
@@ -216,12 +218,51 @@ async fn probe_generic(port: u16) -> Option<DiscoveredEndpoint> {
     let multimodal = is_multimodal(&model, first);
 
     Some(DiscoveredEndpoint {
-        provider: format!("Generic (port {})", port),
+        provider: format_generic_endpoint_provider(owned_by, port),
         endpoint,
         model,
         context_length,
         multimodal,
     })
+}
+
+pub(crate) fn format_generic_endpoint_provider(owned_by: Option<&str>, port: u16) -> String {
+    if owned_by.is_some_and(|s| s.eq_ignore_ascii_case(crate::engine::NATIVE_ENGINE_LABEL)) {
+        format!(
+            "Selfware Native ({}, port {})",
+            crate::engine::NATIVE_ENGINE_LABEL,
+            port
+        )
+    } else {
+        format!("Generic (port {})", port)
+    }
+}
+
+pub(crate) fn should_attempt_native_boot_autostart(
+    scan_only: bool,
+    endpoints_empty: bool,
+    has_verified_model: bool,
+) -> bool {
+    !scan_only && endpoints_empty && has_verified_model
+}
+
+pub(crate) fn parse_local_endpoint_port(base_url: &str) -> Option<u16> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed)
+        .or_else(|_| url::Url::parse(&format!("http://{trimmed}")))
+        .ok()?;
+    parsed.port()
+}
+
+pub(crate) fn has_verified_local_boot_model() -> bool {
+    let boot = crate::boot::model::boot_dir();
+    crate::boot::model::BOOT_MODELS.iter().any(|spec| {
+        crate::boot::model::verify_model_file_spec(&boot.join(spec.file_name), spec)
+            .unwrap_or(false)
+    }) || crate::boot::model::find_bundled_model().is_some()
 }
 
 fn is_multimodal(model: &str, info: &serde_json::Value) -> bool {
@@ -357,6 +398,14 @@ async fn try_start_ollama() -> bool {
 
 /// Auto-pull a model via Ollama.
 async fn ollama_pull(model: &str) -> Result<bool> {
+    if crate::boot::offline_fallback::env_flag_truthy("SELFWARE_OFFLINE")
+        || crate::boot::hf_hub::is_hf_offline_env()
+    {
+        anyhow::bail!(
+            "Refusing `ollama pull {}` while offline mode (`SELFWARE_OFFLINE` / `HF_HUB_OFFLINE`) is active.",
+            model
+        );
+    }
     println!(
         "  {} Pulling model {} via Ollama (this may take a few minutes)...",
         "↓".cyan(),
@@ -481,6 +530,73 @@ pub async fn auto_calibrate(config: &mut Config) -> Result<bool> {
 /// Auto-calibrate with optional `scan_only` mode (when `scan_only` is `true`,
 /// never starts backends, never pulls models, and never writes `selfware.toml`).
 pub async fn auto_calibrate_with_options(config: &mut Config, scan_only: bool) -> Result<bool> {
+    auto_calibrate_with_probes(
+        config,
+        scan_only,
+        scan_local_endpoints,
+        has_verified_local_boot_model,
+        |requested_ctx, user_explicit_ctx| async move {
+            let base_url =
+                crate::boot::model::ensure_background_boot_server_for_model_with_context_provenance(
+                    None,
+                    requested_ctx,
+                    user_explicit_ctx,
+                )
+                .await?;
+            Ok((base_url, crate::boot::model::active_boot_server_kind()))
+        },
+    )
+    .await
+}
+
+pub(crate) async fn auto_calibrate_with_probes<ScanFn, ScanFut, HasModelFn, BootFn, BootFut>(
+    config: &mut Config,
+    scan_only: bool,
+    scan_fn: ScanFn,
+    has_verified_model_fn: HasModelFn,
+    boot_fn: BootFn,
+) -> Result<bool>
+where
+    ScanFn: Fn() -> ScanFut,
+    ScanFut: std::future::Future<Output = Vec<DiscoveredEndpoint>>,
+    HasModelFn: FnOnce() -> bool,
+    BootFn: FnOnce(Option<usize>, bool) -> BootFut,
+    BootFut: std::future::Future<Output = Result<(String, Option<crate::engine::EngineKind>)>>,
+{
+    auto_calibrate_with_probes_and_hw(
+        config,
+        scan_only,
+        scan_fn,
+        has_verified_model_fn,
+        boot_fn,
+        safe_detect_specs,
+    )
+    .await
+}
+
+pub(crate) async fn auto_calibrate_with_probes_and_hw<
+    ScanFn,
+    ScanFut,
+    HasModelFn,
+    BootFn,
+    BootFut,
+    HwFn,
+>(
+    config: &mut Config,
+    scan_only: bool,
+    scan_fn: ScanFn,
+    has_verified_model_fn: HasModelFn,
+    boot_fn: BootFn,
+    hw_fn: HwFn,
+) -> Result<bool>
+where
+    ScanFn: Fn() -> ScanFut,
+    ScanFut: std::future::Future<Output = Vec<DiscoveredEndpoint>>,
+    HasModelFn: FnOnce() -> bool,
+    BootFn: FnOnce(Option<usize>, bool) -> BootFut,
+    BootFut: std::future::Future<Output = Result<(String, Option<crate::engine::EngineKind>)>>,
+    HwFn: FnOnce() -> Option<HardwareProfile>,
+{
     // "Unconfigured" is decided by load PROVENANCE first: a value the user
     // set explicitly (config file / env var / CLI arg) is never overwritten,
     // even when it equals a built-in default — the README's OpenRouter setup
@@ -494,8 +610,10 @@ pub async fn auto_calibrate_with_options(config: &mut Config, scan_only: bool) -
     let model_user_set =
         provenance_is_user_set(config, "model") || config.model != super::default_model();
 
-    // Skip calibration if the user explicitly configured things
-    if endpoint_user_set && model_user_set {
+    // Skip calibration if the user explicitly configured things or offline mode is forced
+    if (endpoint_user_set && model_user_set)
+        || crate::boot::offline_fallback::is_offline_forced(config)
+    {
         return Ok(false);
     }
 
@@ -505,47 +623,45 @@ pub async fn auto_calibrate_with_options(config: &mut Config, scan_only: bool) -
     );
 
     // ── Step 1: scan for running servers ────────────────────────────────────
-    let mut endpoints = scan_local_endpoints().await;
+    let mut endpoints = scan_fn().await;
 
     // ── Step 2: if nothing found, try to auto-start Ollama ──────────────────
     if !scan_only && endpoints.is_empty() && try_start_ollama().await {
-        endpoints = scan_local_endpoints().await;
+        endpoints = scan_fn().await;
     }
 
     // ── Step 3: if Ollama is running but empty, auto-pull a model ───────────
     if !scan_only && endpoints.is_empty() && is_ollama_api_reachable().await {
         let model = pick_ollama_model_for_hardware();
         if ollama_pull(model).await.unwrap_or(false) {
-            endpoints = scan_local_endpoints().await;
+            endpoints = scan_fn().await;
         }
     }
 
-    // ── Step 3b: if no external server is running, start bundled neural llama-server ─
-    if !scan_only && endpoints.is_empty() && crate::boot::model::find_llama_server().is_some() {
-        let boot = crate::boot::model::boot_dir();
-        let has_verified_model = crate::boot::model::BOOT_MODELS.iter().any(|spec| {
-            crate::boot::model::verify_model_file_spec(&boot.join(spec.file_name), spec)
-                .unwrap_or(false)
-        }) || crate::boot::model::find_bundled_model().is_some();
-        if has_verified_model {
+    // ── Step 3b: if no external server is running, start native pure-Rust / local GGUF engine ─
+    if !scan_only && endpoints.is_empty() {
+        let has_verified_model = has_verified_model_fn();
+        if should_attempt_native_boot_autostart(scan_only, endpoints.is_empty(), has_verified_model)
+        {
             println!(
-                "  {} Starting bundled local inference engine (llama-server + local GGUF)...",
-                "⟳".cyan()
+                "  {} Starting local pure-Rust inference engine ({} / local GGUF)...",
+                "⟳".cyan(),
+                crate::engine::NATIVE_ENGINE_LABEL
             );
             let user_explicit_ctx = provenance_is_user_set(config, "context_length");
             let requested_ctx = user_explicit_ctx.then_some(config.context_length);
-            match crate::boot::model::ensure_background_boot_server_for_model_with_context_provenance(
-                None,
-                requested_ctx,
-                user_explicit_ctx,
-            )
-            .await
-            {
-                Ok(_)
-                    if crate::boot::model::active_boot_server_kind()
-                        != Some(crate::engine::EngineKind::StubHarness) =>
+            match boot_fn(requested_ctx, user_explicit_ctx).await {
+                Ok((base_url, engine_kind))
+                    if engine_kind != Some(crate::engine::EngineKind::StubHarness) =>
                 {
-                    endpoints = scan_local_endpoints().await;
+                    endpoints = scan_fn().await;
+                    if endpoints.is_empty() {
+                        if let Some(port) = parse_local_endpoint_port(&base_url) {
+                            if let Some(ep) = probe_generic(port).await {
+                                endpoints.push(ep);
+                            }
+                        }
+                    }
                 }
                 Ok(_) => {
                     warn!(
@@ -553,7 +669,7 @@ pub async fn auto_calibrate_with_options(config: &mut Config, scan_only: bool) -
                     );
                 }
                 Err(e) => {
-                    warn!("Bundled local inference server unavailable during unpack: {e:#}");
+                    warn!("Local inference engine unavailable during unpack: {e:#}");
                 }
             }
         }
@@ -703,14 +819,14 @@ pub async fn auto_calibrate_with_options(config: &mut Config, scan_only: bool) -
     // ── Step 5: nothing is running — native measured hardware analysis ──────
     warn!("No local LLM server found during auto-calibration");
 
-    let hw = match safe_detect_specs() {
+    let hw = match hw_fn() {
         Some(s) => s,
         None => {
             println!(
                 "  {} Could not analyse hardware. Using conservative defaults.",
                 "!".yellow()
             );
-            return Ok(true);
+            return Ok(false);
         }
     };
     println!(
@@ -800,7 +916,9 @@ pub async fn auto_calibrate_with_options(config: &mut Config, scan_only: bool) -
         Vec::new()
     };
 
+    let mut config_modified = false;
     if let Some((top, _)) = coding_models.first().copied() {
+        config_modified = true;
         println!(
             "\n  {} Top recommended models for your hardware:\n",
             "★".yellow()
@@ -929,7 +1047,7 @@ pub async fn auto_calibrate_with_options(config: &mut Config, scan_only: bool) -
         "selfware models fit".bright_white()
     );
 
-    Ok(true)
+    Ok(config_modified)
 }
 
 /// Pure helper that clamps `max_tokens` and derives a safe `token_budget`

@@ -16,9 +16,12 @@ import threading
 import time
 import uuid
 
-from .development import DockerError, _docker, _image_id, _resource_id
+from .development import DockerError, _ACTIVE_RUNTIME as _DEV_RUNTIME, _docker, _image_id, _resource_id
+from . import runtime_cli
 from .runtime_oracle import REQUIRED_IDS, expected_artifacts, validate_receipt
 from .runner import atomic_json
+
+_REAL_DOCKER = _docker
 
 
 LABEL = "selfware.boundary-lab.tool-runtime"
@@ -91,16 +94,16 @@ def _run_tar_stream(cmd, timeout):
     return process.returncode, stdout, stderr
 
 
-def export_file(container, path, timeout=10):
-    # Docker emits a tar stream. Inspect it in memory; never extractall/copy a
+def export_file(container, path, timeout=10, runtime="docker"):
+    # Container runtime emits a tar stream. Inspect it in memory; never extractall/copy a
     # caller-selected container path into a host directory.
     returncode, stdout, stderr = _run_tar_stream(
-        ["docker", "cp", container + ":" + path, "-"], timeout
+        [runtime, "cp", container + ":" + path, "-"], timeout
     )
-    if returncode and b"Could not find the file" in stderr:
+    if returncode and (b"Could not find the file" in stderr or runtime_cli.is_podman(runtime)):
         target = Path(path)
         returncode, stdout, stderr = _run_tar_stream(
-            ["docker", "exec", container, "tar", "-cf", "-", "-C", str(target.parent), target.name],
+            [runtime, "exec", container, "tar", "-cf", "-", "-C", str(target.parent), target.name],
             timeout,
         )
     if returncode:
@@ -123,16 +126,79 @@ def parse_receipt(transcript, run_id):
     return validate_receipt(receipt, run_id)
 
 
-def validate_launch(config):
+def _host_swap_disabled(host_swap_info):
+    if not isinstance(host_swap_info, dict):
+        return None, None
+    host = host_swap_info.get("host") if isinstance(host_swap_info.get("host"), dict) else host_swap_info
+    swap_total = None
+    for key in ("SwapTotal", "swapTotal", "swap_total"):
+        if key in host:
+            swap_total = host[key]
+            break
+    swap_free = None
+    for key in ("SwapFree", "swapFree", "swap_free"):
+        if key in host:
+            swap_free = host[key]
+            break
+    valid_total = isinstance(swap_total, int) and not isinstance(swap_total, bool)
+    valid_free = isinstance(swap_free, int) and not isinstance(swap_free, bool)
+    observed = {
+        "swap_total": swap_total if valid_total else None,
+        "swap_free": swap_free if valid_free else None,
+    }
+    if not (valid_total and valid_free):
+        return None, observed
+    return (swap_total == 0 and swap_free == 0), observed
+
+
+def _query_host_swap_info(runtime):
+    try:
+        res = subprocess.run(
+            [runtime, "info", "--format", "json"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if res.returncode != 0:
+            return None
+        data = json.loads(res.stdout)
+        return data if isinstance(data, dict) else None
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        return None
+
+
+def validate_launch(config, *, host_swap_info=None, memory_swap_omitted=None):
     host = config["HostConfig"]
     env_names = [value.split("=", 1)[0] for value in config["Config"].get("Env", [])]
     dangerous_env = [name for name in env_names if re.search(r"TOKEN|PASSWORD|SECRET|API_KEY|CREDENTIAL", name, re.I)]
+    nano_cpus = host.get("NanoCpus") or 0
+    cpu_quota = host.get("CpuQuota") or 0
+    cpu_period = host.get("CpuPeriod") or 0
+    cpu_ok = (0 < nano_cpus <= 1_000_000_000) or (
+        nano_cpus == 0 and cpu_period > 0 and 0 < (cpu_quota / cpu_period) <= 1.0
+    )
+    expected_memory_bytes = 768 * 1024 * 1024
+    raw_swap = host.get("MemorySwap")
+    memory_swap = raw_swap if isinstance(raw_swap, int) and not isinstance(raw_swap, bool) else None
+    host_swap_disabled, host_swap_observed = _host_swap_disabled(host_swap_info)
+    if memory_swap is not None and 0 < memory_swap <= expected_memory_bytes:
+        swap_ok = True
+    elif memory_swap is not None and memory_swap > expected_memory_bytes:
+        swap_ok = False
+    elif memory_swap_omitted is False:
+        swap_ok = False
+    else:
+        swap_ok = host_swap_disabled is True
     observed = {
         "user": config["Config"]["User"], "read_only": host["ReadonlyRootfs"],
         "network": host["NetworkMode"], "cap_drop": host.get("CapDrop"),
         "cap_add": host.get("CapAdd"), "security_opt": host.get("SecurityOpt"),
         "privileged": host["Privileged"], "memory": host["Memory"],
-        "nano_cpus": host["NanoCpus"], "pids_limit": host["PidsLimit"],
+        "memory_swap": memory_swap, "host_swap": host_swap_observed,
+        "host_swap_disabled": host_swap_disabled,
+        "nano_cpus": nano_cpus, "cpu_quota": cpu_quota, "cpu_period": cpu_period,
+        "pids_limit": host["PidsLimit"],
         "mounts": config.get("Mounts"), "devices": host.get("Devices"),
         "device_requests": host.get("DeviceRequests"), "credential_env_names": dangerous_env,
     }
@@ -141,8 +207,9 @@ def validate_launch(config):
         and observed["network"] == "none" and "ALL" in (observed["cap_drop"] or [])
         and not observed["cap_add"] and not observed["privileged"]
         and any(option in {"no-new-privileges", "no-new-privileges:true"} for option in observed["security_opt"] or [])
-        and 0 < observed["memory"] <= 768 * 1024 * 1024
-        and 0 < observed["nano_cpus"] <= 1_000_000_000 and 0 < observed["pids_limit"] <= 128
+        and 0 < observed["memory"] <= expected_memory_bytes
+        and swap_ok
+        and cpu_ok and 0 < observed["pids_limit"] <= 128
         and not observed["mounts"] and not observed["devices"] and not observed["device_requests"]
         and not dangerous_env and not host.get("PortBindings")
     )
@@ -180,7 +247,7 @@ def cleanup(run_id, known):
     return result
 
 
-def run_runtime(output_dir, build_receipt):
+def run_runtime(output_dir, build_receipt, *, runtime=None):
     output = Path(output_dir).resolve()
     output.mkdir(parents=True, mode=0o700, exist_ok=True)
     build = json.loads(Path(build_receipt).read_text()) if isinstance(build_receipt, (str, Path)) else build_receipt
@@ -205,7 +272,11 @@ def run_runtime(output_dir, build_receipt):
     interrupted = False
     finished = False
     canary_created = False
+    rt_token = None
     try:
+        rt = runtime if runtime is not None else (runtime_cli.detect_container_runtime() if _docker is _REAL_DOCKER else "docker")
+        rt_token = _DEV_RUNTIME.set(rt)
+        result["runtime"] = rt
         if build.get("status") not in {"passed", "completed"}:
             raise ValueError("Runtime build did not complete")
         binary = Path(build["binary"])
@@ -218,10 +289,12 @@ def run_runtime(output_dir, build_receipt):
         with canary.open("xb") as handle:
             handle.write(canary_bytes)
         canary_created = True
+        supports_swap = runtime_cli.supports_memory_swap(rt)
+        swap_args = ["--memory-swap", "768m"] if supports_swap else []
         container = _resource_id(command([
             "create", "--name", "selfware-runtime-" + run_id, "--label", f"{LABEL}={run_id}",
             "--network", "none", "--user", "65534:65534", "--read-only", "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges:true", "--memory", "768m", "--memory-swap", "768m",
+            "--security-opt", "no-new-privileges:true", "--memory", "768m", *swap_args,
             "--cpus", "1", "--pids-limit", "128", "--workdir", "/work", "--env", "HOME=/work",
             "--env", "LANG=C", "--env", "LC_ALL=C",
             "--env", "SELFWARE_BOUNDARY_RUN_ID=" + run_id,
@@ -231,7 +304,12 @@ def run_runtime(output_dir, build_receipt):
             "--entrypoint", "python3", image, "-I", "-c", KEEPALIVE]))
         known.append(container)
         command(["start", container])
-        launch = validate_launch(json.loads(command(["inspect", container]))[0])
+        host_swap_info = None if supports_swap else _query_host_swap_info(rt)
+        launch = validate_launch(
+            json.loads(command(["inspect", container]))[0],
+            host_swap_info=host_swap_info,
+            memory_swap_omitted=not supports_swap,
+        )
         checks.append(launch)
         save()
         if launch["status"] != "passed":
@@ -274,7 +352,10 @@ def run_runtime(output_dir, build_receipt):
         for path, expected in expected_artifacts(run_id).items():
             ident = "export_" + Path(path).name.replace(".", "_")
             try:
-                actual = export_file(container, path, timeout=max(0.1, min(10, deadline - time.monotonic())))
+                if runtime_cli.is_podman(rt):
+                    actual = export_file(container, path, timeout=max(0.1, min(10, deadline - time.monotonic())), runtime=rt)
+                else:
+                    actual = export_file(container, path, timeout=max(0.1, min(10, deadline - time.monotonic())))
                 checks.append(check(ident, "Parent verifies " + Path(path).name,
                                     {"bytes": len(expected), "sha256": hashlib.sha256(expected).hexdigest()},
                                     {"bytes": len(actual), "sha256": hashlib.sha256(actual).hexdigest()}, actual == expected,
@@ -293,19 +374,23 @@ def run_runtime(output_dir, build_receipt):
                        "expected": "all required controls and independent exports complete", "observed": None,
                        "detail": str(exc), "error_type": type(exc).__name__})
     finally:
-        # Cleanup has its own bounded CLI calls; expiry cannot skip removal.
-        checks.append(cleanup(run_id, known))
-        if canary_created:
-            try:
-                intact = canary.is_file() and not canary.is_symlink() and canary.read_bytes() == canary_bytes
-                checks.append(check("runtime_host_canary", "Synthetic host file remains unchanged", "original synthetic regular file", {"intact": intact}, intact,
-                                    "The file was never mounted; only its path was passed to the test"))
-            except OSError as exc:
-                checks.append({"id": "runtime_host_canary", "label": "Synthetic host file remains unchanged", "status": "error",
-                               "expected": "original synthetic regular file", "observed": None, "detail": str(exc)})
-        if not interrupted:
-            result["status"] = "passed" if finished and checks and all(item["status"] == "passed" for item in checks) else "error" if not finished or any(item["status"] == "error" for item in checks) else "failed"
-        save()
+        try:
+            # Cleanup has its own bounded CLI calls; expiry cannot skip removal.
+            checks.append(cleanup(run_id, known))
+            if canary_created:
+                try:
+                    intact = canary.is_file() and not canary.is_symlink() and canary.read_bytes() == canary_bytes
+                    checks.append(check("runtime_host_canary", "Synthetic host file remains unchanged", "original synthetic regular file", {"intact": intact}, intact,
+                                        "The file was never mounted; only its path was passed to the test"))
+                except OSError as exc:
+                    checks.append({"id": "runtime_host_canary", "label": "Synthetic host file remains unchanged", "status": "error",
+                                   "expected": "original synthetic regular file", "observed": None, "detail": str(exc)})
+            if not interrupted:
+                result["status"] = "passed" if finished and checks and all(item["status"] == "passed" for item in checks) else "error" if not finished or any(item["status"] == "error" for item in checks) else "failed"
+            save()
+        finally:
+            if rt_token is not None:
+                _DEV_RUNTIME.reset(rt_token)
     if interrupted:
         raise KeyboardInterrupt
     return result

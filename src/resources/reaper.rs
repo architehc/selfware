@@ -58,6 +58,9 @@ pub struct Listing {
     pub entries: Vec<Entry>,
     /// Why container reconciliation was skipped or incomplete, if it was.
     pub container_check: Option<String>,
+    /// Typed corruption/read error on `resources.json`, if the registry file could not be loaded cleanly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registry_error: Option<String>,
 }
 
 impl Listing {
@@ -145,9 +148,13 @@ pub async fn list(
     reconcile_containers: bool,
     include_released: bool,
 ) -> Listing {
+    let registry_error = registry.try_snapshot().err().map(|e| e.to_string());
     let alive = alive_sessions(registry, driver);
     let snapshot = registry.snapshot();
-    let mut listing = Listing::default();
+    let mut listing = Listing {
+        registry_error,
+        ..Default::default()
+    };
     for resource in &snapshot.resources {
         if resource.state.is_released() && !include_released {
             continue;
@@ -202,6 +209,9 @@ pub struct ReapReport {
     pub drained: Option<DrainReport>,
     pub dry_run: bool,
     pub container_check: Option<String>,
+    /// Typed corruption/read error on `resources.json`, if the registry file could not be loaded cleanly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registry_error: Option<String>,
 }
 
 /// Drain zombies (and, with `include_kept`, kept resources of ended
@@ -217,6 +227,7 @@ pub async fn reap(
     let mut report = ReapReport {
         dry_run,
         container_check: listing.container_check.clone(),
+        registry_error: listing.registry_error.clone(),
         ..Default::default()
     };
     for entry in listing.entries {
@@ -266,11 +277,17 @@ pub async fn reap(
 
 /// Cheap startup check (registry only, no container runtime calls): mark
 /// live entries of ended sessions `Orphaned` and return one line when any
-/// zombies exist. Never stops anything.
+/// zombies exist (or an explicit `WARNING` banner when `resources.json` is
+/// corrupt/unreadable). Never stops anything.
 pub fn startup_report(registry: &ResourceRegistry, driver: &dyn ResourceDriver) -> Option<String> {
+    let corruption_warning = registry.try_unreleased().err().map(|err| {
+        format!(
+            "WARNING: {err} — resource tracking cannot read on-disk history; repair or inspect with `selfware resources`"
+        )
+    });
     let unreleased = registry.unreleased();
     if unreleased.is_empty() {
-        return None;
+        return corruption_warning;
     }
     let alive = alive_sessions(registry, driver);
     let mut kinds: std::collections::BTreeMap<&'static str, usize> = Default::default();
@@ -286,14 +303,18 @@ pub fn startup_report(registry: &ResourceRegistry, driver: &dyn ResourceDriver) 
         }
     }
     if total == 0 {
-        return None;
+        return corruption_warning;
     }
     let breakdown: Vec<String> = kinds.iter().map(|(k, n)| format!("{n} {k}")).collect();
-    Some(format!(
+    let zombie_line = format!(
         "resources: {total} zombie resource{} from earlier tasks ({}) — inspect with `selfware resources --zombies`, clean up with `selfware resources reap`",
         if total == 1 { "" } else { "s" },
         breakdown.join(", ")
-    ))
+    );
+    match corruption_warning {
+        Some(warning) => Some(format!("{warning}\n{zombie_line}")),
+        None => Some(zombie_line),
+    }
 }
 
 /// Record what an ended session left behind, as lifecycle events: a live
@@ -333,12 +354,22 @@ pub fn render_listing(listing: &Listing, zombies_only: bool) -> String {
         .filter(|e| !zombies_only || matches!(e.status, EntryStatus::Zombie(_)))
         .collect();
     let mut out = Vec::new();
+    if let Some(err) = &listing.registry_error {
+        out.push(format!("WARNING: {err}"));
+    }
     if rows.is_empty() {
-        out.push(if zombies_only {
-            "No zombie resources.".to_string()
+        if listing.registry_error.is_some() {
+            out.push(
+                "Registry status unavailable due to corrupt or unreadable registry file."
+                    .to_string(),
+            );
         } else {
-            "No resources recorded.".to_string()
-        });
+            out.push(if zombies_only {
+                "No zombie resources.".to_string()
+            } else {
+                "No resources recorded.".to_string()
+            });
+        }
     }
     for e in &rows {
         let r = &e.resource;
@@ -376,6 +407,9 @@ pub fn render_listing(listing: &Listing, zombies_only: bool) -> String {
 /// Text rendering of a reap (`selfware resources reap`).
 pub fn render_reap(report: &ReapReport) -> String {
     let mut out = Vec::new();
+    if let Some(err) = &report.registry_error {
+        out.push(format!("WARNING: {err}"));
+    }
     if report.candidates.is_empty() {
         out.push("Nothing to reap.".to_string());
     } else if report.dry_run {

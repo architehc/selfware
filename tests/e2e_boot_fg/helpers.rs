@@ -181,6 +181,7 @@ impl IsolatedSelfwareEnv {
                 None
             },
             simulated: true,
+            probed_in_process: false,
         };
         let memory = BootMemorySnapshot {
             selfware_rss_mb: 64,

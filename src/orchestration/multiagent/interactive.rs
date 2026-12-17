@@ -239,6 +239,81 @@ fn build_role_swarm(roles: &[AgentRole]) -> (Swarm, Vec<String>) {
     (swarm, ids)
 }
 
+/// Build the aggregate `Total: ...` summary line for a slice of [`AgentResult`]s.
+///
+/// Only prints an unqualified `Total: N tokens` when every agent result carries
+/// W5 cap-complete provider usage. Whenever one or more agents lacked complete
+/// usage (`usage: None` or W5-incomplete), qualifies a non-zero sum as
+/// `known tokens (incomplete — K agent(s) NOT_MEASURED)` or renders
+/// `Total: NOT_MEASURED` when zero tokens are known.
+pub(crate) fn format_agent_summary_total_line(results: &[AgentResult]) -> Option<String> {
+    if results.is_empty() {
+        return None;
+    }
+
+    let mut total_tokens = 0usize;
+    let mut unmeasured_agents = 0usize;
+    let mut total_cost = 0.0f64;
+    let mut any_cost = false;
+    let mut uncosted_agents = 0usize;
+    let mut total_reasoning = 0usize;
+    let mut any_reasoning = false;
+
+    for result in results {
+        if let Some(usage) = result.usage.as_ref().filter(|u| u.has_w5_token_shape()) {
+            total_tokens = total_tokens.saturating_add(usage.total_tokens);
+            if let Some(r) = usage.reasoning_tokens() {
+                any_reasoning = true;
+                total_reasoning = total_reasoning.saturating_add(r);
+            }
+            if let Some(cost) = usage.cost {
+                any_cost = true;
+                total_cost += cost;
+            } else {
+                uncosted_agents += 1;
+            }
+        } else {
+            unmeasured_agents += 1;
+            if let Some(cost) = result.usage.as_ref().and_then(|u| u.cost) {
+                any_cost = true;
+                total_cost += cost;
+            } else {
+                uncosted_agents += 1;
+            }
+        }
+    }
+
+    let reasoning_str = if any_reasoning {
+        format!(" ({} reasoning)", total_reasoning)
+    } else {
+        String::new()
+    };
+    let cost_str = if any_cost {
+        if uncosted_agents > 0 {
+            format!(", known ${:.6}", total_cost)
+        } else {
+            format!(", ${:.6}", total_cost)
+        }
+    } else {
+        String::new()
+    };
+
+    if unmeasured_agents == 0 {
+        Some(format!(
+            "Total: {total_tokens} tokens{reasoning_str}{cost_str}"
+        ))
+    } else if total_tokens > 0 {
+        Some(format!(
+            "Total: {total_tokens} known tokens{reasoning_str} (incomplete — {unmeasured_agents} agent(s) NOT_MEASURED){cost_str}"
+        ))
+    } else {
+        Some(format!(
+            "Total: NOT_MEASURED ({}; {unmeasured_agents} agent(s) had missing or incomplete provider token usage){cost_str}",
+            super::view::NOT_MEASURED
+        ))
+    }
+}
+
 /// Print an honest per-agent results summary: a table of each agent's role,
 /// outcome, measured duration and provider-reported tokens (`—` when the
 /// provider reported none), then provider-reported cost/reasoning per agent
@@ -257,22 +332,11 @@ pub fn print_agent_summary(results: &[AgentResult]) {
     let mut sorted: Vec<&AgentResult> = results.iter().collect();
     sorted.sort_by_key(|r| r.agent_id);
 
-    let mut any_usage = false;
-    let mut total_tokens = 0usize;
-    let mut total_cost = 0.0f64;
-    let mut any_cost = false;
-    let mut total_reasoning = 0usize;
-    let mut any_reasoning = false;
-
     for result in sorted {
         let tag = super::view::agent_tag(result.agent_id, result.role);
-        if let Some(usage) = &result.usage {
-            any_usage = true;
-            total_tokens += usage.total_tokens;
+        if let Some(usage) = result.usage.as_ref().filter(|u| u.has_w5_token_shape()) {
             let mut details = Vec::new();
             if let Some(r) = usage.reasoning_tokens() {
-                any_reasoning = true;
-                total_reasoning = total_reasoning.saturating_add(r);
                 // Label an estimate as one (AGENTS.md §3/§4).
                 if usage.is_estimated_reasoning() {
                     details.push(format!("~{} reasoning tokens (estimated)", r));
@@ -281,8 +345,6 @@ pub fn print_agent_summary(results: &[AgentResult]) {
                 }
             }
             if let Some(cost) = usage.cost {
-                any_cost = true;
-                total_cost += cost;
                 details.push(format!("${:.6}", cost));
             }
             if !details.is_empty() {
@@ -296,20 +358,8 @@ pub fn print_agent_summary(results: &[AgentResult]) {
         }
     }
 
-    if any_usage {
-        let reasoning_str = if any_reasoning {
-            format!(" ({} reasoning)", total_reasoning)
-        } else {
-            String::new()
-        };
-        if any_cost {
-            println!(
-                "  Total: {} tokens{}, ${:.6}",
-                total_tokens, reasoning_str, total_cost
-            );
-        } else {
-            println!("  Total: {} tokens{}", total_tokens, reasoning_str);
-        }
+    if let Some(total_line) = format_agent_summary_total_line(results) {
+        println!("  {total_line}");
     }
 }
 
@@ -360,7 +410,10 @@ fn spawn_tagged_event_printer(
                 total_duration,
             } = &event
             {
-                let success_count = results.iter().filter(|r| r.success).count();
+                let success_count = results
+                    .iter()
+                    .filter(|r| r.success && !r.content.trim().is_empty())
+                    .count();
                 println!(
                     "\n{} {}/{} agents completed in {:.2}s",
                     summary_label.bright_cyan(),
@@ -372,6 +425,37 @@ fn spawn_tagged_event_printer(
             }
         }
     })
+}
+
+/// Count `(succeeded, failed, skipped)` task results using the exact same
+/// outcome classification as [`super::view::summary_table_rows`].
+pub(crate) fn summarize_task_outcomes(results: &[AgentResult]) -> (usize, usize, usize) {
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    for r in results {
+        if r.success && !r.content.trim().is_empty() {
+            succeeded += 1;
+        } else if r.error.as_deref().is_some_and(|e| e.starts_with("skipped")) {
+            skipped += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    (succeeded, failed, skipped)
+}
+
+/// Format `/status` output for interactive multi-agent chat with honest
+/// succeeded, failed, and skipped task counts.
+pub(crate) fn format_multiagent_status(
+    agent_count: usize,
+    max_concurrency: usize,
+    results: &[AgentResult],
+) -> String {
+    let (succeeded, failed, skipped) = summarize_task_outcomes(results);
+    format!(
+        "Status:\n  Agents: {agent_count}\n  Max Concurrency: {max_concurrency}\n  Succeeded Tasks: {succeeded} (Failed: {failed}, Skipped: {skipped})"
+    )
 }
 
 impl MultiAgentChat {
@@ -526,10 +610,14 @@ impl MultiAgentChat {
                 if input == "/status" {
                     let agents = self.agents.read().await;
                     let results = self.results.lock().await;
-                    println!("Status:");
-                    println!("  Agents: {}", agents.len());
-                    println!("  Max Concurrency: {}", self.config.max_concurrency);
-                    println!("  Completed Tasks: {}", results.len());
+                    println!(
+                        "{}",
+                        format_multiagent_status(
+                            agents.len(),
+                            self.config.max_concurrency,
+                            &results
+                        )
+                    );
                     continue;
                 }
 
@@ -998,7 +1086,8 @@ impl MultiAgentChat {
             //    the next task can be assigned.
             for result in &results {
                 if let Some(agent_id) = swarm_agent_ids.get(result.agent_id) {
-                    swarm.complete_task(&task_id, agent_id, result.content.clone(), result.success);
+                    let succeeded = result.success && !result.content.trim().is_empty();
+                    swarm.complete_task(&task_id, agent_id, result.content.clone(), succeeded);
                 }
             }
 

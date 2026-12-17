@@ -842,7 +842,19 @@ fn progress_history(task: &str) -> Vec<Message> {
             "file_read",
             serde_json::json!({"path": "./tests/parser_test.rs", "line_range": [1, 40]}),
         ),
-        read_result("c2", "#[test] fn t() {}"),
+        Message::tool(
+            serde_json::json!({
+                "content": (1..=40)
+                    .map(|i| format!("#[test] fn t_{i}() {{}}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                "lines_returned": 40,
+                "total_lines": 60,
+                "truncated": false
+            })
+            .to_string(),
+            "c2",
+        ),
         call(
             "c3",
             "grep_search",
@@ -946,7 +958,7 @@ fn work_ledger_observe_is_idempotent() {
 fn work_ledger_reread_of_unchanged_file_with_new_range_is_recorded() {
     let mut ledger = WorkLedger::new();
     ledger.begin_turn(Some("task"));
-    let body = "line\n".repeat(50);
+    let body = "line\n".repeat(51);
     let mut history = vec![
         Message::system("sys"),
         Message::user("task"),
@@ -1367,17 +1379,29 @@ fn work_ledger_same_range_with_new_content_invalidates_old_coverage() {
     let mut ledger = WorkLedger::new();
     ledger.begin_turn(Some("task"));
     let mut history = vec![Message::system("sys"), Message::user("task")];
+    let v1_a = (1..=10)
+        .map(|i| format!("v1 a {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let v1_b = (20..=30)
+        .map(|i| format!("v1 b {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let v2_a = (1..=10)
+        .map(|i| format!("v2 a {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
     history.extend(tool_pair(
         "a",
         "file_read",
         serde_json::json!({"path": "src/x.rs", "line_range": [1, 10]}),
-        serde_json::json!({"content": "v1 a\n", "total_lines": null, "has_more": true}),
+        serde_json::json!({"content": v1_a, "total_lines": null, "has_more": true}),
     ));
     history.extend(tool_pair(
         "b",
         "file_read",
         serde_json::json!({"path": "src/x.rs", "line_range": [20, 30]}),
-        serde_json::json!({"content": "v1 b\n", "total_lines": null, "has_more": true}),
+        serde_json::json!({"content": v1_b, "total_lines": null, "has_more": true}),
     ));
     ledger.observe(&history, None);
     ledger.absorb_summary("- src/x.rs: version one has the retry loop");
@@ -1388,7 +1412,7 @@ fn work_ledger_same_range_with_new_content_invalidates_old_coverage() {
         "c",
         "file_read",
         serde_json::json!({"path": "src/x.rs", "line_range": [1, 10]}),
-        serde_json::json!({"content": "v2 a\n", "total_lines": null, "has_more": true}),
+        serde_json::json!({"content": v2_a, "total_lines": null, "has_more": true}),
     ));
     ledger.observe(&history, None);
     let entry = &ledger.files()[0];
@@ -2435,4 +2459,203 @@ fn work_ledger_tracks_and_renders_count_cap_evictions_within_budget() {
             "cap-eviction footer must survive within {budget}-token budget:\n{bounded}"
         );
     }
+}
+
+#[test]
+fn work_ledger_clamps_short_bodies_and_shown_ranges_across_live_compacted_and_resume_observe() {
+    use crate::agent::result_compaction::{build_stub, ContextPresence, COMPACTED_RESULT_KEY};
+
+    // Case 1: `{"content":"l1\nl2\nl3","total_lines":12}` delivers only lines 1-3, never whole_file.
+    let short_payload = serde_json::json!({
+        "content": "l1\nl2\nl3",
+        "total_lines": 12
+    })
+    .to_string();
+    let live_short_history = vec![
+        Message::system("sys"),
+        Message::user("inspect short.rs"),
+        call(
+            "s1",
+            "file_read",
+            serde_json::json!({"path": "src/short.rs"}),
+        ),
+        Message::tool(short_payload.clone(), "s1"),
+    ];
+    let mut live_ledger = WorkLedger::new();
+    live_ledger.begin_turn(Some("inspect short.rs"));
+    live_ledger.observe(&live_short_history, None);
+    assert_eq!(live_ledger.files().len(), 1);
+    assert!(!live_ledger.files()[0].whole_file);
+    assert_eq!(live_ledger.files()[0].ranges, vec![(1, 3)]);
+    assert_eq!(live_ledger.files()[0].total_lines, Some(12));
+
+    let presence_short = ContextPresence::from_messages(&live_short_history, &|p| p.to_string());
+    assert!(!presence_short.whole("src/short.rs"));
+    assert_eq!(presence_short.ranges("src/short.rs"), vec![(1, 3)]);
+    let rendered_short = live_ledger
+        .render_with(2_000, Some(&presence_short))
+        .expect("ledger renders");
+    assert!(
+        !rendered_short.contains("— whole file"),
+        "short body must never render as whole file: {rendered_short}"
+    );
+    assert!(
+        rendered_short.contains("src/short.rs — lines 1-3 of 12"),
+        "{rendered_short}"
+    );
+    assert!(
+        rendered_short.contains("[in context: lines 1-3 only — other lines NOT in context]"),
+        "{rendered_short}"
+    );
+
+    // Resume `observe` on a fresh ledger (simulating checkpoint restore) and `restore_compacted_read` on stub.
+    let mut resumed_short = WorkLedger::new();
+    resumed_short.observe(&live_short_history, None);
+    assert!(!resumed_short.files()[0].whole_file);
+    assert_eq!(resumed_short.files()[0].ranges, vec![(1, 3)]);
+
+    let short_stub = build_stub(
+        "file_read",
+        r#"{"path":"src/short.rs"}"#,
+        &short_payload,
+        400,
+        None,
+    );
+    let stub_short_history = vec![
+        Message::system("sys"),
+        Message::user("inspect short.rs"),
+        call(
+            "s1",
+            "file_read",
+            serde_json::json!({"path": "src/short.rs"}),
+        ),
+        Message::tool(short_stub, "s1"),
+    ];
+    let mut restored_stub_short = WorkLedger::new();
+    restored_stub_short.observe(&stub_short_history, None);
+    assert!(!restored_stub_short.files()[0].whole_file);
+    assert_eq!(restored_stub_short.files()[0].ranges, vec![(1, 3)]);
+
+    // Case 2: `{"content":"x","total_lines":900,"shown_line_range":[1,300]}` clamps to 1-1 across
+    // live observe, compacted `truncated` payload, compacted `stub` payload, and resume observe.
+    let inflated_shown = serde_json::json!({
+        "content": "x",
+        "total_lines": 900,
+        "shown_line_range": [1, 300]
+    })
+    .to_string();
+    let live_shown_history = vec![
+        Message::system("sys"),
+        Message::user("inspect big.rs"),
+        call("b1", "file_read", serde_json::json!({"path": "src/big.rs"})),
+        Message::tool(inflated_shown.clone(), "b1"),
+    ];
+    let mut live_shown_ledger = WorkLedger::new();
+    live_shown_ledger.observe(&live_shown_history, None);
+    assert!(!live_shown_ledger.files()[0].whole_file);
+    assert_eq!(live_shown_ledger.files()[0].ranges, vec![(1, 1)]);
+
+    let truncated_shown = serde_json::json!({
+        COMPACTED_RESULT_KEY: "truncated",
+        "path": "src/big.rs",
+        "content": "x",
+        "total_lines": 900,
+        "shown_line_range": [1, 300]
+    })
+    .to_string();
+    let truncated_history = vec![
+        Message::system("sys"),
+        Message::user("inspect big.rs"),
+        call("b1", "file_read", serde_json::json!({"path": "src/big.rs"})),
+        Message::tool(truncated_shown, "b1"),
+    ];
+    let mut restored_trunc = WorkLedger::new();
+    restored_trunc.observe(&truncated_history, None);
+    assert!(!restored_trunc.files()[0].whole_file);
+    assert_eq!(restored_trunc.files()[0].ranges, vec![(1, 1)]);
+
+    let shown_stub = build_stub(
+        "file_read",
+        r#"{"path":"src/big.rs"}"#,
+        &inflated_shown,
+        400,
+        None,
+    );
+    let shown_stub_history = vec![
+        Message::system("sys"),
+        Message::user("inspect big.rs"),
+        call("b1", "file_read", serde_json::json!({"path": "src/big.rs"})),
+        Message::tool(shown_stub, "b1"),
+    ];
+    let mut restored_shown_stub = WorkLedger::new();
+    restored_shown_stub.observe(&shown_stub_history, None);
+    assert!(!restored_shown_stub.files()[0].whole_file);
+    assert_eq!(restored_shown_stub.files()[0].ranges, vec![(1, 1)]);
+}
+
+#[test]
+fn work_ledger_render_with_presence_never_claims_whole_or_missing_lines_when_ranged_reads_cover_all_lines(
+) {
+    use crate::agent::result_compaction::ContextPresence;
+
+    // Two ranged reads covering lines 1-2 and 3-4 of a 4-line file:
+    // - `WorkLedger` promotes `entry.whole_file = true` (all 4 lines read across ranges),
+    // - `ContextPresence::whole` remains `false` (each message was a ranged read),
+    // - `render_with_presence` must NOT emit `whole file (4 lines)` while `!presence.whole`,
+    //   and must NOT claim `other lines NOT in context` when merged presence ranges cover `1..=4`.
+    let history = vec![
+        Message::system("sys"),
+        Message::user("inspect four.rs"),
+        call(
+            "r1",
+            "file_read",
+            serde_json::json!({"path": "src/four.rs", "line_range": [1, 2]}),
+        ),
+        Message::tool(
+            serde_json::json!({
+                "content": "fn one() {}\nfn two() {}",
+                "lines_returned": 2,
+                "total_lines": 4,
+                "truncated": false
+            })
+            .to_string(),
+            "r1",
+        ),
+        call(
+            "r2",
+            "file_read",
+            serde_json::json!({"path": "src/four.rs", "line_range": [3, 4]}),
+        ),
+        Message::tool(
+            serde_json::json!({
+                "content": "fn three() {}\nfn four() {}",
+                "lines_returned": 2,
+                "total_lines": 4,
+                "truncated": false
+            })
+            .to_string(),
+            "r2",
+        ),
+    ];
+    let mut ledger = WorkLedger::new();
+    ledger.observe(&history, None);
+    assert!(ledger.files()[0].whole_file);
+
+    let presence = ContextPresence::from_messages(&history, &|p| p.to_string());
+    assert!(!presence.whole("src/four.rs"));
+    assert_eq!(presence.ranges("src/four.rs"), vec![(1, 4)]);
+
+    let rendered = ledger.render_with(2_000, Some(&presence)).expect("renders");
+    assert!(
+        !rendered.contains("— whole file"),
+        "must not emit `whole file` when `!presence.whole`: {rendered}"
+    );
+    assert!(
+        !rendered.contains("other lines NOT in context"),
+        "must not claim lines are missing when merged ranges cover 1..=total_lines: {rendered}"
+    );
+    assert!(
+        rendered.contains("lines 1-4 of 4") && rendered.contains("[in context: lines 1-4"),
+        "{rendered}"
+    );
 }

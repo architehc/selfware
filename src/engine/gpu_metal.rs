@@ -346,22 +346,12 @@ pub struct MetalDeviceInfo {
 
 impl MetalDeviceInfo {
     /// Hardware simdgroup execution width: returns the measured
-    /// `threadExecutionWidth` when compiled pipelines have been probed (e.g.
-    /// `32` on physical Apple Silicon and Apple Virtualization `Apple Paravirtual device`),
-    /// falling back to `32` on `Apple7+` / `Metal4` family metadata or `0` otherwise.
+    /// `[MTLComputePipelineState threadExecutionWidth]` ONLY (`0` before a
+    /// compiled Metal compute pipeline is probed — never inferred from GPU
+    /// family metadata).
     #[inline]
     pub fn simd_width(&self) -> u32 {
-        if self.measured_simd_width != 0 {
-            self.measured_simd_width
-        } else if self.supports_apple7
-            || self.supports_apple8
-            || self.supports_apple9
-            || self.supports_metal4
-        {
-            32
-        } else {
-            0
-        }
+        self.measured_simd_width
     }
 
     /// Concise highest Apple/Metal GPU family label supported by this device.
@@ -579,6 +569,10 @@ fn validate_gate_mul(gate_len: usize, up_len: usize, out_len: usize, op_name: &s
 /// verify it fits within the queried device `max_tg_mem_bytes` limit.
 #[cfg(any(target_os = "macos", target_os = "ios", test))]
 fn align_threadgroup_mem_16(bytes: usize, max_tg_mem_bytes: usize, label: &str) -> Result<usize> {
+    ensure!(
+        max_tg_mem_bytes > 0,
+        "Metal {label} threadgroup memory limit is unmeasured (0 B)"
+    );
     let rounded = bytes
         .max(16)
         .checked_add(15)
@@ -592,20 +586,42 @@ fn align_threadgroup_mem_16(bytes: usize, max_tg_mem_bytes: usize, label: &str) 
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios", test))]
-fn align_tg_mem_bytes(bytes: usize, label: &str) -> Result<usize> {
-    align_threadgroup_mem_16(bytes, 32_768, label)
+fn align_tg_mem_bytes(bytes: usize, max_tg_mem_bytes: usize) -> Result<usize> {
+    align_threadgroup_mem_16(bytes, max_tg_mem_bytes, "threadgroup")
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios", test))]
-fn validate_hadamard(dim: usize, block_size: usize, signs_len: Option<usize>) -> Result<()> {
+fn validate_device_max_tg_mem_bytes(raw_max_tg_mem: usize, device_name: &str) -> Result<usize> {
+    if raw_max_tg_mem == 0 || raw_max_tg_mem < 16_384 {
+        bail!(
+            "Metal device `{device_name}` maxThreadgroupMemoryLength ({raw_max_tg_mem}) is unmeasured or below required 16 KiB"
+        );
+    }
+    Ok(raw_max_tg_mem)
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+fn validate_hadamard(
+    dim: usize,
+    block_size: usize,
+    signs_len: Option<usize>,
+    max_tg_mem_bytes: usize,
+) -> Result<()> {
     // Metal's setThreadgroupMemoryLength:atIndex: requires a 16-byte multiple;
     // block_size == 2 would allocate 8 bytes, so minimum legal power-of-two block_size is 4.
     if block_size < 4 || !block_size.is_power_of_two() {
         bail!("Metal prism_hadamard block_size must be a power of two >= 4, got {block_size}");
     }
     ensure!(
-        block_size <= 8192,
-        "Metal prism_hadamard block_size {block_size} exceeds 8192 threadgroup memory limit"
+        max_tg_mem_bytes > 0,
+        "Metal prism_hadamard threadgroup memory limit is unmeasured (0 B)"
+    );
+    let tg_bytes = block_size
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| anyhow::anyhow!("Metal prism_hadamard threadgroup memory overflow"))?;
+    ensure!(
+        tg_bytes <= max_tg_mem_bytes,
+        "Metal prism_hadamard block_size {block_size} ({tg_bytes} B) exceeds probed threadgroup memory limit ({max_tg_mem_bytes} B)"
     );
     ensure!(
         dim > 0 && dim.is_multiple_of(block_size),
@@ -735,6 +751,7 @@ fn validate_gdn_recurrent(
     key_dim: usize,
     val_dim: usize,
     rms_eps: f32,
+    max_tg_mem_bytes: usize,
 ) -> Result<usize> {
     ensure!(
         num_k_heads > 0 && num_v_heads > 0 && num_v_heads.is_multiple_of(num_k_heads),
@@ -756,7 +773,7 @@ fn validate_gdn_recurrent(
     let tg_bytes = tg_floats
         .checked_mul(4)
         .ok_or_else(|| anyhow::anyhow!("Metal gdn_recurrent_step threadgroup memory overflow"))?;
-    align_tg_mem_bytes(tg_bytes, "gdn_recurrent_step")
+    align_tg_mem_bytes(tg_bytes, max_tg_mem_bytes)
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios", test))]
@@ -1071,13 +1088,14 @@ mod imp {
 
     use super::{
         align_threadgroup_mem_16, enter_command_buffer_scope, is_gpu_backgrounded,
-        validate_bonsai_full_attn, validate_dense_scalar_qtype, validate_f16_buf_slice,
-        validate_f32_buf_slice, validate_flash_attn_decode, validate_gate_mul, validate_gdn_conv1d,
-        validate_gdn_recurrent, validate_gemma3_qkv_prep, validate_hadamard,
-        validate_kv_write_compressed, validate_lfm3_head_gate, validate_lfm3_qkv_prep,
-        validate_lfm3_shortconv, validate_matvec_geometry, validate_moe_weighted_sum,
-        validate_multi_token_geometry, validate_rmsnorm, validate_situ_glu_batch,
-        validate_u8_buf_slice, MetalDeviceInfo, MetalLifecycleError, MetalMatvecJob, MetalPod,
+        validate_bonsai_full_attn, validate_dense_scalar_qtype, validate_device_max_tg_mem_bytes,
+        validate_f16_buf_slice, validate_f32_buf_slice, validate_flash_attn_decode,
+        validate_gate_mul, validate_gdn_conv1d, validate_gdn_recurrent, validate_gemma3_qkv_prep,
+        validate_hadamard, validate_kv_write_compressed, validate_lfm3_head_gate,
+        validate_lfm3_qkv_prep, validate_lfm3_shortconv, validate_matvec_geometry,
+        validate_moe_weighted_sum, validate_multi_token_geometry, validate_rmsnorm,
+        validate_situ_glu_batch, validate_u8_buf_slice, MetalDeviceInfo, MetalLifecycleError,
+        MetalMatvecJob, MetalPod,
     };
     use crate::engine::gguf_preflight::GgmlType;
     use crate::engine::iq_lowbit::{IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3XXS_GRID};
@@ -3215,7 +3233,12 @@ mod imp {
             dim: usize,
             block_size: usize,
         ) -> Result<()> {
-            validate_hadamard(dim, block_size, signs.map(|_| dim))?;
+            validate_hadamard(
+                dim,
+                block_size,
+                signs.map(|_| dim),
+                self.backend.max_tg_mem_bytes,
+            )?;
             validate_f32_buf_slice(
                 data.byte_len(),
                 data_byte_offset,
@@ -3473,8 +3496,14 @@ mod imp {
             rms_eps: f32,
             gdn_v_grouped: bool,
         ) -> Result<()> {
-            let tg_mem_bytes =
-                validate_gdn_recurrent(num_k_heads, num_v_heads, key_dim, val_dim, rms_eps)?;
+            let tg_mem_bytes = validate_gdn_recurrent(
+                num_k_heads,
+                num_v_heads,
+                key_dim,
+                val_dim,
+                rms_eps,
+                self.backend.max_tg_mem_bytes,
+            )?;
             let (ssm_a_type, ssm_a_elem_bytes) =
                 validate_dense_scalar_qtype(ssm_a_qtype, "gdn_recurrent_step ssm_a")?;
             let (ssm_dt_bias_type, ssm_dt_elem_bytes) =
@@ -6529,6 +6558,22 @@ mod imp {
             *AVAILABLE.get_or_init(|| Self::try_new().is_ok())
         }
 
+        /// Query `[MTLDevice recommendedMaxWorkingSetSize]` in MiB from the live
+        /// system default Metal GPU without compiling MSL pipelines. Returns `None`
+        /// when no Metal GPU device exists or when the driver reports `0`.
+        pub fn probe_recommended_working_set_mb() -> Option<u64> {
+            static WS_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+            *WS_MB.get_or_init(|| {
+                let _pool = AutoreleasePoolGuard::new();
+                // SAFETY: `MTLCreateSystemDefaultDevice` returns a +1 retained `MTLDevice` or nil.
+                let dev_ptr = unsafe { MTLCreateSystemDefaultDevice() };
+                let device = unsafe { OwnedObjc::from_owned(dev_ptr) }?;
+                let info = unsafe { query_device_info(device.as_ptr()) };
+                let mb = info.recommended_max_working_set_bytes / (1024 * 1024);
+                (mb > 0).then_some(mb)
+            })
+        }
+
         /// Returns `true` if `gpu_metal` has a compiled MSL compute kernel for `qtype`.
         #[inline]
         pub fn supports_qtype(qtype: GgmlType) -> bool {
@@ -6570,16 +6615,7 @@ mod imp {
             );
             let raw_max_tg_mem =
                 unsafe { msg_usize_0(device.as_ptr(), sel(c"maxThreadgroupMemoryLength")) };
-            let max_tg_mem_bytes = if raw_max_tg_mem == 0 {
-                32_768
-            } else {
-                raw_max_tg_mem
-            };
-            ensure!(
-                max_tg_mem_bytes >= 16_384,
-                "Metal device `{}` maxThreadgroupMemoryLength ({max_tg_mem_bytes}) is below required 16 KiB",
-                info.name
-            );
+            let max_tg_mem_bytes = validate_device_max_tg_mem_bytes(raw_max_tg_mem, &info.name)?;
             debug!(
                 gpu = %info.name,
                 unified = info.has_unified_memory,
@@ -7629,7 +7665,12 @@ mod imp {
             if is_gpu_backgrounded() {
                 return Err(MetalLifecycleError::BackgroundExecutionPaused.into());
             }
-            validate_hadamard(data.len(), block_size, signs.map(|s| s.len()))?;
+            validate_hadamard(
+                data.len(),
+                block_size,
+                signs.map(|s| s.len()),
+                self.inner.max_tg_mem_bytes,
+            )?;
             let dim = data.len();
             let bytes = std::mem::size_of_val(data);
             let mut pool_guard = self
@@ -14067,6 +14108,11 @@ mod imp {
             bail!("{UNAVAILABLE_MSG}")
         }
 
+        /// Always returns `None` on non-Apple targets.
+        pub fn probe_recommended_working_set_mb() -> Option<u64> {
+            None
+        }
+
         #[inline]
         pub fn device_info(&self) -> &MetalDeviceInfo {
             &self.info
@@ -14257,19 +14303,42 @@ mod tests {
         assert!(validate_rmsnorm(16, 16, 16, 0.0).is_err());
         assert!(validate_gate_mul(0, 0, 0, "silu_mul").is_err());
         assert!(validate_gate_mul(16, 8, 16, "geglu_mul").is_err());
-        assert!(validate_hadamard(128, 2, None).is_err());
-        assert!(validate_hadamard(4, 4, None).is_ok());
-        assert!(validate_hadamard(128, 128, None).is_ok());
-        assert!(validate_hadamard(8192, 8192, None).is_ok());
-        assert!(validate_hadamard(128, 100, None).is_err());
-        assert!(validate_hadamard(130, 128, None).is_err());
-        assert!(validate_hadamard(128, 128, Some(64)).is_err());
-        assert_eq!(align_tg_mem_bytes(8, "test").unwrap(), 16);
-        assert_eq!(align_tg_mem_bytes(72, "test").unwrap(), 80);
-        assert_eq!(align_tg_mem_bytes(88, "test").unwrap(), 96);
-        assert_eq!(align_tg_mem_bytes(32_768, "test").unwrap(), 32_768);
-        assert!(align_tg_mem_bytes(32_769, "test").is_err());
-        assert_eq!(validate_gdn_recurrent(1, 1, 1, 1, 1e-6).unwrap() % 16, 0);
+        assert!(validate_hadamard(128, 2, None, 32_768).is_err());
+        assert!(validate_hadamard(4, 4, None, 0).is_err());
+        assert!(validate_hadamard(4, 4, None, 16_384).is_ok());
+        assert!(validate_hadamard(128, 128, None, 16_384).is_ok());
+        assert!(validate_hadamard(8192, 8192, None, 0).is_err());
+        assert!(validate_hadamard(8192, 8192, None, 16_384).is_err());
+        assert!(validate_hadamard(8192, 8192, None, 32_768).is_ok());
+        assert!(validate_hadamard(16_384, 16_384, None, 32_768).is_err());
+        assert!(validate_hadamard(16_384, 16_384, None, 65_536).is_ok());
+        assert!(validate_hadamard(128, 100, None, 32_768).is_err());
+        assert!(validate_hadamard(130, 128, None, 32_768).is_err());
+        assert!(validate_hadamard(128, 128, Some(64), 32_768).is_err());
+        assert!(validate_device_max_tg_mem_bytes(0, "unmeasured").is_err());
+        assert!(validate_device_max_tg_mem_bytes(16_383, "below_floor").is_err());
+        assert_eq!(
+            validate_device_max_tg_mem_bytes(16_384, "min_floor").unwrap(),
+            16_384
+        );
+        assert_eq!(
+            validate_device_max_tg_mem_bytes(32_768, "apple7").unwrap(),
+            32_768
+        );
+        assert!(align_tg_mem_bytes(8, 0).is_err());
+        assert_eq!(align_tg_mem_bytes(8, 32_768).unwrap(), 16);
+        assert_eq!(align_tg_mem_bytes(72, 32_768).unwrap(), 80);
+        assert_eq!(align_tg_mem_bytes(88, 32_768).unwrap(), 96);
+        assert_eq!(align_tg_mem_bytes(32_768, 32_768).unwrap(), 32_768);
+        assert!(align_tg_mem_bytes(32_769, 32_768).is_err());
+        assert_eq!(align_tg_mem_bytes(49_152, 65_536).unwrap(), 49_152);
+        assert_eq!(align_tg_mem_bytes(65_536, 65_536).unwrap(), 65_536);
+        assert!(align_tg_mem_bytes(65_537, 65_536).is_err());
+        assert_eq!(
+            validate_gdn_recurrent(1, 1, 1, 1, 1e-6, 32_768).unwrap() % 16,
+            0
+        );
+        assert!(validate_gdn_recurrent(1, 1, 1, 1, 1e-6, 0).is_err());
 
         fn assert_metal_pod<T: MetalPod>() {}
         assert_metal_pod::<u8>();
@@ -14314,8 +14383,9 @@ mod tests {
         assert!(validate_gdn_conv1d(10240, 4, 3).is_err());
         assert!(validate_gdn_conv1d(10240, 1, 0).is_ok());
         assert!(validate_gdn_conv1d(10240, 1, 1).is_err());
-        assert!(validate_gdn_recurrent(16, 48, 128, 128, 1e-6).is_ok());
-        assert!(validate_gdn_recurrent(16, 47, 128, 128, 1e-6).is_err());
+        assert!(validate_gdn_recurrent(16, 48, 128, 128, 1e-6, 32_768).is_ok());
+        assert!(validate_gdn_recurrent(16, 48, 128, 128, 1e-6, 0).is_err());
+        assert!(validate_gdn_recurrent(16, 47, 128, 128, 1e-6, 32_768).is_err());
         assert!(validate_bonsai_full_attn(24, 4, 256, 64, 10_000_000.0, 1e-6).is_ok());
         assert!(validate_bonsai_full_attn(24, 5, 256, 64, 10_000_000.0, 1e-6).is_err());
         assert!(validate_bonsai_full_attn(24, 4, 256, 65, 10_000_000.0, 1e-6).is_err());
@@ -14344,8 +14414,9 @@ mod tests {
 
     #[test]
     fn unit_hadamard_and_align_threadgroup_mem_16_invariants() {
-        assert!(validate_hadamard(128, 2, None).is_err());
-        assert!(validate_hadamard(128, 4, None).is_ok());
+        assert!(validate_hadamard(128, 2, None, 32_768).is_err());
+        assert!(validate_hadamard(128, 4, None, 0).is_err());
+        assert!(validate_hadamard(128, 4, None, 32_768).is_ok());
         assert_eq!(align_threadgroup_mem_16(1, 32_768, "hadamard").unwrap(), 16);
         assert_eq!(align_threadgroup_mem_16(8, 32_768, "hadamard").unwrap(), 16);
         assert_eq!(
@@ -14388,16 +14459,22 @@ mod tests {
 
         let def = MetalDeviceInfo::default();
         assert_eq!(def.simd_width(), 0);
-        let apple_gpu = MetalDeviceInfo {
+        let unprobed_apple_gpu = MetalDeviceInfo {
             name: "Apple M3 Max".into(),
             has_unified_memory: true,
             max_threads_per_threadgroup: 1024,
             supports_apple7: true,
             supports_apple8: true,
             supports_apple9: true,
+            supports_metal4: true,
             ..MetalDeviceInfo::default()
         };
-        assert_eq!(apple_gpu.simd_width(), 32);
+        assert_eq!(unprobed_apple_gpu.simd_width(), 0);
+        let probed_apple_gpu = MetalDeviceInfo {
+            measured_simd_width: 32,
+            ..unprobed_apple_gpu
+        };
+        assert_eq!(probed_apple_gpu.simd_width(), 32);
     }
 
     #[test]

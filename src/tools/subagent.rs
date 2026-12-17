@@ -7,7 +7,7 @@
 //! depth (`depth < max_subagent_depth`).
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as SyncRwLock};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -15,7 +15,12 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::config::Config;
+use crate::safety::taint_airlock::SessionTaintState;
 use crate::safety::SafetyChecker;
+pub use crate::supervision::run_supervisor::CascadeTier;
+use crate::supervision::run_supervisor::{
+    current_inherited_subagent_taint, record_current_subagent_taint,
+};
 use crate::supervision::{
     RunId, RunSupervisor, SteerOutcome, SubagentOutcome, SubagentSnapshot, SubagentStartSpec,
 };
@@ -31,12 +36,14 @@ pub struct SubagentTool {
     max_depth: usize,
     workspace_root: WorkspaceRoot,
     parent_id: Option<RunId>,
+    session_taint: Arc<SyncRwLock<SessionTaintState>>,
 }
 
 impl Default for SubagentTool {
     fn default() -> Self {
         let config = Config::default();
         let max_depth = config.agent.max_subagent_depth;
+        let initial_taint = current_inherited_subagent_taint().unwrap_or_default();
         Self {
             supervisor: Arc::new(RunSupervisor::new()),
             config,
@@ -44,6 +51,7 @@ impl Default for SubagentTool {
             max_depth,
             workspace_root: WorkspaceRoot::follow_process_cwd(),
             parent_id: None,
+            session_taint: Arc::new(SyncRwLock::new(initial_taint)),
         }
     }
 }
@@ -59,6 +67,7 @@ impl SubagentTool {
         workspace_root: WorkspaceRoot,
         parent_id: Option<RunId>,
     ) -> Self {
+        let initial_taint = current_inherited_subagent_taint().unwrap_or_default();
         Self {
             supervisor,
             config,
@@ -66,7 +75,57 @@ impl SubagentTool {
             max_depth,
             workspace_root,
             parent_id,
+            session_taint: Arc::new(SyncRwLock::new(initial_taint)),
         }
+    }
+
+    /// Share a live parent `SessionTaintState` handle so spawned subagents inherit
+    /// current session taint and propagate child taint back monotonically on completion.
+    pub fn with_session_taint_handle(
+        mut self,
+        session_taint: Arc<SyncRwLock<SessionTaintState>>,
+    ) -> Self {
+        if let Some(inherited) = current_inherited_subagent_taint() {
+            if inherited.is_tainted() {
+                session_taint
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .merge(&inherited);
+            }
+        }
+        self.session_taint = session_taint;
+        self
+    }
+
+    /// Seed an initial `SessionTaintState` snapshot onto this `SubagentTool`.
+    pub fn with_session_taint(self, taint: SessionTaintState) -> Self {
+        self.merge_child_taint(&taint);
+        self
+    }
+
+    /// Snapshot the effective `SessionTaintState` (merging any active task-local subagent taint).
+    pub fn session_taint(&self) -> SessionTaintState {
+        let mut snap = self
+            .session_taint
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(active) = current_inherited_subagent_taint() {
+            snap.merge(&active);
+        }
+        snap
+    }
+
+    /// Monotonically merge child taint back into this tool's taint handle and any enclosing subagent scope.
+    pub fn merge_child_taint(&self, child: &SessionTaintState) {
+        if !child.is_tainted() {
+            return;
+        }
+        self.session_taint
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .merge(child);
+        record_current_subagent_taint(child);
     }
 
     pub fn supervisor(&self) -> &Arc<RunSupervisor> {
@@ -147,6 +206,11 @@ fn parse_id_target(args: &Value, action: &str) -> Result<IdTarget> {
 }
 
 fn snapshot_to_json(s: &SubagentSnapshot) -> Value {
+    let total_tokens = if s.token_accounting_complete {
+        Value::from(s.total_tokens)
+    } else {
+        Value::Null
+    };
     json!({
         "id": s.id.to_string(),
         "run_id": s.id.0,
@@ -159,14 +223,26 @@ fn snapshot_to_json(s: &SubagentSnapshot) -> Value {
         "tool_calls": s.tool_calls,
         "prompt_tokens": s.prompt_tokens,
         "completion_tokens": s.completion_tokens,
-        "total_tokens": s.total_tokens,
+        "total_tokens": total_tokens,
+        "measured_total_tokens": s.total_tokens,
+        "token_accounting_complete": s.token_accounting_complete,
+        "estimated_or_partial_tokens": s.estimated_or_partial_tokens,
         "mutating_tool_calls": s.mutating_tool_calls,
         "final_output": s.final_output,
+        "caveat": s.caveat,
         "error": s.error,
+        "tier": s.tier.map(|t| t.as_str()),
+        "tainted": s.session_taint.is_tainted(),
+        "session_taint": s.session_taint,
     })
 }
 
 fn outcome_to_json(o: &SubagentOutcome) -> Value {
+    let total_tokens = if o.token_accounting_complete {
+        Value::from(o.total_tokens)
+    } else {
+        Value::Null
+    };
     json!({
         "id": o.id.to_string(),
         "run_id": o.id.0,
@@ -178,10 +254,17 @@ fn outcome_to_json(o: &SubagentOutcome) -> Value {
         "tool_calls": o.tool_calls,
         "prompt_tokens": o.prompt_tokens,
         "completion_tokens": o.completion_tokens,
-        "total_tokens": o.total_tokens,
+        "total_tokens": total_tokens,
+        "measured_total_tokens": o.total_tokens,
+        "token_accounting_complete": o.token_accounting_complete,
+        "estimated_or_partial_tokens": o.estimated_or_partial_tokens,
         "mutating_tool_calls": o.mutating_tool_calls,
         "final_output": o.final_output,
+        "caveat": o.caveat,
         "error": o.error,
+        "tier": o.tier.map(|t| t.as_str()),
+        "tainted": o.session_taint.is_tainted(),
+        "session_taint": o.session_taint,
     })
 }
 
@@ -240,6 +323,15 @@ impl Tool for SubagentTool {
                 "tail": {
                     "type": "integer",
                     "description": "Number of recent log entries to return for action=\"logs\" (default: 50)."
+                },
+                "tier": {
+                    "type": "string",
+                    "enum": ["reflex", "fast", "deep"],
+                    "description": "Optional 3-tier neural cascade target for action=\"spawn\": \"reflex\" (co-resident FunctionGemma 270M / lightweight reflex server), \"fast\" (fast worker model), or \"deep\" (full reasoning model)."
+                },
+                "model_profile": {
+                    "type": "string",
+                    "description": "Optional named model profile from [models.<name>] in selfware.toml for action=\"spawn\"."
                 }
             },
             "required": ["action"]
@@ -377,10 +469,39 @@ impl Tool for SubagentTool {
                 };
 
                 let child_depth = self.depth.saturating_add(1);
+                let tier = match args.get("tier") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(raw)) if raw.trim().is_empty() => None,
+                    Some(Value::String(raw)) => Some(CascadeTier::from_str_opt(raw).ok_or_else(
+                        || {
+                            anyhow::anyhow!(
+                                "Invalid subagent 'tier' value '{}': expected 'reflex', 'fast', or 'deep'",
+                                raw.trim()
+                            )
+                        },
+                    )?),
+                    Some(_) => {
+                        anyhow::bail!("'tier' must be a string ('reflex', 'fast', or 'deep')")
+                    }
+                };
+                let model_profile = match args.get("model_profile") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(raw)) => {
+                        let trimmed = raw.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_string())
+                    }
+                    Some(_) => anyhow::bail!("'model_profile' must be a string"),
+                };
                 let mut spec = SubagentStartSpec::new(task, self.config.clone())
                     .with_depth(child_depth, self.max_depth)
                     .with_read_only(read_only)
-                    .with_workspace_root(effective_root);
+                    .with_workspace_root(effective_root)
+                    .with_tier_opt(tier)
+                    .with_session_taint(self.session_taint())
+                    .with_parent_taint_sink(Arc::clone(&self.session_taint));
+                if let Some(mp) = model_profile {
+                    spec = spec.with_model_profile(mp);
+                }
                 if let Some(r) = role.clone() {
                     spec = spec.with_role(r);
                 }
@@ -397,12 +518,14 @@ impl Tool for SubagentTool {
                 let id = self.supervisor.start_subagent(spec).await?;
                 if wait_sync {
                     let outcome = self.supervisor.wait_result(&id, timeout).await?;
+                    self.merge_child_taint(&outcome.session_taint);
                     Ok(outcome_to_json(&outcome))
                 } else {
                     Ok(json!({
                         "id": id.to_string(),
                         "run_id": id.0,
                         "role": role,
+                        "tier": tier.map(|t| t.as_str()),
                         "status": "Running",
                         "depth": child_depth,
                     }))
@@ -524,6 +647,9 @@ impl Tool for SubagentTool {
                 match target {
                     IdTarget::All => {
                         let outcomes = self.supervisor.wait_all(None, timeout).await?;
+                        for outcome in &outcomes {
+                            self.merge_child_taint(&outcome.session_taint);
+                        }
                         let total_mutating: usize =
                             outcomes.iter().map(|o| o.mutating_tool_calls).sum();
                         let all_succeeded = outcomes
@@ -539,6 +665,7 @@ impl Tool for SubagentTool {
                     }
                     IdTarget::Run(id) => {
                         let outcome = self.supervisor.wait_result(&id, timeout).await?;
+                        self.merge_child_taint(&outcome.session_taint);
                         Ok(outcome_to_json(&outcome))
                     }
                 }
@@ -588,6 +715,174 @@ impl Tool for SubagentTool {
                 "Unknown subagent action '{other}'. Valid actions: spawn, list, status, logs, pause, resume, steer, wait, abort, reap"
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tier_and_taint_schema_tests {
+    use super::*;
+    use crate::safety::taint_airlock::TaintKind;
+
+    #[tokio::test]
+    async fn subagent_tool_exposes_tier_schema_rejects_bad_tier_and_merges_taint() {
+        let parent_taint = Arc::new(SyncRwLock::new(SessionTaintState::default()));
+        parent_taint.write().unwrap().mark(
+            TaintKind::UntrustedExternalIngested,
+            "browser_fetch(https://example.com)",
+        );
+
+        let tool = SubagentTool::default().with_session_taint_handle(Arc::clone(&parent_taint));
+        let schema = tool.schema();
+        assert_eq!(
+            schema["properties"]["tier"]["enum"],
+            json!(["reflex", "fast", "deep"])
+        );
+        assert!(schema["properties"]["model_profile"].is_object());
+        assert!(tool.session_taint().untrusted_external_ingested);
+
+        let bad_tier = tool
+            .execute(json!({"action": "spawn", "task": "check", "tier": "turbo"}))
+            .await
+            .unwrap_err();
+        assert!(bad_tier.to_string().contains("tier"));
+
+        let mut child_taint = SessionTaintState::default();
+        child_taint.mark(
+            TaintKind::PersonalOutsideWorkspaceIngested,
+            "file_read(/tmp/outside.md)",
+        );
+        tool.merge_child_taint(&child_taint);
+        assert!(parent_taint
+            .read()
+            .unwrap()
+            .has_combined_external_and_personal_taint());
+    }
+
+    #[test]
+    fn incomplete_token_accounting_serializes_null_total_tokens_and_preserves_measured_and_estimated(
+    ) {
+        let incomplete_outcome = SubagentOutcome {
+            id: RunId(7),
+            role: Some("reviewer".to_string()),
+            status: crate::supervision::RunStatus::Completed,
+            depth: 1,
+            elapsed: Duration::from_millis(150),
+            tool_calls: 2,
+            prompt_tokens: 11,
+            completion_tokens: 7,
+            total_tokens: 18,
+            token_accounting_complete: false,
+            estimated_or_partial_tokens: 35,
+            mutating_tool_calls: 0,
+            final_output: Some("done".to_string()),
+            caveat: None,
+            error: None,
+            tier: None,
+            session_taint: SessionTaintState::default(),
+        };
+        let json = outcome_to_json(&incomplete_outcome);
+        assert_eq!(json["token_accounting_complete"], json!(false));
+        assert_eq!(json["estimated_or_partial_tokens"], json!(35));
+        assert_eq!(json["measured_total_tokens"], json!(18));
+        assert!(
+            json["total_tokens"].is_null(),
+            "incomplete accounting must not publish a non-null total_tokens: {json}"
+        );
+
+        let complete_outcome = SubagentOutcome {
+            token_accounting_complete: true,
+            estimated_or_partial_tokens: 0,
+            ..incomplete_outcome
+        };
+        let complete_json = outcome_to_json(&complete_outcome);
+        assert_eq!(complete_json["token_accounting_complete"], json!(true));
+        assert_eq!(complete_json["estimated_or_partial_tokens"], json!(0));
+        assert_eq!(complete_json["measured_total_tokens"], json!(18));
+        assert_eq!(complete_json["total_tokens"], json!(18));
+    }
+
+    #[tokio::test]
+    async fn caveated_outcome_withholds_succeeded_and_wait_all_succeeded() {
+        let caveated_outcome = SubagentOutcome {
+            id: RunId(9),
+            role: Some("coder".to_string()),
+            status: crate::supervision::RunStatus::CompletedWithCaveat,
+            depth: 1,
+            elapsed: Duration::from_millis(80),
+            tool_calls: 1,
+            prompt_tokens: 12,
+            completion_tokens: 8,
+            total_tokens: 25,
+            token_accounting_complete: true,
+            estimated_or_partial_tokens: 0,
+            mutating_tool_calls: 1,
+            final_output: Some("wrote patch".to_string()),
+            caveat: Some("edits landed, but verification NOT PERFORMED".to_string()),
+            error: None,
+            tier: None,
+            session_taint: SessionTaintState::default(),
+        };
+        let json = outcome_to_json(&caveated_outcome);
+        assert_eq!(json["status"], json!("CompletedWithCaveat"));
+        assert_eq!(json["succeeded"], json!(false));
+        assert_eq!(
+            json["caveat"],
+            json!("edits landed, but verification NOT PERFORMED")
+        );
+        assert_eq!(json["total_tokens"], json!(25));
+
+        let sup = Arc::new(RunSupervisor::new());
+        let clean_id = sup.spawn("clean".to_string(), async { Ok(()) }).await;
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let hold_c = Arc::clone(&hold);
+        let caveated_id = sup
+            .spawn("caveated".to_string(), async move {
+                hold_c.notified().await;
+                Ok(())
+            })
+            .await;
+        assert!(
+            sup.emit_event(
+                &caveated_id,
+                crate::agent::tui_events::AgentEvent::CompletedWithCaveat {
+                    message: "partial finish".to_string(),
+                    caveat: "edits landed, but verification NOT PERFORMED".to_string(),
+                },
+            )
+            .await
+        );
+        hold.notify_one();
+
+        let tool = SubagentTool::with_runtime(
+            Arc::clone(&sup),
+            crate::config::Config::default(),
+            0,
+            2,
+            WorkspaceRoot::follow_process_cwd(),
+            None,
+        );
+        let single = tool
+            .execute(json!({"action": "wait", "id": caveated_id.0, "timeout_secs": 5}))
+            .await
+            .unwrap();
+        assert_eq!(single["status"], json!("CompletedWithCaveat"));
+        assert_eq!(single["succeeded"], json!(false));
+        assert_eq!(
+            single["caveat"],
+            json!("edits landed, but verification NOT PERFORMED")
+        );
+
+        let waited_all = tool
+            .execute(json!({"action": "wait", "id": "all", "timeout_secs": 5}))
+            .await
+            .unwrap();
+        assert_eq!(waited_all["count"], json!(2));
+        assert_eq!(
+            waited_all["all_succeeded"],
+            json!(false),
+            "wait(all) must withhold all_succeeded when any run is CompletedWithCaveat: {waited_all}"
+        );
+        let _ = clean_id;
     }
 }
 

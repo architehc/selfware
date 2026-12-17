@@ -1669,7 +1669,7 @@ impl SelfHealingEngine {
                 .execute_for_pattern(&strategy, &self.state, &pattern_key)
                 .await;
 
-            if exec.success {
+            if exec.success || exec.deferred_to_caller {
                 let has_retry_action = strategy
                     .actions
                     .iter()
@@ -1677,11 +1677,11 @@ impl SelfHealingEngine {
 
                 if exec.deferred_to_caller {
                     exec.pending_pattern_key = Some(pattern_key.clone());
-                    self.record_pending_deferred_strategy(&pattern_key, &strategy.name);
-                    // Do NOT reset retry/attempt state before the caller confirms
-                    // `confirm_recovery_outcome(..., true)`: keep the attempt counter
-                    // armed so an unconfirmed or rejected deferred action escalates instead of looping.
+                    // Non-Retry deferred strategies (Restart/Restore/Custom) block repeat
+                    // selection while pending; Retry strategies allow up to `max_attempts`
+                    // in `execute_retry` before escalating on exhaustion.
                     if !has_retry_action {
+                        self.record_pending_deferred_strategy(&pattern_key, &strategy.name);
                         self.executor.arm_deferred_attempt(&pattern_key);
                     }
                 } else {
@@ -1733,12 +1733,18 @@ impl SelfHealingEngine {
                 .execute_for_pattern(&escalation, &self.state, &escalation_key)
                 .await;
 
-            if escalated_execution.success {
+            if escalated_execution.success || escalated_execution.deferred_to_caller {
+                let esc_has_retry_action = escalation
+                    .actions
+                    .iter()
+                    .any(|a| matches!(a, RecoveryAction::Retry { .. }));
                 if escalated_execution.deferred_to_caller {
                     escalated_execution.pending_pattern_key = Some(pattern_key.clone());
-                    self.record_pending_deferred_strategy(&pattern_key, &escalation.name);
-                    self.executor.arm_deferred_attempt(&pattern_key);
-                    self.executor.arm_deferred_attempt(&escalation_key);
+                    if !esc_has_retry_action {
+                        self.record_pending_deferred_strategy(&pattern_key, &escalation.name);
+                        self.executor.arm_deferred_attempt(&pattern_key);
+                        self.executor.arm_deferred_attempt(&escalation_key);
+                    }
                 } else {
                     // Reset backoff for both the primary and escalated patterns
                     // only when the escalation was applied immediately (not deferred).
@@ -1785,7 +1791,7 @@ impl SelfHealingEngine {
                 self.executor
                     .reset_retry_state(&format!("{pattern_key}_escalated"));
                 self.clear_deferred_tracking(pattern_key);
-            } else {
+            } else if !execution.actions_executed.iter().any(|a| a == "retry") {
                 self.executor.arm_deferred_attempt(pattern_key);
                 {
                     let mut pending = self

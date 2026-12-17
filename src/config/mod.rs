@@ -21,6 +21,7 @@ pub mod debug;
 mod loader;
 pub mod model;
 pub mod model_profiles;
+pub mod phi;
 pub mod prompt_profiles;
 pub mod provenance;
 pub mod resources;
@@ -48,6 +49,7 @@ pub use model_profiles::{
     ModelDefaultsProfile, TurnWorkload, UserExplicitFields, WorkloadQuota, WorkloadQuotas,
     DEEPSEEK_V4_MEASURED, DEEPSEEK_V4_WORKLOAD_QUOTAS, QWEN38_MEASURED, QWEN38_WORKLOAD_QUOTAS,
 };
+pub use phi::{PhiConfig, PhiProjectPolicyConfig};
 pub use prompt_profiles::PromptProfile;
 #[cfg(feature = "bench-harness")]
 pub use prompt_profiles::SwebenchProInstance;
@@ -263,6 +265,10 @@ pub struct Config {
     #[serde(default)]
     pub review: ReviewConfig,
 
+    /// Phi meta-agent timeboxes, Definition-of-Done gates, and cascade routing policy.
+    #[serde(default)]
+    pub phi: PhiConfig,
+
     /// Runtime execution mode (set via CLI or trusted config, not serialized by wizards)
     #[serde(default, skip_serializing)]
     pub execution_mode: ExecutionMode,
@@ -306,6 +312,31 @@ pub struct Config {
     pub sources: ConfigSources,
 }
 
+/// Typed validation error returned when a budget, iteration cap, token bound,
+/// or timeout is configured with zero or another non-positive invalid value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetValidationError {
+    pub field: String,
+    pub detail: String,
+}
+
+impl BudgetValidationError {
+    pub fn new(field: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for BudgetValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Config error: {}", self.detail)
+    }
+}
+
+impl std::error::Error for BudgetValidationError {}
+
 impl Config {
     /// Look up where a top-level field's effective value originated.
     ///
@@ -332,6 +363,12 @@ impl Config {
     /// the context window itself is too small to hold even the minimal
     /// conversation floor.
     pub fn derive_context_budget(&self) -> Result<(usize, usize)> {
+        if self.max_tokens == 0 {
+            return Err(anyhow::Error::new(BudgetValidationError::new(
+                "max_tokens",
+                "max_tokens must be greater than 0",
+            )));
+        }
         let context = self.context_length;
         let safety_margin = context / 5;
         let max_reservable = context
@@ -390,6 +427,12 @@ impl Config {
     /// starts because of that clamp, so generated output is held to the
     /// unclamped invariant.
     pub fn check_generated_context_fit(&self) -> Result<()> {
+        if self.max_tokens == 0 {
+            return Err(anyhow::Error::new(BudgetValidationError::new(
+                "max_tokens",
+                "max_tokens must be greater than 0",
+            )));
+        }
         let context = self.context_length;
         let safety_margin = context / 5;
         let max_context_tokens = context
@@ -470,6 +513,7 @@ impl std::fmt::Debug for Config {
             .field("hooks", &self.hooks)
             .field("computer", &self.computer)
             .field("review", &self.review)
+            .field("phi", &self.phi)
             .field("plan_mode", &self.plan_mode)
             .field("matched_profile", &self.matched_profile)
             .field("matched_profile_applied", &self.matched_profile_applied)
@@ -510,6 +554,7 @@ impl Default for Config {
             hooks: Vec::new(),
             computer: ComputerConfig::default(),
             review: ReviewConfig::default(),
+            phi: PhiConfig::default(),
             execution_mode: ExecutionMode::default(),
             compact_mode: false,
             verbose_mode: false,

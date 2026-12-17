@@ -9,9 +9,10 @@
 ### Prebuilt binary (recommended for Day-0)
 
 The Day-0 installers download the release archive for your OS/architecture,
-verify its SHA-256 checksum before extracting, and keep the bundled
-`bin/llama-server` runtime and `models/` GGUF weights co-located with
-`selfware` so offline `selfware boot` and `selfware guide` work immediately.
+cryptographically verify its SHA-256 checksum and Sigstore `cosign` keyless OIDC
+signature before extracting, and keep the bundled `bin/llama-server` runtime and
+`models/` GGUF weights co-located with `selfware` so offline `selfware boot` and
+`selfware guide` work immediately.
 
 **Linux & macOS:**
 
@@ -23,7 +24,7 @@ Pinned, SHA-256-verified, or custom-directory options:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.sh | bash -s -- \
-  --version v0.9.18 \
+  --version v0.9.20 \
   --sha256 <64-hex-sha256> \
   --install-dir "$HOME/.local/share/selfware" \
   --dry-run
@@ -38,7 +39,7 @@ irm https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.ps
 Or run locally with explicit parameters:
 
 ```powershell
-.\scripts\install.ps1 -Version v0.9.18 -Sha256 <64-hex-sha256> -InstallDir "$env:LOCALAPPDATA\selfware" -DryRun
+.\scripts\install.ps1 -Version v0.9.20 -Sha256 <64-hex-sha256> -InstallDir "$env:LOCALAPPDATA\selfware" -DryRun
 ```
 
 ### Compile from source

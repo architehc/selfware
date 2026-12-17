@@ -155,6 +155,9 @@ pub struct TrustGateFinding {
 pub struct TrustGateSummary {
     pub sources_scanned: usize,
     pub findings: usize,
+    /// Number of secret values redacted from model-facing evidence or orientation.
+    #[serde(default)]
+    pub redacted_secrets: usize,
     /// Worst risk_score across scanned sources (0 clean .. 100 suspicious).
     pub worst_risk_score: u32,
 }
@@ -342,10 +345,18 @@ pub fn gate_evidence_trust(
 
     let mut blocking: Vec<TrustGateFinding> = Vec::new();
     let mut total_findings = 0usize;
+    let mut total_redacted = 0usize;
     let mut worst_risk = 0u32;
     let mut scanned: std::collections::HashSet<&str> = std::collections::HashSet::new();
 
     for chunk in evidence {
+        let redact_ctx = if chunk.path.ends_with(".rs") {
+            crate::safety::redact::RedactionContext::RustSource
+        } else {
+            crate::safety::redact::RedactionContext::Generic
+        };
+        total_redacted +=
+            crate::safety::redact::redact_for_model(&chunk.excerpt, redact_ctx).redacted;
         let classification = trust_classification(&chunk.path);
         let report = analyze_source(
             &chunk.path,
@@ -397,6 +408,7 @@ pub fn gate_evidence_trust(
     Ok(TrustGateSummary {
         sources_scanned: scanned.len(),
         findings: total_findings,
+        redacted_secrets: total_redacted,
         worst_risk_score: worst_risk,
     })
 }
@@ -623,6 +635,7 @@ impl GroundedAssistant {
                 source: "workspace_snapshot".to_string(),
             }])?;
             trust_gate.findings += orientation_gate.findings;
+            trust_gate.redacted_secrets += orientation_gate.redacted_secrets;
             trust_gate.worst_risk_score = trust_gate
                 .worst_risk_score
                 .max(orientation_gate.worst_risk_score);
@@ -746,12 +759,18 @@ impl GroundedAssistant {
         }
 
         let citation_valid = rejected_items == 0;
+        let redacted = trust_gate.redacted_secrets > 0;
         let semantic_validation = "not_performed";
+        let returned_evidence = if redacted {
+            redacted_for_model(&evidence)
+        } else {
+            evidence
+        };
         Ok(GroundedReview {
             model: response.model,
             claims,
             recommendations,
-            evidence,
+            evidence: returned_evidence,
             evidence_complete,
             grounding_valid: rejected_items == 0,
             citation_valid,
@@ -759,9 +778,10 @@ impl GroundedAssistant {
             semantic_validation: semantic_validation.to_string(),
             hallucination_free_guarantee: false,
             rejected_items,
-            trust_state: trust_state(
+            trust_state: derive_grounded_trust_state(
                 citation_valid,
                 evidence_complete && prompt_floor_verified,
+                redacted,
                 semantic_validation,
             )
             .to_string(),
@@ -772,23 +792,30 @@ impl GroundedAssistant {
     }
 }
 
-/// The spec §3.1 trust-state table. `verified` is reserved: it needs semantic
-/// validation, which nothing performs today, so reachable states are
-/// `structural` (clean, complete, structural checks only) and `degraded`
-/// (rejected items or incomplete evidence on an otherwise successful review).
-fn trust_state(
-    citation_valid: bool,
+/// Derive the honest grounded-review `trust_state` (`Lean PA2` + spec §3.1):
+/// - `"withheld"` when model-facing redaction sanitized secrets from evidence/orientation
+///   (`redaction_always_withholds`),
+/// - `"degraded"` when `evidence_complete` (including prompt-floor verification) is `false`,
+/// - `"unverified"` when `!citations_verified`,
+/// - `"verified"` only when `citations_verified && evidence_complete && !redacted` AND
+///   `semantic_validation == "performed"` (`verified_iff_all_grounded`),
+/// - `"structural"` otherwise (`structural_only_never_verified`).
+pub fn derive_grounded_trust_state(
+    citations_verified: bool,
     evidence_complete: bool,
+    redacted: bool,
     semantic_validation: &str,
 ) -> &'static str {
-    if citation_valid && evidence_complete {
-        if semantic_validation == "performed" {
-            "verified"
-        } else {
-            "structural"
-        }
-    } else {
+    if redacted {
+        "withheld"
+    } else if !evidence_complete {
         "degraded"
+    } else if !citations_verified {
+        "unverified"
+    } else if semantic_validation == "performed" {
+        "verified"
+    } else {
+        "structural"
     }
 }
 

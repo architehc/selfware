@@ -1498,6 +1498,7 @@ async fn grok_sweep_guard_3_tool_truncation_honesty_across_shell_grep_symbol_loc
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn grok_sweep_guard_4_dream_oversized_session_and_explicit_context_provenance() {
     use selfware::cognitive::dream::{DreamConfig, DreamState};
     use selfware::cognitive::dream_subprocess::{run_dream_consolidation, AutoDreamConfig};
@@ -1542,6 +1543,60 @@ async fn grok_sweep_guard_4_dream_oversized_session_and_explicit_context_provena
     assert_eq!(after_state.sessions_since_last_dream, 9);
 
     // 2. Explicit context_length in selfware.toml survives unpack auto_calibrate.
+    //    Isolate CWD + HOME / SELFWARE_BOOT_DIR / XDG_CONFIG_HOME in a TempDir so cached
+    //    host boot weights never boot a server or write `selfware.toml` into the repo root.
+    static CAL_ENV_LOCK: Mutex<()> = Mutex::new(());
+    struct CalibrateEnvIsolationGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        orig_cwd: PathBuf,
+        saved_env: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        _temp_dir: tempfile::TempDir,
+    }
+    impl Drop for CalibrateEnvIsolationGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.orig_cwd);
+            for (k, v) in self.saved_env.drain(..) {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+    let cal_lock = CAL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cal_tmp = tempfile::tempdir().unwrap();
+    let cal_home = cal_tmp.path().join("home");
+    let cal_boot = cal_tmp.path().join("boot");
+    let cal_xdg = cal_tmp.path().join("xdg_config");
+    let cal_cwd = cal_tmp.path().join("cwd");
+    for d in [&cal_home, &cal_boot, &cal_xdg, &cal_cwd] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let _cal_guard = {
+        let orig_cwd = std::env::current_dir().unwrap();
+        let keys = [
+            "HOME",
+            "SELFWARE_BOOT_DIR",
+            "XDG_CONFIG_HOME",
+            "SELFWARE_BOOT_MODEL",
+        ];
+        let saved_env = keys
+            .iter()
+            .map(|&k| (k, std::env::var_os(k)))
+            .collect::<Vec<_>>();
+        std::env::set_var("HOME", &cal_home);
+        std::env::set_var("SELFWARE_BOOT_DIR", &cal_boot);
+        std::env::set_var("XDG_CONFIG_HOME", &cal_xdg);
+        std::env::remove_var("SELFWARE_BOOT_MODEL");
+        std::env::set_current_dir(&cal_cwd).unwrap();
+        CalibrateEnvIsolationGuard {
+            _lock: cal_lock,
+            orig_cwd,
+            saved_env,
+            _temp_dir: cal_tmp,
+        }
+    };
+
     let mut explicit_cfg = Config {
         model: "google/functiongemma-270m-it".to_string(),
         context_length: 131_072,

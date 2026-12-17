@@ -203,6 +203,33 @@ const STDERR_TAIL_LINE_MAX_CHARS: usize = 300;
 
 type StderrTail = Arc<std::sync::Mutex<std::collections::VecDeque<String>>>;
 
+pub(crate) fn format_redacted_lsp_spawn(command: &str, args: &[String]) -> (String, Vec<String>) {
+    let safe_cmd = crate::api::usage::redact_and_bound_preview(command, 200);
+    let safe_args = crate::api::usage::redact_command_args_for_log(args);
+    (safe_cmd, safe_args)
+}
+
+pub(crate) fn redact_lsp_initialization_options(options: &Value) -> Value {
+    crate::api::usage::redact_json_value_secrets(options)
+}
+
+pub(crate) fn push_redacted_lsp_stderr_tail(
+    tail: &mut std::collections::VecDeque<String>,
+    raw_line: &str,
+) -> Option<String> {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sanitized =
+        crate::api::usage::redact_and_bound_preview(trimmed, STDERR_TAIL_LINE_MAX_CHARS);
+    if tail.len() == STDERR_TAIL_LINES {
+        tail.pop_front();
+    }
+    tail.push_back(sanitized.clone());
+    Some(sanitized)
+}
+
 /// Actionable remediation for well-known "server not really installed"
 /// failures. rustup installs a `rust-analyzer` proxy on PATH even when the
 /// component is missing; the proxy then exits immediately with
@@ -397,7 +424,7 @@ impl IndexingState {
 /// Structured JSON-RPC error returned by an LSP server, preserving optional
 /// `error.data` metadata so incomplete-index signals can be mapped to
 /// `LspQueryOutcome { truncated: true, .. }` without masking hard errors.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct LspRpcResponseError {
     pub method: String,
     pub code: i64,
@@ -405,12 +432,33 @@ pub(crate) struct LspRpcResponseError {
     pub data: Option<Value>,
 }
 
+impl std::fmt::Debug for LspRpcResponseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LspRpcResponseError")
+            .field("method", &self.method)
+            .field("code", &self.code)
+            .field(
+                "message",
+                &crate::api::usage::redact_and_bound_preview(&self.message, 400),
+            )
+            .field(
+                "data",
+                &self
+                    .data
+                    .as_ref()
+                    .map(crate::api::usage::redact_json_value_secrets),
+            )
+            .finish()
+    }
+}
+
 impl std::fmt::Display for LspRpcResponseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let safe_msg = crate::api::usage::redact_and_bound_preview(&self.message, 400);
         write!(
             f,
             "LSP error for '{}': [{}] {}",
-            self.method, self.code, self.message
+            self.method, self.code, safe_msg
         )
     }
 }
@@ -426,11 +474,19 @@ impl LspRpcResponseError {
 }
 
 fn value_signals_incomplete_or_truncated(value: &Value) -> bool {
-    value.as_object().is_some_and(|obj| {
+    if let Some(obj) = value.as_object() {
         obj.get("truncated").and_then(Value::as_bool) == Some(true)
             || obj.get("incomplete").and_then(Value::as_bool) == Some(true)
             || obj.get("partial").and_then(Value::as_bool) == Some(true)
-    })
+            || obj.get("incomplete_index").and_then(Value::as_bool) == Some(true)
+            || obj
+                .get("data")
+                .is_some_and(value_signals_incomplete_or_truncated)
+    } else if let Some(arr) = value.as_array() {
+        arr.iter().any(value_signals_incomplete_or_truncated)
+    } else {
+        false
+    }
 }
 
 fn is_incomplete_rpc_error(err: &anyhow::Error) -> bool {
@@ -549,9 +605,10 @@ impl LspServerConnection {
         language: Language,
         registry: &crate::resources::ResourceRegistry,
     ) -> Result<Self> {
+        let (safe_cmd, safe_args) = format_redacted_lsp_spawn(command, args);
         info!(
             "Spawning LSP server: {} {:?} (lang={:?})",
-            command, args, language
+            safe_cmd, safe_args, language
         );
 
         let mut cmd = Command::new(command);
@@ -593,7 +650,7 @@ impl LspServerConnection {
 
         let mut child = cmd
             .spawn()
-            .with_context(|| format!("Failed to spawn LSP server: {} {:?}", command, args))?;
+            .with_context(|| format!("Failed to spawn LSP server: {} {:?}", safe_cmd, safe_args))?;
 
         // Like MCP servers, a language server is started lazily and then
         // serves every later task: owned by the session, so session end (and
@@ -605,7 +662,7 @@ impl LspServerConnection {
                 crate::resources::ResourceKind::Process,
                 pid,
                 process_group,
-                format!("LSP server {command} ({language:?})"),
+                format!("LSP server {safe_cmd} ({language:?})"),
             ) {
                 Ok(id) => Some(id),
                 Err(err) => {
@@ -615,7 +672,7 @@ impl LspServerConnection {
                     let _ = child.start_kill();
                     let _ = child.wait().await;
                     return Err(err).with_context(|| {
-                        format!("Failed to persist LSP session resource for '{command}'")
+                        format!("Failed to persist LSP session resource for '{safe_cmd}'")
                     });
                 }
             },
@@ -662,17 +719,13 @@ impl LspServerConnection {
                     {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
-                            let trimmed = line.trim();
-                            if !trimmed.is_empty() {
-                                debug!("LSP server stderr: {}", trimmed);
+                            let sanitized_opt = {
                                 let mut tail =
                                     stderr_tail.lock().unwrap_or_else(|p| p.into_inner());
-                                if tail.len() == STDERR_TAIL_LINES {
-                                    tail.pop_front();
-                                }
-                                tail.push_back(
-                                    trimmed.chars().take(STDERR_TAIL_LINE_MAX_CHARS).collect(),
-                                );
+                                push_redacted_lsp_stderr_tail(&mut tail, &line)
+                            };
+                            if let Some(sanitized) = sanitized_opt {
+                                debug!("LSP server stderr: {}", sanitized);
                             }
                         }
                     }
@@ -693,7 +746,7 @@ impl LspServerConnection {
             let stderr_tail = Arc::clone(&stderr_tail);
             let stderr_done = Arc::clone(&stderr_done);
             let child = Arc::clone(&child);
-            let server = command.to_string();
+            let server = safe_cmd.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout);
                 loop {
@@ -729,13 +782,18 @@ impl LspServerConnection {
                             if let Ok(child) = child.try_lock() {
                                 kill_lsp_process_group(&child, process_group);
                             }
-                            warn!("LSP server '{}' stdout read/framing error: {:#}", server, e);
+                            let safe_err =
+                                crate::api::usage::redact_and_bound_preview(&format!("{e:#}"), 300);
+                            warn!(
+                                "LSP server '{}' stdout read/framing error: {}",
+                                server, safe_err
+                            );
                             mark_dead(
                                 &pending,
                                 &dead,
                                 LspTransportError::ReadFailed {
                                     server: server.clone(),
-                                    message: format!("{e:#}"),
+                                    message: safe_err,
                                 },
                             )
                             .await;
@@ -752,7 +810,7 @@ impl LspServerConnection {
             stdin: Arc::new(Mutex::new(stdin)),
             pending,
             dead,
-            server_name: command.to_string(),
+            server_name: safe_cmd,
             stderr_tail,
             stderr_done,
             diagnostics,
@@ -858,7 +916,8 @@ impl LspServerConnection {
             .map(|arr| {
                 arr.iter()
                     .filter_map(|d| {
-                        let message = d.get("message")?.as_str()?.to_string();
+                        let raw_msg = d.get("message")?.as_str()?;
+                        let message = crate::api::usage::redact_and_bound_preview(raw_msg, 500);
                         let severity = match d.get("severity").and_then(|s| s.as_u64()) {
                             Some(1) => "error",
                             Some(2) => "warning",
@@ -957,12 +1016,14 @@ impl LspServerConnection {
 
         if let Some(error) = response.get("error") {
             let code = error.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
-            let message = error
+            let raw_message = error
                 .get("message")
                 .and_then(|m| m.as_str())
-                .unwrap_or("Unknown error")
-                .to_string();
-            let data = error.get("data").cloned();
+                .unwrap_or("Unknown error");
+            let message = crate::api::usage::redact_and_bound_preview(raw_message, 400);
+            let data = error
+                .get("data")
+                .map(crate::api::usage::redact_json_value_secrets);
             return Err(anyhow::Error::new(LspRpcResponseError {
                 method: method.to_string(),
                 code,
@@ -1011,7 +1072,7 @@ impl LspServerConnection {
 
         let cause = LspTransportError::WriteFailed {
             server: self.server_name.clone(),
-            message: format!("{err:#}"),
+            message: crate::api::usage::redact_and_bound_preview(&format!("{err:#}"), 300),
         };
         mark_dead(&self.pending, &self.dead, cause.clone()).await;
         self.dead_cause().unwrap_or(cause)
@@ -1080,7 +1141,15 @@ impl LspServerConnection {
             }]
         });
 
+        debug!(
+            "Sending LSP initialize params: {}",
+            crate::api::usage::redact_and_bound_preview(
+                &redact_lsp_initialization_options(&params).to_string(),
+                240
+            )
+        );
         let result = self.request("initialize", params).await?;
+        let result = redact_lsp_initialization_options(&result);
         if result
             .get("serverInfo")
             .and_then(|info| info.get("name"))
@@ -1317,8 +1386,9 @@ impl LspClient {
         let mut failures: Vec<String> = Vec::new();
 
         for (cmd, args) in &candidates {
+            let (safe_cmd, _) = format_redacted_lsp_spawn(cmd, args);
             if !binary_exists(cmd).await {
-                debug!("LSP server binary not found: {}", cmd);
+                debug!("LSP server binary not found: {}", safe_cmd);
                 continue;
             }
 
@@ -1327,8 +1397,10 @@ impl LspClient {
                     // Run the initialize handshake. A dead server fails this
                     // fast with its exit cause (stderr tail, remediation).
                     if let Err(e) = conn.initialize().await {
-                        warn!("LSP initialize failed for {}: {:#}", cmd, e);
-                        failures.push(format!("{e:#}"));
+                        let safe_err =
+                            crate::api::usage::redact_and_bound_preview(&format!("{e:#}"), 400);
+                        warn!("LSP initialize failed for {}: {}", safe_cmd, safe_err);
+                        failures.push(safe_err);
                         conn.kill_now().await;
                         continue;
                     }
@@ -1339,8 +1411,10 @@ impl LspClient {
                     return Ok(conn);
                 }
                 Err(e) => {
-                    debug!("Failed to spawn {}: {:#}", cmd, e);
-                    failures.push(format!("{e:#}"));
+                    let safe_err =
+                        crate::api::usage::redact_and_bound_preview(&format!("{e:#}"), 400);
+                    debug!("Failed to spawn {}: {}", safe_cmd, safe_err);
+                    failures.push(safe_err);
                     continue;
                 }
             }
@@ -1352,7 +1426,7 @@ impl LspClient {
                 lang,
                 candidates
                     .iter()
-                    .map(|(c, _)| c.as_str())
+                    .map(|(c, _)| crate::api::usage::redact_and_bound_preview(c, 200))
                     .collect::<Vec<_>>()
             )
         }
@@ -1422,7 +1496,7 @@ impl LspClient {
     /// UTF-8 percent-encoding and unescaped Windows drive colons) so that LSP
     /// servers receive the same identifier regardless of whether the caller
     /// passed a relative path, absolute path, or `file://` URI.
-    fn file_uri(file: &str) -> String {
+    pub(crate) fn file_uri(file: &str) -> String {
         let candidate = if Self::strip_file_uri_scheme(file).is_some() {
             Self::uri_to_path(file)
         } else {
@@ -1585,9 +1659,135 @@ impl LspClient {
     // Public LSP operations
     // -----------------------------------------------------------------------
 
+    /// Refuse direct LSP file operations targeting private discovery directories
+    /// (`.git`, `.GIT`, `.selfware`, `.claude`, `.codex`, `.agents`, `.qwen`,
+    /// `.superpowers`, case-insensitive) or resolving through symlinks into one.
+    fn reject_private_discovery_path(&self, raw_arg: &str, local_path: &str) -> Result<()> {
+        fn probe_resolves_to_private_discovery(probe: &Path, strip_base: Option<&Path>) -> bool {
+            let lex_slice = strip_base
+                .and_then(|base| probe.strip_prefix(base).ok())
+                .unwrap_or(probe);
+            if crate::safety::source_context::path_contains_private_discovery_state(lex_slice) {
+                return true;
+            }
+            match std::fs::canonicalize(probe) {
+                Ok(resolved) => {
+                    let check_path = strip_base
+                        .and_then(|base| resolved.strip_prefix(base).ok())
+                        .unwrap_or(&resolved);
+                    crate::safety::source_context::path_contains_private_discovery_state(check_path)
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    for ancestor in probe.ancestors() {
+                        if strip_base.is_some_and(|base| ancestor == base) {
+                            break;
+                        }
+                        if let Ok(link_target) = std::fs::read_link(ancestor) {
+                            if crate::safety::source_context::path_contains_private_discovery_state(
+                                &link_target,
+                            ) {
+                                return true;
+                            }
+                            let joined = ancestor
+                                .parent()
+                                .map(|parent| parent.join(&link_target))
+                                .unwrap_or(link_target);
+                            let check_joined = strip_base
+                                .and_then(|base| joined.strip_prefix(base).ok())
+                                .unwrap_or(&joined);
+                            if crate::safety::source_context::path_contains_private_discovery_state(
+                                check_joined,
+                            ) {
+                                return true;
+                            }
+                            if let Ok(joined_canon) = std::fs::canonicalize(&joined) {
+                                let check_canon = strip_base
+                                    .and_then(|base| joined_canon.strip_prefix(base).ok())
+                                    .unwrap_or(&joined_canon);
+                                if crate::safety::source_context::path_contains_private_discovery_state(
+                                    check_canon,
+                                ) {
+                                    return true;
+                                }
+                            }
+                        }
+                        if let Ok(anc_canon) = std::fs::canonicalize(ancestor) {
+                            let check_anc = strip_base
+                                .and_then(|base| anc_canon.strip_prefix(base).ok())
+                                .unwrap_or(&anc_canon);
+                            if crate::safety::source_context::path_contains_private_discovery_state(
+                                check_anc,
+                            ) {
+                                return true;
+                            }
+                            break;
+                        }
+                    }
+                    false
+                }
+                Err(_) => true,
+            }
+        }
+
+        if local_path.is_empty() {
+            return Ok(());
+        }
+        let raw_path = Path::new(local_path);
+        if crate::safety::source_context::path_contains_private_discovery_state(raw_path)
+            || (local_path.contains('\\')
+                && local_path.split(['/', '\\']).any(|seg| {
+                    crate::safety::source_context::is_private_discovery_dir_name(
+                        std::ffi::OsStr::new(seg),
+                    )
+                }))
+        {
+            bail!(
+                "Refusing LSP operation on private discovery path: {}",
+                raw_arg
+            );
+        }
+
+        if raw_path.is_absolute() {
+            if probe_resolves_to_private_discovery(raw_path, None) {
+                bail!(
+                    "Refusing LSP operation on private discovery path: {}",
+                    raw_arg
+                );
+            }
+        } else {
+            let project_probe = self.project_root.join(raw_path);
+            if probe_resolves_to_private_discovery(&project_probe, None) {
+                bail!(
+                    "Refusing LSP operation on private discovery path: {}",
+                    raw_arg
+                );
+            }
+            if std::fs::symlink_metadata(raw_path).is_ok() {
+                let Ok(cwd) = std::env::current_dir() else {
+                    return Ok(());
+                };
+                let cwd_canon = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+                let strip_base =
+                    crate::safety::source_context::path_contains_private_discovery_state(
+                        &cwd_canon,
+                    )
+                    .then_some(cwd_canon.as_path());
+                let cwd_probe = cwd_canon.join(raw_path);
+                if probe_resolves_to_private_discovery(&cwd_probe, strip_base) {
+                    bail!(
+                        "Refusing LSP operation on private discovery path: {}",
+                        raw_arg
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Notify the server that a file has been opened.
     pub async fn did_open(&self, file: &str, content: &str) -> Result<()> {
         let local_path = Self::uri_to_path(file);
+        self.reject_private_discovery_path(file, &local_path)?;
         let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
 
@@ -1623,6 +1823,7 @@ impl LspClient {
     /// caller no longer needs diagnostics / navigation for that file.
     pub async fn did_close(&self, file: &str) -> Result<()> {
         let local_path = Self::uri_to_path(file);
+        self.reject_private_discovery_path(file, &local_path)?;
         let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
 
@@ -1800,9 +2001,10 @@ impl LspClient {
         method: &'static str,
         params: Value,
     ) -> Result<LspQueryOutcome<Vec<Location>>> {
-        let is_loc_empty = |(locs, server_truncated): &(Vec<Location>, bool)| {
-            locs.is_empty() && !*server_truncated
-        };
+        let is_loc_empty =
+            |(locs, server_truncated, parse_dropped): &(Vec<Location>, bool, usize)| {
+                locs.is_empty() && !*server_truncated && *parse_dropped == 0
+            };
         let initial = self
             .settled(conn, is_loc_empty, || {
                 let conn = Arc::clone(conn);
@@ -1812,10 +2014,10 @@ impl LspClient {
                         Ok(result) => {
                             let server_truncated = value_signals_incomplete_or_truncated(&result);
                             let items_val = result.get("items").unwrap_or(&result);
-                            let locs = Self::parse_locations(items_val)?;
-                            Ok((locs, server_truncated))
+                            let (locs, parse_dropped) = Self::parse_locations(items_val)?;
+                            Ok((locs, server_truncated, parse_dropped))
                         }
-                        Err(err) if is_incomplete_rpc_error(&err) => Ok((Vec::new(), true)),
+                        Err(err) if is_incomplete_rpc_error(&err) => Ok((Vec::new(), true, 0)),
                         Err(err) => Err(err),
                     }
                 }
@@ -1830,21 +2032,30 @@ impl LspClient {
                         Ok(result) => {
                             let server_truncated = value_signals_incomplete_or_truncated(&result);
                             let items_val = result.get("items").unwrap_or(&result);
-                            let locs = Self::parse_locations(items_val)?;
-                            Ok((locs, server_truncated))
+                            let (locs, parse_dropped) = Self::parse_locations(items_val)?;
+                            Ok((locs, server_truncated, parse_dropped))
                         }
-                        Err(err) if is_incomplete_rpc_error(&err) => Ok((Vec::new(), true)),
+                        Err(err) if is_incomplete_rpc_error(&err) => Ok((Vec::new(), true, 0)),
                         Err(err) => Err(err),
                     }
                 }
             })
             .await?;
-        let (raw_locs, server_truncated) = verified.value;
-        let (trusted, filtered_out) = self.filter_trusted_locations_counted(raw_locs);
+        let (raw_locs, server_truncated, parse_dropped) = verified.value;
+        let (trusted, trust_filtered) = self.filter_trusted_locations_counted(raw_locs);
+        let filtered_out = trust_filtered.saturating_add(parse_dropped);
+        let mut truncated = verified.truncated || server_truncated || filtered_out > 0;
+        if !truncated
+            && discover_workspace_languages(&self.project_root)
+                .await
+                .walk_incomplete
+        {
+            truncated = true;
+        }
         Ok(LspQueryOutcome {
             value: trusted,
             still_indexing: verified.still_indexing,
-            truncated: verified.truncated || server_truncated || filtered_out > 0,
+            truncated,
             total_matches: verified.total_matches,
             unverified_open: verified.unverified_open,
         })
@@ -1861,6 +2072,7 @@ impl LspClient {
         col: u32,
     ) -> Result<LspQueryOutcome<Vec<Location>>> {
         let local_path = Self::uri_to_path(file);
+        self.reject_private_discovery_path(file, &local_path)?;
         let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
 
@@ -1948,6 +2160,7 @@ impl LspClient {
         col: u32,
     ) -> Result<LspQueryOutcome<Vec<Location>>> {
         let local_path = Self::uri_to_path(file);
+        self.reject_private_discovery_path(file, &local_path)?;
         let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
         let conn = self.connection_for(lang).await?;
@@ -1965,6 +2178,7 @@ impl LspClient {
     /// List all symbols in a document.
     pub async fn document_symbols(&self, file: &str) -> Result<LspQueryOutcome<Vec<SymbolInfo>>> {
         let local_path = Self::uri_to_path(file);
+        self.reject_private_discovery_path(file, &local_path)?;
         let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
         let conn = self.connection_for(lang).await?;
@@ -1984,7 +2198,10 @@ impl LspClient {
                     match conn.request("textDocument/documentSymbol", params).await {
                         Ok(result) => {
                             let (items, truncated, _) = Self::parse_workspace_symbols(&result)?;
-                            Ok((items, truncated))
+                            Ok((
+                                items,
+                                truncated || value_signals_incomplete_or_truncated(&result),
+                            ))
                         }
                         Err(err) if is_incomplete_rpc_error(&err) => Ok((Vec::new(), true)),
                         Err(err) => Err(err),
@@ -2000,7 +2217,10 @@ impl LspClient {
                     match conn.request("textDocument/documentSymbol", params).await {
                         Ok(result) => {
                             let (items, truncated, _) = Self::parse_workspace_symbols(&result)?;
-                            Ok((items, truncated))
+                            Ok((
+                                items,
+                                truncated || value_signals_incomplete_or_truncated(&result),
+                            ))
                         }
                         Err(err) if is_incomplete_rpc_error(&err) => Ok((Vec::new(), true)),
                         Err(err) => Err(err),
@@ -2010,10 +2230,18 @@ impl LspClient {
             .await?;
         let (raw_items, server_truncated) = verified.value;
         let (trusted, filtered_out) = self.filter_trusted_symbols_counted(raw_items, false);
+        let mut truncated = verified.truncated || server_truncated || filtered_out > 0;
+        if !truncated
+            && discover_workspace_languages(&self.project_root)
+                .await
+                .walk_incomplete
+        {
+            truncated = true;
+        }
         Ok(LspQueryOutcome {
             value: trusted,
             still_indexing: verified.still_indexing,
-            truncated: verified.truncated || server_truncated || filtered_out > 0,
+            truncated,
             total_matches: verified.total_matches,
             unverified_open: verified.unverified_open,
         })
@@ -2027,6 +2255,7 @@ impl LspClient {
         col: u32,
     ) -> Result<LspQueryOutcome<Option<String>>> {
         let local_path = Self::uri_to_path(file);
+        self.reject_private_discovery_path(file, &local_path)?;
         let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
         let conn = self.connection_for(lang).await?;
@@ -2036,9 +2265,10 @@ impl LspClient {
             "position": { "line": line, "character": col }
         });
 
-        let is_hover_empty = |(text, server_truncated): &(Option<String>, bool)| {
-            text.is_none() && !*server_truncated
-        };
+        let is_hover_empty =
+            |(text, server_truncated, parse_dropped): &(Option<String>, bool, usize)| {
+                text.is_none() && !*server_truncated && *parse_dropped == 0
+            };
         let initial = self
             .settled(&conn, is_hover_empty, || {
                 let conn = Arc::clone(&conn);
@@ -2047,9 +2277,10 @@ impl LspClient {
                     match conn.request("textDocument/hover", params).await {
                         Ok(result) => {
                             let server_truncated = value_signals_incomplete_or_truncated(&result);
-                            Ok((Self::parse_hover(&result), server_truncated))
+                            let (hover_text, parse_dropped) = Self::parse_hover(&result);
+                            Ok((hover_text, server_truncated, parse_dropped))
                         }
-                        Err(err) if is_incomplete_rpc_error(&err) => Ok((None, true)),
+                        Err(err) if is_incomplete_rpc_error(&err) => Ok((None, true, 0)),
                         Err(err) => Err(err),
                     }
                 }
@@ -2063,59 +2294,83 @@ impl LspClient {
                     match conn.request("textDocument/hover", params).await {
                         Ok(result) => {
                             let server_truncated = value_signals_incomplete_or_truncated(&result);
-                            Ok((Self::parse_hover(&result), server_truncated))
+                            let (hover_text, parse_dropped) = Self::parse_hover(&result);
+                            Ok((hover_text, server_truncated, parse_dropped))
                         }
-                        Err(err) if is_incomplete_rpc_error(&err) => Ok((None, true)),
+                        Err(err) if is_incomplete_rpc_error(&err) => Ok((None, true, 0)),
                         Err(err) => Err(err),
                     }
                 }
             })
             .await?;
-        let (hover_text, server_truncated) = verified.value;
+        let (hover_text, server_truncated, parse_dropped) = verified.value;
+        let filtered_out = parse_dropped;
+        let mut truncated = verified.truncated || server_truncated || filtered_out > 0;
+        if !truncated
+            && discover_workspace_languages(&self.project_root)
+                .await
+                .walk_incomplete
+        {
+            truncated = true;
+        }
         Ok(LspQueryOutcome {
             value: hover_text,
             still_indexing: verified.still_indexing,
-            truncated: verified.truncated || server_truncated,
+            truncated,
             total_matches: verified.total_matches,
             unverified_open: verified.unverified_open,
         })
     }
 
-    /// Extract hover text: `contents` can be a string, MarkupContent, or array.
-    fn parse_hover(result: &Value) -> Option<String> {
+    /// Extract hover text (`contents` can be a string, MarkupContent, or array)
+    /// along with the count of discarded array parts or unparseable non-null
+    /// hover payloads.
+    fn parse_hover(result: &Value) -> (Option<String>, usize) {
         if result.is_null() {
-            return None;
+            return (None, 0);
         }
         match result.get("contents") {
-            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Null) => (None, 0),
+            Some(Value::String(s)) => (Some(s.clone()), 0),
             Some(Value::Object(obj)) => {
                 // MarkupContent: { kind: "markdown"|"plaintext", value: "..." }
-                obj.get("value").and_then(|v| v.as_str()).map(String::from)
-            }
-            Some(Value::Array(arr)) => {
-                let parts: Vec<String> = arr
-                    .iter()
-                    .filter_map(|item| match item {
-                        Value::String(s) => Some(s.clone()),
-                        Value::Object(obj) => {
-                            obj.get("value").and_then(|v| v.as_str()).map(String::from)
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                if parts.is_empty() {
-                    None
-                } else {
-                    Some(parts.join("\n\n"))
+                match obj.get("value").and_then(|v| v.as_str()) {
+                    Some(s) => (Some(s.to_string()), 0),
+                    None => (None, 1),
                 }
             }
-            _ => None,
+            Some(Value::Array(arr)) => {
+                let mut parts: Vec<String> = Vec::new();
+                let mut dropped = 0usize;
+                for item in arr {
+                    match item {
+                        Value::String(s) => parts.push(s.clone()),
+                        Value::Object(obj) => {
+                            if let Some(s) = obj.get("value").and_then(|v| v.as_str()) {
+                                parts.push(s.to_string());
+                            } else {
+                                dropped = dropped.saturating_add(1);
+                            }
+                        }
+                        _ => {
+                            dropped = dropped.saturating_add(1);
+                        }
+                    }
+                }
+                if parts.is_empty() {
+                    (None, dropped)
+                } else {
+                    (Some(parts.join("\n\n")), dropped)
+                }
+            }
+            _ => (None, 1),
         }
     }
 
     /// Get current diagnostics for a file (from last `publishDiagnostics` notification).
     pub async fn diagnostics(&self, file: &str) -> Result<Vec<Diagnostic>> {
         let local_path = Self::uri_to_path(file);
+        self.reject_private_discovery_path(file, &local_path)?;
         let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
         let conn = self.connection_for(lang).await?;
@@ -2342,6 +2597,7 @@ impl LspClient {
         col: u32,
     ) -> Result<LspQueryOutcome<Vec<Location>>> {
         let local_path = Self::uri_to_path(file);
+        self.reject_private_discovery_path(file, &local_path)?;
         let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
 
@@ -2388,7 +2644,11 @@ impl LspClient {
         let mut conns = self.connections.lock().await;
         for (lang, conn) in conns.drain() {
             if let Err(e) = conn.shutdown().await {
-                warn!("Error shutting down LSP server for {:?}: {}", lang, e);
+                warn!(
+                    "Error shutting down LSP server for {:?}: {}",
+                    lang,
+                    crate::api::usage::redact_and_bound_preview(&format!("{e:#}"), 300)
+                );
             }
         }
         Ok(())
@@ -2427,27 +2687,31 @@ impl LspClient {
     // Response parsing helpers
     // -----------------------------------------------------------------------
 
-    /// Parse a definition/references response into `Vec<Location>`.
+    /// Parse a definition/references response into `(Vec<Location>, dropped_count)`.
     ///
     /// The LSP spec allows either a single Location, an array of Locations,
-    /// or an array of LocationLinks.
-    fn parse_locations(value: &Value) -> Result<Vec<Location>> {
+    /// or an array of LocationLinks. The second tuple element counts every
+    /// discarded array element or invalid non-null single-object location.
+    fn parse_locations(value: &Value) -> Result<(Vec<Location>, usize)> {
         if value.is_null() {
-            return Ok(vec![]);
+            return Ok((vec![], 0));
         }
 
         if let Some(arr) = value.as_array() {
             let mut locs = Vec::new();
+            let mut dropped = 0usize;
             for item in arr {
                 if let Some(loc) = Self::parse_single_location(item) {
                     locs.push(loc);
+                } else {
+                    dropped = dropped.saturating_add(1);
                 }
             }
-            Ok(locs)
+            Ok((locs, dropped))
         } else if let Some(loc) = Self::parse_single_location(value) {
-            Ok(vec![loc])
+            Ok((vec![loc], 0))
         } else {
-            Ok(vec![])
+            Ok((vec![], 1))
         }
     }
 
@@ -2567,13 +2831,13 @@ impl LspClient {
 }
 
 #[derive(Debug, Default)]
-struct WorkspaceLanguageDiscovery {
-    languages: Vec<Language>,
-    unconfigured_code_languages: bool,
-    walk_incomplete: bool,
+pub(crate) struct WorkspaceLanguageDiscovery {
+    pub(crate) languages: Vec<Language>,
+    pub(crate) unconfigured_code_languages: bool,
+    pub(crate) walk_incomplete: bool,
 }
 
-async fn discover_workspace_languages(root: &Path) -> WorkspaceLanguageDiscovery {
+pub(crate) async fn discover_workspace_languages(root: &Path) -> WorkspaceLanguageDiscovery {
     let root = root.to_path_buf();
     crate::tools::workspace_root::spawn_blocking(move || {
         let mut out = WorkspaceLanguageDiscovery::default();
@@ -2591,39 +2855,72 @@ async fn discover_workspace_languages(root: &Path) -> WorkspaceLanguageDiscovery
         }
 
         let mut langs = HashSet::new();
+        let pruned_private = std::cell::Cell::new(false);
         for entry_res in walkdir::WalkDir::new(&root)
             .follow_links(false)
             .into_iter()
             .filter_entry(|e| {
-                crate::evolve::graph::retain_repository_entry(e)
-                    && !crate::safety::source_context::is_private_discovery_dir_name(e.file_name())
+                if e.depth() == 0 {
+                    return !crate::safety::source_context::discovery_root_is_private(e.path());
+                }
+                if e.file_type().is_dir() {
+                    if crate::safety::source_context::is_private_discovery_dir_name(e.file_name())
+                        || crate::evolve::graph::is_dot_directory_name(e.file_name())
+                    {
+                        let is_active_worktree_git =
+                            e.depth() == 1 && e.file_type().is_dir() && e.file_name() == ".git";
+                        if !is_active_worktree_git {
+                            pruned_private.set(true);
+                        }
+                        return false;
+                    }
+                    if crate::evolve::graph::is_excluded_repository_directory(e.file_name())
+                        || e.path().join("pyvenv.cfg").is_file()
+                    {
+                        return false;
+                    }
+                    if std::fs::symlink_metadata(e.path().join(".git")).is_ok() {
+                        pruned_private.set(true);
+                        return false;
+                    }
+                    return true;
+                }
+                true
             })
         {
             let Ok(entry) = entry_res else {
                 out.walk_incomplete = true;
                 continue;
             };
-            if entry.path_is_symlink() {
+            if entry.path_is_symlink() || entry.file_type().is_symlink() {
                 if entry.depth() > 0 {
                     out.walk_incomplete = true;
                 }
                 continue;
             }
             if !entry.file_type().is_file() {
+                if !entry.file_type().is_dir() && entry.depth() > 0 {
+                    out.walk_incomplete = true;
+                }
                 continue;
             }
             let path = entry.path();
             if crate::safety::source_context::path_contains_private_discovery_state(path) {
+                let is_active_worktree_git =
+                    entry.depth() == 1 && entry.file_type().is_dir() && entry.file_name() == ".git";
+                if !is_active_worktree_git {
+                    out.walk_incomplete = true;
+                }
+                continue;
+            }
+            if !crate::safety::source_context::broad_discovery_file_is_safe(path) {
+                out.walk_incomplete = true;
                 continue;
             }
             let path_str = path.to_string_lossy();
             let lsp_lang = Language::from_path(path_str.as_ref());
             let is_code = crate::tools::introspect::CodeIntrospect::is_source_file(path);
             if lsp_lang.is_none() && !is_code {
-                continue;
-            }
-            if !crate::safety::source_context::broad_discovery_file_is_safe(path) {
-                out.walk_incomplete = true;
                 continue;
             }
             if let Some(lang) = lsp_lang {
@@ -2633,6 +2930,9 @@ async fn discover_workspace_languages(root: &Path) -> WorkspaceLanguageDiscovery
             }
         }
 
+        if pruned_private.get() {
+            out.walk_incomplete = true;
+        }
         let mut sorted: Vec<Language> = langs.into_iter().collect();
         sorted.sort();
         out.languages = sorted;
@@ -2646,25 +2946,115 @@ async fn discover_workspace_languages(root: &Path) -> WorkspaceLanguageDiscovery
     })
 }
 
+/// Detect the dominant language in a project along with whether discovery
+/// pruned dot/private directories, symlinks, hard links, or walk errors.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn detect_dominant_language_checked(root: &Path) -> (Option<Language>, bool) {
+    let root = root.to_path_buf();
+    crate::tools::workspace_root::spawn_blocking(move || {
+        if crate::safety::source_context::discovery_root_is_private(&root) {
+            return (None, true);
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&root) else {
+            return (None, true);
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return (None, true);
+        }
+
+        let mut counts: HashMap<Language, usize> = HashMap::new();
+        let mut walk_incomplete = false;
+        let pruned_dot_or_private = std::cell::Cell::new(false);
+
+        for entry_res in walkdir::WalkDir::new(&root)
+            .max_depth(3)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                if e.depth() == 0 {
+                    return !crate::safety::source_context::discovery_root_is_private(e.path());
+                }
+                if e.file_type().is_dir() {
+                    if crate::safety::source_context::is_private_discovery_dir_name(e.file_name())
+                        || crate::evolve::graph::is_dot_directory_name(e.file_name())
+                    {
+                        let is_active_worktree_git =
+                            e.depth() == 1 && e.file_type().is_dir() && e.file_name() == ".git";
+                        if !is_active_worktree_git {
+                            pruned_dot_or_private.set(true);
+                        }
+                        return false;
+                    }
+                    if crate::evolve::graph::is_excluded_repository_directory(e.file_name())
+                        || e.path().join("pyvenv.cfg").is_file()
+                    {
+                        return false;
+                    }
+                    if std::fs::symlink_metadata(e.path().join(".git")).is_ok() {
+                        pruned_dot_or_private.set(true);
+                        return false;
+                    }
+                    return true;
+                }
+                true
+            })
+        {
+            let Ok(entry) = entry_res else {
+                walk_incomplete = true;
+                continue;
+            };
+            if entry.path_is_symlink() || entry.file_type().is_symlink() {
+                if entry.depth() > 0 {
+                    walk_incomplete = true;
+                }
+                continue;
+            }
+            if !entry.file_type().is_file() {
+                if !entry.file_type().is_dir() && entry.depth() > 0 {
+                    walk_incomplete = true;
+                }
+                continue;
+            }
+            let path = entry.path();
+            if crate::safety::source_context::path_contains_private_discovery_state(path) {
+                let is_active_worktree_git =
+                    entry.depth() == 1 && entry.file_type().is_dir() && entry.file_name() == ".git";
+                if !is_active_worktree_git {
+                    walk_incomplete = true;
+                }
+                continue;
+            }
+            if !crate::safety::source_context::broad_discovery_file_is_safe(path) {
+                walk_incomplete = true;
+                continue;
+            }
+            let lsp_lang = Language::from_path(path.to_string_lossy().as_ref());
+            let is_code = crate::tools::introspect::CodeIntrospect::is_source_file(path);
+            if lsp_lang.is_none() && !is_code {
+                continue;
+            }
+            if let Some(lang) = lsp_lang {
+                *counts.entry(lang).or_insert(0) += 1;
+            }
+        }
+
+        if pruned_dot_or_private.get() {
+            walk_incomplete = true;
+        }
+        let dominant = counts
+            .into_iter()
+            .max_by_key(|(lang, count)| (*count, std::cmp::Reverse(*lang)))
+            .map(|(lang, _)| lang);
+        (dominant, walk_incomplete)
+    })
+    .await
+    .unwrap_or((None, true))
+}
+
 /// Detect the dominant language in a project by counting source files.
 #[cfg_attr(not(test), allow(dead_code))]
 async fn detect_dominant_language(root: &Path) -> Option<Language> {
-    let mut counts: HashMap<Language, usize> = HashMap::new();
-
-    for entry in walkdir::WalkDir::new(root)
-        .max_depth(3)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(crate::evolve::graph::retain_repository_entry)
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file() && !e.path_is_symlink())
-    {
-        if let Some(lang) = Language::from_path(entry.path().to_string_lossy().as_ref()) {
-            *counts.entry(lang).or_insert(0) += 1;
-        }
-    }
-
-    counts.into_iter().max_by_key(|(_, c)| *c).map(|(l, _)| l)
+    detect_dominant_language_checked(root).await.0
 }
 
 fn symbol_kind_name(kind: u64) -> String {
@@ -2707,3 +3097,463 @@ fn symbol_kind_name(kind: u64) -> String {
 #[cfg(test)]
 #[path = "../../tests/unit/lsp/client/client_test.rs"]
 mod tests;
+
+#[cfg(all(test, any(unix, windows)))]
+mod hardlink_discovery_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hardlinked_only_workspace_marks_language_discovery_and_workspace_symbol_truncated() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let src_outside = outside.path().join("linked.rs");
+        std::fs::write(&src_outside, "pub fn hidden_hardlinked_sym() {}\n").unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        std::fs::hard_link(&src_outside, ws.path().join("src/linked.rs")).unwrap();
+
+        let discovery = discover_workspace_languages(ws.path()).await;
+        assert!(
+            discovery.walk_incomplete,
+            "hard-linked regular source file must set walk_incomplete=true: {discovery:?}"
+        );
+        assert!(discovery.languages.is_empty(), "{discovery:?}");
+
+        let client = LspClient::new(ws.path());
+        let outcome = client
+            .workspace_symbol("hidden_hardlinked_sym")
+            .await
+            .unwrap();
+        assert!(outcome.value.is_empty());
+        assert!(
+            outcome.truncated,
+            "workspace_symbol must propagate walk_incomplete into truncated=true"
+        );
+    }
+
+    #[tokio::test]
+    async fn pruned_child_private_dir_marks_language_discovery_incomplete_while_active_git_stays_clean(
+    ) {
+        // 1. Clean repo with `src/lib.rs` + `.git/` + `target/` keeps `walk_incomplete == false`.
+        let clean = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(clean.path().join("src")).unwrap();
+        std::fs::write(clean.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::create_dir_all(clean.path().join(".git")).unwrap();
+        std::fs::write(clean.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(clean.path().join("target")).unwrap();
+        std::fs::write(clean.path().join("target/extra.py"), "def x(): pass\n").unwrap();
+
+        let clean_disc = discover_workspace_languages(clean.path()).await;
+        assert_eq!(clean_disc.languages, vec![Language::Rust]);
+        assert!(!clean_disc.walk_incomplete, "{clean_disc:?}");
+
+        // 2. `src/lib.rs` + `.claude/extra.py` prunes `.claude` and sets `walk_incomplete = true`.
+        let mixed = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(mixed.path().join("src")).unwrap();
+        std::fs::write(mixed.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::create_dir_all(mixed.path().join(".claude")).unwrap();
+        std::fs::write(
+            mixed.path().join(".claude/extra.py"),
+            "def hidden(): pass\n",
+        )
+        .unwrap();
+
+        let mixed_disc = discover_workspace_languages(mixed.path()).await;
+        assert_eq!(mixed_disc.languages, vec![Language::Rust]);
+        assert!(mixed_disc.walk_incomplete, "{mixed_disc:?}");
+
+        // 3. `.claude`-only workspace discovers no public language and propagates `truncated = true`.
+        let priv_only = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(priv_only.path().join(".claude")).unwrap();
+        std::fs::write(
+            priv_only.path().join(".claude/only.rs"),
+            "pub fn hidden_only() {}\n",
+        )
+        .unwrap();
+
+        let priv_disc = discover_workspace_languages(priv_only.path()).await;
+        assert!(priv_disc.languages.is_empty(), "{priv_disc:?}");
+        assert!(priv_disc.walk_incomplete, "{priv_disc:?}");
+
+        let client = LspClient::new(priv_only.path());
+        let outcome = client.workspace_symbol("hidden_only").await.unwrap();
+        assert!(outcome.value.is_empty());
+        assert!(outcome.truncated);
+
+        // 4. Excluded dot-dirs (`.venv`, `.worktrees`) and non-excluded dot-dirs (`src/.hidden`)
+        // prune descent and set `walk_incomplete = true` across `discover_workspace_languages`,
+        // `detect_dominant_language_checked`, and `workspace_symbol`.
+        for dot_rel in [".venv", ".worktrees", "src/.hidden"] {
+            let dot_only = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dot_only.path().join(dot_rel)).unwrap();
+            if dot_rel == ".venv" {
+                std::fs::write(dot_only.path().join(".venv/pyvenv.cfg"), "home = /usr\n").unwrap();
+            }
+            std::fs::write(
+                dot_only.path().join(dot_rel).join("only.py"),
+                "def dot_only_sym():\n    pass\n",
+            )
+            .unwrap();
+
+            let disc = discover_workspace_languages(dot_only.path()).await;
+            assert!(disc.languages.is_empty(), "{dot_rel}: {disc:?}");
+            assert!(disc.walk_incomplete, "{dot_rel}: {disc:?}");
+
+            let (dom, dom_incomplete) = detect_dominant_language_checked(dot_only.path()).await;
+            assert_eq!(dom, None, "{dot_rel}");
+            assert!(dom_incomplete, "{dot_rel}");
+
+            let dot_client = LspClient::new(dot_only.path());
+            let ws_out = dot_client.workspace_symbol("dot_only_sym").await.unwrap();
+            assert!(ws_out.value.is_empty(), "{dot_rel}: {ws_out:?}");
+            assert!(ws_out.truncated, "{dot_rel}: {ws_out:?}");
+        }
+
+        let (clean_dom, clean_incomplete) = detect_dominant_language_checked(clean.path()).await;
+        assert_eq!(clean_dom, Some(Language::Rust));
+        assert!(!clean_incomplete);
+    }
+
+    #[tokio::test]
+    async fn direct_lsp_client_operations_refuse_private_discovery_paths_and_symlinks_before_open()
+    {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        std::fs::create_dir_all(ws.path().join(".claude")).unwrap();
+        std::fs::create_dir_all(ws.path().join(".GIT")).unwrap();
+        std::fs::create_dir_all(ws.path().join(".Selfware")).unwrap();
+
+        let claude_rs = ws.path().join(".claude/secret.rs");
+        let git_cfg = ws.path().join(".GIT/config");
+        let selfware_rs = ws.path().join(".Selfware/state.rs");
+        std::fs::write(&claude_rs, "pub fn claude_secret() {}\n").unwrap();
+        std::fs::write(&git_cfg, "[core]\n").unwrap();
+        std::fs::write(&selfware_rs, "pub fn selfware_secret() {}\n").unwrap();
+
+        let spawn_log = ws.path().join("lsp_spawn.log");
+        let script = format!("echo spawned >> '{}'; exit 1", spawn_log.display());
+        let client = LspClient::new(ws.path()).with_server_candidates(
+            Language::Rust,
+            vec![("sh".to_string(), vec!["-c".to_string(), script])],
+        );
+
+        let claude_uri = LspClient::file_uri(claude_rs.to_str().unwrap());
+        let mut rejected_targets = vec![
+            ".claude/secret.rs".to_string(),
+            claude_rs.to_str().unwrap().to_string(),
+            claude_uri,
+            ".GIT/config".to_string(),
+            git_cfg.to_str().unwrap().to_string(),
+            selfware_rs.to_str().unwrap().to_string(),
+        ];
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let file_link = ws.path().join("src/link_to_claude.rs");
+            symlink(&claude_rs, &file_link).unwrap();
+            let dir_link = ws.path().join("src/link_to_git");
+            symlink(ws.path().join(".GIT"), &dir_link).unwrap();
+            let dangling_link = ws.path().join("src/dangling_to_codex.rs");
+            symlink(ws.path().join(".codex/missing.rs"), &dangling_link).unwrap();
+
+            rejected_targets.push("src/link_to_claude.rs".to_string());
+            rejected_targets.push(file_link.to_str().unwrap().to_string());
+            rejected_targets.push(dir_link.join("inside.rs").to_str().unwrap().to_string());
+            rejected_targets.push(dangling_link.to_str().unwrap().to_string());
+        }
+
+        for target in &rejected_targets {
+            let def_err = client.goto_definition(target, 0, 0).await.unwrap_err();
+            assert!(
+                format!("{def_err:#}").contains("private discovery path"),
+                "goto_definition({target}) must refuse private discovery path, got: {def_err:#}"
+            );
+
+            let impl_err = client.goto_implementation(target, 0, 0).await.unwrap_err();
+            assert!(
+                format!("{impl_err:#}").contains("private discovery path"),
+                "goto_implementation({target}) must refuse private discovery path, got: {impl_err:#}"
+            );
+
+            assert!(client.did_open(target, "pub fn x() {}\n").await.is_err());
+            assert!(client.find_references(target, 0, 0).await.is_err());
+            assert!(client.document_symbols(target).await.is_err());
+            assert!(client.hover(target, 0, 0).await.is_err());
+            assert!(client.diagnostics(target).await.is_err());
+        }
+
+        assert!(
+            client.document_versions.lock().await.is_empty(),
+            "no document version may be recorded for refused private discovery paths"
+        );
+        assert!(
+            !spawn_log.exists(),
+            "refused private discovery paths must fail before spawning or sending didOpen"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_empty_location_hover_and_document_symbol_outcomes_propagate_walk_incomplete() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut py_probe = std::process::Command::new("python3");
+        crate::safety::process_env::sanitize_std_command_env(&mut py_probe);
+        if py_probe.arg("--version").output().is_err() {
+            return;
+        }
+
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        let rs_file = ws.path().join("src/lib.rs");
+        std::fs::write(&rs_file, "pub fn target_fn() {}\n").unwrap();
+        let rs_uri = LspClient::file_uri(rs_file.to_str().unwrap());
+
+        let script = ws.path().join("mock_hits_lsp.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+
+TARGET_URI = {rs_uri:?}
+
+def read_msg():
+    headers = {{}}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode("utf-8").strip()
+        if not s:
+            break
+        k, v = s.split(":", 1)
+        headers[k.strip().lower()] = v.strip()
+    length = int(headers.get("content-length", "0"))
+    body = sys.stdin.buffer.read(length)
+    return json.loads(body.decode("utf-8"))
+
+def send_msg(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {{len(raw)}}\r\n\r\n".encode("utf-8") + raw)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "textDocument/didOpen":
+        uri = msg["params"]["textDocument"]["uri"]
+        send_msg({{"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {{"uri": uri, "diagnostics": []}}}})
+        continue
+    if req_id is None:
+        if method == "exit":
+            break
+        continue
+    if method == "initialize":
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": {{"capabilities": {{"textDocumentSync": 1, "definitionProvider": True, "referencesProvider": True, "implementationProvider": True, "hoverProvider": True, "documentSymbolProvider": True}}}}}})
+    elif method == "shutdown":
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": None}})
+    elif method in ("textDocument/definition", "textDocument/references", "textDocument/implementation"):
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": [{{"uri": TARGET_URI, "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 9}}}}}}]}})
+    elif method == "textDocument/hover":
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": {{"contents": {{"kind": "markdown", "value": "pub fn target_fn()"}}}}}})
+    elif method == "textDocument/documentSymbol":
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": [{{"name": "target_fn", "kind": 12, "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 9}}}}, "selectionRange": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 9}}}}}}]}})
+    else:
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": None}})
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let client = LspClient::new(ws.path())
+            .with_indexing_wait(Duration::from_millis(50))
+            .with_server_candidates(
+                Language::Rust,
+                vec![(
+                    "python3".to_string(),
+                    vec![script.to_string_lossy().into_owned()],
+                )],
+            );
+        let file_str = rs_file.to_str().unwrap();
+
+        // 1. Clean workspace: non-empty hits have `truncated == false`.
+        let clean_def = client.goto_definition(file_str, 0, 7).await.unwrap();
+        assert_eq!(clean_def.value.len(), 1);
+        assert!(!clean_def.truncated, "{clean_def:?}");
+
+        client
+            .did_open(file_str, "pub fn target_fn() {}\n")
+            .await
+            .unwrap();
+        let clean_refs = client.find_references(file_str, 0, 7).await.unwrap();
+        assert_eq!(clean_refs.value.len(), 1);
+        assert!(!clean_refs.truncated, "{clean_refs:?}");
+        let clean_syms = client.document_symbols(file_str).await.unwrap();
+        assert_eq!(clean_syms.value.len(), 1);
+        assert!(!clean_syms.truncated, "{clean_syms:?}");
+        let clean_hov = client.hover(file_str, 0, 7).await.unwrap();
+        assert!(clean_hov.value.is_some());
+        assert!(!clean_hov.truncated, "{clean_hov:?}");
+        let _ = client.did_close(file_str).await;
+
+        let clean_impl = client.goto_implementation(file_str, 0, 7).await.unwrap();
+        assert_eq!(clean_impl.value.len(), 1);
+        assert!(!clean_impl.truncated, "{clean_impl:?}");
+
+        // 2. Add a pruned private directory (`.claude/hidden.rs`) so `walk_incomplete == true`:
+        // every non-empty hit MUST now propagate `truncated == true`.
+        std::fs::create_dir_all(ws.path().join(".claude")).unwrap();
+        std::fs::write(ws.path().join(".claude/hidden.rs"), "pub fn h() {}\n").unwrap();
+
+        let inc_def = client.goto_definition(file_str, 0, 7).await.unwrap();
+        assert_eq!(inc_def.value.len(), 1);
+        assert!(inc_def.truncated, "{inc_def:?}");
+
+        client
+            .did_open(file_str, "pub fn target_fn() {}\n")
+            .await
+            .unwrap();
+        let inc_refs = client.find_references(file_str, 0, 7).await.unwrap();
+        assert_eq!(inc_refs.value.len(), 1);
+        assert!(inc_refs.truncated, "{inc_refs:?}");
+        let inc_syms = client.document_symbols(file_str).await.unwrap();
+        assert_eq!(inc_syms.value.len(), 1);
+        assert!(inc_syms.truncated, "{inc_syms:?}");
+        let inc_hov = client.hover(file_str, 0, 7).await.unwrap();
+        assert!(inc_hov.value.is_some());
+        assert!(inc_hov.truncated, "{inc_hov:?}");
+        let _ = client.did_close(file_str).await;
+
+        let inc_impl = client.goto_implementation(file_str, 0, 7).await.unwrap();
+        assert_eq!(inc_impl.value.len(), 1);
+        assert!(inc_impl.truncated, "{inc_impl:?}");
+
+        // 3. Remove `.claude` and test depth-1 `.git` gitfile AND depth-1 `.git` symlink:
+        // both must set `walk_incomplete == true` on `discover_workspace_languages` and
+        // `detect_dominant_language_checked`, and keep non-empty outcomes `truncated == true`.
+        std::fs::remove_dir_all(ws.path().join(".claude")).unwrap();
+        std::fs::write(ws.path().join(".git"), "gitdir: /tmp/external_worktree\n").unwrap();
+
+        let gf_disc = discover_workspace_languages(ws.path()).await;
+        assert!(gf_disc.walk_incomplete, "{gf_disc:?}");
+        let (gf_dom, gf_dom_inc) = detect_dominant_language_checked(ws.path()).await;
+        assert_eq!(gf_dom, Some(Language::Rust));
+        assert!(gf_dom_inc);
+
+        let gf_def = client.goto_definition(file_str, 0, 7).await.unwrap();
+        assert_eq!(gf_def.value.len(), 1);
+        assert!(gf_def.truncated, "{gf_def:?}");
+
+        client
+            .did_open(file_str, "pub fn target_fn() {}\n")
+            .await
+            .unwrap();
+        let gf_refs = client.find_references(file_str, 0, 7).await.unwrap();
+        assert_eq!(gf_refs.value.len(), 1);
+        assert!(gf_refs.truncated, "{gf_refs:?}");
+        let gf_hov = client.hover(file_str, 0, 7).await.unwrap();
+        assert!(gf_hov.value.is_some());
+        assert!(gf_hov.truncated, "{gf_hov:?}");
+        let _ = client.did_close(file_str).await;
+
+        std::fs::remove_file(ws.path().join(".git")).unwrap();
+        let ext_git = tempfile::tempdir().unwrap();
+        std::fs::write(ext_git.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::os::unix::fs::symlink(ext_git.path(), ws.path().join(".git")).unwrap();
+
+        let gs_disc = discover_workspace_languages(ws.path()).await;
+        assert!(gs_disc.walk_incomplete, "{gs_disc:?}");
+        let (gs_dom, gs_dom_inc) = detect_dominant_language_checked(ws.path()).await;
+        assert_eq!(gs_dom, Some(Language::Rust));
+        assert!(gs_dom_inc);
+
+        let gs_def = client.goto_definition(file_str, 0, 7).await.unwrap();
+        assert_eq!(gs_def.value.len(), 1);
+        assert!(gs_def.truncated, "{gs_def:?}");
+
+        let _ = client.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod lsp_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn lsp_spawn_init_options_stderr_and_rpc_errors_redact_secrets() {
+        let args = vec![
+            "--api-key".to_string(),
+            "sk-lsp-1234567890abcdef".to_string(),
+            "https://user:lsp_pass@lsp.host/v1?token=lsp_tok_111".to_string(),
+        ];
+        let (safe_cmd, safe_args) =
+            format_redacted_lsp_spawn("lsp-bin --secret=cmd_sec_222", &args);
+        let spawn_str = format!("{safe_cmd} {safe_args:?}");
+        for leaked in ["1234567890abcdef", "lsp_pass", "lsp_tok_111", "cmd_sec_222"] {
+            assert!(
+                !spawn_str.contains(leaked),
+                "LSP spawn leaked `{leaked}`: {spawn_str}"
+            );
+        }
+
+        let init_opts = serde_json::json!({
+            "initializationOptions": {
+                "api_key": "init_opt_key_333",
+                "headers": {"Authorization": "Bearer init_bearer_444"},
+                "env": {"CUSTOM_LSP_SECRET": "init_env_555"}
+            }
+        });
+        let safe_opts = redact_lsp_initialization_options(&init_opts).to_string();
+        for leaked in ["init_opt_key_333", "init_bearer_444", "init_env_555"] {
+            assert!(
+                !safe_opts.contains(leaked),
+                "LSP init options leaked `{leaked}`: {safe_opts}"
+            );
+        }
+
+        let mut tail = std::collections::VecDeque::new();
+        let line = push_redacted_lsp_stderr_tail(
+            &mut tail,
+            "stderr: Bearer lsp_stderr_666 hf_AbCdEfGhIjKlMnOpQr777 https://u:pw_888@host?api_key=k_999",
+        )
+        .expect("stderr line");
+        for leaked in [
+            "lsp_stderr_666",
+            "hf_AbCdEfGhIjKlMnOpQr777",
+            "pw_888",
+            "k_999",
+        ] {
+            assert!(
+                !line.contains(leaked),
+                "LSP stderr leaked `{leaked}`: {line}"
+            );
+        }
+
+        let rpc_err = LspRpcResponseError {
+            method: "workspace/symbol".to_string(),
+            code: -32603,
+            message: "index error at https://u:rpc_pw@host?token=rpc_tok_000".to_string(),
+            data: Some(serde_json::json!({
+                "incomplete": true,
+                "secret": "rpc_data_secret_123"
+            })),
+        };
+        assert!(rpc_err.is_incomplete_signal());
+        let disp = rpc_err.to_string();
+        let dbg = format!("{rpc_err:?}");
+        for rendered in [&disp, &dbg] {
+            for leaked in ["rpc_pw", "rpc_tok_000", "rpc_data_secret_123"] {
+                assert!(
+                    !rendered.contains(leaked),
+                    "LspRpcResponseError leaked `{leaked}`: {rendered}"
+                );
+            }
+        }
+    }
+}

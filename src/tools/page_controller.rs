@@ -149,12 +149,35 @@ fn reject_page_control_credential_shapes(args: &Value) -> Result<()> {
 // ============================================================================
 
 /// A bridge response from the Node.js playwright-bridge process.
-#[derive(Debug, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 struct BridgeResponse {
     id: Option<u64>,
     success: bool,
     result: Option<Value>,
     error: Option<String>,
+}
+
+impl std::fmt::Debug for BridgeResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BridgeResponse")
+            .field("id", &self.id)
+            .field("success", &self.success)
+            .field(
+                "result",
+                &self
+                    .result
+                    .as_ref()
+                    .map(crate::api::usage::redact_json_value_secrets),
+            )
+            .field(
+                "error",
+                &self
+                    .error
+                    .as_deref()
+                    .map(|e| crate::api::usage::redact_and_bound_preview(e, 300)),
+            )
+            .finish()
+    }
 }
 
 /// Maximum number of stderr lines from the bridge retained before the drainer
@@ -200,6 +223,56 @@ const BRIDGE_STDERR_TAIL_LINES: usize = 5;
 const BRIDGE_STDERR_TAIL_LINE_MAX_CHARS: usize = 300;
 
 type BridgeStderrTail = Arc<std::sync::Mutex<std::collections::VecDeque<String>>>;
+
+pub(crate) fn format_redacted_bridge_spawn(program: &str, args: &[&str]) -> (String, Vec<String>) {
+    let safe_prog = crate::api::usage::redact_and_bound_preview(program, 200);
+    let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let safe_args = crate::api::usage::redact_command_args_for_log(&owned_args);
+    (safe_prog, safe_args)
+}
+
+pub(crate) fn push_redacted_bridge_stderr_tail(
+    tail: &mut std::collections::VecDeque<String>,
+    raw_line: &str,
+) -> Option<String> {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sanitized =
+        crate::api::usage::redact_and_bound_preview(trimmed, BRIDGE_STDERR_TAIL_LINE_MAX_CHARS);
+    if tail.len() == BRIDGE_STDERR_TAIL_LINES {
+        tail.pop_front();
+    }
+    tail.push_back(sanitized.clone());
+    Some(sanitized)
+}
+
+pub(crate) fn sanitize_page_control_result_urls(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if k == "url" {
+                    let scrubbed_opt = v
+                        .as_str()
+                        .filter(|u| !u.starts_with("file://"))
+                        .map(crate::api::usage::scrub_endpoint_url);
+                    if let Some(scrubbed) = scrubbed_opt {
+                        *v = Value::String(scrubbed);
+                    }
+                } else {
+                    sanitize_page_control_result_urls(v);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                sanitize_page_control_result_urls(item);
+            }
+        }
+        _ => {}
+    }
+}
 
 /// Record the bridge as dead (first cause wins) and fail every pending
 /// command immediately by dropping its response channel.
@@ -386,7 +459,8 @@ impl PlaywrightBridge {
         proxy: Option<GuardedProxy>,
         registry: &crate::resources::ResourceRegistry,
     ) -> Result<Self> {
-        info!("Spawning playwright-bridge: {} {:?}", program, args);
+        let (safe_prog, safe_args) = format_redacted_bridge_spawn(program, args);
+        info!("Spawning playwright-bridge: {} {:?}", safe_prog, safe_args);
 
         let mut cmd = Command::new(program);
         cmd.args(args);
@@ -437,9 +511,9 @@ impl PlaywrightBridge {
             cmd.env("SELFWARE_BROWSER_PROXY", proxy.url());
         }
 
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("Failed to spawn playwright-bridge: {program} {args:?}"))?;
+        let mut child = cmd.spawn().with_context(|| {
+            format!("Failed to spawn playwright-bridge: {safe_prog} {safe_args:?}")
+        })?;
 
         // Capture the process-group id at spawn. The bridge child runs in its
         // own process group (see `process_group(0)` above), so the pgid equals
@@ -536,13 +610,13 @@ impl PlaywrightBridge {
                         break;
                     }
                     Err(e) => {
-                        warn!("Playwright bridge stdout read error: {}", e);
+                        let safe_err =
+                            crate::api::usage::redact_and_bound_preview(&e.to_string(), 300);
+                        warn!("Playwright bridge stdout read error: {}", safe_err);
                         mark_bridge_dead(
                             &pending_clone,
                             &reader_dead,
-                            BridgeTransportError::ReadFailed {
-                                message: e.to_string(),
-                            },
+                            BridgeTransportError::ReadFailed { message: safe_err },
                         )
                         .await;
                         let _ = describe_bridge_exit(
@@ -577,8 +651,11 @@ impl PlaywrightBridge {
                             debug!("Bridge notification (no id): {:?}", response);
                         }
                     }
-                    Err(e) => {
-                        debug!("Non-JSON line from playwright-bridge: {}", line);
+                    Err(_e) => {
+                        debug!(
+                            "Non-JSON line from playwright-bridge: {}",
+                            crate::api::usage::redact_and_bound_preview(&line, 240)
+                        );
                     }
                 }
             }
@@ -627,24 +704,15 @@ impl PlaywrightBridge {
             let mut lines = reader.lines();
             let mut retained = 0usize;
             while let Ok(Some(line)) = lines.next_line().await {
-                if retained < MAX_BRIDGE_STDERR_LINES {
-                    retained += 1;
-                    warn!("playwright-bridge stderr: {}", line);
-                }
-                // Beyond the cap: keep draining so the pipe never fills up.
-                // A short rolling tail explains an exit in error messages.
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
+                let sanitized_opt = {
                     let mut tail = drain_tail.lock().unwrap_or_else(|p| p.into_inner());
-                    if tail.len() == BRIDGE_STDERR_TAIL_LINES {
-                        tail.pop_front();
-                    }
-                    tail.push_back(
-                        trimmed
-                            .chars()
-                            .take(BRIDGE_STDERR_TAIL_LINE_MAX_CHARS)
-                            .collect(),
-                    );
+                    push_redacted_bridge_stderr_tail(&mut tail, &line)
+                };
+                if let Some(sanitized) =
+                    sanitized_opt.filter(|_| retained < MAX_BRIDGE_STDERR_LINES)
+                {
+                    retained += 1;
+                    warn!("playwright-bridge stderr: {}", sanitized);
                 }
             }
             drain_done.store(true, Ordering::Release);
@@ -760,7 +828,14 @@ impl PlaywrightBridge {
             }
         }
 
-        debug!("Sent bridge command id={}: {}", id, command);
+        debug!(
+            "Sent bridge command id={}: {}",
+            id,
+            crate::api::usage::redact_and_bound_preview(
+                &crate::api::usage::redact_json_value_secrets(&command).to_string(),
+                300
+            )
+        );
 
         // Wait for response with timeout
         let timeout_dur = std::time::Duration::from_millis(timeout_ms + 5000);
@@ -790,7 +865,10 @@ impl PlaywrightBridge {
             let error_msg = response
                 .error
                 .unwrap_or_else(|| "Unknown bridge error".to_string());
-            bail!("Playwright-bridge error: {}", error_msg);
+            bail!(
+                "Playwright-bridge error: {}",
+                crate::api::usage::redact_and_bound_preview(&error_msg, 500)
+            );
         }
 
         Ok(response.result.unwrap_or(json!(null)))
@@ -837,7 +915,7 @@ impl PlaywrightBridge {
         }
 
         let cause = BridgeTransportError::WriteFailed {
-            message: err.to_string(),
+            message: crate::api::usage::redact_and_bound_preview(&err.to_string(), 300),
         };
         mark_bridge_dead(&self.pending, &self.dead, cause.clone()).await;
         let _ = describe_bridge_exit(
@@ -1507,7 +1585,7 @@ impl PageController {
                 }
                 bail!(
                     "reset_blank failed to reach about:blank (remained at '{}'); terminated bridge",
-                    actual
+                    crate::api::usage::scrub_endpoint_url(actual)
                 )
             }
             Err(reset_err) => {
@@ -1793,20 +1871,21 @@ impl PageController {
                         });
                 if !matches_allowed_local {
                     if let Err(err) = validate_url_with_allow_private(final_url, allow_private) {
+                        let safe_final = crate::api::usage::scrub_endpoint_url(final_url);
                         if let Err(reset_err) =
                             Self::enforce_reset_blank_or_terminate(&mut bridge_guard, &ws_root_str)
                                 .await
                         {
                             return Err(anyhow::anyhow!(
-                                "Post-action URL '{}' violated network/file policy ({:#}); reset_blank also failed: {:#}",
-                                final_url,
-                                err,
-                                reset_err
+                                "Post-action URL '{}' violated network/file policy ({}); reset_blank also failed: {}",
+                                safe_final,
+                                crate::api::usage::redact_and_bound_preview(&format!("{err:#}"), 320),
+                                crate::api::usage::redact_and_bound_preview(&format!("{reset_err:#}"), 320)
                             ));
                         }
                         return Err(err.context(format!(
                             "Post-action URL '{}' violated network/file policy",
-                            final_url
+                            safe_final
                         )));
                     }
                 }
@@ -2044,7 +2123,8 @@ impl Tool for PageControlTool {
             .await;
 
         match result {
-            Ok(value) => {
+            Ok(mut value) => {
+                sanitize_page_control_result_urls(&mut value);
                 let verify_action = action.to_string();
                 let verify_val = value.clone();
                 let verified = crate::tools::workspace_root::spawn_blocking(move || {
@@ -2059,7 +2139,7 @@ impl Tool for PageControlTool {
                     return Ok(json!({
                         "success": false,
                         "action": action,
-                        "error": format!("{e:#}")
+                        "error": crate::api::usage::redact_and_bound_preview(&format!("{e:#}"), 512)
                     }));
                 }
                 Ok(json!({
@@ -2074,7 +2154,7 @@ impl Tool for PageControlTool {
                 Ok(json!({
                     "success": false,
                     "action": action,
-                    "error": format!("{e:#}")
+                    "error": crate::api::usage::redact_and_bound_preview(&format!("{e:#}"), 512)
                 }))
             }
         }
@@ -2654,5 +2734,110 @@ rl.on('line', async (line) => {{
         );
 
         tool.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn page_controller_redacts_urls_bridge_args_stderr_and_navigation_errors() {
+        let (prog, args) = format_redacted_bridge_spawn(
+            "node --api-key=bridgeProgSecret123",
+            &[
+                "playwright-bridge.js",
+                "--endpoint=https://admin:BridgePass99@127.0.0.1:9222/ws?token=wsTok888&api_key=key777",
+                "--client-secret",
+                "superBridgeClientSecret",
+                "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.bridge.jwt",
+            ],
+        );
+        let joined_spawn = format!("{prog} {}", args.join(" "));
+        for leaked in [
+            "bridgeProgSecret123",
+            "BridgePass99",
+            "wsTok888",
+            "key777",
+            "superBridgeClientSecret",
+            "eyJhbGciOiJIUzI1NiJ9",
+        ] {
+            assert!(
+                !joined_spawn.contains(leaked),
+                "bridge spawn formatting leaked `{leaked}`: {joined_spawn}"
+            );
+        }
+
+        let mut tail = std::collections::VecDeque::new();
+        let line = push_redacted_bridge_stderr_tail(
+            &mut tail,
+            "Navigation failed to https://dev:PwSecret42@localhost:3000/callback?access_token=oauthTok999&sig=sig123 with sk-live-1234567890abcdefghijklmnop and hf_abcdefghijklmnopqrstuvwxyz12345678",
+        )
+        .expect("non-empty stderr line");
+        for leaked in [
+            "PwSecret42",
+            "oauthTok999",
+            "sig123",
+            "sk-live-1234567890",
+            "hf_abcdefghijklmnop",
+        ] {
+            assert!(
+                !line.contains(leaked),
+                "bridge stderr tail leaked `{leaked}`: {line}"
+            );
+        }
+
+        let mut result_payload = json!({
+            "url": "http://user:UrlPass77@127.0.0.1:8080/dashboard?api_key=urlKey555&ok=1",
+            "nested": {
+                "url": "https://127.0.0.1:8443/hook?client_secret=hookSecret333"
+            }
+        });
+        sanitize_page_control_result_urls(&mut result_payload);
+        let payload_str = result_payload.to_string();
+        assert!(!payload_str.contains("UrlPass77"), "{payload_str}");
+        assert!(!payload_str.contains("urlKey555"), "{payload_str}");
+        assert!(!payload_str.contains("hookSecret333"), "{payload_str}");
+        assert!(payload_str.contains("ok=1"), "{payload_str}");
+
+        let resp = BridgeResponse {
+            id: Some(7),
+            success: false,
+            result: Some(json!({
+                "headers": {
+                    "Authorization": "Bearer secretBearerToken999",
+                    "Cookie": "sid=cookieSecret888"
+                }
+            })),
+            error: Some(
+                "net::ERR_ABORTED at https://u:ErrPass11@127.0.0.1:8080/?token=errTok222 (ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789)"
+                    .to_string(),
+            ),
+        };
+        let debug_str = format!("{resp:?}");
+        for leaked in [
+            "secretBearerToken999",
+            "cookieSecret888",
+            "ErrPass11",
+            "errTok222",
+            "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        ] {
+            assert!(
+                !debug_str.contains(leaked),
+                "BridgeResponse Debug leaked `{leaked}`: {debug_str}"
+            );
+        }
+
+        // End-to-end PageControlTool refusal / navigation error redaction check
+        let tool = PageControlTool::new();
+        let blocked = tool
+            .execute(json!({
+                "action": "goto",
+                "url": "https://admin:NavPass987@example.com/login?api_key=navApiKey654&token=navTok321"
+            }))
+            .await
+            .expect("structured error json");
+        let blocked_str = blocked.to_string();
+        for leaked in ["NavPass987", "navApiKey654", "navTok321"] {
+            assert!(
+                !blocked_str.contains(leaked),
+                "PageControlTool navigation error leaked `{leaked}`: {blocked_str}"
+            );
+        }
     }
 }

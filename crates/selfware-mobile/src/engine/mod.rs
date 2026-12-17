@@ -46,6 +46,11 @@ pub mod gpu_cuda;
 pub mod hardware_probe;
 pub mod native_server;
 
+/// Grammar mask module shim matching root `src/engine/functiongemma_grammar.rs`.
+pub mod functiongemma_grammar {
+    pub use super::native_server::FunctionGemmaCallGrammarMask;
+}
+
 #[cfg(test)]
 pub(crate) mod test_tempfile;
 
@@ -67,7 +72,8 @@ pub use kv_cache::{KvCacheStats, KvPrecision};
 pub use native_gemma3::{Gemma3Config, NativeGemma3Engine, NativeGenOptions, NativeGenResult};
 pub use native_lfm3::{Lfm3Config, NativeLfm3Engine};
 pub use native_server::{
-    format_chat_prompt_for_arch, NativeCausalModel, NativeChatMessage, NativeStreamResult,
+    format_chat_prompt_for_arch, GrammarMaskError, NativeCausalModel, NativeChatMessage,
+    NativeInferenceError, NativeStreamResult,
 };
 pub use quant_kernels::{detect_cpu_isa, f16_to_f32, CpuIsa};
 

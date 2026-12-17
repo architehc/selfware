@@ -622,3 +622,90 @@ pub fn unattributed_count(events: &[ObservedEvent]) -> usize {
         .filter(|e| matches!(e, ObservedEvent::Unattributed { .. }))
         .count()
 }
+
+/// Distinct signal posture class of an observed event or observation journal record.
+///
+/// Preserves warning and degraded postures distinctly rather than collapsing
+/// uncertain, failed, or unattributed tool outcomes into benign `observed_signals`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservedSignalClass {
+    /// Clean, attributable observation with deterministic outcome.
+    Observed,
+    /// Warning posture: failed test/opaque run, unknown-size file change, or
+    /// unknown/unverified run outcome that cannot discharge obligations.
+    Warning,
+    /// Degraded posture: unattributed mutation or opaque command that may have
+    /// mutated workspace files without path attribution.
+    Degraded,
+}
+
+impl ObservedSignalClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Observed => "observed_signals",
+            Self::Warning => "warning",
+            Self::Degraded => "degraded",
+        }
+    }
+}
+
+/// Classify a single [`ObservedEvent`] into its [`ObservedSignalClass`].
+pub fn classify_event_signal_class(event: &ObservedEvent) -> ObservedSignalClass {
+    match event {
+        ObservedEvent::Unattributed { .. } => ObservedSignalClass::Degraded,
+        ObservedEvent::OpaqueRun {
+            may_have_mutated: true,
+            ..
+        } => ObservedSignalClass::Degraded,
+        ObservedEvent::OpaqueRun {
+            outcome: Outcome::Failed,
+            ..
+        } => ObservedSignalClass::Warning,
+        ObservedEvent::OpaqueRun {
+            outcome: Outcome::Passed,
+            may_have_mutated: false,
+            ..
+        } => ObservedSignalClass::Observed,
+        ObservedEvent::RunFinished {
+            outcome: Outcome::Failed,
+            ..
+        } => ObservedSignalClass::Warning,
+        ObservedEvent::RunFinished {
+            outcome: Outcome::Passed,
+            ..
+        } => ObservedSignalClass::Observed,
+        ObservedEvent::Changed {
+            line_count: None, ..
+        } => ObservedSignalClass::Warning,
+        ObservedEvent::Changed {
+            line_count: Some(_),
+            ..
+        }
+        | ObservedEvent::Deleted { .. } => ObservedSignalClass::Observed,
+    }
+}
+
+/// Classify a durable [`ObservationRecord`] into its [`ObservedSignalClass`].
+pub fn classify_record_signal_class(record: &ObservationRecord) -> ObservedSignalClass {
+    if record.kind == "unattributed" || record.may_have_mutated {
+        return ObservedSignalClass::Degraded;
+    }
+    if record.reason.is_some()
+        || !matches!(record.outcome.as_deref(), Some("Passed") | Some("Failed"))
+        || record.outcome.as_deref() == Some("Failed")
+    {
+        return ObservedSignalClass::Warning;
+    }
+    ObservedSignalClass::Observed
+}
+
+/// Aggregate the highest-severity [`ObservedSignalClass`] across a slice of
+/// [`ObservationRecord`]s (`Degraded > Warning > Observed`).
+pub fn aggregate_observation_signal_class(records: &[ObservationRecord]) -> ObservedSignalClass {
+    records
+        .iter()
+        .map(classify_record_signal_class)
+        .max()
+        .unwrap_or(ObservedSignalClass::Observed)
+}

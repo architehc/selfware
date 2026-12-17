@@ -47,6 +47,7 @@ const GREP_TIMEOUT: Duration = Duration::from_secs(10);
 /// entry points separately reject private roots because ripgrep evaluates
 /// these patterns relative to its selected root.
 const REPOSITORY_EXCLUSION_GLOBS: &[&str] = &[
+    "!.*/",
     "!.git/",
     "!.claude/",
     "!.codex/",
@@ -81,33 +82,66 @@ const REPOSITORY_EXCLUSION_GLOBS: &[&str] = &[
     "!.gnupg/",
 ];
 
-/// Root-aware directory pruning for the grep walkers. Non-directory entries
-/// (including symlinks and hard-linked files) reach the walk loop so their
-/// omission is accounted for in `walk_errors` / `unreadable_files`.
-fn retain_grep_entry(entry: &walkdir::DirEntry) -> bool {
-    if entry.depth() == 0 {
-        return !crate::safety::source_context::discovery_root_is_private(entry.path());
-    }
-    !entry.file_type().is_dir()
-        || (!crate::evolve::graph::is_excluded_repository_directory(entry.file_name())
-            && !entry.path().join("pyvenv.cfg").is_file())
+#[derive(Default)]
+struct GrepPruneStats {
+    pruned_private_dirs: std::cell::Cell<usize>,
+    first_error: std::cell::RefCell<Option<String>>,
 }
 
-fn retain_grep_entry_with_tool_results(
-    entry: &walkdir::DirEntry,
-    explicit_tool_results_root: bool,
-) -> bool {
-    if explicit_tool_results_root {
-        if entry.depth() == 0 {
+impl GrepPruneStats {
+    /// Root-aware directory pruning for the grep walkers. Child private-discovery
+    /// and dot-directories (except the active worktree's own root `.git`) are
+    /// pruned and counted into `walk_errors`, while non-dot build/dependency/
+    /// virtualenv directories remain silent exclusions.
+    fn retain_entry(&self, entry: &walkdir::DirEntry, explicit_tool_results_root: bool) -> bool {
+        if explicit_tool_results_root {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if entry.file_type().is_dir()
+                && crate::evolve::graph::is_dot_directory_name(entry.file_name())
+            {
+                self.pruned_private_dirs
+                    .set(self.pruned_private_dirs.get().saturating_add(1));
+                let mut first = self.first_error.borrow_mut();
+                if first.is_none() {
+                    *first = Some(format!("pruned dot-directory '{}'", entry.path().display()));
+                }
+                return false;
+            }
             return true;
         }
-        return !entry.file_type().is_dir()
-            || !entry
-                .file_name()
-                .to_str()
-                .is_some_and(|n| n.starts_with('.'));
+        if entry.depth() == 0 {
+            return !crate::safety::source_context::discovery_root_is_private(entry.path());
+        }
+        if !entry.file_type().is_dir() {
+            return true;
+        }
+        if crate::safety::source_context::is_private_discovery_dir_name(entry.file_name())
+            || crate::evolve::graph::is_dot_directory_name(entry.file_name())
+        {
+            let is_active_worktree_git =
+                entry.depth() == 1 && entry.file_type().is_dir() && entry.file_name() == ".git";
+            if !is_active_worktree_git {
+                self.pruned_private_dirs
+                    .set(self.pruned_private_dirs.get().saturating_add(1));
+                let mut first = self.first_error.borrow_mut();
+                if first.is_none() {
+                    let kind = if crate::safety::source_context::is_private_discovery_dir_name(
+                        entry.file_name(),
+                    ) {
+                        "private discovery directory"
+                    } else {
+                        "dot-directory"
+                    };
+                    *first = Some(format!("pruned {kind} '{}'", entry.path().display()));
+                }
+            }
+            return false;
+        }
+        !crate::evolve::graph::is_excluded_repository_directory(entry.file_name())
+            && !entry.path().join("pyvenv.cfg").is_file()
     }
-    retain_grep_entry(entry)
 }
 
 /// Extract a strict UTF-8 path from ripgrep `--json` `data.path`.
@@ -134,6 +168,40 @@ pub(crate) fn strict_builtin_entry_utf8<'a>(
     entry_path: &'a Path,
 ) -> Option<(&'a str, &'a str)> {
     Some((entry_name.to_str()?, entry_path.to_str()?))
+}
+
+pub(crate) fn is_single_link_regular_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() || !ft.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink() == 1
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()
+            .and_then(|file| {
+                crate::safety::source_context::validate_broad_discovery_file_handle(&file).ok()
+            })
+            .is_some()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
 }
 
 /// Return a cached `Regex` for `pattern`, compiling and caching it on first use.
@@ -476,7 +544,32 @@ fn run_ripgrep(
         }
         if broad_discovery {
             let reported = Path::new(&file);
+            let rel_to_root = reported.strip_prefix(search_root).unwrap_or(reported);
+            let has_dot_dir = rel_to_root
+                .parent()
+                .into_iter()
+                .flat_map(Path::components)
+                .any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::Normal(name)
+                            if crate::evolve::graph::is_dot_directory_name(name)
+                    )
+                });
+            if has_dot_dir {
+                continue;
+            }
             if crate::safety::source_context::path_contains_private_discovery_state(reported) {
+                if !corpus_skips.counted_paths.contains(reported) {
+                    corpus_skips.counted_paths.insert(reported.to_path_buf());
+                    corpus_skips.walk_errors = corpus_skips.walk_errors.saturating_add(1);
+                    if corpus_skips.first_walk_error.is_none() {
+                        corpus_skips.first_walk_error = Some(format!(
+                            "omitted private discovery match path '{}'",
+                            reported.display()
+                        ));
+                    }
+                }
                 continue;
             }
             let Ok(canonical) = std::fs::canonicalize(reported) else {
@@ -493,6 +586,16 @@ fn run_ripgrep(
                 continue;
             };
             if crate::safety::source_context::path_contains_private_discovery_state(&canonical) {
+                if !corpus_skips.counted_paths.contains(reported) {
+                    corpus_skips.counted_paths.insert(reported.to_path_buf());
+                    corpus_skips.walk_errors = corpus_skips.walk_errors.saturating_add(1);
+                    if corpus_skips.first_walk_error.is_none() {
+                        corpus_skips.first_walk_error = Some(format!(
+                            "omitted match path resolving into private discovery state '{}'",
+                            reported.display()
+                        ));
+                    }
+                }
                 continue;
             }
             if !crate::safety::source_context::broad_discovery_file_is_safe_in_root(
@@ -511,6 +614,13 @@ fn run_ripgrep(
             Some(s) => validate_tool_path(&file, s).is_ok(),
         };
         if !policy_allows {
+            let reported = Path::new(&file);
+            if !is_single_link_regular_file(reported)
+                && !corpus_skips.counted_paths.contains(reported)
+            {
+                corpus_skips.counted_paths.insert(reported.to_path_buf());
+                corpus_skips.unreadable_files = corpus_skips.unreadable_files.saturating_add(1);
+            }
             continue;
         }
 
@@ -844,11 +954,12 @@ fn scan_grep_corpus_skips(
     } else {
         WalkDir::new(path).max_depth(1)
     };
+    let prune_stats = GrepPruneStats::default();
     for entry in walker
         .follow_root_links(root_is_dir_symlink)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| retain_grep_entry_with_tool_results(e, explicit_tool_results_root))
+        .filter_entry(|e| prune_stats.retain_entry(e, explicit_tool_results_root))
     {
         let entry = match entry {
             Ok(e) => e,
@@ -891,6 +1002,18 @@ fn scan_grep_corpus_skips(
         if !explicit_tool_results_root
             && crate::safety::source_context::path_contains_private_discovery_state(entry_path)
         {
+            let is_active_worktree_git =
+                entry.depth() == 1 && entry.file_type().is_dir() && entry.file_name() == ".git";
+            if !is_active_worktree_git && !skips.counted_paths.contains(entry_path) {
+                skips.counted_paths.insert(entry_path.to_path_buf());
+                skips.walk_errors = skips.walk_errors.saturating_add(1);
+                if skips.first_walk_error.is_none() {
+                    skips.first_walk_error = Some(format!(
+                        "omitted private discovery path '{}'",
+                        entry_path.display()
+                    ));
+                }
+            }
             continue;
         }
         if has_relative_noise_component(path, entry_path, &["target", ".git", "node_modules"]) {
@@ -904,6 +1027,44 @@ fn scan_grep_corpus_skips(
                 skips.first_walk_error = Some("skipped non-UTF-8 file path".to_string());
             }
             continue;
+        };
+        if let Some(s) = safety {
+            if validate_tool_path(path_str, s).is_err() {
+                if !is_single_link_regular_file(entry_path)
+                    && !skips.counted_paths.contains(entry_path)
+                {
+                    skips.unreadable_files = skips.unreadable_files.saturating_add(1);
+                    skips.counted_paths.insert(entry_path.to_path_buf());
+                }
+                continue;
+            }
+        }
+        let opened_res = if explicit_tool_results_root {
+            if !is_single_link_regular_file(entry_path) {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "broad discovery refuses non-single-link file",
+                ))
+            } else {
+                match safety {
+                    Some(s) => crate::tools::file::open_checked_regular_with_path(path_str, s)
+                        .map(|v| v.file)
+                        .map_err(std::io::Error::other),
+                    None => crate::safety::source_context::open_broad_discovery_regular(entry_path),
+                }
+            }
+        } else {
+            crate::safety::source_context::open_broad_discovery_regular_in_root(path, entry_path)
+        };
+        let file = match opened_res {
+            Ok(file) => file,
+            Err(_) => {
+                if !skips.counted_paths.contains(entry_path) {
+                    skips.unreadable_files = skips.unreadable_files.saturating_add(1);
+                    skips.counted_paths.insert(entry_path.to_path_buf());
+                }
+                continue;
+            }
         };
         let rel_str = entry_path.strip_prefix(path).ok().and_then(|r| r.to_str());
         if let Some(ref glob) = include_glob {
@@ -920,31 +1081,26 @@ fn scan_grep_corpus_skips(
                 continue;
             }
         }
-        if let Some(s) = safety {
-            if validate_tool_path(path_str, s).is_err() {
-                continue;
+        match file.metadata() {
+            Ok(meta) => {
+                if meta.len() > MAX_SOURCE_READ_SIZE {
+                    skips.skipped_large_files = skips.skipped_large_files.saturating_add(1);
+                    skips.counted_paths.insert(entry_path.to_path_buf());
+                }
+            }
+            Err(err) => {
+                skips.walk_errors = skips.walk_errors.saturating_add(1);
+                if skips.first_walk_error.is_none() {
+                    skips.first_walk_error = Some(err.to_string());
+                }
             }
         }
-        match crate::safety::source_context::open_broad_discovery_regular_in_root(path, entry_path)
-        {
-            Ok(file) => match file.metadata() {
-                Ok(meta) => {
-                    if meta.len() > MAX_SOURCE_READ_SIZE {
-                        skips.skipped_large_files = skips.skipped_large_files.saturating_add(1);
-                        skips.counted_paths.insert(entry_path.to_path_buf());
-                    }
-                }
-                Err(err) => {
-                    skips.walk_errors = skips.walk_errors.saturating_add(1);
-                    if skips.first_walk_error.is_none() {
-                        skips.first_walk_error = Some(err.to_string());
-                    }
-                }
-            },
-            Err(_) => {
-                skips.unreadable_files = skips.unreadable_files.saturating_add(1);
-                skips.counted_paths.insert(entry_path.to_path_buf());
-            }
+    }
+    let pruned_private = prune_stats.pruned_private_dirs.get();
+    if pruned_private > 0 {
+        skips.walk_errors = skips.walk_errors.saturating_add(pruned_private);
+        if skips.first_walk_error.is_none() {
+            skips.first_walk_error = prune_stats.first_error.into_inner();
         }
     }
     skips
@@ -1222,12 +1378,13 @@ fn run_builtin_grep(
             WalkDir::new(path).max_depth(1)
         };
 
+        let prune_stats = GrepPruneStats::default();
         let mut collected = Vec::new();
         for entry_res in walker
             .follow_root_links(root_is_dir_symlink)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|e| retain_grep_entry_with_tool_results(e, explicit_tool_results_root))
+            .filter_entry(|e| prune_stats.retain_entry(e, explicit_tool_results_root))
         {
             let e = match entry_res {
                 Ok(e) => e,
@@ -1269,6 +1426,17 @@ fn run_builtin_grep(
             if !explicit_tool_results_root
                 && crate::safety::source_context::path_contains_private_discovery_state(entry_path)
             {
+                let is_active_worktree_git =
+                    e.depth() == 1 && e.file_type().is_dir() && e.file_name() == ".git";
+                if !is_active_worktree_git {
+                    walk_errors = walk_errors.saturating_add(1);
+                    if first_walk_error.is_none() {
+                        first_walk_error = Some(format!(
+                            "omitted private discovery path '{}'",
+                            entry_path.display()
+                        ));
+                    }
+                }
                 continue;
             }
             if has_relative_noise_component(path, entry_path, &["target", ".git", "node_modules"]) {
@@ -1283,6 +1451,36 @@ fn run_builtin_grep(
                 }
                 continue;
             };
+            if let Some(s) = safety {
+                if validate_tool_path(entry_path_str, s).is_err() {
+                    if !is_single_link_regular_file(entry_path) {
+                        unreadable_files = unreadable_files.saturating_add(1);
+                    }
+                    continue;
+                }
+            }
+            let opened_ok = if explicit_tool_results_root {
+                is_single_link_regular_file(entry_path)
+                    && match safety {
+                        Some(s) => {
+                            crate::tools::file::open_checked_regular_with_path(entry_path_str, s)
+                                .is_ok()
+                        }
+                        None => {
+                            crate::safety::source_context::open_broad_discovery_regular(entry_path)
+                                .is_ok()
+                        }
+                    }
+            } else {
+                crate::safety::source_context::open_broad_discovery_regular_in_root(
+                    path, entry_path,
+                )
+                .is_ok()
+            };
+            if !opened_ok {
+                unreadable_files = unreadable_files.saturating_add(1);
+                continue;
+            }
             let rel_str = entry_path.strip_prefix(path).ok().and_then(|r| r.to_str());
             if let Some(ref glob) = include_glob {
                 let matches_name = glob.matches(file_name);
@@ -1300,6 +1498,13 @@ fn run_builtin_grep(
             }
             collected.push((entry_path.to_path_buf(), entry_path_str.to_string()));
         }
+        let pruned_private = prune_stats.pruned_private_dirs.get();
+        if pruned_private > 0 {
+            walk_errors = walk_errors.saturating_add(pruned_private);
+            if first_walk_error.is_none() {
+                first_walk_error = prune_stats.first_error.into_inner();
+            }
+        }
         collected
     };
 
@@ -1308,8 +1513,17 @@ fn run_builtin_grep(
     // root itself was validated before the walk).
     let files: Vec<(PathBuf, String)> = files
         .into_iter()
-        .filter(|(_, p_str)| match safety {
-            Some(s) => validate_tool_path(p_str, s).is_ok(),
+        .filter(|(p, p_str)| match safety {
+            Some(s) => {
+                if validate_tool_path(p_str, s).is_ok() {
+                    true
+                } else {
+                    if !is_single_link_regular_file(p) {
+                        unreadable_files = unreadable_files.saturating_add(1);
+                    }
+                    false
+                }
+            }
             None => true,
         })
         .collect();
@@ -1593,11 +1807,19 @@ mod private_state_walk_tests {
                 "{:?}",
                 result.matches
             );
+            assert!(
+                result.walk_errors >= 3,
+                "pruned alternate-case private dirs must increment walk_errors: {result:?}"
+            );
         };
         let assert_public_visible = |result: &GrepSearchResult| {
             assert_eq!(result.matches.len(), 1, "{:?}", result.matches);
             assert_eq!(result.total_matches, 1);
             assert!(result.matches[0].file.ends_with("visible.txt"));
+            assert!(
+                result.walk_errors >= 3,
+                "public hit alongside pruned private dirs must still report walk_errors: {result:?}"
+            );
         };
 
         if rg_available() {
@@ -1945,6 +2167,138 @@ mod private_state_walk_tests {
             .is_err(),
             "other .selfware files must remain blocked"
         );
+    }
+
+    #[tokio::test]
+    async fn child_private_discovery_dir_marks_grep_truncated_while_active_git_stays_clean() {
+        let tool = GrepSearch::with_safety_config(permissive_safety());
+
+        // 1. Clean `.git` + `target/` + `node_modules/` repo stays `truncated: false`.
+        let clean = tempfile::tempdir().expect("clean tempdir");
+        write(&clean.path().join("src/visible.txt"), "clean_repo_needle\n");
+        write(&clean.path().join(".git/HEAD"), "ref: refs/heads/main\n");
+        write(&clean.path().join("target/gen.txt"), "clean_repo_needle\n");
+        write(
+            &clean.path().join("node_modules/pkg/index.js"),
+            "clean_repo_needle\n",
+        );
+
+        let clean_exec = tool
+            .execute(serde_json::json!({
+                "pattern": "clean_repo_needle",
+                "path": clean.path().to_str().expect("utf8")
+            }))
+            .await
+            .expect("clean grep execute");
+        assert_eq!(clean_exec["count"], 1, "{clean_exec}");
+        assert_eq!(clean_exec["truncated"], false, "{clean_exec}");
+        assert_eq!(clean_exec["incomplete_corpus"], false, "{clean_exec}");
+        assert_eq!(clean_exec["walk_errors"], 0, "{clean_exec}");
+
+        let clean_builtin = run_builtin_grep(
+            "clean_repo_needle",
+            clean.path().to_str().expect("utf8"),
+            true,
+            false,
+            0,
+            20,
+            0,
+            None,
+            None,
+            None,
+        )
+        .expect("clean builtin grep");
+        assert_eq!(clean_builtin.matches.len(), 1);
+        assert_eq!(clean_builtin.walk_errors, 0);
+
+        // 2. Tree with `src/visible.txt` + `.claude/private.txt` omits `.claude` and sets `truncated: true`.
+        let with_private = tempfile::tempdir().expect("private child tempdir");
+        write(
+            &with_private.path().join("src/visible.txt"),
+            "shared_grep_needle\n",
+        );
+        write(
+            &with_private.path().join(".claude/private.txt"),
+            "shared_grep_needle\n",
+        );
+
+        let priv_exec = tool
+            .execute(serde_json::json!({
+                "pattern": "shared_grep_needle",
+                "path": with_private.path().to_str().expect("utf8")
+            }))
+            .await
+            .expect("private child grep execute");
+        assert_eq!(priv_exec["count"], 1, "{priv_exec}");
+        assert_eq!(priv_exec["truncated"], true, "{priv_exec}");
+        assert_eq!(priv_exec["incomplete_corpus"], true, "{priv_exec}");
+        assert!(priv_exec["walk_errors"].as_u64().unwrap_or(0) >= 1);
+
+        let priv_builtin = run_builtin_grep(
+            "shared_grep_needle",
+            with_private.path().to_str().expect("utf8"),
+            true,
+            false,
+            0,
+            20,
+            0,
+            None,
+            None,
+            None,
+        )
+        .expect("private child builtin grep");
+        assert_eq!(priv_builtin.matches.len(), 1);
+        assert!(priv_builtin.walk_errors >= 1);
+
+        // 3. Excluded dot-dirs (`.venv`, `.worktrees`) and non-excluded dot-dirs (`src/.hidden`)
+        // prune descent and set `truncated: true, incomplete_corpus: true` on both `rg` and builtin paths.
+        for dot_rel in [".venv", ".worktrees", "src/.hidden"] {
+            let with_dot = tempfile::tempdir().expect("dot child tempdir");
+            write(
+                &with_dot.path().join("src/visible.txt"),
+                "dot_dir_grep_needle\n",
+            );
+            if dot_rel == ".venv" {
+                write(&with_dot.path().join(".venv/pyvenv.cfg"), "home = /usr\n");
+            }
+            write(
+                &with_dot.path().join(dot_rel).join("hidden.txt"),
+                "dot_dir_grep_needle\n",
+            );
+
+            let dot_exec = tool
+                .execute(serde_json::json!({
+                    "pattern": "dot_dir_grep_needle",
+                    "path": with_dot.path().to_str().expect("utf8")
+                }))
+                .await
+                .expect("dot child grep execute");
+            assert_eq!(dot_exec["count"], 1, "{dot_rel}: {dot_exec}");
+            assert_eq!(dot_exec["total_matches"], 1, "{dot_rel}: {dot_exec}");
+            assert_eq!(dot_exec["truncated"], true, "{dot_rel}: {dot_exec}");
+            assert_eq!(dot_exec["incomplete_corpus"], true, "{dot_rel}: {dot_exec}");
+            assert!(
+                dot_exec["walk_errors"].as_u64().unwrap_or(0) >= 1,
+                "{dot_rel}: {dot_exec}"
+            );
+
+            let dot_builtin = run_builtin_grep(
+                "dot_dir_grep_needle",
+                with_dot.path().to_str().expect("utf8"),
+                true,
+                false,
+                0,
+                20,
+                0,
+                None,
+                None,
+                None,
+            )
+            .expect("dot child builtin grep");
+            assert_eq!(dot_builtin.matches.len(), 1, "{dot_rel}: {dot_builtin:?}");
+            assert_eq!(dot_builtin.total_matches, 1, "{dot_rel}: {dot_builtin:?}");
+            assert!(dot_builtin.walk_errors >= 1, "{dot_rel}: {dot_builtin:?}");
+        }
     }
 }
 

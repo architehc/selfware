@@ -1109,6 +1109,7 @@ async fn test_swl_runtime_reasoning_fallback_empty_args_and_model_resolution() {
         endpoint: format!("{}/v1", server.url()),
         model: "local-test-model".to_string(),
         max_tokens: 4096,
+        execution_mode: selfware::config::ExecutionMode::AutoEdit,
         retry: selfware::config::RetrySettings {
             max_retries: 0,
             ..Default::default()
@@ -1198,6 +1199,7 @@ async fn test_post_tool_guardrail_reports_side_effects_occurred_and_withholds_ou
         endpoint: format!("{}/v1", server.url()),
         model: "local-test-model".to_string(),
         max_tokens: 4096,
+        execution_mode: selfware::config::ExecutionMode::AutoEdit,
         retry: selfware::config::RetrySettings {
             max_retries: 0,
             ..Default::default()

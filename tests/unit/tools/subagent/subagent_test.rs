@@ -227,7 +227,8 @@ async fn subagent_tool_lifecycle_actions_with_mock_server() {
         }))
         .await
         .unwrap();
-    assert_eq!(sync_spawn["status"], "Completed");
+    assert_eq!(sync_spawn["status"], "CompletedWithCaveat");
+    assert_eq!(sync_spawn["succeeded"], false);
     assert_eq!(sync_spawn["mutating_tool_calls"], 1);
     assert_eq!(
         std::fs::read_to_string(&target_file).unwrap(),
@@ -499,7 +500,7 @@ async fn subagent_workspace_override_rejects_denied_dir_and_symlink() {
             }))
             .await
             .unwrap();
-        assert_eq!(ok["status"], "Completed");
+        assert_eq!(ok["status"], "CompletedWithCaveat");
         assert_eq!(ok["final_output"], "ALLOWED_CHILD_RAN");
     }
 

@@ -776,7 +776,7 @@ impl McpServer {
     ) -> (Option<Value>, Option<JsonRpcError>) {
         let prompts = vec![serde_json::json!({
             "name": "mobile_substrate_capabilities",
-            "description": "Token-measured system prompt mapping all 7 FunctionGemma router tools, 12 PeripheralInterface HAL building blocks, 15 PeripheralCommands, 25 UiNode widgets, 9 SwlActions, and Solana Seeker + BrowserStack iPhone/Android capabilities & fallbacks.",
+            "description": "Token-measured system prompt mapping all 7 FunctionGemma router tools, 12 PeripheralInterface HAL building blocks, 15 PeripheralCommands, 27 UiNode widgets, 9 SwlActions, and Solana Seeker + BrowserStack iPhone/Android capabilities & fallbacks.",
             "arguments": [
                 {
                     "name": "devices",
@@ -1972,6 +1972,18 @@ where
 
         // Check if this is a shutdown request or exit notification.
         let is_shutdown = request.method == "shutdown" || request.method == "notifications/exit";
+
+        // Handle `initialize` inline on the reader task so pipelined requests
+        // (`notifications/initialized`, `tools/call`, ...) arriving in the same
+        // stdin buffer always observe `self.initialized == true`.
+        if request.method == "initialize" {
+            if let Some(resp) = server.handle_request(&request).await {
+                if let Ok(body) = serde_json::to_string(&resp) {
+                    let _ = tx.send((body, framing)).await;
+                }
+            }
+            continue;
+        }
 
         // Spawn a task to handle each request concurrently.  The task
         // clones the Arc<McpServer> handle and the channel sender, runs
