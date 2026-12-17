@@ -440,16 +440,14 @@ impl MultiChatView {
             panel.tokens = result
                 .usage
                 .as_ref()
-                .filter(|u| u.is_complete_for_budget())
+                .filter(|u| u.has_w5_token_shape())
                 .map(|u| u.total_tokens);
             panel.status == AgentStatus::Failed
         };
 
         let mut out = Vec::new();
-        if result.success {
-            if !result.content.is_empty() {
-                out.extend(self.push_output(agent_id, &result.content));
-            }
+        if result.success && !result.content.trim().is_empty() {
+            out.extend(self.push_output(agent_id, &result.content));
             out.extend(self.end_output(agent_id));
             let panel = self.ensure_panel(agent_id, None, None);
             panel.status = AgentStatus::Completed;
@@ -471,7 +469,15 @@ impl MultiChatView {
             let panel = self.ensure_panel(agent_id, None, None);
             panel.status = AgentStatus::Failed;
             if !already_failed {
-                let error = result.error.as_deref().unwrap_or("unknown error");
+                let error =
+                    result
+                        .error
+                        .as_deref()
+                        .unwrap_or(if result.content.trim().is_empty() {
+                            "Model returned empty completion"
+                        } else {
+                            "unknown error"
+                        });
                 panel.last_activity = format!("failed: {error}");
                 let line = format!("✗ failed: {error}");
                 out.push(self.note(agent_id, line));
@@ -493,7 +499,7 @@ pub fn summary_table_rows(results: &[AgentResult]) -> Vec<[String; 5]> {
     sorted
         .into_iter()
         .map(|r| {
-            let outcome = if r.success {
+            let outcome = if r.success && !r.content.trim().is_empty() {
                 "ok"
             } else if r.error.as_deref().is_some_and(|e| e.starts_with("skipped")) {
                 // Budget-gate skips make no call: say so rather than "failed".
@@ -501,7 +507,7 @@ pub fn summary_table_rows(results: &[AgentResult]) -> Vec<[String; 5]> {
             } else {
                 "failed"
             };
-            let tokens = match r.usage.as_ref().filter(|u| u.is_complete_for_budget()) {
+            let tokens = match r.usage.as_ref().filter(|u| u.has_w5_token_shape()) {
                 Some(u) => format!(
                     "{} ({}+{})",
                     u.total_tokens, u.prompt_tokens, u.completion_tokens

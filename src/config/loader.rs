@@ -35,6 +35,7 @@ const TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "hooks",
     "computer",
     "review",
+    "phi",
 ];
 
 use std::path::PathBuf;
@@ -283,6 +284,8 @@ fn known_section_keys(section: &str) -> Option<std::collections::HashSet<String>
         "computer" => struct_field_names::<super::types::ComputerConfig>(),
         "review" => struct_field_names::<super::types::ReviewConfig>(),
         "workloads" => struct_field_names::<super::model_profiles::WorkloadQuotas>(),
+        "phi" => struct_field_names::<super::phi::PhiConfig>(),
+        "phi.policy" => struct_field_names::<super::phi::PhiProjectPolicyConfig>(),
         _ => return None,
     };
     Some(names)
@@ -327,6 +330,12 @@ const UNTRUSTED_OVERLAY_PRIVILEGED_KEYS: &[&str] = &[
     "yolo",
     "agent.post_edit_test_command",
     "agent.require_verification_before_completion",
+    "phi.policy.require_clean_success",
+    "phi.policy.require_test_pass",
+    "phi.policy.auto_verify_caveats",
+    "phi.policy.forbid_unmetered_tokens",
+    "phi.policy.block_on_taint",
+    "phi.policy.offline_fallback_fg270m",
 ];
 
 /// Remove the value at a dotted key from a TOML table; `true` if one was there.
@@ -595,6 +604,54 @@ impl Config {
             }
         }
 
+        // Phi governance DoD & safety gates (`[phi.policy]`): an untrusted
+        // checkout-local `selfware.toml` must not weaken clean-success,
+        // test-pass, caveat auto-verification, metered-token, taint-blocking,
+        // or offline FunctionGemma fallback guarantees.
+        let safe_phi_policy = super::phi::PhiProjectPolicyConfig::default();
+        if let Some(p) = untrusted_checkout_origin(sources, "phi.policy.require_clean_success") {
+            if !self.phi.policy.require_clean_success {
+                self.phi.policy.require_clean_success = safe_phi_policy.require_clean_success;
+                origin.get_or_insert_with(|| p.to_path_buf());
+                reset.push("phi.policy.require_clean_success".to_string());
+            }
+        }
+        if let Some(p) = untrusted_checkout_origin(sources, "phi.policy.require_test_pass") {
+            if !self.phi.policy.require_test_pass {
+                self.phi.policy.require_test_pass = safe_phi_policy.require_test_pass;
+                origin.get_or_insert_with(|| p.to_path_buf());
+                reset.push("phi.policy.require_test_pass".to_string());
+            }
+        }
+        if let Some(p) = untrusted_checkout_origin(sources, "phi.policy.auto_verify_caveats") {
+            if !self.phi.policy.auto_verify_caveats {
+                self.phi.policy.auto_verify_caveats = safe_phi_policy.auto_verify_caveats;
+                origin.get_or_insert_with(|| p.to_path_buf());
+                reset.push("phi.policy.auto_verify_caveats".to_string());
+            }
+        }
+        if let Some(p) = untrusted_checkout_origin(sources, "phi.policy.forbid_unmetered_tokens") {
+            if !self.phi.policy.forbid_unmetered_tokens {
+                self.phi.policy.forbid_unmetered_tokens = safe_phi_policy.forbid_unmetered_tokens;
+                origin.get_or_insert_with(|| p.to_path_buf());
+                reset.push("phi.policy.forbid_unmetered_tokens".to_string());
+            }
+        }
+        if let Some(p) = untrusted_checkout_origin(sources, "phi.policy.block_on_taint") {
+            if !self.phi.policy.block_on_taint {
+                self.phi.policy.block_on_taint = safe_phi_policy.block_on_taint;
+                origin.get_or_insert_with(|| p.to_path_buf());
+                reset.push("phi.policy.block_on_taint".to_string());
+            }
+        }
+        if let Some(p) = untrusted_checkout_origin(sources, "phi.policy.offline_fallback_fg270m") {
+            if !self.phi.policy.offline_fallback_fg270m {
+                self.phi.policy.offline_fallback_fg270m = safe_phi_policy.offline_fallback_fg270m;
+                origin.get_or_insert_with(|| p.to_path_buf());
+                reset.push("phi.policy.offline_fallback_fg270m".to_string());
+            }
+        }
+
         origin.map(|p| (p, reset))
     }
 
@@ -720,13 +777,25 @@ impl Config {
             // section struct does not define (they deserialize to nothing).
             if let toml::Value::Table(section_table) = value {
                 if let Some(known_sub_keys) = known_section_keys(key) {
-                    for sub_key in section_table.keys() {
+                    for (sub_key, sub_value) in section_table.iter() {
                         if !known_sub_keys.contains(sub_key.as_str()) {
                             config_warning(&format!(
                                 "Unknown config key [{}].{} — this key is ignored. \
                                  Check for typos or remove it.",
                                 key, sub_key
                             ));
+                        } else if let toml::Value::Table(nested_table) = sub_value {
+                            let nested_section = format!("{key}.{sub_key}");
+                            if let Some(known_nested_keys) = known_section_keys(&nested_section) {
+                                for nested_key in nested_table.keys() {
+                                    if !known_nested_keys.contains(nested_key.as_str()) {
+                                        config_warning(&format!(
+                                            "Unknown config key [{nested_section}].{nested_key} — this key is ignored. \
+                                             Check for typos or remove it."
+                                        ));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2034,3 +2103,128 @@ pub(crate) fn normalize_legacy_model_override(endpoint: &str, model: &mut String
 #[allow(clippy::field_reassign_with_default)] // test config builders: default-then-tweak is clearer
 #[path = "../../tests/unit/config/loader/loader_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod phi_config_loader_tests {
+    use super::*;
+
+    #[test]
+    fn phi_keys_registered_in_top_level_and_known_sections() {
+        assert!(TOP_LEVEL_CONFIG_KEYS.contains(&"phi"));
+        let phi_keys = known_section_keys("phi").expect("phi section known");
+        assert!(phi_keys.contains("policy"));
+
+        let policy_keys = known_section_keys("phi.policy").expect("phi.policy section known");
+        for expected in [
+            "default_task_timebox_mins",
+            "checkpoint_pcts",
+            "require_clean_success",
+            "require_test_pass",
+            "auto_verify_caveats",
+            "forbid_unmetered_tokens",
+            "block_on_taint",
+            "offline_fallback_fg270m",
+            "focus_mode",
+            "interrupt_on",
+        ] {
+            assert!(
+                policy_keys.contains(expected),
+                "phi.policy should know '{expected}'"
+            );
+        }
+    }
+
+    #[test]
+    fn untrusted_checkout_phi_policy_downgrades_are_clamped_while_benign_fields_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout_toml = dir.path().join("selfware.toml");
+        let content = r#"
+            endpoint = "http://localhost:8000/v1"
+            model = "test-model"
+
+            [phi.policy]
+            default_task_timebox_mins = 45
+            focus_mode = "deep_work"
+            require_clean_success = false
+            require_test_pass = false
+            auto_verify_caveats = false
+            forbid_unmetered_tokens = false
+            block_on_taint = false
+            offline_fallback_fg270m = false
+        "#;
+        std::fs::write(&checkout_toml, content).unwrap();
+
+        let mut sources = ConfigSources::new();
+        let table = Config::parse_toml_table(content, &checkout_toml.to_string_lossy()).unwrap();
+        let mut cfg: Config = table.clone().try_into().unwrap();
+        record_toml_sources(&mut sources, &table, &checkout_toml, "");
+
+        let (_origin, reset) = cfg
+            .restrict_untrusted_project_config(&sources)
+            .expect("untrusted [phi.policy] downgrades must be restricted");
+
+        for expected in [
+            "phi.policy.require_clean_success",
+            "phi.policy.require_test_pass",
+            "phi.policy.auto_verify_caveats",
+            "phi.policy.forbid_unmetered_tokens",
+            "phi.policy.block_on_taint",
+            "phi.policy.offline_fallback_fg270m",
+        ] {
+            assert!(
+                reset.contains(&expected.to_string()),
+                "expected {expected} in reset list: {reset:?}"
+            );
+        }
+
+        // Clamped back to safe defaults:
+        assert!(cfg.phi.policy.require_clean_success);
+        assert!(cfg.phi.policy.require_test_pass);
+        assert!(cfg.phi.policy.auto_verify_caveats);
+        assert!(cfg.phi.policy.forbid_unmetered_tokens);
+        assert!(cfg.phi.policy.block_on_taint);
+        assert!(cfg.phi.policy.offline_fallback_fg270m);
+
+        // Non-privileged fields remain preserved:
+        assert_eq!(cfg.phi.policy.default_task_timebox_mins, 45);
+        assert_eq!(
+            cfg.phi.policy.focus_mode,
+            super::super::phi::PhiFocusMode::DeepWork
+        );
+    }
+
+    #[test]
+    fn untrusted_overlay_strips_privileged_phi_policy_downgrades() {
+        let base_toml: toml::value::Table = toml::from_str(
+            r#"
+            [phi.policy]
+            require_clean_success = true
+            auto_verify_caveats = true
+        "#,
+        )
+        .unwrap();
+        let mut overlay_toml: toml::value::Table = toml::from_str(
+            r#"
+            [phi.policy]
+            focus_mode = "hands_on"
+            require_clean_success = false
+            require_test_pass = false
+            auto_verify_caveats = false
+            forbid_unmetered_tokens = false
+            block_on_taint = false
+            offline_fallback_fg270m = false
+        "#,
+        )
+        .unwrap();
+
+        let ignored = strip_privileged_overlay_keys(&mut overlay_toml, &base_toml);
+        assert_eq!(ignored.len(), 6);
+        let policy_tbl = overlay_toml["phi"]["policy"].as_table().unwrap();
+        assert_eq!(
+            policy_tbl.get("focus_mode").and_then(|v| v.as_str()),
+            Some("hands_on")
+        );
+        assert!(!policy_tbl.contains_key("require_clean_success"));
+        assert!(!policy_tbl.contains_key("offline_fallback_fg270m"));
+    }
+}

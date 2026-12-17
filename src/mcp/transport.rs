@@ -226,7 +226,7 @@ pub struct JsonRpcRequest {
 }
 
 /// JSON-RPC 2.0 response.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct JsonRpcResponse {
     pub jsonrpc: String,
     pub id: Option<u64>,
@@ -234,17 +234,65 @@ pub struct JsonRpcResponse {
     pub error: Option<JsonRpcError>,
 }
 
+impl std::fmt::Debug for JsonRpcResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsonRpcResponse")
+            .field("jsonrpc", &self.jsonrpc)
+            .field("id", &self.id)
+            .field(
+                "result",
+                &self
+                    .result
+                    .as_ref()
+                    .map(crate::api::usage::redact_json_value_secrets),
+            )
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
 /// JSON-RPC 2.0 error.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct JsonRpcError {
     pub code: i64,
     pub message: String,
     pub data: Option<Value>,
 }
 
+impl std::fmt::Debug for JsonRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsonRpcError")
+            .field("code", &self.code)
+            .field(
+                "message",
+                &crate::api::usage::redact_and_bound_preview(&self.message, 400),
+            )
+            .field(
+                "data",
+                &self
+                    .data
+                    .as_ref()
+                    .map(crate::api::usage::redact_json_value_secrets),
+            )
+            .finish()
+    }
+}
+
 impl std::fmt::Display for JsonRpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "JSON-RPC error {}: {}", self.code, self.message)
+        let safe_msg = crate::api::usage::redact_and_bound_preview(&self.message, 400);
+        if let Some(ref data) = self.data {
+            let safe_data = crate::api::usage::redact_json_value_secrets(data);
+            let safe_data_preview =
+                crate::api::usage::redact_and_bound_preview(&safe_data.to_string(), 300);
+            write!(
+                f,
+                "JSON-RPC error {}: {} (data: {})",
+                self.code, safe_msg, safe_data_preview
+            )
+        } else {
+            write!(f, "JSON-RPC error {}: {}", self.code, safe_msg)
+        }
     }
 }
 
@@ -289,15 +337,17 @@ impl McpTransportError {
             .chain()
             .filter_map(|c| c.downcast_ref::<std::io::Error>())
             .any(|io| io.kind() == std::io::ErrorKind::BrokenPipe);
+        let safe_msg = crate::api::usage::redact_and_bound_preview(&format!("{err:#}"), 300);
+        let safe_server = crate::api::usage::redact_and_bound_preview(server, 120);
         if broken_pipe {
             Self::BrokenPipe {
-                server: server.to_string(),
-                message: format!("{err:#}"),
+                server: safe_server,
+                message: safe_msg,
             }
         } else {
             Self::WriteFailed {
-                server: server.to_string(),
-                message: format!("{err:#}"),
+                server: safe_server,
+                message: safe_msg,
             }
         }
     }
@@ -338,6 +388,29 @@ const STDERR_TAIL_LINES: usize = 3;
 const STDERR_TAIL_LINE_MAX_CHARS: usize = 200;
 
 type StderrTail = Arc<std::sync::Mutex<std::collections::VecDeque<String>>>;
+
+pub(crate) fn format_redacted_mcp_spawn(command: &str, args: &[String]) -> (String, Vec<String>) {
+    let safe_cmd = crate::api::usage::redact_and_bound_preview(command, 200);
+    let safe_args = crate::api::usage::redact_command_args_for_log(args);
+    (safe_cmd, safe_args)
+}
+
+pub(crate) fn push_redacted_stderr_tail(
+    tail: &mut std::collections::VecDeque<String>,
+    raw_line: &str,
+) -> Option<String> {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sanitized =
+        crate::api::usage::redact_and_bound_preview(trimmed, STDERR_TAIL_LINE_MAX_CHARS);
+    if tail.len() == STDERR_TAIL_LINES {
+        tail.pop_front();
+    }
+    tail.push_back(sanitized.clone());
+    Some(sanitized)
+}
 
 /// Terminate/reap a server whose transport failed, release its registry entry,
 /// then describe the exit status and stderr tail.
@@ -479,7 +552,9 @@ impl StdioTransport {
         cwd: Option<&Path>,
         registry: &crate::resources::ResourceRegistry,
     ) -> Result<Self> {
-        info!("Spawning MCP server: {} {:?}", command, args);
+        let safe_server_name = crate::api::usage::redact_and_bound_preview(server_name, 120);
+        let (safe_cmd, safe_args) = format_redacted_mcp_spawn(command, args);
+        info!("Spawning MCP server: {} {:?}", safe_cmd, safe_args);
 
         // The server's working directory is the operator's choice, not the
         // checkout's: a relative `command`, a `-m` module or a package lookup
@@ -502,6 +577,10 @@ impl StdioTransport {
         crate::safety::process_env::sanitize_command_env(&mut cmd);
 
         for (key, value) in env {
+            // Skip internal NUL-prefixed metadata keys stored by McpServerConfig.
+            if key.starts_with('\0') {
+                continue;
+            }
             cmd.env(key, value);
         }
 
@@ -514,7 +593,7 @@ impl StdioTransport {
 
         let mut child = cmd
             .spawn()
-            .with_context(|| format!("Failed to spawn MCP server: {} {:?}", command, args))?;
+            .with_context(|| format!("Failed to spawn MCP server: {} {:?}", safe_cmd, safe_args))?;
 
         // Session-owned, not task-owned: the server outlives the task that
         // happened to be running at connect time. Registered so it is listed
@@ -527,7 +606,7 @@ impl StdioTransport {
                 crate::resources::ResourceKind::Mcp,
                 pid,
                 pgid,
-                format!("MCP server {server_name} ({command})"),
+                format!("MCP server {safe_server_name} ({safe_cmd})"),
             ) {
                 Ok(id) => Some(id),
                 Err(err) => {
@@ -537,7 +616,9 @@ impl StdioTransport {
                     let _ = child.start_kill();
                     let _ = child.wait().await;
                     return Err(err).with_context(|| {
-                        format!("Failed to persist MCP session resource for server '{server_name}'")
+                        format!(
+                            "Failed to persist MCP session resource for server '{safe_server_name}'"
+                        )
                     });
                 }
             },
@@ -568,7 +649,7 @@ impl StdioTransport {
         let stderr_tail_reader = Arc::clone(&stderr_tail);
         let child = Arc::new(Mutex::new(child));
         let child_reader = Arc::clone(&child);
-        let reader_server_name = server_name.to_string();
+        let reader_server_name = safe_server_name.clone();
         let reader_resource_id = resource_id.clone();
 
         // Spawn background task to read JSON-RPC responses from stdout.
@@ -590,17 +671,31 @@ impl StdioTransport {
                                         let _ = tx.send(response);
                                     } else {
                                         debug!(
-                                            "Received response for unknown request ID {}: {:?}",
-                                            id, response
+                                            "Received response for unknown request ID {}: {}",
+                                            id,
+                                            crate::api::usage::redact_and_bound_preview(
+                                                &format!("{response:?}"),
+                                                240
+                                            )
                                         );
                                     }
                                 } else {
                                     // Notification from server (no ID)
-                                    debug!("MCP server notification: {:?}", response);
+                                    debug!(
+                                        "MCP server notification: {}",
+                                        crate::api::usage::redact_and_bound_preview(
+                                            &format!("{response:?}"),
+                                            240
+                                        )
+                                    );
                                 }
                             }
                             Err(e) => {
-                                debug!("Failed to parse JSON-RPC message from MCP server: {} (body: {})", e, body);
+                                debug!(
+                                    "Failed to parse JSON-RPC message from MCP server: {} (body: {})",
+                                    crate::api::usage::redact_and_bound_preview(&e.to_string(), 200),
+                                    crate::api::usage::redact_and_bound_preview(&body, 240)
+                                );
                             }
                         }
                     }
@@ -631,16 +726,18 @@ impl StdioTransport {
                         break;
                     }
                     Err(e) => {
+                        let safe_err =
+                            crate::api::usage::redact_and_bound_preview(&format!("{e:#}"), 300);
                         warn!(
-                            "MCP server '{}' stdout read/framing error: {:#}",
-                            reader_server_name, e
+                            "MCP server '{}' stdout read/framing error: {}",
+                            reader_server_name, safe_err
                         );
                         mark_dead(
                             &pending_clone,
                             &dead_clone,
                             McpTransportError::ReadFailed {
                                 server: reader_server_name.clone(),
-                                message: format!("{e:#}"),
+                                message: safe_err,
                             },
                         )
                         .await;
@@ -666,7 +763,7 @@ impl StdioTransport {
         let exit_dead = Arc::clone(&dead);
         let exit_tail = Arc::clone(&stderr_tail);
         let exit_resource_id = resource_id.clone();
-        let exit_server_name = server_name.to_string();
+        let exit_server_name = safe_server_name.clone();
         let exit_handle = tokio::spawn(async move {
             crate::tools::process_guard::wait_for_locked_child_exit(&exit_child).await;
             let detail =
@@ -700,21 +797,20 @@ impl StdioTransport {
                 {
                     Ok(0) => break, // EOF
                     Ok(_) => {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() {
-                            debug!("MCP server stderr: {}", trimmed);
+                        let sanitized_opt = {
                             let mut tail =
                                 stderr_tail_task.lock().unwrap_or_else(|p| p.into_inner());
-                            if tail.len() == STDERR_TAIL_LINES {
-                                tail.pop_front();
-                            }
-                            tail.push_back(
-                                trimmed.chars().take(STDERR_TAIL_LINE_MAX_CHARS).collect(),
-                            );
+                            push_redacted_stderr_tail(&mut tail, &line)
+                        };
+                        if let Some(sanitized) = sanitized_opt {
+                            debug!("MCP server stderr: {}", sanitized);
                         }
                     }
                     Err(e) => {
-                        debug!("MCP stderr read error: {}", e);
+                        debug!(
+                            "MCP stderr read error: {}",
+                            crate::api::usage::redact_and_bound_preview(&e.to_string(), 200)
+                        );
                         break;
                     }
                 }
@@ -727,7 +823,7 @@ impl StdioTransport {
             pending,
             dead,
             stderr_tail,
-            server_name: server_name.to_string(),
+            server_name: safe_server_name,
             request_timeout: std::time::Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
             next_id: AtomicU64::new(1),
             child,
@@ -1010,5 +1106,140 @@ mod persist_failure_tests {
             failing_registry.unreleased().is_empty(),
             "failed persist must leave no registry entry behind"
         );
+    }
+
+    #[test]
+    fn mcp_spawn_and_stderr_tail_redact_all_secret_shapes_and_bound_previews() {
+        let args = vec![
+            "--token=secret123".to_string(),
+            "--api-key".to_string(),
+            "sk-mcp-1234567890abcdef".to_string(),
+            "https://user:secret@host/v1?api_key=xyz".to_string(),
+            "Authorization: Bearer bearer_secret_xyz".to_string(),
+            format!("ghp_1234567890abcdef_{}", "🔥".repeat(250)),
+        ];
+        let (safe_cmd, safe_args) =
+            format_redacted_mcp_spawn("https://user:secret@host/mcp?key=xyz", &args);
+        let formatted = format!("{safe_cmd} {safe_args:?}");
+        for leaked in [
+            "secret123",
+            "1234567890abcdef",
+            "user:secret",
+            "api_key=xyz",
+            "key=xyz",
+            "bearer_secret_xyz",
+        ] {
+            assert!(
+                !formatted.contains(leaked),
+                "MCP spawn log leaked `{leaked}`: {formatted}"
+            );
+        }
+        assert!(formatted.contains("[REDACTED]"), "{formatted}");
+        assert!(
+            safe_args.last().unwrap().ends_with("…[truncated]"),
+            "{safe_args:?}"
+        );
+
+        let mut tail = std::collections::VecDeque::new();
+        let line = format!(
+            "fatal auth failure: sk-1234567890abcdef ghp_1234567890abcdef Bearer secret_tok \
+             https://user:secret@host/v1?api_key=xyz --token=secret123 {}",
+            "あ".repeat(250)
+        );
+        let logged = push_redacted_stderr_tail(&mut tail, &line).expect("non-empty line");
+        for leaked in [
+            "1234567890abcdef",
+            "secret_tok",
+            "user:secret",
+            "api_key=xyz",
+            "secret123",
+        ] {
+            assert!(
+                !logged.contains(leaked),
+                "stderr leaked `{leaked}`: {logged}"
+            );
+        }
+        assert!(logged.contains("[REDACTED]"), "{logged}");
+        assert!(logged.ends_with("…[truncated]"), "{logged}");
+        assert_eq!(tail.back().map(String::as_str), Some(logged.as_str()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_child_stderr_tail_redacts_secrets_in_server_exited_diagnostics() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reg = crate::resources::ResourceRegistry::at_path(dir.path().join("res.json"));
+        let transport = StdioTransport::spawn_named_with_registry(
+            "leaky-mcp",
+            "sh",
+            &[
+                "-c".to_string(),
+                "printf '%s\\n' 'err: https://user:secret@host/v1?api_key=xyz Bearer my_secret_99 --token=secret123 sk-1234567890abcdef' >&2; exit 1".to_string(),
+            ],
+            &HashMap::new(),
+            Some(dir.path()),
+            &reg,
+        )
+        .await
+        .expect("spawn sh");
+
+        let err = transport
+            .request("initialize", None)
+            .await
+            .expect_err("exiting child must fail request");
+        let msg = format!("{err:#}");
+        for leaked in [
+            "user:secret",
+            "api_key=xyz",
+            "my_secret_99",
+            "secret123",
+            "1234567890abcdef",
+        ] {
+            assert!(
+                !msg.contains(leaked),
+                "ServerExited stderr_tail diagnostic leaked `{leaked}`: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_json_rpc_error_display_and_debug_redact_message_and_data_secrets() {
+        let err = JsonRpcError {
+            code: -32001,
+            message: "upstream https://admin:secret_pw@mcp.example/v1?api_key=mcp_key_111&token=mcp_tok_222 failed with Bearer mcp_bearer_333 and hf_AbCdEfGhIjKlMnOpQr444".to_string(),
+            data: Some(serde_json::json!({
+                "headers": {
+                    "Authorization": "Basic dXNlcjpzZWNyZXQ1NTU=",
+                    "X-API-Key": "hdr_key_666"
+                },
+                "access_set": {
+                    "value": "vault_secret_777"
+                },
+                "env": {
+                    "CUSTOM_MCP_TOKEN": "env_secret_888"
+                }
+            })),
+        };
+        let display_str = err.to_string();
+        let debug_str = format!("{err:?}");
+        for rendered in [&display_str, &debug_str] {
+            for leaked in [
+                "secret_pw",
+                "mcp_key_111",
+                "mcp_tok_222",
+                "mcp_bearer_333",
+                "hf_AbCdEfGhIjKlMnOpQr444",
+                "dXNlcjpzZWNyZXQ1NTU=",
+                "hdr_key_666",
+                "vault_secret_777",
+                "env_secret_888",
+            ] {
+                assert!(
+                    !rendered.contains(leaked),
+                    "JsonRpcError leaked `{leaked}` in: {rendered}"
+                );
+            }
+            assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        }
     }
 }

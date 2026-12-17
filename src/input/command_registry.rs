@@ -333,8 +333,38 @@ pub static COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "/agents",
-        description: "List active subagents and configured swarm roster",
+        description: "Inspect or control supervised subagents (list, status, logs, cancel, wait)",
         category: CommandCategory::Tools,
+    },
+    CommandEntry {
+        name: "/ps",
+        description: "Inspect or manage background processes (list, logs, stop, clean)",
+        category: CommandCategory::Tools,
+    },
+    CommandEntry {
+        name: "/resources",
+        description: "Inspect or reap tracked session resources and system pressure",
+        category: CommandCategory::Tools,
+    },
+    CommandEntry {
+        name: "/schedule",
+        description: "List scheduled cron jobs or execute due jobs (list, run-due)",
+        category: CommandCategory::Tools,
+    },
+    CommandEntry {
+        name: "/models",
+        description: "List verified local boot models, cache headroom, and active engine status",
+        category: CommandCategory::Session,
+    },
+    CommandEntry {
+        name: "/access",
+        description: "Inspect, allow, or revoke live session directory access (status, check, allow, revoke)",
+        category: CommandCategory::Session,
+    },
+    CommandEntry {
+        name: "/taint",
+        description: "Inspect or interactively declassify session capability taint airlock (status, clear)",
+        category: CommandCategory::Session,
     },
     CommandEntry {
         name: "/queue",
@@ -369,7 +399,12 @@ pub static COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         name: "/undo",
-        description: "Undo the last file edit",
+        description: "Undo the most recent causal file edit or device transaction",
+        category: CommandCategory::Git,
+    },
+    CommandEntry {
+        name: "/redo",
+        description: "Redo the last undone causal file edit or device transaction",
         category: CommandCategory::Git,
     },
     CommandEntry {
@@ -527,3 +562,32 @@ pub fn is_known_command(input: &str) -> bool {
 #[cfg(test)]
 #[path = "../../tests/unit/input/command_registry/command_registry_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod ops_registry_tests {
+    use super::*;
+
+    #[test]
+    fn ops_panel_access_taint_and_redo_commands_are_registered() {
+        for cmd in [
+            "/agents",
+            "/ps",
+            "/resources",
+            "/schedule",
+            "/models",
+            "/access",
+            "/taint",
+            "/undo",
+            "/redo",
+        ] {
+            assert!(is_known_command(cmd), "{cmd} must be registered");
+            assert!(
+                command_description(cmd).is_some_and(|d| !d.is_empty()),
+                "{cmd} must have description"
+            );
+        }
+        assert!(is_known_command("/access allow ./docs"));
+        assert!(is_known_command("/schedule run-due --dry-run"));
+        assert!(is_known_command("/taint clear"));
+    }
+}

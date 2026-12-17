@@ -373,6 +373,15 @@ pub struct LoadedModelsReport {
     pub kv_precision: String,
     /// Configured maximum context window for the Tier 2 builder.
     pub builder_max_context: usize,
+    /// Whether the Tier 1 FunctionGemma router was loaded from a pinned, SHA-256-verified open FD (`P1 #6` / `P1 #7`).
+    #[serde(default)]
+    pub router_fd_verified: bool,
+    /// Whether the Tier 2 LFM3-1.7B builder was verified via a pinned open FD (`P1 #6`).
+    #[serde(default)]
+    pub builder_fd_verified: bool,
+    /// Honest `NeuralLive` readiness gate (`true` strictly when `router_fd_verified == true` and not backgrounded; `P1 #7`).
+    #[serde(default)]
+    pub neural_live_ready: bool,
     /// Cryptographically verified badges registered into [`PrivacyLedger`].
     pub verified_badges: Vec<VerifiedModelBadge>,
     /// Non-fatal diagnostic warnings (e.g., missing optional builder weights).
@@ -822,7 +831,7 @@ pub struct MobileNeuralRuntime {
     builder_grammar_vocab: Option<Arc<MicroAppGrammarVocab>>,
     last_grammar_stats: GrammarMaskStats,
     cumulative_grammar_stats: GrammarMaskStats,
-    isolated_gpu_guard: Option<MetalLifecycleGuard>,
+    isolated_gpu_guard: Option<Arc<MetalLifecycleGuard>>,
     gpu_backgrounded: bool,
     cancel_token: Arc<AtomicBool>,
     applied_thermal_clamp: AppliedEngineClamp,
@@ -911,8 +920,14 @@ impl MobileNeuralRuntime {
     /// backgrounding tests from interfering with concurrent Metal tests).
     pub fn with_isolated_gpu_guard(privacy_mode: PrivacyMode) -> Self {
         let mut rt = Self::new(privacy_mode);
-        rt.isolated_gpu_guard = Some(MetalLifecycleGuard::new());
+        rt.isolated_gpu_guard = Some(Arc::new(MetalLifecycleGuard::new()));
         rt
+    }
+
+    /// Return a shared handle to this runtime's isolated [`MetalLifecycleGuard`], if configured,
+    /// allowing lock-free urgent OS backgrounding/foregrounding from FFI (`P1 #5`).
+    pub fn isolated_gpu_guard(&self) -> Option<Arc<MetalLifecycleGuard>> {
+        self.isolated_gpu_guard.as_ref().map(Arc::clone)
     }
 
     /// Construct a runtime pre-populated with already-loaded synthetic or test engines
@@ -987,7 +1002,7 @@ impl MobileNeuralRuntime {
             builder_grammar_vocab,
             last_grammar_stats: GrammarMaskStats::default(),
             cumulative_grammar_stats: GrammarMaskStats::default(),
-            isolated_gpu_guard: Some(MetalLifecycleGuard::new()),
+            isolated_gpu_guard: Some(Arc::new(MetalLifecycleGuard::new())),
             gpu_backgrounded: false,
             cancel_token: Arc::new(AtomicBool::new(false)),
             applied_thermal_clamp: AppliedEngineClamp {
@@ -1116,6 +1131,30 @@ impl MobileNeuralRuntime {
     /// Returns `true` iff the active FunctionGemma router artifact passed FD-bound SHA-256 verification.
     pub const fn is_router_fd_verified(&self) -> bool {
         self.router_fd_sha256_verified
+    }
+
+    /// Returns `true` iff the active Tier 2 LFM3-1.7B builder artifact passed FD-bound SHA-256 verification.
+    pub const fn is_builder_fd_verified(&self) -> bool {
+        self.builder_verified_file.is_some()
+    }
+
+    /// Current configured maximum context window for the Tier 1 router.
+    pub const fn router_max_context(&self) -> usize {
+        self.router_max_context
+    }
+
+    /// Current configured maximum decode token budget for the Tier 2 builder.
+    pub const fn builder_max_decode_tokens(&self) -> usize {
+        self.applied_thermal_clamp.max_decode_tokens
+    }
+
+    /// Explicitly clamp decode token budget on the runtime's thermal/decode clamp (`P1 #5`).
+    pub fn set_decode_token_clamps(
+        &mut self,
+        _router_max_decode: usize,
+        builder_max_decode: usize,
+    ) {
+        self.applied_thermal_clamp.max_decode_tokens = builder_max_decode.clamp(128, 2_048);
     }
 
     /// Return the honest [`NeuralLiveReadiness`] classification (`P1 #8`).
@@ -1834,6 +1873,9 @@ impl MobileNeuralRuntime {
             kv_precision: canonical_kv_precision_label(self.active_builder_kv_precision())
                 .to_string(),
             builder_max_context: self.builder_max_context,
+            router_fd_verified: self.is_router_fd_verified(),
+            builder_fd_verified: self.is_builder_fd_verified(),
+            neural_live_ready: self.is_neural_live_ready(),
             verified_badges,
             warnings,
         })
@@ -1938,6 +1980,31 @@ impl MobileNeuralRuntime {
             None,
             installed_app_ids,
         )
+    }
+
+    /// Cancellable on-device FunctionGemma 270M IT voice routing accepting an optional external
+    /// atomic cancellation flag (`P1 #5` & `P1 #7`).
+    pub fn route_voice_with_functiongemma_cancellable(
+        &mut self,
+        transcript: &str,
+        active_app_id: Option<&str>,
+        installed_app_ids: &[String],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<NeuralRouteOutcome, NeuralError> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) || self.is_cancelled() {
+            return Err(NeuralError::Cancelled {
+                phase: "prefill",
+                completed_tokens: 0,
+            });
+        }
+        let res = self.route_voice_with_functiongemma(transcript, active_app_id, installed_app_ids);
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(NeuralError::Cancelled {
+                phase: "decode",
+                completed_tokens: 0,
+            });
+        }
+        res
     }
 
     /// Route a voice transcript with optional active workspace, live SwiftUI/Compose
@@ -2413,6 +2480,49 @@ impl MobileNeuralRuntime {
     ///
     /// Never returns or persists an invalid bundle: if both attempt 1 and the single
     /// bounded repair turn fail validation, returns `Err(NeuralError::ValidationFailed)`.
+    /// Cancellable Micro-App synthesis/editing using LFM3-1.7B GSQ-RCO (`P1 #5`, `P1 #6`, `P1 #7`).
+    ///
+    /// If `cancel` is asserted or `on_token_v2(chunk)` returns `Ok(false)` / `Err(_)`, aborts
+    /// decode immediately and returns `Err(NeuralError::Cancelled)` without running self-repair.
+    pub fn synthesize_micro_app_with_lfm3_cancellable<F>(
+        &mut self,
+        prompt: &str,
+        existing_bundle: Option<&MicroAppBundle>,
+        cancel: Option<&AtomicBool>,
+        mut on_token_v2: F,
+    ) -> Result<NeuralBuildOutcome, NeuralError>
+    where
+        F: FnMut(&str) -> Result<bool, String>,
+    {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) || self.is_cancelled() {
+            return Err(NeuralError::Cancelled {
+                phase: "prefill",
+                completed_tokens: 0,
+            });
+        }
+        let prev_token = Arc::clone(&self.cancel_token);
+        let scoped_cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_token = Arc::clone(&scoped_cancel);
+        let outcome = self.synthesize_micro_app_with_lfm3(prompt, existing_bundle, |piece| {
+            if prev_token.load(Ordering::Acquire)
+                || cancel.is_some_and(|c| c.load(Ordering::Acquire))
+            {
+                scoped_cancel.store(true, Ordering::Release);
+                return;
+            }
+            match on_token_v2(piece) {
+                Ok(true) => {}
+                Ok(false) | Err(_) => {
+                    scoped_cancel.store(true, Ordering::Release);
+                }
+            }
+        });
+        self.cancel_token = prev_token;
+        outcome
+    }
+
+    /// Synthesize or edit a declarative [`MicroAppBundle`] using live resident LFM3-1.7B GGUF
+    /// weights, streaming generated UTF-8 token chunks through `on_token`.
     pub fn synthesize_micro_app_with_lfm3<F>(
         &mut self,
         prompt: &str,
@@ -3204,6 +3314,10 @@ impl MobileNeuralRuntime {
             gpu_name: None,
             gpu_unified_memory: device.has_metal,
             ram_measurement_source: "mobile_device_profile".to_string(),
+            thermal_measured: device.thermal_measured,
+            low_power_measured: device.low_power_measured,
+            gpus: Vec::new(),
+            metal_working_set_mb: None,
         };
         if !medgemma_e4b_fits_budget(budget.total_bytes, &hw_profile) {
             return Err(NeuralError::BuilderUnavailable(format!(
@@ -5061,6 +5175,7 @@ pub fn neural_runtime_status_json(rt: &MobileNeuralRuntime) -> Value {
         "router_device_group_id": rt.router_device_group_id(),
         "builder_loaded": rt.is_builder_loaded(),
         "builder_available": rt.has_builder(),
+        "builder_fd_verified": rt.is_builder_fd_verified(),
         "builder_model_id": rt.builder_model_id(),
         "builder_max_context": rt.builder_max_context(),
         "health_engine_loaded": rt.is_health_engine_loaded(),
@@ -5322,12 +5437,15 @@ mod tests {
             platform: crate::voice_router::MobilePlatform::Ios,
             total_ram_mb: 6_144,
             available_ram_mb: 2_732, // iPad 10th: previously DualResident under 2,200, now SingleResidentSwap!
+            ram_measured: true,
             performance_cores: 2,
             efficiency_cores: 4,
             has_metal: true,
             has_vulkan: false,
             thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
             low_power_mode: false,
+            low_power_measured: true,
             privacy_mode: PrivacyMode::SovereignDeviceOnly,
         };
         let rep_swap = rt
@@ -5485,12 +5603,15 @@ mod tests {
             platform: crate::voice_router::MobilePlatform::Android,
             total_ram_mb: 6_144,
             available_ram_mb: 2_200,
+            ram_measured: true,
             performance_cores: 2,
             efficiency_cores: 6,
             has_metal: false,
             has_vulkan: true,
             thermal_state: ThermalState::Serious,
+            thermal_measured: true,
             low_power_mode: false,
+            low_power_measured: true,
             privacy_mode: PrivacyMode::SovereignDeviceOnly,
         };
         rt.sync_default_builder_kv_precision(&constrained);

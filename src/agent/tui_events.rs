@@ -12,6 +12,10 @@ pub enum AgentEvent {
     Completed {
         message: String,
     },
+    CompletedWithCaveat {
+        message: String,
+        caveat: String,
+    },
     Error {
         message: String,
     },
@@ -19,6 +23,15 @@ pub enum AgentEvent {
         message: String,
     },
     TokenUsage {
+        prompt_tokens: u64,
+        completion_tokens: u64,
+    },
+    TokenUsageWithTotal {
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        total_tokens: u64,
+    },
+    TokenUsageIncomplete {
         prompt_tokens: u64,
         completion_tokens: u64,
     },
@@ -133,12 +146,31 @@ impl EventEmitter for TuiEmitter {
         let tui_event = match event {
             AgentEvent::Started => TuiEvent::AgentStarted,
             AgentEvent::Completed { message } => TuiEvent::AgentCompleted { message },
+            AgentEvent::CompletedWithCaveat { message, caveat } => {
+                TuiEvent::AgentCompletedWithCaveat { message, caveat }
+            }
             AgentEvent::Error { message } => TuiEvent::AgentError { message },
             AgentEvent::Status { message } => TuiEvent::StatusUpdate { message },
             AgentEvent::TokenUsage {
                 prompt_tokens,
                 completion_tokens,
             } => TuiEvent::TokenUsage {
+                prompt_tokens,
+                completion_tokens,
+            },
+            AgentEvent::TokenUsageWithTotal {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+            } => TuiEvent::TokenUsageWithTotal {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+            },
+            AgentEvent::TokenUsageIncomplete {
+                prompt_tokens,
+                completion_tokens,
+            } => TuiEvent::TokenUsageIncomplete {
                 prompt_tokens,
                 completion_tokens,
             },

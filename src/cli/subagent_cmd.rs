@@ -309,23 +309,28 @@ pub fn format_subagent_list(snapshots: &[SubagentSnapshot]) -> String {
     for s in snapshots {
         let role = s.role.as_deref().unwrap_or("general");
         let elapsed = format_elapsed(s.elapsed);
-        let preview = match (&s.error, &s.final_output) {
-            (Some(err), _) => format!(" | err: {}", single_line_preview(err, 60)),
-            (None, Some(out)) if !out.trim().is_empty() => {
+        let preview = match (&s.error, &s.caveat, &s.final_output) {
+            (Some(err), _, _) => format!(" | err: {}", single_line_preview(err, 60)),
+            (None, Some(cav), Some(out)) if !out.trim().is_empty() => format!(
+                " | caveat: {} | out: {}",
+                single_line_preview(cav, 36),
+                single_line_preview(out, 36)
+            ),
+            (None, Some(cav), _) => format!(" | caveat: {}", single_line_preview(cav, 60)),
+            (None, None, Some(out)) if !out.trim().is_empty() => {
                 format!(" | out: {}", single_line_preview(out, 60))
             }
             _ => format!(" | task: {}", single_line_preview(&s.task, 50)),
         };
+        let tok_field = if s.token_accounting_complete {
+            format!("tok={}", s.total_tokens)
+        } else {
+            let approx = s.total_tokens.saturating_add(s.estimated_or_partial_tokens);
+            format!("tok=~{approx}(incomplete)")
+        };
         lines.push(format!(
-            "  {} | role={} | {:?} | {} | tools={} (mut={}) | tok={}{}",
-            s.id,
-            role,
-            s.status,
-            elapsed,
-            s.tool_calls,
-            s.mutating_tool_calls,
-            s.total_tokens,
-            preview
+            "  {} | role={} | {:?} | {} | tools={} (mut={}) | {}{}",
+            s.id, role, s.status, elapsed, s.tool_calls, s.mutating_tool_calls, tok_field, preview
         ));
     }
     lines.join("\n")
@@ -338,6 +343,18 @@ pub fn format_subagent_status(s: &SubagentSnapshot, recent_logs: &[SubagentLogEn
         .parent_id
         .map(|p| p.to_string())
         .unwrap_or_else(|| "root".to_string());
+    let tokens_field = if s.token_accounting_complete {
+        format!(
+            "tokens: {} (prompt {}, completion {})",
+            s.total_tokens, s.prompt_tokens, s.completion_tokens
+        )
+    } else {
+        let approx = s.total_tokens.saturating_add(s.estimated_or_partial_tokens);
+        format!(
+            "tokens: incomplete (~{} incl. estimates; {} measured)",
+            approx, s.total_tokens
+        )
+    };
     let mut lines = vec![
         format!("Subagent {} ({:?})", s.id, s.status),
         format!(
@@ -346,15 +363,18 @@ pub fn format_subagent_status(s: &SubagentSnapshot, recent_logs: &[SubagentLogEn
             format_elapsed(s.elapsed)
         ),
         format!(
-            "  tool_calls: {} (mutating: {}) · tokens: {} (prompt {}, completion {})",
-            s.tool_calls,
-            s.mutating_tool_calls,
-            s.total_tokens,
-            s.prompt_tokens,
-            s.completion_tokens
+            "  tool_calls: {} (mutating: {}) · {}",
+            s.tool_calls, s.mutating_tool_calls, tokens_field
         ),
         format!("  task: {}", single_line_preview(&s.task, 160)),
     ];
+    if let Some(ref cav) = s.caveat {
+        if !cav.trim().is_empty() {
+            lines.push(format!("  caveat: {}", cav.trim()));
+        }
+    } else if s.status == crate::supervision::RunStatus::CompletedWithCaveat {
+        lines.push("  caveat: outcome not verified clean".to_string());
+    }
     if let Some(ref out) = s.final_output {
         if !out.trim().is_empty() {
             lines.push(format!("  output: {}", single_line_preview(out, 240)));
@@ -375,15 +395,28 @@ pub fn format_subagent_status(s: &SubagentSnapshot, recent_logs: &[SubagentLogEn
 /// Format a [`SubagentOutcome`].
 pub fn format_subagent_outcome(o: &SubagentOutcome) -> String {
     let role = o.role.as_deref().unwrap_or("general");
+    let tok_field = if o.token_accounting_complete {
+        format!("tok={}", o.total_tokens)
+    } else {
+        let approx = o.total_tokens.saturating_add(o.estimated_or_partial_tokens);
+        format!("tok=~{approx}(incomplete)")
+    };
     let mut lines = vec![format!(
-        "{} | role={} | {:?} | {} | tools={} | tok={}",
+        "{} | role={} | {:?} | {} | tools={} | {}",
         o.id,
         role,
         o.status,
         format_elapsed(o.elapsed),
         o.tool_calls,
-        o.total_tokens
+        tok_field
     )];
+    if let Some(ref cav) = o.caveat {
+        if !cav.trim().is_empty() {
+            lines.push(format!("  caveat: {}", cav.trim()));
+        }
+    } else if o.status == crate::supervision::RunStatus::CompletedWithCaveat {
+        lines.push("  caveat: outcome not verified clean".to_string());
+    }
     if let Some(ref out) = o.final_output {
         if !out.trim().is_empty() {
             lines.push(format!("  output: {out}"));

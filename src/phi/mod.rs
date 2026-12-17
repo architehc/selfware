@@ -11,6 +11,8 @@ pub mod arena;
 pub mod ledger;
 pub mod observer;
 pub mod policy;
+pub mod project_policy;
+pub mod project_tracker;
 pub mod viseme;
 
 pub use activity::*;
@@ -18,6 +20,8 @@ pub use arena::*;
 pub use ledger::*;
 pub use observer::*;
 pub use policy::*;
+pub use project_policy::*;
+pub use project_tracker::*;
 pub use viseme::*;
 
 #[cfg(test)]

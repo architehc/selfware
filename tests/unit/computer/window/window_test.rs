@@ -365,7 +365,7 @@ async fn test_list_windows_does_not_panic() {
             );
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     assert!(result
         .unwrap_err()
         .to_string()
@@ -567,49 +567,274 @@ mod macos {
         assert!(map.is_empty());
     }
 
-    // Stubs must error honestly with the action name, never silently succeed.
     #[tokio::test]
-    async fn test_resize_window_errors_on_macos() {
-        let wm = WindowManager::new();
-        let err = wm
-            .resize_window(&WindowId(1), 800, 600)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("not supported on macOS"), "{err}");
-        assert!(err.contains("resize_window"), "{err}");
+    async fn test_macos_move_resize_minimize_close_honor_rule6_policy_and_test_stub() {
+        let wm = WindowManager::with_policy(Some(rule6_policy()));
+        {
+            let mut map = wm.window_id_to_app.lock().unwrap();
+            map.insert(WindowId(10), "Firefox".to_string());
+            map.insert(WindowId(20), "sw-study-1".to_string());
+        }
+
+        // Unowned window refused across all mutating ops
+        let unowned = WindowId(10);
+        assert!(wm.focus_window(&unowned).await.is_err());
+        assert!(wm.move_window(&unowned, 1920, 800).await.is_err());
+        assert!(wm.resize_window(&unowned, 800, 600).await.is_err());
+        assert!(wm.minimize_window(&unowned).await.is_err());
+        assert!(wm.close_window(&unowned).await.is_err());
+
+        // Out-of-region placement refused even for owned `sw-*` window
+        let owned = WindowId(20);
+        assert!(wm.move_window(&owned, 1920, 100).await.is_err());
+        assert!(wm.resize_window(&owned, 9000, 600).await.is_err());
+        assert!(wm.resize_window(&owned, 0, 600).await.is_err());
+
+        // Owned, in-region ops succeed via #[cfg(test)] no-op stub without touching desktop
+        assert!(wm.move_window(&owned, 1920, 800).await.is_ok());
+        assert!(wm.resize_window(&owned, 1200, 800).await.is_ok());
+        assert!(wm.minimize_window(&owned).await.is_ok());
+        assert!(wm.close_window(&owned).await.is_ok());
     }
 
     #[tokio::test]
-    async fn test_move_window_errors_on_macos() {
+    async fn test_macos_mutating_ops_on_unknown_window_id_error_honestly() {
         let wm = WindowManager::new();
-        let err = wm
-            .move_window(&WindowId(1), 100, 100)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("not supported on macOS"), "{err}");
-        assert!(err.contains("move_window"), "{err}");
+        let unknown = WindowId(999_999);
+        for res in [
+            wm.move_window(&unknown, 100, 100).await,
+            wm.resize_window(&unknown, 800, 600).await,
+            wm.minimize_window(&unknown).await,
+            wm.close_window(&unknown).await,
+        ] {
+            let err = res.unwrap_err().to_string();
+            assert!(err.contains("Unknown window ID"), "{err}");
+        }
     }
 
     #[tokio::test]
-    async fn test_minimize_window_errors_on_macos() {
-        let wm = WindowManager::new();
-        let err = wm
-            .minimize_window(&WindowId(1))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("not supported on macOS"), "{err}");
-        assert!(err.contains("minimize_window"), "{err}");
+    async fn test_macos_cross_instance_stable_window_id_and_stale_or_mismatched_pid_refusal() {
+        struct ResetMockProcs;
+        impl Drop for ResetMockProcs {
+            fn drop(&mut self) {
+                set_mock_live_macos_processes(None);
+            }
+        }
+        let _guard = ResetMockProcs;
+
+        // Tool call #1 publishes PID-encoded identity into the process-wide registry.
+        let wid = register_macos_window_identity_for_test(MacosWindowIdentity {
+            pid: 84_210,
+            app_name: "Terminal".to_string(),
+            window_title: "sw-study-term".to_string(),
+            window_index: 1,
+            x: 1920,
+            y: 800,
+            width: 1200,
+            height: 800,
+        });
+        assert_eq!(wid, WindowId((84_210_u64 << 16) | 1));
+
+        // Tool call #2 constructs a fresh WindowManager (empty per-instance cache)
+        // after a new process appeared ahead of `Terminal` in enumeration order.
+        let fresh_wm = WindowManager::with_policy(Some(rule6_policy()));
+        assert!(fresh_wm.window_id_to_app.lock().unwrap().is_empty());
+        set_mock_live_macos_processes(Some(vec![
+            (11_000, "NewAppAheadInOrder".to_string()),
+            (84_210, "Terminal".to_string()),
+        ]));
+        assert!(fresh_wm.focus_window(&wid).await.is_ok());
+        assert!(fresh_wm.move_window(&wid, 1920, 800).await.is_ok());
+        assert!(fresh_wm.resize_window(&wid, 1200, 800).await.is_ok());
+        assert!(fresh_wm.minimize_window(&wid).await.is_ok());
+        assert!(fresh_wm.close_window(&wid).await.is_ok());
+
+        // If PID 84_210 exited or was recycled by a different app, every mutating op fails closed.
+        for bad_live in [
+            vec![(84_210, "DifferentApp".to_string())],
+            vec![(11_000, "NewAppAheadInOrder".to_string())],
+        ] {
+            set_mock_live_macos_processes(Some(bad_live));
+            for res in [
+                fresh_wm.focus_window(&wid).await,
+                fresh_wm.move_window(&wid, 1920, 800).await,
+                fresh_wm.resize_window(&wid, 1200, 800).await,
+                fresh_wm.minimize_window(&wid).await,
+                fresh_wm.close_window(&wid).await,
+            ] {
+                let err = res
+                    .expect_err("stale or mismatched PID must fail closed")
+                    .to_string();
+                assert!(
+                    err.contains("stale or mismatched macOS window"),
+                    "unexpected error: {err}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
-    async fn test_close_window_errors_on_macos() {
-        let wm = WindowManager::new();
-        let err = wm.close_window(&WindowId(1)).await.unwrap_err().to_string();
-        assert!(err.contains("not supported on macOS"), "{err}");
-        assert!(err.contains("close_window"), "{err}");
+    async fn test_macos_multi_window_per_pid_title_ownership_zorder_swap_and_geometry_bounds() {
+        struct ResetMocks;
+        impl Drop for ResetMocks {
+            fn drop(&mut self) {
+                set_mock_live_macos_processes(None);
+                set_mock_live_macos_windows(None);
+                set_mock_macos_landed_geometries(Vec::new());
+            }
+        }
+        let _guard = ResetMocks;
+
+        // Same PID (Terminal, pid=91_500) has two distinct windows (`win_idx = 1, 2`),
+        // plus an app named `sw-fake-app` (pid=91_501) whose actual window title is unowned.
+        let wid_owned = register_macos_window_identity_for_test(MacosWindowIdentity {
+            pid: 91_500,
+            app_name: "Terminal".to_string(),
+            window_title: "sw-study-1".to_string(),
+            window_index: 1,
+            x: 6500,
+            y: 2200,
+            width: 1000,
+            height: 600,
+        });
+        let wid_sibling_unowned = register_macos_window_identity_for_test(MacosWindowIdentity {
+            pid: 91_500,
+            app_name: "Terminal".to_string(),
+            window_title: "Personal Chat".to_string(),
+            window_index: 2,
+            x: 100,
+            y: 900,
+            width: 900,
+            height: 600,
+        });
+        let wid_fake_app_title = register_macos_window_identity_for_test(MacosWindowIdentity {
+            pid: 91_501,
+            app_name: "sw-fake-app".to_string(),
+            window_title: "Untitled Document".to_string(),
+            window_index: 1,
+            x: 100,
+            y: 900,
+            width: 800,
+            height: 600,
+        });
+
+        assert_ne!(wid_owned, wid_sibling_unowned);
+        assert_eq!(wid_owned, WindowId((91_500_u64 << 16) | 1));
+        assert_eq!(wid_sibling_unowned, WindowId((91_500_u64 << 16) | 2));
+
+        set_mock_live_macos_windows(Some(vec![
+            MockMacosLiveWindow {
+                pid: 91_500,
+                app_name: "Terminal".to_string(),
+                window_index: 1,
+                window_title: "sw-study-1".to_string(),
+                x: 6500,
+                y: 2200,
+                width: 1000,
+                height: 600,
+            },
+            MockMacosLiveWindow {
+                pid: 91_500,
+                app_name: "Terminal".to_string(),
+                window_index: 2,
+                window_title: "Personal Chat".to_string(),
+                x: 100,
+                y: 900,
+                width: 900,
+                height: 600,
+            },
+            MockMacosLiveWindow {
+                pid: 91_501,
+                app_name: "sw-fake-app".to_string(),
+                window_index: 1,
+                window_title: "Untitled Document".to_string(),
+                x: 100,
+                y: 900,
+                width: 800,
+                height: 600,
+            },
+        ]));
+
+        let wm = WindowManager::with_policy(Some(rule6_policy()));
+
+        // 1. Ownership enforces actual window_title, NOT app_name:
+        //    sibling window 2 ("Personal Chat") and `sw-fake-app` ("Untitled Document") are refused.
+        for unowned_id in [&wid_sibling_unowned, &wid_fake_app_title] {
+            assert!(wm.focus_window(unowned_id).await.is_err());
+            assert!(wm.move_window(unowned_id, 1000, 900).await.is_err());
+            assert!(wm.resize_window(unowned_id, 800, 600).await.is_err());
+            assert!(wm.minimize_window(unowned_id).await.is_err());
+            assert!(wm.close_window(unowned_id).await.is_err());
+        }
+
+        // 2. Move visible-region check uses live `(cur_w=1000, cur_h=600)`, NOT `1x1`:
+        //    top-left `(7000, 800)` is inside `0..7680`, but `7000 + 1000 = 8000 > 7680` -> refused!
+        //    top-left `(1000, 2500)` is inside `768..2928`, but `2500 + 600 = 3100 > 2928` -> refused!
+        assert!(wm.move_window(&wid_owned, 7000, 800).await.is_err());
+        assert!(wm.move_window(&wid_owned, 1000, 2500).await.is_err());
+        assert!(wm.move_window(&wid_owned, 6680, 2328).await.is_ok());
+
+        // 3. Resize visible-region check uses live `(cur_x=6500, cur_y=2200)`, NOT `(x_min, y_min)`:
+        //    `1500x600` fits at `(0, 768)`, but at `cur_x=6500`, `6500 + 1500 = 8000 > 7680` -> refused!
+        //    `1000x900` fits at `(0, 768)`, but at `cur_y=2200`, `2200 + 900 = 3100 > 2928` -> refused!
+        assert!(wm.resize_window(&wid_owned, 1500, 600).await.is_err());
+        assert!(wm.resize_window(&wid_owned, 1000, 900).await.is_err());
+        assert!(wm.resize_window(&wid_owned, 1100, 700).await.is_ok());
+
+        // 4. Post-move and post-resize landed-frame verification refuses wayward landings.
+        set_mock_macos_landed_geometries(vec![(7100, 800, 1000, 600)]);
+        let bad_land_move = wm
+            .move_window(&wid_owned, 2000, 900)
+            .await
+            .expect_err("wayward post-move landing outside visible_region must fail");
+        assert!(bad_land_move.to_string().contains("landed at"));
+
+        set_mock_macos_landed_geometries(vec![(6500, 2200, 1400, 600)]);
+        let bad_land_resize = wm
+            .resize_window(&wid_owned, 900, 500)
+            .await
+            .expect_err("wayward post-resize landing outside visible_region must fail");
+        assert!(bad_land_resize.to_string().contains("landed at"));
+
+        // 5. Z-order swap or window close: if `Personal Chat` becomes `window 1` (z-order swap),
+        //    every action on `wid_owned` (`win_idx=1, expected="sw-study-1"`) fails closed!
+        set_mock_live_macos_windows(Some(vec![
+            MockMacosLiveWindow {
+                pid: 91_500,
+                app_name: "Terminal".to_string(),
+                window_index: 1,
+                window_title: "Personal Chat".to_string(),
+                x: 100,
+                y: 900,
+                width: 900,
+                height: 600,
+            },
+            MockMacosLiveWindow {
+                pid: 91_500,
+                app_name: "Terminal".to_string(),
+                window_index: 2,
+                window_title: "sw-study-1".to_string(),
+                x: 6500,
+                y: 2200,
+                width: 1000,
+                height: 600,
+            },
+        ]));
+        for swapped_res in [
+            wm.focus_window(&wid_owned).await,
+            wm.move_window(&wid_owned, 1920, 800).await,
+            wm.resize_window(&wid_owned, 800, 500).await,
+            wm.minimize_window(&wid_owned).await,
+            wm.close_window(&wid_owned).await,
+        ] {
+            let err = swapped_res
+                .expect_err("z-order-swapped macOS window must fail closed")
+                .to_string();
+            assert!(
+                err.contains("stale or mismatched macOS window"),
+                "unexpected error: {err}"
+            );
+        }
     }
 }
 
@@ -1225,4 +1450,136 @@ async fn verify_after_move_false_never_reports_success_when_geometry_stays_put()
     linux_move_window_with_ops(Some(&no_verify_policy), &ok_ops, &WindowId(0x98), 900, 500)
         .await
         .expect("verified post-move frame at (900, 500) must succeed");
+}
+
+#[test]
+fn macos_and_windows_window_builders_prevent_injection_and_parse_json() {
+    let evil = "Evil\"; do shell script \"id";
+    for args in [
+        build_macos_move_args(evil, 100, 200),
+        build_macos_resize_args(evil, 800, 600),
+        build_macos_minimize_args(evil),
+        build_macos_close_args(evil),
+    ] {
+        let sep = args.iter().position(|a| a == "--").expect("argv separator");
+        assert!(
+            !args[..sep].iter().any(|s| s.contains("do shell script")),
+            "app name must never enter AppleScript source: {args:?}"
+        );
+        assert_eq!(args[sep + 1], evil);
+    }
+
+    let evil_title = "sw-1\"; do shell script \"whoami";
+    let ident = MacosWindowIdentity {
+        pid: 4242,
+        app_name: evil.to_string(),
+        window_title: evil_title.to_string(),
+        window_index: 2,
+        x: 500,
+        y: 800,
+        width: 1200,
+        height: 700,
+    };
+    assert_eq!(
+        (ident.x, ident.y, ident.width, ident.height),
+        (500, 800, 1200, 700)
+    );
+    assert_eq!(
+        encode_macos_window_id(4242, 1),
+        WindowId((4242_u64 << 16) | 1)
+    );
+    assert_eq!(
+        encode_macos_window_id(4242, 2),
+        WindowId((4242_u64 << 16) | 2)
+    );
+    let list_proc_args = build_macos_list_process_windows_args(4242, evil);
+    let list_sep = list_proc_args
+        .iter()
+        .position(|a| a == "--")
+        .expect("argv separator");
+    assert!(!list_proc_args[..list_sep]
+        .iter()
+        .any(|s| s.contains("do shell script")));
+    assert_eq!(list_proc_args[list_sep + 1], "4242");
+    assert_eq!(list_proc_args[list_sep + 2], evil);
+
+    assert_eq!(
+        parse_macos_geometry_tsv("1920\t800\t1200\t900\n"),
+        Some((1920, 800, 1200, 900))
+    );
+    assert_eq!(parse_macos_geometry_tsv("invalid"), None);
+
+    let parsed_wins = parse_macos_process_windows(
+        "1\t1920\t800\t1200\t900\tfalse\tsw-1: study\n2\t100\t900\t800\t600\ttrue\t\n3\t200\t950\t700\t500\tfalse\tmissing value\n",
+    );
+    assert_eq!(parsed_wins.len(), 3);
+    assert_eq!(parsed_wins[0].window_index, 1);
+    assert_eq!(
+        (
+            parsed_wins[0].x,
+            parsed_wins[0].y,
+            parsed_wins[0].width,
+            parsed_wins[0].height
+        ),
+        (1920, 800, 1200, 900)
+    );
+    assert_eq!(parsed_wins[0].window_title, "sw-1: study");
+    assert!(!parsed_wins[0].is_minimized);
+    assert_eq!(parsed_wins[1].window_index, 2);
+    assert_eq!(parsed_wins[1].window_title, "");
+    assert!(parsed_wins[1].is_minimized);
+    assert_eq!(parsed_wins[2].window_index, 3);
+    assert_eq!(parsed_wins[2].window_title, "");
+
+    let r6 = rule6_region();
+    assert!(validate_macos_move_precheck(&WindowId(1), &r6, 7000, 800, 1200, 800).is_err());
+    assert!(validate_macos_move_precheck(&WindowId(1), &r6, 6400, 800, 1200, 800).is_ok());
+    assert!(validate_macos_resize_precheck(&WindowId(1), &r6, 6500, 800, 1500, 800).is_err());
+    assert!(validate_macos_resize_precheck(&WindowId(1), &r6, 6500, 800, 1100, 800).is_ok());
+    assert!(
+        validate_macos_landed_geometry(&WindowId(1), &r6, (7000, 800, 1200, 800), "move").is_err()
+    );
+
+    assert_eq!(
+        parse_macos_visible_processes("101\tFinder\n4242\tApp, With, Commas\n"),
+        vec![
+            (101, "Finder".to_string()),
+            (4242, "App, With, Commas".to_string()),
+        ]
+    );
+    for id_args in [
+        build_macos_verify_identity_args(&ident),
+        build_macos_focus_identity_args(&ident),
+        build_macos_move_identity_args(&ident, 100, 200),
+        build_macos_resize_identity_args(&ident, 800, 600),
+        build_macos_minimize_identity_args(&ident),
+        build_macos_close_identity_args(&ident),
+    ] {
+        let sep = id_args
+            .iter()
+            .position(|a| a == "--")
+            .expect("argv separator");
+        assert!(
+            !id_args[..sep].iter().any(|s| s.contains("do shell script")),
+            "app name and window title must never enter PID-pinned AppleScript source: {id_args:?}"
+        );
+        assert_eq!(id_args[sep + 1], "4242");
+        assert_eq!(id_args[sep + 2], evil);
+        assert_eq!(id_args[sep + 3], "2");
+        assert_eq!(id_args[sep + 4], evil_title);
+    }
+
+    let single_obj = r#"{"id":101,"title":"Notepad","app_name":"notepad","x":10,"y":20,"width":640,"height":480,"is_focused":true,"is_minimized":false}"#;
+    let parsed = parse_windows_window_list_json(single_obj).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].id, WindowId(101));
+    assert_eq!(parsed[0].title, "Notepad");
+    assert!(parse_windows_window_list_json("").unwrap().is_empty());
+
+    let (prog, ps_args, envs) =
+        build_windows_window_action_spec(&WindowId(101), "move", Some((300, 400)), None);
+    assert_eq!(prog, "powershell.exe");
+    assert!(!ps_args[3].contains("300"));
+    assert!(envs.contains(&("SELFWARE_WIN_HWND", "101".to_string())));
+    assert!(envs.contains(&("SELFWARE_WIN_X", "300".to_string())));
 }

@@ -10,6 +10,7 @@ pub mod checker;
 pub mod confirm_view;
 pub mod functiongemma_guardrail;
 pub mod git_exec;
+pub mod jit_access;
 pub mod killswitch;
 pub mod model_fault_guard;
 pub mod path_validator;
@@ -21,6 +22,7 @@ pub mod redact;
 pub mod scanner;
 pub mod shell_read;
 pub(crate) mod source_context;
+pub mod taint_airlock;
 pub mod tool_metadata;
 
 #[cfg(feature = "execution-modes")]
@@ -66,9 +68,14 @@ pub use scanner::{
     ScanResult, ScannerStats, SecretPattern, SecretScanner, SecurityCategory, SecurityFinding,
     SecurityScanner, SecuritySeverity, VulnerabilityDetector, VulnerabilityPattern,
 };
+pub use taint_airlock::{
+    check_taint_airlock, classify_tool_ingestion_taint, SessionTaintState, TaintKind,
+    MAX_TAINT_PROVENANCE,
+};
 pub use tool_metadata::{
-    classify_tool_metadata, default_tool_metadata, normal_mode_needs_confirmation, ExecutionMode,
-    PermissionChecker, PermissionResult, RiskLevel, ToolMetadata,
+    classify_mcp_tool_metadata, classify_tool_metadata, default_tool_metadata,
+    normal_mode_needs_confirmation, ExecutionMode, PermissionChecker, PermissionResult, RiskLevel,
+    ToolMetadata,
 };
 pub use yolo::YoloConfig;
 

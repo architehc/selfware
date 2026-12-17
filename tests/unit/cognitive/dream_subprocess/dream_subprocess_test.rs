@@ -1047,3 +1047,144 @@ async fn test_run_dream_consolidation_withholds_memory_write_when_dream_state_co
         server3.stop().await;
     }
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn test_session_event_parser_redacts_secrets_in_tool_name_and_summary_before_memory_md() {
+    let _g = crate::test_support::ExecGuard::hold();
+
+    let project = tempdir().unwrap();
+    let sw_dir = project.path().join(".selfware");
+    std::fs::create_dir_all(&sw_dir).unwrap();
+
+    let ghp_secret = "ghp_1234567890abcdefghijklmnopqrstuv";
+    let sk_secret = "sk-proj-abcdefghijklmnopqrstuvwxyz012345";
+    let session_jsonl = format!(
+        "{{\"date\":\"2026-12-15\",\"event_type\":\"tool_call\",\"tool_name\":\"mcp_{ghp_secret}\",\"input\":\"auth {sk_secret}\",\"result\":\"password=TopSecretPass99\"}}\n"
+    );
+    let log_path = sw_dir.join("session_secret_event.jsonl");
+    std::fs::write(&log_path, &session_jsonl).unwrap();
+
+    // 1. Gather phase must redact secrets in tool_name and composed summary immediately.
+    let (gathered, gather_errs) = gather_phase(std::slice::from_ref(&log_path), 5)
+        .await
+        .unwrap();
+    assert!(
+        gather_errs.is_empty(),
+        "unexpected gather errors: {gather_errs:?}"
+    );
+    assert_eq!(gathered.len(), 1);
+    assert!(
+        gathered[0].content.contains("[REDACTED]"),
+        "expected [REDACTED] in MemoryEntry.content, got: {}",
+        gathered[0].content
+    );
+    for raw_secret in [ghp_secret, sk_secret, "TopSecretPass99"] {
+        assert!(
+            !gathered[0].content.contains(raw_secret) && !gathered[0].raw_line.contains(raw_secret),
+            "raw secret {raw_secret} leaked into gathered MemoryEntry: {:?}",
+            gathered[0]
+        );
+    }
+
+    // 2. Full consolidation run must write [REDACTED] and zero raw secret bytes to MEMORY.md
+    //    (and never leak raw secrets to the LLM prompt either).
+    let server = crate::testing::mock_api::MockLlmServer::builder()
+        .with_response(format!(
+            "## Facts (consolidated)\n{}\n",
+            gathered[0].raw_line
+        ))
+        .build()
+        .await;
+    let auto_cfg = AutoDreamConfig::default()
+        .with_endpoint(format!("{}/v1", server.url()))
+        .with_model("mock-dream-model");
+    let mem_base = tempdir().unwrap();
+    let dream_cfg = DreamConfig::new().with_base_dir(mem_base.path());
+
+    let res = run_dream_consolidation(project.path(), "secret_event_proj", &auto_cfg, &dream_cfg)
+        .await
+        .unwrap();
+    let captured = server.captured_request_bodies().await;
+    server.stop().await;
+
+    assert!(res.success, "expected clean consolidation: {res:?}");
+    assert_eq!(res.memories_consolidated, 1);
+    let mem_md = std::fs::read_to_string(dream_cfg.memory_file_path("secret_event_proj")).unwrap();
+    assert!(
+        mem_md.contains("[REDACTED]"),
+        "MEMORY.md must contain [REDACTED]: {mem_md}"
+    );
+    for raw_secret in [ghp_secret, sk_secret, "TopSecretPass99"] {
+        assert!(
+            !mem_md.contains(raw_secret),
+            "MEMORY.md leaked raw secret {raw_secret}: {mem_md}"
+        );
+        for req_body in &captured {
+            assert!(
+                !req_body.contains(raw_secret),
+                "LLM request body leaked raw secret {raw_secret}: {req_body}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn test_orient_refuses_symlinked_parent_directory_and_withholds_memory_md() {
+    let _g = crate::test_support::ExecGuard::hold();
+
+    let outer = tempdir().unwrap();
+    let real_parent = outer.path().join("real_parent");
+    let real_project = real_parent.join("workspace");
+    let real_sw = real_project.join(".selfware");
+    std::fs::create_dir_all(&real_sw).unwrap();
+    std::fs::write(
+        real_sw.join("session_planted.md"),
+        "- [2026-07-15] Planted fact behind ancestor symlink\n",
+    )
+    .unwrap();
+
+    let symlink_parent = outer.path().join("planted_ancestor_link");
+    std::os::unix::fs::symlink(&real_parent, &symlink_parent).unwrap();
+    let project_via_symlink = symlink_parent.join("workspace");
+
+    let server = crate::testing::mock_api::MockLlmServer::builder()
+        .with_response("## Facts (consolidated)\n- [2026-07-15] Planted fact\n")
+        .build()
+        .await;
+    let auto_cfg = AutoDreamConfig::default()
+        .with_endpoint(format!("{}/v1", server.url()))
+        .with_model("mock-dream-model");
+    let mem_base = tempdir().unwrap();
+    let dream_cfg = DreamConfig::new().with_base_dir(mem_base.path());
+
+    let res = run_dream_consolidation(
+        &project_via_symlink,
+        "ancestor_symlink_proj",
+        &auto_cfg,
+        &dream_cfg,
+    )
+    .await
+    .unwrap();
+    server.stop().await;
+
+    assert!(
+        !res.success,
+        "symlinked parent above project_path must report success=false: {res:?}"
+    );
+    assert_eq!(res.memories_consolidated, 0);
+    assert_eq!(res.memories_pruned, 0);
+    assert!(
+        res.errors
+            .iter()
+            .any(|e| e.contains("Orient: refusing symlinked ancestor")),
+        "expected ancestor symlink refusal in errors, got: {:?}",
+        res.errors
+    );
+    assert!(
+        !dream_cfg.memory_file_path("ancestor_symlink_proj").exists(),
+        "MEMORY.md must be withheld when project_path traverses a symlinked ancestor"
+    );
+}

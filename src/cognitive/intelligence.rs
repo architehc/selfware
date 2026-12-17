@@ -1348,12 +1348,45 @@ impl ProjectIntelligence {
             completeness.walk_errors = completeness.walk_errors.saturating_add(1);
         }
 
+        let pruned_skipped = std::cell::Cell::new(0usize);
         for entry in WalkDir::new(&self.root).into_iter().filter_entry(|e| {
             if e.depth() == 0 {
                 return !crate::safety::source_context::discovery_root_is_private(e.path());
             }
-            let name = e.file_name().to_string_lossy();
-            !name.starts_with('.') && name != "target" && name != "node_modules"
+            if e.path_is_symlink() || e.file_type().is_symlink() {
+                return true;
+            }
+            if e.file_type().is_dir()
+                && crate::safety::source_context::is_private_discovery_dir_name(e.file_name())
+            {
+                let is_active_worktree_git =
+                    e.depth() == 1 && e.file_type().is_dir() && e.file_name() == ".git";
+                if !is_active_worktree_git {
+                    pruned_skipped.set(pruned_skipped.get().saturating_add(1));
+                }
+                return false;
+            }
+            if e.file_type().is_dir()
+                && (e.file_name() == "target" || e.file_name() == "node_modules")
+            {
+                return false;
+            }
+            if crate::evolve::graph::is_dot_directory_name(e.file_name()) {
+                let is_silent_regular_dot_file = e.file_type().is_file()
+                    && e.file_name().to_str().is_some()
+                    && !crate::safety::source_context::is_private_discovery_dir_name(e.file_name())
+                    && !crate::tools::introspect::CodeIntrospect::is_source_file(e.path())
+                    && crate::safety::source_context::broad_discovery_file_is_safe(e.path());
+                if !is_silent_regular_dot_file {
+                    pruned_skipped.set(pruned_skipped.get().saturating_add(1));
+                }
+                return false;
+            }
+            if e.file_type().is_dir() && std::fs::symlink_metadata(e.path().join(".git")).is_ok() {
+                pruned_skipped.set(pruned_skipped.get().saturating_add(1));
+                return false;
+            }
+            true
         }) {
             let entry = match entry {
                 Ok(entry) => entry,
@@ -1447,6 +1480,9 @@ impl ProjectIntelligence {
             }
         }
 
+        completeness.skipped_files = completeness
+            .skipped_files
+            .saturating_add(pruned_skipped.get());
         *completeness_guard = completeness;
         Ok(())
     }
@@ -1455,295 +1491,223 @@ impl ProjectIntelligence {
     /// flag that is `true` when any item declaration failed extraction.
     pub fn extract_rust_symbols_checked(file: &Path, content: &str) -> (Vec<Symbol>, bool) {
         let mut extracted = Vec::new();
-        let mut partial = false;
         let masked = crate::tools::introspect::parser::mask_code_preserving_layout(
             content,
             crate::tools::introspect::parser::Language::Rust,
         );
         let (attr_masked, has_unclosed_attr) =
             crate::tools::introspect::parser::mask_rust_attributes_preserving_layout(&masked);
-        if has_unclosed_attr {
-            partial = true;
-        }
-        let mut line_starts = vec![0usize];
-        for (idx, b) in attr_masked.bytes().enumerate() {
-            if b == b'\n' {
-                line_starts.push(idx + 1);
-            }
-        }
+        let (attr_masked, has_unbalanced_macro) =
+            crate::tools::introspect::parser::mask_rust_macro_bodies_preserving_layout(
+                &attr_masked,
+            );
+        let (clauses, has_unbalanced_group) =
+            crate::tools::introspect::parser::split_rust_masked_clauses(&attr_masked);
+        let mut partial = has_unclosed_attr || has_unbalanced_macro || has_unbalanced_group;
+        let raw_lines: Vec<&str> = content.lines().collect();
 
-        for (line_idx, (raw_line, masked_line)) in
-            content.lines().zip(attr_masked.lines()).enumerate()
-        {
-            if masked_line.trim().is_empty() {
-                continue;
-            }
+        for clause_entry in clauses {
+            let line_idx = clause_entry.line_idx;
             let line_num = line_idx + 1;
-            let line_offset = line_starts.get(line_idx).copied().unwrap_or(0);
+            let clause_abs_offset = clause_entry.abs_offset;
+            let clause = clause_entry.text;
+            let leading_ws = clause.len() - clause.trim_start().len();
+            let raw_line = raw_lines.get(line_idx).copied().unwrap_or("");
+            let is_existential_impl =
+                crate::tools::introspect::parser::is_existential_impl_position(
+                    &attr_masked[..clause_abs_offset],
+                );
+            let mut trailing_scan_offset: Option<usize> = None;
 
-            for (clause_offset, clause) in split_rust_masked_line_clauses(masked_line) {
-                let clause_abs_offset = line_offset + clause_offset;
-                let mut trailing_scan_offset: Option<usize> = None;
-
-                // Functions
-                if let Some(caps) = FN_REGEX.captures(clause) {
-                    let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                    let is_raw = caps.get(4).is_some();
-                    let name = caps.get(5).map(|m| m.as_str()).unwrap_or("");
-                    let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
-                    trailing_scan_offset = Some(local_end);
-                    let end_idx = clause_abs_offset + local_end;
-                    if is_valid_rust_symbol_name(is_raw, name, false)
-                        && advance_past_optional_generics(&attr_masked, end_idx)
-                            .is_some_and(|cur| attr_masked.as_bytes().get(cur) == Some(&b'('))
-                    {
-                        extracted.push(
-                            Symbol::new(
-                                name.to_string(),
-                                SymbolKind::Function,
-                                file.to_path_buf(),
-                                line_num,
-                            )
-                            .with_visibility(vis)
-                            .with_signature(raw_line.trim().to_string()),
-                        );
-                    } else {
-                        partial = true;
-                    }
-                }
-                // Structs
-                else if let Some(caps) = STRUCT_REGEX.captures(clause) {
-                    let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                    let is_raw = caps.get(3).is_some();
-                    let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-                    let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
-                    trailing_scan_offset = Some(local_end);
-                    let end_idx = clause_abs_offset + local_end;
-                    if is_valid_rust_symbol_name(is_raw, name, false)
-                        && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(
-                            |cur| {
-                                matches!(attr_masked.as_bytes().get(cur), Some(b'{' | b'(' | b';'))
-                                    || starts_with_keyword_at(&attr_masked, cur, "where")
-                            },
+            // Functions
+            if let Some(caps) = FN_REGEX.captures(clause) {
+                let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                let is_raw = caps.get(4).is_some();
+                let name = caps.get(5).map(|m| m.as_str()).unwrap_or("");
+                let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
+                trailing_scan_offset = Some(local_end);
+                let end_idx = clause_abs_offset + local_end;
+                if is_valid_rust_symbol_name(is_raw, name, false)
+                    && advance_past_optional_generics(&attr_masked, end_idx)
+                        .is_some_and(|cur| attr_masked.as_bytes().get(cur) == Some(&b'('))
+                {
+                    extracted.push(
+                        Symbol::new(
+                            name.to_string(),
+                            SymbolKind::Function,
+                            file.to_path_buf(),
+                            line_num,
                         )
-                    {
-                        extracted.push(
-                            Symbol::new(
-                                name.to_string(),
-                                SymbolKind::Struct,
-                                file.to_path_buf(),
-                                line_num,
-                            )
-                            .with_visibility(vis)
-                            .with_signature(raw_line.trim().to_string()),
-                        );
-                    } else {
-                        partial = true;
-                    }
-                }
-                // Enums
-                else if let Some(caps) = ENUM_REGEX.captures(clause) {
-                    let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                    let is_raw = caps.get(3).is_some();
-                    let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-                    let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
-                    trailing_scan_offset = Some(local_end);
-                    let end_idx = clause_abs_offset + local_end;
-                    if is_valid_rust_symbol_name(is_raw, name, false)
-                        && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(
-                            |cur| {
-                                attr_masked.as_bytes().get(cur) == Some(&b'{')
-                                    || starts_with_keyword_at(&attr_masked, cur, "where")
-                            },
-                        )
-                    {
-                        extracted.push(
-                            Symbol::new(
-                                name.to_string(),
-                                SymbolKind::Enum,
-                                file.to_path_buf(),
-                                line_num,
-                            )
-                            .with_visibility(vis)
-                            .with_signature(raw_line.trim().to_string()),
-                        );
-                    } else {
-                        partial = true;
-                    }
-                }
-                // Traits (`trait`, `unsafe trait`, `auto trait`)
-                else if let Some(caps) = TRAIT_REGEX.captures(clause) {
-                    let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                    let is_raw = caps.get(3).is_some();
-                    let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-                    let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
-                    trailing_scan_offset = Some(local_end);
-                    let end_idx = clause_abs_offset + local_end;
-                    if is_valid_rust_symbol_name(is_raw, name, false)
-                        && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(
-                            |cur| {
-                                matches!(attr_masked.as_bytes().get(cur), Some(b'{' | b':' | b'='))
-                                    || starts_with_keyword_at(&attr_masked, cur, "where")
-                            },
-                        )
-                    {
-                        extracted.push(
-                            Symbol::new(
-                                name.to_string(),
-                                SymbolKind::Trait,
-                                file.to_path_buf(),
-                                line_num,
-                            )
-                            .with_visibility(vis)
-                            .with_signature(raw_line.trim().to_string()),
-                        );
-                    } else {
-                        partial = true;
-                    }
-                }
-                // Impls (`impl<...>`, `unsafe impl<...>`, `default impl<...>` with balanced `<>`)
-                else if let Some(m) = IMPL_HEADER_REGEX.find(clause) {
-                    trailing_scan_offset = Some(
-                        m.end()
-                            .saturating_sub(usize::from(m.as_str().ends_with('<'))),
+                        .with_visibility(vis)
+                        .with_signature(raw_line.trim().to_string()),
                     );
-                    let target = if impl_header_has_open_brace(&attr_masked, clause_abs_offset) {
-                        crate::tools::introspect::parser::parse_rust_impl_targets(
-                            &attr_masked,
-                            clause_abs_offset,
-                        )
-                    } else {
-                        None
-                    };
-                    if let Some((_, target_name)) = target {
-                        extracted.push(
-                            Symbol::new(
-                                target_name,
-                                SymbolKind::Impl,
-                                file.to_path_buf(),
-                                line_num,
-                            )
-                            .with_signature(raw_line.trim().to_string()),
-                        );
-                    } else {
-                        partial = true;
-                    }
+                } else {
+                    partial = true;
                 }
-                // Constants (`const`, `default const`, including `const _: ...`)
-                else if let Some(caps) = CONST_REGEX.captures(clause) {
-                    let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                    let is_raw = caps.get(3).is_some();
-                    let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-                    let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
-                    trailing_scan_offset = Some(local_end);
-                    let end_idx = clause_abs_offset + local_end;
-                    if is_valid_rust_symbol_name(is_raw, name, true)
-                        && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(
-                            |cur| {
-                                attr_masked.as_bytes().get(cur) == Some(&b':')
-                                    && has_balanced_semicolon_end(&attr_masked, cur + 1)
-                            },
+            }
+            // Structs
+            else if let Some(caps) = STRUCT_REGEX.captures(clause) {
+                let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                let is_raw = caps.get(3).is_some();
+                let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
+                trailing_scan_offset = Some(local_end);
+                let end_idx = clause_abs_offset + local_end;
+                if is_valid_rust_symbol_name(is_raw, name, false)
+                    && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(|cur| {
+                        matches!(attr_masked.as_bytes().get(cur), Some(b'{' | b'(' | b';'))
+                            || starts_with_keyword_at(&attr_masked, cur, "where")
+                    })
+                {
+                    extracted.push(
+                        Symbol::new(
+                            name.to_string(),
+                            SymbolKind::Struct,
+                            file.to_path_buf(),
+                            line_num,
                         )
-                    {
-                        extracted.push(
-                            Symbol::new(
-                                name.to_string(),
-                                SymbolKind::Const,
-                                file.to_path_buf(),
-                                line_num,
-                            )
-                            .with_visibility(vis)
-                            .with_signature(raw_line.trim().to_string()),
-                        );
-                    } else {
-                        partial = true;
-                    }
+                        .with_visibility(vis)
+                        .with_signature(raw_line.trim().to_string()),
+                    );
+                } else {
+                    partial = true;
                 }
-                // Statics (`static`, `default static`, `unsafe static`, `safe static`, `static mut`)
-                else if let Some(caps) = STATIC_REGEX.captures(clause) {
-                    let vis_raw = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                    let quals_raw = caps.get(3).map(|m| m.as_str()).unwrap_or("");
-                    let is_raw = caps.get(4).is_some();
-                    let name = caps.get(5).map(|m| m.as_str()).unwrap_or("");
-                    let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
-                    let end_idx = clause_abs_offset + local_end;
-                    let cur = skip_ascii_ws(&attr_masked, end_idx);
-                    let is_static_move_closure = vis_raw.trim().is_empty()
-                        && quals_raw.trim().is_empty()
-                        && !is_raw
-                        && name == "move"
-                        && attr_masked.as_bytes().get(cur) == Some(&b'|');
-                    if !is_static_move_closure {
-                        trailing_scan_offset = Some(local_end);
-                        if is_valid_rust_symbol_name(is_raw, name, false)
-                            && attr_masked.as_bytes().get(cur) == Some(&b':')
+            }
+            // Enums
+            else if let Some(caps) = ENUM_REGEX.captures(clause) {
+                let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                let is_raw = caps.get(3).is_some();
+                let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
+                trailing_scan_offset = Some(local_end);
+                let end_idx = clause_abs_offset + local_end;
+                if is_valid_rust_symbol_name(is_raw, name, false)
+                    && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(|cur| {
+                        attr_masked.as_bytes().get(cur) == Some(&b'{')
+                            || starts_with_keyword_at(&attr_masked, cur, "where")
+                    })
+                {
+                    extracted.push(
+                        Symbol::new(
+                            name.to_string(),
+                            SymbolKind::Enum,
+                            file.to_path_buf(),
+                            line_num,
+                        )
+                        .with_visibility(vis)
+                        .with_signature(raw_line.trim().to_string()),
+                    );
+                } else {
+                    partial = true;
+                }
+            }
+            // Traits (`trait`, `unsafe trait`, `auto trait`)
+            else if let Some(caps) = TRAIT_REGEX.captures(clause) {
+                let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                let is_raw = caps.get(3).is_some();
+                let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
+                trailing_scan_offset = Some(local_end);
+                let end_idx = clause_abs_offset + local_end;
+                if is_valid_rust_symbol_name(is_raw, name, false)
+                    && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(|cur| {
+                        matches!(attr_masked.as_bytes().get(cur), Some(b'{' | b':' | b'='))
+                            || starts_with_keyword_at(&attr_masked, cur, "where")
+                    })
+                {
+                    extracted.push(
+                        Symbol::new(
+                            name.to_string(),
+                            SymbolKind::Trait,
+                            file.to_path_buf(),
+                            line_num,
+                        )
+                        .with_visibility(vis)
+                        .with_signature(raw_line.trim().to_string()),
+                    );
+                } else {
+                    partial = true;
+                }
+            }
+            // Impls (`impl<...>`, `unsafe impl<...>`, `default impl<...>` with balanced `<>`)
+            else if let Some(m) = (!is_existential_impl)
+                .then(|| IMPL_HEADER_REGEX.find(clause))
+                .flatten()
+            {
+                trailing_scan_offset = Some(
+                    m.end()
+                        .saturating_sub(usize::from(m.as_str().ends_with('<'))),
+                );
+                let target = if impl_header_has_open_brace(&attr_masked, clause_abs_offset) {
+                    crate::tools::introspect::parser::parse_rust_impl_targets(
+                        &attr_masked,
+                        clause_abs_offset,
+                    )
+                } else {
+                    None
+                };
+                if let Some((_, target_name)) = target {
+                    extracted.push(
+                        Symbol::new(target_name, SymbolKind::Impl, file.to_path_buf(), line_num)
+                            .with_signature(raw_line.trim().to_string()),
+                    );
+                } else {
+                    partial = true;
+                }
+            }
+            // Constants (`const`, `default const`, including `const _: ...`)
+            else if let Some(caps) = CONST_REGEX.captures(clause) {
+                let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                let is_raw = caps.get(3).is_some();
+                let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
+                trailing_scan_offset = Some(local_end);
+                let end_idx = clause_abs_offset + local_end;
+                if is_valid_rust_symbol_name(is_raw, name, true)
+                    && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(|cur| {
+                        attr_masked.as_bytes().get(cur) == Some(&b':')
                             && has_balanced_semicolon_end(&attr_masked, cur + 1)
-                        {
-                            let vis = Visibility::parse(vis_raw);
-                            extracted.push(
-                                Symbol::new(
-                                    name.to_string(),
-                                    SymbolKind::Static,
-                                    file.to_path_buf(),
-                                    line_num,
-                                )
-                                .with_visibility(vis)
-                                .with_signature(raw_line.trim().to_string()),
-                            );
-                        } else {
-                            partial = true;
-                        }
-                    }
-                }
-                // Type aliases and associated types (`type`, `default type`)
-                else if let Some(caps) = TYPE_REGEX.captures(clause) {
-                    let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                    let is_raw = caps.get(3).is_some();
-                    let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-                    let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
-                    trailing_scan_offset = Some(local_end);
-                    let end_idx = clause_abs_offset + local_end;
-                    if is_valid_rust_symbol_name(is_raw, name, false)
-                        && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(
-                            |cur| {
-                                (matches!(
-                                    attr_masked.as_bytes().get(cur),
-                                    Some(b'=' | b':' | b';')
-                                ) || starts_with_keyword_at(&attr_masked, cur, "where"))
-                                    && has_balanced_semicolon_end(&attr_masked, cur)
-                            },
+                    })
+                {
+                    extracted.push(
+                        Symbol::new(
+                            name.to_string(),
+                            SymbolKind::Const,
+                            file.to_path_buf(),
+                            line_num,
                         )
-                    {
-                        extracted.push(
-                            Symbol::new(
-                                name.to_string(),
-                                SymbolKind::Type,
-                                file.to_path_buf(),
-                                line_num,
-                            )
-                            .with_visibility(vis)
-                            .with_signature(raw_line.trim().to_string()),
-                        );
-                    } else {
-                        partial = true;
-                    }
+                        .with_visibility(vis)
+                        .with_signature(raw_line.trim().to_string()),
+                    );
+                } else {
+                    partial = true;
                 }
-                // Macros
-                else if let Some(caps) = MACRO_REGEX.captures(clause) {
-                    let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                    let is_raw = caps.get(3).is_some();
-                    let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-                    let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
+            }
+            // Statics (`static`, `default static`, `unsafe static`, `safe static`, `static mut`)
+            else if let Some(caps) = STATIC_REGEX.captures(clause) {
+                let vis_raw = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let quals_raw = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+                let is_raw = caps.get(4).is_some();
+                let name = caps.get(5).map(|m| m.as_str()).unwrap_or("");
+                let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
+                let end_idx = clause_abs_offset + local_end;
+                let cur = skip_ascii_ws(&attr_masked, end_idx);
+                let is_static_move_closure = vis_raw.trim().is_empty()
+                    && quals_raw.trim().is_empty()
+                    && !is_raw
+                    && name == "move"
+                    && attr_masked.as_bytes().get(cur) == Some(&b'|');
+                if !is_static_move_closure {
                     trailing_scan_offset = Some(local_end);
-                    let end_idx = clause_abs_offset + local_end;
-                    let cur = skip_ascii_ws(&attr_masked, end_idx);
                     if is_valid_rust_symbol_name(is_raw, name, false)
-                        && matches!(attr_masked.as_bytes().get(cur), Some(b'{' | b'(' | b'['))
+                        && attr_masked.as_bytes().get(cur) == Some(&b':')
+                        && has_balanced_semicolon_end(&attr_masked, cur + 1)
                     {
+                        let vis = Visibility::parse(vis_raw);
                         extracted.push(
                             Symbol::new(
                                 name.to_string(),
-                                SymbolKind::Macro,
+                                SymbolKind::Static,
                                 file.to_path_buf(),
                                 line_num,
                             )
@@ -1754,49 +1718,113 @@ impl ProjectIntelligence {
                         partial = true;
                     }
                 }
-                // Modules (`mod name;` and `mod name { ... }`)
-                else if let Some(caps) = MOD_REGEX.captures(clause) {
-                    let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                    let is_raw = caps.get(3).is_some();
-                    let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-                    let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
-                    trailing_scan_offset = Some(local_end);
-                    let end_idx = clause_abs_offset + local_end;
-                    let cur = skip_ascii_ws(&attr_masked, end_idx);
-                    let valid_mod_body = match attr_masked.as_bytes().get(cur).copied() {
-                        Some(b';') => true,
-                        Some(b'{') => has_balanced_brace_block_end(&attr_masked, cur),
-                        _ => false,
-                    };
-                    if is_valid_rust_symbol_name(is_raw, name, false) && valid_mod_body {
-                        extracted.push(
-                            Symbol::new(
-                                name.to_string(),
-                                SymbolKind::Module,
-                                file.to_path_buf(),
-                                line_num,
-                            )
-                            .with_visibility(vis)
-                            .with_signature(raw_line.trim().to_string()),
-                        );
+            }
+            // Type aliases and associated types (`type`, `default type`)
+            else if let Some(caps) = TYPE_REGEX.captures(clause) {
+                let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                let is_raw = caps.get(3).is_some();
+                let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
+                trailing_scan_offset = Some(local_end);
+                let end_idx = clause_abs_offset + local_end;
+                if is_valid_rust_symbol_name(is_raw, name, false)
+                    && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(|cur| {
+                        (matches!(attr_masked.as_bytes().get(cur), Some(b'=' | b':' | b';'))
+                            || starts_with_keyword_at(&attr_masked, cur, "where"))
+                            && has_balanced_semicolon_end(&attr_masked, cur)
+                    })
+                {
+                    extracted.push(
+                        Symbol::new(
+                            name.to_string(),
+                            SymbolKind::Type,
+                            file.to_path_buf(),
+                            line_num,
+                        )
+                        .with_visibility(vis)
+                        .with_signature(raw_line.trim().to_string()),
+                    );
+                } else {
+                    partial = true;
+                }
+            }
+            // Macros
+            else if let Some(caps) = MACRO_REGEX.captures(clause) {
+                let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                let is_raw = caps.get(3).is_some();
+                let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
+                trailing_scan_offset = Some(local_end);
+                let end_idx = clause_abs_offset + local_end;
+                let cur = skip_ascii_ws(&attr_masked, end_idx);
+                if is_valid_rust_symbol_name(is_raw, name, false)
+                    && matches!(attr_masked.as_bytes().get(cur), Some(b'{' | b'(' | b'['))
+                {
+                    extracted.push(
+                        Symbol::new(
+                            name.to_string(),
+                            SymbolKind::Macro,
+                            file.to_path_buf(),
+                            line_num,
+                        )
+                        .with_visibility(vis)
+                        .with_signature(raw_line.trim().to_string()),
+                    );
+                } else {
+                    partial = true;
+                }
+            }
+            // Modules (`mod name;` and `mod name { ... }`)
+            else if let Some(caps) = MOD_REGEX.captures(clause) {
+                let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
+                let is_raw = caps.get(3).is_some();
+                let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                let local_end = caps.get(0).map(|m| m.end()).unwrap_or(0);
+                trailing_scan_offset = Some(local_end);
+                let end_idx = clause_abs_offset + local_end;
+                let cur = skip_ascii_ws(&attr_masked, end_idx);
+                let valid_mod_body = match attr_masked.as_bytes().get(cur).copied() {
+                    Some(b';') => true,
+                    Some(b'{') => has_balanced_brace_block_end(&attr_masked, cur),
+                    _ => false,
+                };
+                if is_valid_rust_symbol_name(is_raw, name, false) && valid_mod_body {
+                    extracted.push(
+                        Symbol::new(
+                            name.to_string(),
+                            SymbolKind::Module,
+                            file.to_path_buf(),
+                            line_num,
+                        )
+                        .with_visibility(vis)
+                        .with_signature(raw_line.trim().to_string()),
+                    );
+                } else {
+                    partial = true;
+                }
+            } else {
+                let fallback_scan =
+                    if is_existential_impl && clause.trim_start().starts_with("impl") {
+                        leading_ws + 4
                     } else {
-                        partial = true;
-                    }
-                } else if crate::tools::introspect::parser::line_has_unparsed_rust_fn(clause)
-                    || line_has_unparsed_non_fn_item(clause)
+                        0
+                    };
+                if crate::tools::introspect::parser::line_has_unparsed_rust_fn(clause)
+                    || (!is_existential_impl && line_has_unparsed_non_fn_item(clause))
                     || crate::tools::introspect::parser::clause_has_trailing_unparsed_rust_decl(
-                        clause, 0,
+                        clause,
+                        fallback_scan,
                     )
                 {
                     partial = true;
                 }
+            }
 
-                if let Some(scan_after) = trailing_scan_offset {
-                    if crate::tools::introspect::parser::clause_has_trailing_unparsed_rust_decl(
-                        clause, scan_after,
-                    ) {
-                        partial = true;
-                    }
+            if let Some(scan_after) = trailing_scan_offset {
+                if crate::tools::introspect::parser::clause_has_trailing_unparsed_rust_decl(
+                    clause, scan_after,
+                ) {
+                    partial = true;
                 }
             }
         }
@@ -1944,10 +1972,6 @@ fn is_valid_rust_symbol_name(is_raw: bool, name: &str, allow_underscore: bool) -
         return allow_underscore && !is_raw;
     }
     is_raw || !is_rust_strict_keyword(name)
-}
-
-fn split_rust_masked_line_clauses(masked_line: &str) -> Vec<(usize, &str)> {
-    crate::tools::introspect::parser::split_rust_masked_line_clauses(masked_line)
 }
 
 fn starts_with_keyword_at(s: &str, idx: usize, kw: &str) -> bool {
@@ -2285,5 +2309,363 @@ mod multi_symbol_line_tests {
             truncated,
             "zero-hit symbol search over a file with a trailing incomplete declaration must set truncated=true"
         );
+    }
+
+    #[test]
+    fn extract_rust_symbols_checked_suppresses_macro_token_trees_and_flags_unclosed_macros() {
+        let content = r#"
+pub struct RealHost;
+macro_rules! make_fake {
+    ($id:ident) => {
+        pub struct FakeStructInMacroRules;
+        pub fn $id() {}
+        impl FakeImplMr {}
+    };
+}
+impl RealHost {
+    pub fn zeroed() -> Self {
+        quote! { pub struct FakeInQuote; pub fn fake_fn_in_quote() {} };
+        foo!(pub const FAKE_PAREN_CONST: usize = 1;);
+        bar![pub enum FakeBracketEnum { X }];
+        Self
+    }
+}
+"#;
+        let (syms, partial) =
+            ProjectIntelligence::extract_rust_symbols_checked(Path::new("macros.rs"), content);
+        assert!(!partial, "{syms:?}");
+        for expected in ["RealHost", "make_fake", "zeroed"] {
+            assert!(
+                syms.iter().any(|s| s.name == expected),
+                "missing {expected}"
+            );
+        }
+        for forbidden in [
+            "FakeStructInMacroRules",
+            "FakeImplMr",
+            "FakeInQuote",
+            "fake_fn_in_quote",
+            "FAKE_PAREN_CONST",
+            "FakeBracketEnum",
+        ] {
+            assert!(
+                syms.iter().all(|s| s.name != forbidden),
+                "leaked {forbidden}"
+            );
+        }
+
+        let (unclosed_syms, unclosed_partial) = ProjectIntelligence::extract_rust_symbols_checked(
+            Path::new("unclosed.rs"),
+            "pub fn real_fn() {}\npath::quote! {\n    pub struct FakeUnclosed;\n",
+        );
+        assert!(unclosed_partial);
+        assert!(unclosed_syms.iter().all(|s| s.name != "FakeUnclosed"));
+    }
+
+    #[test]
+    fn index_files_counts_pruned_private_dirs_and_dot_source_files_while_git_and_gitignore_stay_clean(
+    ) {
+        // 1. Clean repo with `.git/`, `.gitignore`, `target/`, `node_modules/`, and `src/lib.rs` stays complete.
+        let clean = TempDir::new().unwrap();
+        std::fs::create_dir_all(clean.path().join(".git")).unwrap();
+        std::fs::write(clean.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(clean.path().join(".gitignore"), "target/\n").unwrap();
+        std::fs::create_dir_all(clean.path().join("target")).unwrap();
+        std::fs::write(clean.path().join("target/gen.rs"), "pub fn gen_sym() {}\n").unwrap();
+        std::fs::create_dir_all(clean.path().join("node_modules/pkg")).unwrap();
+        std::fs::write(
+            clean.path().join("node_modules/pkg/index.js"),
+            "export const x = 1;\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(clean.path().join("src")).unwrap();
+        std::fs::write(
+            clean.path().join("src/lib.rs"),
+            "pub fn visible_entry() {}\n",
+        )
+        .unwrap();
+
+        let mut clean_intel = ProjectIntelligence::new(clean.path().to_path_buf());
+        clean_intel.refresh().unwrap();
+        assert!(
+            !clean_intel.completeness().is_incomplete(),
+            "{:?}",
+            clean_intel.completeness()
+        );
+        assert_eq!(clean_intel.completeness().skipped_files, 0);
+
+        // 2. Child private discovery directory (`.claude/secret.rs`) is pruned and marks incomplete.
+        let with_private = TempDir::new().unwrap();
+        std::fs::create_dir_all(with_private.path().join("src")).unwrap();
+        std::fs::write(
+            with_private.path().join("src/lib.rs"),
+            "pub fn visible_entry() {}\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(with_private.path().join(".claude")).unwrap();
+        std::fs::write(
+            with_private.path().join(".claude/secret.rs"),
+            "pub fn secret_entry() {}\n",
+        )
+        .unwrap();
+
+        let mut priv_intel = ProjectIntelligence::new(with_private.path().to_path_buf());
+        priv_intel.refresh().unwrap();
+        assert!(
+            priv_intel.completeness().is_incomplete(),
+            "{:?}",
+            priv_intel.completeness()
+        );
+        assert_eq!(priv_intel.completeness().skipped_files, 1);
+        assert!(priv_intel
+            .symbols()
+            .read()
+            .unwrap()
+            .get("secret_entry")
+            .is_none());
+
+        // 3. Dot-prefixed regular source file (`.hidden.rs`) is skipped and marks incomplete.
+        let with_dot_src = TempDir::new().unwrap();
+        std::fs::create_dir_all(with_dot_src.path().join("src")).unwrap();
+        std::fs::write(
+            with_dot_src.path().join("src/lib.rs"),
+            "pub fn visible_entry() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            with_dot_src.path().join(".hidden.rs"),
+            "pub fn dot_hidden_entry() {}\n",
+        )
+        .unwrap();
+
+        let mut dot_intel = ProjectIntelligence::new(with_dot_src.path().to_path_buf());
+        dot_intel.refresh().unwrap();
+        assert!(
+            dot_intel.completeness().is_incomplete(),
+            "{:?}",
+            dot_intel.completeness()
+        );
+        assert_eq!(dot_intel.completeness().skipped_files, 1);
+        assert!(dot_intel
+            .symbols()
+            .read()
+            .unwrap()
+            .get("dot_hidden_entry")
+            .is_none());
+    }
+
+    #[test]
+    fn index_files_counts_pruned_non_private_dot_directories_while_clean_git_and_gitignore_stay_complete(
+    ) {
+        let clean = TempDir::new().unwrap();
+        std::fs::create_dir_all(clean.path().join(".git")).unwrap();
+        std::fs::write(clean.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(clean.path().join(".gitignore"), "/target\n").unwrap();
+        std::fs::create_dir_all(clean.path().join("src")).unwrap();
+        std::fs::write(
+            clean.path().join("src/lib.rs"),
+            "pub fn clean_symbol() {}\n",
+        )
+        .unwrap();
+
+        let mut clean_intel = ProjectIntelligence::new(clean.path().to_path_buf());
+        clean_intel.refresh().unwrap();
+        assert!(
+            !clean_intel.completeness().is_incomplete(),
+            "{:?}",
+            clean_intel.completeness()
+        );
+        assert_eq!(clean_intel.completeness().skipped_files, 0);
+        let clean_graph = crate::analysis::workspace_graph::build_workspace_graph(
+            &crate::analysis::workspace_graph::WorkspaceGraphOptions::new(clean.path()),
+        )
+        .unwrap();
+        assert!(!clean_graph.truncated);
+
+        let with_dot_dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(with_dot_dir.path().join(".git")).unwrap();
+        std::fs::write(
+            with_dot_dir.path().join(".git/HEAD"),
+            "ref: refs/heads/main\n",
+        )
+        .unwrap();
+        std::fs::write(with_dot_dir.path().join(".gitignore"), "/target\n").unwrap();
+        std::fs::create_dir_all(with_dot_dir.path().join("src/.hidden")).unwrap();
+        std::fs::write(
+            with_dot_dir.path().join("src/lib.rs"),
+            "pub fn visible_symbol() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            with_dot_dir.path().join("src/.hidden/lib.rs"),
+            "pub fn qqqqxxxx() {}\n",
+        )
+        .unwrap();
+
+        let mut dot_dir_intel = ProjectIntelligence::new(with_dot_dir.path().to_path_buf());
+        dot_dir_intel.refresh().unwrap();
+        assert!(
+            dot_dir_intel.completeness().is_incomplete(),
+            "{:?}",
+            dot_dir_intel.completeness()
+        );
+        assert_eq!(dot_dir_intel.completeness().skipped_files, 1);
+        assert!(dot_dir_intel
+            .symbols()
+            .read()
+            .unwrap()
+            .get("qqqqxxxx")
+            .is_none());
+        let (hits, _, _, _, truncated) =
+            dot_dir_intel.search_symbols_with_limit("qqqqxxxx", 10, |_| true);
+        assert!(hits.is_empty());
+        assert!(truncated);
+
+        let dot_dir_graph = crate::analysis::workspace_graph::build_workspace_graph(
+            &crate::analysis::workspace_graph::WorkspaceGraphOptions::new(with_dot_dir.path()),
+        )
+        .unwrap();
+        assert!(dot_dir_graph.truncated);
+    }
+
+    #[test]
+    fn index_files_counts_nested_gitfiles_git_files_and_hardlinked_dot_files_while_clean_git_dir_stays_complete(
+    ) {
+        // 1. Clean repo with depth-1 `.git/` directory, single-link `.gitignore`, and single-link `.env` stays complete.
+        let clean = TempDir::new().unwrap();
+        std::fs::create_dir_all(clean.path().join(".git")).unwrap();
+        std::fs::write(clean.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(clean.path().join(".gitignore"), "/target\n").unwrap();
+        std::fs::write(clean.path().join(".env"), "KEY=plain\n").unwrap();
+        std::fs::create_dir_all(clean.path().join("src")).unwrap();
+        std::fs::write(
+            clean.path().join("src/lib.rs"),
+            "pub fn clean_root_sym() {}\n",
+        )
+        .unwrap();
+
+        let mut clean_intel = ProjectIntelligence::new(clean.path().to_path_buf());
+        clean_intel.refresh().unwrap();
+        assert!(
+            !clean_intel.completeness().is_incomplete(),
+            "{:?}",
+            clean_intel.completeness()
+        );
+        assert_eq!(clean_intel.completeness().skipped_files, 0);
+
+        // 2. Unlisted nested `.git` gitfile (`gitfile_sub/.git`) prunes `gitfile_sub` without
+        // indexing its sources and marks `completeness.is_incomplete() == true`.
+        let nested_gitfile = TempDir::new().unwrap();
+        std::fs::create_dir_all(nested_gitfile.path().join("src")).unwrap();
+        std::fs::write(
+            nested_gitfile.path().join("src/lib.rs"),
+            "pub fn main_sym() {}\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(nested_gitfile.path().join("gitfile_sub")).unwrap();
+        std::fs::write(
+            nested_gitfile.path().join("gitfile_sub/.git"),
+            "gitdir: ../.git/modules/gitfile_sub\n",
+        )
+        .unwrap();
+        std::fs::write(
+            nested_gitfile.path().join("gitfile_sub/sub.rs"),
+            "pub fn nested_gitfile_sym() {}\n",
+        )
+        .unwrap();
+
+        let mut nested_intel = ProjectIntelligence::new(nested_gitfile.path().to_path_buf());
+        nested_intel.refresh().unwrap();
+        assert!(
+            nested_intel.completeness().is_incomplete(),
+            "{:?}",
+            nested_intel.completeness()
+        );
+        assert_eq!(nested_intel.completeness().skipped_files, 1);
+        assert!(
+            nested_intel
+                .symbols()
+                .read()
+                .unwrap()
+                .get("nested_gitfile_sym")
+                .is_none(),
+            "nested gitfile worktree sources must not be indexed"
+        );
+
+        // 3. Depth-1 `.git` or `.GIT` regular file is counted as skipped/incomplete.
+        for git_file_name in [".git", ".GIT"] {
+            let with_git_file = TempDir::new().unwrap();
+            std::fs::create_dir_all(with_git_file.path().join("src")).unwrap();
+            std::fs::write(
+                with_git_file.path().join("src/lib.rs"),
+                "pub fn root_sym() {}\n",
+            )
+            .unwrap();
+            std::fs::write(
+                with_git_file.path().join(git_file_name),
+                "gitdir: /tmp/external_worktree\n",
+            )
+            .unwrap();
+
+            let mut git_file_intel = ProjectIntelligence::new(with_git_file.path().to_path_buf());
+            git_file_intel.refresh().unwrap();
+            assert!(
+                git_file_intel.completeness().is_incomplete(),
+                "{git_file_name}: {:?}",
+                git_file_intel.completeness()
+            );
+            assert_eq!(
+                git_file_intel.completeness().skipped_files,
+                1,
+                "{git_file_name}"
+            );
+        }
+
+        // 4. Hard-linked dot-file (`.env` with `nlink > 1`) marks `completeness.is_incomplete() == true`.
+        #[cfg(unix)]
+        {
+            let with_hard_dot = TempDir::new().unwrap();
+            std::fs::create_dir_all(with_hard_dot.path().join("src")).unwrap();
+            std::fs::write(
+                with_hard_dot.path().join("src/lib.rs"),
+                "pub fn visible_sym() {}\n",
+            )
+            .unwrap();
+            let outside = TempDir::new().unwrap();
+            let ext_env = outside.path().join("ext.env");
+            std::fs::write(&ext_env, "SECRET=1\n").unwrap();
+            std::fs::hard_link(&ext_env, with_hard_dot.path().join(".env")).unwrap();
+
+            let mut hard_dot_intel = ProjectIntelligence::new(with_hard_dot.path().to_path_buf());
+            hard_dot_intel.refresh().unwrap();
+            assert!(
+                hard_dot_intel.completeness().is_incomplete(),
+                "{:?}",
+                hard_dot_intel.completeness()
+            );
+            assert_eq!(hard_dot_intel.completeness().skipped_files, 1);
+
+            // 5. Depth-1 `.git` symlink is counted as skipped/incomplete.
+            let with_git_symlink = TempDir::new().unwrap();
+            let ext_git = TempDir::new().unwrap();
+            std::fs::write(ext_git.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::create_dir_all(with_git_symlink.path().join("src")).unwrap();
+            std::fs::write(
+                with_git_symlink.path().join("src/lib.rs"),
+                "pub fn git_symlink_root_sym() {}\n",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(ext_git.path(), with_git_symlink.path().join(".git"))
+                .unwrap();
+
+            let mut git_sym_intel = ProjectIntelligence::new(with_git_symlink.path().to_path_buf());
+            git_sym_intel.refresh().unwrap();
+            assert!(
+                git_sym_intel.completeness().is_incomplete(),
+                "{:?}",
+                git_sym_intel.completeness()
+            );
+            assert_eq!(git_sym_intel.completeness().skipped_files, 1);
+        }
     }
 }

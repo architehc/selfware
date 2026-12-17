@@ -4145,6 +4145,7 @@ fn hard_clamp_and_trim_never_char_slice_xml_or_native_tool_results_below_stub_fl
                     image_url: crate::api::types::ImageUrl {
                         url: "data:image/png;base64,AAAA".to_string(),
                         detail: None,
+                        measured_tokens: None,
                     },
                 },
             ]),

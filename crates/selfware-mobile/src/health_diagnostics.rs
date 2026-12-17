@@ -5329,12 +5329,15 @@ mod tests {
             platform: MobilePlatform::Ios,
             total_ram_mb,
             available_ram_mb,
+            ram_measured: available_ram_mb > 0,
             performance_cores: 4,
             efficiency_cores: 4,
             has_metal: true,
             has_vulkan: false,
             thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
             low_power_mode: false,
+            low_power_measured: true,
             privacy_mode: PrivacyMode::SovereignDeviceOnly,
         }
     }

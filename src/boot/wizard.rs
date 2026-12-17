@@ -157,12 +157,20 @@ fn format_wizard_capability_summary(
         format!("unmeasured free / {} MiB total", hw.ram_total_mb)
     };
     let gpu_desc = match hw.primary_gpu() {
-        Some(g) if g.unified_memory => format!(
-            "{} ({} MiB unified, {} MiB usable)",
-            g.name,
-            g.vram_total_mb,
-            hw.effective_accelerator_memory_mb()
-        ),
+        Some(g) if g.unified_memory => {
+            let usable = hw.effective_accelerator_memory_mb();
+            if g.vram_free_measured && usable > 0 {
+                format!(
+                    "{} ({} MiB unified, {} MiB usable)",
+                    g.name, g.vram_total_mb, usable
+                )
+            } else {
+                format!(
+                    "{} ({} MiB unified, working set unmeasured)",
+                    g.name, g.vram_total_mb
+                )
+            }
+        }
         Some(g) if g.vram_free_measured => format!(
             "{} ({} / {} MiB free VRAM)",
             g.name, g.vram_free_mb, g.vram_total_mb
@@ -530,6 +538,7 @@ pub fn write_validated_config_atomically_with_trust(
     preserve_existing_safety: bool,
     trust_confirmed: bool,
 ) -> Result<PathBuf> {
+    crate::boot::model::validate_safe_host_target_path(config_path)?;
     if let Ok(meta) = std::fs::symlink_metadata(config_path) {
         if meta.file_type().is_symlink() {
             bail!(

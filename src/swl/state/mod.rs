@@ -10,7 +10,7 @@ use crate::errors::Result;
 use crate::swl::types::schema::StateSchema;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 pub use backend::{StateBackend, StateBackendType};
 
@@ -108,18 +108,21 @@ impl StateManager {
         self
     }
 
+    /// Return the configured state schema, if any.
+    pub fn schema(&self) -> Option<&StateSchema> {
+        self.schema.as_ref()
+    }
+
     /// Load state from the backend
     pub async fn load(&mut self) -> Result<()> {
         debug!("Loading state for workflow: {}", self.workflow_name);
 
-        let state = self.backend.load(&self.workflow_name).await?;
+        let mut state = self.backend.load(&self.workflow_name).await?;
 
-        // Validate against schema if present
+        // Validate against schema if present (fail closed before mutating cache)
         if let Some(ref schema) = self.schema {
-            if let Err(e) = validation::validate_state_against_schema(&state, schema) {
-                warn!("State validation failed on load: {}", e);
-                // Continue with defaults applied
-            }
+            validation::validate_state_against_schema(&state, schema)?;
+            validation::apply_defaults(&mut state, schema);
         }
 
         self.cache = state;
@@ -286,3 +289,46 @@ impl StateManager {
 #[cfg(test)]
 #[path = "../../../tests/unit/swl/state/mod_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod schema_load_regression_tests {
+    use super::*;
+    use crate::swl::types::schema::{FieldType, StateField};
+
+    #[tokio::test]
+    async fn load_fails_closed_on_schema_invalid_persisted_state_without_mutating_cache() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut raw_writer =
+            StateManager::new_file_based("strict_wf", temp_dir.path().to_path_buf()).unwrap();
+        raw_writer
+            .set("count".to_string(), serde_json::json!("wrong_type"))
+            .unwrap();
+        raw_writer.save().await.unwrap();
+
+        let schema = StateSchema {
+            fields: vec![StateField {
+                name: "count".to_string(),
+                field_type: FieldType::Integer,
+                default: Some(serde_yaml::Value::Number(7.into())),
+                description: None,
+            }],
+        };
+        let mut reader = StateManager::new_file_based("strict_wf", temp_dir.path().to_path_buf())
+            .unwrap()
+            .with_schema(schema);
+        reader
+            .set("count".to_string(), serde_json::json!(42))
+            .unwrap();
+
+        let err = reader
+            .load()
+            .await
+            .expect_err("schema-invalid persisted state must fail closed on load");
+        assert!(err.to_string().contains("count"), "unexpected error: {err}");
+        assert_eq!(
+            reader.get("count"),
+            Some(&serde_json::json!(42)),
+            "failed load must not overwrite existing in-memory cache"
+        );
+    }
+}

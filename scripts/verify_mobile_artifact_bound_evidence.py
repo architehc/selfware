@@ -8,11 +8,11 @@ and executed simulator/emulator/device receipts (`formal/MobileSubstrateP0P1Safe
   1. C99 & JNI ABI Surface Parity:
      - Byte-for-byte identity between `crates/selfware-mobile/include/selfware_mobile.h`
        and `mobile/ios/SelfwareSubstrate/Sources/CSelfwareMobile/include/c_selfware_mobile.h`.
-     - Exact symbol-set and count parity (`137` `sw_mobile_*` C99 exports) against Rust
+     - Exact symbol-set and count parity (`146` `sw_mobile_*` C99 exports) against Rust
        `#[no_mangle] pub [unsafe] extern "C" fn sw_mobile_*` definitions in
        `crates/selfware-mobile/src/`.
      - Exact `JNIEXPORT ... JNICALL Java_design_selfware_substrate_bridge_SelfwareCoreJni_*`
-       export count (`99` unique symbols) in
+       export count (`110` unique symbols) in
        `mobile/android/SelfwareSubstrate/app/src/main/cpp/selfware_jni.c`.
      - Exact correspondence with the C99 and JNI export counts documented in `mobile/README.md`
        (rejecting stale legacy counts).
@@ -22,10 +22,10 @@ and executed simulator/emulator/device receipts (`formal/MobileSubstrateP0P1Safe
      - Inspects `mobile/ios/SelfwareSubstrate/Package.swift` (`.iOS(.vN)`), reporting the
        exact `Package.swift` major version honestly and enforcing `N >= 17` whenever
        `require_package_swift_ios17=True` (`--require-package-swift-ios17`).
-  3. Release Version Alignment (`0.9.17`):
-     - Verifies `version = "0.9.17"` in root `Cargo.toml`, `MARKETING_VERSION: "0.9.17"` in
-       `mobile/ios/SelfwareSubstrateApp/project.yml`, `versionName = "0.9.17"` in
-       `mobile/android/SelfwareSubstrate/app/build.gradle.kts`, and `v0.9.17` in `mobile/README.md`.
+  3. Release Version Alignment (`0.9.20`):
+     - Verifies `version = "0.9.20"` in root `Cargo.toml`, `MARKETING_VERSION: "0.9.20"` in
+       `mobile/ios/SelfwareSubstrateApp/project.yml`, `versionName = "0.9.20"` in
+       `mobile/android/SelfwareSubstrate/app/build.gradle.kts`, and `v0.9.20` in `mobile/README.md`.
   4. `MS8` Artifact-Bound Receipt Verification (`verify_receipt_bound_to_artifacts`):
      - Fails closed if any required `.apk`, `androidTest.apk`, `.ipa`, or `.xcframework`
        digest is missing, zero/placeholder, symlinked, empty on disk, or drifted from
@@ -48,9 +48,9 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Uni
 
 SCHEMA_VERSION = "selfware.mobile_artifact_bound_evidence.v1"
 
-EXPECTED_C99_SYMBOL_COUNT = 137
-EXPECTED_JNI_SYMBOL_COUNT = 99
-EXPECTED_RELEASE_VERSION = "0.9.17"
+EXPECTED_C99_SYMBOL_COUNT = 146
+EXPECTED_JNI_SYMBOL_COUNT = 110
+EXPECTED_RELEASE_VERSION = "0.9.20"
 MIN_IOS_MAJOR_VERSION = 17
 
 CANONICAL_FOUR_ARTIFACTS: Tuple[str, ...] = (
@@ -107,7 +107,7 @@ _PLACEHOLDER_PREFIXES: Tuple[str, ...] = (
 
 _C99_FUNC_DECL_RE = re.compile(r"\b(sw_mobile_[a-z0-9_]+)\s*\(")
 _RUST_NO_MANGLE_FFI_RE = re.compile(
-    r"#\[no_mangle\](?:\s*#\[[^\]]*\])*\s*pub\s+(?:unsafe\s+)?extern\s+\"C\"\s+fn\s+(sw_mobile_[a-z0-9_]+)\b"
+    r"#\[(?:unsafe\s*\(\s*no_mangle\s*\)|no_mangle)\](?:\s*#\[[^\]]*\])*\s*pub\s+(?:unsafe\s+)?extern\s+\"C\"\s+fn\s+(sw_mobile_[a-z0-9_]+)\b"
 )
 _RUST_ANY_EXTERN_C_RE = re.compile(
     r"pub\s+(?:unsafe\s+)?extern\s+\"C\"\s+fn\s+(sw_mobile_[a-z0-9_]+)\b"
@@ -493,7 +493,7 @@ def verify_version_alignment(
     *,
     expected_version: str = EXPECTED_RELEASE_VERSION,
 ) -> Dict[str, Any]:
-    """Verify `0.9.17` release version alignment across `Cargo.toml`, `project.yml`, `build.gradle.kts`, and `mobile/README.md`."""
+    """Verify `0.9.20` release version alignment across `Cargo.toml`, `project.yml`, `build.gradle.kts`, and `mobile/README.md`."""
     cargo_path = repo_root / "Cargo.toml"
     project_yml_path = repo_root / "mobile" / "ios" / "SelfwareSubstrateApp" / "project.yml"
     gradle_path = repo_root / "mobile" / "android" / "SelfwareSubstrate" / "app" / "build.gradle.kts"
@@ -961,7 +961,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--check-repo-contracts",
         action="store_true",
-        help="Verify C99/Rust/JNI/README export parity, iOS 17.0+ targets, and v0.9.17 version alignment.",
+        help="Verify C99/Rust/JNI/README export parity, iOS 17.0+ targets, and v0.9.20 version alignment.",
     )
     ap.add_argument(
         "--require-package-swift-ios17",

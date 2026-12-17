@@ -15,6 +15,8 @@
 #                                     (src/agent/loop_control.rs)
 #        VerificationGateBounds.lean -> verification_gate_table.json
 #                                     (Agent::check_completion_gate)
+#        WorkflowBounds.lean       -> workflow_table.json
+#                                     (src/orchestration/workflows/test_budget.rs)
 #        SemanticCompressionBounds.lean     -> semantic_compression_table.json
 #        UiLayoutAndContrastBounds.lean     -> ui_layout_contrast_table.json
 #        DeviceCapabilityHonestyBounds.lean -> device_capability_honesty_table.json
@@ -90,7 +92,7 @@ fi
 echo "check_formal: $(lean --version)"
 
 # Models without an exported table: every theorem must re-prove.
-for model in WorkflowBounds.lean SafetyBounds.lean EvolutionBounds.lean; do
+for model in SafetyBounds.lean EvolutionBounds.lean; do
     echo "check_formal: lean formal/${model}"
     lean "${FORMAL}/${model}"
 done
@@ -137,6 +139,7 @@ check_model VerificationGateBounds.lean "${FORMAL}/verification_gate_table.json"
 check_model HarnessAndTwinBounds.lean "${FORMAL}/harness_twin_table.json"
 check_model SupervisionBounds.lean "${FORMAL}/supervision_table.json"
 check_model PhiArenaAndTrustBounds.lean "${FORMAL}/phi_arena_trust_table.json"
+check_model WorkflowBounds.lean "${FORMAL}/workflow_table.json"
 
 # The review pipeline (formal/ReviewBounds.lean): one `#eval` prints the shard
 # state machine, the coverage-gate decision table and the shard circuit

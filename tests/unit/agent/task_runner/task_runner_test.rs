@@ -3058,6 +3058,7 @@ async fn deferred_manifest_note_is_injected_at_task_start() {
 
 #[tokio::test]
 async fn switch_model_hot_switches_session_model() {
+    let _tok = crate::token_count::IsolatedTokenizerGuard::isolate_for_test(Some("mock-model"));
     let server = MockLlmServer::builder().with_response("done").build().await;
     let mut agent = Agent::new(mock_agent_config(format!("{}/v1", server.url()), false))
         .await
@@ -3477,6 +3478,96 @@ fn swarm_verdict_flags_phases_that_never_ran() {
         "{verdict}"
     );
     assert!(!verdict.contains("Architect"), "{verdict}");
+}
+
+#[tokio::test]
+async fn swarm_caveated_ok_phase_records_partial_blocks_dependents_and_fails_verdict() {
+    use crate::agent::failure_mode::{FailureKind, FailureMode, VERIFICATION_NOT_PERFORMED_NOTE};
+    use crate::orchestration::swarm::TaskStatus;
+
+    let (phases, mut swarm, task_ids) = queue_standard_swarm_phases();
+    let mut agent = Agent::new(mock_agent_config(
+        "http://127.0.0.1:9/v1".to_string(),
+        false,
+    ))
+    .await
+    .unwrap();
+
+    let outcomes = run_swarm_phases(&mut agent, &mut swarm, &phases, |ag, prompt| {
+        Box::pin(async move {
+            let role = prompt_role(&prompt);
+            if role == "Coder" {
+                ag.set_last_run_failure_mode_for_test(Some(FailureMode {
+                    kind: FailureKind::Success,
+                    evidence: format!("1 edit; {VERIFICATION_NOT_PERFORMED_NOTE}"),
+                    advice: "run tests".to_string(),
+                    restored_files: Vec::new(),
+                }));
+            } else {
+                ag.set_last_run_failure_mode_for_test(Some(FailureMode {
+                    kind: FailureKind::NoChange,
+                    evidence: String::new(),
+                    advice: String::new(),
+                    restored_files: Vec::new(),
+                }));
+            }
+            Ok(())
+        })
+    })
+    .await;
+
+    assert_eq!(outcomes[0], (AgentRole::Architect, PhaseOutcome::Success));
+    match &outcomes[1] {
+        (AgentRole::Coder, PhaseOutcome::Partial(caveat)) => {
+            assert!(
+                caveat.contains(VERIFICATION_NOT_PERFORMED_NOTE),
+                "expected verification caveat in Coder outcome, got: {caveat}"
+            );
+        }
+        other => panic!("expected Coder phase to be Partial with caveat, got: {other:?}"),
+    }
+    assert_eq!(
+        outcomes[2],
+        (
+            AgentRole::Tester,
+            PhaseOutcome::Blocked {
+                dependency: AgentRole::Coder
+            }
+        )
+    );
+    assert_eq!(
+        outcomes[3],
+        (
+            AgentRole::Reviewer,
+            PhaseOutcome::Blocked {
+                dependency: AgentRole::Coder
+            }
+        )
+    );
+
+    let coder_id = &task_ids
+        .iter()
+        .find(|(r, _)| *r == AgentRole::Coder)
+        .unwrap()
+        .1;
+    let coder_task = swarm.get_task(coder_id).unwrap();
+    assert_eq!(coder_task.status, TaskStatus::Failed);
+    assert!(
+        !coder_task
+            .results
+            .values()
+            .any(|r| r == "Phase completed successfully"),
+        "caveated phase must never record 'Phase completed successfully': {:?}",
+        coder_task.results
+    );
+
+    let verdict = swarm_verdict(&phases, &outcomes)
+        .expect_err("a caveated phase must never produce a clean Ok swarm_verdict");
+    assert!(
+        verdict.contains("phase 'Coder' COMPLETED WITH CAVEAT:")
+            && verdict.contains(VERIFICATION_NOT_PERFORMED_NOTE),
+        "swarm_verdict must name the caveated phase and caveat: {verdict}"
+    );
 }
 
 // =========================================================================
@@ -4638,7 +4729,7 @@ async fn completed_run_writes_one_snapshot_with_terminal_counters_and_not_run_ch
     let ws = tempfile::tempdir().unwrap();
     let root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.path());
     let server = MockLlmServer::builder()
-        .with_usage(40_000, 300, 40_300)
+        .with_usage(75_000, 300, 75_300)
         .with_response("Analyzed.")
         .with_response("Complete.")
         .build()
@@ -4762,6 +4853,75 @@ fn unverified_edit_is_not_recorded_green() {
         natural_completion_record(&noop),
         (Outcome::Partial, "no file changes [NO_CHANGES]".to_string())
     );
+}
+
+#[tokio::test]
+async fn caveated_natural_completion_withholds_completed_bit_and_fallback_usage_discloses_estimate()
+{
+    use crate::agent::failure_mode::VERIFICATION_NOT_PERFORMED_NOTE;
+
+    let server = MockLlmServer::builder().with_response("ok").build().await;
+    let cfg = mock_agent_config(format!("{}/v1", server.url()), false);
+    let mut agent = Agent::new(cfg).await.unwrap();
+    agent.self_improvement = crate::cognitive::self_improvement::SelfImprovementEngine::new();
+
+    // 1. Caveated Success (verification NOT PERFORMED) records Partial + Status:
+    //    error_learner stays empty, and completed_tasks stays 0 (not clean ✅).
+    let caveated = FailureMode {
+        kind: FailureKind::Success,
+        evidence: format!("edited src/lib.rs; {VERIFICATION_NOT_PERFORMED_NOTE}"),
+        advice: String::new(),
+        restored_files: Vec::new(),
+    };
+    assert!(!caveated.is_clean_success());
+    agent.start_learning_session("caveat-sess", "edit file without running tests");
+    agent.last_run_failure_mode = Some(caveated.clone());
+    let (outcome, detail) = natural_completion_record(&caveated);
+    agent.record_typed_task_outcome(
+        "edit file without running tests",
+        outcome,
+        crate::agent::learning::OutcomeDetail::Status(&detail),
+    );
+    let usage_stats = agent
+        .self_improvement
+        .get_stats()
+        .usage_stats
+        .expect("usage stats");
+    assert_eq!(usage_stats.total_tasks, 1);
+    assert_eq!(
+        usage_stats.completed_tasks, 0,
+        "caveated Partial + Status must not increment completed_tasks"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let snap_path = tmp.path().join("engine.json");
+    agent.self_improvement.save(&snap_path).unwrap();
+    let engine_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&snap_path).unwrap()).unwrap();
+    let error_records = engine_json["error_learner"]["records"].as_array().unwrap();
+    assert!(
+        error_records.is_empty(),
+        "caveated Status detail must stay out of error_learner: {error_records:?}"
+    );
+
+    // 2. Omitted provider usage reconciled via tokenizer fallback must withhold
+    //    `all model calls, measured` on `/cost`.
+    let omitted_meta = crate::api::types::ChatMetadata::default();
+    agent.reconcile_step_token_usage(
+        Some(&omitted_meta),
+        400,
+        "generated reply without provider usage",
+        None,
+    );
+    let cost_rendered = agent.session_usage().render_cost_lines(410).join("\n");
+    assert!(
+        cost_rendered.contains("includes tokenizer fallback estimates — not provider-measured"),
+        "expected fallback estimate disclosure in /cost, got: {cost_rendered}"
+    );
+    assert!(
+        !cost_rendered.contains("all model calls, measured"),
+        "must not label tokenizer fallback total as measured: {cost_rendered}"
+    );
+    server.stop().await;
 }
 
 /// A failed run (terminal 401 at planning) used to write NO snapshot and
@@ -5331,4 +5491,224 @@ async fn cancelled_completion_gate_and_finalize_failure_mode_fail_closed() {
         "cancelled finalization must not return a non-failure verdict: {:?}",
         mode.kind
     );
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "mock TCP server unreliable on Windows CI"
+)]
+async fn clean_run_emits_completed_while_caveated_run_emits_completed_with_caveat() {
+    let _state = crate::test_support::ExecGuard::hold();
+
+    // 1. Clean plain chat/answer run earns `is_clean_success()` -> emits `AgentEvent::Completed`.
+    let clean_server = MockLlmServer::builder()
+        .with_response("2 + 2 equals 4.")
+        .build()
+        .await;
+    let clean_recorder = std::sync::Arc::new(RecordingEventEmitter::default());
+    let mut clean_agent = Agent::new(mock_agent_config(
+        format!("{}/v1", clean_server.url()),
+        false,
+    ))
+    .await
+    .unwrap()
+    .with_event_emitter(clean_recorder.clone());
+    clean_agent.run_task("What is 2 + 2?").await.unwrap();
+    let clean_events = clean_recorder.events();
+    assert!(
+        clean_events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Completed { .. })),
+        "clean non-caveated run must emit AgentEvent::Completed: {clean_events:?}"
+    );
+    assert!(
+        !clean_events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::CompletedWithCaveat { .. })),
+        "clean run must not emit CompletedWithCaveat: {clean_events:?}"
+    );
+    clean_server.stop().await;
+
+    // 2. Exit-0 caveated run (unverified citation -> `is_nonfailure() && !is_clean_success()`)
+    //    must withhold `AgentEvent::Completed` and emit `AgentEvent::CompletedWithCaveat`.
+    let caveat_server = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text(
+            "In nonexistent_missing_file.rs:99, `missing_fn()` panics on empty input.".to_string(),
+        ))
+        .build()
+        .await;
+    let caveat_recorder = std::sync::Arc::new(RecordingEventEmitter::default());
+    let mut caveat_agent = Agent::new(mock_agent_config(
+        format!("{}/v1", caveat_server.url()),
+        false,
+    ))
+    .await
+    .unwrap()
+    .with_event_emitter(caveat_recorder.clone());
+    caveat_agent
+        .run_task("Explain why missing_fn panics.")
+        .await
+        .unwrap();
+    let fm = caveat_agent
+        .last_run_failure_mode()
+        .expect("failure mode must be classified");
+    assert!(
+        !fm.is_clean_success(),
+        "unverified citation must not be a clean success: {fm:?}"
+    );
+    let caveat_events = caveat_recorder.events();
+    assert!(
+        !caveat_events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Completed { .. })),
+        "caveated run must withhold AgentEvent::Completed: {caveat_events:?}"
+    );
+    assert!(
+        caveat_events.iter().any(|e| matches!(
+            e,
+            AgentEvent::CompletedWithCaveat { message, caveat }
+                if !message.is_empty() && !caveat.is_empty()
+        )),
+        "caveated run must emit AgentEvent::CompletedWithCaveat naming the caveat: {caveat_events:?}"
+    );
+    assert_eq!(
+        caveat_agent.current_checkpoint.as_ref().map(|c| &c.status),
+        Some(&crate::checkpoint::TaskStatus::CompletedWithCaveat),
+        "caveated Ok(()) run must persist TaskStatus::CompletedWithCaveat, never Completed"
+    );
+    caveat_server.stop().await;
+}
+
+#[tokio::test]
+async fn settle_natural_completion_gates_checkpoint_status_and_progress_finish_all() {
+    use crate::agent::failure_mode::{FailureKind, FailureMode};
+    use crate::checkpoint::{CheckpointManager, TaskCheckpoint, TaskStatus};
+    use crate::output::PhaseStatus;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockLlmServer::builder().with_response("ok").build().await;
+    let endpoint = format!("{}/v1", server.url());
+
+    // 1. Clean success: calls `progress.finish_all()` and stores `TaskStatus::Completed`.
+    {
+        let mut agent = Agent::new(mock_agent_config(endpoint.clone(), false))
+            .await
+            .unwrap();
+        let manager = CheckpointManager::new(dir.path().join("clean_cp")).unwrap();
+        agent.checkpoint_manager = Some(manager);
+        agent.current_checkpoint = Some(TaskCheckpoint::new(
+            "t-clean".to_string(),
+            "Summarize module".to_string(),
+        ));
+        let mut progress = crate::output::TaskProgress::new(&["Planning", "Executing"]);
+        progress.start_phase();
+        let clean_fm = FailureMode {
+            kind: FailureKind::Success,
+            evidence: "1 file modified; verification passed".to_string(),
+            advice: "done".to_string(),
+            restored_files: Vec::new(),
+        };
+        assert!(clean_fm.is_clean_success());
+        agent.settle_natural_completion(
+            &clean_fm,
+            Some(&mut progress),
+            super::NaturalProgressAction::FinishAll,
+        );
+        assert!(
+            progress
+                .phases
+                .iter()
+                .all(|p| p.status == PhaseStatus::Completed),
+            "clean success must finish_all phases"
+        );
+        let loaded = CheckpointManager::new(dir.path().join("clean_cp"))
+            .unwrap()
+            .load("t-clean")
+            .unwrap();
+        assert_eq!(loaded.status, TaskStatus::Completed);
+    }
+
+    // 2. Caveated non-failure: does NOT call `progress.finish_all()` and stores `TaskStatus::CompletedWithCaveat`.
+    {
+        let mut agent = Agent::new(mock_agent_config(endpoint.clone(), false))
+            .await
+            .unwrap();
+        let manager = CheckpointManager::new(dir.path().join("caveat_cp")).unwrap();
+        agent.checkpoint_manager = Some(manager);
+        agent.current_checkpoint = Some(TaskCheckpoint::new(
+            "t-caveat".to_string(),
+            "Edit file".to_string(),
+        ));
+        let mut progress = crate::output::TaskProgress::new(&["Planning", "Executing"]);
+        progress.start_phase();
+        let caveat_fm = FailureMode {
+            kind: FailureKind::Success,
+            evidence: format!(
+                "1 file modified; {}",
+                crate::agent::failure_mode::VERIFICATION_NOT_PERFORMED_NOTE
+            ),
+            advice: "run tests".to_string(),
+            restored_files: Vec::new(),
+        };
+        assert!(caveat_fm.kind.is_nonfailure() && !caveat_fm.is_clean_success());
+        agent.settle_natural_completion(
+            &caveat_fm,
+            Some(&mut progress),
+            super::NaturalProgressAction::FinishAll,
+        );
+        assert!(
+            !progress
+                .phases
+                .iter()
+                .all(|p| p.status == PhaseStatus::Completed),
+            "caveated run must NOT paint all open phases PhaseStatus::Completed"
+        );
+        let loaded = CheckpointManager::new(dir.path().join("caveat_cp"))
+            .unwrap()
+            .load("t-caveat")
+            .unwrap();
+        assert_eq!(loaded.status, TaskStatus::CompletedWithCaveat);
+    }
+
+    // 3. Hard failure verdict (`FakeComplete`): fails phase and stores `TaskStatus::Failed`.
+    {
+        let mut agent = Agent::new(mock_agent_config(endpoint, false))
+            .await
+            .unwrap();
+        let manager = CheckpointManager::new(dir.path().join("failed_cp")).unwrap();
+        agent.checkpoint_manager = Some(manager);
+        agent.current_checkpoint = Some(TaskCheckpoint::new(
+            "t-fake".to_string(),
+            "Implement parser".to_string(),
+        ));
+        let mut progress = crate::output::TaskProgress::new(&["Planning", "Executing"]);
+        progress.start_phase();
+        let fake_fm = FailureMode {
+            kind: FailureKind::FakeComplete,
+            evidence: "0 mutating tool calls on a mutation task".to_string(),
+            advice: "make the required edit".to_string(),
+            restored_files: Vec::new(),
+        };
+        assert!(!fake_fm.kind.is_nonfailure());
+        agent.settle_natural_completion(
+            &fake_fm,
+            Some(&mut progress),
+            super::NaturalProgressAction::FinishAll,
+        );
+        assert!(
+            progress
+                .phases
+                .iter()
+                .any(|p| p.status == PhaseStatus::Failed),
+            "hard failure verdict must mark active phase Failed"
+        );
+        let loaded = CheckpointManager::new(dir.path().join("failed_cp"))
+            .unwrap()
+            .load("t-fake")
+            .unwrap();
+        assert_eq!(loaded.status, TaskStatus::Failed);
+    }
+
+    server.stop().await;
 }

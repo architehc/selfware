@@ -562,7 +562,8 @@ fn apply_agent_event(
 ) {
     // Connect agent responses to the chat pane
     match event {
-        TuiEvent::AgentCompleted { message } => {
+        TuiEvent::AgentCompleted { message }
+        | TuiEvent::AgentCompletedWithCaveat { message, .. } => {
             // Finalize the final turn's live stream (what the user
             // watched) into a committed message. Only fall back to
             // the terminal event's `message` when nothing streamed
@@ -1671,22 +1672,10 @@ pub(crate) fn run_and_record_guardrail_suite(
     (passed, total)
 }
 
-/// Probe whether `docker` or `podman` is available on the host for container
-/// sandbox isolation.
+/// Probe whether a responsive `docker` or `podman` runtime is available on the
+/// host for container sandbox isolation.
 pub(crate) fn detect_container_runtime() -> Option<&'static str> {
-    for bin in ["docker", "podman"] {
-        let mut cmd = std::process::Command::new(bin);
-        crate::safety::process_env::sanitize_std_command_env_preserve(
-            &mut cmd,
-            crate::safety::process_env::CONTAINER_RUNTIME_ENV,
-        );
-        if let Ok(out) = cmd.arg("--version").output() {
-            if out.status.success() {
-                return Some(bin);
-            }
-        }
-    }
-    None
+    crate::tools::shell_exec::detect_container_runtime()
 }
 
 /// Shared session supervision handle passed from `run_live_agent_tui` so
@@ -1974,6 +1963,7 @@ pub fn run_tui_dashboard_with_events_and_supervisor(
                     let is_terminal_event = matches!(
                         event,
                         TuiEvent::AgentCompleted { .. }
+                            | TuiEvent::AgentCompletedWithCaveat { .. }
                             | TuiEvent::AgentError { .. }
                             | TuiEvent::RunOutcome { .. }
                     );

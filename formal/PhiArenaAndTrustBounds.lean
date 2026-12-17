@@ -388,9 +388,10 @@ structure DreamStatus where
 def evaluateDreamStatus
     (consolidateFailed : Bool)
     (errorCount rawStored rawArchived : Nat) : DreamStatus :=
-  let stored := if consolidateFailed then 0 else rawStored
-  let archived := if consolidateFailed then 0 else rawArchived
-  { success := !consolidateFailed && errorCount == 0
+  let withheld := consolidateFailed || decide (errorCount > 0)
+  let stored := if withheld then 0 else rawStored
+  let archived := if withheld then 0 else rawArchived
+  { success := !withheld
   , memoriesCreated := stored
   , sessionsArchived := archived
   , errorCount := errorCount
@@ -416,11 +417,18 @@ theorem nonzero_errors_never_green
     (hErr : errorCount > 0) :
     (evaluateDreamStatus consolidateFailed errorCount rawStored rawArchived).success = false := by
   unfold evaluateDreamStatus
-  have hne : (errorCount == 0) = false := by
-    cases errorCount with
-    | zero => omega
-    | succ n => rfl
-  simp [hne]
+  have hPos : decide (errorCount > 0) = true := decide_eq_true hErr
+  simp [hPos]
+
+theorem nonzero_errors_zeros_counters
+    (consolidateFailed : Bool)
+    (errorCount rawStored rawArchived : Nat)
+    (hErr : errorCount > 0) :
+    let st := evaluateDreamStatus consolidateFailed errorCount rawStored rawArchived
+    st.success = false ∧ st.memoriesCreated = 0 ∧ st.sessionsArchived = 0 := by
+  dsimp [evaluateDreamStatus]
+  have hPos : decide (errorCount > 0) = true := decide_eq_true hErr
+  simp [hPos]
 
 /-! ## Part VI — KV-Prefix Role Demotion (`src/agent/context_management.rs`) -/
 
@@ -2093,7 +2101,8 @@ inductive HealingErrorClass where
   deriving DecidableEq, Repr
 
 /-- Whether the default strategy for an error class uses a `Retry` action
-    (which preserves `retry_attempt_count` across primary success so retries can exhaust). -/
+    (which preserves `retry_attempt_count` across primary backoff and defers resolution
+    until the caller re-runs the operation and calls `confirm_recovery_outcome`). -/
 def defaultStrategyHasRetry : HealingErrorClass → Bool
   | .network => true
   | .timeout => true
@@ -2121,8 +2130,10 @@ def stepSelfHealingError
   else
     let attempts := prevAttempts + 1
     if primarySucceeded then
-      let nextAttempts := if defaultStrategyHasRetry errClass then attempts else 0
-      some (true, false, nextAttempts)
+      let hasRetry := defaultStrategyHasRetry errClass
+      let resolved := !hasRetry
+      let nextAttempts := if hasRetry then attempts else 0
+      some (resolved, false, nextAttempts)
     else if escalationSucceeded then
       let nextAttempts := if escalationStrategyIsDeferred errClass then prevAttempts else 0
       some (true, true, nextAttempts)
@@ -2176,7 +2187,7 @@ theorem disabled_engine_returns_none
 
 theorem retry_primary_success_accumulates_attempts
     (prev : Nat) :
-    stepSelfHealingError true .network prev true false = some (true, false, prev + 1) := by
+    stepSelfHealingError true .network prev true false = some (false, false, prev + 1) := by
   rfl
 
 theorem escalation_success_preserves_deferred_or_resets_retry_attempts
@@ -2786,15 +2797,14 @@ def sanitizeRecordId (s : String) : String :=
   s.map sanitizeRecordIdChar
 
 /-- `LongTermStore::load_all` file ceiling (`MAX_LOADED_FILES = 512`) and
-    `LongTermStore::index_existing` record ceiling (`MAX_INDEXED_RECORDS = 256`). -/
+    uncapped `LongTermStore::index_existing` (indexes every persisted record). -/
 def maxLoadedFiles : Nat := 512
-def maxIndexedRecords : Nat := 256
 
 def clampLoadedFiles (fileCount : Nat) : Nat :=
   Nat.min fileCount maxLoadedFiles
 
 def clampIndexedRecords (recordCount : Nat) : Nat :=
-  Nat.min recordCount maxIndexedRecords
+  recordCount
 
 /-- `LongTermStore::retrieve` result cap:
     returns `0` when `k == 0`; otherwise caps `primary_hits + causal_neighbors` at `k * 2`. -/
@@ -2836,9 +2846,9 @@ theorem sanitize_record_id_char_always_allowed (c : Char) :
 
 theorem clamp_store_bounds_guaranteed (files records k candidates : Nat) :
     clampLoadedFiles files ≤ maxLoadedFiles ∧
-    clampIndexedRecords records ≤ maxIndexedRecords ∧
+    clampIndexedRecords records = records ∧
     retrieveResultCap k candidates ≤ k * 2 := by
-  refine ⟨Nat.min_le_right files maxLoadedFiles, Nat.min_le_right records maxIndexedRecords, ?_⟩
+  refine ⟨Nat.min_le_right files maxLoadedFiles, rfl, ?_⟩
   unfold retrieveResultCap
   split
   · omega
@@ -4942,6 +4952,54 @@ theorem restated_cross_family_call_deduplicates (call : Nat × Nat) :
 def codeShapeMinTokens : Nat := 64
 def defaultImageTokenEstimate : Nat := 765
 
+def visionTileTokensModel (w h : Nat) : Option Nat :=
+  if w == 0 || h == 0 then
+    none
+  else
+    let m1 := Nat.max w h
+    let (w1, h1) :=
+      if m1 > 2048 then
+        (Nat.max ((w * 2048) / m1) 1, Nat.max ((h * 2048) / m1) 1)
+      else
+        (w, h)
+    let m2 := Nat.min w1 h1
+    let (w2, h2) :=
+      if m2 > 768 then
+        (Nat.max ((w1 * 768) / m2) 1, Nat.max ((h1 * 768) / m2) 1)
+      else
+        (w1, h1)
+    let tilesW := (w2 + 511) / 512
+    let tilesH := (h2 + 511) / 512
+    some (85 + 170 * (tilesW * tilesH))
+
+structure FitAdmissionInput where
+  tokens : Nat
+  usedHeuristicFallback : Bool
+  unmeasuredImages : Nat
+  deriving DecidableEq, Repr
+
+def fitAdmittedModel (m : FitAdmissionInput) (budget : Nat) : Bool :=
+  !m.usedHeuristicFallback && (m.unmeasuredImages == 0) && decide (m.tokens ≤ budget)
+
+def imageUnmeasuredCountModel (sniffedDimsValid : Bool) (measuredTokens : Option Nat) : Nat :=
+  match measuredTokens with
+  | some n => if sniffedDimsValid && decide (n > 0) then 0 else 1
+  | none => 1
+
+theorem formula_only_image_is_unmeasured (valid : Bool) :
+    imageUnmeasuredCountModel valid none = 1 := rfl
+
+theorem corrupt_image_with_measured_tokens_is_unmeasured (n : Nat) :
+    imageUnmeasuredCountModel false (some n) = 1 := by
+  unfold imageUnmeasuredCountModel
+  simp
+
+theorem projected_valid_png_is_measured (n : Nat) (hPos : n > 0) :
+    imageUnmeasuredCountModel true (some n) = 0 := by
+  unfold imageUnmeasuredCountModel
+  have hDec : decide (n > 0) = true := decide_eq_true hPos
+  simp [hDec]
+
 def estimateContentTokensModel (rawBpeTokens : Nat) (isCodeShaped : Bool) : Nat :=
   if isCodeShaped && decide (rawBpeTokens ≥ codeShapeMinTokens) then
     (rawBpeTokens * 110 + 99) / 100
@@ -4952,9 +5010,9 @@ def estimateTokensModel (rawBpeTokens : Nat) (isCodeShaped : Bool) : Nat :=
   Nat.max (estimateContentTokensModel rawBpeTokens isCodeShaped) 1
 
 def estimateMessageTokensModel
-    (textTokens imageCount reasoningTokens toolCallTokens : Nat) : Nat :=
+    (textTokens imageTokens reasoningTokens toolCallTokens : Nat) : Nat :=
   (textTokens + 4) +
-    imageCount * defaultImageTokenEstimate +
+    imageTokens +
     reasoningTokens +
     (if toolCallTokens > 0 then 10 + toolCallTokens else 0)
 
@@ -4980,11 +5038,29 @@ theorem code_shaped_ge_64_strictly_boosted (raw : Nat)
   simp [hDec]
   omega
 
-theorem message_tokens_monotone_in_images (t r tc n : Nat) :
-    estimateMessageTokensModel t (n + 1) r tc =
-      estimateMessageTokensModel t n r tc + defaultImageTokenEstimate := by
-  unfold estimateMessageTokensModel defaultImageTokenEstimate
+theorem message_tokens_monotone_in_images (t r tc img extra : Nat) :
+    estimateMessageTokensModel t (img + extra) r tc =
+      estimateMessageTokensModel t img r tc + extra := by
+  unfold estimateMessageTokensModel
   omega
+
+theorem unmeasured_image_rejected_by_fit
+    (toks imgs budget : Nat) (heur : Bool) (hPos : imgs > 0) :
+    fitAdmittedModel ⟨toks, heur, imgs⟩ budget = false := by
+  unfold fitAdmittedModel
+  have hNe : (imgs == 0) = false := beq_false_of_ne (by omega)
+  simp [hNe]
+
+theorem heuristic_fallback_rejected_by_fit (toks imgs budget : Nat) :
+    fitAdmittedModel ⟨toks, true, imgs⟩ budget = false := by
+  unfold fitAdmittedModel
+  simp
+
+theorem vision_tile_tokens_monotone_benchmarks :
+    visionTileTokensModel 512 512 = some 255 ∧
+      visionTileTokensModel 1024 1024 = some 765 ∧
+      visionTileTokensModel 2048 1024 = some 1105 := by
+  decide
 
 -- ============================================================================
 -- Section PA51: LSP Language Detection & Computer Window/Input/Screen Guards
@@ -9387,10 +9463,18 @@ def exportTablePart1 : List String :=
       let shortSame := estimateContentTokensModel 20 true == 20
       let longBoosted := decide (estimateContentTokensModel 100 true > 100)
       s!"[\"tool_token_lattice:measured_code_calibration_and_floor\",\"empty_floor_short_uncalibrated_and_code_ge_64_calibrated_110pct\",\"empty_content={emptyContent}:empty_floor={emptyFloor}:short_uncalibrated={shortSame}:long_code_calibrated_110pct={longBoosted}\"]"
-    , let imgDelta := estimateMessageTokensModel 10 2 0 0 - estimateMessageTokensModel 10 0 0 0
+    , let unmeasuredImgs := 2
+      let unmeasuredFit := fitAdmittedModel ⟨1540, false, unmeasuredImgs⟩ 32768
+      let png512 := (visionTileTokensModel 512 512).getD 0
+      let png1024 := (visionTileTokensModel 1024 1024).getD 0
+      let png2048x1024 := (visionTileTokensModel 2048 1024).getD 0
+      let formulaOnlyFit := fitAdmittedModel ⟨estimateMessageTokensModel 10 png1024 0 0, false, imageUnmeasuredCountModel true none⟩ 32768
+      let corruptMeasuredFit := fitAdmittedModel ⟨estimateMessageTokensModel 10 765 0 0, false, imageUnmeasuredCountModel false (some 765)⟩ 32768
+      let measuredFit := fitAdmittedModel ⟨estimateMessageTokensModel 10 765 0 0, false, imageUnmeasuredCountModel true (some 765)⟩ 32768
+      let tilesMono := decide (png512 < png1024 ∧ png1024 < png2048x1024)
       let tcGe10 := decide (estimateMessageTokensModel 10 0 0 5 ≥ estimateMessageTokensModel 10 0 0 0 + 10)
       let reasMono := decide (estimateMessageTokensModel 10 0 8 5 > estimateMessageTokensModel 10 0 0 5)
-      s!"[\"tool_token_lattice:message_multimodal_and_tool_call_accounting\",\"two_images_add_1530_and_tool_call_plus_reasoning_monotone\",\"image_unit={defaultImageTokenEstimate}:two_images_delta={imgDelta}:tool_call_overhead_ge_10={tcGe10}:monotone_with_reasoning={reasMono}\"]"
+      s!"[\"tool_token_lattice:message_multimodal_and_tool_call_accounting\",\"unmeasured_images_fail_closed_and_measured_png_tiles_monotone\",\"unmeasured_images={unmeasuredImgs}:fit_admitted={unmeasuredFit}:formula_fit_admitted={formulaOnlyFit}:corrupt_measured_fit_admitted={corruptMeasuredFit}:png_512={png512}:png_1024={png1024}:png_2048x1024={png2048x1024}:measured_fit_admitted={measuredFit}:tiles_monotone={tilesMono}:tool_call_overhead_ge_10={tcGe10}:monotone_with_reasoning={reasMono}\"]"
     , let lRs := (lspLanguageFromExt "rs").map LspLanguage.id |>.getD "none"
       let lPyi := (lspLanguageFromExt "pyi").map LspLanguage.id |>.getD "none"
       let lTsx := (lspLanguageFromExt "tsx").map LspLanguage.id |>.getD "none"

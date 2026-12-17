@@ -123,11 +123,25 @@ pub fn windows_missing_dll_hint(exit_code: Option<i32>) -> Option<&'static str> 
     }
 }
 
-/// Check 2: llama-server discoverable via LLAMA_SERVER, bundled bin/, or PATH.
+/// Check 2: verified pinned llama-server discoverable via bundled bin/, boot_dir, PATH, or LLAMA_SERVER.
 pub fn check_llama_server() -> BootCheck {
     match model::find_llama_server() {
         Some(path) => BootCheck::pass("llama-server", path.display().to_string()),
-        None => BootCheck::fail("llama-server", model::LLAMA_INSTALL_HINT),
+        None => {
+            if let Ok(raw) = std::env::var("LLAMA_SERVER") {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return BootCheck::fail(
+                        "llama-server",
+                        format!(
+                            "LLAMA_SERVER override `{trimmed}` is missing, symlinked, or lacks verified pinned runtime digest ({})",
+                            model::LLAMA_INSTALL_HINT
+                        ),
+                    );
+                }
+            }
+            BootCheck::fail("llama-server", model::LLAMA_INSTALL_HINT)
+        }
     }
 }
 
@@ -186,41 +200,56 @@ pub fn plan_round_trip(model_check: &BootCheck, server_check: &BootCheck) -> Rou
     }
 }
 
-/// Check 3: boot the server and ask a canned question; PASS on any non-empty
-/// reply. Skipped unless checks 1+2 passed.
-async fn check_round_trip(plan: RoundTripPlan) -> BootCheck {
-    let (server, model) = match plan {
-        RoundTripPlan::Skip(reason) => return BootCheck::skip("canned round-trip", reason),
-        RoundTripPlan::Run { server, model } => (server, model),
-    };
+pub(crate) fn evaluate_round_trip_reply(result: anyhow::Result<String>) -> BootCheck {
+    match result {
+        Ok(reply) if reply.trim() == "boot-ok" => BootCheck::pass(
+            "canned round-trip",
+            "assistant replied with exact token `boot-ok`",
+        ),
+        Ok(reply) if reply.trim().is_empty() => {
+            BootCheck::fail("canned round-trip", "assistant returned an empty reply")
+        }
+        Ok(reply) => {
+            let preview: String = reply.trim().chars().take(64).collect();
+            BootCheck::fail(
+                "canned round-trip",
+                format!(
+                    "expected exact reply `boot-ok`, got `{}`",
+                    crate::safety::redact::redact_secrets(&preview)
+                ),
+            )
+        }
+        Err(e) => BootCheck::fail("canned round-trip", format!("{:#}", e)),
+    }
+}
+
+pub(crate) async fn check_round_trip_against_url(base_url: &str) -> BootCheck {
     let result = async {
-        let base_url = if model::is_boot_server_healthy(model::SERVER_PORT).await {
-            format!("http://127.0.0.1:{}/v1", model::SERVER_PORT)
-        } else {
-            let guard = model::spawn_server(&server, &model, model::SERVER_PORT).await?;
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(std::time::Duration::from_secs(120))
-                .build()?;
-            let body = chat::build_messages("Reply with exactly: boot-ok", None);
-            return chat::ask_once(&client, &guard.base_url(), &body).await;
-        };
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(120))
             .build()?;
         let body = chat::build_messages("Reply with exactly: boot-ok", None);
-        chat::ask_once(&client, &base_url, &body).await
+        chat::ask_once(&client, base_url, &body).await
     }
     .await;
-    match result {
-        Ok(reply) if !reply.is_empty() => BootCheck::pass(
-            "canned round-trip",
-            format!("assistant replied ({} chars)", reply.len()),
-        ),
-        Ok(_) => BootCheck::fail("canned round-trip", "assistant returned an empty reply"),
+    evaluate_round_trip_reply(result)
+}
+
+/// Check 3: boot the server and ask a canned question; PASS only when the
+/// trimmed reply equals `boot-ok`. Skipped unless checks 1+2 passed.
+async fn check_round_trip(plan: RoundTripPlan) -> BootCheck {
+    let (server, model) = match plan {
+        RoundTripPlan::Skip(reason) => return BootCheck::skip("canned round-trip", reason),
+        RoundTripPlan::Run { server, model } => (server, model),
+    };
+    if model::is_boot_server_healthy(model::SERVER_PORT).await {
+        let base_url = format!("http://127.0.0.1:{}/v1", model::SERVER_PORT);
+        return check_round_trip_against_url(&base_url).await;
+    }
+    match model::spawn_server(&server, &model, model::SERVER_PORT).await {
+        Ok(guard) => check_round_trip_against_url(&guard.base_url()).await,
         Err(e) => BootCheck::fail("canned round-trip", format!("{:#}", e)),
     }
 }

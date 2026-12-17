@@ -195,10 +195,11 @@ impl FailureKind {
         matches!(self, FailureKind::Success)
     }
 
-    /// Whether this outcome is NOT a failure — a real edit (`Success`) or an
-    /// honest no-op (`NoChange`). These render a "✅" banner and must emit a
-    /// `TaskCompleted` progress event, not `TaskFailed`. Mirrors `cli_banner`'s
-    /// ✅-vs-❌ split so the banner and the event stream never disagree.
+    /// Whether this outcome is NOT a hard failure — a real edit (`Success`) or
+    /// a no-op (`NoChange`), including runs whose `FailureMode::banner_header`
+    /// withholds a clean "✅" because of a caveat. Consumers that gate green
+    /// completion (`TaskEnd.success`, `ProgressEvent::TaskCompleted`, and the
+    /// learning completed-bit) must check [`FailureMode::is_clean_success`].
     pub fn is_nonfailure(&self) -> bool {
         matches!(self, FailureKind::Success | FailureKind::NoChange)
     }

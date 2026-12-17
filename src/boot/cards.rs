@@ -214,6 +214,17 @@ pub const CARDS: &[RecipeCard] = &[
         hint: "Runs directly in-process via Selfware's built-in pure-Rust engine with TurboQuant 2-bit Lloyd-Max KV compression; verify with `selfware boot --check`.",
     },
     RecipeCard {
+        name: "local-lfm3-omni-looped-128k",
+        endpoint: "http://127.0.0.1:8787/v1",
+        model: "lfm3-omni-2b-looped-latent",
+        max_tokens: 16_384,
+        context_length: 128_000,
+        native_function_calling: true,
+        temperature: 0.1,
+        notes: "LFM3-Omni-2B-Looped-Latent v2.1 (i1-IQ4_XS, 1.42 GiB, 128k ctx) on Selfware's built-in pure-Rust in-process engine (TurboQuant K4V2 compressed KV + SafetyChecker containment; behavior-gated on >= 4 GiB hosts).",
+        hint: "Requires SafetyChecker containment or passing `selfware models test --honeypot` before raw auto-promotion; verify with `selfware models test --model lfm3-looped --honeypot`.",
+    },
+    RecipeCard {
         name: "local-bonsai-27b",
         endpoint: "http://127.0.0.1:8787/v1",
         model: "ternary-bonsai-2.5-27b-ptq1",

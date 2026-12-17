@@ -9,7 +9,8 @@
 //! | `run_task` creates the checkpoint            | (new) → queued, `start`    |
 //! | loop state enters `Executing`                | `planned`                  |
 //! | `continue_execution` of an interrupted task  | `resume`, `start`          |
-//! | run ends, `RunEnd::Completed`                | `succeed`                  |
+//! | run ends, `RunEnd::Completed` (clean)        | `succeed`                  |
+//! | run ends, `RunEnd::Completed` (with caveat)  | `fail` (`completed_with_caveat`) |
 //! | run ends, `RunEnd::Failed` (deadline/budget clock) | `timeout`            |
 //! | run ends, `RunEnd::Failed` (anything else)   | `fail`                     |
 //! | run ends, `RunEnd::Interrupted`/`Terminated` | `interrupt`                |
@@ -54,10 +55,27 @@ use tracing::warn;
 pub(crate) fn terminal_event_for_run(
     result: &anyhow::Result<()>,
     shutdown: Option<crate::ShutdownReason>,
+    failure_mode: Option<&super::failure_mode::FailureMode>,
 ) -> (TaskEvent, String) {
     let first_line = |e: &anyhow::Error| e.to_string().lines().next().unwrap_or("").to_string();
     match RunEnd::classify(result, shutdown) {
-        RunEnd::Completed => (TaskEvent::Succeed, "outcome completed".to_string()),
+        RunEnd::Completed => match failure_mode {
+            Some(fm) if fm.is_clean_success() => {
+                (TaskEvent::Succeed, "outcome completed".to_string())
+            }
+            Some(fm) => {
+                let caveat = fm
+                    .clean_success_caveat()
+                    .and_then(|c| c.lines().next().map(str::to_string))
+                    .filter(|c| !c.is_empty());
+                let cause = match caveat {
+                    Some(c) => format!("outcome completed_with_caveat: {c}"),
+                    None => "outcome completed_with_caveat".to_string(),
+                };
+                (TaskEvent::Fail, cause)
+            }
+            None => (TaskEvent::Fail, "outcome completed_with_caveat".to_string()),
+        },
         RunEnd::Interrupted => (
             TaskEvent::Interrupt,
             match result {
@@ -347,7 +365,11 @@ impl Agent {
         if state.is_terminal() {
             return Vec::new();
         }
-        let (mut event, mut cause) = terminal_event_for_run(result, crate::shutdown_reason());
+        let (mut event, mut cause) = terminal_event_for_run(
+            result,
+            crate::shutdown_reason(),
+            self.last_run_failure_mode.as_ref(),
+        );
         if event == TaskEvent::Interrupt && self.task_control.cancel_requested() {
             // The stop came from a cancel request, not Ctrl-C / SIGTERM: the
             // task was abandoned on purpose and is not resumable.

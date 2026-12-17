@@ -74,6 +74,11 @@ pub mod gpu_cuda;
 pub mod hardware_probe;
 pub mod native_server;
 
+/// Grammar mask module shim matching root `src/engine/functiongemma_grammar.rs`.
+pub mod functiongemma_grammar {
+    pub use super::native_server::FunctionGemmaCallGrammarMask;
+}
+
 #[cfg(test)]
 pub(crate) mod test_tempfile;
 
@@ -97,9 +102,9 @@ pub use gpu_vulkan::{
 };
 pub use hardware_probe::{
     assess_medgemma_e4b_capability, ios_available_memory_mb, medgemma_e4b_fits_budget,
-    mobile_recommended_context_and_kv, probe_hardware, probe_medgemma_e4b_capability,
-    HardwareProfile, MedGemmaE4bCapability, MedGemmaE4bResidencyTier, MobileThermalLevel,
-    MEDGEMMA_E4B_FULL_MIN_AVAILABLE_RAM_MB, MEDGEMMA_E4B_FULL_MIN_TOTAL_RAM_MB,
+    mobile_recommended_context_and_kv, probe_hardware, probe_medgemma_e4b_capability, GpuDevice,
+    GpuVendor, HardwareProfile, MedGemmaE4bCapability, MedGemmaE4bResidencyTier,
+    MobileThermalLevel, MEDGEMMA_E4B_FULL_MIN_AVAILABLE_RAM_MB, MEDGEMMA_E4B_FULL_MIN_TOTAL_RAM_MB,
     MEDGEMMA_E4B_MIN_AVAILABLE_RAM_MB, MEDGEMMA_E4B_MIN_TOTAL_RAM_MB,
     MEDGEMMA_E4B_REJECT_TOTAL_RAM_CEILING_MB, MEDGEMMA_E4B_SAFETY_RESERVE_BYTES,
 };
@@ -117,7 +122,8 @@ pub use native_inkling2::{Inkling2Config, NativeInkling2Engine};
 pub use native_lfm3::{Lfm3Config, NativeLfm3Engine};
 pub use native_server::{
     format_chat_prompt_for_arch, format_gemma4_chat_prompt, format_gemma4_chat_prompt_with_tools,
-    NativeCausalModel, NativeChatMessage, NativeStreamResult,
+    GrammarMaskError, NativeCausalModel, NativeChatMessage, NativeInferenceError,
+    NativeStreamResult, NativeToolChoice,
 };
 pub use onnx_loader::{
     convert_gemma3_onnx_to_gguf_bytes, convert_gemma3_onnx_to_gguf_bytes_with_embd_quant,

@@ -880,12 +880,22 @@ impl Agent {
     /// branches still work; we just emit one trailing event when it unwinds.
     pub(crate) async fn execute_step_internal(&mut self, use_last_message: bool) -> Result<bool> {
         let step_at_entry = self.loop_control.current_step().saturating_add(1);
-        let result = self.execute_step_internal_inner(use_last_message).await;
+        let result = self
+            .execute_step_internal_inner_boxed(use_last_message)
+            .await;
         self.emit_progress(super::progress::ProgressEvent::StepCompleted {
             step: step_at_entry,
             mutating_tools_so_far: self.mutating_tool_call_count(),
         });
         result
+    }
+
+    #[inline(never)]
+    fn execute_step_internal_inner_boxed(
+        &mut self,
+        use_last_message: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send + '_>> {
+        Box::pin(self.execute_step_internal_inner(use_last_message))
     }
 
     /// Update `consecutive_read_only_steps` and `seen_read_targets` based on

@@ -5,6 +5,41 @@ import Security
 import SelfwareCoreBridge
 import SwiftUI
 
+// Re-export canonical DeviceMeshHub wire models from SelfwareCoreBridge.
+public typealias MobilePendingApproval = SelfwareCoreBridge.MobilePendingApproval
+public typealias MeshPairAckEnvelope = SelfwareCoreBridge.MeshPairAckEnvelope
+public typealias MeshApprovalsPollEnvelope = SelfwareCoreBridge.MeshApprovalsPollEnvelope
+public typealias MeshDecideAckEnvelope = SelfwareCoreBridge.MeshDecideAckEnvelope
+public typealias MeshProtocolSchemas = SelfwareCoreBridge.MeshProtocolSchemas
+
+public extension MobilePendingApproval {
+    /// Canonical SHA-256 digest over `toolName + "\n" + diffOrPreview` (`P0 #3` & `P0 #4`).
+    static func computeCanonicalPayloadSha256(
+        toolName: String,
+        diffOrPreview: String
+    ) -> String {
+        SovereignLanTranscriptAuthenticator.sha256Hex("\(toolName)\n\(diffOrPreview)")
+    }
+
+    /// Validates a server challenge nonce (`>= 16` hex or base64/base64url chars, non-empty).
+    static func isValidServerNonce(_ rawNonce: String) -> Bool {
+        let trimmed = rawNonce.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 16, trimmed.count <= 256, trimmed == rawNonce else {
+            return false
+        }
+        return trimmed.allSatisfy { ch in
+            ch.isASCII && (ch.isLetter || ch.isNumber || ch == "+" || ch == "/" || ch == "=" || ch == "-" || ch == "_")
+        }
+    }
+
+    var hasValidCanonicalPayloadSha256: Bool {
+        let trimmed = payloadSha256.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count == 64 else { return false }
+        let expected = Self.computeCanonicalPayloadSha256(toolName: toolName, diffOrPreview: diffOrPreview)
+        return trimmed.caseInsensitiveCompare(expected) == .orderedSame
+    }
+}
+
 // MARK: - P0 #4: Resolved-IP Pinned, Zero-Redirect, Mutually Authenticated LAN Control Channel
 
 /// Typed fail-closed errors for `SovereignLanPinningValidator` and `SovereignLanPinnedTransport` (`P0 #4`).
@@ -192,7 +227,6 @@ public enum SovereignLanPinningValidator {
             else {
                 return nil
             }
-            // Reject octal / ambiguous leading zeros such as `010.0.0.1` or `0177.0.0.1`.
             if seg.count > 1 && seg.first == "0" {
                 return nil
             }
@@ -208,22 +242,22 @@ public enum SovereignLanPinningValidator {
     /// or Tailscale CGNAT (`100.64.0.0/10` **excluding** `100.100.100.200`).
     public static func isAllowedIpv4Octets(_ b0: UInt8, _ b1: UInt8, _ b2: UInt8, _ b3: UInt8) -> Bool {
         if b0 == 127 {
-            return true // Loopback 127.0.0.0/8
+            return true
         }
         if b0 == 10 {
-            return true // RFC-1918 10.0.0.0/8
+            return true
         }
         if b0 == 172 && (16...31).contains(b1) {
-            return true // RFC-1918 172.16.0.0/12
+            return true
         }
         if b0 == 192 && b1 == 168 {
-            return true // RFC-1918 192.168.0.0/16
+            return true
         }
         if b0 == 100 && (64...127).contains(b1) {
             if b1 == 100 && b2 == 100 && b3 == 200 {
-                return false // Hard-exclude Tailscale MagicDNS / service quad-100 (100.100.100.200)
+                return false
             }
-            return true // Tailscale CGNAT 100.64.0.0/10
+            return true
         }
         return false
     }
@@ -244,7 +278,6 @@ public enum SovereignLanPinningValidator {
             return isAllowedIpv4Octets(b0, b1, b2, b3)
         }
 
-        // Strip optional IPv6 scope ID (`%en0`) before `inet_pton(AF_INET6, ...)`.
         let withoutZone = trimmed.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? trimmed
         guard !withoutZone.isEmpty else { return false }
 
@@ -257,39 +290,27 @@ public enum SovereignLanPinningValidator {
         let bytes: [UInt8] = withUnsafeBytes(of: &addr6) { Array($0) }
         guard bytes.count == 16 else { return false }
 
-        // Reject unspecified `::`
         if bytes.allSatisfy({ $0 == 0 }) {
             return false
         }
-
-        // Loopback `::1`
         if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 {
             return true
         }
-
-        // IPv4-mapped IPv6 (`::ffff:a.b.c.d`) -> must pass strict IPv4 private allowlist!
         if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
             return isAllowedIpv4Octets(bytes[12], bytes[13], bytes[14], bytes[15])
         }
-
-        // Reject IPv4-compatible `::a.b.c.d` and NAT64 `64:ff9b::/96`
         if bytes[0..<12].allSatisfy({ $0 == 0 }) {
             return false
         }
         if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B {
             return false
         }
-
-        // IPv6 Unique-Local `fc00::/7`
         if (bytes[0] & 0xFE) == 0xFC {
             return true
         }
-
-        // IPv6 Link-Local `fe80::/10`
         if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 {
             return true
         }
-
         return false
     }
 
@@ -326,7 +347,6 @@ public enum SovereignLanPinningValidator {
             return .failure(.invalidHostSyntax(host))
         }
 
-        // 1. Bracketed / colon IPv6 literal
         if host.contains(":") {
             guard isAllowedSovereignLanIpLiteral(host) else {
                 return .failure(.nonPrivateResolvedIp(host: host, ip: host))
@@ -339,7 +359,6 @@ public enum SovereignLanPinningValidator {
             return .failure(.invalidHostSyntax(host))
         }
 
-        // 2. If all labels are digits or hex-prefixed (`0x...`), it MUST be a canonical 4-octet decimal IPv4 literal.
         let looksNumericOrHexDotted = labels.allSatisfy { seg in
             seg.allSatisfy({ $0.isASCII && $0.isNumber })
                 || seg.lowercased().hasPrefix("0x")
@@ -354,7 +373,6 @@ public enum SovereignLanPinningValidator {
             return .success(host)
         }
 
-        // 3. Reject dotted-IP prefix spoofing such as `10.1.2.3.attacker.com` or `192.168.1.1.evil.local`.
         if labels.count >= 4 {
             let firstFourNumeric = labels.prefix(4).allSatisfy { seg in
                 !seg.isEmpty && seg.allSatisfy({ $0.isASCII && $0.isNumber })
@@ -364,7 +382,6 @@ public enum SovereignLanPinningValidator {
             }
         }
 
-        // 4. Non-IP hostnames must be strictly `localhost` or sovereign LAN mDNS/Tailscale suffixes (`.local`, `.lan`, `.ts.net`).
         let allowedHostname =
             host == "localhost"
             || host.hasSuffix(".local")
@@ -428,7 +445,6 @@ public enum SovereignLanPinningValidator {
             return bracketedHost
         }()
 
-        // PercentEncodedHost accepts bracketed IPv6 `[fd00::1]` or raw IPv4 `192.168.1.42` directly.
         if primaryIp.contains(":") {
             let strippedZone = primaryIp.split(separator: "%", maxSplits: 1).first.map(String.init) ?? primaryIp
             components.percentEncodedHost = "[\(strippedZone)]"
@@ -473,8 +489,6 @@ public enum SovereignLanTranscriptAuthenticator {
         return bytes.map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Canonical transcript string bound to `(method, path, nonce, body_sha256)` plus optional
-    /// `(approvalId, decision)` for transactional remote approval receipts (`P0 #3` & `P0 #4`).
     public static func canonicalTranscript(
         method: String,
         path: String,
@@ -683,9 +697,7 @@ public final class SovereignLanPinnedTransport: @unchecked Sendable {
             private var didResume = false
             private let continuation: CheckedContinuation<TransportOutcome, Never>
 
-            init(
-                continuation: CheckedContinuation<TransportOutcome, Never>
-            ) {
+            init(continuation: CheckedContinuation<TransportOutcome, Never>) {
                 self.continuation = continuation
             }
 
@@ -702,9 +714,7 @@ public final class SovereignLanPinnedTransport: @unchecked Sendable {
                 return (token, taskId)
             }
 
-            func resumeOnce(
-                _ result: TransportOutcome
-            ) {
+            func resumeOnce(_ result: TransportOutcome) {
                 lock.lock()
                 if didResume {
                     lock.unlock()
@@ -724,7 +734,8 @@ public final class SovereignLanPinnedTransport: @unchecked Sendable {
                 transferPolicy.completeTransfer(registration.token)
 
                 if registration.taskId >= 0,
-                   let blockedCode = delegate.consumeBlockedRedirectStatus(forTaskId: registration.taskId) {
+                   let blockedCode = delegate.consumeBlockedRedirectStatus(forTaskId: registration.taskId)
+                {
                     box.resumeOnce(.failure(.redirectBlocked(blockedCode)))
                     return
                 }
@@ -829,8 +840,6 @@ public struct HardwareApprovalAssertion: Equatable, Sendable, Codable {
 public enum HardwareApprovalKeyProvider {
     public static let keyTag = "design.selfware.substrate.approval.se.v1"
 
-    /// Verifies that `assertion` is genuinely hardware-backed, free of injected software seeds,
-    /// bound to `(nonce, payloadSha256)`, and carries a valid ECDSA P-256 signature over the canonical challenge.
     public static func verifyAssertion(
         _ assertion: HardwareApprovalAssertion,
         approval: MobilePendingApproval,
@@ -863,8 +872,6 @@ public enum HardwareApprovalKeyProvider {
         return publicKey.isValidSignature(signature, for: challenge)
     }
 
-    /// Signs a remote approval challenge using a Secure Enclave hardware P-256 `SecKey` (`SecKeyCreateSignature`).
-    /// Returns `nil` fail-closed whenever Secure Enclave hardware key generation/signing is unavailable or cancelled.
     public static func signWithSecureEnclave(
         approval: MobilePendingApproval,
         decision: String,
@@ -950,6 +957,8 @@ public enum HardwareApprovalKeyProvider {
         return SecKeyCreateRandomKey(attrs as CFDictionary, &createError)
     }
 }
+
+// MARK: - Control Plane Domain Models
 
 /// Selfware's 4 canonical execution modes with distinct semantic risk colors.
 public enum ExecutionMode: String, CaseIterable, Identifiable, Sendable {
@@ -1090,123 +1099,42 @@ public enum ApprovalDecisionOutcome: Equatable, Sendable {
     case rejectedByServer(reason: String)
 }
 
-/// Pending permission gate matching desktop `src/evolve/server/device_mesh.rs::PendingApprovalCard`
-/// hardened with server challenge `serverNonce` and canonical `SHA256(toolName + "\n" + diffOrPreview)` binding (`P0 #3` & `P0 #4`).
-public struct MobilePendingApproval: Identifiable, Equatable, Sendable, Codable {
-    public let approvalId: String
-    public let toolName: String
-    public let riskLabel: String
-    public let summary: String
-    public let diffOrPreview: String
-    public let payloadSha256: String
-    public let serverNonce: String
-    public let isLocalPreview: Bool
-
-    public var id: String { approvalId }
-
-    enum CodingKeys: String, CodingKey {
-        case approvalId = "approval_id"
-        case toolName = "tool_name"
-        case riskLabel = "risk_label"
-        case summary
-        case diffOrPreview = "diff_or_preview"
-        case payloadSha256 = "payload_sha256"
-        case serverNonce = "server_nonce"
-        case nonce
-    }
-
-    public init(
-        approvalId: String,
-        toolName: String,
-        riskLabel: String,
-        summary: String,
-        diffOrPreview: String,
-        payloadSha256: String,
-        serverNonce: String = "",
-        isLocalPreview: Bool = false
-    ) {
-        self.approvalId = approvalId
-        self.toolName = toolName
-        self.riskLabel = riskLabel
-        self.summary = summary
-        self.diffOrPreview = diffOrPreview
-        self.payloadSha256 = payloadSha256
-        self.serverNonce = serverNonce
-        self.isLocalPreview = isLocalPreview
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.approvalId = (try? c.decode(String.self, forKey: .approvalId)) ?? ""
-        self.toolName = (try? c.decode(String.self, forKey: .toolName)) ?? ""
-        self.riskLabel = (try? c.decode(String.self, forKey: .riskLabel)) ?? "[review]"
-        self.summary = (try? c.decode(String.self, forKey: .summary)) ?? ""
-        self.diffOrPreview = (try? c.decode(String.self, forKey: .diffOrPreview)) ?? ""
-        self.payloadSha256 = (try? c.decode(String.self, forKey: .payloadSha256)) ?? ""
-        self.serverNonce =
-            (try? c.decode(String.self, forKey: .serverNonce))
-            ?? (try? c.decode(String.self, forKey: .nonce))
-            ?? ""
-        self.isLocalPreview = false
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(approvalId, forKey: .approvalId)
-        try c.encode(toolName, forKey: .toolName)
-        try c.encode(riskLabel, forKey: .riskLabel)
-        try c.encode(summary, forKey: .summary)
-        try c.encode(diffOrPreview, forKey: .diffOrPreview)
-        try c.encode(payloadSha256, forKey: .payloadSha256)
-        try c.encode(serverNonce, forKey: .serverNonce)
-    }
-
-    /// Canonical SHA-256 digest over `toolName + "\n" + diffOrPreview` (`P0 #3` & `P0 #4`).
-    public static func computeCanonicalPayloadSha256(
-        toolName: String,
-        diffOrPreview: String
-    ) -> String {
-        SovereignLanTranscriptAuthenticator.sha256Hex("\(toolName)\n\(diffOrPreview)")
-    }
-
-    /// Validates a server challenge nonce (`>= 16` hex or base64/base64url chars, non-empty).
-    public static func isValidServerNonce(_ rawNonce: String) -> Bool {
-        let trimmed = rawNonce.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 16, trimmed.count <= 256, trimmed == rawNonce else {
-            return false
-        }
-        return trimmed.allSatisfy { ch in
-            ch.isASCII && (ch.isLetter || ch.isNumber || ch == "+" || ch == "/" || ch == "=" || ch == "-" || ch == "_")
-        }
-    }
-
-    public var hasValidCanonicalPayloadSha256: Bool {
-        let trimmed = payloadSha256.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count == 64 else { return false }
-        let expected = Self.computeCanonicalPayloadSha256(toolName: toolName, diffOrPreview: diffOrPreview)
-        return trimmed.caseInsensitiveCompare(expected) == .orderedSame
-    }
-}
-
-/// Checkpoint entry for Frost Recovery (`selfware resume`).
+/// Checkpoint entry for Frost Recovery (`selfware resume` / local encrypted vault rollback).
 public struct FrostCheckpointEntry: Identifiable, Equatable, Sendable {
     public let id: String
     public let label: String
     public let timestamp: String
     public let state: TraceStepState
+    public let appId: String?
 
-    public init(id: String, label: String, timestamp: String, state: TraceStepState) {
+    public init(
+        id: String,
+        label: String,
+        timestamp: String,
+        state: TraceStepState,
+        appId: String? = nil
+    ) {
         self.id = id
         self.label = label
         self.timestamp = timestamp
         self.state = state
+        self.appId = appId
     }
 }
 
-/// Hardened Control Plane store segregating `[PREVIEW ONLY]` demo cards from transactional,
-/// hardware-attested, nonce-bound live remote approvals over the IP-pinned LAN channel (`P0 #2`–`#4`).
+// MARK: - Unified Production + Preview-Sandbox Control Plane Store (DeviceMeshHub + Pinned LAN)
+
+/// Transactional hardware-backed Control Plane controller uniting:
+/// - Real `DeviceMeshHub` wire protocol (`POST /api/mesh/pair`, signed `GET /api/mesh/approvals`,
+///   `POST /api/mesh/approvals/:id/decide` with Secure Enclave P-256 attestation via `AirGapNetworkController`)
+/// - Mutually HMAC-authenticated `SovereignLanPinnedTransport` + `AirGapTransferPolicyController`
+/// - Honest Production defaults (`pendingApprovals = []`, `pdvrCards = []`, `checkpoints = []`,
+///   `contextUsedTokens = nil` -> `"UNMEASURED"`, `budgetUsedPercent = nil` -> `"UNMEASURED"`)
+/// - Isolated Preview Sandbox (`-SELFWARE_CONTROL_PREVIEW` or explicit toggle) that never calls FFI or alters `PrivacyLedger`.
 @MainActor
 public final class ControlPlaneStore: ObservableObject {
+    public static let previewLaunchArgument = "-SELFWARE_CONTROL_PREVIEW"
+
     public typealias HardwareSignerHandler = @Sendable (
         _ approval: MobilePendingApproval,
         _ decision: String,
@@ -1215,40 +1143,109 @@ public final class ControlPlaneStore: ObservableObject {
 
     @Published public var executionMode: ExecutionMode = .askFirst
     @Published public var selectedRole: SwarmWorkerRole = .all
+
+    // Explicit Preview Sandbox mode flag (`false` by default in production)
+    @Published public private(set) var isPreviewMode: Bool
+
+    // Live Production State (strictly empty / unmeasured until real measured telemetry arrives)
     @Published public var isRunPaused: Bool = false
-    @Published public var contextUsedTokens: Int = 14_200
-    @Published public var contextWindowTokens: Int = 32_768
-    @Published public var budgetUsedPercent: Double = 0.34
-    @Published public private(set) var pairedEndpoint: String? = nil
+    @Published public var activeOperationId: UInt64? = nil
+    @Published public var isOperationActive: Bool = false
+    @Published public var contextUsedTokens: Int? = nil
+    @Published public var contextWindowTokens: Int? = nil
+    @Published public var budgetUsedPercent: Double? = nil
+    @Published public var pairedEndpoint: String? = nil
+    @Published public private(set) var pairedDesktopPublicKeyHex: String? = nil
+    @Published public private(set) var pairedDesktopFingerprintHex: String? = nil
     @Published public var pairedDeviceId: String = "ios-selfware-mobile"
     @Published public var meshStatusNote: String? = nil
 
-    /// Strictly live remote approvals fetched from a mutually authenticated desktop LAN node (`P0 #3`).
-    @Published public var livePendingApprovals: [MobilePendingApproval] = []
-    /// Strictly segregated local preview demo cards under `LOCAL PREVIEW SANDBOX (NO REMOTE MUTATION)`.
-    @Published public var previewApprovals: [MobilePendingApproval] = []
+    /// Live remote approvals fetched from a paired desktop LAN node (`[]` in production until polled).
+    @Published public var pendingApprovals: [MobilePendingApproval] = []
+    /// Alias matching `P0 #3` live approval queue contract (`livePendingApprovals` <-> `pendingApprovals`).
+    public var livePendingApprovals: [MobilePendingApproval] {
+        get { pendingApprovals }
+        set { pendingApprovals = newValue }
+    }
+
+    /// Segregated local preview demo cards (`LOCAL PREVIEW SANDBOX (NO REMOTE MUTATION)`).
+    @Published public var previewApprovals: [MobilePendingApproval] = [ControlPlaneStore.previewApprovalCard]
+    public var previewPendingApprovals: [MobilePendingApproval] {
+        previewApprovals
+    }
 
     @Published public var activeApprovalSheet: MobilePendingApproval? = nil
     @Published public private(set) var approvalSubmissionStates: [String: ApprovalSubmissionState] = [:]
     @Published public var lastDecisionReceipt: String? = nil
     @Published public var lastPreviewSandboxReceipt: String? = nil
     @Published public var lastApprovalErrorBanner: String? = nil
-    @Published public var pdvrCards: [PdvrTraceCardModel] = ControlPlaneStore.previewPdvrCards
-    @Published public var checkpoints: [FrostCheckpointEntry] = ControlPlaneStore.previewCheckpoints
+    @Published public var lastDecisionError: String? = nil
+    @Published public private(set) var isSubmittingDecision: Bool = false
+    @Published public private(set) var isPairingInFlight: Bool = false
+    @Published public var pdvrCards: [PdvrTraceCardModel] = []
+    @Published public var checkpoints: [FrostCheckpointEntry] = []
+
+    // Isolated Preview Sandbox State (never mixed with live production properties or FFI)
+    @Published public private(set) var previewIsRunPaused: Bool = false
+    @Published public private(set) var previewPdvrCards: [PdvrTraceCardModel] = ControlPlaneStore.previewPdvrCards
+    @Published public private(set) var previewCheckpoints: [FrostCheckpointEntry] = ControlPlaneStore.previewCheckpoints
+    @Published public private(set) var previewContextUsedTokens: Int = 14_200
+    @Published public private(set) var previewContextWindowTokens: Int = 32_768
+    @Published public private(set) var previewBudgetUsedPercent: Double = 0.34
+    @Published public private(set) var previewDecisionReceipt: String? = nil
+    @Published public private(set) var previewStatusNote: String? =
+        "Preview sandbox active — demo fixtures only (0 FFI calls, 0 network bytes)."
+
+    /// When `true` (modal hardened sheet / `SovereignLanPinnedTransport` init), renders the segregated
+    /// `LOCAL PREVIEW SANDBOX` card section beneath live permission gates.
+    @Published public var showsSegregatedPreviewSandboxSection: Bool = false
 
     public let transferPolicy: AirGapTransferPolicyController
     public var transport: SovereignLanPinnedTransport
     public var hardwareApprovalSigner: HardwareSignerHandler
+    public private(set) var networkController: AirGapNetworkController
 
+    private var client: (any SelfwareSubstrateManaging)?
+    private var biometricSigner: any BiometricAssertionSigning
+    private let backgroundExecutor: SubstrateBackgroundExecutor
     private var pairedSessionSecret: Data? = nil
     private var consumedNonces: Set<String> = []
     private var hardLockObserverId: UUID? = nil
 
+    public var onRollbackCheckpoint: ((FrostCheckpointEntry) async -> Result<String, Error>)?
+    public var onCancelActiveOperation: (() -> Void)?
+    public var onLedgerUpdated: ((PrivacyLedger) -> Void)?
+
     public init(
-        transferPolicy: AirGapTransferPolicyController = .shared,
-        transport: SovereignLanPinnedTransport? = nil,
-        hardwareApprovalSigner: HardwareSignerHandler? = nil
+        arguments: [String] = ProcessInfo.processInfo.arguments,
+        networkController: AirGapNetworkController? = nil,
+        client: (any SelfwareSubstrateManaging)? = nil,
+        biometricSigner: (any BiometricAssertionSigning)? = nil,
+        backgroundExecutor: SubstrateBackgroundExecutor = SubstrateBackgroundExecutor()
     ) {
+        self.isPreviewMode = arguments.contains(Self.previewLaunchArgument)
+        self.transferPolicy = .shared
+        self.transport = SovereignLanPinnedTransport(transferPolicy: .shared)
+        self.hardwareApprovalSigner = { approval, decision, note in
+            HardwareApprovalKeyProvider.signWithSecureEnclave(
+                approval: approval,
+                decision: decision,
+                modifyNote: note
+            )
+        }
+        self.networkController = networkController ?? AirGapNetworkController(initiallyHardLocked: true)
+        self.client = client
+        self.biometricSigner = biometricSigner ?? SecureEnclaveBiometricKeyManager()
+        self.backgroundExecutor = backgroundExecutor
+    }
+
+    public init(
+        transferPolicy: AirGapTransferPolicyController,
+        transport: SovereignLanPinnedTransport? = nil,
+        hardwareApprovalSigner: HardwareSignerHandler? = nil,
+        arguments: [String] = []
+    ) {
+        self.isPreviewMode = arguments.contains(Self.previewLaunchArgument)
         self.transferPolicy = transferPolicy
         self.transport = transport ?? SovereignLanPinnedTransport(transferPolicy: transferPolicy)
         self.hardwareApprovalSigner = hardwareApprovalSigner ?? { approval, decision, note in
@@ -1258,8 +1255,11 @@ public final class ControlPlaneStore: ObservableObject {
                 modifyNote: note
             )
         }
-        self.previewApprovals = [Self.previewApprovalCard]
-        self.livePendingApprovals = []
+        self.networkController = AirGapNetworkController(initiallyHardLocked: transferPolicy.airGapHardLocked)
+        self.client = nil
+        self.biometricSigner = SecureEnclaveBiometricKeyManager()
+        self.backgroundExecutor = SubstrateBackgroundExecutor()
+        self.showsSegregatedPreviewSandboxSection = true
         self.hardLockObserverId = transferPolicy.addHardLockObserver { [weak self] in
             Task { @MainActor [weak self] in
                 self?.meshStatusNote = "Air-Gap Hard Lock engaged — in-flight LAN requests cancelled."
@@ -1273,23 +1273,33 @@ public final class ControlPlaneStore: ObservableObject {
         }
     }
 
-    /// Read-only alias returning strictly `livePendingApprovals` (never preview cards).
-    public var pendingApprovals: [MobilePendingApproval] {
-        livePendingApprovals
-    }
-
-    public var isPairedOverLan: Bool {
-        guard let endpoint = pairedEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !endpoint.isEmpty,
-              let secret = pairedSessionSecret,
-              secret.count >= 16
-        else {
-            return false
+    public func configureDependencies(
+        client: (any SelfwareSubstrateManaging)?,
+        networkController: AirGapNetworkController? = nil,
+        biometricSigner: (any BiometricAssertionSigning)? = nil,
+        onRollbackCheckpoint: ((FrostCheckpointEntry) async -> Result<String, Error>)? = nil,
+        onCancelActiveOperation: (() -> Void)? = nil,
+        onLedgerUpdated: ((PrivacyLedger) -> Void)? = nil
+    ) {
+        self.client = client
+        if let networkController {
+            self.networkController = networkController
         }
-        return true
+        if let biometricSigner {
+            self.biometricSigner = biometricSigner
+        }
+        if let onRollbackCheckpoint {
+            self.onRollbackCheckpoint = onRollbackCheckpoint
+        }
+        if let onCancelActiveOperation {
+            self.onCancelActiveOperation = onCancelActiveOperation
+        }
+        if let onLedgerUpdated {
+            self.onLedgerUpdated = onLedgerUpdated
+        }
     }
 
-    /// Configures a verified paired endpoint + mutual session key after server receipt verification.
+    /// Configures a verified paired endpoint + mutual session key after server receipt verification (`P0 #4`).
     public func setVerifiedPairedSession(endpoint: String, sessionSecret: Data) throws {
         guard sessionSecret.count >= 16 else {
             throw SovereignLanTransportError.missingPairedSessionKey
@@ -1306,50 +1316,263 @@ public final class ControlPlaneStore: ObservableObject {
         }
     }
 
-    public var contextFraction: Double {
-        guard contextWindowTokens > 0 else { return 0 }
-        return min(max(Double(contextUsedTokens) / Double(contextWindowTokens), 0), 1)
+    public var hasMutualHmacPairedSession: Bool {
+        if let secret = pairedSessionSecret, secret.count >= 16 {
+            return true
+        }
+        return false
     }
 
-    public var isPartialBudgetAlert: Bool {
-        contextFraction >= 0.80 || budgetUsedPercent >= 0.80
+    /// Explicitly switches between Live Production Mode (`false`) and isolated Preview Sandbox Mode (`true`).
+    public func setPreviewMode(_ enabled: Bool) {
+        guard isPreviewMode != enabled else { return }
+        activeApprovalSheet = nil
+        isPreviewMode = enabled
+        if enabled && previewApprovals.isEmpty {
+            previewApprovals = [Self.previewApprovalCard]
+            previewDecisionReceipt = nil
+            lastPreviewSandboxReceipt = nil
+        }
+    }
+
+    // MARK: - Honest Production vs Preview Display Projections
+
+    public var isPairedOverLan: Bool {
+        guard !isPreviewMode,
+              let endpoint = pairedEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !endpoint.isEmpty
+        else {
+            return false
+        }
+        if showsSegregatedPreviewSandboxSection && client == nil {
+            if let secret = pairedSessionSecret, secret.count >= 16 {
+                return true
+            }
+            return pairedDesktopPublicKeyHex != nil
+        }
+        return true
+    }
+
+    public var canAbortActiveOperation: Bool {
+        if isPreviewMode { return true }
+        return isOperationActive || activeOperationId != nil
+    }
+
+    public var displayedApprovals: [MobilePendingApproval] {
+        isPreviewMode ? previewApprovals : pendingApprovals
     }
 
     public var filteredCards: [PdvrTraceCardModel] {
-        if selectedRole == .all { return pdvrCards }
-        return pdvrCards.filter { $0.role == selectedRole }
+        let source = isPreviewMode ? previewPdvrCards : pdvrCards
+        if selectedRole == .all { return source }
+        return source.filter { $0.role == selectedRole }
+    }
+
+    public var displayedCheckpoints: [FrostCheckpointEntry] {
+        isPreviewMode ? previewCheckpoints : checkpoints
+    }
+
+    public var contextFraction: Double? {
+        if isPreviewMode {
+            guard previewContextWindowTokens > 0 else { return nil }
+            return min(max(Double(previewContextUsedTokens) / Double(previewContextWindowTokens), 0), 1)
+        }
+        guard let used = contextUsedTokens,
+              let window = contextWindowTokens,
+              window > 0
+        else {
+            return nil
+        }
+        return min(max(Double(used) / Double(window), 0), 1)
+    }
+
+    public var displayedBudgetFraction: Double? {
+        if isPreviewMode {
+            return min(max(previewBudgetUsedPercent, 0), 1)
+        }
+        guard let pct = budgetUsedPercent, pct.isFinite else { return nil }
+        return min(max(pct, 0), 1)
+    }
+
+    public var displayedContextSummary: String {
+        if isPreviewMode {
+            return "\(previewContextUsedTokens / 1000)k / \(previewContextWindowTokens / 1000)k tok (PREVIEW)"
+        }
+        guard let used = contextUsedTokens,
+              let window = contextWindowTokens,
+              window > 0
+        else {
+            return "UNMEASURED"
+        }
+        return "\(used) / \(window) tok"
+    }
+
+    public var displayedBudgetSummary: String {
+        if isPreviewMode {
+            return String(format: "%.0f%% used (PREVIEW)", previewBudgetUsedPercent * 100)
+        }
+        guard let pct = displayedBudgetFraction else {
+            return "UNMEASURED"
+        }
+        return String(format: "%.0f%% used", pct * 100)
+    }
+
+    public var isPartialBudgetAlert: Bool {
+        (contextFraction ?? 0) >= 0.80 || (displayedBudgetFraction ?? 0) >= 0.80
+    }
+
+    public var displayedStatusNote: String? {
+        isPreviewMode ? previewStatusNote : meshStatusNote
+    }
+
+    public var displayedDecisionReceipt: String? {
+        isPreviewMode ? (previewDecisionReceipt ?? lastPreviewSandboxReceipt) : lastDecisionReceipt
+    }
+
+    public var displayedDecisionError: String? {
+        isPreviewMode ? nil : (lastDecisionError ?? lastApprovalErrorBanner)
     }
 
     public func submissionState(for approvalId: String) -> ApprovalSubmissionState {
         approvalSubmissionStates[approvalId] ?? .pending
     }
 
+    /// Synchronizes real encrypted micro-app snapshots into the Frost Recovery list without fabricating telemetry.
+    public func syncCheckpointsFromVaultApps(_ apps: [MicroAppBundle]) {
+        var entries: [FrostCheckpointEntry] = []
+        for app in apps where app.canRollback {
+            let targetVer = app.previousVersions.last ?? max(1, app.version - 1)
+            entries.append(
+                FrostCheckpointEntry(
+                    id: "\(app.appId)-v\(targetVer)",
+                    label: "\(app.name) · Rollback to v\(targetVer)",
+                    timestamp: app.updatedAt ?? "local-vault",
+                    state: .verified,
+                    appId: app.appId
+                )
+            )
+        }
+        self.checkpoints = entries
+    }
+
+    // MARK: - Production Operation Cancellation & Real Vault Checkpoint Recovery (P1 #8)
+
+    public func beginActiveOperation(id: UInt64) {
+        activeOperationId = id
+        isOperationActive = true
+        isRunPaused = false
+    }
+
+    public func endActiveOperation(id: UInt64? = nil) {
+        if let id, let active = activeOperationId, active != id {
+            return
+        }
+        activeOperationId = nil
+        isOperationActive = false
+    }
+
     public func togglePauseKillSwitch() {
-        isRunPaused.toggle()
-        if isRunPaused {
-            SelfwareHaptics.milestoneGuardrail()
-            meshStatusNote = "Run paused. Safe to inspect checkpoints or resume."
+        if isPreviewMode {
+            previewIsRunPaused.toggle()
+            if previewIsRunPaused {
+                SelfwareHaptics.milestoneGuardrail()
+                previewStatusNote = "Preview sandbox paused (demo only; no native FFI called)."
+            } else {
+                SelfwareHaptics.milestoneVerified()
+                previewStatusNote = "Preview sandbox resumed in \(executionMode.rawValue) mode."
+            }
+            return
+        }
+
+        guard canAbortActiveOperation else {
+            meshStatusNote = "No active operation to abort."
+            return
+        }
+
+        let opId = activeOperationId ?? 0
+        let rc = client?.cancelOperation(opId) ?? -1
+        onCancelActiveOperation?()
+        activeOperationId = nil
+        isOperationActive = false
+        isRunPaused = true
+        SelfwareHaptics.milestoneGuardrail()
+        if rc >= 0 {
+            meshStatusNote = "Abort signal sent to native operation #\(opId)."
         } else {
-            SelfwareHaptics.milestoneVerified()
-            meshStatusNote = "Autonomous loop resumed in \(executionMode.rawValue) mode."
+            meshStatusNote = "Cancellation requested, but native handle was unavailable."
         }
     }
 
     public func resumeCheckpoint(_ checkpoint: FrostCheckpointEntry) {
-        isRunPaused = false
-        SelfwareHaptics.milestoneVerified()
-        meshStatusNote = "Resumed checkpoint \(checkpoint.id) (\(checkpoint.label))."
+        Task { @MainActor in
+            _ = await self.resumeCheckpointAsync(checkpoint)
+        }
     }
 
-    /// Strictly isolated sandbox decision handler (`P0 #3`).
-    /// Never mutates `livePendingApprovals` or `lastDecisionReceipt`, and stamps `[PREVIEW ONLY]`.
+    @discardableResult
+    public func resumeCheckpointAsync(_ checkpoint: FrostCheckpointEntry) async -> Result<String, Error> {
+        if isPreviewMode {
+            previewIsRunPaused = false
+            SelfwareHaptics.milestoneVerified()
+            let msg = "Preview sandbox resumed demo checkpoint \(checkpoint.id) (no vault FFI invoked)."
+            previewStatusNote = msg
+            return .success(msg)
+        }
+
+        if let onRollbackCheckpoint {
+            let outcome = await onRollbackCheckpoint(checkpoint)
+            switch outcome {
+            case .success(let summary):
+                isRunPaused = false
+                lastDecisionError = nil
+                meshStatusNote = summary
+                SelfwareHaptics.milestoneVerified()
+            case .failure(let error):
+                lastDecisionError = error.localizedDescription
+                meshStatusNote = "Checkpoint recovery failed: \(error.localizedDescription)"
+                SelfwareHaptics.milestoneGuardrail()
+            }
+            return outcome
+        }
+
+        guard let client, let targetAppId = checkpoint.appId, !targetAppId.isEmpty else {
+            let err = MeshProtocolError.invalidEndpoint(
+                "No recoverable local vault snapshot bound to checkpoint '\(checkpoint.id)'."
+            )
+            lastDecisionError = err.localizedDescription
+            meshStatusNote = err.localizedDescription
+            SelfwareHaptics.milestoneGuardrail()
+            return .failure(err)
+        }
+
+        let exec = backgroundExecutor
+        do {
+            let reverted = try await exec.run {
+                try client.rollbackMicroApp(appId: targetAppId)
+            }
+            isRunPaused = false
+            lastDecisionError = nil
+            let summary = "Recovered \(reverted.name) to encrypted vault snapshot v\(reverted.version)."
+            meshStatusNote = summary
+            SelfwareHaptics.milestoneVerified()
+            return .success(summary)
+        } catch {
+            lastDecisionError = error.localizedDescription
+            meshStatusNote = "Checkpoint recovery failed: \(error.localizedDescription)"
+            SelfwareHaptics.milestoneGuardrail()
+            return .failure(error)
+        }
+    }
+
+    // MARK: - Segregated Preview Sandbox Decision Handler (`P0 #3`)
+
     @discardableResult
     public func recordPreviewSandboxDecision(
         for approval: MobilePendingApproval,
         decision: String,
         modifyNote: String?
     ) -> ApprovalDecisionOutcome {
-        guard approval.isLocalPreview else {
+        guard isPreviewMode || approval.isLocalPreview else {
             SelfwareHaptics.milestoneGuardrail()
             lastApprovalErrorBanner = "SIGNING BLOCKED · Live remote approval refused in preview sandbox path."
             return .blockedPreviewCardInLiveQueue
@@ -1374,14 +1597,12 @@ public final class ControlPlaneStore: ObservableObject {
             receipt = "[PREVIEW ONLY] Simulated reject on \(approval.toolName) (no remote mutation)."
         }
         lastPreviewSandboxReceipt = receipt
+        previewDecisionReceipt = receipt
         return .previewSandboxSimulated(receipt: receipt)
     }
 
-    /// Transactional, nonce-bound, hardware-attested remote approval submission (`P0 #3` & `P0 #4`).
-    ///
-    /// - Never removes an approval or shows `"Approved once"` when signing returns `nil`,
-    ///   when `hardwareBacked == false` / software seed injected, when `serverNonce` or `payloadSha256`
-    ///   is invalid, or before HTTP `200..299` with a verified server transcript MAC bound to `(approvalId, nonce, decision)`.
+    // MARK: - Mutually HMAC-Authenticated Pinned LAN Methods (`P0 #3` & `P0 #4`)
+
     @discardableResult
     public func submitLiveApprovalDecision(
         for approval: MobilePendingApproval,
@@ -1392,30 +1613,35 @@ public final class ControlPlaneStore: ObservableObject {
         guard !approval.isLocalPreview else {
             approvalSubmissionStates[approval.approvalId] = .signingBlocked
             lastApprovalErrorBanner = "SIGNING BLOCKED · Preview card is forbidden in live remote approval queue."
+            lastDecisionError = lastApprovalErrorBanner
             SelfwareHaptics.milestoneGuardrail()
             return .blockedPreviewCardInLiveQueue
         }
         guard !airGapHardLock, !transferPolicy.airGapHardLocked else {
             approvalSubmissionStates[approval.approvalId] = .signingBlocked
             lastApprovalErrorBanner = "SIGNING BLOCKED · Air-Gap Hard Lock is active."
+            lastDecisionError = lastApprovalErrorBanner
             SelfwareHaptics.milestoneGuardrail()
             return .blockedAirGapLocked
         }
         guard MobilePendingApproval.isValidServerNonce(approval.serverNonce) else {
             approvalSubmissionStates[approval.approvalId] = .signingBlocked
             lastApprovalErrorBanner = "SIGNING BLOCKED · Missing or malformed server challenge nonce."
+            lastDecisionError = lastApprovalErrorBanner
             SelfwareHaptics.milestoneGuardrail()
             return .blockedInvalidChallenge(reason: "Invalid or missing server_nonce")
         }
         guard !consumedNonces.contains(approval.serverNonce) else {
             approvalSubmissionStates[approval.approvalId] = .signingBlocked
             lastApprovalErrorBanner = "SIGNING BLOCKED · Replayed server challenge nonce rejected."
+            lastDecisionError = lastApprovalErrorBanner
             SelfwareHaptics.milestoneGuardrail()
             return .blockedInvalidChallenge(reason: "Replayed server_nonce")
         }
         guard approval.hasValidCanonicalPayloadSha256 else {
             approvalSubmissionStates[approval.approvalId] = .signingBlocked
             lastApprovalErrorBanner = "SIGNING BLOCKED · Staged diff SHA-256 mismatch (fail-closed)."
+            lastDecisionError = lastApprovalErrorBanner
             SelfwareHaptics.milestoneGuardrail()
             return .blockedInvalidChallenge(reason: "payload_sha256 mismatch")
         }
@@ -1424,13 +1650,13 @@ public final class ControlPlaneStore: ObservableObject {
               sessionSecret.count >= 16,
               let decideUrl = URL(string: "\(endpoint)/api/mesh/approvals/\(approval.approvalId)/decide")
         else {
-            approvalSubmissionStates[approval.approvalId] = .serverRejected
-            lastApprovalErrorBanner = "SERVER REJECTED · No authenticated desktop LAN session paired."
+            approvalSubmissionStates[approval.approvalId] = .signingBlocked
+            lastApprovalErrorBanner = "SIGNING BLOCKED · No authenticated desktop LAN session paired."
+            lastDecisionError = lastApprovalErrorBanner
             SelfwareHaptics.milestoneGuardrail()
             return .rejectedByServer(reason: "Missing paired LAN endpoint or session key")
         }
 
-        // Request fresh hardware-backed Secure Enclave / Keychain signature (`P0 #3`).
         guard let assertion = await hardwareApprovalSigner(approval, decision, modifyNote),
               HardwareApprovalKeyProvider.verifyAssertion(
                   assertion,
@@ -1441,11 +1667,14 @@ public final class ControlPlaneStore: ObservableObject {
         else {
             approvalSubmissionStates[approval.approvalId] = .signingBlocked
             lastApprovalErrorBanner = "SIGNING BLOCKED · Hardware signature missing, cancelled, or unverified."
+            lastDecisionError = lastApprovalErrorBanner
             SelfwareHaptics.milestoneGuardrail()
             return .blockedSigningFailed(reason: "Hardware signature nil or verification failed")
         }
 
         approvalSubmissionStates[approval.approvalId] = .submitting
+        isSubmittingDecision = true
+        defer { isSubmittingDecision = false }
 
         let requestPayload: [String: Any] = [
             "approval_id": approval.approvalId,
@@ -1461,6 +1690,7 @@ public final class ControlPlaneStore: ObservableObject {
         guard let bodyData = try? JSONSerialization.data(withJSONObject: requestPayload, options: [.sortedKeys]) else {
             approvalSubmissionStates[approval.approvalId] = .signingBlocked
             lastApprovalErrorBanner = "SIGNING BLOCKED · Failed to serialize approval payload."
+            lastDecisionError = lastApprovalErrorBanner
             SelfwareHaptics.milestoneGuardrail()
             return .blockedSigningFailed(reason: "JSON serialization failure")
         }
@@ -1479,17 +1709,19 @@ public final class ControlPlaneStore: ObservableObject {
         case .failure(let err):
             approvalSubmissionStates[approval.approvalId] = .serverRejected
             lastApprovalErrorBanner = "SERVER REJECTED · \(err.localizedDescription)"
+            lastDecisionError = lastApprovalErrorBanner
             SelfwareHaptics.milestoneGuardrail()
             return .rejectedByServer(reason: err.localizedDescription)
 
         case .success:
             consumedNonces.insert(approval.serverNonce)
             approvalSubmissionStates[approval.approvalId] = .verifiedAccepted
-            livePendingApprovals.removeAll { $0.approvalId == approval.approvalId }
+            pendingApprovals.removeAll { $0.approvalId == approval.approvalId }
             if activeApprovalSheet?.approvalId == approval.approvalId {
                 activeApprovalSheet = nil
             }
             lastApprovalErrorBanner = nil
+            lastDecisionError = nil
 
             let receipt: String
             switch decision {
@@ -1511,9 +1743,6 @@ public final class ControlPlaneStore: ObservableObject {
         }
     }
 
-    /// Executes an authenticated `/api/mesh/pair` handshake over the IP-pinned, zero-redirect LAN channel (`P0 #4`).
-    /// Never treats local URI parsing or payload signing as completed pairing until the server's MAC-authenticated
-    /// `2xx` receipt verifies.
     public func pairWithDesktopLanNode(
         pairingUri: String,
         preSharedSecret: Data,
@@ -1571,14 +1800,6 @@ public final class ControlPlaneStore: ObservableObject {
         }
     }
 
-    /// Refreshes pending approvals from a paired RFC-1918 / loopback / Tailscale desktop daemon (`/api/mesh/approvals`)
-    /// with resolved-IP pinning, zero redirects, mutual response MAC authentication, and per-item `payloadSha256` verification (`P0 #4`).
-    public func refreshFromDesktopMesh(airGapHardLock: Bool) {
-        Task { @MainActor in
-            _ = await refreshFromDesktopMeshAsync(airGapHardLock: airGapHardLock)
-        }
-    }
-
     @discardableResult
     public func refreshFromDesktopMeshAsync(
         airGapHardLock: Bool
@@ -1629,8 +1850,6 @@ public final class ControlPlaneStore: ObservableObject {
                 return .failure(.networkFailure("Malformed approvals JSON"))
             }
 
-            // Fail-closed per-item integrity verification (`P0 #3` & `P0 #4`):
-            // Every item must carry a valid server challenge nonce and matching canonical SHA-256(toolName + "\n" + diffOrPreview).
             for item in decoded {
                 if item.isLocalPreview
                     || item.approvalId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1643,7 +1862,7 @@ public final class ControlPlaneStore: ObservableObject {
                 }
             }
 
-            self.livePendingApprovals = decoded
+            self.pendingApprovals = decoded
             for item in decoded where self.approvalSubmissionStates[item.approvalId] == nil {
                 self.approvalSubmissionStates[item.approvalId] = .pending
             }
@@ -1655,16 +1874,524 @@ public final class ControlPlaneStore: ObservableObject {
         }
     }
 
-    /// Evaluates full lexical + DNS-resolved every-address private LAN validity (`P0 #4`).
+    // MARK: - Real Desktop DeviceMeshHub Pairing (`POST /api/mesh/pair`)
+
+    public func pairDesktopNode(
+        pairingUri: String,
+        deviceName: String = "Selfware iOS"
+    ) async -> Result<MeshPairAckEnvelope, Error> {
+        guard !isPreviewMode else {
+            let err = MeshProtocolError.invalidEndpoint(
+                "Preview Sandbox Mode is active. Disable Preview Mode before pairing a real desktop node."
+            )
+            previewStatusNote = err.localizedDescription
+            return .failure(err)
+        }
+
+        guard !networkController.isHardLocked else {
+            let err = MeshProtocolError.airGapHardLocked
+            lastDecisionError = err.localizedDescription
+            meshStatusNote = err.localizedDescription
+            SelfwareHaptics.milestoneGuardrail()
+            return .failure(err)
+        }
+
+        guard let client else {
+            let err = SelfwareCoreError.handleDestroyed
+            lastDecisionError = err.localizedDescription
+            meshStatusNote = err.localizedDescription
+            SelfwareHaptics.milestoneGuardrail()
+            return .failure(err)
+        }
+
+        isPairingInFlight = true
+        lastDecisionError = nil
+        defer { isPairingInFlight = false }
+
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let deviceId = pairedDeviceId
+        let signer = biometricSigner
+        let net = networkController
+        let exec = backgroundExecutor
+
+        do {
+            let enrollment = try await signer.enrollHardwareBiometricKey(
+                deviceId: deviceId,
+                timestampMs: nowMs
+            )
+            guard enrollment.provenance.isAllowedForRemoteApprovalRelease else {
+                throw MeshProtocolError.untrustedBiometricKeyProvenance(enrollment.provenance)
+            }
+
+            let handshake = try await exec.run {
+                try client.pairLanNode(
+                    pairingUri: pairingUri,
+                    deviceId: deviceId,
+                    deviceName: deviceName,
+                    platform: "ios",
+                    timestampMs: nowMs,
+                    hardwareEnrollment: enrollment
+                )
+            }
+
+            let trimmedEndpoint = handshake.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+            let rawPairUrl = handshake.pairUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "\(trimmedEndpoint)/api/mesh/pair"
+                : handshake.pairUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedEndpoint.isEmpty, let pairUrl = URL(string: rawPairUrl) else {
+                throw MeshProtocolError.invalidEndpoint(rawPairUrl)
+            }
+
+            var wireBody = handshake.requestBody
+            if wireBody["biometric_p256_pubkey_hex"] == nil {
+                wireBody["biometric_key_algorithm"] = .string(enrollment.algorithm)
+                wireBody["biometric_p256_pubkey_hex"] = .string(enrollment.p256PublicKeyX963Hex)
+                wireBody["biometric_p256_spki_hex"] = .string(enrollment.p256PublicKeyDerHex)
+                wireBody["hardware_attestation_format"] = .string(enrollment.attestationFormat)
+                wireBody["hardware_attestation_proof_hex"] = .string(enrollment.attestationProofDerHex)
+                wireBody["hardware_attestation_challenge"] = .string(enrollment.attestationChallengeTranscript)
+                wireBody["biometric_modality"] = .string(enrollment.biometricModality)
+                wireBody["key_provenance"] = .string(enrollment.provenance.rawValue)
+                wireBody["hardware_backed"] = .bool(true)
+            }
+            let bodyData = try JSONEncoder().encode(wireBody)
+
+            let response = try await net.performMeshRequest(
+                url: pairUrl,
+                method: "POST",
+                body: bodyData,
+                purpose: "lan_pairing"
+            )
+
+            guard (200..<300).contains(response.statusCode) else {
+                let detail = Self.extractWireErrorDetail(from: response.body)
+                throw MeshProtocolError.httpStatusRejected(response.statusCode, detail: detail)
+            }
+
+            let ack = try JSONDecoder().decode(MeshPairAckEnvelope.self, from: response.body)
+            try ack.verifyDesktopAck(expectedHandshake: handshake)
+
+            let verifiedOutcome = NetworkSocketOutcome(
+                purpose: "lan_pairing_verified",
+                url: pairUrl.absoluteString,
+                resolvedIp: response.resolvedIp,
+                method: "POST",
+                statusCode: response.statusCode,
+                txBytes: 0,
+                rxBytes: 0,
+                blocked: false,
+                hardLocked: false,
+                deviceId: handshake.deviceId,
+                devicePublicKeyHex: handshake.devicePublicKeyHex,
+                timestampMs: handshake.timestampMs,
+                desktopPublicKeyHex: ack.desktopPublicKeyHex,
+                desktopFingerprintHex: ack.desktopFingerprintHex,
+                desktopSignatureHex: ack.desktopSignatureHex
+            )
+            if let updatedLedger = try await exec.run({ try client.recordNetworkOutcome(verifiedOutcome) }) {
+                onLedgerUpdated?(updatedLedger)
+            } else if let refreshedLedger = try? await exec.run({ try client.privacyLedger() }) {
+                onLedgerUpdated?(refreshedLedger)
+            }
+
+            self.pairedEndpoint = trimmedEndpoint
+            self.pairedDesktopPublicKeyHex = ack.desktopPublicKeyHex
+            self.pairedDesktopFingerprintHex = ack.desktopFingerprintHex
+            self.lastDecisionError = nil
+            self.meshStatusNote =
+                "Verified LAN pair with \(trimmedEndpoint) (desktop fp \(ack.desktopFingerprintHex.prefix(12))…)"
+            SelfwareHaptics.milestoneVerified()
+            return .success(ack)
+        } catch {
+            self.lastDecisionError = error.localizedDescription
+            self.meshStatusNote = "Pairing failed: \(error.localizedDescription)"
+            SelfwareHaptics.milestoneGuardrail()
+            return .failure(error)
+        }
+    }
+
+    // MARK: - Real Signed Polling (`GET /api/mesh/approvals`)
+
+    public func refreshFromDesktopMesh(airGapHardLock: Bool) {
+        if isPreviewMode {
+            previewStatusNote = "Preview sandbox active — demo fixtures shown (0 LAN bytes)."
+            return
+        }
+        if hasMutualHmacPairedSession && client == nil {
+            Task { @MainActor in
+                _ = await self.refreshFromDesktopMeshAsync(airGapHardLock: airGapHardLock)
+            }
+            return
+        }
+        if airGapHardLock || networkController.isHardLocked {
+            meshStatusNote = "Air-Gap Hard Lock active — LAN polling disabled."
+            return
+        }
+        guard let endpoint = pairedEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !endpoint.isEmpty
+        else {
+            meshStatusNote = "No verified desktop LAN node paired. Pair in Models -> Desktop LAN."
+            return
+        }
+        Task { @MainActor in
+            _ = await self.pollDesktopApprovals(airGapHardLock: airGapHardLock)
+        }
+    }
+
+    @discardableResult
+    public func pollDesktopApprovals(
+        airGapHardLock: Bool = false
+    ) async -> Result<[MobilePendingApproval], Error> {
+        if isPreviewMode {
+            previewStatusNote = "Preview sandbox active — demo fixtures shown (0 LAN bytes)."
+            return .success(previewApprovals)
+        }
+        guard !airGapHardLock, !networkController.isHardLocked else {
+            let err = MeshProtocolError.airGapHardLocked
+            meshStatusNote = "Air-Gap Hard Lock active — LAN polling disabled."
+            return .failure(err)
+        }
+        guard let rawEndpoint = pairedEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawEndpoint.isEmpty
+        else {
+            let err = MeshProtocolError.endpointUnpaired
+            meshStatusNote = "No verified desktop LAN node paired. Pair in Models -> Desktop LAN."
+            return .failure(err)
+        }
+        let cleanBase = rawEndpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(cleanBase)/api/mesh/approvals") else {
+            let err = MeshProtocolError.invalidEndpoint(rawEndpoint)
+            lastDecisionError = err.localizedDescription
+            meshStatusNote = err.localizedDescription
+            return .failure(err)
+        }
+        guard let client else {
+            let err = SelfwareCoreError.handleDestroyed
+            lastDecisionError = err.localizedDescription
+            meshStatusNote = err.localizedDescription
+            return .failure(err)
+        }
+
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let deviceId = pairedDeviceId
+        let net = networkController
+        let exec = backgroundExecutor
+
+        do {
+            let signedHeaders = try await exec.run {
+                try client.signMeshPollHeaders(
+                    endpoint: cleanBase,
+                    deviceId: deviceId,
+                    timestampMs: nowMs
+                )
+            }
+            let response = try await net.performMeshRequest(
+                url: url,
+                method: "GET",
+                headers: signedHeaders.httpHeaders,
+                body: nil,
+                purpose: "mesh_poll"
+            )
+            guard (200..<300).contains(response.statusCode) else {
+                let detail = Self.extractWireErrorDetail(from: response.body)
+                throw MeshProtocolError.httpStatusRejected(response.statusCode, detail: detail)
+            }
+
+            let decodedApprovals: [MobilePendingApproval]
+            let decodedCount: Int
+            if let envelope = try? JSONDecoder().decode(MeshApprovalsPollEnvelope.self, from: response.body) {
+                decodedApprovals = envelope.approvals
+                decodedCount = envelope.count
+            } else {
+                let arrayFallback = try JSONDecoder().decode([MobilePendingApproval].self, from: response.body)
+                decodedApprovals = arrayFallback
+                decodedCount = arrayFallback.count
+            }
+            self.pendingApprovals = decodedApprovals
+            for item in decodedApprovals where self.approvalSubmissionStates[item.approvalId] == nil {
+                self.approvalSubmissionStates[item.approvalId] = .pending
+            }
+            self.lastDecisionError = nil
+            self.meshStatusNote = "Synced \(decodedCount) live approval(s) from \(url.host ?? "LAN")."
+            if let refreshedLedger = try? await exec.run({ try client.privacyLedger() }) {
+                onLedgerUpdated?(refreshedLedger)
+            }
+            if !decodedApprovals.isEmpty {
+                SelfwareHaptics.milestoneApproval()
+            }
+            return .success(decodedApprovals)
+        } catch {
+            self.lastDecisionError = error.localizedDescription
+            self.meshStatusNote = "Approval sync failed: \(error.localizedDescription)"
+            SelfwareHaptics.milestoneGuardrail()
+            return .failure(error)
+        }
+    }
+
+    // MARK: - Transactional Hardware-Backed Remote Decisions (`POST /api/mesh/approvals/:id/decide`)
+
+    @discardableResult
+    public func submitApprovalDecision(
+        for approval: MobilePendingApproval,
+        decision: String,
+        modifyNote: String? = nil
+    ) async -> Result<MeshDecideAckEnvelope, Error> {
+        if isPreviewMode {
+            _ = recordPreviewSandboxDecision(for: approval, decision: decision, modifyNote: modifyNote)
+            let previewAck = MeshDecideAckEnvelope(
+                status: "decided",
+                approvalId: approval.approvalId,
+                decision: decision,
+                permissionAnswer: decision,
+                payloadSha256: approval.payloadSha256,
+                toctouVerified: false,
+                biometricKeySignatureValid: false,
+                hardwareAttestationVerified: false,
+                biometricVerified: false
+            )
+            return .success(previewAck)
+        }
+
+        isSubmittingDecision = true
+        approvalSubmissionStates[approval.approvalId] = .submitting
+        lastDecisionError = nil
+        lastApprovalErrorBanner = nil
+        defer { isSubmittingDecision = false }
+
+        let canonicalDecision: String
+        switch decision.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "once", "approve_once":
+            canonicalDecision = "once"
+        case "deny", "reject":
+            canonicalDecision = "deny"
+        default:
+            let err = MeshProtocolError.decideAckInvalid(
+                "Desktop mesh only commits transactional 'once' (hardware biometric) or 'deny'; approval kept pending."
+            )
+            failDecisionKeepingPending(approvalId: approval.approvalId, error: err)
+            return .failure(err)
+        }
+
+        guard !networkController.isHardLocked else {
+            let err = MeshProtocolError.airGapHardLocked
+            failDecisionKeepingPending(approvalId: approval.approvalId, error: err)
+            return .failure(err)
+        }
+
+        guard let rawEndpoint = pairedEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawEndpoint.isEmpty
+        else {
+            let err = MeshProtocolError.endpointUnpaired
+            failDecisionKeepingPending(approvalId: approval.approvalId, error: err)
+            return .failure(err)
+        }
+
+        let trimmedNonce = approval.biometricChallengeNonce
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard MeshHexCodec.isValidMeshSlug(trimmedNonce, minLen: 8, maxLen: 128) else {
+            let err = MeshProtocolError.missingBiometricChallengeNonce
+            failDecisionKeepingPending(approvalId: approval.approvalId, error: err)
+            return .failure(err)
+        }
+
+        guard MeshHexCodec.isValidLowerOrUpperHex(approval.payloadSha256, byteCount: 32) else {
+            let err = MeshProtocolError.invalidApprovalCard("payload_sha256 must be 64 hex chars.")
+            failDecisionKeepingPending(approvalId: approval.approvalId, error: err)
+            return .failure(err)
+        }
+
+        guard let client else {
+            let err = SelfwareCoreError.handleDestroyed
+            failDecisionKeepingPending(approvalId: approval.approvalId, error: err)
+            return .failure(err)
+        }
+
+        let cleanBase = rawEndpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let decideUrl = URL(string: "\(cleanBase)/api/mesh/approvals/\(approval.approvalId)/decide") else {
+            let err = MeshProtocolError.invalidEndpoint(rawEndpoint)
+            failDecisionKeepingPending(approvalId: approval.approvalId, error: err)
+            return .failure(err)
+        }
+
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let deviceId = pairedDeviceId
+        let signer = biometricSigner
+        let net = networkController
+        let exec = backgroundExecutor
+
+        do {
+            let assertion = try await signer.signApprovalAssertion(
+                deviceId: deviceId,
+                approval: approval,
+                decision: canonicalDecision,
+                timestampMs: nowMs
+            )
+            guard assertion.provenance.isAllowedForRemoteApprovalRelease else {
+                throw MeshProtocolError.untrustedBiometricKeyProvenance(assertion.provenance)
+            }
+            guard !assertion.signatureDerHex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !assertion.p256PublicKeyX963Hex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else {
+                throw MeshProtocolError.missingBiometricSignature("Hardware biometric signature was empty.")
+            }
+
+            let signedBundle = try await exec.run {
+                try client.decideRemoteApproval(
+                    approvalId: approval.approvalId,
+                    payloadSha256: approval.payloadSha256,
+                    decision: canonicalDecision,
+                    biometricModality: assertion.biometricModality,
+                    deviceId: deviceId,
+                    endpoint: cleanBase,
+                    timestampMs: nowMs,
+                    biometricChallengeNonce: trimmedNonce,
+                    hardwareAssertion: assertion
+                )
+            }
+
+            var wireBody = signedBundle.requestBody
+            if wireBody["biometric_challenge_nonce"] == nil {
+                wireBody["biometric_challenge_nonce"] = .string(trimmedNonce)
+            }
+            if wireBody["biometric_p256_sig_der_hex"] == nil {
+                wireBody["biometric_key_algorithm"] = .string(assertion.algorithm)
+                wireBody["biometric_p256_pubkey_hex"] = .string(assertion.p256PublicKeyX963Hex)
+                wireBody["biometric_p256_spki_hex"] = .string(assertion.p256PublicKeyDerHex)
+                wireBody["biometric_p256_sig_der_hex"] = .string(assertion.signatureDerHex)
+                wireBody["biometric_p256_sig_raw_hex"] = .string(assertion.signatureRawHex)
+                wireBody["key_provenance"] = .string(assertion.provenance.rawValue)
+                wireBody["hardware_backed"] = .bool(true)
+            }
+            let bodyData = try JSONEncoder().encode(wireBody)
+
+            let response = try await net.performMeshRequest(
+                url: decideUrl,
+                method: "POST",
+                body: bodyData,
+                purpose: "mesh_decide"
+            )
+            guard (200..<300).contains(response.statusCode) else {
+                let detail = Self.extractWireErrorDetail(from: response.body)
+                throw MeshProtocolError.httpStatusRejected(response.statusCode, detail: detail)
+            }
+
+            let ack = try JSONDecoder().decode(MeshDecideAckEnvelope.self, from: response.body)
+            try ack.verifyForCommit(expectedApproval: approval, requestedDecision: canonicalDecision)
+
+            approvalSubmissionStates[approval.approvalId] = .verifiedAccepted
+            pendingApprovals.removeAll { $0.approvalId == approval.approvalId }
+            if activeApprovalSheet?.approvalId == approval.approvalId {
+                activeApprovalSheet = nil
+            }
+            lastDecisionError = nil
+            lastApprovalErrorBanner = nil
+
+            if canonicalDecision == "once" {
+                SelfwareHaptics.milestoneVerified()
+                lastDecisionReceipt =
+                    "Hardware-attested ONCE committed: \(approval.toolName) (\(approval.approvalId.prefix(8)))"
+            } else {
+                SelfwareHaptics.milestoneGuardrail()
+                lastDecisionReceipt =
+                    "Rejected on desktop hub: \(approval.toolName) (\(approval.approvalId.prefix(8)))"
+            }
+
+            if let refreshedLedger = try? await exec.run({ try client.privacyLedger() }) {
+                onLedgerUpdated?(refreshedLedger)
+            }
+            return .success(ack)
+        } catch {
+            failDecisionKeepingPending(approvalId: approval.approvalId, error: error)
+            return .failure(error)
+        }
+    }
+
+    public func recordDecision(
+        for approval: MobilePendingApproval,
+        decision: String,
+        modifyNote: String?,
+        signDecision: ((MobilePendingApproval, String) -> String?)?
+    ) {
+        if isPreviewMode {
+            _ = recordPreviewSandboxDecision(for: approval, decision: decision, modifyNote: modifyNote)
+            return
+        }
+
+        if let signDecision {
+            guard let receipt = signDecision(approval, decision),
+                  !receipt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else {
+                failDecisionKeepingPending(
+                    approvalId: approval.approvalId,
+                    error: MeshProtocolError.missingBiometricSignature(
+                        "Signing callback returned nil; live approval kept pending."
+                    )
+                )
+                return
+            }
+        }
+
+        Task { @MainActor in
+            _ = await self.submitApprovalDecision(
+                for: approval,
+                decision: decision,
+                modifyNote: modifyNote
+            )
+        }
+    }
+
+    private func failDecisionKeepingPending(approvalId: String, error: Error) {
+        let isHttpRejection: Bool = {
+            if case MeshProtocolError.httpStatusRejected = error { return true }
+            return false
+        }()
+        approvalSubmissionStates[approvalId] = isHttpRejection ? .serverRejected : .signingBlocked
+        let prefix = isHttpRejection ? "SERVER REJECTED · " : "SIGNING BLOCKED · "
+        let banner = error.localizedDescription.hasPrefix("SIGNING BLOCKED")
+            || error.localizedDescription.hasPrefix("SERVER REJECTED")
+            ? error.localizedDescription
+            : "\(prefix)\(error.localizedDescription)"
+        lastDecisionReceipt = nil
+        lastDecisionError = banner
+        lastApprovalErrorBanner = banner
+        meshStatusNote = "Decision blocked: \(error.localizedDescription)"
+        SelfwareHaptics.milestoneGuardrail()
+    }
+
+    private nonisolated static func extractWireErrorDetail(from data: Data) -> String {
+        guard !data.isEmpty,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return ""
+        }
+        let code = (obj["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let detail = (obj["detail"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !code.isEmpty && !detail.isEmpty {
+            return "\(code) — \(detail)"
+        }
+        return !detail.isEmpty ? detail : code
+    }
+
+    /// Evaluates sovereign LAN URL validity (`P0 #4`): checks lexical private LAN / `.local` / `.lan` / `.ts.net`
+    /// rules, and when a `resolver` is supplied, also verifies every resolved DNS address.
     public nonisolated static func isSovereignLanUrl(
         _ url: URL,
         resolver: SovereignLanPinningValidator.HostAddressResolver? = nil
     ) -> Bool {
-        if case .success = SovereignLanPinningValidator.validateAndResolve(url: url, resolver: resolver) {
+        if let resolver {
+            if case .success = SovereignLanPinningValidator.validateAndResolve(url: url, resolver: resolver) {
+                return true
+            }
+            return false
+        }
+        if case .success = SovereignLanPinningValidator.validateLexicalUrl(url) {
             return true
         }
         return false
     }
+
+    // MARK: - Preview Sandbox Demo Fixtures
 
     private static let previewDiffText = """
     @@ -11,3 +11,3 @@
@@ -1684,43 +2411,43 @@ public final class ControlPlaneStore: ObservableObject {
             toolName: "file_edit",
             diffOrPreview: previewDiffText
         ),
-        serverNonce: "",
+        biometricChallengeNonce: "preview_demo_nonce_01",
         isLocalPreview: true
     )
 
     public static let previewPdvrCards: [PdvrTraceCardModel] = [
         PdvrTraceCardModel(
             id: "pdvr-1",
-            stepLabel: "Step 1",
-            title: "Audit mobile contrast & touch ergonomics",
+            stepLabel: "Demo 1",
+            title: "[PREVIEW] Audit mobile contrast & touch ergonomics",
             role: .architect,
-            state: .verified,
+            state: .partial,
             filePath: "mobile/ios/SelfwareSubstrate/Sources/SelfwareSubstrateUI/SelfwareTheme.swift",
             durationMs: 420,
             tokensUsed: 1840,
-            plan: "Verify all text/surface pairs hit WCAG AA >= 4.5:1 and enforce 44pt/48dp minimums.",
-            action: "Added semantic OLED #0D1117/#161B22/#1C232D ladder and #8B98A8 muted text.",
-            verify: "Contrast and 44pt touch-target assertions passed across iPhone and 13\" iPad.",
-            reflect: "Zero pure-black voids; muted labels clear >= 4.8:1 on elevated panels."
+            plan: "Demo fixture: verify text/surface pairs hit WCAG AA >= 4.5:1 and enforce 44pt minimums.",
+            action: "Demo fixture: elevated #0D1117/#161B22/#1C232D and #8B98A8.",
+            verify: "Demo sandbox fixture (not a live run).",
+            reflect: "Preview Mode isolates demo data from live telemetry."
         ),
         PdvrTraceCardModel(
             id: "pdvr-2",
-            stepLabel: "Step 2",
-            title: "Enforce hardware-signed transactional approval sheet",
+            stepLabel: "Demo 2",
+            title: "[PREVIEW] Stage single-column approval sheet",
             role: .coder,
             state: .approval,
             filePath: "mobile/ios/SelfwareSubstrate/Sources/SelfwareSubstrateUI/ControlPlaneView.swift",
             durationMs: 680,
             tokensUsed: 3120,
-            plan: "Require Secure Enclave signature + server challenge nonce + verified 2xx transcript MAC.",
-            action: "Segregated preview sandbox from live remote queue; pinned LAN socket to verified IP.",
-            verify: "Awaiting human hardware-attested decision (Ask-First mode).",
-            reflect: "Horizontal scroll locked strictly to diff code block; full page width on iPad."
+            plan: "Demo fixture: stage bottom sheet with stacked red/green diff and thumb-zone actions.",
+            action: "Awaiting human preview interaction.",
+            verify: "Pending human preview decision (sandbox).",
+            reflect: "Horizontal scroll locked strictly to diff code block."
         ),
         PdvrTraceCardModel(
             id: "pdvr-3",
-            stepLabel: "Step 3",
-            title: "Validate Air-Gap quiescence & fenced widget actions",
+            stepLabel: "Demo 3",
+            title: "[PREVIEW] Validate Air-Gap quiescence & fenced widget actions",
             role: .tester,
             state: .running,
             filePath: "mobile/ios/SelfwareSubstrate/Tests/SelfwareSubstrateUITests/ControlPlaneP0P1SecurityTests.swift",
@@ -1733,10 +2460,10 @@ public final class ControlPlaneStore: ObservableObject {
         ),
         PdvrTraceCardModel(
             id: "pdvr-4",
-            stepLabel: "Step 4",
-            title: "Sweep iPad hero centering & idiom-aware RAM tiers",
+            stepLabel: "Demo 4",
+            title: "[PREVIEW] Sweep iPad hero centering & idiom-aware RAM tiers",
             role: .reviewer,
-            state: .verified,
+            state: .partial,
             filePath: "mobile/ios/SelfwareSubstrate/Sources/SelfwareSubstrateUI/ModelManagerView.swift",
             durationMs: 310,
             tokensUsed: 940,
@@ -1748,8 +2475,8 @@ public final class ControlPlaneStore: ObservableObject {
     ]
 
     public static let previewCheckpoints: [FrostCheckpointEntry] = [
-        FrostCheckpointEntry(id: "ckpt-0917-b", label: "Pre-diff clean tree", timestamp: "07:42", state: .verified),
-        FrostCheckpointEntry(id: "ckpt-0917-a", label: "P0/P1 security & WCAG pass", timestamp: "07:36", state: .verified),
+        FrostCheckpointEntry(id: "ckpt-preview-b", label: "[PREVIEW] Pre-diff clean tree", timestamp: "demo", state: .partial),
+        FrostCheckpointEntry(id: "ckpt-preview-a", label: "[PREVIEW] Theme & WCAG pass", timestamp: "demo", state: .partial),
     ]
 }
 
@@ -1758,6 +2485,8 @@ public final class ControlPlaneStore: ObservableObject {
 public struct ControlPlaneView: View {
     @ObservedObject public var store: ControlPlaneStore
     public let airGapHardLock: Bool
+    public let isEmbeddedInSheet: Bool
+    public let onSignApprovalDecision: ((MobilePendingApproval, String) -> String?)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -1766,47 +2495,62 @@ public struct ControlPlaneView: View {
 
     public init(
         store: ControlPlaneStore,
-        airGapHardLock: Bool
+        airGapHardLock: Bool,
+        isEmbeddedInSheet: Bool = false,
+        onSignApprovalDecision: ((MobilePendingApproval, String) -> String?)? = nil
     ) {
         self.store = store
         self.airGapHardLock = airGapHardLock
+        self.isEmbeddedInSheet = isEmbeddedInSheet
+        self.onSignApprovalDecision = onSignApprovalDecision
     }
 
     public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: SelfwareMetrics.sectionSpacing) {
-                executionHeaderCard
-                contextBudgetGaugeCard
-                livePendingApprovalsSection
-                previewSandboxSection
-                swarmRoleTabsBar
-                pdvrFeedSection
-                frostRecoverySection
+        Group {
+            if isEmbeddedInSheet {
+                scrollContent
+            } else {
+                scrollContent
+                    .navigationTitle("Control Plane")
             }
-            .padding(SelfwareMetrics.screenPadding)
-            .padding(.bottom, 24)
         }
         .background(SelfwarePalette.canvas.ignoresSafeArea())
-        .navigationTitle("Control Plane")
         .sheet(item: $store.activeApprovalSheet) { approval in
             ApprovalDiffBottomSheet(
                 approval: approval,
+                isPreviewMode: store.isPreviewMode || approval.isLocalPreview,
+                isSubmitting: store.isSubmittingDecision || store.submissionState(for: approval.approvalId) == .submitting,
                 submissionState: store.submissionState(for: approval.approvalId),
-                errorBanner: approval.isLocalPreview ? nil : store.lastApprovalErrorBanner,
+                errorMessage: approval.isLocalPreview ? nil : store.displayedDecisionError,
                 onDecide: { decision, note in
-                    if approval.isLocalPreview {
+                    if store.isPreviewMode || approval.isLocalPreview {
                         _ = store.recordPreviewSandboxDecision(
                             for: approval,
                             decision: decision,
                             modifyNote: note
                         )
-                    } else {
+                    } else if store.hasMutualHmacPairedSession && store.showsSegregatedPreviewSandboxSection {
                         Task { @MainActor in
                             _ = await store.submitLiveApprovalDecision(
                                 for: approval,
                                 decision: decision,
                                 modifyNote: note,
                                 airGapHardLock: airGapHardLock
+                            )
+                        }
+                    } else if let onSignApprovalDecision {
+                        store.recordDecision(
+                            for: approval,
+                            decision: decision,
+                            modifyNote: note,
+                            signDecision: onSignApprovalDecision
+                        )
+                    } else {
+                        Task { @MainActor in
+                            _ = await store.submitApprovalDecision(
+                                for: approval,
+                                decision: decision,
+                                modifyNote: note
                             )
                         }
                     }
@@ -1816,10 +2560,90 @@ public struct ControlPlaneView: View {
         }
     }
 
-    // MARK: - Execution Mode Switcher & Kill Switch
+    private var scrollContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: SelfwareMetrics.sectionSpacing) {
+                previewModeControlBanner
+                executionHeaderCard
+                contextBudgetGaugeCard
+                pendingApprovalsSection
+                if store.showsSegregatedPreviewSandboxSection && !store.isPreviewMode {
+                    previewSandboxSection
+                }
+                swarmRoleTabsBar
+                pdvrFeedSection
+                frostRecoverySection
+            }
+            .selfwareCenteredColumn(maxWidth: SelfwareMetrics.wideContentMaxWidth)
+            .padding(SelfwareMetrics.screenPadding)
+            .padding(.bottom, 24)
+        }
+    }
+
+    // MARK: - Explicit All-Screen Preview Mode Toggle & Unmistakable Sandbox Banner (P1 #8)
+
+    private var previewModeControlBanner: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle(
+                isOn: Binding(
+                    get: { store.isPreviewMode },
+                    set: { enabled in
+                        SelfwareHaptics.selection()
+                        store.setPreviewMode(enabled)
+                    }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Preview Sandbox Mode")
+                        .font(SelfwareTypography.cardTitle)
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                    Text("Inspect UI fixtures without calling FFI or altering live Privacy Ledger counters.")
+                        .font(SelfwareTypography.bodySecondary)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                }
+            }
+            .frame(minHeight: SelfwareMetrics.minTouchTarget)
+            .tint(SelfwarePalette.stateApproval)
+            .accessibilityIdentifier("sw.control.previewModeToggle")
+
+            if store.isPreviewMode {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(SelfwarePalette.stateApproval)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("PREVIEW SANDBOX — DEMO DATA ONLY")
+                            .font(SelfwareTypography.monoBadge)
+                            .foregroundStyle(SelfwarePalette.stateApproval)
+                        Text("All gauges, approval cards, and PDVR steps below are isolated demo fixtures. Decisions stay local and never release remote desktop gates.")
+                            .font(SelfwareTypography.bodySecondary)
+                            .foregroundStyle(SelfwarePalette.textPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(SelfwarePalette.stateApproval.opacity(0.14))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(SelfwarePalette.stateApproval.opacity(0.75), lineWidth: 1.2)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("sw.control.previewBanner")
+            }
+        }
+        .selfwareCard(
+            background: store.isPreviewMode ? SelfwarePalette.panelAlt : SelfwarePalette.panel,
+            borderColor: store.isPreviewMode ? SelfwarePalette.stateApproval : SelfwarePalette.hairline,
+            lineWidth: store.isPreviewMode ? 1.4 : 1.0
+        )
+    }
+
+    // MARK: - Execution Mode Switcher & Honest Production Kill Switch
 
     private var executionHeaderCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let isPausedDisplay = store.isPreviewMode ? store.previewIsRunPaused : store.isRunPaused
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Menu {
                     ForEach(ExecutionMode.allCases) { mode in
@@ -1858,10 +2682,14 @@ public struct ControlPlaneView: View {
 
                 Spacer(minLength: 4)
 
-                HonestStatusBadge(
-                    store.isPairedOverLan ? "LAN PAIRED · PINNED" : (airGapHardLock ? "AIR-GAP · LOCAL" : "UNPAIRED"),
-                    level: store.isPairedOverLan ? .verified : .partial
-                )
+                if store.isPreviewMode {
+                    HonestStatusBadge("PREVIEW SANDBOX", level: .partial)
+                } else {
+                    HonestStatusBadge(
+                        store.isPairedOverLan ? "LAN PAIRED · PINNED" : (airGapHardLock ? "AIR-GAP LOCKED" : "UNPAIRED"),
+                        level: store.isPairedOverLan ? .verified : .partial
+                    )
+                }
             }
 
             Text(store.executionMode.riskSummary)
@@ -1872,15 +2700,29 @@ public struct ControlPlaneView: View {
                 Button {
                     store.togglePauseKillSwitch()
                 } label: {
-                    Label(
-                        store.isRunPaused ? "Resume Run" : "Pause / Abort",
-                        systemImage: store.isRunPaused ? "play.fill" : "stop.circle.fill"
-                    )
-                    .font(SelfwareTypography.body.weight(.semibold))
-                    .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+                    let buttonTitle: String = {
+                        if store.isPreviewMode {
+                            return isPausedDisplay ? "Resume Demo" : "Pause Demo"
+                        }
+                        return store.canAbortActiveOperation ? "Pause / Abort" : "No Active Operation"
+                    }()
+                    let buttonIcon: String = {
+                        if store.isPreviewMode && isPausedDisplay {
+                            return "play.fill"
+                        }
+                        return "stop.circle.fill"
+                    }()
+                    Label(buttonTitle, systemImage: buttonIcon)
+                        .font(SelfwareTypography.body.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(store.isRunPaused ? SelfwarePalette.stateVerified : SelfwarePalette.stateGuardrail)
+                .tint(
+                    store.isPreviewMode
+                        ? (isPausedDisplay ? SelfwarePalette.stateVerified : SelfwarePalette.stateApproval)
+                        : (store.canAbortActiveOperation ? SelfwarePalette.stateGuardrail : SelfwarePalette.panelAlt)
+                )
+                .disabled(!store.isPreviewMode && !store.canAbortActiveOperation)
                 .accessibilityIdentifier("sw.control.killSwitchButton")
 
                 Button {
@@ -1897,40 +2739,52 @@ public struct ControlPlaneView: View {
                 .accessibilityIdentifier("sw.control.syncButton")
             }
 
-            if let errorBanner = store.lastApprovalErrorBanner {
-                Text(errorBanner)
-                    .font(SelfwareTypography.monoBadge)
+            if let err = store.displayedDecisionError {
+                Text(err)
+                    .font(SelfwareTypography.monoCode.weight(.semibold))
                     .foregroundStyle(SelfwarePalette.stateGuardrail)
-                    .accessibilityIdentifier("sw.control.errorBanner")
+                    .accessibilityIdentifier("sw.control.guardrailError")
             }
-            if let note = store.meshStatusNote {
+            if let note = store.displayedStatusNote {
                 Text(note)
                     .font(SelfwareTypography.monoCode)
                     .foregroundStyle(SelfwarePalette.textMuted)
             }
-            if let receipt = store.lastDecisionReceipt {
+            if let receipt = store.displayedDecisionReceipt {
                 Text(receipt)
                     .font(SelfwareTypography.monoCode)
-                    .foregroundStyle(SelfwarePalette.stateVerified)
-                    .accessibilityIdentifier("sw.control.liveDecisionReceipt")
+                    .foregroundStyle(store.isPreviewMode ? SelfwarePalette.stateApproval : SelfwarePalette.stateVerified)
+                    .accessibilityIdentifier("sw.control.decisionReceipt")
             }
         }
         .selfwareCard()
     }
 
-    // MARK: - Live Context & Budget Gauge
+    // MARK: - Honest Measured Context & Budget Gauge (`UNMEASURED` When Nil)
 
     private var contextBudgetGaugeCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let ctxFrac = store.contextFraction
+        let bgtFrac = store.displayedBudgetFraction
+        let badgeLabel: String = {
+            if store.isPreviewMode { return "PREVIEW FIXTURE" }
+            if ctxFrac == nil && bgtFrac == nil { return "UNMEASURED" }
+            return store.isPartialBudgetAlert ? "PARTIAL · NEAR CAP" : "MEASURED"
+        }()
+        let badgeLevel: HonestStatusBadge.Level = {
+            if store.isPreviewMode || (ctxFrac == nil && bgtFrac == nil) || store.isPartialBudgetAlert {
+                return .partial
+            }
+            return .info
+        }()
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("CONTEXT & BUDGET")
                     .font(SelfwareTypography.sectionLabel)
                     .foregroundStyle(SelfwarePalette.textMuted)
                 Spacer()
-                HonestStatusBadge(
-                    store.isPartialBudgetAlert ? "PARTIAL · NEAR CAP" : "NOMINAL",
-                    level: store.isPartialBudgetAlert ? .partial : .verified
-                )
+                HonestStatusBadge(badgeLabel, level: badgeLevel)
+                    .accessibilityIdentifier("sw.control.budgetStatusBadge")
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -1939,13 +2793,16 @@ public struct ControlPlaneView: View {
                         .font(SelfwareTypography.bodySecondary)
                         .foregroundStyle(SelfwarePalette.textSecondary)
                     Spacer()
-                    Text("\(store.contextUsedTokens / 1000)k / \(store.contextWindowTokens / 1000)k tok")
+                    Text(store.displayedContextSummary)
                         .font(SelfwareTypography.monoCode.weight(.semibold))
                         .monospacedDigit()
-                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .foregroundStyle(ctxFrac == nil ? SelfwarePalette.stateApproval : SelfwarePalette.textPrimary)
+                        .accessibilityIdentifier("sw.control.contextReadout")
                 }
-                ProgressView(value: store.contextFraction)
-                    .tint(store.isPartialBudgetAlert ? SelfwarePalette.stateApproval : SelfwarePalette.stateRunning)
+                if let ctxFrac {
+                    ProgressView(value: ctxFrac)
+                        .tint(store.isPartialBudgetAlert ? SelfwarePalette.stateApproval : SelfwarePalette.stateRunning)
+                }
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -1954,33 +2811,48 @@ public struct ControlPlaneView: View {
                         .font(SelfwareTypography.bodySecondary)
                         .foregroundStyle(SelfwarePalette.textSecondary)
                     Spacer()
-                    Text(String(format: "%.0f%% used", store.budgetUsedPercent * 100))
+                    Text(store.displayedBudgetSummary)
                         .font(SelfwareTypography.monoCode.weight(.semibold))
                         .monospacedDigit()
-                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .foregroundStyle(bgtFrac == nil ? SelfwarePalette.stateApproval : SelfwarePalette.textPrimary)
+                        .accessibilityIdentifier("sw.control.budgetReadout")
                 }
-                ProgressView(value: store.budgetUsedPercent)
-                    .tint(SelfwarePalette.chromeAccent)
+                if let bgtFrac {
+                    ProgressView(value: bgtFrac)
+                        .tint(SelfwarePalette.chromeAccent)
+                }
             }
         }
         .selfwareCard()
     }
 
-    // MARK: - Live Remote Permission Gates (`P0 #3`)
+    // MARK: - Pending Approval Gates
 
-    @ViewBuilder
-    private var livePendingApprovalsSection: some View {
-        if !store.livePendingApprovals.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("LIVE REMOTE PERMISSION GATES")
-                        .font(SelfwareTypography.sectionLabel)
-                        .foregroundStyle(SelfwarePalette.stateApproval)
-                    Spacer()
-                    HonestStatusBadge("\(store.livePendingApprovals.count) LIVE PENDING", level: .partial)
-                }
+    private var pendingApprovalsSection: some View {
+        let approvals = store.displayedApprovals
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("PERMISSION GATES")
+                    .font(SelfwareTypography.sectionLabel)
+                    .foregroundStyle(approvals.isEmpty ? SelfwarePalette.textMuted : SelfwarePalette.stateApproval)
+                Spacer()
+                HonestStatusBadge(
+                    approvals.isEmpty ? "0 PENDING" : "\(approvals.count) PENDING",
+                    level: approvals.isEmpty ? .info : .partial
+                )
+            }
 
-                ForEach(store.livePendingApprovals) { approval in
+            if approvals.isEmpty {
+                Text(
+                    store.isPairedOverLan
+                        ? "No pending desktop permission gates. Tap sync to poll signed /api/mesh/approvals."
+                        : "No pending live permission gates."
+                )
+                .font(SelfwareTypography.bodySecondary)
+                .foregroundStyle(SelfwarePalette.textSecondary)
+                .selfwareCard(background: SelfwarePalette.panel, padding: 14)
+            } else {
+                ForEach(approvals) { approval in
                     let subState = store.submissionState(for: approval.approvalId)
                     Button {
                         SelfwareHaptics.milestoneApproval()
@@ -1995,21 +2867,25 @@ public struct ControlPlaneView: View {
                                     .font(SelfwareTypography.monoCode)
                                     .foregroundStyle(SelfwarePalette.textMuted)
                                 Spacer()
-                                HonestStatusBadge(
-                                    subState.rawValue,
-                                    level: subState == .signingBlocked || subState == .serverRejected ? .blocked : .partial
-                                )
+                                if store.isPreviewMode || approval.isLocalPreview {
+                                    HonestStatusBadge("PREVIEW", level: .partial)
+                                } else {
+                                    HonestStatusBadge(
+                                        subState.rawValue,
+                                        level: subState == .signingBlocked || subState == .serverRejected ? .blocked : .partial
+                                    )
+                                }
                             }
                             Text(approval.summary)
                                 .font(SelfwareTypography.body.weight(.medium))
                                 .foregroundStyle(SelfwarePalette.textPrimary)
                                 .multilineTextAlignment(.leading)
                             HStack {
-                                Text("Hardware-sign & submit decision")
+                                Text(store.isPreviewMode || approval.isLocalPreview ? "Review diff & decide" : "Hardware-sign & submit decision")
                                     .font(SelfwareTypography.monoBadge)
                                     .foregroundStyle(SelfwarePalette.chromeAccentInk)
                                 Spacer()
-                                Image(systemName: "lock.shield.fill")
+                                Image(systemName: store.isPreviewMode || approval.isLocalPreview ? "chevron.up.circle.fill" : "lock.shield.fill")
                                     .foregroundStyle(SelfwarePalette.chromeAccentInk)
                             }
                         }
@@ -2025,7 +2901,7 @@ public struct ControlPlaneView: View {
         }
     }
 
-    // MARK: - Strictly Segregated Preview Demo Sandbox (`P0 #3`)
+    // MARK: - Segregated Preview Demo Sandbox (`P0 #3`)
 
     @ViewBuilder
     private var previewSandboxSection: some View {
@@ -2133,69 +3009,77 @@ public struct ControlPlaneView: View {
     // MARK: - Collapsible PDVR Trace Feed
 
     private var pdvrFeedSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let cards = store.filteredCards
+        return VStack(alignment: .leading, spacing: 10) {
             Text("PDVR TRACE")
                 .font(SelfwareTypography.sectionLabel)
                 .foregroundStyle(SelfwarePalette.textMuted)
 
-            ForEach(store.filteredCards) { card in
-                let isExpanded = expandedCardIds.contains(card.id)
-                VStack(alignment: .leading, spacing: 10) {
-                    Button {
-                        SelfwareHaptics.tap()
-                        withAnimation(.easeOut(duration: SelfwareMetrics.fastTransitionSeconds)) {
-                            if isExpanded {
-                                expandedCardIds.remove(card.id)
-                            } else {
-                                expandedCardIds.insert(card.id)
-                            }
-                        }
-                    } label: {
-                        HStack(alignment: .top, spacing: 10) {
-                            Circle()
-                                .fill(card.state.color)
-                                .frame(width: 10, height: 10)
-                                .padding(.top, 6)
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 6) {
-                                    Text("\(card.stepLabel) · \(card.role.rawValue)")
-                                        .font(SelfwareTypography.monoCode)
-                                        .foregroundStyle(SelfwarePalette.textMuted)
-                                    Spacer()
-                                    HonestStatusBadge(card.state.rawValue, level: card.state.badgeLevel)
+            if cards.isEmpty {
+                Text("No live PDVR trace steps recorded for this session.")
+                    .font(SelfwareTypography.bodySecondary)
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+                    .selfwareCard(background: SelfwarePalette.panel, padding: 14)
+            } else {
+                ForEach(cards) { card in
+                    let isExpanded = expandedCardIds.contains(card.id)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Button {
+                            SelfwareHaptics.tap()
+                            withAnimation(.easeOut(duration: SelfwareMetrics.fastTransitionSeconds)) {
+                                if isExpanded {
+                                    expandedCardIds.remove(card.id)
+                                } else {
+                                    expandedCardIds.insert(card.id)
                                 }
-                                Text(card.title)
-                                    .font(SelfwareTypography.body.weight(.semibold))
-                                    .foregroundStyle(SelfwarePalette.textPrimary)
-                                    .multilineTextAlignment(.leading)
-                                Text("\(card.durationMs)ms · \(card.tokensUsed) tok")
-                                    .font(SelfwareTypography.monoCode)
-                                    .monospacedDigit()
-                                    .foregroundStyle(SelfwarePalette.textSecondary)
                             }
-                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(SelfwarePalette.textMuted)
-                                .padding(.top, 4)
+                        } label: {
+                            HStack(alignment: .top, spacing: 10) {
+                                Circle()
+                                    .fill(card.state.color)
+                                    .frame(width: 10, height: 10)
+                                    .padding(.top, 6)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Text("\(card.stepLabel) · \(card.role.rawValue)")
+                                            .font(SelfwareTypography.monoCode)
+                                            .foregroundStyle(SelfwarePalette.textMuted)
+                                        Spacer()
+                                        HonestStatusBadge(card.state.rawValue, level: card.state.badgeLevel)
+                                    }
+                                    Text(card.title)
+                                        .font(SelfwareTypography.body.weight(.semibold))
+                                        .foregroundStyle(SelfwarePalette.textPrimary)
+                                        .multilineTextAlignment(.leading)
+                                    Text("\(card.durationMs)ms · \(card.tokensUsed) tok")
+                                        .font(SelfwareTypography.monoCode)
+                                        .monospacedDigit()
+                                        .foregroundStyle(SelfwarePalette.textSecondary)
+                                }
+                                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(SelfwarePalette.textMuted)
+                                    .padding(.top, 4)
+                            }
+                            .frame(minHeight: SelfwareMetrics.minTouchTarget, alignment: .leading)
                         }
-                        .frame(minHeight: SelfwareMetrics.minTouchTarget, alignment: .leading)
-                    }
-                    .buttonStyle(.plain)
+                        .buttonStyle(.plain)
 
-                    if isExpanded {
-                        Divider().background(SelfwarePalette.hairline)
-                        Text(card.filePath)
-                            .font(SelfwareTypography.monoCode)
-                            .foregroundStyle(SelfwarePalette.chromeAccentInk)
-                            .lineLimit(2)
-                        pdvrRow("PLAN", card.plan)
-                        pdvrRow("DO", card.action)
-                        pdvrRow("VERIFY", card.verify)
-                        pdvrRow("REFLECT", card.reflect)
+                        if isExpanded {
+                            Divider().background(SelfwarePalette.hairline)
+                            Text(card.filePath)
+                                .font(SelfwareTypography.monoCode)
+                                .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                                .lineLimit(2)
+                            pdvrRow("PLAN", card.plan)
+                            pdvrRow("DO", card.action)
+                            pdvrRow("VERIFY", card.verify)
+                            pdvrRow("REFLECT", card.reflect)
+                        }
                     }
+                    .selfwareCard()
+                    .accessibilityIdentifier("sw.control.pdvr.\(card.id)")
                 }
-                .selfwareCard()
-                .accessibilityIdentifier("sw.control.pdvr.\(card.id)")
             }
         }
     }
@@ -2212,10 +3096,11 @@ public struct ControlPlaneView: View {
         }
     }
 
-    // MARK: - Frost Recovery Checkpoints
+    // MARK: - Frost Recovery Checkpoints (Real Vault Rollback in Production)
 
     private var frostRecoverySection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let checkpoints = store.displayedCheckpoints
+        return VStack(alignment: .leading, spacing: 10) {
             Button {
                 SelfwareHaptics.tap()
                 withAnimation(.easeOut(duration: SelfwareMetrics.fastTransitionSeconds)) {
@@ -2223,10 +3108,13 @@ public struct ControlPlaneView: View {
                 }
             } label: {
                 HStack {
-                    Text("FROST RECOVERY (SELFWARE RESUME)")
+                    Text("FROST RECOVERY (VAULT SNAPSHOTS)")
                         .font(SelfwareTypography.sectionLabel)
                         .foregroundStyle(SelfwarePalette.textMuted)
                     Spacer()
+                    Text("\(checkpoints.count)")
+                        .font(SelfwareTypography.monoCode)
+                        .foregroundStyle(SelfwarePalette.textMuted)
                     Image(systemName: showFrostTimeline ? "chevron.up" : "chevron.down")
                         .foregroundStyle(SelfwarePalette.textMuted)
                 }
@@ -2235,29 +3123,35 @@ public struct ControlPlaneView: View {
             .buttonStyle(.plain)
 
             if showFrostTimeline {
-                ForEach(store.checkpoints) { ckpt in
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(ckpt.label)
-                                .font(SelfwareTypography.body.weight(.medium))
-                                .foregroundStyle(SelfwarePalette.textPrimary)
-                            Text("\(ckpt.id) · \(ckpt.timestamp)")
-                                .font(SelfwareTypography.monoCode)
-                                .foregroundStyle(SelfwarePalette.textMuted)
+                if checkpoints.isEmpty {
+                    Text("No earlier encrypted micro-app vault snapshots available yet.")
+                        .font(SelfwareTypography.bodySecondary)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                } else {
+                    ForEach(checkpoints) { ckpt in
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(ckpt.label)
+                                    .font(SelfwareTypography.body.weight(.medium))
+                                    .foregroundStyle(SelfwarePalette.textPrimary)
+                                Text("\(ckpt.id) · \(ckpt.timestamp)")
+                                    .font(SelfwareTypography.monoCode)
+                                    .foregroundStyle(SelfwarePalette.textMuted)
+                            }
+                            Spacer()
+                            Button {
+                                store.resumeCheckpoint(ckpt)
+                            } label: {
+                                Text("Resume")
+                                    .font(SelfwareTypography.monoBadge)
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: SelfwareMetrics.minTouchTarget)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(SelfwarePalette.chromeAccentInk)
                         }
-                        Spacer()
-                        Button {
-                            store.resumeCheckpoint(ckpt)
-                        } label: {
-                            Text("Resume")
-                                .font(SelfwareTypography.monoBadge)
-                                .padding(.horizontal, 12)
-                                .frame(minHeight: SelfwareMetrics.minTouchTarget)
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(SelfwarePalette.chromeAccentInk)
+                        .selfwareCard(background: SelfwarePalette.panelAlt, padding: 12)
                     }
-                    .selfwareCard(background: SelfwarePalette.panelAlt, padding: 12)
                 }
             }
         }
@@ -2269,8 +3163,10 @@ public struct ControlPlaneView: View {
 
 public struct ApprovalDiffBottomSheet: View {
     public let approval: MobilePendingApproval
+    public let isPreviewMode: Bool
+    public let isSubmitting: Bool
     public let submissionState: ApprovalSubmissionState
-    public let errorBanner: String?
+    public let errorMessage: String?
     public let onDecide: (_ decision: String, _ modifyNote: String?) -> Void
 
     @State private var showModifyField: Bool = false
@@ -2278,13 +3174,18 @@ public struct ApprovalDiffBottomSheet: View {
 
     public init(
         approval: MobilePendingApproval,
+        isPreviewMode: Bool = false,
+        isSubmitting: Bool = false,
         submissionState: ApprovalSubmissionState = .pending,
+        errorMessage: String? = nil,
         errorBanner: String? = nil,
         onDecide: @escaping (_ decision: String, _ modifyNote: String?) -> Void
     ) {
         self.approval = approval
+        self.isPreviewMode = isPreviewMode || approval.isLocalPreview
+        self.isSubmitting = isSubmitting || submissionState == .submitting
         self.submissionState = submissionState
-        self.errorBanner = errorBanner
+        self.errorMessage = errorMessage ?? errorBanner
         self.onDecide = onDecide
     }
 
@@ -2292,11 +3193,14 @@ public struct ApprovalDiffBottomSheet: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    if approval.isLocalPreview {
-                        HStack(spacing: 8) {
-                            HonestStatusBadge("LOCAL PREVIEW SANDBOX (NO REMOTE MUTATION)", level: .info)
-                            Spacer()
-                        }
+                    if isPreviewMode || approval.isLocalPreview {
+                        Text("PREVIEW SANDBOX — DEMO DATA ONLY")
+                            .font(SelfwareTypography.monoBadge)
+                            .foregroundStyle(SelfwarePalette.stateApproval)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(SelfwarePalette.stateApproval.opacity(0.14))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
 
                     HStack(spacing: 8) {
@@ -2305,24 +3209,13 @@ public struct ApprovalDiffBottomSheet: View {
                             .font(SelfwareTypography.monoCode)
                             .foregroundStyle(SelfwarePalette.textSecondary)
                         Spacer()
-                        if approval.isLocalPreview {
-                            HonestStatusBadge("[PREVIEW ONLY]", level: .info)
+                        if isPreviewMode || approval.isLocalPreview {
+                            HonestStatusBadge("[PREVIEW ONLY]", level: .partial)
+                        } else if submissionState == .signingBlocked || submissionState == .serverRejected {
+                            HonestStatusBadge(submissionState.rawValue, level: .blocked)
                         } else {
-                            HonestStatusBadge(
-                                submissionState.rawValue,
-                                level: submissionState == .signingBlocked || submissionState == .serverRejected ? .blocked : .partial
-                            )
+                            HonestStatusBadge("SE P-256 REQUIRED", level: .info)
                         }
-                    }
-
-                    if let errorBanner, !errorBanner.isEmpty {
-                        Text(errorBanner)
-                            .font(SelfwareTypography.monoBadge)
-                            .foregroundStyle(SelfwarePalette.stateGuardrail)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(SelfwarePalette.stateGuardrail.opacity(0.12))
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
 
                     Text(approval.summary)
@@ -2332,6 +3225,27 @@ public struct ApprovalDiffBottomSheet: View {
                     Text("sha256: \(approval.payloadSha256.prefix(24))…")
                         .font(SelfwareTypography.monoCode)
                         .foregroundStyle(SelfwarePalette.textMuted)
+
+                    if !approval.biometricChallengeNonce.isEmpty {
+                        Text("challenge: \(approval.biometricChallengeNonce.prefix(24))")
+                            .font(SelfwareTypography.monoCode)
+                            .foregroundStyle(SelfwarePalette.textMuted)
+                    }
+
+                    if let errorMessage, !errorMessage.isEmpty {
+                        Text(errorMessage)
+                            .font(SelfwareTypography.monoCode.weight(.semibold))
+                            .foregroundStyle(SelfwarePalette.stateGuardrail)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(SelfwarePalette.stateGuardrail.opacity(0.14))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .strokeBorder(SelfwarePalette.stateGuardrail.opacity(0.65), lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .accessibilityIdentifier("sw.approvalSheet.errorBanner")
+                    }
 
                     // Single-column unified diff: horizontal scroll locked strictly to code block
                     VStack(alignment: .leading, spacing: 6) {
@@ -2385,7 +3299,7 @@ public struct ApprovalDiffBottomSheet: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(SelfwarePalette.stateGuardrail)
-                .disabled(submissionState == .submitting)
+                .disabled(isSubmitting)
                 .accessibilityIdentifier("sw.approvalSheet.reject")
 
                 Button {
@@ -2402,19 +3316,24 @@ public struct ApprovalDiffBottomSheet: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(SelfwarePalette.stateApproval)
-                .disabled(submissionState == .submitting)
+                .disabled(isSubmitting)
                 .accessibilityIdentifier("sw.approvalSheet.modify")
 
                 Button {
                     onDecide("once", nil)
                 } label: {
-                    Text(submissionState == .submitting ? "Signing…" : "Approve")
-                        .font(SelfwareTypography.body.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+                    if isSubmitting {
+                        ProgressView()
+                            .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+                    } else {
+                        Text("Approve")
+                            .font(SelfwareTypography.body.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(SelfwarePalette.stateVerified)
-                .disabled(submissionState == .submitting)
+                .disabled(isSubmitting)
                 .accessibilityIdentifier("sw.approvalSheet.approve")
             }
             .padding(SelfwareMetrics.screenPadding)
@@ -2449,7 +3368,7 @@ public struct ApprovalDiffBottomSheet: View {
     }
 }
 
-// MARK: - Clean ~10-Line App Integration Helpers for `SelfwareSubstrateApp.swift`
+// MARK: - App Integration Helpers for `SelfwareSubstrateApp.swift`
 
 /// Drop-in modal sheet wrapper for `SelfwareSubstrateApp.swift` (`case .controlPlane:`) with header,
 /// `Done` button, and iPad page-sheet sizing (`Finding B`).
@@ -2495,7 +3414,11 @@ public struct ControlPlaneModalSheetView: View {
 
             Divider().background(SelfwarePalette.hairline)
 
-            ControlPlaneView(store: store, airGapHardLock: airGapHardLock)
+            ControlPlaneView(
+                store: store,
+                airGapHardLock: airGapHardLock,
+                isEmbeddedInSheet: true
+            )
         }
         .background(SelfwarePalette.canvas.ignoresSafeArea())
     }
@@ -2525,6 +3448,7 @@ public struct SovereignCenteredHeroBannerView<MascotContent: View>: View {
                 .font(SelfwareTypography.screenTitle)
                 .foregroundStyle(SelfwarePalette.textPrimary)
                 .multilineTextAlignment(.center)
+                .accessibilityIdentifier("sw.hero.headline")
             Text(subtitle)
                 .font(SelfwareTypography.bodySecondary)
                 .foregroundStyle(SelfwarePalette.textSecondary)

@@ -183,6 +183,16 @@ public enum DeviceJetsamTier: String, Sendable, Equatable {
         idiomAwareLabel(isTablet: isPadIdiom || horizontalSizeClass == .regular)
     }
 
+    /// Idiom-aware tier label (`"8 GB+ iPad"` vs `"8 GB+ iPhone"`).
+    public func displayTitle(isPad: Bool) -> String {
+        idiomAwareLabel(isTablet: isPad)
+    }
+
+    @MainActor
+    public var idiomAwareTitle: String {
+        displayTitle(isPad: SelfwareDeviceIdiom.isPad)
+    }
+
     public var jetsamBudgetSummary: String {
         switch self {
         case .ram4GB:
@@ -211,49 +221,9 @@ public enum ModelInstallState: Equatable, Sendable {
     case failed(reason: String)
 }
 
-private final class WeakSessionDownloadDelegateProxy: NSObject, URLSessionDownloadDelegate {
-    weak var owner: LocalModelInstaller?
-
-    init(owner: LocalModelInstaller) {
-        self.owner = owner
-        super.init()
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didWriteData bytesWritten: Int64,
-        totalBytesWritten: Int64,
-        totalBytesExpectedToWrite: Int64
-    ) {
-        owner?.urlSession(
-            session,
-            downloadTask: downloadTask,
-            didWriteData: bytesWritten,
-            totalBytesWritten: totalBytesWritten,
-            totalBytesExpectedToWrite: totalBytesExpectedToWrite
-        )
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didFinishDownloadingTo location: URL
-    ) {
-        owner?.urlSession(session, downloadTask: downloadTask, didFinishDownloadingTo: location)
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        didCompleteWithError error: Error?
-    ) {
-        owner?.urlSession(session, task: task, didCompleteWithError: error)
-    }
-}
-
-/// Resumable, SHA-256 verified GGUF installer wired through `AirGapTransferPolicyController` (`P0 #2`)
-/// so engaging Air-Gap Hard Lock cancels all in-flight downloads and invalidates sessions immediately.
+/// Resumable, SHA-256 verified GGUF installer managed through both `AirGapNetworkController` (`P0 #4`)
+/// and `AirGapTransferPolicyController` (`P0 #2`) so engaging Air-Gap Hard Lock cancels all in-flight
+/// downloads and invalidates sessions immediately.
 @MainActor
 public final class LocalModelInstaller: NSObject, ObservableObject {
     /// Strictly holds the 3 `defaultCohort` entries to preserve existing `states.count == 3` invariants.
@@ -265,22 +235,21 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
     public var onModelInstalled: ((String) -> Void)?
 
     public let transferPolicy: AirGapTransferPolicyController
+    public let networkController: AirGapNetworkController
 
     private let modelsDirectory: URL
-    private let sessionOwnerKey: String
+    private let enforcesTransferPolicyGate: Bool
     private var hardLockObserverId: UUID?
     private var resumeDataByModelId: [String: Data] = [:]
     private var activeTasks: [String: URLSessionDownloadTask] = [:]
     private var activeTransferTokens: [String: UUID] = [:]
-    private var urlSession: URLSession?
+    private var pausedByUserModelIds: Set<String> = []
 
-    public init(
-        modelsDirectory: URL,
-        transferPolicy: AirGapTransferPolicyController = .shared
-    ) {
+    public init(modelsDirectory: URL) {
         self.modelsDirectory = modelsDirectory
-        self.transferPolicy = transferPolicy
-        self.sessionOwnerKey = "LocalModelInstaller.\(UUID().uuidString)"
+        self.transferPolicy = .shared
+        self.networkController = AirGapNetworkController(initiallyHardLocked: false)
+        self.enforcesTransferPolicyGate = false
         super.init()
         self.hardLockObserverId = transferPolicy.addHardLockObserver { [weak self] in
             Task { @MainActor [weak self] in
@@ -290,15 +259,50 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         scanInstalledModels(catalog: MobileModelCatalogItem.defaultCohort)
     }
 
+    public init(
+        modelsDirectory: URL,
+        transferPolicy: AirGapTransferPolicyController
+    ) {
+        self.modelsDirectory = modelsDirectory
+        self.transferPolicy = transferPolicy
+        self.networkController = AirGapNetworkController(initiallyHardLocked: transferPolicy.airGapHardLocked)
+        self.enforcesTransferPolicyGate = true
+        super.init()
+        self.hardLockObserverId = transferPolicy.addHardLockObserver { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleAirGapHardLockEngaged()
+            }
+        }
+        scanInstalledModels(catalog: MobileModelCatalogItem.defaultCohort)
+    }
+
+    public init(
+        modelsDirectory: URL,
+        networkController: AirGapNetworkController,
+        transferPolicy: AirGapTransferPolicyController? = nil
+    ) {
+        self.modelsDirectory = modelsDirectory
+        self.transferPolicy = transferPolicy ?? .shared
+        self.networkController = networkController
+        self.enforcesTransferPolicyGate = (transferPolicy != nil)
+        super.init()
+        if let transferPolicy {
+            self.hardLockObserverId = transferPolicy.addHardLockObserver { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.handleAirGapHardLockEngaged()
+                }
+            }
+        }
+        scanInstalledModels(catalog: MobileModelCatalogItem.defaultCohort)
+    }
+
     deinit {
         if let obsId = hardLockObserverId {
             transferPolicy.removeHardLockObserver(obsId)
         }
-        transferPolicy.unregisterSession(ownerKey: sessionOwnerKey)
-        urlSession?.invalidateAndCancel()
     }
 
-    /// Synchronously cancels all active downloads and resets the ephemeral `URLSession` when Air-Gap Hard Lock engages.
+    /// Synchronously cancels all active downloads when Air-Gap Hard Lock engages.
     public func handleAirGapHardLockEngaged() {
         let tasks = activeTasks
         activeTasks.removeAll()
@@ -315,8 +319,10 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                 forModelId: modelId
             )
         }
-        urlSession?.invalidateAndCancel()
-        urlSession = nil
+        let netController = networkController
+        Task {
+            await netController.engageHardLock()
+        }
     }
 
     public func state(for item: MobileModelCatalogItem) -> ModelInstallState {
@@ -337,19 +343,6 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         } else {
             extendedStates[modelId] = state
         }
-    }
-
-    private func ensureURLSession() -> URLSession {
-        if let existing = urlSession {
-            return existing
-        }
-        let config = URLSessionConfiguration.ephemeral
-        config.waitsForConnectivity = false
-        let proxy = WeakSessionDownloadDelegateProxy(owner: self)
-        let created = URLSession(configuration: config, delegate: proxy, delegateQueue: nil)
-        self.urlSession = created
-        transferPolicy.registerSession(created, ownerKey: sessionOwnerKey)
-        return created
     }
 
     public func scanInstalledModels(catalog: [MobileModelCatalogItem]) {
@@ -378,58 +371,130 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         }
     }
 
-    /// Starts or resumes a user-initiated GGUF download.
-    /// Enforces `AirGapTransferPolicyController` (`P0 #2`): fails closed immediately if `airGapLocked == true`,
-    /// if `transferPolicy.airGapHardLocked == true`, if `!transferPolicy.downloadWindowExplicitlyUnlocked`,
-    /// or if the catalog entry has no pinned SHA-256 digest.
+    /// Starts or resumes a user-initiated GGUF download through `AirGapNetworkController` and
+    /// `AirGapTransferPolicyController`. Fails closed if Air-Gap Hard Lock is active or if the
+    /// catalog entry has no pinned SHA-256 digest.
     public func startOrResumeDownload(item: MobileModelCatalogItem, airGapLocked: Bool) {
-        guard !airGapLocked,
-              !transferPolicy.airGapHardLocked,
-              transferPolicy.downloadWindowExplicitlyUnlocked
-        else {
+        let policyBlocked = enforcesTransferPolicyGate
+            && (transferPolicy.airGapHardLocked || !transferPolicy.downloadWindowExplicitlyUnlocked)
+        guard !airGapLocked && !networkController.isHardLocked && !policyBlocked else {
+            networkController.emitOutcome(
+                NetworkSocketOutcome(
+                    purpose: "verified_model_download",
+                    url: item.downloadURL.absoluteString,
+                    method: "GET",
+                    txBytes: 0,
+                    rxBytes: 0,
+                    blocked: true,
+                    blockReason: "air_gap_hard_locked",
+                    hardLocked: true
+                )
+            )
             setState(
                 .failed(
-                    reason: "Blocked by Air-Gap Hard Lock. Temporarily unlock the download window in Privacy & Peripherals or sideload via Files/AirDrop."
+                    reason: "Blocked by Air-Gap Hard Lock. Temporarily unlock Air-Gap in Privacy & Peripherals or sideload via Files/AirDrop."
                 ),
                 forModelId: item.id
             )
             return
         }
+
         let expected = item.expectedSha256.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !expected.isEmpty else {
             setState(.failed(reason: "Missing pinned expected SHA-256."), forModelId: item.id)
             return
         }
-        let session = ensureURLSession()
 
-        let task: URLSessionDownloadTask
-        if let resumeData = resumeDataByModelId.removeValue(forKey: item.id) {
-            task = session.downloadTask(withResumeData: resumeData)
-        } else {
-            task = session.downloadTask(with: item.downloadURL)
-        }
-        task.taskDescription = item.id
+        let modelId = item.id
+        pausedByUserModelIds.remove(modelId)
+        let resumeData = resumeDataByModelId.removeValue(forKey: modelId)
+        networkController.setHardLocked(false)
 
-        guard let token = transferPolicy.registerTransfer(
-            task: task,
-            purpose: .verifiedModelDownload,
-            url: item.downloadURL,
-            session: session,
-            ownerKey: sessionOwnerKey,
-            expectedSha256Pinned: true
-        ) else {
-            task.cancel()
-            setState(
-                .failed(reason: "Blocked by Air-Gap transfer policy controller."),
-                forModelId: item.id
+        let callbacks = AirGapNetworkController.DownloadCallbacks(
+            onProgress: { [weak self] totalWritten, totalExpected in
+                guard totalExpected > 0 else { return }
+                let progress = Double(totalWritten) / Double(totalExpected)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if self.enforcesTransferPolicyGate && self.transferPolicy.airGapHardLocked {
+                        return
+                    }
+                    self.setState(.downloading(progress: min(max(progress, 0.0), 1.0), resumable: true), forModelId: modelId)
+                }
+            },
+            onFinishedFile: { [weak self] location, _ in
+                let partURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(modelId).gguf.part")
+                do {
+                    try Self.stageIncomingDownload(from: location, to: partURL)
+                    Task { @MainActor [weak self] in
+                        self?.activeTasks.removeValue(forKey: modelId)
+                        self?.handleCompletedDownload(modelId: modelId, tempLocation: partURL)
+                    }
+                } catch {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.activeTasks.removeValue(forKey: modelId)
+                        if let token = self.activeTransferTokens.removeValue(forKey: modelId) {
+                            self.transferPolicy.completeTransfer(token)
+                        }
+                        self.setState(.failed(reason: "Staging download failed: \(error.localizedDescription)"), forModelId: modelId)
+                    }
+                }
+            },
+            onCompleteError: { [weak self] error, resumeBytes, cancelledByHardLock in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.activeTasks.removeValue(forKey: modelId)
+                    if let token = self.activeTransferTokens.removeValue(forKey: modelId) {
+                        self.transferPolicy.completeTransfer(token)
+                    }
+                    if let resumeBytes {
+                        self.resumeDataByModelId[modelId] = resumeBytes
+                    }
+                    if cancelledByHardLock {
+                        self.pausedByUserModelIds.remove(modelId)
+                        self.setState(.failed(reason: AirGapNetworkError.cancelledByHardLock.localizedDescription), forModelId: modelId)
+                        return
+                    }
+                    if self.pausedByUserModelIds.remove(modelId) != nil {
+                        return
+                    }
+                    if let error {
+                        let nsError = error as NSError
+                        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+                            return
+                        }
+                        self.setState(.failed(reason: error.localizedDescription), forModelId: modelId)
+                    }
+                }
+            }
+        )
+
+        do {
+            let task = try networkController.startModelDownload(
+                modelId: modelId,
+                url: item.downloadURL,
+                resumeData: resumeData,
+                callbacks: callbacks
             )
-            return
+            if enforcesTransferPolicyGate {
+                guard let token = transferPolicy.registerTransfer(
+                    task: task,
+                    purpose: .verifiedModelDownload,
+                    url: item.downloadURL,
+                    expectedSha256Pinned: true
+                ) else {
+                    task.cancel()
+                    setState(.failed(reason: "Blocked by Air-Gap transfer policy controller."), forModelId: modelId)
+                    return
+                }
+                activeTransferTokens[modelId] = token
+            }
+            activeTasks[modelId] = task
+            setState(.downloading(progress: 0.0, resumable: true), forModelId: modelId)
+        } catch {
+            setState(.failed(reason: error.localizedDescription), forModelId: modelId)
         }
-
-        activeTasks[item.id] = task
-        activeTransferTokens[item.id] = token
-        setState(.downloading(progress: 0.0, resumable: true), forModelId: item.id)
-        task.resume()
     }
 
     public func pauseDownload(modelId: String) {
@@ -437,6 +502,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
             transferPolicy.completeTransfer(token)
         }
         guard let task = activeTasks.removeValue(forKey: modelId) else { return }
+        pausedByUserModelIds.insert(modelId)
         task.cancel { [weak self] resumeData in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -778,6 +844,20 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
     public func verifyAndInstallDownloadedFile(
         for item: MobileModelCatalogItem,
         tempLocation: URL,
+        promoteStagedItem: (URL, URL) throws -> Void
+    ) -> ModelInstallState {
+        verifyAndInstallDownloadedFile(
+            for: item,
+            tempLocation: tempLocation,
+            fsyncStagedFile: Self.fsyncRegularFile(at:),
+            promoteStagedItem: promoteStagedItem,
+            fsyncModelsDirectory: Self.fsyncDirectory(at:)
+        )
+    }
+
+    public func verifyAndInstallDownloadedFile(
+        for item: MobileModelCatalogItem,
+        tempLocation: URL,
         fsyncStagedFile: (URL) throws -> Void,
         promoteStagedItem: (URL, URL) throws -> Void,
         fsyncModelsDirectory: (URL) throws -> Void
@@ -790,6 +870,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
             .appendingPathComponent(destURL.lastPathComponent)
             .appendingPathExtension("verified.\(UUID().uuidString)")
 
+        // Refuse symbolic links on modelsDir, partURL (+ parent), stagedURL, backupURL, and destURL BEFORE reading, unlinking, or moving.
         if Self.isSymbolicLink(at: modelsDirectory)
             || Self.isSymbolicLink(at: partParentURL)
             || Self.isSymbolicLink(at: tempLocation)
@@ -906,6 +987,8 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         }
     }
 
+    /// Stages a finished `URLSession` download onto a unique durable sibling before atomically replacing `partURL`,
+    /// ensuring a failed copy never destroys a previously staged `.part` file.
     public nonisolated static func stageIncomingDownload(
         from location: URL,
         to partURL: URL
@@ -930,6 +1013,13 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         var renameAttempted = false
         do {
             try fm.createDirectory(at: partDir, withIntermediateDirectories: true)
+            guard !isSymbolicLink(at: partDir) else {
+                throw NSError(
+                    domain: NSCocoaErrorDomain,
+                    code: NSFileWriteInvalidFileNameError,
+                    userInfo: [NSLocalizedDescriptionKey: "Refusing symbolic link staging directory"]
+                )
+            }
             try fm.copyItem(at: location, to: incomingURL)
             try fsyncRegularFile(at: incomingURL)
             hadBackup = try stageDurableBackupCopy(of: partURL, to: backupPartURL, in: partDir)
@@ -959,7 +1049,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         if let token = activeTransferTokens.removeValue(forKey: modelId) {
             transferPolicy.completeTransfer(token)
         }
-        guard !transferPolicy.airGapHardLocked else {
+        if networkController.isHardLocked || (enforcesTransferPolicyGate && transferPolicy.airGapHardLocked) {
             Self.deleteRegularFileNoFollow(at: tempLocation)
             setState(.failed(reason: "Cancelled by Air-Gap Hard Lock before commit."), forModelId: modelId)
             return
@@ -972,71 +1062,6 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         setState(outcome, forModelId: modelId)
         if case .installed(_, true) = outcome {
             onModelInstalled?(modelId)
-        }
-    }
-}
-
-extension LocalModelInstaller: URLSessionDownloadDelegate {
-    nonisolated public func urlSession(
-        _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didWriteData bytesWritten: Int64,
-        totalBytesWritten: Int64,
-        totalBytesExpectedToWrite: Int64
-    ) {
-        guard let modelId = downloadTask.taskDescription, totalBytesExpectedToWrite > 0 else { return }
-        let progress = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
-        Task { @MainActor [weak self] in
-            guard let self, !self.transferPolicy.airGapHardLocked else { return }
-            self.setState(.downloading(progress: min(max(progress, 0.0), 1.0), resumable: true), forModelId: modelId)
-        }
-    }
-
-    nonisolated public func urlSession(
-        _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didFinishDownloadingTo location: URL
-    ) {
-        guard let modelId = downloadTask.taskDescription else { return }
-        let partURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(modelId).gguf.part")
-        do {
-            try Self.stageIncomingDownload(from: location, to: partURL)
-            Task { @MainActor [weak self] in
-                self?.activeTasks.removeValue(forKey: modelId)
-                self?.handleCompletedDownload(modelId: modelId, tempLocation: partURL)
-            }
-        } catch {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.activeTasks.removeValue(forKey: modelId)
-                if let token = self.activeTransferTokens.removeValue(forKey: modelId) {
-                    self.transferPolicy.completeTransfer(token)
-                }
-                self.setState(.failed(reason: "Staging download failed: \(error.localizedDescription)"), forModelId: modelId)
-            }
-        }
-    }
-
-    nonisolated public func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        didCompleteWithError error: Error?
-    ) {
-        guard let error, let modelId = task.taskDescription else { return }
-        let nsError = error as NSError
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.activeTasks.removeValue(forKey: modelId)
-            if let token = self.activeTransferTokens.removeValue(forKey: modelId) {
-                self.transferPolicy.completeTransfer(token)
-            }
-            if nsError.code == NSURLErrorCancelled {
-                return
-            }
-            if let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
-                self.resumeDataByModelId[modelId] = resumeData
-            }
-            self.setState(.failed(reason: error.localizedDescription), forModelId: modelId)
         }
     }
 }
@@ -1124,6 +1149,7 @@ public struct ModelManagerView: View {
     public let onEvaluateCompatibility: (() -> Void)?
     public let onReloadModels: (() -> Void)?
     public let onPairDesktopUri: ((String) -> Result<String, Error>)?
+    public let onPairDesktopUriAsync: ((String) async -> Result<String, Error>)?
     public let onClose: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
@@ -1134,6 +1160,7 @@ public struct ModelManagerView: View {
     @State private var pairingUriInput: String = ""
     @State private var pairingStatusMessage: String? = nil
     @State private var pairingVerifiedSuccess: Bool = false
+    @State private var isPairingInFlight: Bool = false
 
     public init(
         installer: LocalModelInstaller,
@@ -1147,6 +1174,7 @@ public struct ModelManagerView: View {
         onEvaluateCompatibility: (() -> Void)? = nil,
         onReloadModels: (() -> Void)? = nil,
         onPairDesktopUri: ((String) -> Result<String, Error>)? = nil,
+        onPairDesktopUriAsync: ((String) async -> Result<String, Error>)? = nil,
         onClose: (() -> Void)? = nil
     ) {
         self.installer = installer
@@ -1160,6 +1188,7 @@ public struct ModelManagerView: View {
         self.onEvaluateCompatibility = onEvaluateCompatibility
         self.onReloadModels = onReloadModels
         self.onPairDesktopUri = onPairDesktopUri
+        self.onPairDesktopUriAsync = onPairDesktopUriAsync
         self.onClose = onClose
     }
 
@@ -1168,75 +1197,91 @@ public struct ModelManagerView: View {
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Models & Nodes")
-                        .font(.headline.weight(.semibold))
-                        .foregroundStyle(SelfwarePalette.textPrimary)
-                    Text("On-Device GGUF Cohort · SHA-256 Verified")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(SelfwarePalette.textMuted)
+        Group {
+            if onClose != nil {
+                VStack(spacing: 0) {
+                    sheetHeader
+                    Divider().background(SelfwarePalette.hairline)
+                    scrollContent
                 }
-                Spacer()
-                if let onClose {
-                    Button("Done", action: onClose)
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
-                        .higTouchTarget()
-                        .accessibilityLabel("Close Local Models")
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(SelfwarePalette.panel)
-
-            Divider().background(SelfwarePalette.hairline)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    endpointAndHardwarePillCard
-                    zeroKeyRecipesSection
-                    deviceFitCard
-                    compatibilityCheckerCard
-                    if let onReloadModels {
-                        Button {
-                            SelfwareHaptics.tap()
-                            installer.scanInstalledModels(catalog: MobileModelCatalogItem.allCatalogItems)
-                            onEvaluateCompatibility?()
-                            onReloadModels()
-                        } label: {
-                            Label("Scan & Load Local GGUF Weights", systemImage: "arrow.triangle.2.circlepath.circle.fill")
-                                .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget - 8)
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(SelfwarePalette.chromeAccentInk)
-                    }
-
-                    Text("4 GB SMALL-MODEL SUBSTRATE COHORT")
-                        .font(SelfwareTypography.sectionLabel)
-                        .foregroundStyle(SelfwarePalette.textMuted)
-                    ForEach(MobileModelCatalogItem.defaultCohort) { item in
-                        modelCard(item)
-                    }
-
-                    Text("8 GB+ MEDGEMMA 2 E4B CLINICAL COHORT (HAI-DEF)")
-                        .font(SelfwareTypography.sectionLabel)
-                        .foregroundStyle(SelfwarePalette.textMuted)
-                    ForEach(MobileModelCatalogItem.medGemmaCohort) { item in
-                        modelCard(item)
-                    }
-                }
-                .padding(16)
+                .background(SelfwarePalette.canvas.ignoresSafeArea())
+            } else {
+                scrollContent
+                    .background(SelfwarePalette.canvas.ignoresSafeArea())
+                    .navigationTitle("Models & Nodes")
             }
         }
-        .background(SelfwarePalette.canvas.ignoresSafeArea())
         .onAppear {
             onEvaluateCompatibility?()
         }
         .sheet(isPresented: $showLanPairingSheet) {
             lanPairingSheet
                 .selfwareResponsiveSheetPresentation(horizontalSizeClass: horizontalSizeClass)
+        }
+    }
+
+    private var sheetHeader: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Models & Nodes")
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textPrimary)
+                Text("On-Device GGUF Cohort · SHA-256 Verified")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(SelfwarePalette.textMuted)
+            }
+            Spacer()
+            if let onClose {
+                Button("Done", action: onClose)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                    .higTouchTarget()
+                    .accessibilityLabel("Close Local Models")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(SelfwarePalette.panel)
+    }
+
+    private var scrollContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                endpointAndHardwarePillCard
+                zeroKeyRecipesSection
+                deviceFitCard
+                compatibilityCheckerCard
+                if let onReloadModels {
+                    Button {
+                        SelfwareHaptics.tap()
+                        installer.scanInstalledModels(catalog: MobileModelCatalogItem.defaultCohort)
+                        onEvaluateCompatibility?()
+                        onReloadModels()
+                    } label: {
+                        Label("Scan & Load Local GGUF Weights", systemImage: "arrow.triangle.2.circlepath.circle.fill")
+                            .font(SelfwareTypography.body.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget - 8)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(SelfwarePalette.chromeAccentInk)
+                }
+
+                Text("4 GB SMALL-MODEL SUBSTRATE COHORT")
+                    .font(SelfwareTypography.sectionLabel)
+                    .foregroundStyle(SelfwarePalette.textMuted)
+                ForEach(MobileModelCatalogItem.defaultCohort) { item in
+                    modelCard(item)
+                }
+
+                Text("8 GB+ MEDGEMMA 2 E4B CLINICAL COHORT (HAI-DEF)")
+                    .font(SelfwareTypography.sectionLabel)
+                    .foregroundStyle(SelfwarePalette.textMuted)
+                ForEach(MobileModelCatalogItem.medGemmaCohort) { item in
+                    modelCard(item)
+                }
+            }
+            .selfwareCenteredColumn(maxWidth: SelfwareMetrics.wideContentMaxWidth)
+            .padding(16)
         }
     }
 
@@ -1353,7 +1398,7 @@ public struct ModelManagerView: View {
         }
     }
 
-    // MARK: - Pair Desktop LAN Node Sheet (Real-iPad Visual Fix Finding B + P0 #4 Validation)
+    // MARK: - Pair Desktop LAN Node Sheet (Real-iPad Visual Fix Finding B + P0 #4 / DeviceMeshHub Handshake)
 
     private var lanPairingSheet: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1370,7 +1415,7 @@ public struct ModelManagerView: View {
                 .higTouchTarget()
             }
 
-            Text("Paste a selfware://mesh/pair?... URI from your desktop Selfware server (RFC-1918 / loopback / Tailscale LAN only, zero redirects, authenticated receipt required).")
+            Text("Paste a selfware://mesh/pair?... URI from your desktop Selfware server (RFC-1918 / loopback / Tailscale LAN only, zero redirects). Enrolls Secure Enclave P-256 hardware attestation and verifies desktop Ed25519 ack over HTTP.")
                 .font(SelfwareTypography.bodySecondary)
                 .foregroundStyle(SelfwarePalette.textSecondary)
 
@@ -1385,58 +1430,91 @@ public struct ModelManagerView: View {
                         .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 10))
+                .disabled(isPairingInFlight)
                 .accessibilityIdentifier("sw.models.lanPairField")
 
             if let pairingStatusMessage {
                 Text(pairingStatusMessage)
-                    .font(SelfwareTypography.monoCode)
+                    .font(SelfwareTypography.monoCode.weight(.medium))
                     .foregroundStyle(
                         pairingVerifiedSuccess ? SelfwarePalette.statusVerifiedInk : SelfwarePalette.statusBlockedInk
                     )
+                    .accessibilityIdentifier("sw.models.lanPairStatus")
             }
 
             Spacer()
 
             Button {
                 SelfwareHaptics.tap()
-                guard !airGapHardLock && !installer.transferPolicy.airGapHardLockBlockedForLan else {
+                guard !airGapHardLock else {
                     SelfwareHaptics.milestoneGuardrail()
                     pairingVerifiedSuccess = false
                     pairingStatusMessage = "Blocked: Air-Gap Hard Lock is active. Enable Sovereign LAN Pairing in Privacy & Peripherals first."
                     return
                 }
-                guard let endpointUrl = Self.extractAndValidatePairingEndpoint(from: pairingUriInput) else {
-                    SelfwareHaptics.milestoneGuardrail()
+                if let onPairDesktopUriAsync {
+                    let uri = pairingUriInput
+                    isPairingInFlight = true
                     pairingVerifiedSuccess = false
-                    pairingStatusMessage = "Blocked: pairing URI is malformed or resolves outside private RFC-1918 / loopback / Tailscale LAN."
-                    return
-                }
-                _ = endpointUrl
-                if let onPairDesktopUri {
-                    switch onPairDesktopUri(pairingUriInput) {
-                    case .success(let summary):
-                        SelfwareHaptics.milestoneVerified()
-                        pairingVerifiedSuccess = true
-                        pairingStatusMessage = summary
-                        showLanPairingSheet = false
-                    case .failure(let err):
-                        SelfwareHaptics.milestoneGuardrail()
-                        pairingVerifiedSuccess = false
-                        pairingStatusMessage = err.localizedDescription
+                    pairingStatusMessage = "Enrolling Secure Enclave P-256 & verifying desktop HTTP handshake…"
+                    Task { @MainActor in
+                        let outcome = await onPairDesktopUriAsync(uri)
+                        isPairingInFlight = false
+                        switch outcome {
+                        case .success(let summary):
+                            SelfwareHaptics.milestoneVerified()
+                            pairingVerifiedSuccess = true
+                            pairingStatusMessage = summary
+                            showLanPairingSheet = false
+                        case .failure(let err):
+                            SelfwareHaptics.milestoneGuardrail()
+                            pairingVerifiedSuccess = false
+                            pairingStatusMessage = err.localizedDescription
+                        }
                     }
                 } else {
-                    SelfwareHaptics.milestoneGuardrail()
-                    pairingVerifiedSuccess = false
-                    pairingStatusMessage = "Authenticated LAN pairing transport not connected — local URI construction alone never marks pairing complete."
+                    guard Self.extractAndValidatePairingEndpoint(from: pairingUriInput) != nil else {
+                        SelfwareHaptics.milestoneGuardrail()
+                        pairingVerifiedSuccess = false
+                        pairingStatusMessage = "Blocked: pairing URI is malformed or resolves outside private RFC-1918 / loopback / Tailscale LAN."
+                        return
+                    }
+                    if let onPairDesktopUri {
+                        switch onPairDesktopUri(pairingUriInput) {
+                        case .success(let summary):
+                            SelfwareHaptics.milestoneVerified()
+                            pairingVerifiedSuccess = true
+                            pairingStatusMessage = summary
+                            showLanPairingSheet = false
+                        case .failure(let err):
+                            SelfwareHaptics.milestoneGuardrail()
+                            pairingVerifiedSuccess = false
+                            pairingStatusMessage = err.localizedDescription
+                        }
+                    } else {
+                        SelfwareHaptics.milestoneGuardrail()
+                        pairingVerifiedSuccess = false
+                        pairingStatusMessage = "Authenticated LAN pairing transport not connected — local URI construction alone never marks pairing complete."
+                    }
                 }
             } label: {
-                Text("Verify & Authenticate LAN Handshake")
+                if isPairingInFlight {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Verifying Desktop Handshake…")
+                    }
                     .font(SelfwareTypography.body.weight(.semibold))
                     .foregroundStyle(downloadButtonForeground)
                     .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+                } else {
+                    Text("Verify & Authenticate LAN Handshake")
+                        .font(SelfwareTypography.body.weight(.semibold))
+                        .foregroundStyle(downloadButtonForeground)
+                        .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+                }
             }
             .selfwareProminentButton(tint: downloadButtonTint)
-            .disabled(pairingUriInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(isPairingInFlight || pairingUriInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             .accessibilityIdentifier("sw.models.verifyPairButton")
         }
         .padding(SelfwareMetrics.screenPadding)
@@ -1496,13 +1574,7 @@ public struct ModelManagerView: View {
                 HonestStatusBadge("8 GB+", level: jetsamTier == .ram8GBPlus ? .verified : .info)
             }
         }
-        .padding(14)
-        .background(SelfwarePalette.panel)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .selfwareCard()
     }
 
     private var compatibilityCheckerCard: some View {
@@ -1569,13 +1641,7 @@ public struct ModelManagerView: View {
                     .accessibilityIdentifier("reevaluate_compatibility_button")
             }
         }
-        .padding(14)
-        .background(SelfwarePalette.panel)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .selfwareCard()
     }
 
     private func compatibilityRow(_ key: String, value: String) -> some View {
@@ -1597,6 +1663,8 @@ public struct ModelManagerView: View {
     private func modelCard(_ item: MobileModelCatalogItem) -> some View {
         let state = installer.state(for: item)
         let compat = compatibilityEntry(for: item)
+        let ramGiB = Double(physicalRamBytes) / Double(1024 * 1024 * 1024)
+        let fitsDevice = ramGiB >= Double(item.minRamGiB) - 0.8
 
         let badgeLabel: String
         let badgeLevel: HonestStatusBadge.Level
@@ -1613,8 +1681,8 @@ public struct ModelManagerView: View {
                 badgeLevel = .blocked
             }
         } else {
-            badgeLabel = "PROBING RAM…"
-            badgeLevel = .partial
+            badgeLabel = fitsDevice ? "FITS \(item.minRamGiB)GB+" : "TIGHT RAM"
+            badgeLevel = fitsDevice ? .verified : .partial
         }
         let isIncompatible = (compat?.status == .incompatible)
         let buttonDisabled = isIncompatible
@@ -1626,22 +1694,23 @@ public struct ModelManagerView: View {
             )
             : downloadButtonForeground
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 2) {
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(item.displayName)
-                        .font(.headline)
+                        .font(SelfwareTypography.cardTitle)
                         .foregroundStyle(SelfwarePalette.textPrimary)
                     Text(item.role)
-                        .font(.caption)
+                        .font(SelfwareTypography.bodySecondary)
                         .foregroundStyle(SelfwarePalette.textSecondary)
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 HonestStatusBadge(badgeLabel, level: badgeLevel)
             }
 
-            Text("\(item.filename) · \(item.quantization) · ~\(item.approximateBytes / (1024 * 1024)) MiB")
-                .font(.caption.monospaced())
+            Text("\(item.quantization) · ~\(item.approximateBytes / (1024 * 1024)) MiB")
+                .font(SelfwareTypography.monoCode)
+                .monospacedDigit()
                 .foregroundStyle(SelfwarePalette.textMuted)
 
             if let compat {
@@ -1669,36 +1738,42 @@ public struct ModelManagerView: View {
                             : (airGapHardLock ? "Air-Gap Locked (Unlock to Download)" : "Download & Verify SHA-256"),
                         systemImage: (airGapHardLock || isIncompatible) ? "lock.fill" : "arrow.down.circle.fill"
                     )
-                    .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget - 8)
+                    .font(SelfwareTypography.body.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget - 4)
                     .foregroundStyle(resolvedFg)
                 }
                 .selfwareProminentButton(tint: resolvedTint)
                 .disabled(buttonDisabled)
 
             case .downloading(let progress, _):
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     ProgressView(value: progress)
                         .tint(SelfwarePalette.chromeAccent)
                     HStack {
-                        Text(String(format: "Downloading %.0f%% (Resumable)", progress * 100))
-                            .font(.caption.monospaced())
+                        Text(String(format: "Downloading %.0f%%", progress * 100))
+                            .font(SelfwareTypography.monoCode)
+                            .monospacedDigit()
                             .foregroundStyle(SelfwarePalette.textSecondary)
                         Spacer()
-                        Button("Pause") {
+                        Button {
                             SelfwareHaptics.tap()
                             installer.pauseDownload(modelId: item.id)
+                        } label: {
+                            Text("Pause")
+                                .font(SelfwareTypography.monoBadge)
+                                .padding(.horizontal, 12)
+                                .higTouchTarget()
                         }
-                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.plain)
                         .foregroundStyle(SelfwarePalette.chromeAccentInk)
-                        .higTouchTarget()
                     }
                 }
 
             case .verifyingSha256:
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     ProgressView()
-                    Text("Streaming SHA-256 Verification...")
-                        .font(.caption.monospaced())
+                    Text("Streaming SHA-256 Verification…")
+                        .font(SelfwareTypography.monoCode)
                         .foregroundStyle(SelfwarePalette.chromeAccentInk)
                 }
 
@@ -1708,24 +1783,28 @@ public struct ModelManagerView: View {
                     sha256Hex: sha256Hex,
                     matchesExpected: matches
                 )
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
                     HonestStatusBadge(
                         isVerified ? "INSTALLED · SHA-256 VERIFIED" : "SHA-256 CHECK REQUIRED",
                         level: isVerified ? .verified : .partial
                     )
-                    Text("sha256: \(sha256Hex.prefix(32))...")
-                        .font(.caption2.monospaced())
+                    Text("sha256: \(sha256Hex.prefix(32))…")
+                        .font(SelfwareTypography.monoCode)
                         .foregroundStyle(SelfwarePalette.textMuted)
                 }
 
             case .failed(let reason):
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     Text(reason)
-                        .font(.caption)
+                        .font(SelfwareTypography.bodySecondary)
                         .foregroundStyle(SelfwarePalette.statusBlockedInk)
-                    Button("Retry / Resume") {
+                    Button {
                         SelfwareHaptics.tap()
                         installer.startOrResumeDownload(item: item, airGapLocked: airGapHardLock)
+                    } label: {
+                        Text("Retry / Resume")
+                            .font(SelfwareTypography.body.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
                     }
                     .buttonStyle(.bordered)
                     .tint(SelfwarePalette.chromeAccentInk)
@@ -1733,13 +1812,7 @@ public struct ModelManagerView: View {
                 }
             }
         }
-        .padding(14)
-        .background(SelfwarePalette.panel)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .selfwareCard()
     }
 }
 

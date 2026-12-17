@@ -3012,8 +3012,11 @@ fn test_gate_prompt_file_neutralises_hidden_unicode_like_a_tool_result() {
 
 #[tokio::test]
 async fn test_apply_scouted_endpoint_switches_client_and_never_leaks_hosted_api_key() {
-    let _env = crate::test_support::EnvGuard::capture(&["SELFWARE_LOCAL_API_KEY"]);
+    let _tok = crate::token_count::IsolatedTokenizerGuard::isolate_for_test(Some("mock-model"));
+    let _env =
+        crate::test_support::EnvGuard::capture(&["SELFWARE_LOCAL_API_KEY", "SELFWARE_MODEL"]);
     std::env::remove_var("SELFWARE_LOCAL_API_KEY");
+    std::env::remove_var("SELFWARE_MODEL");
     let server = MockLlmServer::builder().with_response("ok").build().await;
     let mut config = mock_agent_config("https://ivo.ngrok.dev/v1".to_string(), false);
     config.api_key = Some(crate::config::RedactedString::new(
@@ -3043,6 +3046,7 @@ async fn test_apply_scouted_endpoint_switches_client_and_never_leaks_hosted_api_
         context_length: Some(65536),
         latency_ms: 4,
         profile_name: None,
+        health_verified: true,
     };
     agent
         .apply_scouted_endpoint(&unprofiled)
@@ -3063,6 +3067,7 @@ async fn test_apply_scouted_endpoint_switches_client_and_never_leaks_hosted_api_
         context_length: Some(524288),
         latency_ms: 2,
         profile_name: Some("lan".to_string()),
+        health_verified: false,
     };
     agent
         .apply_scouted_endpoint(&profiled)

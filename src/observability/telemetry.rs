@@ -333,6 +333,29 @@ pub(crate) fn prepare_safe_tracing_log_dir(
     Ok(())
 }
 
+/// Validate whether an OTLP exporter endpoint is allowed under the current
+/// process offline mode latch. In `--offline` / `SELFWARE_OFFLINE` mode, only
+/// loopback OTLP collectors (`127.0.0.1`, `::1`, `[::1]`, `localhost`) are
+/// permitted; non-loopback OTLP endpoints fail closed with
+/// `offline_egress_blocked`.
+pub fn validate_otlp_endpoint_for_active_mode(endpoint: &str) -> anyhow::Result<()> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("OTEL_EXPORTER_OTLP_ENDPOINT is empty");
+    }
+    if crate::boot::offline_fallback::is_process_offline_mode()
+        && !crate::boot::offline_fallback::is_offline_loopback_url(trimmed)
+    {
+        return Err(anyhow::Error::new(
+            crate::boot::offline_fallback::OfflineEgressBlockedError::for_endpoint(
+                "otlp_telemetry_exporter",
+                trimmed,
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Initialize with custom filter string, file log rotation, and OpenTelemetry
 pub fn init_tracing_with_filter(filter: &str) {
     // Skip if already initialized
@@ -381,20 +404,51 @@ pub fn init_tracing_with_filter(filter: &str) {
             .with(file_layer);
 
         if let Ok(endpoint) = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
-            #[cfg(feature = "telemetry")]
-            {
-                use opentelemetry_otlp::WithExportConfig;
-                if let Ok(tracer) = opentelemetry_otlp::new_pipeline()
-                    .tracing()
-                    .with_exporter(
-                        opentelemetry_otlp::new_exporter()
-                            .tonic()
-                            .with_endpoint(endpoint),
-                    )
-                    .install_batch(opentelemetry_sdk::runtime::Tokio)
-                {
-                    let telemetry = tracing_opentelemetry::layer().with_tracer(tracer);
-                    let _ = subscriber.with(telemetry).try_init();
+            match validate_otlp_endpoint_for_active_mode(&endpoint) {
+                Ok(()) => {
+                    #[cfg(feature = "telemetry")]
+                    {
+                        use opentelemetry_otlp::WithExportConfig;
+                        if let Ok(tracer) = opentelemetry_otlp::new_pipeline()
+                            .tracing()
+                            .with_exporter(
+                                opentelemetry_otlp::new_exporter()
+                                    .tonic()
+                                    .with_endpoint(endpoint),
+                            )
+                            .install_batch(opentelemetry_sdk::runtime::Tokio)
+                        {
+                            let telemetry = tracing_opentelemetry::layer().with_tracer(tracer);
+                            let _ = subscriber.with(telemetry).try_init();
+                            if let Some(err) = log_dir_err {
+                                tracing::warn!(
+                                    "Refused file log appender in {}: {}",
+                                    log_dir.display(),
+                                    err
+                                );
+                            }
+                            return; // Early return to avoid double init
+                        }
+                    }
+                    #[cfg(not(feature = "telemetry"))]
+                    {
+                        let _ = endpoint;
+                        let _ = subscriber.try_init();
+                        if let Some(err) = log_dir_err {
+                            tracing::warn!(
+                                "Refused file log appender in {}: {}",
+                                log_dir.display(),
+                                err
+                            );
+                        }
+                        tracing::warn!(
+                            "OTEL_EXPORTER_OTLP_ENDPOINT is set, but selfware was built without `--features telemetry`; OTLP export is inactive"
+                        );
+                        return;
+                    }
+                }
+                Err(offline_err) => {
+                    let _ = subscriber.try_init();
                     if let Some(err) = log_dir_err {
                         tracing::warn!(
                             "Refused file log appender in {}: {}",
@@ -402,24 +456,9 @@ pub fn init_tracing_with_filter(filter: &str) {
                             err
                         );
                     }
-                    return; // Early return to avoid double init
+                    tracing::warn!("Disabled remote OTLP exporter: {}", offline_err);
+                    return;
                 }
-            }
-            #[cfg(not(feature = "telemetry"))]
-            {
-                let _ = endpoint;
-                let _ = subscriber.try_init();
-                if let Some(err) = log_dir_err {
-                    tracing::warn!(
-                        "Refused file log appender in {}: {}",
-                        log_dir.display(),
-                        err
-                    );
-                }
-                tracing::warn!(
-                    "OTEL_EXPORTER_OTLP_ENDPOINT is set, but selfware was built without `--features telemetry`; OTLP export is inactive"
-                );
-                return;
             }
         }
 
@@ -451,6 +490,21 @@ pub struct Metrics {
     pub tool_executions: AtomicU64,
     pub tool_errors: AtomicU64,
     pub tokens_processed: AtomicU64,
+    pub incomplete_tokens_processed: AtomicU64,
+    pub workflow_prompt_tokens: AtomicU64,
+    pub workflow_completion_tokens: AtomicU64,
+    pub workflow_total_tokens: AtomicU64,
+    pub workflow_unmetered_llm_calls: AtomicU64,
+    pub workflow_prompt_incomplete_tokens: AtomicU64,
+    pub workflow_completion_incomplete_tokens: AtomicU64,
+    pub workflow_total_incomplete_tokens: AtomicU64,
+    pub workflow_llm_prompt_tokens: AtomicU64,
+    pub workflow_llm_completion_tokens: AtomicU64,
+    pub workflow_llm_total_tokens: AtomicU64,
+    pub workflow_llm_unmetered_requests: AtomicU64,
+    pub workflow_llm_prompt_incomplete_tokens: AtomicU64,
+    pub workflow_llm_completion_incomplete_tokens: AtomicU64,
+    pub workflow_llm_total_incomplete_tokens: AtomicU64,
 }
 
 static METRICS: Metrics = Metrics {
@@ -459,6 +513,21 @@ static METRICS: Metrics = Metrics {
     tool_executions: AtomicU64::new(0),
     tool_errors: AtomicU64::new(0),
     tokens_processed: AtomicU64::new(0),
+    incomplete_tokens_processed: AtomicU64::new(0),
+    workflow_prompt_tokens: AtomicU64::new(0),
+    workflow_completion_tokens: AtomicU64::new(0),
+    workflow_total_tokens: AtomicU64::new(0),
+    workflow_unmetered_llm_calls: AtomicU64::new(0),
+    workflow_prompt_incomplete_tokens: AtomicU64::new(0),
+    workflow_completion_incomplete_tokens: AtomicU64::new(0),
+    workflow_total_incomplete_tokens: AtomicU64::new(0),
+    workflow_llm_prompt_tokens: AtomicU64::new(0),
+    workflow_llm_completion_tokens: AtomicU64::new(0),
+    workflow_llm_total_tokens: AtomicU64::new(0),
+    workflow_llm_unmetered_requests: AtomicU64::new(0),
+    workflow_llm_prompt_incomplete_tokens: AtomicU64::new(0),
+    workflow_llm_completion_incomplete_tokens: AtomicU64::new(0),
+    workflow_llm_total_incomplete_tokens: AtomicU64::new(0),
 };
 
 pub fn increment_api_requests() {
@@ -481,10 +550,17 @@ pub fn add_tokens_processed(count: u64) {
     METRICS.tokens_processed.fetch_add(count, Ordering::Relaxed);
     metrics::counter!("selfware_tokens_processed_total", count);
 }
+pub fn add_incomplete_tokens_processed(count: u64) {
+    METRICS
+        .incomplete_tokens_processed
+        .fetch_add(count, Ordering::Relaxed);
+    metrics::counter!("selfware_tokens_processed_incomplete_tokens_total", count);
+}
 pub fn get_metrics() -> &'static Metrics {
     &METRICS
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn record_workflow_run(
     workflow_name: &str,
     status: &str,
@@ -494,6 +570,7 @@ pub fn record_workflow_run(
     completion_tokens: u64,
     total_tokens: u64,
     reported_cost_usd: Option<f64>,
+    unmetered_llm_calls: u64,
 ) {
     metrics::counter!(
         "selfware_workflow_runs_total",
@@ -512,21 +589,65 @@ pub fn record_workflow_run(
         llm_calls,
         "workflow" => workflow_name.to_string()
     );
-    metrics::counter!(
-        "selfware_workflow_prompt_tokens_total",
-        prompt_tokens,
-        "workflow" => workflow_name.to_string()
-    );
-    metrics::counter!(
-        "selfware_workflow_completion_tokens_total",
-        completion_tokens,
-        "workflow" => workflow_name.to_string()
-    );
-    metrics::counter!(
-        "selfware_workflow_total_tokens_total",
-        total_tokens,
-        "workflow" => workflow_name.to_string()
-    );
+    if unmetered_llm_calls == 0 {
+        METRICS
+            .workflow_prompt_tokens
+            .fetch_add(prompt_tokens, Ordering::Relaxed);
+        METRICS
+            .workflow_completion_tokens
+            .fetch_add(completion_tokens, Ordering::Relaxed);
+        METRICS
+            .workflow_total_tokens
+            .fetch_add(total_tokens, Ordering::Relaxed);
+        metrics::counter!(
+            "selfware_workflow_prompt_tokens_total",
+            prompt_tokens,
+            "workflow" => workflow_name.to_string()
+        );
+        metrics::counter!(
+            "selfware_workflow_completion_tokens_total",
+            completion_tokens,
+            "workflow" => workflow_name.to_string()
+        );
+        metrics::counter!(
+            "selfware_workflow_total_tokens_total",
+            total_tokens,
+            "workflow" => workflow_name.to_string()
+        );
+    } else {
+        METRICS
+            .workflow_unmetered_llm_calls
+            .fetch_add(unmetered_llm_calls, Ordering::Relaxed);
+        METRICS
+            .workflow_prompt_incomplete_tokens
+            .fetch_add(prompt_tokens, Ordering::Relaxed);
+        METRICS
+            .workflow_completion_incomplete_tokens
+            .fetch_add(completion_tokens, Ordering::Relaxed);
+        METRICS
+            .workflow_total_incomplete_tokens
+            .fetch_add(total_tokens, Ordering::Relaxed);
+        metrics::counter!(
+            "selfware_workflow_unmetered_llm_calls_total",
+            unmetered_llm_calls,
+            "workflow" => workflow_name.to_string()
+        );
+        metrics::counter!(
+            "selfware_workflow_prompt_incomplete_tokens_total",
+            prompt_tokens,
+            "workflow" => workflow_name.to_string()
+        );
+        metrics::counter!(
+            "selfware_workflow_completion_incomplete_tokens_total",
+            completion_tokens,
+            "workflow" => workflow_name.to_string()
+        );
+        metrics::counter!(
+            "selfware_workflow_total_incomplete_tokens_total",
+            total_tokens,
+            "workflow" => workflow_name.to_string()
+        );
+    }
     // Only a provider-reported cost is recorded; nothing is priced from
     // token counts (AGENTS.md rules 3 and 4).
     if let Some(cost) = reported_cost_usd {
@@ -538,6 +659,74 @@ pub fn record_workflow_run(
     }
 }
 
+pub fn record_workflow_llm_tokens(
+    workflow_name: &str,
+    model: &str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    total_tokens: u64,
+    token_accounting_complete: bool,
+) {
+    if token_accounting_complete {
+        METRICS
+            .workflow_llm_prompt_tokens
+            .fetch_add(prompt_tokens, Ordering::Relaxed);
+        METRICS
+            .workflow_llm_completion_tokens
+            .fetch_add(completion_tokens, Ordering::Relaxed);
+        METRICS
+            .workflow_llm_total_tokens
+            .fetch_add(total_tokens, Ordering::Relaxed);
+        metrics::counter!(
+            "selfware_workflow_llm_prompt_tokens_total",
+            prompt_tokens,
+            "workflow" => workflow_name.to_string(),
+            "model" => model.to_string()
+        );
+        metrics::counter!(
+            "selfware_workflow_llm_completion_tokens_total",
+            completion_tokens,
+            "workflow" => workflow_name.to_string(),
+            "model" => model.to_string()
+        );
+        metrics::counter!(
+            "selfware_workflow_llm_total_tokens_total",
+            total_tokens,
+            "workflow" => workflow_name.to_string(),
+            "model" => model.to_string()
+        );
+    } else {
+        METRICS
+            .workflow_llm_prompt_incomplete_tokens
+            .fetch_add(prompt_tokens, Ordering::Relaxed);
+        METRICS
+            .workflow_llm_completion_incomplete_tokens
+            .fetch_add(completion_tokens, Ordering::Relaxed);
+        METRICS
+            .workflow_llm_total_incomplete_tokens
+            .fetch_add(total_tokens, Ordering::Relaxed);
+        metrics::counter!(
+            "selfware_workflow_llm_prompt_incomplete_tokens_total",
+            prompt_tokens,
+            "workflow" => workflow_name.to_string(),
+            "model" => model.to_string()
+        );
+        metrics::counter!(
+            "selfware_workflow_llm_completion_incomplete_tokens_total",
+            completion_tokens,
+            "workflow" => workflow_name.to_string(),
+            "model" => model.to_string()
+        );
+        metrics::counter!(
+            "selfware_workflow_llm_total_incomplete_tokens_total",
+            total_tokens,
+            "workflow" => workflow_name.to_string(),
+            "model" => model.to_string()
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn record_workflow_llm_call(
     workflow_name: &str,
     model: &str,
@@ -546,6 +735,7 @@ pub fn record_workflow_llm_call(
     completion_tokens: u64,
     total_tokens: u64,
     reported_cost_usd: Option<f64>,
+    token_accounting_complete: bool,
 ) {
     metrics::counter!(
         "selfware_workflow_llm_requests_total",
@@ -553,29 +743,30 @@ pub fn record_workflow_llm_call(
         "workflow" => workflow_name.to_string(),
         "model" => model.to_string()
     );
+    if !token_accounting_complete {
+        METRICS
+            .workflow_llm_unmetered_requests
+            .fetch_add(1, Ordering::Relaxed);
+        metrics::counter!(
+            "selfware_workflow_llm_unmetered_requests_total",
+            1,
+            "workflow" => workflow_name.to_string(),
+            "model" => model.to_string()
+        );
+    }
     metrics::histogram!(
         "selfware_workflow_llm_latency_ms",
         latency_ms as f64,
         "workflow" => workflow_name.to_string(),
         "model" => model.to_string()
     );
-    metrics::counter!(
-        "selfware_workflow_llm_prompt_tokens_total",
+    record_workflow_llm_tokens(
+        workflow_name,
+        model,
         prompt_tokens,
-        "workflow" => workflow_name.to_string(),
-        "model" => model.to_string()
-    );
-    metrics::counter!(
-        "selfware_workflow_llm_completion_tokens_total",
         completion_tokens,
-        "workflow" => workflow_name.to_string(),
-        "model" => model.to_string()
-    );
-    metrics::counter!(
-        "selfware_workflow_llm_total_tokens_total",
         total_tokens,
-        "workflow" => workflow_name.to_string(),
-        "model" => model.to_string()
+        token_accounting_complete,
     );
     if let Some(cost) = reported_cost_usd {
         metrics::histogram!(
@@ -639,7 +830,11 @@ pub fn start_prometheus_exporter(bind_addr: std::net::SocketAddr) -> anyhow::Res
         );
         metrics::describe_counter!(
             "selfware_tokens_processed_total",
-            "Total number of tokens processed"
+            "Total number of complete provider-measured tokens processed"
+        );
+        metrics::describe_counter!(
+            "selfware_tokens_processed_incomplete_tokens_total",
+            "Known or synthesized tokens from calls with incomplete provider token accounting"
         );
         metrics::describe_counter!(
             "selfware_workflow_runs_total",
@@ -654,8 +849,16 @@ pub fn start_prometheus_exporter(bind_addr: std::net::SocketAddr) -> anyhow::Res
             "Total number of LLM calls made during workflow execution"
         );
         metrics::describe_counter!(
+            "selfware_workflow_unmetered_llm_calls_total",
+            "Total number of workflow LLM calls with missing or incomplete provider token accounting"
+        );
+        metrics::describe_counter!(
             "selfware_workflow_llm_requests_total",
             "Total number of workflow LLM requests"
+        );
+        metrics::describe_counter!(
+            "selfware_workflow_llm_unmetered_requests_total",
+            "Total number of workflow LLM requests with missing or incomplete provider token accounting"
         );
         metrics::describe_histogram!(
             "selfware_workflow_llm_latency_ms",
@@ -663,15 +866,51 @@ pub fn start_prometheus_exporter(bind_addr: std::net::SocketAddr) -> anyhow::Res
         );
         metrics::describe_counter!(
             "selfware_workflow_prompt_tokens_total",
-            "Total prompt tokens consumed by workflows"
+            "Total measured prompt tokens consumed by completely metered workflow runs"
         );
         metrics::describe_counter!(
             "selfware_workflow_completion_tokens_total",
-            "Total completion tokens generated by workflows"
+            "Total measured completion tokens generated by completely metered workflow runs"
         );
         metrics::describe_counter!(
             "selfware_workflow_total_tokens_total",
-            "Total tokens consumed by workflows"
+            "Total measured tokens consumed by completely metered workflow runs"
+        );
+        metrics::describe_counter!(
+            "selfware_workflow_prompt_incomplete_tokens_total",
+            "Known prompt tokens from workflow runs with incomplete provider token accounting"
+        );
+        metrics::describe_counter!(
+            "selfware_workflow_completion_incomplete_tokens_total",
+            "Known completion tokens from workflow runs with incomplete provider token accounting"
+        );
+        metrics::describe_counter!(
+            "selfware_workflow_total_incomplete_tokens_total",
+            "Known or synthesized total tokens from workflow runs with incomplete provider token accounting"
+        );
+        metrics::describe_counter!(
+            "selfware_workflow_llm_prompt_tokens_total",
+            "Total measured prompt tokens for completely metered workflow LLM calls"
+        );
+        metrics::describe_counter!(
+            "selfware_workflow_llm_completion_tokens_total",
+            "Total measured completion tokens for completely metered workflow LLM calls"
+        );
+        metrics::describe_counter!(
+            "selfware_workflow_llm_total_tokens_total",
+            "Total measured tokens for completely metered workflow LLM calls"
+        );
+        metrics::describe_counter!(
+            "selfware_workflow_llm_prompt_incomplete_tokens_total",
+            "Known prompt tokens for workflow LLM calls with incomplete provider token accounting"
+        );
+        metrics::describe_counter!(
+            "selfware_workflow_llm_completion_incomplete_tokens_total",
+            "Known completion tokens for workflow LLM calls with incomplete provider token accounting"
+        );
+        metrics::describe_counter!(
+            "selfware_workflow_llm_total_incomplete_tokens_total",
+            "Known or synthesized total tokens for workflow LLM calls with incomplete provider token accounting"
         );
         metrics::describe_histogram!(
             "selfware_workflow_reported_cost_usd",
@@ -816,6 +1055,90 @@ pub fn init_test_tracing() {
 #[path = "../../tests/unit/observability/telemetry/telemetry_test.rs"]
 mod tests;
 
+#[cfg(test)]
+pub(crate) static WORKFLOW_METRICS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+mod slice1_incomplete_token_series_tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_workflow_tokens_publish_only_to_incomplete_series() {
+        let _guard = WORKFLOW_METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let m = get_metrics();
+
+        let before_wf_total = m.workflow_total_tokens.load(Ordering::Relaxed);
+        let before_wf_inc = m.workflow_total_incomplete_tokens.load(Ordering::Relaxed);
+        let before_wf_unmetered = m.workflow_unmetered_llm_calls.load(Ordering::Relaxed);
+        let before_llm_total = m.workflow_llm_total_tokens.load(Ordering::Relaxed);
+        let before_llm_inc = m
+            .workflow_llm_total_incomplete_tokens
+            .load(Ordering::Relaxed);
+        let before_llm_unmetered = m.workflow_llm_unmetered_requests.load(Ordering::Relaxed);
+        let before_proc_inc = m.incomplete_tokens_processed.load(Ordering::Relaxed);
+
+        // Incomplete LLM call (`has_unmetered_rounds` or W5-incomplete): must NOT touch measured workflow series.
+        add_incomplete_tokens_processed(50);
+        record_workflow_llm_call("wf_cap", "mock-m", 12, 30, 20, 50, None, false);
+        record_workflow_run("wf_cap", "failed", 15, 1, 30, 20, 50, None, 1);
+
+        assert_eq!(
+            m.workflow_total_tokens.load(Ordering::Relaxed),
+            before_wf_total
+        );
+        assert_eq!(
+            m.workflow_llm_total_tokens.load(Ordering::Relaxed),
+            before_llm_total
+        );
+        assert_eq!(
+            m.workflow_total_incomplete_tokens.load(Ordering::Relaxed),
+            before_wf_inc + 50
+        );
+        assert_eq!(
+            m.workflow_unmetered_llm_calls.load(Ordering::Relaxed),
+            before_wf_unmetered + 1
+        );
+        assert_eq!(
+            m.workflow_llm_total_incomplete_tokens
+                .load(Ordering::Relaxed),
+            before_llm_inc + 50
+        );
+        assert_eq!(
+            m.workflow_llm_unmetered_requests.load(Ordering::Relaxed),
+            before_llm_unmetered + 1
+        );
+        assert!(m.incomplete_tokens_processed.load(Ordering::Relaxed) >= before_proc_inc + 50);
+
+        // Clean complete W5 call + run publishes ONLY onto measured series.
+        let before_wf_inc2 = m.workflow_total_incomplete_tokens.load(Ordering::Relaxed);
+        let before_llm_inc2 = m
+            .workflow_llm_total_incomplete_tokens
+            .load(Ordering::Relaxed);
+        record_workflow_llm_call("wf_ok", "mock-m", 8, 40, 20, 60, Some(0.01), true);
+        record_workflow_run("wf_ok", "completed", 10, 1, 40, 20, 60, Some(0.01), 0);
+
+        assert_eq!(
+            m.workflow_total_tokens.load(Ordering::Relaxed),
+            before_wf_total + 60
+        );
+        assert_eq!(
+            m.workflow_llm_total_tokens.load(Ordering::Relaxed),
+            before_llm_total + 60
+        );
+        assert_eq!(
+            m.workflow_total_incomplete_tokens.load(Ordering::Relaxed),
+            before_wf_inc2
+        );
+        assert_eq!(
+            m.workflow_llm_total_incomplete_tokens
+                .load(Ordering::Relaxed),
+            before_llm_inc2
+        );
+    }
+}
+
 #[cfg(all(test, unix))]
 mod slice10_ancestor_symlink_tests {
     use super::*;
@@ -852,5 +1175,33 @@ mod slice10_ancestor_symlink_tests {
             "symlinked rolling log file must be refused"
         );
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "intact");
+    }
+}
+
+#[cfg(test)]
+mod offline_otlp_tests {
+    use super::*;
+
+    #[test]
+    fn offline_mode_blocks_non_loopback_otlp_exporter_and_allows_loopback() {
+        let _env = crate::test_support::EnvGuard::capture(&["SELFWARE_OFFLINE"]);
+        std::env::remove_var("SELFWARE_OFFLINE");
+        let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+
+        let err = validate_otlp_endpoint_for_active_mode("https://otel.example.com:4317")
+            .expect_err("non-loopback OTLP endpoint must fail closed in offline mode");
+        assert!(
+            err.to_string().contains("offline_egress_blocked"),
+            "expected offline_egress_blocked error, got: {err}"
+        );
+        assert!(
+            err.downcast_ref::<crate::boot::offline_fallback::OfflineEgressBlockedError>()
+                .is_some(),
+            "expected typed OfflineEgressBlockedError"
+        );
+
+        assert!(validate_otlp_endpoint_for_active_mode("http://127.0.0.1:4317").is_ok());
+        assert!(validate_otlp_endpoint_for_active_mode("http://[::1]:4317").is_ok());
+        assert!(validate_otlp_endpoint_for_active_mode("http://localhost:4318/v1/traces").is_ok());
     }
 }

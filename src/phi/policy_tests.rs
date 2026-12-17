@@ -396,15 +396,12 @@ mod arena_and_trust_bounds_tests {
                 let cit: bool = kv["cit"].parse().unwrap();
                 let red: bool = kv["red"].parse().unwrap();
                 let sem: bool = kv["sem"].parse().unwrap();
-                let actual = if red {
-                    "withheld"
-                } else if !cit {
-                    "unverified"
-                } else if sem {
-                    "verified"
-                } else {
-                    "structural"
-                };
+                let actual = crate::evolve::assistant::derive_grounded_trust_state(
+                    cit,
+                    true,
+                    red,
+                    if sem { "performed" } else { "not_performed" },
+                );
                 assert_eq!(actual, expected, "Lean PA2 mismatch for {domain} ({spec})");
                 checked += 1;
             } else if domain == "presence_route" {
@@ -415,47 +412,42 @@ mod arena_and_trust_bounds_tests {
                     glance_cooldown_ms: 100,
                     ..PhiPolicy::default()
                 };
+                let surface_label = |ch: PresenceChannel| -> &'static str {
+                    match ch {
+                        PresenceChannel::Silent => "silent",
+                        PresenceChannel::Ambient => "ambient",
+                        PresenceChannel::Glance => "chip",
+                        PresenceChannel::Interrupt => "interrupt",
+                    }
+                };
                 let mut presence = PhiPresence::new(&policy);
                 let actual = match spec.as_str() {
                     "busy_user" => {
                         presence.set_busy(true);
-                        match presence.route("sig", SignalSeverity::High, 500) {
-                            PresenceChannel::Ambient => "ambient",
-                            _ => "other",
-                        }
+                        surface_label(presence.route("sig", SignalSeverity::High, 500))
                     }
                     "unsettled_turn" => {
                         presence.note_activity(450);
-                        match presence.route("sig", SignalSeverity::High, 500) {
-                            PresenceChannel::Ambient => "ambient",
-                            _ => "other",
-                        }
+                        surface_label(presence.route("sig", SignalSeverity::High, 500))
                     }
                     "dismissed_category" => {
                         presence.dismiss("sig");
-                        // Dismissed signals never escalate to glance or interrupt
-                        assert!(
-                            presence.route("sig", SignalSeverity::High, 500)
-                                <= PresenceChannel::Ambient
-                        );
-                        "silent"
+                        let ch = presence.route("sig", SignalSeverity::High, 500);
+                        assert_eq!(ch, PresenceChannel::Silent);
+                        surface_label(ch)
                     }
                     "already_seen" => {
                         let _ = presence.route("sig", SignalSeverity::Medium, 500);
-                        assert!(
-                            presence.route("sig", SignalSeverity::Medium, 520)
-                                <= PresenceChannel::Ambient
-                        );
-                        "silent"
+                        let ch = presence.route("sig", SignalSeverity::Medium, 520);
+                        assert_eq!(ch, PresenceChannel::Silent);
+                        surface_label(ch)
                     }
                     "ignored_twice" => {
                         presence.ignore("sig");
                         presence.ignore("sig");
-                        assert!(
-                            presence.route("sig", SignalSeverity::High, 500)
-                                <= PresenceChannel::Ambient
-                        );
-                        "silent"
+                        let ch = presence.route("sig", SignalSeverity::High, 500);
+                        assert_eq!(ch, PresenceChannel::Silent);
+                        surface_label(ch)
                     }
                     "interrupt_ready" => {
                         // SignalSeverity::High has base_quota = 2:
@@ -474,10 +466,7 @@ mod arena_and_trust_bounds_tests {
                                 PresenceChannel::Ambient
                             );
                         }
-                        match presence.route("sig", SignalSeverity::High, 1200) {
-                            PresenceChannel::Interrupt => "interrupt",
-                            _ => "other",
-                        }
+                        surface_label(presence.route("sig", SignalSeverity::High, 1200))
                     }
                     "quota_exhausted_downgrades_to_chip" => {
                         presence.budget = 0;
@@ -489,37 +478,33 @@ mod arena_and_trust_bounds_tests {
                         for t in [600, 800, 1000] {
                             let _ = presence.route("sig", SignalSeverity::High, t);
                         }
-                        match presence.route("sig", SignalSeverity::High, 1200) {
-                            PresenceChannel::Glance => "chip",
-                            _ => "other",
-                        }
+                        surface_label(presence.route("sig", SignalSeverity::High, 1200))
                     }
                     "user_has_not_spoken_downgrades_to_chip" => {
                         let _ = presence.route("sig", SignalSeverity::High, 200);
-                        match presence.route("sig", SignalSeverity::High, 400) {
-                            PresenceChannel::Glance => "chip",
-                            _ => "other",
-                        }
+                        surface_label(presence.route("sig", SignalSeverity::High, 400))
                     }
                     "ignored_once_downgrades_to_chip" => {
-                        // Low severity never interrupts (downgrades to Glance after reaching base_quota)
+                        assert_eq!(
+                            presence.route("sig", SignalSeverity::High, 200),
+                            PresenceChannel::Ambient
+                        );
+                        assert_eq!(
+                            presence.route("sig", SignalSeverity::High, 400),
+                            PresenceChannel::Glance
+                        );
+                        presence.ignore("sig");
                         let mut last = PresenceChannel::Ambient;
-                        for step in 1..=10 {
-                            last = presence.route("sig", SignalSeverity::Low, step * 200);
-                            if last == PresenceChannel::Glance {
+                        for step in 3..=12 {
+                            last = presence.route("sig", SignalSeverity::High, step * 200);
+                            if last != PresenceChannel::Ambient {
                                 break;
                             }
                         }
-                        match last {
-                            PresenceChannel::Glance => "chip",
-                            _ => "other",
-                        }
+                        surface_label(last)
                     }
                     "ambient_only_category" => {
-                        match presence.route("sig", SignalSeverity::Medium, 200) {
-                            PresenceChannel::Ambient => "ambient",
-                            _ => "other",
-                        }
+                        surface_label(presence.route("sig", SignalSeverity::Medium, 200))
                     }
                     other => panic!("unknown presence_route scenario: {other}"),
                 };
@@ -548,9 +533,8 @@ mod arena_and_trust_bounds_tests {
                 let err: usize = kv["err"].parse().unwrap();
                 let rs: usize = kv["raw_stored"].parse().unwrap();
                 let ra: usize = kv["raw_archived"].parse().unwrap();
-                let stored = if cf { 0 } else { rs };
-                let archived = if cf { 0 } else { ra };
-                let ok = !cf && err == 0;
+                let (ok, stored, archived) =
+                    crate::cognitive::dream_subprocess::evaluate_dream_status(cf, err, rs, ra);
                 let actual = format!("ok={ok}:stored={stored}:archived={archived}");
                 assert_eq!(&actual, expected, "Lean PA5 mismatch for {domain} ({spec})");
                 checked += 1;
@@ -728,15 +712,24 @@ mod arena_and_trust_bounds_tests {
                 let kv = parse_kv(spec);
                 let state = kv["state"].as_str();
                 let event = kv["event"].as_str();
-                let actual = match (state, event) {
-                    ("running", "exit_nonzero") => "failed",
-                    ("running", "diff_invalid") | ("running", "compile_failed") => "rejected",
-                    ("running", "verified_and_compiled") => "staged",
-                    ("staged", "commit_digest_match") => "succeeded",
-                    ("staged", "commit_digest_mismatch") => "staged",
-                    (other, _) => other,
-                };
-                assert_eq!(actual, expected, "Lean PA12 mismatch for {domain} ({spec})");
+                let status = crate::evolve::apply::evaluate_lifecycle_transition_in_git_tempdir(
+                    state, event,
+                )
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "apply_lifecycle production transition failed for {domain} ({spec}): {e}"
+                    )
+                });
+                assert_eq!(
+                    status.label(),
+                    expected,
+                    "Lean PA12 mismatch for {domain} ({spec})"
+                );
+                assert_eq!(
+                    crate::phi::arena::check_formal_table_row(domain, spec, expected, false),
+                    crate::phi::arena::FormalRowCheck::Verified,
+                    "check_formal_table_row must verify {domain} ({spec})"
+                );
                 checked += 1;
             } else if let Some(mode_label) = domain.strip_prefix("tool_permission:") {
                 use crate::safety::tool_metadata::{
@@ -1663,6 +1656,10 @@ mod arena_and_trust_bounds_tests {
                     tests_passed: tests_total,
                     tests_total,
                     visual_score: 0.0,
+                    compile_verified: None,
+                    test_verified: None,
+                    clippy_verified: None,
+                    rustfmt_verified: None,
                 };
                 let classify_decision = |d: &PromotionDecision| -> (&'static str, bool) {
                     match d {
@@ -1716,6 +1713,7 @@ mod arena_and_trust_bounds_tests {
                             wall_clock: Duration::from_secs(1),
                             rating: GenerationRating::Bloom,
                             binary_sha256: "00".into(),
+                            pinned_binary_bytes: Some(12 * 1024 * 1024),
                             model: Some("test-model".into()),
                             endpoint: Some("http://localhost:8000/v1".into()),
                             run_id: "r1".into(),
@@ -1737,6 +1735,7 @@ mod arena_and_trust_bounds_tests {
                             wall_clock: Duration::from_secs(1),
                             rating: GenerationRating::Bloom,
                             binary_sha256: "00".into(),
+                            pinned_binary_bytes: Some(12 * 1024 * 1024),
                             model: Some("test-model".into()),
                             endpoint: Some("http://localhost:8000/v1".into()),
                             run_id: "r2".into(),
@@ -2207,8 +2206,10 @@ mod arena_and_trust_bounds_tests {
                             };
                             let engine = SelfHealingEngine::new(SelfHealingConfig::default());
                             let r1 = engine.handle_error(net_err.clone()).await.unwrap();
+                            assert!(r1.deferred_to_caller);
                             let c1 = engine.executor().retry_attempt_count("network_error:http");
                             let r2 = engine.handle_error(net_err).await.unwrap();
+                            assert!(r2.deferred_to_caller);
                             let c2 = engine.executor().retry_attempt_count("network_error:http");
                             format!(
                                 "dis={dis}:n1={}:{}:{c1}:n2={}:{}:{c2}",
@@ -2318,7 +2319,35 @@ mod arena_and_trust_bounds_tests {
                     tests_passed: 50,
                     tests_total: 50,
                     visual_score: 0.0,
+                    compile_verified: Some(true),
+                    test_verified: Some(true),
+                    clippy_verified: Some(true),
+                    rustfmt_verified: Some(true),
                 };
+                let pa29_binary_sha = "b".repeat(64);
+                let sab_tmp = tempfile::tempdir().unwrap();
+                let sab_report_file = sab_tmp.path().join("sab_report.json");
+                std::fs::write(
+                    &sab_report_file,
+                    serde_json::to_string(&serde_json::json!({
+                        "schema": "sab-report/1",
+                        "binary_sha256": &pa29_binary_sha,
+                        "aggregate_score": 88.0,
+                        "scenarios_expected": 1,
+                        "scenarios": [{
+                            "name": "test_scenario",
+                            "score": 88.0,
+                            "tests_passed": true,
+                            "broken_tests_fixed": false,
+                            "clean_exit": true,
+                            "duration_secs": 1
+                        }]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                let measured_patch = "diff --git a/src/foo.rs b/src/foo.rs\n";
+                let measured_diff_sha = compute_sha256(measured_patch.as_bytes());
                 let mk_node = |status: AttemptStatus| -> AttemptNode {
                     AttemptNode {
                         id: "att-1".into(),
@@ -2327,9 +2356,9 @@ mod arena_and_trust_bounds_tests {
                         branch_id: "b1".into(),
                         hypothesis_id: "h1".into(),
                         description: "test attempt".into(),
-                        diff_sha256: "0".repeat(64),
-                        patch: None,
-                        sab_report_path: None,
+                        diff_sha256: measured_diff_sha.clone(),
+                        patch: Some(measured_patch.into()),
+                        sab_report_path: Some(sab_report_file.clone()),
                         metrics: Some(base_metrics.clone()),
                         composite_score: Some(0.90),
                         tokens_used: Some(1000),
@@ -2338,7 +2367,7 @@ mod arena_and_trust_bounds_tests {
                         failure_class: None,
                         failure_reason: None,
                         output_tail: None,
-                        binary_sha256: None,
+                        binary_sha256: Some(pa29_binary_sha.clone()),
                         base_commit: None,
                         committed_commit: None,
                         action_type: None,
@@ -2377,7 +2406,7 @@ mod arena_and_trust_bounds_tests {
                 };
                 let actual = match gov_op {
                     "clean_verified_approved" => {
-                        let node = mk_node(AttemptStatus::Baseline);
+                        let node = mk_node(AttemptStatus::Evaluated);
                         let c = simulate_10000_reviewer_governance(&node, &[], &clean_safety);
                         format!(
                             "{}:app={}:cla={}:qua={}:vet={}:sveto={}",
@@ -2390,7 +2419,7 @@ mod arena_and_trust_bounds_tests {
                         )
                     }
                     "warning_or_incomplete_clarification" => {
-                        let node_warn = mk_node(AttemptStatus::Baseline);
+                        let node_warn = mk_node(AttemptStatus::Evaluated);
                         let c_warn = simulate_10000_reviewer_governance(
                             &node_warn,
                             &[mk_finding(FindingSeverity::Warning)],
@@ -2414,7 +2443,7 @@ mod arena_and_trust_bounds_tests {
                         )
                     }
                     "critical_finding_quarantined" => {
-                        let node = mk_node(AttemptStatus::Baseline);
+                        let node = mk_node(AttemptStatus::Evaluated);
                         let c = simulate_10000_reviewer_governance(
                             &node,
                             &[mk_finding(FindingSeverity::Critical)],
@@ -2431,7 +2460,7 @@ mod arena_and_trust_bounds_tests {
                         )
                     }
                     "safety_or_merkle_breach_vetoed" => {
-                        let node = mk_node(AttemptStatus::Baseline);
+                        let node = mk_node(AttemptStatus::Evaluated);
                         let mut bad_prot = clean_safety.clone();
                         bad_prot.protected_paths_clean = false;
                         let c_prot = simulate_10000_reviewer_governance(&node, &[], &bad_prot);
@@ -3005,10 +3034,53 @@ mod arena_and_trust_bounds_tests {
                             .block_on(store.retrieve("alpha beta query token", 2))
                             .unwrap()
                             .len();
-                        let load_cap =
-                            std::hint::black_box(600usize).min(LongTermStore::MAX_LOADED_FILES);
-                        let index_cap =
-                            std::hint::black_box(300usize).min(LongTermStore::MAX_INDEXED_RECORDS);
+
+                        // Execute real production `index_existing()` across 300 persisted records
+                        // (uncapped full persisted indexing with zero `.min(...)` stand-in).
+                        let index_dir = tempfile::tempdir().unwrap();
+                        let writer_300 = LongTermStore::new(index_dir.path().to_path_buf());
+                        let mut recs_300 = Vec::with_capacity(300);
+                        for idx in 0..300 {
+                            let mut r = make_rec(
+                                &format!("cap_idx_{idx:03}"),
+                                RecordImportance::Normal,
+                                &format!("indexed record payload {idx}"),
+                            );
+                            r.sequence_order = idx as u64;
+                            recs_300.push(r);
+                        }
+                        let stored_300 = rt.block_on(writer_300.store(&recs_300)).unwrap();
+                        assert_eq!(stored_300.stored, 300);
+                        let fresh_index_store = LongTermStore::new(index_dir.path().to_path_buf());
+                        let indexed_count =
+                            rt.block_on(fresh_index_store.index_existing()).unwrap();
+                        assert_eq!(indexed_count, 300);
+                        assert_eq!(fresh_index_store.indexed_record_count(), 300);
+                        assert_eq!(fresh_index_store.load_all().unwrap().len(), 300);
+                        let index_cap = fresh_index_store.indexed_record_count();
+
+                        // Execute real production `load_all_report()` across 600 persisted files
+                        // and assert the 512 load cap.
+                        let load_dir = tempfile::tempdir().unwrap();
+                        for idx in 0..600 {
+                            let mut r = make_rec(
+                                &format!("cap_load_{idx:03}"),
+                                RecordImportance::Normal,
+                                &format!("load cap payload {idx}"),
+                            );
+                            r.sequence_order = idx as u64;
+                            std::fs::write(
+                                load_dir.path().join(format!("cap_load_{idx:03}.json")),
+                                serde_json::to_vec(&r).unwrap(),
+                            )
+                            .unwrap();
+                        }
+                        let load_store = LongTermStore::new(load_dir.path().to_path_buf());
+                        let load_report = load_store.load_all_report().unwrap();
+                        assert!(load_report.truncated);
+                        assert_eq!(load_report.records.len(), 512);
+                        let load_cap = load_report.records.len();
+
                         format!("load_cap={load_cap}:index_cap={index_cap}:k0={k0}:k2={k2}")
                     }
                     (
@@ -5381,18 +5453,22 @@ steps:
                                             policy_name: "ParetoAdaptive".to_string(),
                                             discovery_probes: 4,
                                             discovery_tokens: 400,
+                                            discovery_tokens_measured: true,
                                             discovery_objective: cand_obj,
                                             validation_terminal_score: cand_obj,
                                             validation_objective: cand_obj,
+                                            validation_score_measured: true,
                                             beats_incumbent: beats,
                                         },
                                         PolicyValidationSummary {
                                             policy_name: "IncumbentBaseline".to_string(),
                                             discovery_probes: 4,
                                             discovery_tokens: 400,
+                                            discovery_tokens_measured: true,
                                             discovery_objective: 0.50,
                                             validation_terminal_score: 0.50,
                                             validation_objective: 0.50,
+                                            validation_score_measured: true,
                                             beats_incumbent: false,
                                         },
                                     ],
@@ -6896,10 +6972,12 @@ steps:
                 );
                 checked += 1;
             } else if let Some(tt_op) = domain.strip_prefix("tool_token_lattice:") {
-                use crate::api::types::{Message, MessageContent, ToolCall, ToolFunction};
+                use crate::api::types::{
+                    ContentBlock, ImageUrl, Message, MessageContent, ToolCall, ToolFunction,
+                };
                 use crate::token_count::{
                     estimate_content_tokens, estimate_message_tokens, estimate_tokens,
-                    estimate_tokens_with_overhead, DEFAULT_IMAGE_TOKEN_ESTIMATE,
+                    estimate_tokens_with_overhead, measure_messages_tokens_for_fit,
                 };
                 use crate::tool_parser::{
                     parse_tool_calls, text_opens_tool_call, validate_tool_call,
@@ -6974,15 +7052,153 @@ steps:
                     }
                     (
                         "message_multimodal_and_tool_call_accounting",
-                        "two_images_add_1530_and_tool_call_plus_reasoning_monotone",
+                        "unmeasured_images_fail_closed_and_measured_png_tiles_monotone",
                     ) => {
+                        use base64::Engine as _;
+                        let _tok =
+                            crate::token_count::IsolatedTokenizerGuard::isolate_for_test(None);
+                        let make_png_b64 = |w: u32, h: u32| -> String {
+                            let mut bytes = Vec::with_capacity(24);
+                            bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+                            bytes.extend_from_slice(&13u32.to_be_bytes());
+                            bytes.extend_from_slice(b"IHDR");
+                            bytes.extend_from_slice(&w.to_be_bytes());
+                            bytes.extend_from_slice(&h.to_be_bytes());
+                            base64::engine::general_purpose::STANDARD.encode(bytes)
+                        };
                         let base_msg = Message::user("inspect screenshot");
-                        let mm_content = MessageContent::from_text("inspect screenshot")
-                            .with_image("iVBOR")
-                            .with_image("iVBOR");
-                        let mm_msg = Message::user_multimodal(mm_content);
-                        let img_delta =
-                            estimate_message_tokens(&mm_msg) - estimate_message_tokens(&base_msg);
+                        let unmeasured_msg =
+                            Message::user_multimodal(MessageContent::Blocks(vec![
+                                ContentBlock::Text {
+                                    text: "inspect screenshot".to_string(),
+                                },
+                                ContentBlock::ImageUrl {
+                                    image_url: ImageUrl {
+                                        url: "data:image/png;base64,iVBOR".to_string(),
+                                        detail: None,
+                                        measured_tokens: None,
+                                    },
+                                },
+                                ContentBlock::ImageUrl {
+                                    image_url: ImageUrl {
+                                        url: "https://example.com/screen.png".to_string(),
+                                        detail: None,
+                                        measured_tokens: None,
+                                    },
+                                },
+                            ]));
+                        let unmeasured_fit =
+                            measure_messages_tokens_for_fit(std::slice::from_ref(&unmeasured_msg));
+                        let fit_admitted = crate::agent::Agent::fit_request_to_context_budget(
+                            vec![unmeasured_msg],
+                            32_768,
+                            None,
+                            &crate::agent::context::PathKeys::default(),
+                        )
+                        .is_ok();
+
+                        let msg_512 = Message::user_multimodal(
+                            MessageContent::from_text("inspect screenshot")
+                                .with_image(&make_png_b64(512, 512)),
+                        );
+                        let msg_1024 = Message::user_multimodal(
+                            MessageContent::from_text("inspect screenshot")
+                                .with_image(&make_png_b64(1024, 1024)),
+                        );
+                        let msg_2048x1024 = Message::user_multimodal(
+                            MessageContent::from_text("inspect screenshot")
+                                .with_image(&make_png_b64(2048, 1024)),
+                        );
+                        let base_toks = estimate_message_tokens(&base_msg);
+                        let png_512 = estimate_message_tokens(&msg_512) - base_toks;
+                        let png_1024 = estimate_message_tokens(&msg_1024) - base_toks;
+                        let png_2048x1024 = estimate_message_tokens(&msg_2048x1024) - base_toks;
+
+                        let formula_fit_measured =
+                            measure_messages_tokens_for_fit(std::slice::from_ref(&msg_1024))
+                                .is_measured_for_fit();
+                        assert!(
+                            !formula_fit_measured,
+                            "formula-only ImageUrl (measured_tokens: None) must not report is_measured_for_fit"
+                        );
+                        let formula_fit_ok = crate::agent::Agent::fit_request_to_context_budget(
+                            vec![msg_1024],
+                            32_768,
+                            None,
+                            &crate::agent::context::PathKeys::default(),
+                        )
+                        .is_ok();
+                        assert!(
+                            !formula_fit_ok,
+                            "formula-only ImageUrl (measured_tokens: None) must fail closed on fit_request_to_context_budget"
+                        );
+                        let formula_fit_admitted = formula_fit_measured || formula_fit_ok;
+
+                        let corrupt_measured_msg =
+                            Message::user_multimodal(MessageContent::Blocks(vec![
+                                ContentBlock::Text {
+                                    text: "inspect screenshot".to_string(),
+                                },
+                                ContentBlock::ImageUrl {
+                                    image_url: ImageUrl {
+                                        url: "data:image/png;base64,iVBOR".to_string(),
+                                        detail: None,
+                                        measured_tokens: Some(765),
+                                    },
+                                },
+                            ]));
+                        let corrupt_measured_fit = measure_messages_tokens_for_fit(
+                            std::slice::from_ref(&corrupt_measured_msg),
+                        )
+                        .is_measured_for_fit();
+                        assert!(
+                            !corrupt_measured_fit,
+                            "corrupt PNG must fail closed even when measured_tokens is set"
+                        );
+                        let corrupt_measured_ok =
+                            crate::agent::Agent::fit_request_to_context_budget(
+                                vec![corrupt_measured_msg],
+                                32_768,
+                                None,
+                                &crate::agent::context::PathKeys::default(),
+                            )
+                            .is_ok();
+                        assert!(
+                            !corrupt_measured_ok,
+                            "corrupt PNG must fail closed on fit_request_to_context_budget even when measured_tokens is set"
+                        );
+                        let corrupt_measured_fit_admitted =
+                            corrupt_measured_fit || corrupt_measured_ok;
+
+                        let projected_msg_1024 =
+                            Message::user_multimodal(MessageContent::Blocks(vec![
+                                ContentBlock::Text {
+                                    text: "inspect screenshot".to_string(),
+                                },
+                                ContentBlock::ImageUrl {
+                                    image_url: ImageUrl {
+                                        url: format!(
+                                            "data:image/png;base64,{}",
+                                            make_png_b64(1024, 1024)
+                                        ),
+                                        detail: None,
+                                        measured_tokens: Some(765),
+                                    },
+                                },
+                            ]));
+                        let measured_fit_admitted = measure_messages_tokens_for_fit(
+                            std::slice::from_ref(&projected_msg_1024),
+                        )
+                        .is_measured_for_fit()
+                            && crate::agent::Agent::fit_request_to_context_budget(
+                                vec![projected_msg_1024],
+                                32_768,
+                                None,
+                                &crate::agent::context::PathKeys::default(),
+                            )
+                            .is_ok();
+                        let tiles_monotone = png_512 < png_1024 && png_1024 < png_2048x1024;
+
                         let mut with_tc = Message::assistant("running tool");
                         with_tc.tool_calls = Some(vec![ToolCall {
                             id: "call_1".to_string(),
@@ -7001,8 +7217,9 @@ steps:
                         let reas_mono =
                             estimate_message_tokens(&with_reas) > estimate_message_tokens(&with_tc);
                         format!(
-                        "image_unit={DEFAULT_IMAGE_TOKEN_ESTIMATE}:two_images_delta={img_delta}:tool_call_overhead_ge_10={tc_ge_10}:monotone_with_reasoning={reas_mono}"
-                    )
+                            "unmeasured_images={}:fit_admitted={fit_admitted}:formula_fit_admitted={formula_fit_admitted}:corrupt_measured_fit_admitted={corrupt_measured_fit_admitted}:png_512={png_512}:png_1024={png_1024}:png_2048x1024={png_2048x1024}:measured_fit_admitted={measured_fit_admitted}:tiles_monotone={tiles_monotone}:tool_call_overhead_ge_10={tc_ge_10}:monotone_with_reasoning={reas_mono}",
+                            unmeasured_fit.unmeasured_images
+                        )
                     }
                     other => panic!("unexpected tool_token_lattice case: {other:?}"),
                 };
@@ -7597,6 +7814,7 @@ steps:
                                 image_url: ImageUrl {
                                     url: "data:image/png;base64,AAAA".to_string(),
                                     detail: None,
+                                    measured_tokens: None,
                                 },
                             },
                         ]);
@@ -11546,6 +11764,8 @@ cc = "1.0"
                                 parallel_penalty: 1.0,
                                 total_wall_time_ms: 100,
                                 total_tokens: 100,
+                                tokens_measured: true,
+                                terminal_score_measured: true,
                                 objective_value: obj,
                                 pareto_reward: obj - 0.5,
                                 stop_reason: "done".into(),
@@ -11566,6 +11786,8 @@ cc = "1.0"
                                 mean_objective_value: mean,
                                 mean_pareto_reward: mean - 0.5,
                                 cumulative_tokens: 100,
+                                tokens_measured: true,
+                                terminal_score_measured: true,
                                 cumulative_wall_time_ms: 100,
                                 per_tree_reports: reports,
                             }
@@ -11628,6 +11850,9 @@ cc = "1.0"
                                 allocs_per_call: 100,
                                 total_bytes: 20480,
                                 peak_live_bytes: 4096,
+                                blocks_measured: Some(100),
+                                total_bytes_measured: Some(20480),
+                                peak_bytes_measured: Some(4096),
                             }],
                             benchmark_deltas: vec![
                                 BenchmarkDelta {
@@ -11635,18 +11860,21 @@ cc = "1.0"
                                     baseline_ms: 100.0,
                                     current_ms: 105.0,
                                     delta_percent: 5.0,
+                                    delta_percent_measured: true,
                                 },
                                 BenchmarkDelta {
                                     name: "bench_fast".into(),
                                     baseline_ms: 100.0,
                                     current_ms: 96.5,
                                     delta_percent: -3.5,
+                                    delta_percent_measured: true,
                                 },
                                 BenchmarkDelta {
                                     name: "bench_stable".into(),
                                     baseline_ms: 100.0,
                                     current_ms: 101.0,
                                     delta_percent: 1.0,
+                                    delta_percent_measured: true,
                                 },
                             ],
                             test_summary: Some(TestSummary {
@@ -15176,6 +15404,7 @@ cc = "1.0"
                             metal_working_set_mb: None,
                             disk_available_mb: None,
                             simulated: true,
+                            probed_in_process: false,
                         };
 
                         // Closed ephemeral port + non-empty binary path -> must NOT claim live neural inference.
@@ -15429,6 +15658,7 @@ cc = "1.0"
                             metal_working_set_mb: None,
                             disk_available_mb: None,
                             simulated: true,
+                            probed_in_process: false,
                         };
                         let gpu12g = mk(7_000, Some((12_288, 11_800))).recommended_cohort_model_id();
                         let gpu8g = mk(7_000, Some((8_192, 7_900))).recommended_cohort_model_id();
@@ -15775,6 +16005,10 @@ cc = "1.0"
             tests_passed: 50,
             tests_total: 50,
             visual_score: 0.0,
+            compile_verified: None,
+            test_verified: None,
+            clippy_verified: None,
+            rustfmt_verified: None,
         };
         let cand_m = FitnessMetrics {
             sab_score: 95.0,

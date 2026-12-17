@@ -1,4 +1,6 @@
+import CoreLocation
 import Foundation
+import Network
 import SelfwareCoreBridge
 import SelfwareSubstrateUI
 import SwiftUI
@@ -116,12 +118,136 @@ final class SelfwareSubstrateSimulatorTests: XCTestCase {
         XCTAssertEqual(survivedRows.first?["trigger"]?.stringValue, "bright screens")
         XCTAssertEqual(survivedRows.first?["severity"]?.doubleValue, 7.0)
 
-        // 7. Assert zero cloud egress and Air-Gap Hard Lock via live Rust Privacy Ledger
+        // 7. Live JEPA next-step prediction via Rust FFI (0 decode tokens, < 128 KiB footprint)
+        let jepaReport = try client.jepaSuggestNextSteps(
+            transcript: "Track weekly migraine trend",
+            activeAppId: bundle.appId,
+            topK: 3
+        )
+        XCTAssertFalse(jepaReport.suggestions.isEmpty)
+        XCTAssertEqual(jepaReport.generatedTokens, 0)
+        XCTAssertGreaterThan(jepaReport.modelFootprintBytes, 0)
+        XCTAssertLessThan(jepaReport.modelFootprintBytes, 131_072)
+
+        // 8. Assert zero cloud egress and Air-Gap Hard Lock via live Rust Privacy Ledger
         let ledger = try client.privacyLedger()
         XCTAssertEqual(ledger.cloudBytesSent, 0)
         XCTAssertEqual(ledger.lanBytesSent, 0)
         XCTAssertTrue(ledger.airGapLocked)
         XCTAssertEqual(ledger.privacyMode, .sovereignDeviceOnly)
+    }
+
+    @MainActor
+    func testSimulatorDeviceConditionMonitorPassiveAndSimulated() {
+        let passive = DeviceConditionMonitor(arguments: ["SelfwareSubstrate"], enableHardwareMonitors: true)
+        XCTAssertFalse(passive.overrides.uiTestSeed)
+        XCTAssertFalse(passive.snapshot.camera.authorizationLabel.isEmpty)
+        XCTAssertFalse(passive.snapshot.location.authorizationLabel.isEmpty)
+
+        let simulated = DeviceConditionMonitor(
+            arguments: [
+                "SelfwareSubstrate",
+                "-SELFWARE_SIMULATE_THERMAL", "fair",
+                "-SELFWARE_SIMULATE_NETWORK", "4g",
+                "-SELFWARE_SIMULATE_BIOMETRIC", "matched",
+                "-SELFWARE_SIMULATE_LOCATION", "37.7749,-122.4194",
+                "-SELFWARE_SIMULATE_BATTERY", "82",
+            ],
+            enableHardwareMonitors: false
+        )
+        XCTAssertEqual(simulated.snapshot.batteryThermal.thermalLevel, .fair)
+        XCTAssertEqual(simulated.snapshot.batteryThermal.batteryPercent, 82)
+        XCTAssertEqual(simulated.snapshot.network.radioProfile, "4G")
+        XCTAssertEqual(simulated.snapshot.biometrics.lastOutcome, "Simulated Matched")
+        XCTAssertEqual(simulated.snapshot.location.formattedCoordinates, "37.7749, -122.4194")
+
+        // M2.2 Iteration 2 hardening: invalid GPS, BrowserStack network tokens, reset, unknown, failed biometric, and Kanban columns.
+        let invalidGps = DeviceConditionMonitor(
+            arguments: ["SelfwareSubstrate", "-SELFWARE_SIMULATE_LOCATION", "999,-999"],
+            enableHardwareMonitors: false
+        )
+        XCTAssertNil(invalidGps.overrides.locationCoords)
+        XCTAssertEqual(invalidGps.snapshot.location.formattedCoordinates, "Not sampled")
+
+        let lossy2g = DeviceConditionMonitor(
+            arguments: ["SelfwareSubstrate", "-SELFWARE_SIMULATE_NETWORK", "2g-gprs-lossy"],
+            enableHardwareMonitors: false
+        )
+        XCTAssertEqual(lossy2g.snapshot.network.radioProfile, "2G")
+        XCTAssertTrue(lossy2g.snapshot.network.isConstrained)
+
+        let resetNet = DeviceConditionMonitor(
+            arguments: ["SelfwareSubstrate", "-SELFWARE_SIMULATE_NETWORK", "reset"],
+            enableHardwareMonitors: false
+        )
+        XCTAssertNil(resetNet.overrides.networkProfile)
+        XCTAssertEqual(resetNet.snapshot.network.availability, .unavailable)
+
+        let unknownNet = DeviceConditionMonitor(
+            arguments: ["SelfwareSubstrate", "-SELFWARE_SIMULATE_NETWORK", "unknown-net"],
+            enableHardwareMonitors: false
+        )
+        XCTAssertEqual(unknownNet.snapshot.network.statusLabel, "Unknown/Unsupported (unknown-net)")
+        XCTAssertFalse(unknownNet.snapshot.network.isConstrained)
+        XCTAssertEqual(unknownNet.snapshot.network.availability, .unavailable)
+
+        let failedBio = DeviceConditionMonitor(
+            arguments: ["SelfwareSubstrate", "-SELFWARE_SIMULATE_BIOMETRIC", "failed"],
+            enableHardwareMonitors: false
+        )
+        XCTAssertEqual(failedBio.snapshot.biometrics.lastOutcome, "Simulated Failed")
+
+        XCTAssertEqual(
+            SubstrateRendererView.normalizeKanbanColumns([" ", ""]),
+            ["To Do", "In Progress", "Done"]
+        )
+        XCTAssertEqual(
+            SubstrateRendererView.normalizeKanbanColumns((1...10).map { "Col \($0)" }).count,
+            8
+        )
+
+        // M2.2b fail-closed DeviceConditionMonitor & Air-Gap counter honesty assertions.
+        XCTAssertNil(passive.snapshot.uidTxBytes)
+        XCTAssertEqual(DeviceConditionMonitor.classifyNetworkPathStatus(.unsatisfied).availability, .unavailable)
+        XCTAssertEqual(DeviceConditionMonitor.classifyNetworkPathStatus(.requiresConnection).availability, .unavailable)
+        XCTAssertEqual(DeviceConditionMonitor.resolveLocationStatus(.authorizedAlways, hasSample: false).availability, .unavailable)
+        #if os(iOS)
+        XCTAssertEqual(DeviceConditionMonitor.resolveLocationStatus(.authorizedWhenInUse, hasSample: false).availability, .unavailable)
+        #endif
+        XCTAssertEqual(
+            DeviceConditionMonitor.resolveBatteryThermalAvailability(
+                batteryPercent: nil,
+                hasThermalOverride: false,
+                hasBatteryOverride: false
+            ),
+            .unavailable
+        )
+        if passive.snapshot.batteryThermal.batteryPercent == nil {
+            XCTAssertEqual(passive.snapshot.batteryThermal.availability, .unavailable)
+        }
+
+        let unmeasuredAirGap = SubstrateAppCoordinator.resolveAirGapStatus(
+            airGapHardLock: true,
+            sovereignLanPairingEnabled: false,
+            cloudBytesSent: 0,
+            lanBytesSent: 0,
+            uidTxBytes: passive.snapshot.uidTxBytes,
+            hasLiveLedger: true
+        )
+        XCTAssertNotEqual(unmeasuredAirGap.heroLevel, .verified)
+        XCTAssertNotEqual(unmeasuredAirGap.ledgerLevel, .verified)
+        XCTAssertEqual(unmeasuredAirGap.ledgerLabel, "HARD-LOCKED (UNMEASURED)")
+
+        let measuredAirGap = SubstrateAppCoordinator.resolveAirGapStatus(
+            airGapHardLock: true,
+            sovereignLanPairingEnabled: false,
+            cloudBytesSent: 0,
+            lanBytesSent: 0,
+            uidTxBytes: 0,
+            hasLiveLedger: true
+        )
+        XCTAssertEqual(measuredAirGap.heroLevel, .verified)
+        XCTAssertEqual(measuredAirGap.ledgerLevel, .verified)
     }
 
     func testSimulatorPhiMascotGeometryMoodsAndVisemes() {
@@ -154,11 +280,11 @@ final class SelfwareSubstrateSimulatorTests: XCTestCase {
         XCTAssertEqual(PhiVisemeMapper.dominantViseme(forWord: "   "), .rest)
     }
 
-    func testSimulatorAll24WidgetsDecodeCleanly() throws {
+    func testSimulatorAll27WidgetsDecodeCleanly() throws {
         let json = """
         {
-          "app_id": "sim-all-24-widgets",
-          "name": "All 24 Widgets Verification",
+          "app_id": "sim-all-27-widgets",
+          "name": "All 27 Widgets Verification",
           "version": 1,
           "accent_hex": "#7C3AED",
           "ui": {
@@ -214,9 +340,12 @@ final class SelfwareSubstrateSimulatorTests: XCTestCase {
               },
               { "id": "cl", "type": "Checklist", "title": "Steps", "collection": "steps" },
               { "id": "ls", "type": "List", "title": "Entries", "items": [{ "id": "i1", "title": "Row 1" }] },
-              { "id": "tb", "type": "Table", "title": "Grid", "columns": ["A", "B"], "rows": [["1", "2"]] },
+              { "id": "tb", "type": "Table", "title": "Matrix", "columns": ["A", "B"], "rows": [["1", "2"]] },
               { "id": "tm", "type": "Timer", "title": "Focus", "duration_seconds": 60 },
-              { "id": "vp", "type": "VoicePromptButton", "title": "Ask Phi", "prompt": "Add chart" }
+              { "id": "vp", "type": "VoicePromptButton", "title": "Ask Phi", "prompt": "Add chart" },
+              { "id": "sg", "type": "SuggestionChips", "title": "Next", "source_key": "proactive_chips", "max_chips": 2, "action_id": "save" },
+              { "id": "kb", "type": "KanbanBoard", "title": "Board", "collection": "tasks", "title_field": "title", "status_field": "status", "columns": ["To Do", "Done"], "move_action_id": "move", "add_action_id": "add" },
+              { "id": "fd", "type": "FlashcardDeck", "title": "Deck", "collection": "cards", "front_field": "front", "back_field": "back", "review_action_id": "review" }
             ]
           }
         }
@@ -227,15 +356,15 @@ final class SelfwareSubstrateSimulatorTests: XCTestCase {
             from: XCTUnwrap(json.data(using: .utf8))
         )
         let decodedKinds = bundle.ui.distinctKinds()
-        XCTAssertEqual(decodedKinds.count, 24)
+        XCTAssertEqual(decodedKinds.count, 27)
         XCTAssertEqual(decodedKinds, Set(UiNodeKind.allCases).subtracting([.grid]))
     }
 
     func testSimulatorAll25WidgetsWithGridAndTemplatesDecodeCleanly() throws {
         let json = """
         {
-          "app_id": "sim-all-25-widgets",
-          "name": "All 25 Widgets + Grid Verification",
+          "app_id": "sim-all-28-widgets",
+          "name": "All 28 Widgets + Grid Verification",
           "version": 1,
           "layout_template": "dashboard_grid",
           "ui": {
@@ -298,6 +427,9 @@ final class SelfwareSubstrateSimulatorTests: XCTestCase {
               { "id": "tb", "type": "Table", "title": "Data", "columns": ["A", "B"], "rows": [["1", "2"]] },
               { "id": "tm", "type": "Timer", "title": "Focus", "duration_seconds": 60 },
               { "id": "vp", "type": "VoicePromptButton", "title": "Ask Phi", "prompt": "Add chart" },
+              { "id": "sg", "type": "SuggestionChips", "title": "Next", "source_key": "proactive_chips", "max_chips": 2, "action_id": "save" },
+              { "id": "kb", "type": "KanbanBoard", "title": "Board", "collection": "tasks", "title_field": "title", "status_field": "status", "columns": ["To Do", "Done"], "move_action_id": "move", "add_action_id": "add" },
+              { "id": "fd", "type": "FlashcardDeck", "title": "Deck", "collection": "cards", "front_field": "front", "back_field": "back", "review_action_id": "review" },
               { "id": "vs", "type": "VStack", "children": [{ "id": "tx2", "type": "Text", "text": "Grid leaf" }] }
             ]
           }
@@ -309,7 +441,7 @@ final class SelfwareSubstrateSimulatorTests: XCTestCase {
             from: XCTUnwrap(json.data(using: .utf8))
         )
         let decodedKinds = bundle.ui.distinctKinds()
-        XCTAssertEqual(decodedKinds.count, 25)
+        XCTAssertEqual(decodedKinds.count, 28)
         XCTAssertEqual(decodedKinds, Set(UiNodeKind.allCases))
         XCTAssertEqual(bundle.layoutTemplate, .dashboardGrid)
         XCTAssertEqual(bundle.ui.gridColumns, ResponsiveColumns(compact: 1, flagship: 2, foldable: 3, tablet: 4))

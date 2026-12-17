@@ -60,6 +60,9 @@ fn every_registry_tool_is_explicitly_classified_or_explicitly_inert() {
         "mobile_capability_matrix",
         "mobile_app_compat_audit",
         "access_check",
+        "models_search",
+        "models_select",
+        "models_test",
         "schedule_list",
         "schedule_check",
         "code_introspect",
@@ -103,6 +106,7 @@ fn every_registry_tool_is_explicitly_classified_or_explicitly_inert() {
         "browser_eval",
         "vision_analyze",
         "vision_compare",
+        "computer_ui_tree",
         "ask_user",
         "http_request",
     ];
@@ -139,6 +143,8 @@ fn every_registry_tool_is_explicitly_classified_or_explicitly_inert() {
         "access_set",
         "schedule_set",
         "schedule_remove",
+        "models_download",
+        "models_upgrade",
     ];
     // Emptied: every formerly uncovered workspace-capable mutation tool
     // (`container_run`, `container_exec`, `compose_up`, `process_start`,
@@ -1193,4 +1199,107 @@ fn skip_flagged_shell_test_commands_emit_opaque_run_not_run_finished() {
             "`{cmd}` must be recorded as OpaqueRun: {events:?}"
         );
     }
+}
+
+#[test]
+fn observed_signal_class_preserves_warning_and_degraded_postures_distinctly() {
+    // 1. Clean passing test run -> Observed ("observed_signals").
+    let clean_ev = ObservedEvent::RunFinished {
+        command: "cargo test --lib".to_string(),
+        scope: Scope::WorkspaceCoverageUnknown,
+        outcome: Outcome::Passed,
+        artifact: None,
+    };
+    assert_eq!(
+        classify_event_signal_class(&clean_ev),
+        ObservedSignalClass::Observed
+    );
+    assert_eq!(ObservedSignalClass::Observed.as_str(), "observed_signals");
+
+    // 2. Failing test run or unknown-size change -> Warning ("warning"), NOT collapsed to Observed.
+    let fail_ev = ObservedEvent::RunFinished {
+        command: "cargo test --lib".to_string(),
+        scope: Scope::WorkspaceCoverageUnknown,
+        outcome: Outcome::Failed,
+        artifact: None,
+    };
+    assert_eq!(
+        classify_event_signal_class(&fail_ev),
+        ObservedSignalClass::Warning
+    );
+    assert_eq!(ObservedSignalClass::Warning.as_str(), "warning");
+
+    let unknown_size_ev = ObservedEvent::Changed {
+        path: std::path::PathBuf::from("src/lib.rs"),
+        line_count: None,
+        turn_index: 1,
+    };
+    assert_eq!(
+        classify_event_signal_class(&unknown_size_ev),
+        ObservedSignalClass::Warning
+    );
+
+    // 3. Opaque mutating run or unattributed mutation -> Degraded ("degraded").
+    let mutating_opaque = ObservedEvent::OpaqueRun {
+        command: "cargo fmt".to_string(),
+        outcome: Outcome::Passed,
+        may_have_mutated: true,
+    };
+    assert_eq!(
+        classify_event_signal_class(&mutating_opaque),
+        ObservedSignalClass::Degraded
+    );
+    let unattrib = ObservedEvent::Unattributed {
+        tool: "file_edit".to_string(),
+        reason: "no path argument found".to_string(),
+    };
+    assert_eq!(
+        classify_event_signal_class(&unattrib),
+        ObservedSignalClass::Degraded
+    );
+
+    // 4. ObservationRecord aggregation preserves highest severity (`Degraded > Warning > Observed`).
+    let rec_clean = ObservationRecord {
+        turn: 1,
+        tool: "cargo_test".to_string(),
+        command: Some("cargo test".to_string()),
+        kind: "run_finished".to_string(),
+        outcome: Some("Passed".to_string()),
+        may_have_mutated: false,
+        reason: None,
+        call_id: None,
+    };
+    let rec_warn = ObservationRecord {
+        turn: 2,
+        tool: "shell_exec".to_string(),
+        command: Some("cargo test typo".to_string()),
+        kind: "opaque_run".to_string(),
+        outcome: None,
+        may_have_mutated: false,
+        reason: Some("no_tests_ran".to_string()),
+        call_id: None,
+    };
+    let rec_deg = ObservationRecord {
+        turn: 3,
+        tool: "file_edit".to_string(),
+        command: None,
+        kind: "unattributed".to_string(),
+        outcome: None,
+        may_have_mutated: false,
+        reason: Some("missing path".to_string()),
+        call_id: None,
+    };
+
+    assert_eq!(
+        aggregate_observation_signal_class(std::slice::from_ref(&rec_clean)),
+        ObservedSignalClass::Observed
+    );
+    assert_eq!(
+        aggregate_observation_signal_class(&[rec_clean.clone(), rec_warn.clone()]),
+        ObservedSignalClass::Warning
+    );
+    assert_eq!(
+        aggregate_observation_signal_class(&[rec_clean, rec_warn, rec_deg]),
+        ObservedSignalClass::Degraded
+    );
 }

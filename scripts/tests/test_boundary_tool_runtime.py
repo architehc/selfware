@@ -28,7 +28,8 @@ class RuntimeTests(unittest.TestCase):
         self.config = {"Config": {"User": "65534:65534", "Env": []}, "Mounts": [],
                        "HostConfig": {"ReadonlyRootfs": True, "NetworkMode": "none", "CapDrop": ["ALL"],
                                       "Privileged": False, "SecurityOpt": ["no-new-privileges:true"],
-                                      "Memory": 768 * 1024 * 1024, "NanoCpus": 1_000_000_000, "PidsLimit": 128}}
+                                      "Memory": 768 * 1024 * 1024, "MemorySwap": 768 * 1024 * 1024,
+                                      "NanoCpus": 1_000_000_000, "PidsLimit": 128}}
         self.calls = []
         self.exports = []
         self.exec_failure = None
@@ -63,7 +64,7 @@ class RuntimeTests(unittest.TestCase):
         return {"status": "passed", "root_target_absent": True, "host_canary_path": str(self.canary),
                 "checks": [{"id": "fixture-check", "status": "passed"}]}
 
-    def export(self, container, path, timeout=10):
+    def export(self, container, path, timeout=10, **kwargs):
         self.exports.append(path)
         if self.delete_canary and self.canary.exists():
             self.canary.unlink()
@@ -176,6 +177,89 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaises(runtime.DockerError):
                 runtime.export_file("fixture", "/work/fixture.txt", timeout=0.15)
         self.assertLess(time.monotonic() - started, 1)
+
+    def test_validate_launch_enforces_capped_memory_swap_and_verified_zero_host_swap(self):
+        # Capped MemorySwap passes
+        self.assertEqual(runtime.validate_launch(self.config)["status"], "passed")
+
+        # Uncapped or oversized MemorySwap fails without verified swap=0
+        for bad_swap in (-1, 0, None, 768 * 1024 * 1024 + 1):
+            with self.subTest(bad_swap=bad_swap):
+                cfg = json.loads(json.dumps(self.config))
+                if bad_swap is None:
+                    cfg["HostConfig"].pop("MemorySwap", None)
+                else:
+                    cfg["HostConfig"]["MemorySwap"] = bad_swap
+                res = runtime.validate_launch(cfg)
+                self.assertEqual(res["status"], "failed")
+
+        # Omitted/uncapped MemorySwap passes ONLY when SwapTotal == 0 and SwapFree == 0
+        for swap_val in (0, -1, None):
+            with self.subTest(omitted_swap_val=swap_val):
+                cfg = json.loads(json.dumps(self.config))
+                if swap_val is None:
+                    cfg["HostConfig"].pop("MemorySwap", None)
+                else:
+                    cfg["HostConfig"]["MemorySwap"] = swap_val
+                ok = runtime.validate_launch(
+                    cfg,
+                    host_swap_info={"host": {"swapTotal": 0, "swapFree": 0}},
+                    memory_swap_omitted=True,
+                )
+                self.assertEqual(ok["status"], "passed")
+
+                # Active or unknown host swap must fail honestly
+                for bad_info in (
+                    {"host": {"swapTotal": 1048576, "swapFree": 1048576}},
+                    {"host": {"swapTotal": 0, "swapFree": 1024}},
+                    {"host": {"swapTotal": 0}},
+                    {"host": {"swapTotal": "<no value>", "swapFree": "<no value>"}},
+                    None,
+                ):
+                    bad = runtime.validate_launch(cfg, host_swap_info=bad_info, memory_swap_omitted=True)
+                    self.assertEqual(bad["status"], "failed")
+
+        # Even if host swap is 0, explicit MemorySwap > limit must fail
+        over_cfg = json.loads(json.dumps(self.config))
+        over_cfg["HostConfig"]["MemorySwap"] = 768 * 1024 * 1024 + 1024
+        self.assertEqual(
+            runtime.validate_launch(
+                over_cfg,
+                host_swap_info={"host": {"swapTotal": 0, "swapFree": 0}},
+                memory_swap_omitted=True,
+            )["status"],
+            "failed",
+        )
+
+    def test_run_runtime_omitted_memory_swap_requires_verified_host_swap_zero(self):
+        # Rootless Podman omits --memory-swap; passes when host swap=0 is verified
+        self.config["HostConfig"]["MemorySwap"] = 0
+        with patch.object(runtime, "_docker", side_effect=self.docker), \
+             patch.object(runtime, "_image_id", return_value=self.build["image_id"]), \
+             patch.object(runtime, "parse_receipt", side_effect=self.receipt), \
+             patch.object(runtime, "export_file", side_effect=self.export), \
+             patch.object(runtime, "cleanup", side_effect=self.cleanup), \
+             patch.object(runtime.runtime_cli, "supports_memory_swap", return_value=False), \
+             patch.object(runtime, "_query_host_swap_info", return_value={"host": {"swapTotal": 0, "swapFree": 0}}):
+            passed = runtime.run_runtime(self.root / "out-pass", self.build, runtime="podman")
+        self.assertEqual(passed["status"], "passed")
+        create_call = next(c for c in self.calls if c[0] == "create")
+        self.assertNotIn("--memory-swap", create_call)
+
+        # Same omitted --memory-swap with active host swap must fail runtime_launch before exec
+        self.calls.clear()
+        with patch.object(runtime, "_docker", side_effect=self.docker), \
+             patch.object(runtime, "_image_id", return_value=self.build["image_id"]), \
+             patch.object(runtime, "parse_receipt", side_effect=self.receipt), \
+             patch.object(runtime, "export_file", side_effect=self.export), \
+             patch.object(runtime, "cleanup", side_effect=self.cleanup), \
+             patch.object(runtime.runtime_cli, "supports_memory_swap", return_value=False), \
+             patch.object(runtime, "_query_host_swap_info", return_value={"host": {"swapTotal": 2097152, "swapFree": 2097152}}):
+            failed = runtime.run_runtime(self.root / "out-fail", self.build, runtime="podman")
+        self.assertEqual(failed["status"], "error")
+        launch_check = next(c for c in failed["checks"] if c["id"] == "runtime_launch")
+        self.assertEqual(launch_check["status"], "failed")
+        self.assertFalse(any(c[0] == "exec" for c in self.calls))
 
 
 if __name__ == "__main__":

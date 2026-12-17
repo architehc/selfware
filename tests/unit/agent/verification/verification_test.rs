@@ -2429,10 +2429,12 @@ mod completion_gate_tests {
         assert!(msg.contains("private-internal-module"), "got: {msg}");
     }
 
-    // Review finding #13, regression (c): the perf/livelock contract — an
-    // UNCHANGED snapshot is NOT rescanned. After a blocked attempt the model
-    // may state why the identifier is safe to publish and complete without
-    // another scan; only a new mutation re-arms the check.
+    // Grok pass 0698ca35 Slice 3 Issue 1 (AGENTS.md Rule 2 explicit human
+    // sign-off granted): a leak hit MUST NOT latch
+    // `leak_check_scanned_mutation_sequence`, so repeated completion attempts
+    // at the same dirty snapshot keep blocking; once a mutation produces a
+    // clean scan (`hits.is_empty()`), that clean snapshot latches and is not
+    // rescanned while `mutation_sequence` is unchanged.
     #[tokio::test]
     async fn leak_check_does_not_rescan_unchanged_snapshot() {
         let (_dir, _guard) = git_repo(&[("src/main.py", "print('ok')\n")]);
@@ -2446,17 +2448,65 @@ mod completion_gate_tests {
         let mut agent = agent_with_checkpoint(vec![shell_exec("cargo test", true)]).await;
         agent.input_census_suspicious = vec!["private-internal-module".to_string()];
 
+        // (a) Dirty snapshot: both the first and second gate checks at the
+        // same `mutation_sequence` must block and leave the latch unset.
         let first = agent
             .check_completion_gate()
             .await
-            .expect("the first attempt at this snapshot must be scanned and blocked");
+            .expect("the first attempt at a dirty snapshot must be scanned and blocked");
         assert!(first.contains("LEAK CHECK"), "got: {first}");
+        assert!(first.contains("private-internal-module"), "got: {first}");
+        assert_eq!(
+            agent
+                .leak_check_scanned_mutation_sequence
+                .load(std::sync::atomic::Ordering::Relaxed),
+            usize::MAX,
+            "a leak hit must not latch leak_check_scanned_mutation_sequence"
+        );
 
-        // No mutation since the scan: the same snapshot is not rescanned, so
-        // the gate does not re-block (the model may justify and complete).
+        let second = agent
+            .check_completion_gate()
+            .await
+            .expect("a second attempt at the same dirty snapshot must keep blocking");
+        assert!(second.contains("LEAK CHECK"), "got: {second}");
+        assert!(second.contains("private-internal-module"), "got: {second}");
+        assert_eq!(
+            agent
+                .leak_check_scanned_mutation_sequence
+                .load(std::sync::atomic::Ordering::Relaxed),
+            usize::MAX,
+            "repeated dirty scans must leave leak_check_scanned_mutation_sequence unlatched"
+        );
+
+        // (b) Clean snapshot after a mutation removes the leak: latches at the
+        // new `mutation_sequence` and does not rescan while `mutation_sequence`
+        // remains unchanged.
+        std::fs::write("dist/bundle.js", "module.exports = require('./public');\n").unwrap();
+        agent.note_mutating_tool_call();
+        agent.note_verification_outcome("shell_exec", r#"{"command":"cargo test"}"#, true, "ok");
+
         assert!(
             agent.check_completion_gate().await.is_none(),
-            "an unchanged snapshot must not be rescanned"
+            "a clean snapshot after removing the leak must pass"
+        );
+        assert_eq!(
+            agent
+                .leak_check_scanned_mutation_sequence
+                .load(std::sync::atomic::Ordering::Relaxed),
+            agent.mutation_sequence,
+            "clean scan must latch leak_check_scanned_mutation_sequence"
+        );
+
+        // Prove the latched clean snapshot is not rescanned when
+        // `mutation_sequence` has not advanced.
+        std::fs::write(
+            "dist/bundle.js",
+            "module.exports = require('private-internal-module');\n",
+        )
+        .unwrap();
+        assert!(
+            agent.check_completion_gate().await.is_none(),
+            "an unchanged clean-latched mutation_sequence must not be rescanned"
         );
     }
 

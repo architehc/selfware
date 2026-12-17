@@ -166,4 +166,12 @@ mobile/android/SelfwareSubstrate/app/src/main/assets/models/config.json
 # Local recon / pen-test / e2e scratch files (never commit)
 docs/hack.py
 docs/.sw_e2e_scratch_*/
+docs/.sw_finish_stall_cap_*/
 scripts/*hydra*
+
+# Mobile build caches (SwiftPM, Xcode DerivedData, Android Gradle/build)
+mobile/ios/**/.build/
+mobile/ios/**/DerivedData/
+mobile/android/**/.gradle/
+mobile/android/**/build/
+mobile/android/**/.kotlin/

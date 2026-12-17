@@ -179,9 +179,138 @@ def _opaque_id(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:24]
 
 
+_PRIVATE_DISCOVERY_DIR_NAMES = frozenset(
+    {".claude", ".codex", ".agents", ".qwen", ".superpowers", ".git", ".selfware"}
+)
+_SAFE_CITATION_RELPATH_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
+_TMP_SEQ = 0
+
+
+def _has_control_chars(text: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 0x7F for ch in text)
+
+
+def _is_verified_macos_firmlink(cur: Path) -> bool:
+    if sys.platform != "darwin":
+        return False
+    expected = {
+        Path("/tmp"): "private/tmp",
+        Path("/var"): "private/var",
+        Path("/etc"): "private/etc",
+    }.get(cur)
+    if expected is None:
+        return False
+    try:
+        return os.readlink(cur) == expected and os.path.isdir(cur)
+    except OSError:
+        return False
+
+
+def _validate_workspace_root_ancestors(workspace_root: Path) -> Optional[Path]:
+    if not isinstance(workspace_root, Path):
+        return None
+    raw_s = str(workspace_root)
+    if not raw_s.strip() or _has_control_chars(raw_s):
+        return None
+    try:
+        full = workspace_root if workspace_root.is_absolute() else (Path(os.getcwd()) / workspace_root)
+    except OSError:
+        return None
+    parts = full.parts
+    if not parts:
+        return None
+    cur = Path(parts[0])
+    last_firmlink = False
+    for seg in parts[1:]:
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            if last_firmlink or cur.parent == cur:
+                return None
+            cur = cur.parent
+            last_firmlink = _is_verified_macos_firmlink(cur)
+            continue
+        cur = cur / seg
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            if _is_verified_macos_firmlink(cur):
+                last_firmlink = True
+                continue
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        last_firmlink = False
+    return cur
+
+
+def _percent_decode_once(text: str) -> str:
+    out = bytearray()
+    b = text.encode("utf-8", errors="surrogatepass")
+    i = 0
+    while i < len(b):
+        if b[i] == 0x25 and i + 2 < len(b):
+            try:
+                out.append(int(b[i + 1 : i + 3].decode("ascii"), 16))
+                i += 3
+                continue
+            except ValueError:
+                pass
+        out.append(b[i])
+        i += 1
+    return out.decode("utf-8", errors="replace")
+
+
+def _is_private_discovery_segment(seg: str) -> bool:
+    if not seg or seg in (".", ".."):
+        return False
+    low = seg.lower()
+    if low in _PRIVATE_DISCOVERY_DIR_NAMES:
+        return True
+    trimmed = seg.rstrip(". ").lower()
+    return bool(trimmed) and trimmed in _PRIVATE_DISCOVERY_DIR_NAMES
+
+
+def _raw_str_has_private_discovery_dir(raw: str) -> bool:
+    cur = raw.strip()
+    for _ in range(4):
+        for seg in cur.replace("\\", "/").split("/"):
+            if _is_private_discovery_segment(seg):
+                return True
+        nxt = _percent_decode_once(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return False
+
+
+def _has_private_discovery_dir_component(path: Path) -> bool:
+    return any(_is_private_discovery_segment(part) for part in path.parts) or _raw_str_has_private_discovery_dir(
+        str(path)
+    )
+
+
 def read_workspace_activity(workspace_root: Path, now_ms: Optional[int] = None) -> Dict[str, Any]:
     """Read `.selfware/phi/activity` with symlink/hardlink/size guards matching phi_activity.rs."""
     now = int(now_ms if now_ms is not None else time.time() * 1000)
+    if not os.path.lexists(workspace_root):
+        return {
+            "status": "unavailable",
+            "reason": "workspace_unavailable",
+            "observed_at_ms": now,
+            "agents": [],
+            "truncated": False,
+        }
+    if _validate_workspace_root_ancestors(workspace_root) is None:
+        return {
+            "status": "unavailable",
+            "reason": "unsafe_capture",
+            "observed_at_ms": now,
+            "agents": [],
+            "truncated": False,
+        }
     try:
         canon_root = workspace_root.resolve(strict=True)
     except Exception:
@@ -809,10 +938,14 @@ def load_arena_profile(workspace_root: Path) -> Dict[str, Any]:
     """Load `.selfware/phi/arena_profile.json` distinguishing genuine NotFound from symlink/read/JSON errors."""
     if not os.path.lexists(workspace_root):
         return _poisoned_default_profile(None, "workspace_root_not_found")
+    if _validate_workspace_root_ancestors(workspace_root) is None:
+        return _poisoned_default_profile(None, "symlink_workspace_ancestor")
     try:
         canon = workspace_root.resolve(strict=True)
     except Exception as exc:
         return _poisoned_default_profile(None, f"workspace_root_invalid:{type(exc).__name__}")
+    if _validate_workspace_root_ancestors(canon) is None:
+        return _poisoned_default_profile(None, "symlink_workspace_ancestor")
 
     curr = canon
     for part in (".selfware", "phi"):
@@ -897,13 +1030,39 @@ def load_arena_profile(workspace_root: Path) -> Dict[str, Any]:
         os.close(fd)
 
 
+def _verify_phi_profile_dirs_and_target(canon: Path, target: Path) -> bool:
+    if _validate_workspace_root_ancestors(canon) is None:
+        return False
+    for rel in (Path(".selfware"), Path(".selfware/phi")):
+        dp = canon / rel
+        try:
+            st = os.lstat(dp)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return False
+    if os.path.lexists(target):
+        try:
+            tst = os.lstat(target)
+        except OSError:
+            return False
+        if stat.S_ISLNK(tst.st_mode) or not stat.S_ISREG(tst.st_mode) or tst.st_nlink != 1:
+            return False
+    return True
+
+
 def save_arena_profile(workspace_root: Path, profile: Dict[str, Any]) -> bool:
     """Atomically write `.selfware/phi/arena_profile.json` rejecting symlinks and poisoned loads."""
+    global _TMP_SEQ
     if profile.get("load_error"):
+        return False
+    if _validate_workspace_root_ancestors(workspace_root) is None:
         return False
     try:
         canon = workspace_root.resolve(strict=True)
     except Exception:
+        return False
+    if _validate_workspace_root_ancestors(canon) is None:
         return False
 
     phi_dir = canon / ".selfware" / "phi"
@@ -936,56 +1095,69 @@ def save_arena_profile(workspace_root: Path, profile: Dict[str, Any]) -> bool:
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
                 return False
         else:
+            if _validate_workspace_root_ancestors(canon) is None:
+                return False
             try:
                 dir_path.mkdir(mode=0o700)
+                st = os.lstat(dir_path)
             except OSError:
                 return False
-
-    if os.path.lexists(target):
-        try:
-            st = os.lstat(target)
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
                 return False
-        except OSError:
-            return False
+
+    if not _verify_phi_profile_dirs_and_target(canon, target):
+        return False
 
     serializable = default_arena_profile()
     for key in _CANONICAL_PROFILE_KEYS:
         if key in profile:
             serializable[key] = profile[key]
 
-    tmp_path = phi_dir / f".tmp-arena-profile-{os.getpid()}.json"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    _TMP_SEQ += 1
+    tmp_path = phi_dir / f".tmp-arena-profile-{os.getpid()}-{_TMP_SEQ}.json"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    created_tmp = False
+    replaced = False
     try:
+        if not _verify_phi_profile_dirs_and_target(canon, target):
+            return False
         fd = os.open(tmp_path, flags, 0o600)
+        created_tmp = True
         try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1:
+                raise OSError("Temporary arena profile descriptor is not a single-link regular file")
             payload = json.dumps(serializable, indent=2).encode("utf-8")
-            os.write(fd, payload)
+            view = memoryview(payload)
+            written = 0
+            while written < len(payload):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError(f"Short write ({n} bytes) while saving arena profile")
+                written += n
             os.fsync(fd)
         finally:
             os.close(fd)
+        if not _verify_phi_profile_dirs_and_target(canon, target):
+            return False
         os.replace(tmp_path, target)
+        replaced = True
         return True
     except OSError:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
         return False
-
-
-_PRIVATE_DISCOVERY_DIR_NAMES = frozenset(
-    {".claude", ".codex", ".agents", ".qwen", ".superpowers", ".git", ".selfware"}
-)
-
-
-def _has_private_discovery_dir_component(path: Path) -> bool:
-    return any(part.lower() in _PRIVATE_DISCOVERY_DIR_NAMES for part in path.parts)
+    finally:
+        if created_tmp and not replaced:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def collect_workspace_landmarks(workspace_root: Path, limit: int = 24) -> List[Dict[str, Any]]:
     """Collect real `pub fn` / `pub struct` / `pub enum` landmarks in `src/`."""
     landmarks: List[Dict[str, Any]] = []
+    if _validate_workspace_root_ancestors(workspace_root) is None:
+        return landmarks
     try:
         ws_abs = Path(os.path.abspath(workspace_root))
         ws_real = Path(os.path.realpath(workspace_root))
@@ -1129,21 +1301,160 @@ def generate_workspace_drill(workspace_root: Path, seed: int = 0) -> Dict[str, A
     }
 
 
+def _parse_citation_path_and_line(citation: str) -> Optional[Tuple[str, int]]:
+    if not isinstance(citation, str) or not citation or _has_control_chars(citation):
+        return None
+    path_part, sep, line_part = citation.partition(":")
+    if not path_part:
+        return None
+    if not sep or line_part == "":
+        return path_part, 1
+    if not re.fullmatch(r"[0-9]+", line_part):
+        return None
+    return path_part, max(1, int(line_part))
+
+
+def validate_safe_citation_relpath(workspace_root: Path, raw_path_part: str) -> Optional[str]:
+    """Validate a workspace-relative citation path rejecting private dirs, symlinks, and hardlinks."""
+    if not isinstance(workspace_root, Path) or not isinstance(raw_path_part, str):
+        return None
+    if not raw_path_part or raw_path_part != raw_path_part.strip() or _has_control_chars(raw_path_part):
+        return None
+    if (
+        "\\" in raw_path_part
+        or raw_path_part.startswith("/")
+        or raw_path_part.endswith("/")
+        or os.path.isabs(raw_path_part)
+        or Path(raw_path_part).is_absolute()
+        or re.match(r"^[A-Za-z]:", raw_path_part)
+    ):
+        return None
+    if _raw_str_has_private_discovery_dir(raw_path_part):
+        return None
+
+    decoded = _percent_decode_once(raw_path_part)
+    if ".." in decoded.replace("\\", "/").split("/"):
+        return None
+
+    raw_segments = raw_path_part.split("/")
+    rel_parts: List[str] = []
+    for seg in raw_segments:
+        if seg == "" or seg == "..":
+            return None
+        if seg == ".":
+            continue
+        if _is_private_discovery_segment(seg):
+            return None
+        rel_parts.append(seg)
+    if not rel_parts:
+        return None
+
+    if _validate_workspace_root_ancestors(workspace_root) is None:
+        return None
+    try:
+        ws_abs = Path(os.path.abspath(workspace_root))
+        canon_root = workspace_root.resolve(strict=True)
+    except Exception:
+        return None
+    if _validate_workspace_root_ancestors(canon_root) is None:
+        return None
+    if (
+        _has_private_discovery_dir_component(workspace_root)
+        or _has_private_discovery_dir_component(ws_abs)
+        or _has_private_discovery_dir_component(canon_root)
+    ):
+        return None
+
+    curr = canon_root
+    leaf_stat: Optional[os.stat_result] = None
+    for idx, part in enumerate(rel_parts):
+        if part in ("", ".", "..") or _is_private_discovery_segment(part):
+            return None
+        curr = curr / part
+        try:
+            st = os.lstat(curr)
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode) or curr.is_symlink():
+            return None
+        if idx < len(rel_parts) - 1:
+            if not stat.S_ISDIR(st.st_mode):
+                return None
+        else:
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+                return None
+            leaf_stat = st
+
+    if leaf_stat is None:
+        return None
+
+    try:
+        resolved = curr.resolve(strict=True)
+        st_res = os.lstat(resolved)
+        if (
+            stat.S_ISLNK(st_res.st_mode)
+            or not stat.S_ISREG(st_res.st_mode)
+            or st_res.st_nlink > 1
+            or st_res.st_ino != leaf_stat.st_ino
+            or st_res.st_dev != leaf_stat.st_dev
+        ):
+            return None
+        rel = resolved.relative_to(canon_root)
+    except Exception:
+        return None
+
+    if not rel.parts or _has_private_discovery_dir_component(rel):
+        return None
+    rel_posix = rel.as_posix()
+    if not _SAFE_CITATION_RELPATH_RE.fullmatch(rel_posix):
+        return None
+    if any(seg in ("", ".", "..") or _is_private_discovery_segment(seg) for seg in rel_posix.split("/")):
+        return None
+    return rel_posix
+
+
 def inspect_citation_preview(workspace_root: Path, citation: str) -> Optional[str]:
     """Safely read a 1-line preview around `path:line` strictly inside `workspace_root`."""
     try:
-        canon_root = workspace_root.resolve(strict=True)
-        path_part, _, line_part = citation.partition(":")
-        line_no = max(1, int(line_part or "1"))
-        target = (canon_root / path_part).resolve(strict=True)
-        rel = target.relative_to(canon_root)
-        st = os.lstat(target)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > 256 * 1024:
+        parsed = _parse_citation_path_and_line(citation)
+        if parsed is None or workspace_root is None:
             return None
-        with open(target, "r", encoding="utf-8", errors="ignore") as f:
-            for idx, raw in enumerate(f, start=1):
-                if idx == line_no:
-                    return f"{rel}:{line_no} │ {raw.strip()[:68]}"
+        path_part, line_no = parsed
+        safe_rel = validate_safe_citation_relpath(workspace_root, path_part)
+        if safe_rel is None:
+            return None
+        canon_root = workspace_root.resolve(strict=True)
+        target = canon_root / safe_rel
+        st = os.lstat(target)
+        if (
+            stat.S_ISLNK(st.st_mode)
+            or not stat.S_ISREG(st.st_mode)
+            or st.st_nlink > 1
+            or st.st_size > MAX_FILE_BYTES
+        ):
+            return None
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(target, open_flags)
+        try:
+            fst = os.fstat(fd)
+            if (
+                not stat.S_ISREG(fst.st_mode)
+                or fst.st_nlink > 1
+                or fst.st_size > MAX_FILE_BYTES
+                or fst.st_ino != st.st_ino
+                or fst.st_dev != st.st_dev
+            ):
+                os.close(fd)
+                fd = -1
+                return None
+            with os.fdopen(fd, "r", encoding="utf-8", errors="ignore") as f:
+                fd = -1
+                for idx, raw in enumerate(f, start=1):
+                    if idx == line_no:
+                        return f"{safe_rel}:{line_no} │ {raw.strip()[:68]}"
+        finally:
+            if fd >= 0:
+                os.close(fd)
     except Exception:
         return None
     return None
@@ -1464,26 +1775,26 @@ def jump_tmux_to_citation(
     tmux_session: Optional[str] = None,
     editor_pane: Optional[str] = None,
 ) -> bool:
-    """Validate `path:line` inside `workspace_root` and jump editor pane or show tmux banner."""
-    safe_rel = None
-    line_no = 1
-    if workspace_root is not None:
-        try:
-            canon_root = workspace_root.resolve(strict=True)
-            path_part, _, line_part = citation.partition(":")
-            line_no = max(1, int(line_part or "1"))
-            resolved = (canon_root / path_part).resolve(strict=True)
-            rel_path = str(resolved.relative_to(canon_root)).replace("\\", "/")
-            if re.match(r"^[A-Za-z0-9_./-]+$", rel_path):
-                safe_rel = rel_path
-        except Exception:
-            safe_rel = None
+    """Validate `path:line` inside `workspace_root` and jump active editor pane via tmux."""
+    if workspace_root is None:
+        return False
+    parsed = _parse_citation_path_and_line(citation)
+    if parsed is None:
+        return False
+    path_part, line_no = parsed
+    safe_rel = validate_safe_citation_relpath(workspace_root, path_part)
+    if safe_rel is None:
+        return False
 
     if not (os.environ.get("TMUX") or tmux_session) or not shutil.which("tmux"):
         return False
     try:
         target_pane = f"{tmux_session}:{editor_pane}" if (tmux_session and editor_pane) else None
-        if target_pane and safe_rel:
+        if target_pane and (target_pane.startswith("-") or _has_control_chars(target_pane)):
+            return False
+
+        jumped_editor = False
+        if target_pane:
             probe = subprocess.run(
                 ["tmux", "display-message", "-p", "-t", target_pane, "#{pane_current_command}"],
                 capture_output=True,
@@ -1491,9 +1802,9 @@ def jump_tmux_to_citation(
                 check=False,
                 timeout=2,
             )
-            active_cmd = probe.stdout.strip().lower()
+            active_cmd = os.path.basename(probe.stdout.strip()).lower() if probe.returncode == 0 else ""
             if active_cmd in ("nvim", "vim", "vi"):
-                subprocess.run(
+                send_res = subprocess.run(
                     [
                         "tmux",
                         "send-keys",
@@ -1508,11 +1819,13 @@ def jump_tmux_to_citation(
                     stderr=subprocess.DEVNULL,
                     timeout=2,
                 )
+                jumped_editor = send_res.returncode == 0
 
+        safe_banner_target = f"{safe_rel}:{line_no}".replace("#", "##")
         cmd = ["tmux", "display-message"]
         if target_pane:
             cmd.extend(["-t", target_pane])
-        cmd.append(f"🦊 Phi Laser locked on {citation}")
+        cmd.append(f"🦊 Phi Laser locked on {safe_banner_target}")
         subprocess.run(
             cmd,
             check=False,
@@ -1520,7 +1833,7 @@ def jump_tmux_to_citation(
             stderr=subprocess.DEVNULL,
             timeout=2,
         )
-        return True
+        return jumped_editor
     except Exception:
         return False
 
@@ -1777,7 +2090,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--fps", type=float, default=8.0, help="Animation refresh rate")
     args = parser.parse_args(argv)
 
-    ws_root = Path(args.workspace).resolve()
+    ws_root = Path(os.path.abspath(args.workspace))
     app = PhiTmuxArenaApp(
         ws_root,
         server_url=args.server,

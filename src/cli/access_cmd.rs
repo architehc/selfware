@@ -57,7 +57,7 @@ fn emit_human_report(report: &AccessReport) {
     }
 }
 
-fn finish_report(report: AccessReport, as_json: bool) -> Result<()> {
+fn finish_report(report: AccessReport, as_json: bool, is_check: bool) -> Result<()> {
     let report = report.redacted();
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -75,6 +75,15 @@ fn finish_report(report: AccessReport, as_json: bool) -> Result<()> {
             reason: report.action_taken,
         })
         .into());
+    }
+    if is_check
+        && as_json
+        && matches!(
+            report.status,
+            AccessStatus::NeedsSetup | AccessStatus::Untrusted | AccessStatus::StaleTrust
+        )
+    {
+        return Ok(());
     }
     if report.status == AccessStatus::Misconfigured {
         return Err(SelfwareError::Config(format!(
@@ -114,7 +123,7 @@ pub(crate) async fn run_access_command(
             req.skip_adb = *skip_adb;
             req.live_os_probe = *live;
             let report = check_access(&req).await;
-            finish_report(report, as_json)
+            finish_report(report, as_json, true)
         }
         AccessCommands::Set { target } => {
             let req = match target {
@@ -219,7 +228,7 @@ pub(crate) async fn run_access_command(
                 }
             };
             let report = set_access(&req).await;
-            finish_report(report, as_json)
+            finish_report(report, as_json, false)
         }
     }
 }

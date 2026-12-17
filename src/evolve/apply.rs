@@ -79,6 +79,25 @@ pub enum ApplyStatus {
     Failed,
 }
 
+impl ApplyStatus {
+    /// Canonical lowercase lifecycle label matching the Lean `PA12` formal table.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Staged => "staged",
+            Self::Rejected(_) => "rejected",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Whether this status is terminal (`Rejected`, `Succeeded`, `Failed`).
+    /// `Running` and `Staged` (awaiting one-use merge) are non-terminal.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Rejected(_) | Self::Succeeded | Self::Failed)
+    }
+}
+
 /// Summary of the diff an apply run staged in its shadow worktree (base..run).
 /// Populated when the run is verified; `None` while the run is in flight.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -110,6 +129,99 @@ pub struct ApplyRun {
 
 /// Shared registry of in-flight / finished apply runs.
 pub type ApplyRegistry = Arc<Mutex<HashMap<String, ApplyRun>>>;
+
+/// Maximum number of apply runs retained in memory per [`ApplyRegistry`].
+/// Oldest terminal (`Succeeded`, `Failed`, `Rejected`) entries are evicted on insert.
+pub const MAX_RETAINED_APPLY_RUNS: usize = 128;
+
+/// Maximum number of concurrently running (`ApplyStatus::Running`) apply runs per registry.
+pub const MAX_ACTIVE_RUNNING_APPLY_RUNS: usize = 1;
+
+/// Maximum number of non-terminal (`Running` + `Staged`) apply runs per registry.
+pub const MAX_ACTIVE_APPLY_RUNS: usize = 16;
+
+#[derive(Debug, Clone, Default)]
+struct ApplyRunMeta {
+    seq: u64,
+    worktree_cleanup_error: Option<String>,
+}
+
+const MAX_APPLY_META_ENTRIES: usize = 4096;
+static NEXT_APPLY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static APPLY_RUN_META: LazyLock<std::sync::Mutex<HashMap<(usize, String), ApplyRunMeta>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn registry_meta_key(registry: &ApplyRegistry) -> usize {
+    Arc::as_ptr(registry) as usize
+}
+
+fn record_run_inserted(registry: &ApplyRegistry, run_id: &str) {
+    let seq = NEXT_APPLY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let key = (registry_meta_key(registry), run_id.to_string());
+    let mut map = APPLY_RUN_META.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= MAX_APPLY_META_ENTRIES {
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, m)| m.seq)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+    }
+    map.insert(
+        key,
+        ApplyRunMeta {
+            seq,
+            worktree_cleanup_error: None,
+        },
+    );
+}
+
+fn set_worktree_cleanup_error(registry: &ApplyRegistry, run_id: &str, err: Option<String>) {
+    let key = (registry_meta_key(registry), run_id.to_string());
+    let mut map = APPLY_RUN_META.lock().unwrap_or_else(|e| e.into_inner());
+    match err {
+        Some(message) => {
+            let entry = map.entry(key).or_insert_with(|| ApplyRunMeta {
+                seq: NEXT_APPLY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                worktree_cleanup_error: None,
+            });
+            entry.worktree_cleanup_error = Some(message);
+        }
+        None => {
+            if let Some(entry) = map.get_mut(&key) {
+                entry.worktree_cleanup_error = None;
+            }
+        }
+    }
+}
+
+fn remove_run_meta(registry: &ApplyRegistry, run_id: &str) {
+    let key = (registry_meta_key(registry), run_id.to_string());
+    APPLY_RUN_META
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+}
+
+fn run_insertion_seq(reg_key: usize, run_id: &str) -> u64 {
+    APPLY_RUN_META
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(reg_key, run_id.to_string()))
+        .map(|m| m.seq)
+        .unwrap_or(0)
+}
+
+/// Return any recorded worktree cleanup failure for `run_id` in `registry`.
+pub fn worktree_cleanup_error(registry: &ApplyRegistry, run_id: &str) -> Option<String> {
+    let key = (registry_meta_key(registry), run_id.to_string());
+    APPLY_RUN_META
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .and_then(|m| m.worktree_cleanup_error.clone())
+}
 
 pub fn new_registry() -> ApplyRegistry {
     Arc::new(Mutex::new(HashMap::new()))
@@ -445,6 +557,58 @@ pub enum RunVerification {
     Failed(String),
 }
 
+/// Combine staged-diff verification and the compile gate into [`RunVerification`].
+fn resolve_run_verification<F>(
+    diff_result: std::result::Result<std::result::Result<StagedDiff, RejectReason>, git2::Error>,
+    compile_gate: F,
+) -> RunVerification
+where
+    F: FnOnce() -> CompileGate,
+{
+    match diff_result {
+        Ok(Ok(diff)) => match compile_gate() {
+            CompileGate::Passed => RunVerification::Staged(diff),
+            CompileGate::Failed(reason) => RunVerification::Rejected(reason.to_string()),
+            CompileGate::Unavailable(note) => RunVerification::Failed(note),
+        },
+        Ok(Err(reason)) => RunVerification::Rejected(reason.to_string()),
+        Err(e) => RunVerification::Failed(format!("diff verification failed: {e}")),
+    }
+}
+
+/// Apply the post-exit verification outcome to an [`ApplyRun`].
+///
+/// Only an in-flight `ApplyStatus::Running` run transitions on process exit;
+/// staged and terminal states (`Rejected`, `Succeeded`, `Failed`) are absorbing.
+pub fn apply_exit_verification(
+    run: &mut ApplyRun,
+    exit_code: Option<i32>,
+    verification: Option<RunVerification>,
+) -> ApplyStatus {
+    if run.status != ApplyStatus::Running {
+        return run.status.clone();
+    }
+    run.exit_code = exit_code;
+    match verification {
+        Some(RunVerification::Staged(diff)) => {
+            run.status = ApplyStatus::Staged;
+            run.diff = Some(diff);
+        }
+        Some(RunVerification::Rejected(reason)) => {
+            run.status = ApplyStatus::Rejected(reason);
+        }
+        Some(RunVerification::Failed(note)) => {
+            run.status = ApplyStatus::Failed;
+            run.output.push_str(&format!("\n{note}\n"));
+            cap_run_output(&mut run.output);
+        }
+        None => {
+            run.status = ApplyStatus::Failed;
+        }
+    }
+    run.status.clone()
+}
+
 /// The full post-exit verification pipeline: staged-diff verification, then
 /// the compile gate. Separated from the exit watcher so tests can drive it
 /// directly (spawning the agent subprocess is not test-viable).
@@ -457,13 +621,11 @@ pub async fn finalize_run(
         return RunVerification::Rejected(format!("Killswitch active: {err}"));
     }
     match verify_staged_diff(shadow_path, base_revision) {
-        Ok(Ok(diff)) => match cargo_check_shadow(shadow_path, project_root).await {
-            CompileGate::Passed => RunVerification::Staged(diff),
-            CompileGate::Failed(reason) => RunVerification::Rejected(reason.to_string()),
-            CompileGate::Unavailable(note) => RunVerification::Failed(note),
-        },
-        Ok(Err(reason)) => RunVerification::Rejected(reason.to_string()),
-        Err(e) => RunVerification::Failed(format!("diff verification failed: {e}")),
+        Ok(Ok(diff)) => {
+            let gate = cargo_check_shadow(shadow_path, project_root).await;
+            resolve_run_verification(Ok(Ok(diff)), || gate)
+        }
+        other => resolve_run_verification(other, || CompileGate::Passed),
     }
 }
 
@@ -502,20 +664,184 @@ fn prune_old_shadows(project_root: &Path, protected: &[PathBuf]) {
     shadows.sort_by_key(|(mtime, _)| *mtime);
     let excess = shadows.len() - MAX_KEPT_SHADOWS;
     for (_, path) in shadows.into_iter().take(excess) {
-        let _ = cleanup_worktree(project_root, &path);
+        if let Err(err) = cleanup_worktree(project_root, &path) {
+            tracing::warn!(
+                shadow = %path.display(),
+                error = %err,
+                "failed to prune old apply shadow worktree"
+            );
+        }
     }
 }
 
 /// Typed staging/spawn failures for apply runs (per the isolation spec's error
-/// taxonomy; the HTTP layer maps these to 500s today).
+/// taxonomy; `Busy` maps to HTTP 429 and infra failures map to 500s).
 #[derive(Debug, thiserror::Error)]
 pub enum ApplyError {
+    #[error("apply run queue busy ({active_runs}/{max_active_runs} active): {reason}")]
+    Busy {
+        active_runs: usize,
+        max_active_runs: usize,
+        reason: String,
+    },
     #[error("failed to create shadow worktree: {0}")]
     ShadowWorktree(#[from] crate::evolution::ast_tools::WorktreeError),
     #[error("failed to read live checkout HEAD: {0}")]
     BaseRevision(String),
     #[error("failed to spawn agent process: {0}")]
     Spawn(std::io::Error),
+}
+
+async fn check_active_apply_capacity(
+    registry: &ApplyRegistry,
+) -> std::result::Result<(), ApplyError> {
+    let runs = registry.lock().await;
+    let running = runs
+        .values()
+        .filter(|r| r.status == ApplyStatus::Running)
+        .count();
+    if running >= MAX_ACTIVE_RUNNING_APPLY_RUNS {
+        return Err(ApplyError::Busy {
+            active_runs: running,
+            max_active_runs: MAX_ACTIVE_RUNNING_APPLY_RUNS,
+            reason: "an apply run is already executing".to_string(),
+        });
+    }
+    let active = runs.values().filter(|r| !r.status.is_terminal()).count();
+    if active >= MAX_ACTIVE_APPLY_RUNS {
+        return Err(ApplyError::Busy {
+            active_runs: active,
+            max_active_runs: MAX_ACTIVE_APPLY_RUNS,
+            reason: "maximum active/staged apply runs reached; commit or remove staged runs first"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Evict oldest terminal (`Succeeded`, `Failed`, `Rejected`) entries from
+/// `registry` until `registry.len() <= max_len_after`, cleaning up any lingering
+/// terminal shadow worktrees on disk.
+async fn evict_oldest_terminal_runs(
+    registry: &ApplyRegistry,
+    project_root: Option<&Path>,
+    max_len_after: usize,
+) {
+    let reg_key = registry_meta_key(registry);
+    let mut shadows_to_clean: Vec<(String, PathBuf)> = Vec::new();
+    {
+        let mut runs = registry.lock().await;
+        if runs.len() <= max_len_after {
+            return;
+        }
+        let mut terminal_ids: Vec<(u64, String)> = runs
+            .values()
+            .filter(|r| r.status.is_terminal())
+            .map(|r| (run_insertion_seq(reg_key, &r.id), r.id.clone()))
+            .collect();
+        terminal_ids.sort();
+        for (_, tid) in terminal_ids {
+            if runs.len() <= max_len_after {
+                break;
+            }
+            if let Some(removed) = runs.remove(&tid) {
+                if let Some(shadow) = removed.shadow_path {
+                    shadows_to_clean.push((tid.clone(), shadow));
+                }
+            }
+            APPLY_RUN_META
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(reg_key, tid));
+        }
+    }
+    if let Some(root) = project_root {
+        for (tid, shadow) in shadows_to_clean {
+            if shadow.exists() {
+                if let Err(err) = cleanup_worktree(root, &shadow) {
+                    tracing::warn!(
+                        run_id = %tid,
+                        shadow = %shadow.display(),
+                        error = %err,
+                        "failed to clean up evicted apply shadow worktree"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn cleanup_terminal_shadow(project_root: &Path, shadow: &Path) -> Option<String> {
+    match std::fs::symlink_metadata(shadow) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            return Some(format!(
+                "failed to inspect terminal shadow worktree {}: {e}",
+                shadow.display()
+            ))
+        }
+        Ok(_) => {}
+    }
+    if let Err(err) = cleanup_worktree(project_root, shadow) {
+        return Some(format!(
+            "failed to clean up terminal shadow worktree {}: {err}",
+            shadow.display()
+        ));
+    }
+    match std::fs::symlink_metadata(shadow) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(_) => Some(format!(
+            "failed to clean up terminal shadow worktree {}: path still exists after cleanup",
+            shadow.display()
+        )),
+        Err(e) => Some(format!(
+            "failed to verify removal of terminal shadow worktree {}: {e}",
+            shadow.display()
+        )),
+    }
+}
+
+/// Apply exit verification to `run_id` in `registry`, and if the resulting state
+/// is terminal (`Failed` or `Rejected`), deterministically clean up its shadow
+/// worktree on disk (recording any cleanup error honestly on the run output and
+/// [`worktree_cleanup_error`]).
+pub async fn finalize_exit_with_cleanup(
+    registry: &ApplyRegistry,
+    run_id: &str,
+    exit_code: Option<i32>,
+    verification: Option<RunVerification>,
+    project_root: &Path,
+) -> Option<ApplyStatus> {
+    let (status, terminal_shadow) = {
+        let mut runs = registry.lock().await;
+        let run = runs.get_mut(run_id)?;
+        let next = apply_exit_verification(run, exit_code, verification);
+        let shadow = next
+            .is_terminal()
+            .then(|| run.shadow_path.clone())
+            .flatten();
+        (next, shadow)
+    };
+    if let Some(shadow) = terminal_shadow {
+        match cleanup_terminal_shadow(project_root, &shadow) {
+            None => {
+                if let Some(run) = registry.lock().await.get_mut(run_id) {
+                    run.shadow_path = None;
+                }
+                set_worktree_cleanup_error(registry, run_id, None);
+            }
+            Some(err_msg) => {
+                tracing::warn!(run_id = %run_id, error = %err_msg, "terminal apply worktree cleanup failed");
+                if let Some(run) = registry.lock().await.get_mut(run_id) {
+                    run.output
+                        .push_str(&format!("\n[worktree_cleanup_failed] {err_msg}\n"));
+                    cap_run_output(&mut run.output);
+                }
+                set_worktree_cleanup_error(registry, run_id, Some(err_msg));
+            }
+        }
+    }
+    Some(status)
 }
 
 /// A staged apply run: shadow worktree created at the live HEAD, run
@@ -538,15 +864,25 @@ pub async fn stage_run(
     project_root: PathBuf,
     registry: ApplyRegistry,
 ) -> std::result::Result<StagedRun, ApplyError> {
+    check_active_apply_capacity(&registry).await?;
     let guard = APPLY_LOCK.lock().await;
+    check_active_apply_capacity(&registry).await?;
+    evict_oldest_terminal_runs(
+        &registry,
+        Some(&project_root),
+        MAX_RETAINED_APPLY_RUNS.saturating_sub(1),
+    )
+    .await;
     let id = format!("apply-{}", uuid::Uuid::new_v4().simple());
 
-    // Simple shadow cap: a new apply prunes old shadows beyond the cap, keeping
-    // the ones still referenced by registered runs.
+    // Shadow cap: a new apply prunes old shadows beyond the cap, protecting
+    // ONLY non-terminal (`Running` / `Staged`) runs so terminal worktrees
+    // never stay pinned on disk indefinitely.
     {
         let registry_guard = registry.lock().await;
         let protected: Vec<PathBuf> = registry_guard
             .values()
+            .filter(|run| !run.status.is_terminal())
             .filter_map(|run| run.shadow_path.clone())
             .collect();
         drop(registry_guard);
@@ -558,7 +894,7 @@ pub async fn stage_run(
     let base_revision = match read_head_oid(&project_root) {
         Ok(oid) => oid,
         Err(e) => {
-            register_failed(&registry, &id, &prompt).await;
+            register_failed(&registry, &id, &prompt, Some(&project_root)).await;
             return Err(ApplyError::BaseRevision(e.to_string()));
         }
     };
@@ -571,7 +907,7 @@ pub async fn stage_run(
     ) {
         Ok(path) => path,
         Err(e) => {
-            register_failed(&registry, &id, &prompt).await;
+            register_failed(&registry, &id, &prompt, Some(&project_root)).await;
             return Err(e.into());
         }
     };
@@ -619,6 +955,7 @@ pub async fn stage_run(
 
     exclude_scaffold_artifacts(&shadow_path);
 
+    record_run_inserted(&registry, &id);
     registry.lock().await.insert(
         id.clone(),
         ApplyRun {
@@ -681,7 +1018,19 @@ fn shadow_config_env(project_root: &Path) -> (Option<PathBuf>, Option<String>) {
 
 /// Register a run that never got off the ground as Failed (honest status —
 /// AGENTS.md §3), so callers can inspect it via the status endpoint.
-async fn register_failed(registry: &ApplyRegistry, id: &str, prompt: &str) {
+async fn register_failed(
+    registry: &ApplyRegistry,
+    id: &str,
+    prompt: &str,
+    project_root: Option<&Path>,
+) {
+    evict_oldest_terminal_runs(
+        registry,
+        project_root,
+        MAX_RETAINED_APPLY_RUNS.saturating_sub(1),
+    )
+    .await;
+    record_run_inserted(registry, id);
     registry.lock().await.insert(
         id.to_string(),
         ApplyRun {
@@ -749,10 +1098,20 @@ pub async fn spawn(
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => {
-            let _ = cleanup_worktree(&project_root, &staged.shadow_path);
+            let cleanup_err = cleanup_terminal_shadow(&project_root, &staged.shadow_path);
             if let Some(run) = registry.lock().await.get_mut(&id) {
                 run.status = ApplyStatus::Failed;
+                match &cleanup_err {
+                    None => run.shadow_path = None,
+                    Some(msg) => {
+                        tracing::warn!(run_id = %id, error = %msg, "failed to clean up apply shadow after spawn failure");
+                        run.output
+                            .push_str(&format!("\n[worktree_cleanup_failed] {msg}\n"));
+                        cap_run_output(&mut run.output);
+                    }
+                }
             }
+            set_worktree_cleanup_error(&registry, &id, cleanup_err);
             return Err(ApplyError::Spawn(e).into());
         }
     };
@@ -847,26 +1206,7 @@ pub async fn spawn(
         } else {
             None
         };
-        if let Some(run) = reg.lock().await.get_mut(&rid) {
-            run.exit_code = code;
-            match verification {
-                Some(RunVerification::Staged(diff)) => {
-                    run.status = ApplyStatus::Staged;
-                    run.diff = Some(diff);
-                }
-                Some(RunVerification::Rejected(reason)) => {
-                    run.status = ApplyStatus::Rejected(reason);
-                }
-                Some(RunVerification::Failed(note)) => {
-                    run.status = ApplyStatus::Failed;
-                    run.output.push_str(&format!("\n{note}\n"));
-                    cap_run_output(&mut run.output);
-                }
-                None => {
-                    run.status = ApplyStatus::Failed;
-                }
-            }
-        }
+        finalize_exit_with_cleanup(&reg, &rid, code, verification, &root_for_check).await;
     });
 
     Ok(id)
@@ -895,13 +1235,40 @@ pub async fn get(registry: &ApplyRegistry, id: &str) -> Option<ApplyRun> {
 }
 
 /// Remove a run from the registry, cleaning up its shadow worktree if it still
+/// exists and returning any worktree cleanup failure message honestly.
+pub async fn remove_with_cleanup_status(
+    registry: &ApplyRegistry,
+    id: &str,
+    project_root: &Path,
+) -> (Option<ApplyRun>, Option<String>) {
+    let mut run = registry.lock().await.remove(id);
+    remove_run_meta(registry, id);
+    let mut cleanup_err = None;
+    if let Some(r) = run.as_mut() {
+        if let Some(shadow) = r.shadow_path.clone() {
+            match cleanup_terminal_shadow(project_root, &shadow) {
+                None => {
+                    r.shadow_path = None;
+                }
+                Some(msg) => {
+                    tracing::warn!(run_id = %id, error = %msg, "apply shadow worktree cleanup failed on remove");
+                    r.output
+                        .push_str(&format!("\n[worktree_cleanup_failed] {msg}\n"));
+                    cap_run_output(&mut r.output);
+                    cleanup_err = Some(msg);
+                }
+            }
+        }
+    }
+    (run, cleanup_err)
+}
+
+/// Remove a run from the registry, cleaning up its shadow worktree if it still
 /// exists. (The commit step consumes runs one-use this way.)
 pub async fn remove(registry: &ApplyRegistry, id: &str, project_root: &Path) -> Option<ApplyRun> {
-    let run = registry.lock().await.remove(id);
-    if let Some(shadow) = run.as_ref().and_then(|r| r.shadow_path.as_ref()) {
-        let _ = cleanup_worktree(project_root, shadow);
-    }
-    run
+    remove_with_cleanup_status(registry, id, project_root)
+        .await
+        .0
 }
 
 /// Outcome of a successful one-use merge ([`commit_staged`]).
@@ -911,6 +1278,11 @@ pub struct MergeOutcome {
     pub new_head: String,
     /// Files changed by the merged diff (from the verified [`StagedDiff`]).
     pub files_changed: usize,
+    /// Terminal [`ApplyStatus`] (`ApplyStatus::Succeeded`) recorded on the run
+    /// before one-use removal from [`ApplyRegistry`].
+    pub terminal_status: ApplyStatus,
+    /// Honest disclosure if cleaning up the consumed shadow worktree failed.
+    pub worktree_cleanup_error: Option<String>,
 }
 
 /// Typed commit-step failures (isolation spec §3). The HTTP layer maps these:
@@ -1026,14 +1398,182 @@ pub async fn commit_staged(
     let files_changed = diff.files_changed;
     let new_head = merge_shadow(shadow, project_root, base, run_id, &run.prompt, &tree_oid)?;
 
-    // Consume one-use: removal also cleans up the shadow worktree. The merge
-    // commit lives on in the shared object store.
-    remove(registry, run_id, project_root).await;
+    // Record terminal `ApplyStatus::Succeeded` on the registered run before
+    // consuming it one-use (which removes it from the registry and cleans up
+    // the shadow worktree while the merge commit lives on in the object store).
+    if let Some(entry) = registry.lock().await.get_mut(run_id) {
+        entry.status = ApplyStatus::Succeeded;
+    }
+    let (removed, worktree_cleanup_error) =
+        remove_with_cleanup_status(registry, run_id, project_root).await;
+    let terminal_status = removed.map(|r| r.status).unwrap_or(ApplyStatus::Succeeded);
 
     Ok(MergeOutcome {
         new_head,
         files_changed,
+        terminal_status,
+        worktree_cleanup_error,
     })
+}
+
+/// Execute a real production [`ApplyRun`] lifecycle transition `(state, event)`
+/// inside an isolated temporary git repository + shadow worktree, exercising
+/// [`verify_staged_diff`], [`apply_exit_verification`], and [`commit_staged`].
+pub fn evaluate_lifecycle_transition_in_git_tempdir(
+    state: &str,
+    event: &str,
+) -> Result<ApplyStatus> {
+    let state_owned = state.to_string();
+    let event_owned = event.to_string();
+    std::thread::spawn(move || -> Result<ApplyStatus> {
+        let live_dir = tempfile::tempdir()?;
+        let shadow_parent = tempfile::tempdir()?;
+        let shadow_path = shadow_parent.path().join("evolve-apply-formal");
+
+        let live_repo = git2::Repository::init(live_dir.path())?;
+        let sig = git2::Signature::now("formal", "formal@example.com")?;
+        std::fs::create_dir_all(live_dir.path().join("src"))?;
+        std::fs::write(
+            live_dir.path().join("src/lib.rs"),
+            b"pub fn f() -> i32 { 1 }\n",
+        )?;
+        let mut index = live_repo.index()?;
+        index.add_path(Path::new("src/lib.rs"))?;
+        index.write()?;
+        let base_tree_id = index.write_tree()?;
+        let base_tree = live_repo.find_tree(base_tree_id)?;
+        let base_oid = live_repo.commit(Some("HEAD"), &sig, &sig, "init", &base_tree, &[])?;
+        let base_str = base_oid.to_string();
+
+        live_repo.worktree("evolve-apply-formal", &shadow_path, None)?;
+        std::fs::write(shadow_path.join("src/lib.rs"), b"pub fn f() -> i32 { 2 }\n")?;
+        let staged_diff = verify_staged_diff(&shadow_path, &base_str)?
+            .map_err(|r| anyhow::anyhow!("expected valid staged diff in shadow fixture: {r}"))?;
+        let good_digest = staged_diff.digest.clone();
+
+        let (initial_status, initial_exit, initial_diff) = match state_owned.as_str() {
+            "running" => (ApplyStatus::Running, None, None),
+            "staged" => (ApplyStatus::Staged, Some(0), Some(staged_diff)),
+            "rejected" => (
+                ApplyStatus::Rejected("compile_failed: error".to_string()),
+                Some(0),
+                None,
+            ),
+            "failed" => (ApplyStatus::Failed, Some(1), None),
+            "succeeded" => (ApplyStatus::Succeeded, Some(0), None),
+            other => anyhow::bail!("unknown apply_lifecycle state: {other}"),
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let registry = new_registry();
+            let run_id = "formal-apply-run";
+            registry.lock().await.insert(
+                run_id.to_string(),
+                ApplyRun {
+                    id: run_id.to_string(),
+                    prompt: "formal lifecycle verification".to_string(),
+                    status: initial_status,
+                    output: String::new(),
+                    exit_code: initial_exit,
+                    shadow_path: Some(shadow_path.clone()),
+                    base_revision: Some(base_str.clone()),
+                    diff: initial_diff,
+                },
+            );
+
+            match event_owned.as_str() {
+                "exit_nonzero" => {
+                    let mut guard = registry.lock().await;
+                    let run = guard
+                        .get_mut(run_id)
+                        .ok_or_else(|| anyhow::anyhow!("missing registered run"))?;
+                    Ok(apply_exit_verification(run, Some(1), None))
+                }
+                "diff_invalid" => {
+                    std::fs::write(
+                        shadow_path.join("Cargo.toml"),
+                        b"[package]\nname = \"out_of_scope\"\n",
+                    )?;
+                    let ver = resolve_run_verification(
+                        verify_staged_diff(&shadow_path, &base_str),
+                        || CompileGate::Passed,
+                    );
+                    let mut guard = registry.lock().await;
+                    let run = guard
+                        .get_mut(run_id)
+                        .ok_or_else(|| anyhow::anyhow!("missing registered run"))?;
+                    Ok(apply_exit_verification(run, Some(0), Some(ver)))
+                }
+                "compile_failed" => {
+                    let ver = resolve_run_verification(
+                        verify_staged_diff(&shadow_path, &base_str),
+                        || {
+                            CompileGate::Failed(RejectReason::CompileFailed(
+                                "error[E0425]: unresolved value".to_string(),
+                            ))
+                        },
+                    );
+                    let mut guard = registry.lock().await;
+                    let run = guard
+                        .get_mut(run_id)
+                        .ok_or_else(|| anyhow::anyhow!("missing registered run"))?;
+                    Ok(apply_exit_verification(run, Some(0), Some(ver)))
+                }
+                "verified_and_compiled" => {
+                    let ver = resolve_run_verification(
+                        verify_staged_diff(&shadow_path, &base_str),
+                        || CompileGate::Passed,
+                    );
+                    let mut guard = registry.lock().await;
+                    let run = guard
+                        .get_mut(run_id)
+                        .ok_or_else(|| anyhow::anyhow!("missing registered run"))?;
+                    Ok(apply_exit_verification(run, Some(0), Some(ver)))
+                }
+                "commit_digest_match" => {
+                    match commit_staged(&registry, run_id, &good_digest, live_dir.path()).await {
+                        Ok(outcome) => {
+                            let merged =
+                                std::fs::read_to_string(live_dir.path().join("src/lib.rs"))?;
+                            if merged != "pub fn f() -> i32 { 2 }\n" {
+                                anyhow::bail!("commit_staged did not merge shadow bytes");
+                            }
+                            if get(&registry, run_id).await.is_some() {
+                                anyhow::bail!("commit_staged must consume one-use run");
+                            }
+                            Ok(outcome.terminal_status)
+                        }
+                        Err(CommitError::NotStaged(_)) => {
+                            let retained = get(&registry, run_id)
+                                .await
+                                .ok_or_else(|| anyhow::anyhow!("non-staged run disappeared"))?;
+                            Ok(retained.status)
+                        }
+                        Err(e) => Err(anyhow::anyhow!("unexpected commit_staged error: {e}")),
+                    }
+                }
+                "commit_digest_mismatch" => {
+                    let wrong_digest = "0".repeat(64);
+                    match commit_staged(&registry, run_id, &wrong_digest, live_dir.path()).await {
+                        Ok(_) => anyhow::bail!("commit_staged must reject wrong digest"),
+                        Err(CommitError::UnknownRun(_)) | Err(CommitError::NotStaged(_)) => {
+                            let retained = get(&registry, run_id)
+                                .await
+                                .ok_or_else(|| anyhow::anyhow!("run consumed on wrong digest"))?;
+                            Ok(retained.status)
+                        }
+                        Err(e) => Err(anyhow::anyhow!("unexpected commit_staged error: {e}")),
+                    }
+                }
+                other => anyhow::bail!("unknown apply_lifecycle event: {other}"),
+            }
+        })
+    })
+    .join()
+    .map_err(|_| anyhow::anyhow!("apply_lifecycle worker thread panicked"))?
 }
 
 /// The merge itself: commit the shadow's staged state and fast-forward the
@@ -1926,6 +2466,180 @@ mod tests {
         assert!(
             !idx_msg.contains("worktree still holds winner bytes"),
             "must NOT claim worktree still holds winner bytes when file restoration succeeded: {idx_msg}"
+        );
+    }
+
+    #[test]
+    fn commit_staged_transitions_to_succeeded_and_lifecycle_helper_executes_real_git_merge() {
+        assert_eq!(
+            evaluate_lifecycle_transition_in_git_tempdir("running", "verified_and_compiled")
+                .unwrap(),
+            ApplyStatus::Staged
+        );
+        assert!(matches!(
+            evaluate_lifecycle_transition_in_git_tempdir("running", "compile_failed").unwrap(),
+            ApplyStatus::Rejected(_)
+        ));
+        assert!(matches!(
+            evaluate_lifecycle_transition_in_git_tempdir("running", "diff_invalid").unwrap(),
+            ApplyStatus::Rejected(_)
+        ));
+        assert_eq!(
+            evaluate_lifecycle_transition_in_git_tempdir("running", "exit_nonzero").unwrap(),
+            ApplyStatus::Failed
+        );
+        assert_eq!(
+            evaluate_lifecycle_transition_in_git_tempdir("staged", "commit_digest_mismatch")
+                .unwrap(),
+            ApplyStatus::Staged
+        );
+        assert_eq!(
+            evaluate_lifecycle_transition_in_git_tempdir("staged", "commit_digest_match").unwrap(),
+            ApplyStatus::Succeeded
+        );
+        assert!(matches!(
+            evaluate_lifecycle_transition_in_git_tempdir("rejected", "commit_digest_match")
+                .unwrap(),
+            ApplyStatus::Rejected(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn apply_queue_enforces_active_caps_fifo_terminal_eviction_and_worktree_cleanup() {
+        let live_dir = tempfile::tempdir().unwrap();
+        let live_repo = git2::Repository::init(live_dir.path()).unwrap();
+        let sig = git2::Signature::now("test", "test@example.com").unwrap();
+        std::fs::create_dir_all(live_dir.path().join("src")).unwrap();
+        std::fs::write(live_dir.path().join("src/lib.rs"), b"pub fn x() {}\n").unwrap();
+        let mut idx = live_repo.index().unwrap();
+        idx.add_path(Path::new("src/lib.rs")).unwrap();
+        idx.write().unwrap();
+        let tree_id = idx.write_tree().unwrap();
+        let tree = live_repo.find_tree(tree_id).unwrap();
+        live_repo
+            .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+
+        let registry = new_registry();
+
+        // 1. Concurrent active Running cap rejects a second stage_run with ApplyError::Busy
+        //    before waiting on APPLY_LOCK.
+        let staged1 = stage_run(
+            "first run".to_string(),
+            live_dir.path().to_path_buf(),
+            registry.clone(),
+        )
+        .await
+        .unwrap();
+        let busy_err = stage_run(
+            "second concurrent run".to_string(),
+            live_dir.path().to_path_buf(),
+            registry.clone(),
+        )
+        .await
+        .expect_err("second running apply must be rejected as Busy");
+        assert!(matches!(
+            busy_err,
+            ApplyError::Busy {
+                active_runs: 1,
+                max_active_runs: MAX_ACTIVE_RUNNING_APPLY_RUNS,
+                ..
+            }
+        ));
+
+        // 2. Terminal transition (`Rejected` / `Failed`) deterministically cleans up the shadow
+        //    worktree on disk!
+        let shadow1 = staged1.shadow_path.clone();
+        assert!(shadow1.exists());
+        drop(staged1.guard);
+        let term_status = finalize_exit_with_cleanup(
+            &registry,
+            &staged1.id,
+            Some(0),
+            Some(RunVerification::Rejected("empty_diff".to_string())),
+            live_dir.path(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(term_status, ApplyStatus::Rejected("empty_diff".to_string()));
+        assert!(
+            !shadow1.exists(),
+            "terminal apply run must clean up its shadow worktree deterministically"
+        );
+        assert!(get(&registry, &staged1.id)
+            .await
+            .unwrap()
+            .shadow_path
+            .is_none());
+        assert_eq!(worktree_cleanup_error(&registry, &staged1.id), None);
+
+        // 3. Honest reporting when terminal worktree cleanup fails (either git spawn error
+        //    on a missing project_root OR residual non-directory path left behind on disk).
+        let bogus_shadow_dir = tempfile::tempdir().unwrap();
+        let bogus_shadow = bogus_shadow_dir.path().join("orphan_wt");
+        std::fs::write(&bogus_shadow, b"residual non-dir blocking remove_dir_all").unwrap();
+        let fail_id = "apply-cleanup-fail".to_string();
+        record_run_inserted(&registry, &fail_id);
+        registry.lock().await.insert(
+            fail_id.clone(),
+            ApplyRun {
+                id: fail_id.clone(),
+                prompt: "broken cleanup".to_string(),
+                status: ApplyStatus::Running,
+                output: String::new(),
+                exit_code: None,
+                shadow_path: Some(bogus_shadow.clone()),
+                base_revision: None,
+                diff: None,
+            },
+        );
+        finalize_exit_with_cleanup(&registry, &fail_id, Some(1), None, live_dir.path())
+            .await
+            .unwrap();
+        let fail_run = get(&registry, &fail_id).await.unwrap();
+        assert_eq!(fail_run.status, ApplyStatus::Failed);
+        assert!(
+            fail_run.output.contains("[worktree_cleanup_failed]"),
+            "failed worktree cleanup must be disclosed in run output: {}",
+            fail_run.output
+        );
+        assert!(worktree_cleanup_error(&registry, &fail_id).is_some());
+
+        // 4. Retention cap (`MAX_RETAINED_APPLY_RUNS = 128`) evicts oldest terminal runs FIFO
+        //    while preserving non-terminal `Staged` runs!
+        registry.lock().await.clear();
+        let pinned_staged_id = "apply-pinned-staged".to_string();
+        record_run_inserted(&registry, &pinned_staged_id);
+        registry.lock().await.insert(
+            pinned_staged_id.clone(),
+            ApplyRun {
+                id: pinned_staged_id.clone(),
+                prompt: "staged run".to_string(),
+                status: ApplyStatus::Staged,
+                output: String::new(),
+                exit_code: Some(0),
+                shadow_path: None,
+                base_revision: None,
+                diff: None,
+            },
+        );
+        for idx in 0..(MAX_RETAINED_APPLY_RUNS + 10) {
+            let tid = format!("apply-term-{idx:04}");
+            register_failed(&registry, &tid, "failed run", Some(live_dir.path())).await;
+        }
+        let runs = registry.lock().await;
+        assert_eq!(runs.len(), MAX_RETAINED_APPLY_RUNS);
+        assert!(
+            runs.contains_key(&pinned_staged_id),
+            "non-terminal Staged run must never be evicted by terminal overflow"
+        );
+        assert!(
+            !runs.contains_key("apply-term-0000"),
+            "oldest terminal entry must be evicted"
+        );
+        assert!(
+            runs.contains_key(&format!("apply-term-{:04}", MAX_RETAINED_APPLY_RUNS + 9)),
+            "newest terminal entry must be retained"
         );
     }
 }

@@ -3859,6 +3859,7 @@ fn test_message_content_text_all_from_blocks() {
             image_url: ImageUrl {
                 url: "data:image/png;base64,abc".to_string(),
                 detail: None,
+                measured_tokens: None,
             },
         },
         ContentBlock::Text {
@@ -3881,6 +3882,7 @@ fn test_message_content_strip_images_to_single_text() {
             image_url: ImageUrl {
                 url: "data:image/png;base64,abc".to_string(),
                 detail: None,
+                measured_tokens: None,
             },
         },
     ];
@@ -3949,12 +3951,14 @@ fn test_message_content_image_count() {
             image_url: ImageUrl {
                 url: "data:image/png;base64,abc".to_string(),
                 detail: None,
+                measured_tokens: None,
             },
         },
         ContentBlock::ImageUrl {
             image_url: ImageUrl {
                 url: "data:image/png;base64,def".to_string(),
                 detail: None,
+                measured_tokens: None,
             },
         },
     ];
@@ -3977,6 +3981,7 @@ fn test_message_content_has_images() {
             image_url: ImageUrl {
                 url: "data:image/png;base64,abc".to_string(),
                 detail: None,
+                measured_tokens: None,
             },
         },
     ];
@@ -5646,6 +5651,62 @@ fn test_usage_reconciliation_and_prompt_floor_verification() {
         !compressed_usage.verifies_prompt_floor(5000),
         "silent prompt shrinking (52 tokens vs 5000 expected) must be caught by prompt floor check"
     );
+
+    // Omitted or explicit all-zero `0/0/0` usage (`Usage::default()`) is never a reconciled receipt,
+    // and arithmetic overflow in `prompt_tokens + completion_tokens` fails closed cleanly.
+    assert!(
+        !Usage::default().is_reconciled(),
+        "0/0/0 Usage::default() must never report is_reconciled() == true"
+    );
+    let wire_zero: Usage =
+        serde_json::from_str(r#"{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}"#)
+            .expect("0/0/0 usage JSON should deserialize");
+    assert!(
+        !wire_zero.is_reconciled(),
+        "explicit wire 0/0/0 usage must never report reconciled"
+    );
+    let overflow_usage = Usage {
+        prompt_tokens: usize::MAX,
+        completion_tokens: 1,
+        total_tokens: usize::MAX,
+        ..Default::default()
+    };
+    assert!(
+        !overflow_usage.is_reconciled(),
+        "overflowing prompt + completion must not report reconciled"
+    );
+    assert!(!overflow_usage.is_complete_for_budget());
+
+    // `is_complete_for_budget` requires non-zero prompt + reconciled W5 shape,
+    // while `has_any_tokens` tracks raw wire `!(0/0/0)` presence.
+    assert!(reconciled_usage.is_complete_for_budget());
+    assert!(reconciled_usage.has_any_tokens());
+    assert!(!Usage::default().is_complete_for_budget());
+    assert!(!Usage::default().has_any_tokens());
+    for (p, c, t) in [(0, 20, 20), (30, 20, 0), (8, 2, 8), (30, 20, 40)] {
+        let u = Usage {
+            prompt_tokens: p,
+            completion_tokens: c,
+            total_tokens: t,
+            ..Default::default()
+        };
+        assert!(u.has_any_tokens(), "{p}/{c}/{t} has positive wire token(s)");
+        assert!(
+            !u.is_complete_for_budget(),
+            "{p}/{c}/{t} must not satisfy is_complete_for_budget()"
+        );
+    }
+    let w5_with_overhead = Usage {
+        prompt_tokens: 1500,
+        completion_tokens: 350,
+        total_tokens: 2000,
+        ..Default::default()
+    };
+    assert!(w5_with_overhead.has_any_tokens());
+    assert!(
+        w5_with_overhead.is_complete_for_budget(),
+        "W5 total >= prompt + completion (unsplit reasoning/overhead) satisfies is_complete_for_budget()"
+    );
 }
 
 #[test]
@@ -5693,7 +5754,7 @@ fn test_choice_logprobs_and_usage_token_details_serde() {
 }
 
 #[tokio::test]
-async fn test_non_streaming_derive_total_when_zero() {
+async fn test_zero_reported_total_stays_zero_on_response_and_charges_budget_ledger() {
     let server = crate::testing::mock_api::MockLlmServer::builder()
         .with_usage(100, 50, 0)
         .with_response("Hello from non-streaming")
@@ -5703,17 +5764,74 @@ async fn test_non_streaming_derive_total_when_zero() {
     let config = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
     let client = ApiClient::new(&config).expect("client should build");
 
-    let resp = client
-        .chat(vec![Message::user("Hi")], None, ThinkingMode::Disabled)
+    let (resp, meta) = client
+        .chat_with_meta(vec![Message::user("Hi")], None, ThinkingMode::Disabled)
         .await
         .expect("chat should succeed");
     assert_eq!(resp.usage.prompt_tokens, 100);
     assert_eq!(resp.usage.completion_tokens, 50);
     assert_eq!(
-        resp.usage.total_tokens, 150,
-        "total_tokens must be derived from prompt + completion when reported as 0"
+        resp.usage.total_tokens, 0,
+        "provider total_tokens: 0 must stay 0 on ChatResponse.usage"
+    );
+    assert!(
+        !resp.usage.is_reconciled(),
+        "zero total_tokens with nonzero components must not report reconciled"
+    );
+    assert_eq!(meta.total_tokens, None);
+    let attempts = client.usage_attempts();
+    assert_eq!(attempts.len(), 1);
+    assert!(!attempts[0].reported_fields.total);
+    assert_eq!(attempts[0].raw_usage.as_ref().unwrap().total_tokens, 0);
+    assert_eq!(
+        attempts[0].usage.as_ref().unwrap().total_tokens,
+        150,
+        "budget ledger must still charge derived prompt + completion toward token caps"
     );
     server.stop().await;
+
+    // Streamed response with explicit total_tokens: 0 also keeps total_tokens == 0 on wire Usage.
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stream_srv = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        drain_http_request(&mut socket).await;
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50,\"total_tokens\":0}}\n\ndata: [DONE]\n\n";
+        let wire = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            sse.len(),
+            sse
+        );
+        socket.write_all(wire.as_bytes()).await.unwrap();
+    });
+    let stream_cfg =
+        crate::test_support::mock_agent_config(&format!("http://127.0.0.1:{}/v1", addr.port()));
+    let stream_client = ApiClient::new(&stream_cfg).expect("stream client should build");
+    let streamed_resp = stream_client
+        .chat_stream(vec![Message::user("Hi")], None, ThinkingMode::Disabled)
+        .await
+        .expect("chat_stream should succeed")
+        .collect()
+        .await
+        .expect("stream collect should succeed");
+    let _ = stream_srv.await;
+    assert_eq!(streamed_resp.usage.prompt_tokens, 100);
+    assert_eq!(streamed_resp.usage.completion_tokens, 50);
+    assert_eq!(streamed_resp.usage.total_tokens, 0);
+    assert!(!streamed_resp.usage.is_reconciled());
+    let stream_attempts = stream_client.usage_attempts();
+    assert_eq!(stream_attempts.len(), 1);
+    assert!(!stream_attempts[0].reported_fields.total);
+    assert_eq!(
+        stream_attempts[0].raw_usage.as_ref().unwrap().total_tokens,
+        0
+    );
+    assert_eq!(
+        stream_attempts[0].usage.as_ref().unwrap().total_tokens,
+        150,
+        "stream budget ledger must still charge derived 150 toward caps"
+    );
 }
 
 // ============================================
@@ -7721,6 +7839,7 @@ fn canonicalize_system_messages_preserves_multimodal_image_blocks() {
             image_url: ImageUrl {
                 url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==".to_string(),
                 detail: Some("high".to_string()),
+                measured_tokens: None,
             },
         },
     ]);

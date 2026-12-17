@@ -357,6 +357,15 @@ impl super::tui_events::EventEmitter for EvolutionBridgeEmitter {
             super::tui_events::AgentEvent::TokenUsage {
                 prompt_tokens,
                 completion_tokens,
+            }
+            | super::tui_events::AgentEvent::TokenUsageWithTotal {
+                prompt_tokens,
+                completion_tokens,
+                ..
+            }
+            | super::tui_events::AgentEvent::TokenUsageIncomplete {
+                prompt_tokens,
+                completion_tokens,
             } => {
                 self.bus
                     .throughput()
@@ -378,7 +387,8 @@ impl super::tui_events::EventEmitter for EvolutionBridgeEmitter {
                     state: AgentActivityState::Thinking,
                 });
             }
-            super::tui_events::AgentEvent::Completed { .. } => {
+            super::tui_events::AgentEvent::Completed { .. }
+            | super::tui_events::AgentEvent::CompletedWithCaveat { .. } => {
                 self.bus.emit(EvolutionEvent::AgentStateChange {
                     agent_id: self.agent_id.clone(),
                     state: AgentActivityState::Done,

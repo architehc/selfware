@@ -752,21 +752,21 @@ impl LocalTriggerStore {
                 reason: "label must be 1..=160 characters".to_string(),
             });
         }
-        reject_cloud_push_or_url("label", &label_trimmed)?;
-        rule.label = label_trimmed;
-
-        // Validate condition specifics & canonicalize BLE UUID when applicable.
-        validate_and_normalize_condition(&mut rule.condition)?;
-
-        // Elder EOB / Scam Shield HAL firewall sweep.
+        // Elder EOB / Scam Shield HAL firewall sweep runs before generic URI screening so
+        // `tel:` / `sms:` / `open_webview` report `RefusedElderShield` explicitly.
         if rule.target_app_id == "elder_eob_scam_shield" {
-            validate_elder_shield_action(Some(&rule.target_action_id), &rule.label).map_err(
+            validate_elder_shield_action(Some(&rule.target_action_id), &label_trimmed).map_err(
                 |e| LocalTriggerError::RefusedElderShield {
                     reason: e.to_string(),
                 },
             )?;
             validate_elder_shield_condition(&rule.condition)?;
         }
+        reject_cloud_push_or_url("label", &label_trimmed)?;
+        rule.label = label_trimmed;
+
+        // Validate condition specifics & canonicalize BLE UUID when applicable.
+        validate_and_normalize_condition(&mut rule.condition)?;
 
         // Clinical `lock=1` preservation: never mutate `bundle.enc`; downgrade non-passive actions.
         let is_clinical_locked = is_vision_mutation_locked_app_id(&rule.target_app_id);

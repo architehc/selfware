@@ -4,26 +4,220 @@ use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::PathBuf;
 
+fn pack_test_llama_tar_gz(
+    scratch_dir: &std::path::Path,
+    archive_name: &'static str,
+    payload: &[u8],
+) -> (Vec<u8>, &'static str, u64) {
+    use crate::safety::process_env::SanitizedEnvExt;
+
+    let pkg_root = scratch_dir.join("pkg_src");
+    let pkg_bin_dir = pkg_root.join("build").join("bin");
+    std::fs::create_dir_all(&pkg_bin_dir).unwrap();
+    let staged_bin = pkg_bin_dir.join(super::LLAMA_SERVER_BIN_NAME);
+    std::fs::write(&staged_bin, payload).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&staged_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&staged_bin, perms).unwrap();
+    }
+    let archive_out = scratch_dir.join(archive_name);
+    let tar_bin = crate::engine::runtime_catalog::preferred_tar_executable();
+    let status = std::process::Command::new(&tar_bin)
+        .sanitized_env()
+        .arg("-czf")
+        .arg(&archive_out)
+        .arg("-C")
+        .arg(&pkg_root)
+        .arg("build")
+        .status()
+        .expect("pack test llama-server tar.gz");
+    assert!(status.success(), "tar -czf failed with {status}");
+    let archive_bytes = std::fs::read(&archive_out).unwrap();
+    let archive_sha = sha256_file(&archive_out).unwrap();
+    let leaked_sha: &'static str = Box::leak(archive_sha.into_boxed_str());
+    let size_bytes = archive_bytes.len() as u64;
+    (archive_bytes, leaked_sha, size_bytes)
+}
+
+fn write_verified_test_llama_binary(
+    dir: &std::path::Path,
+    payload: &[u8],
+) -> (PathBuf, super::LlamaServerRuntimeSpec) {
+    std::fs::create_dir_all(dir).unwrap();
+    let bin = dir.join(super::LLAMA_SERVER_BIN_NAME);
+    std::fs::write(&bin, payload).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).unwrap();
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let archive_name = "test-llama-runtime.tar.gz";
+    let (archive_bytes, archive_sha, size_bytes) =
+        pack_test_llama_tar_gz(scratch.path(), archive_name, payload);
+    std::fs::write(dir.join(archive_name), &archive_bytes).unwrap();
+    let bin_sha = sha256_file(&bin).unwrap();
+    std::fs::write(
+        dir.join(super::LLAMA_RUNTIME_MARKER_FILE),
+        format!("{archive_sha}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(super::LLAMA_RUNTIME_BIN_MARKER_FILE),
+        format!("{bin_sha}\n"),
+    )
+    .unwrap();
+    let spec = super::LlamaServerRuntimeSpec {
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        archive_name,
+        url: "http://127.0.0.1:9/test-llama-runtime.tar.gz",
+        sha256: archive_sha,
+        size_bytes,
+    };
+    (bin, spec)
+}
+
 #[test]
 fn resolve_llama_server_prefers_env_over_path() {
-    let env = Some("/opt/llama/bin/llama-server".to_string());
-    let path = Some(PathBuf::from("/usr/bin/llama-server"));
+    // Unverified or missing paths MUST NOT pass `resolve_llama_server` (`Slice 9 Issue 1 & Issue 9`).
     assert_eq!(
-        resolve_llama_server(env, path),
-        Some(PathBuf::from("/opt/llama/bin/llama-server"))
+        resolve_llama_server(
+            Some("/opt/llama/bin/llama-server".to_string()),
+            Some(PathBuf::from("/usr/bin/llama-server")),
+        ),
+        None
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let shared_payload = b"#!/bin/sh\necho archive-verified\n";
+    let (verified_path, shared_spec) =
+        write_verified_test_llama_binary(&tmp.path().join("path_bin"), shared_payload);
+    let (verified_env, _) =
+        write_verified_test_llama_binary(&tmp.path().join("env_bin"), shared_payload);
+    // Copy the exact same archive into `env_bin` so both directories match `shared_spec`
+    // (tar timestamps could otherwise differ by 1 second).
+    std::fs::copy(
+        tmp.path().join("path_bin").join(shared_spec.archive_name),
+        tmp.path().join("env_bin").join(shared_spec.archive_name),
+    )
+    .unwrap();
+    let unverified_dir = tmp.path().join("unverified");
+    std::fs::create_dir_all(&unverified_dir).unwrap();
+    let unverified_bin = unverified_dir.join(super::LLAMA_SERVER_BIN_NAME);
+    std::fs::write(&unverified_bin, b"#!/bin/sh\necho unverified\n").unwrap();
+
+    // Sidecar-only directory echoing a public catalog SHA-256 WITHOUT the pinned archive is rejected.
+    let sidecar_only_dir = tmp.path().join("sidecar_only");
+    std::fs::create_dir_all(&sidecar_only_dir).unwrap();
+    let sidecar_only_bin = sidecar_only_dir.join(super::LLAMA_SERVER_BIN_NAME);
+    std::fs::write(&sidecar_only_bin, shared_payload).unwrap();
+    std::fs::write(
+        sidecar_only_dir.join(super::LLAMA_RUNTIME_MARKER_FILE),
+        format!("{}\n", super::LLAMA_SERVER_RUNTIMES[0].sha256),
+    )
+    .unwrap();
+    std::fs::write(
+        sidecar_only_dir.join(super::LLAMA_RUNTIME_BIN_MARKER_FILE),
+        format!("{}\n", sha256_file(&sidecar_only_bin).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_llama_server(
+            Some(sidecar_only_bin.display().to_string()),
+            Some(sidecar_only_bin.clone()),
+        ),
+        None,
+        "sidecars without pinned catalog archive must fail closed"
+    );
+
+    // Canonical order: archive-verified bundled/boot_dir/PATH wins over LLAMA_SERVER env override.
+    assert_eq!(
+        super::resolve_llama_server_with_spec(
+            Some(verified_env.display().to_string()),
+            Some(verified_path.clone()),
+            Some(&shared_spec),
+        ),
+        Some(verified_path.clone())
+    );
+    assert_eq!(
+        super::resolve_llama_server_with_spec(
+            Some(unverified_bin.display().to_string()),
+            Some(verified_path.clone()),
+            Some(&shared_spec),
+        ),
+        Some(verified_path)
+    );
+    // Archive-verified LLAMA_SERVER override succeeds when bundled/boot_dir/PATH is absent or unverified.
+    assert_eq!(
+        super::resolve_llama_server_with_spec(
+            Some(verified_env.display().to_string()),
+            Some(unverified_bin.clone()),
+            Some(&shared_spec),
+        ),
+        Some(verified_env)
+    );
+    assert_eq!(
+        super::resolve_llama_server_with_spec(
+            Some(unverified_bin.display().to_string()),
+            None,
+            Some(&shared_spec),
+        ),
+        None
+    );
+
+    // `check_llama_server` fails closed when only an unverified or missing `LLAMA_SERVER` is set.
+    let empty_boot = tmp.path().join("empty_boot");
+    std::fs::create_dir_all(&empty_boot).unwrap();
+    let _env_guard =
+        crate::test_support::EnvGuard::capture(&["LLAMA_SERVER", "PATH", "SELFWARE_BOOT_DIR"]);
+    std::env::set_var("SELFWARE_BOOT_DIR", &empty_boot);
+    std::env::set_var("PATH", "");
+    std::env::set_var("LLAMA_SERVER", &unverified_bin);
+    let chk_unverified = crate::boot::check::check_llama_server();
+    assert_eq!(
+        chk_unverified.status,
+        crate::boot::check::BootCheckStatus::Fail
+    );
+    std::env::set_var("LLAMA_SERVER", tmp.path().join("missing-llama-server"));
+    let chk_missing = crate::boot::check::check_llama_server();
+    assert_eq!(
+        chk_missing.status,
+        crate::boot::check::BootCheckStatus::Fail
     );
 }
 
 #[test]
 fn resolve_llama_server_falls_back_to_path_lookup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (verified, spec) =
+        write_verified_test_llama_binary(&tmp.path().join("bin"), b"#!/bin/sh\necho verified\n");
     assert_eq!(
-        resolve_llama_server(None, Some(PathBuf::from("/usr/bin/llama-server"))),
-        Some(PathBuf::from("/usr/bin/llama-server"))
+        super::resolve_llama_server_with_spec(None, Some(verified.clone()), Some(&spec)),
+        Some(verified.clone())
     );
     // Empty env var is treated as unset.
     assert_eq!(
-        resolve_llama_server(Some(String::new()), Some(PathBuf::from("/x"))),
-        Some(PathBuf::from("/x"))
+        super::resolve_llama_server_with_spec(
+            Some(String::new()),
+            Some(verified.clone()),
+            Some(&spec)
+        ),
+        Some(verified)
+    );
+    // Unverified path candidate fails closed.
+    assert_eq!(
+        super::resolve_llama_server_with_spec(
+            None,
+            Some(PathBuf::from("/usr/bin/llama-server")),
+            Some(&spec)
+        ),
+        None
     );
 }
 
@@ -663,49 +857,103 @@ async fn non_llama_html_server_is_rejected_by_is_boot_server_healthy() {
     );
 
     // 7. Spawn a real llama-server or native-server shape: `/health` with matching
-    // `model` AND either slots/native-engine proof OR `/v1/models` with
-    // `owned_by: "llamacpp"` AND a matching configured boot model ID — MUST pass.
-    for (health_body, models_body) in [
+    // `model` AND either slots/native-engine proof OR verified `/props` (`total_slots`
+    // + matching `model_alias`) — MUST pass, while bare `owned_by: "llamacpp"` without
+    // `slots_*` and without `/props` MUST fail.
+    for (health_body, models_body, props_body, expect_ok) in [
         (
             r#"{"status":"ok","slots_idle":1,"slots_processing":0,"model":"boot-assistant"}"#,
             r#"{"object":"list","data":[{"id":"boot-assistant","owned_by":"llamacpp"}]}"#,
+            None,
+            true,
         ),
         (
             r#"{"status":"ok","model":"boot-assistant"}"#,
             r#"{"object":"list","data":[{"id":"boot-assistant","object":"model","owned_by":"llamacpp","meta":{"n_ctx_train":32768}}]}"#,
+            None,
+            false,
+        ),
+        (
+            r#"{"status":"ok","model":"boot-assistant"}"#,
+            r#"{"object":"list","data":[{"id":"boot-assistant","object":"model","owned_by":"llamacpp","meta":{"n_ctx_train":32768}}]}"#,
+            Some(
+                r#"{"total_slots":1,"default_generation_settings":{"n_ctx":32768},"model_alias":"boot-assistant"}"#,
+            ),
+            true,
+        ),
+        (
+            r#"{"status":"ok","model":"boot-assistant"}"#,
+            r#"{"object":"list","data":[{"id":"boot-assistant","object":"model","owned_by":"llamacpp","meta":{"n_ctx_train":32768}}]}"#,
+            Some(
+                r#"{"build_info":"b12859-custom","default_generation_settings":{"n_ctx":32768},"model_alias":"boot-assistant"}"#,
+            ),
+            false,
+        ),
+        (
+            r#"{"status":"ok","model":"boot-assistant"}"#,
+            r#"{"object":"list","data":[{"id":"boot-assistant","object":"model","owned_by":"llamacpp","meta":{"n_ctx_train":32768}}]}"#,
+            Some(
+                r#"{"total_slots":0,"build_info":"b12859-custom","default_generation_settings":{"n_ctx":32768},"model_alias":"boot-assistant"}"#,
+            ),
+            false,
         ),
         (
             r#"{"status":"ok","engine":"selfware-rust-native","neural_inference":true,"is_stub":false,"model":"boot-assistant"}"#,
             r#"{"object":"list","data":[{"id":"boot-assistant","object":"model","owned_by":"selfware-rust-native"}]}"#,
+            None,
+            true,
         ),
     ] {
         let llama_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let llama_port = llama_listener.local_addr().unwrap().port();
         let h = health_body.to_string();
         let m = models_body.to_string();
+        let p = props_body.map(str::to_string);
         std::thread::spawn(move || {
-            for _ in 0..2 {
-                if let Ok((mut stream, _)) = llama_listener.accept() {
-                    let mut buf = [0u8; 512];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let body = if req.starts_with("GET /v1/models") {
-                        &m
-                    } else {
-                        &h
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                }
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = llama_listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 512];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, body): (&str, &str) = if req.starts_with("GET /v1/models") {
+                    ("200 OK", &m)
+                } else if req.starts_with("GET /props") {
+                    match p.as_deref() {
+                        Some(pb) => ("200 OK", pb),
+                        None => ("404 Not Found", r#"{"error":"not found"}"#),
+                    }
+                } else {
+                    ("200 OK", &h)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                let _ = stream.write_all(resp.as_bytes());
             }
         });
-        assert!(
+        assert_eq!(
             super::is_boot_server_healthy(llama_port).await,
-            "Real llama-server with engine proof and configured boot model must pass"
+            expect_ok,
+            "unexpected boot server health result for health={health_body}, props={props_body:?}"
+        );
+        let probe_ep = format!("http://127.0.0.1:{llama_port}/v1");
+        let scouted = crate::boot::endpoint_scout::probe_openai_endpoint(
+            &probe_ep,
+            "Loopback Proof Check",
+            None,
+            Some("boot-assistant"),
+            None,
+            None,
+            std::time::Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(
+            scouted.is_some(),
+            expect_ok,
+            "probe_openai_endpoint must match is_boot_server_healthy for health={health_body}, props={props_body:?}"
         );
     }
 
@@ -885,6 +1133,15 @@ fn all_crossterm_key_event_handlers_filter_windows_key_release() {
 async fn embedded_functiongemma_server_decouples_stub_from_llama_and_handles_split_tcp_and_shutdown(
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _env_guard = crate::test_support::EnvGuard::capture(&[]);
+    struct ShutdownStubOnDrop;
+    impl Drop for ShutdownStubOnDrop {
+        fn drop(&mut self) {
+            super::shutdown_background_boot_server();
+        }
+    }
+    let _shutdown_guard = ShutdownStubOnDrop;
 
     let endpoint = super::ensure_embedded_functiongemma_server()
         .await
@@ -1341,29 +1598,37 @@ async fn ensure_llama_server_failed_replacement_preserves_existing_cached_binary
         size_bytes: payload_len,
     };
 
-    // 1. With a PATH fallback binary available, failed refresh returns PATH hit AND leaves cached_bin untouched.
+    // 1. With a PATH fallback binary available, failed pinned refresh fails closed AND leaves cached_bin untouched.
     let path_tmp = tempfile::tempdir().unwrap();
     let path_bin = path_tmp.path().join(super::LLAMA_SERVER_BIN_NAME);
     std::fs::write(&path_bin, b"#!/bin/sh\necho path-llama\n").unwrap();
-    let resolved_via_path = super::ensure_llama_server_with_spec(
+    let path_err = super::ensure_llama_server_with_spec(
         boot_tmp.path(),
         Some(&spec),
         Some(path_tmp.path().as_os_str()),
     )
     .await
-    .expect("PATH fallback must succeed when replacement fails");
-    assert_eq!(resolved_via_path, path_bin);
+    .expect_err("failed pinned refresh must not fall back to unverified PATH binary");
+    assert!(
+        !path_err.to_string().is_empty(),
+        "expected non-empty refresh error"
+    );
     assert!(
         cached_bin.is_file(),
         "pre-existing boot_dir/bin/llama-server must not be deleted on failed replacement"
     );
     assert_eq!(std::fs::read(&cached_bin).unwrap(), original_bytes);
 
-    // 2. With empty PATH, failed refresh retains the pre-existing cached binary intact and cleans up staging dirs.
-    let resolved_cached = super::ensure_llama_server_with_spec(boot_tmp.path(), Some(&spec), None)
+    // 2. With empty PATH, failed pinned refresh fails closed while retaining pre-existing cached binary intact and cleaning staging dirs.
+    let cached_err = super::ensure_llama_server_with_spec(boot_tmp.path(), Some(&spec), None)
         .await
-        .expect("existing cached binary fallback must succeed when offline/failed");
-    assert_eq!(resolved_cached, cached_bin);
+        .expect_err(
+            "failed pinned refresh must not fall back to unpinned/stale marker cached binary",
+        );
+    assert!(
+        !cached_err.to_string().is_empty(),
+        "expected non-empty refresh error"
+    );
     assert_eq!(std::fs::read(&cached_bin).unwrap(), original_bytes);
     assert!(
         !super::runtime_marker_matches(&bin_dir, spec.sha256),
@@ -2570,4 +2835,480 @@ async fn explicit_sub_2048_context_preserves_exact_window_and_spawn_checks_argv_
         let _ = err_bad;
         assert!(!marker.exists(), "child process must not be spawned");
     }
+}
+
+#[tokio::test]
+async fn download_model_spec_preserves_existing_dest_on_sha256_mismatch() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let payload = vec![0x55u8; 4096];
+    let expected_sha: &'static str = Box::leak(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .to_string()
+            .into_boxed_str(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ = stream.write_all(header.as_bytes()).await;
+            let _ = stream.write_all(&payload).await;
+            let _ = stream.flush().await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("existing-model.gguf");
+    let valid_old_weights = b"GGUF_VALID_OLD_WEIGHTS_SENTINEL_V1".repeat(16);
+    std::fs::write(&dest, &valid_old_weights).unwrap();
+
+    let url: &'static str =
+        Box::leak(format!("http://{addr}/existing-model.gguf").into_boxed_str());
+    let spec = super::BootModelSpec {
+        id: "test-preswap-sha",
+        file_name: "existing-model.gguf",
+        url,
+        sha256: expected_sha,
+        size_bytes: 4096,
+        description: "Test pre-swap SHA-256 rejection",
+    };
+
+    let err = super::download_model_spec(dir.path(), &dest, &spec)
+        .await
+        .expect_err("corrupted SHA-256 must fail BEFORE replace_atomically");
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("sha256"),
+        "expected sha256 error, got: {err}"
+    );
+    assert_eq!(
+        std::fs::read(&dest).unwrap(),
+        valid_old_weights,
+        "Rule 5: pre-existing destination bytes must stay 100% intact on SHA-256 mismatch"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "TempFileGuard must clean up partial temp files on SHA-256 failure: {leftovers:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn download_model_spec_preserves_existing_dest_on_truncated_and_oversize_streams() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("stream-check.gguf");
+    let valid_old_weights = b"GGUF_EXISTING_WEIGHTS_STREAM_GUARD".repeat(8);
+    std::fs::write(&dest, &valid_old_weights).unwrap();
+
+    for send_len in [512usize, 8192usize] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                let header = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&vec![0x42u8; send_len]).await;
+                let _ = stream.flush().await;
+            }
+        });
+
+        let url: &'static str =
+            Box::leak(format!("http://{addr}/stream-check-{send_len}.gguf").into_boxed_str());
+        let spec = super::BootModelSpec {
+            id: "test-stream-bounds",
+            file_name: "stream-check.gguf",
+            url,
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            size_bytes: 4096,
+            description: "Test truncated/oversize stream bounds",
+        };
+        assert!(
+            super::download_model_spec(dir.path(), &dest, &spec)
+                .await
+                .is_err(),
+            "stream len {send_len} vs expected 4096 must fail"
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), valid_old_weights);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temps: {leftovers:?}");
+        server.abort();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ensure_model_spec_refuses_symlink_target_without_unlinking() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside_secret.bin");
+    std::fs::write(&outside, b"KEEP_ME_SAFE").unwrap();
+
+    let model_dir = dir.path().join("models");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    let spec = super::shipped_boot_model_spec();
+    let sym_dest = model_dir.join(spec.file_name);
+    std::os::unix::fs::symlink(&outside, &sym_dest).unwrap();
+
+    let err = super::ensure_model_spec(&model_dir, spec)
+        .await
+        .expect_err("symlinked destination must fail closed");
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("symlink"),
+        "expected symlink refusal error, got: {err}"
+    );
+    assert!(
+        std::fs::symlink_metadata(&sym_dest)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false),
+        "symlink must not be unlinked"
+    );
+    assert_eq!(std::fs::read(&outside).unwrap(), b"KEEP_ME_SAFE");
+}
+
+#[tokio::test]
+async fn download_model_spec_with_options_enforces_4096_mib_reserve_even_for_gemma() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = super::shipped_boot_model_spec();
+    let dest = dir.path().join(spec.file_name);
+
+    let err = super::download_model_spec_with_options(dir.path(), &dest, spec, true, Some(4100))
+        .await
+        .expect_err("gemma download with 4100 MiB free disk must violate 4096 MiB reserve");
+    assert!(
+        err.to_string().contains("4096"),
+        "expected 4096 MiB reserve diagnostic, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn ensure_background_boot_server_for_local_gguf_enforces_safety_and_provenance() {
+    let _env_guard = crate::test_support::EnvGuard::capture(&["SELFWARE_NATIVE_ENGINE"]);
+    struct ShutdownGuard;
+    impl Drop for ShutdownGuard {
+        fn drop(&mut self) {
+            super::shutdown_background_boot_server();
+        }
+    }
+    let _shutdown = ShutdownGuard;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let gguf_path = tmp.path().join("custom.gguf");
+
+    // 1. ctx_size == Some(0) fails closed
+    let err_zero = super::ensure_background_boot_server_for_local_gguf(
+        &gguf_path,
+        "custom",
+        Some(0),
+        true,
+        None,
+    )
+    .await
+    .expect_err("ctx_size == Some(0) must fail closed");
+    assert!(err_zero.to_string().contains("> 0"));
+
+    // 2. Symlinked GGUF path fails closed without unlinking
+    #[cfg(unix)]
+    {
+        let target = tmp.path().join("real.bin");
+        std::fs::write(&target, b"not-a-gguf").unwrap();
+        let sym = tmp.path().join("sym.gguf");
+        std::os::unix::fs::symlink(&target, &sym).unwrap();
+        let err_sym = super::ensure_background_boot_server_for_local_gguf(
+            &sym,
+            "sym",
+            Some(4096),
+            true,
+            None,
+        )
+        .await
+        .expect_err("symlinked GGUF must fail closed");
+        assert!(err_sym.to_string().to_ascii_lowercase().contains("symlink"));
+    }
+
+    // 3. Missing / corrupt GGUF fails closed
+    let err_missing = super::ensure_background_boot_server_for_local_gguf(
+        &gguf_path,
+        "missing",
+        Some(4096),
+        true,
+        None,
+    )
+    .await
+    .expect_err("missing GGUF must fail closed");
+    assert!(err_missing.to_string().contains("inspecting GGUF"));
+
+    // 4. Unsupported architecture under SELFWARE_NATIVE_ENGINE=1 bails without StubHarness fallback
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    buf.extend_from_slice(&1u64.to_le_bytes());
+    let write_str = |b: &mut Vec<u8>, s: &str| {
+        b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        b.extend_from_slice(s.as_bytes());
+    };
+    write_str(&mut buf, "general.architecture");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    write_str(&mut buf, "unsupported_custom_arch");
+    let unsupported_gguf = tmp.path().join("unsupported.gguf");
+    std::fs::write(&unsupported_gguf, &buf).unwrap();
+
+    _env_guard.set("SELFWARE_NATIVE_ENGINE", "1");
+    let err_arch = super::ensure_background_boot_server_for_local_gguf(
+        &unsupported_gguf,
+        "unsupported",
+        Some(4096),
+        true,
+        None,
+    )
+    .await
+    .expect_err("unsupported arch under SELFWARE_NATIVE_ENGINE=1 must fail closed");
+    assert!(
+        err_arch.to_string().contains("SELFWARE_NATIVE_ENGINE=1")
+            && err_arch.to_string().contains("unsupported_custom_arch"),
+        "unexpected error: {err_arch:#}"
+    );
+    assert_ne!(
+        super::active_boot_server_kind(),
+        Some(crate::engine::EngineKind::StubHarness)
+    );
+}
+
+#[tokio::test]
+async fn grok_695bef47_exact_allowlist_private_dir_and_runtime_bin_sha256_enforcement() {
+    // 1. Exact ID/allowlist matching rejects substring spoofs (`evil/my-ptq1`, `evil/functiongemma-backdoor`)
+    assert!(super::find_boot_model_spec("evil/my-ptq1-model").is_none());
+    assert!(super::find_boot_model_spec("evil/functiongemma-backdoor").is_none());
+    assert!(super::find_boot_model_spec("custom-bonsai-trojan").is_none());
+    assert!(super::find_boot_model_spec("boot-assistant").is_some());
+    assert!(super::find_boot_model_spec("lfm3-looped").is_some());
+
+    // 2. validate_safe_host_target_path rejects `..`, all 7 private-discovery dirs, and ancestor symlinks
+    let tmp = tempfile::tempdir().unwrap();
+    for priv_dir in [
+        ".git",
+        ".selfware",
+        ".claude",
+        ".codex",
+        ".agents",
+        ".qwen",
+        ".superpowers",
+    ] {
+        let p = tmp.path().join(priv_dir).join("models");
+        assert!(
+            super::validate_safe_host_target_path(&p).is_err(),
+            "private discovery dir `{priv_dir}` must be rejected"
+        );
+    }
+    assert!(super::validate_safe_host_target_path(&tmp.path().join("..").join("escape")).is_err());
+
+    #[cfg(unix)]
+    {
+        let real_dir = tmp.path().join("real_target");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let sym_ancestor = tmp.path().join("sym_ancestor");
+        std::os::unix::fs::symlink(&real_dir, &sym_ancestor).unwrap();
+        assert!(
+            super::validate_safe_host_target_path(&sym_ancestor.join("nested")).is_err(),
+            "symlinked ancestor directory must fail closed"
+        );
+    }
+
+    // 3. ensure_llama_server_with_spec requires archive-backed verification (!is_symlink(),
+    //    verified pinned archive on disk matching `spec.sha256`, and extracted `llama-server`
+    //    entry matching `sha256_file(&bin_path)`), rejecting sidecar-only shell scripts.
+    let rt_dir = tmp.path().join("rt");
+    let bin_dir = rt_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let bin_path = bin_dir.join(super::LLAMA_SERVER_BIN_NAME);
+    let good_payload = b"#!/bin/sh\necho good\n";
+    std::fs::write(&bin_path, good_payload).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&bin_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin_path, perms).unwrap();
+    }
+    let archive_scratch = tmp.path().join("archive_scratch");
+    let (archive_bytes, archive_sha, archive_size) =
+        pack_test_llama_tar_gz(&archive_scratch, "test.tar.gz", good_payload);
+    let spec = super::LlamaServerRuntimeSpec {
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        archive_name: "test.tar.gz",
+        url: "http://127.0.0.1:9/does-not-exist.tar.gz",
+        sha256: archive_sha,
+        size_bytes: archive_size,
+    };
+    std::fs::write(
+        bin_dir.join(super::LLAMA_RUNTIME_MARKER_FILE),
+        format!("{}\n", spec.sha256),
+    )
+    .unwrap();
+    let bin_sha = super::sha256_file(&bin_path).unwrap();
+    std::fs::write(
+        bin_dir.join(super::LLAMA_RUNTIME_BIN_MARKER_FILE),
+        format!("{bin_sha}\n"),
+    )
+    .unwrap();
+
+    // 3a. Binary + both sidecars WITHOUT the verified pinned archive MUST be rejected!
+    assert!(
+        !super::is_verified_pinned_llama_binary(&bin_path, Some(&spec)),
+        "sidecars alone without pinned archive must not pass is_verified_pinned_llama_binary"
+    );
+    let sidecar_only_err = super::ensure_llama_server_with_spec(&rt_dir, Some(&spec), None)
+        .await
+        .expect_err("sidecars alone without verified archive must fail closed offline");
+    assert!(
+        sidecar_only_err
+            .to_string()
+            .contains("integrity verification"),
+        "unexpected sidecar-only error: {sidecar_only_err:#}"
+    );
+
+    // 3b. Present verified archive matching `spec.sha256` whose `llama-server` entry hashes to `bin_sha` -> accepted!
+    std::fs::write(bin_dir.join(spec.archive_name), &archive_bytes).unwrap();
+    assert!(super::is_verified_pinned_llama_binary(
+        &bin_path,
+        Some(&spec)
+    ));
+    let ok_path = super::ensure_llama_server_with_spec(&rt_dir, Some(&spec), None)
+        .await
+        .unwrap();
+    assert_eq!(ok_path, bin_path);
+
+    // 3c. Fresh download via `stage_and_install_llama_runtime` retains the pinned archive on disk alongside `llama-server`!
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served_archive = archive_bytes.clone();
+        let srv_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    served_archive.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes()).await;
+                let _ = stream.write_all(&served_archive).await;
+            }
+        });
+        let live_url: &'static str =
+            Box::leak(format!("http://{addr}/test.tar.gz").into_boxed_str());
+        let live_spec = super::LlamaServerRuntimeSpec {
+            url: live_url,
+            ..spec
+        };
+        let fresh_rt_dir = tmp.path().join("fresh_rt");
+        let installed_bin =
+            super::ensure_llama_server_with_spec(&fresh_rt_dir, Some(&live_spec), None)
+                .await
+                .expect("fresh archive-verified llama-server install must succeed");
+        let _ = srv_task.await;
+        assert_eq!(
+            installed_bin,
+            fresh_rt_dir.join("bin").join(super::LLAMA_SERVER_BIN_NAME)
+        );
+        assert!(
+            fresh_rt_dir.join("bin").join(spec.archive_name).is_file(),
+            "stage_and_install_llama_runtime must retain pinned archive alongside installed binary"
+        );
+        assert!(
+            super::is_verified_pinned_llama_binary(&installed_bin, Some(&spec)),
+            "retained archive must pass subsequent offline archive-backed verification"
+        );
+    }
+
+    // 3d. Tamper binary (even if `.runtime-bin-sha256` is rewritten to match the tampered script!) ->
+    //     archive extraction digest mismatch detected & offline call fails closed!
+    assert!(super::runtime_bin_marker_matches(&bin_dir, &bin_path));
+    std::fs::write(&bin_path, b"#!/bin/sh\necho tampered\n").unwrap();
+    assert!(!super::runtime_bin_marker_matches(&bin_dir, &bin_path));
+    let forged_bin_sha = super::sha256_file(&bin_path).unwrap();
+    std::fs::write(
+        bin_dir.join(super::LLAMA_RUNTIME_BIN_MARKER_FILE),
+        format!("{forged_bin_sha}\n"),
+    )
+    .unwrap();
+    assert!(
+        !super::is_verified_pinned_llama_binary(&bin_path, Some(&spec)),
+        "forged binary with rewritten .runtime-bin-sha256 must still fail archive-backed verification"
+    );
+    let tampered_err = super::ensure_llama_server_with_spec(&rt_dir, Some(&spec), None)
+        .await
+        .expect_err(
+            "tampered binary must fail closed offline instead of returning unverified expected_bin",
+        );
+    assert!(
+        tampered_err.to_string().contains("integrity verification"),
+        "unexpected error: {tampered_err:#}"
+    );
+
+    // 4. `spec_opt == None` MUST ALSO reject tampered / unverified cached binaries instead of
+    //    returning `expected_bin` without digest verification.
+    assert!(
+        super::ensure_llama_server_with_spec(&rt_dir, None, None)
+            .await
+            .is_err(),
+        "spec_opt == None must refuse unverified cached binary"
+    );
+
+    // 5. `LLAMA_SERVER` env override refuses symlinks and unverified binaries unless
+    //    `SELFWARE_ALLOW_UNVERIFIED_LLAMA_SERVER=1` is explicitly set.
+    let _env_guard = crate::test_support::EnvGuard::capture(&[
+        "LLAMA_SERVER",
+        "SELFWARE_ALLOW_UNVERIFIED_LLAMA_SERVER",
+    ]);
+    std::env::remove_var("SELFWARE_ALLOW_UNVERIFIED_LLAMA_SERVER");
+    std::env::set_var("LLAMA_SERVER", &bin_path);
+    assert!(
+        super::ensure_llama_server(&rt_dir).await.is_err(),
+        "unverified LLAMA_SERVER override must fail closed without opt-in"
+    );
+    #[cfg(unix)]
+    {
+        let sym_llama = tmp.path().join("sym_llama_server");
+        std::os::unix::fs::symlink(&bin_path, &sym_llama).unwrap();
+        std::env::set_var("SELFWARE_ALLOW_UNVERIFIED_LLAMA_SERVER", "1");
+        std::env::set_var("LLAMA_SERVER", &sym_llama);
+        assert!(
+            super::ensure_llama_server(&rt_dir).await.is_err(),
+            "symlinked LLAMA_SERVER override must always be refused even with opt-in"
+        );
+    }
+    std::env::set_var("SELFWARE_ALLOW_UNVERIFIED_LLAMA_SERVER", "1");
+    std::env::set_var("LLAMA_SERVER", &bin_path);
+    assert_eq!(
+        super::ensure_llama_server(&rt_dir).await.unwrap(),
+        bin_path,
+        "explicit SELFWARE_ALLOW_UNVERIFIED_LLAMA_SERVER=1 opt-in allows non-symlink custom binary"
+    );
 }

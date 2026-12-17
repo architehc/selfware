@@ -32,6 +32,42 @@ pub struct ProcessLogs;
 pub struct ProcessRestart;
 pub struct PortCheck;
 
+pub(crate) fn sanitize_process_summary(
+    mut summary: crate::process_manager::ProcessSummary,
+) -> crate::process_manager::ProcessSummary {
+    summary.command = crate::api::usage::redact_and_bound_preview(&summary.command, 200);
+    summary.args = crate::api::usage::redact_command_args_for_log(&summary.args);
+    for line in &mut summary.recent_logs {
+        line.content = crate::api::usage::redact_and_bound_preview(&line.content, 1024);
+    }
+    summary
+}
+
+pub(crate) fn sanitize_process_env_for_diagnostics(
+    env: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let env_val = serde_json::json!({ "env": env });
+    let redacted = crate::api::usage::redact_json_value_secrets(&env_val);
+    redacted
+        .get("env")
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("[REDACTED]").to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn sanitize_process_inventory(mut inv: ProcessInventory) -> ProcessInventory {
+    inv.processes = inv
+        .processes
+        .into_iter()
+        .map(sanitize_process_summary)
+        .collect();
+    inv
+}
+
 #[async_trait]
 impl Tool for ProcessStart {
     fn name(&self) -> &str {
@@ -143,7 +179,7 @@ impl Tool for ProcessStart {
                 anyhow::bail!(
                     "Blocked forbidden shell metacharacter in argument {}: {:?}",
                     i,
-                    arg
+                    crate::api::usage::redact_and_bound_preview(arg, 200)
                 );
             }
         }
@@ -156,7 +192,10 @@ impl Tool for ProcessStart {
                 let cwd_path = std::path::Path::new(s);
                 for component in cwd_path.components() {
                     if let std::path::Component::ParentDir = component {
-                        anyhow::bail!("cwd must not contain path traversal (..): {}", s);
+                        anyhow::bail!(
+                            "cwd must not contain path traversal (..): {}",
+                            crate::api::usage::redact_and_bound_preview(s, 200)
+                        );
                     }
                 }
                 Some(crate::tools::workspace_root::anchor_path(cwd_path))
@@ -175,34 +214,35 @@ impl Tool for ProcessStart {
             .unwrap_or_default();
 
         for (name, value) in &env {
+            let safe_name = crate::api::usage::redact_and_bound_preview(name, 120);
             if name.is_empty() || name.contains('=') {
                 anyhow::bail!(
                     "Environment variable name must not be empty or contain '=': {}",
-                    name
+                    safe_name
                 );
             }
             if name.contains('\0') {
                 anyhow::bail!(
                     "Environment variable name must not contain null bytes: {}",
-                    name
+                    safe_name
                 );
             }
             if value.contains('\0') {
                 anyhow::bail!(
                     "Environment variable value must not contain null bytes (var: {})",
-                    name
+                    safe_name
                 );
             }
             if crate::safety::git_exec::is_git_config_env(name) {
                 anyhow::bail!(
                     "Environment variable '{}' is not allowed in process_start env (git config override)",
-                    name
+                    safe_name
                 );
             }
             if crate::safety::checker::validation::is_denied_process_env_var(name, Some(value)) {
                 anyhow::bail!(
                     "Environment variable '{}' is not allowed in process_start env (injection risk)",
-                    name
+                    safe_name
                 );
             }
         }
@@ -246,12 +286,25 @@ impl Tool for ProcessStart {
 
         let keep = args.get("keep").and_then(|v| v.as_bool()).unwrap_or(false);
 
+        tracing::debug!(
+            id = %config.id,
+            command = %crate::api::usage::redact_and_bound_preview(&config.command, 200),
+            args = ?crate::api::usage::redact_command_args_for_log(&config.args),
+            env = ?sanitize_process_env_for_diagnostics(&config.env),
+            "Starting managed background process"
+        );
         let manager = PROCESS_MANAGER.read().await;
-        let summary = manager.start_tracked(config, keep).await?;
+        let summary = manager.start_tracked(config, keep).await.map_err(|e| {
+            anyhow::anyhow!(
+                "{}",
+                crate::api::usage::redact_and_bound_preview(&format!("{e:#}"), 512)
+            )
+        })?;
 
         // Double-check: the process manager should now return Err for failure
         // states, but guard against future regressions by checking status here.
         use crate::process_manager::ProcessStatus;
+        let summary = sanitize_process_summary(summary);
         match &summary.status {
             ProcessStatus::Running => Ok(serde_json::to_value(summary)?),
             ProcessStatus::HealthCheckFailed => {
@@ -319,12 +372,17 @@ impl Tool for ProcessStop {
         let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
 
         let manager = PROCESS_MANAGER.read().await;
-        let summary = manager.stop(id, force).await?;
+        let summary = manager.stop(id, force).await.map_err(|e| {
+            anyhow::anyhow!(
+                "{}",
+                crate::api::usage::redact_and_bound_preview(&format!("{e:#}"), 512)
+            )
+        })?;
         // `stop` returns only after the child was reaped (or it had already
         // exited), so its registry entry is confirmed released.
         release_managed(id);
 
-        Ok(serde_json::to_value(summary)?)
+        Ok(serde_json::to_value(sanitize_process_summary(summary))?)
     }
 }
 
@@ -347,7 +405,12 @@ impl Tool for ProcessList {
 
     async fn execute(&self, _args: Value) -> Result<Value> {
         let manager = PROCESS_MANAGER.read().await;
-        let processes = manager.list().await;
+        let processes: Vec<_> = manager
+            .list()
+            .await
+            .into_iter()
+            .map(sanitize_process_summary)
+            .collect();
 
         Ok(serde_json::json!({
             "processes": processes,
@@ -397,8 +460,21 @@ impl Tool for ProcessLogs {
             .min(500) as usize;
 
         let manager = PROCESS_MANAGER.read().await;
-        let snapshot = manager.logs_with_meta(id, lines).await?;
-        let summary = manager.get(id).await?;
+        let mut snapshot = manager.logs_with_meta(id, lines).await.map_err(|e| {
+            anyhow::anyhow!(
+                "{}",
+                crate::api::usage::redact_and_bound_preview(&format!("{e:#}"), 512)
+            )
+        })?;
+        for line in &mut snapshot.logs {
+            line.content = crate::api::usage::redact_and_bound_preview(&line.content, 1024);
+        }
+        let summary = manager.get(id).await.map_err(|e| {
+            anyhow::anyhow!(
+                "{}",
+                crate::api::usage::redact_and_bound_preview(&format!("{e:#}"), 512)
+            )
+        })?;
 
         Ok(serde_json::json!({
             "id": id,
@@ -445,9 +521,15 @@ impl Tool for ProcessRestart {
             .context("Missing required parameter: id")?;
 
         let manager = PROCESS_MANAGER.read().await;
-        let summary = manager.restart_tracked(id).await?;
+        let summary = manager.restart_tracked(id).await.map_err(|e| {
+            anyhow::anyhow!(
+                "{}",
+                crate::api::usage::redact_and_bound_preview(&format!("{e:#}"), 512)
+            )
+        })?;
 
         use crate::process_manager::ProcessStatus;
+        let summary = sanitize_process_summary(summary);
         match &summary.status {
             ProcessStatus::Running => Ok(serde_json::to_value(summary)?),
             ProcessStatus::HealthCheckFailed => {
@@ -556,7 +638,9 @@ impl Tool for PortCheck {
             let reserved = manager.has_reserved_port(port).await;
             let available = is_port_available(port).await;
             let info = if !available {
-                port_info(port).await
+                port_info(port)
+                    .await
+                    .map(|s| crate::api::usage::redact_and_bound_preview(&s, 300))
             } else {
                 None
             };
@@ -683,14 +767,100 @@ pub async fn reconcile_managed_processes(prune_inactive: bool) -> ProcessReconci
 
 pub async fn process_inventory(log_lines: usize) -> ProcessInventory {
     let manager = PROCESS_MANAGER.read().await;
-    manager.inventory(log_lines).await
+    sanitize_process_inventory(manager.inventory(log_lines).await)
 }
 
 pub fn try_process_inventory(log_lines: usize) -> Option<ProcessInventory> {
     let manager = PROCESS_MANAGER.try_read().ok()?;
-    manager.try_inventory(log_lines)
+    manager
+        .try_inventory(log_lines)
+        .map(sanitize_process_inventory)
 }
 
 #[cfg(test)]
 #[path = "../../tests/unit/tools/process/process_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod process_redaction_tests {
+    use super::*;
+    use crate::process_manager::{LogLine, LogStream, ProcessStatus, ProcessSummary};
+    use chrono::Utc;
+
+    #[tokio::test]
+    async fn process_summary_inventory_env_and_error_diagnostics_redact_secrets() {
+        let summary = ProcessSummary {
+            id: "dev-srv".to_string(),
+            command: "node --token=cmd_tok_111".to_string(),
+            args: vec![
+                "--api-key".to_string(),
+                "sk-proc-1234567890abcdef".to_string(),
+                "https://admin:proc_pw_222@host.local:8443/v1?api_key=proc_qk_333".to_string(),
+            ],
+            status: ProcessStatus::Running,
+            pid: Some(4242),
+            started_at: Some(Utc::now()),
+            uptime_secs: Some(12),
+            health_matched: true,
+            restart_count: 0,
+            expected_port: Some(3000),
+            recent_logs: vec![
+                LogLine {
+                    timestamp: Utc::now(),
+                    stream: LogStream::Stdout,
+                    content: "booted with Bearer proc_bearer_444 and hf_AbCdEfGhIjKlMnOpQr555"
+                        .to_string(),
+                },
+                LogLine {
+                    timestamp: Utc::now(),
+                    stream: LogStream::Stderr,
+                    content: "Cookie: sid=proc_cookie_666".to_string(),
+                },
+            ],
+        };
+        let inv = sanitize_process_inventory(ProcessInventory {
+            total: 1,
+            running: 1,
+            processes: vec![summary],
+            ..Default::default()
+        });
+        let inv_json = serde_json::to_string(&inv).unwrap();
+        for leaked in [
+            "cmd_tok_111",
+            "1234567890abcdef",
+            "proc_pw_222",
+            "proc_qk_333",
+            "proc_bearer_444",
+            "hf_AbCdEfGhIjKlMnOpQr555",
+            "proc_cookie_666",
+        ] {
+            assert!(
+                !inv_json.contains(leaked),
+                "ProcessInventory leaked `{leaked}`: {inv_json}"
+            );
+        }
+
+        let mut env = HashMap::new();
+        env.insert("RUST_LOG".to_string(), "info".to_string());
+        env.insert("CUSTOM_DB_PASS".to_string(), "db_secret_777".to_string());
+        let safe_env = sanitize_process_env_for_diagnostics(&env);
+        assert_eq!(safe_env.get("RUST_LOG").map(String::as_str), Some("info"));
+        assert_eq!(
+            safe_env.get("CUSTOM_DB_PASS").map(String::as_str),
+            Some("[REDACTED]")
+        );
+
+        let meta_err = ProcessStart
+            .execute(serde_json::json!({
+                "id": "bad-meta",
+                "command": "node",
+                "args": ["--token=meta_secret_888;id"]
+            }))
+            .await
+            .expect_err("metachar rejected");
+        assert!(
+            !meta_err.to_string().contains("meta_secret_888"),
+            "metachar error leaked secret: {meta_err}"
+        );
+    }
+}

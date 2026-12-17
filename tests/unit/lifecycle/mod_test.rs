@@ -224,3 +224,37 @@ fn tracked_resource_records_its_owner() {
     assert!(records.iter().all(|x| x.entity == Entity::Resource));
     assert!(records.iter().all(|x| x.owner.as_deref() == Some("task-a")));
 }
+
+#[cfg(unix)]
+#[test]
+fn tracked_apply_propagates_log_write_failure_without_advancing_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_target = dir.path().join("real_state");
+    std::fs::create_dir_all(&real_target).unwrap();
+    let symlink_parent = dir.path().join("linked_state");
+    std::os::unix::fs::symlink(&real_target, &symlink_parent).unwrap();
+
+    let log = EventLog::at(symlink_parent.join("events.jsonl"));
+    let mut t: Tracked<TaskMachine> = Tracked::new("task-log-err", TaskState::Executing, log);
+
+    let err = t
+        .apply(TaskEvent::Succeed, "terminal transition")
+        .expect_err("symlinked ancestor log write failure must return Err");
+    assert!(
+        matches!(err, ApplyError::Log(_)),
+        "expected ApplyError::Log, got {err:?}"
+    );
+    assert_eq!(
+        *t.state(),
+        TaskState::Executing,
+        "Tracked::apply must not advance self.state when durable log append fails"
+    );
+    assert!(!real_target.join("events.jsonl").exists());
+
+    // Disabled EventLog still succeeds cleanly without disk writes.
+    let mut disabled: Tracked<TaskMachine> =
+        Tracked::new("task-disabled", TaskState::Executing, EventLog::disabled());
+    let effects = disabled.apply(TaskEvent::Succeed, "done").unwrap();
+    assert_eq!(effects, vec![Effect::TeardownOwned]);
+    assert_eq!(*disabled.state(), TaskState::Completed);
+}

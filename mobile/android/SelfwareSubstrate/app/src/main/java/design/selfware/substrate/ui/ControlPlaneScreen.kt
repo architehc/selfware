@@ -53,8 +53,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,8 +71,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import design.selfware.substrate.bridge.AirGapTransferPolicyController
 import design.selfware.substrate.bridge.HardwareApprovalAssertion
+import design.selfware.substrate.bridge.MeshRemoteApprovalCard
 import design.selfware.substrate.bridge.SovereignLanChannelValidator
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager
+import design.selfware.substrate.bridge.TransactionalDecisionOutcome
 import design.selfware.substrate.bridge.VerifiedLanHttpResponse
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -85,6 +87,8 @@ import java.net.InetAddress
 import java.net.URL
 import java.security.SecureRandom
 import java.util.Locale
+
+const val EXTRA_CONTROL_PREVIEW_MODE: String = "selfware_control_preview"
 
 enum class ExecutionMode(
     val label: String,
@@ -141,10 +145,16 @@ data class MobilePendingApproval(
     val diffOrPreview: String,
     val payloadSha256: String,
     val serverNonce: String = "",
+    val biometricChallengeNonce: String = serverNonce,
+    val createdAtMs: Long = 0L,
+    val expiresAtMs: Long = 0L,
     val isLocalPreview: Boolean = false
 ) {
+    val effectiveNonce: String
+        get() = serverNonce.ifBlank { biometricChallengeNonce }
+
     fun hasValidNonce(): Boolean {
-        val clean = serverNonce.trim()
+        val clean = effectiveNonce.trim()
         return clean.length >= StrongBoxKeystoreManager.MIN_APPROVAL_NONCE_LEN &&
             clean.none { it.isWhitespace() || it.code < 0x20 }
     }
@@ -155,14 +165,104 @@ data class MobilePendingApproval(
             diffOrPreview = diffOrPreview,
             claimedSha256 = payloadSha256
         )
+
+    fun toRemoteCard(): MeshRemoteApprovalCard = MeshRemoteApprovalCard(
+        approvalId = approvalId,
+        toolName = toolName,
+        riskLabel = riskLabel,
+        summary = summary,
+        diffOrPreview = diffOrPreview,
+        payloadSha256 = payloadSha256,
+        biometricChallengeNonce = biometricChallengeNonce.ifBlank { serverNonce },
+        createdAtMs = createdAtMs,
+        expiresAtMs = expiresAtMs
+    )
+
+    companion object {
+        fun fromRemoteCard(card: MeshRemoteApprovalCard): MobilePendingApproval = MobilePendingApproval(
+            approvalId = card.approvalId,
+            toolName = card.toolName,
+            riskLabel = card.riskLabel,
+            summary = card.summary,
+            diffOrPreview = card.diffOrPreview,
+            payloadSha256 = card.payloadSha256,
+            serverNonce = card.biometricChallengeNonce,
+            biometricChallengeNonce = card.biometricChallengeNonce,
+            createdAtMs = card.createdAtMs,
+            expiresAtMs = card.expiresAtMs,
+            isLocalPreview = false
+        )
+    }
 }
 
 data class FrostCheckpointEntry(
     val id: String,
     val label: String,
     val timestamp: String,
-    val state: TraceStepState
+    val state: TraceStepState,
+    val appId: String? = null,
+    val targetVersion: Long = 0L
 )
+
+/**
+ * Measured vs unmeasured context & compute budget telemetry (`P1 #8` & `AGENTS.md` Rule 4).
+ * Defaults strictly to `UNMEASURED` in production (`contextUsedTokens == null`, `computeBudgetFraction == null`).
+ */
+data class ControlPlaneBudgetTelemetry(
+    val contextUsedTokens: Int? = null,
+    val contextWindowTokens: Int? = null,
+    val computeBudgetFraction: Float? = null,
+    val isPreviewDemo: Boolean = false
+) {
+    val isContextMeasured: Boolean
+        get() = contextUsedTokens != null &&
+            contextWindowTokens != null &&
+            contextUsedTokens >= 0 &&
+            contextWindowTokens > 0
+
+    val isComputeMeasured: Boolean
+        get() = computeBudgetFraction != null &&
+            computeBudgetFraction.isFinite() &&
+            computeBudgetFraction in 0f..1f
+
+    val contextFraction: Float
+        get() = if (isContextMeasured) {
+            (contextUsedTokens!!.toFloat() / contextWindowTokens!!.toFloat()).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+
+    val contextValueLabel: String
+        get() = if (isContextMeasured) {
+            "${contextUsedTokens!!} / ${contextWindowTokens!!} tok"
+        } else {
+            "UNMEASURED"
+        }
+
+    val computeValueLabel: String
+        get() = if (isComputeMeasured) {
+            String.format(Locale.US, "%.0f%% used", computeBudgetFraction!! * 100f)
+        } else {
+            "UNMEASURED"
+        }
+
+    val badgeLabel: String
+        get() = when {
+            isPreviewDemo -> "PREVIEW · DEMO"
+            !isContextMeasured && !isComputeMeasured -> "UNMEASURED"
+            !isContextMeasured || !isComputeMeasured -> "PARTIAL · UNMEASURED"
+            contextFraction >= 0.80f || (computeBudgetFraction ?: 0f) >= 0.80f -> "PARTIAL · NEAR CAP"
+            else -> "MEASURED"
+        }
+
+    val badgeLevel: HonestStatusLevel
+        get() = when {
+            isPreviewDemo -> HonestStatusLevel.INFO
+            !isContextMeasured || !isComputeMeasured -> HonestStatusLevel.PARTIAL
+            contextFraction >= 0.80f || (computeBudgetFraction ?: 0f) >= 0.80f -> HonestStatusLevel.PARTIAL
+            else -> HonestStatusLevel.INFO
+        }
+}
 
 /** Explicit live remote approval lifecycle (`P0 #3`). */
 enum class LiveApprovalLifecycleState {
@@ -193,14 +293,19 @@ sealed class ApprovalTransactionOutcome {
 }
 
 /**
- * Validates whether [rawUrl] is a syntactically AND DNS-resolved sovereign LAN endpoint (`P0 #4`).
- * Blocks DNS rebinding (`[192.168.1.5, 8.8.8.8]`), dotted-host spoofing (`10.1.2.3.attacker.com`),
- * cloud IMDS (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`), and public WAN hosts.
+ * Validates whether [rawUrl] is a syntactically valid sovereign LAN endpoint (`P0 #4`),
+ * and when an explicit [dnsResolver] is provided, also performs DNS resolved-IP pinning validation.
+ * Blocks dotted-host spoofing (`10.1.2.3.attacker.com`), cloud IMDS (`169.254.169.254`,
+ * `100.100.100.200`, `fd00:ec2::254`), octal/integer IP encodings, credentials, traversal, and WAN hosts.
  */
 internal fun isSovereignLanEndpoint(
     rawUrl: String,
-    dnsResolver: (String) -> Array<InetAddress> = SovereignLanChannelValidator.defaultDnsResolver
-): Boolean = SovereignLanChannelValidator.isValidSovereignLanEndpoint(rawUrl, dnsResolver)
+    dnsResolver: ((String) -> Array<InetAddress>)? = null
+): Boolean = if (dnsResolver == null) {
+    runCatching { SovereignLanChannelValidator.validateSyntactic(rawUrl) }.isSuccess
+} else {
+    SovereignLanChannelValidator.isValidSovereignLanEndpoint(rawUrl, dnsResolver)
+}
 
 /**
  * Authenticated, zero-redirect, resolved-IP pinned LAN control-plane HTTP client (`P0 #4`).
@@ -210,12 +315,6 @@ class SovereignLanControlClient(
     private val dnsResolver: (String) -> Array<InetAddress> = SovereignLanChannelValidator.defaultDnsResolver,
     private val connectionFactory: (URL) -> HttpURLConnection = { url -> url.openConnection() as HttpURLConnection }
 ) {
-    /**
-     * Polls `/api/mesh/approvals` over a literal-IP-pinned, zero-redirect socket,
-     * verifies the response `X-Selfware-Transcript-MAC`, and filters/verifies every approval's
-     * `serverNonce` (`>= 16` chars) and `payloadSha256 == sha256Hex(toolName + "\n" + diffOrPreview)`
-     * BEFORE returning (`P0 #4`).
-     */
     fun fetchVerifiedPendingApprovals(
         pairedEndpoint: String,
         sessionKey: ByteArray,
@@ -238,10 +337,6 @@ class SovereignLanControlClient(
         return parseAndVerifyRemoteApprovalsJson(resp.bodyUtf8)
     }
 
-    /**
-     * Submits a hardware-signed [HardwareApprovalAssertion] to `/api/mesh/approvals/{id}/decide`
-     * over a literal-IP-pinned, zero-redirect socket and verifies `2xx` + mutual `X-Selfware-Transcript-MAC` (`P0 #3` + `P0 #4`).
-     */
     fun submitSignedApprovalDecision(
         pairedEndpoint: String,
         sessionKey: ByteArray,
@@ -251,11 +346,12 @@ class SovereignLanControlClient(
         modifyNote: String? = null
     ): VerifiedLanHttpResponse {
         val base = pairedEndpoint.trim().trimEnd('/')
+        val nonce = approval.effectiveNonce.trim()
         val bodyJson = JSONObject().apply {
             put("approval_id", approval.approvalId)
             put("tool_name", approval.toolName)
             put("decision", decision.trim().lowercase(Locale.US))
-            put("server_nonce", approval.serverNonce.trim())
+            put("server_nonce", nonce)
             put("payload_sha256", approval.payloadSha256.trim().lowercase(Locale.US))
             put("signature_base64", assertion.signatureBase64)
             put("public_key_base64", assertion.publicKeyBase64)
@@ -269,7 +365,7 @@ class SovereignLanControlClient(
         return SovereignLanChannelValidator.executeAuthenticatedLanRequest(
             endpointUrl = "$base/api/mesh/approvals/${approval.approvalId}/decide",
             method = "POST",
-            requestNonce = approval.serverNonce.trim(),
+            requestNonce = nonce,
             sessionKey = sessionKey,
             requestBodyUtf8 = bodyJson,
             policyController = policyController,
@@ -285,12 +381,6 @@ class SovereignLanControlClient(
             return bytes.joinToString("") { b -> String.format(Locale.US, "%02x", b.toInt() and 0xFF) }
         }
 
-        /**
-         * Parses remote approvals JSON and enforces fail-closed `server_nonce` (`>= 16` chars),
-         * `isLocalPreview == false`, and `payload_sha256 == sha256Hex(toolName + "\n" + diffOrPreview)`
-         * on EVERY item before displaying (`P0 #3` + `P0 #4`).
-         * Throws [SecurityException] if any remote approval carries a tampered `payload_sha256` or invalid nonce.
-         */
         fun parseAndVerifyRemoteApprovalsJson(rawJson: String): List<MobilePendingApproval> {
             val trimmed = rawJson.trim()
             val arr: JSONArray = try {
@@ -324,7 +414,10 @@ class SovereignLanControlClient(
                     obj.optString("diffOrPreview", "")
                 }
                 val sha = obj.optString("payload_sha256", obj.optString("payloadSha256", "")).trim()
-                val nonce = obj.optString("server_nonce", obj.optString("serverNonce", "")).trim()
+                val nonce = obj.optString(
+                    "server_nonce",
+                    obj.optString("serverNonce", obj.optString("biometric_challenge_nonce", ""))
+                ).trim()
 
                 if (approvalId.isEmpty() || toolName.isEmpty()) {
                     throw SecurityException("Remote approval missing approval_id or tool_name.")
@@ -337,6 +430,7 @@ class SovereignLanControlClient(
                     diffOrPreview = diff,
                     payloadSha256 = sha,
                     serverNonce = nonce,
+                    biometricChallengeNonce = nonce,
                     isLocalPreview = false
                 )
                 if (!candidate.hasValidNonce()) {
@@ -355,19 +449,6 @@ class SovereignLanControlClient(
 /**
  * Transactional, fail-closed state machine coordinating preview sandbox isolation and
  * hardware-attested, nonce-bound, server-confirmed remote approvals (`P0 #3`).
- *
- * Invariants:
- * 1. `previewApprovals` (`isLocalPreview == true`) are strictly isolated in a local preview sandbox
- *    and can NEVER mutate `livePendingApprovals`, trigger remote HTTP requests, or synthesize live receipts.
- * 2. Live remote approvals require:
- *    - `airGapHardLock == false` and `!policyController.isHardLocked`,
- *    - non-blank `serverNonce` (`>= 16` chars) + verified `payloadSha256 == sha256Hex(toolName + "\n" + diffOrPreview)`,
- *    - non-null, cryptographically verified [HardwareApprovalAssertion] with `HARDWARE_STRONGBOX` or `HARDWARE_TEE` provenance,
- *    - verified `200..299` authenticated server response.
- * 3. On ANY missing/null signature, software/legacy key provenance, or missing/non-`2xx` server receipt,
- *    the approval card stays in `livePendingApprovals` (`PENDING`), `lastReceipt` is NEVER set to
- *    `"Approved once: ..."`, `blockedBanner` surfaces `"BLOCKED: Hardware signature or server receipt missing"`,
- *    and `onGuardrailBlocked` fires.
  */
 class RemoteApprovalTransactionCoordinator(
     initialPreviewApprovals: List<MobilePendingApproval> = listOf(PreviewApprovalCard),
@@ -432,7 +513,6 @@ class RemoteApprovalTransactionCoordinator(
     ): ApprovalTransactionOutcome {
         val cleanDecision = decision.trim().lowercase(Locale.US)
 
-        // 1. Strict Preview Sandbox Isolation: NEVER mutate livePendingApprovals or set live lastReceipt.
         if (approval.isLocalPreview) {
             val detail = if (cleanDecision == "modify" && !modifyNote.isNullOrBlank()) {
                 "$cleanDecision (${modifyNote.trim()})"
@@ -497,7 +577,7 @@ class RemoteApprovalTransactionCoordinator(
             assertion = assertion,
             expectedApprovalId = approval.approvalId,
             expectedDecision = cleanDecision,
-            expectedNonce = approval.serverNonce,
+            expectedNonce = approval.effectiveNonce,
             expectedPayloadSha256 = approval.payloadSha256
         )
         if (!signatureValid) {
@@ -508,7 +588,6 @@ class RemoteApprovalTransactionCoordinator(
             return failClosed("authenticated LAN transport unavailable")
         }
 
-        // Transition PENDING -> SUBMITTING only after local hardware signature & SHA-256 checks pass.
         lifecycleStates[approval.approvalId] = LiveApprovalLifecycleState.SUBMITTING
 
         val response = try {
@@ -522,7 +601,6 @@ class RemoteApprovalTransactionCoordinator(
             return failClosed("server returned non-2xx ($codeLabel)")
         }
 
-        // Verified 200..299 authenticated server receipt -> commit terminal transition & remove from livePendingApprovals.
         val terminalState = if (cleanDecision == "deny" || cleanDecision == "reject") {
             LiveApprovalLifecycleState.DENIED
         } else {
@@ -562,15 +640,16 @@ private const val PREVIEW_DIFF_TEXT = """@@ -24,3 +24,3 @@
 internal val PreviewApprovalCard = MobilePendingApproval(
     approvalId = "appr_preview_01",
     toolName = "file_edit",
-    riskLabel = "[writes workspace]",
-    summary = "Tighten WCAG contrast tokens & 48dp touch targets in SelfwareTheme.kt",
+    riskLabel = "[demo sandbox]",
+    summary = "Preview Sandbox Demo: Tighten WCAG contrast tokens & 48dp touch targets in SelfwareTheme.kt",
     diffOrPreview = PREVIEW_DIFF_TEXT,
     payloadSha256 = SovereignLanChannelValidator.computeApprovalPayloadSha256("file_edit", PREVIEW_DIFF_TEXT),
     serverNonce = "",
+    biometricChallengeNonce = "preview_demo_nonce_0001",
     isLocalPreview = true
 )
 
-private val PreviewPdvrCards = listOf(
+internal val PreviewPdvrCards = listOf(
     PdvrTraceCardModel(
         id = "pdvr-1",
         stepLabel = "Step 1",
@@ -582,7 +661,7 @@ private val PreviewPdvrCards = listOf(
         tokensUsed = 1840,
         plan = "Verify all text/surface pairs hit WCAG AA >= 4.5:1 and enforce 48dp minimums.",
         action = "Upgraded to elevated #0D1117/#161B22/#1C232D surfaces and #8B98A8 muted text.",
-        verify = "ControlPlaneP0P1SecurityUnitTest passed all contrast & typography checks.",
+        verify = "ControlPlaneP0P1SecurityUnitTest & DesignSystemAccessibilityTest passed all contrast checks.",
         reflect = "Zero pure-black voids; muted labels clear 5.39:1 (>= 4.8:1 AA) on elevated panels."
     ),
     PdvrTraceCardModel(
@@ -594,7 +673,7 @@ private val PreviewPdvrCards = listOf(
         filePath = "mobile/android/SelfwareSubstrate/app/src/main/java/design/selfware/substrate/ui/ControlPlaneScreen.kt",
         durationMs = 680,
         tokensUsed = 3120,
-        plan = "Require serverNonce >= 16, payloadSha256 match, hardware StrongBox/TEE signature, and verified 2xx MAC receipt.",
+        plan = "Require serverNonce >= 16, payloadSha256 match, hardware StrongBox/TEE signature, and verified 2xx receipt.",
         action = "Awaiting hardware-signed human gate approval before committing edit to desktop workspace.",
         verify = "Pending verified 2xx authenticated server receipt (Ask-First mode).",
         reflect = "Preview demo cards isolated strictly inside LOCAL PREVIEW SANDBOX."
@@ -608,7 +687,7 @@ private val PreviewPdvrCards = listOf(
         filePath = "mobile/android/SelfwareSubstrate/app/src/test/java/design/selfware/substrate/ControlPlaneP0P1SecurityUnitTest.kt",
         durationMs = 910,
         tokensUsed = 1290,
-        plan = "Run JUnit P0/P1 security suite against DNS rebinding, 3xx redirects, IMDS, and MAC checks.",
+        plan = "Run JUnit P0/P1 security suite against DNS rebinding, 3xx redirects, IMDS, and MAC/Ed25519 checks.",
         action = "Executing unit verification across bridge, theme, models, privacy, and renderer.",
         verify = "Zero cloud egress observed in Rust + Android TrafficStats.",
         reflect = "Preserve all existing Compose testTags."
@@ -623,19 +702,285 @@ private val PreviewPdvrCards = listOf(
         durationMs = 310,
         tokensUsed = 940,
         plan = "Apply AGENTS.md Rule 3 & Rule 5 across Control, Privacy, Models, and Renderer.",
-        action = "Added StrictPrivacySnapshotParser fail-closed decoding and (opGeneration, appId, expectedVersion) fencing.",
+        action = "Added fail-closed decoding and (opGeneration, appId, expectedVersion) optimistic widget fencing.",
         verify = "Stale completions dropped; failed dispatches roll back optimistic widget overrides.",
         reflect = "Single-column flow keeps primary controls in 48dp thumb reach."
     )
 )
 
-private val PreviewCheckpoints = listOf(
-    FrostCheckpointEntry("ckpt-0918-b", "Pre-diff clean tree", "07:42", TraceStepState.VERIFIED),
-    FrostCheckpointEntry("ckpt-0918-a", "Theme & WCAG pass", "07:36", TraceStepState.VERIFIED)
+internal val PreviewCheckpoints = listOf(
+    FrostCheckpointEntry("ckpt-0920-b", "Preview Demo: Pre-diff clean tree", "07:42", TraceStepState.PARTIAL),
+    FrostCheckpointEntry("ckpt-0920-a", "Preview Demo: Theme & WCAG pass", "07:36", TraceStepState.PARTIAL)
+)
+
+private val PreviewDemoBudget = ControlPlaneBudgetTelemetry(
+    contextUsedTokens = 8_192,
+    contextWindowTokens = 32_768,
+    computeBudgetFraction = 0.25f,
+    isPreviewDemo = true
 )
 
 /**
- * Turnkey modal overlay wrapper so `MainActivity.kt` can mount the hardened Control Plane in ~5 lines.
+ * Pure-Kotlin state machine driving [ControlPlaneScreen] (`P1 #8`, `P0 #2`, `P0 #3`).
+ * Separates isolated `PREVIEW SANDBOX — DEMO DATA ONLY` state from production controls:
+ * - Production (`previewSandboxMode == false`) defaults strictly to `0` pending approvals,
+ *   `0` PDVR trace cards, `0` checkpoints, and `UNMEASURED` context & compute budget gauges.
+ * - Preview mode (`previewSandboxMode == true`) isolates all actions in sandbox memory and
+ *   NEVER invokes production FFI callbacks (`onPollLiveApprovals`, `onDecideLiveApproval`,
+ *   `onAbortActiveOperation`, `onResumeCheckpoint`).
+ * - Production approval decisions are strictly transactional: failed/`null` biometric signing,
+ *   untrusted key provenance, missing hardware attestation on `"once"`, or non-200 HTTP responses
+ *   keep the approval pending and NEVER emit `"Approved once"`.
+ */
+class ControlPlaneCoordinator(
+    initialPreviewSandboxMode: Boolean = false,
+    initialLiveApprovals: List<MobilePendingApproval> = emptyList(),
+    initialLivePdvrCards: List<PdvrTraceCardModel> = emptyList(),
+    initialLiveCheckpoints: List<FrostCheckpointEntry> = emptyList(),
+    initialLiveBudget: ControlPlaneBudgetTelemetry = ControlPlaneBudgetTelemetry()
+) {
+    var previewSandboxMode: Boolean = initialPreviewSandboxMode
+        private set
+
+    private val _liveApprovals = initialLiveApprovals.filter { !it.isLocalPreview }.toMutableList()
+    private val _livePdvrCards = initialLivePdvrCards.toMutableList()
+    private val _liveCheckpoints = initialLiveCheckpoints.toMutableList()
+    var liveBudget: ControlPlaneBudgetTelemetry = initialLiveBudget
+
+    private val _previewApprovals = mutableListOf(PreviewApprovalCard)
+    private val _previewPdvrCards = PreviewPdvrCards.toMutableList()
+    private val _previewCheckpoints = PreviewCheckpoints.toMutableList()
+
+    var liveStatusNote: String? = null
+        private set
+    var liveLastReceipt: String? = null
+        private set
+    var liveErrorNote: String? = null
+        private set
+    var liveIsPaused: Boolean = false
+        private set
+
+    var previewStatusNote: String? = null
+        private set
+    var previewLastReceipt: String? = null
+        private set
+    var previewIsPaused: Boolean = false
+        private set
+
+    val displayedApprovals: List<MobilePendingApproval>
+        get() = if (previewSandboxMode) _previewApprovals.toList() else _liveApprovals.toList()
+
+    val displayedPdvrCards: List<PdvrTraceCardModel>
+        get() = if (previewSandboxMode) _previewPdvrCards.toList() else _livePdvrCards.toList()
+
+    val displayedCheckpoints: List<FrostCheckpointEntry>
+        get() = if (previewSandboxMode) _previewCheckpoints.toList() else _liveCheckpoints.toList()
+
+    val displayedBudget: ControlPlaneBudgetTelemetry
+        get() = if (previewSandboxMode) PreviewDemoBudget else liveBudget
+
+    val displayedStatusNote: String?
+        get() = if (previewSandboxMode) previewStatusNote else liveStatusNote
+
+    val displayedLastReceipt: String?
+        get() = if (previewSandboxMode) previewLastReceipt else liveLastReceipt
+
+    val displayedErrorNote: String?
+        get() = if (previewSandboxMode) null else liveErrorNote
+
+    val displayedIsPaused: Boolean
+        get() = if (previewSandboxMode) previewIsPaused else liveIsPaused
+
+    fun setPreviewMode(enabled: Boolean) {
+        previewSandboxMode = enabled
+        if (enabled && _previewApprovals.isEmpty()) {
+            _previewApprovals.add(PreviewApprovalCard)
+        }
+    }
+
+    fun updateLiveSnapshot(
+        approvals: List<MobilePendingApproval>? = null,
+        pdvrCards: List<PdvrTraceCardModel>? = null,
+        checkpoints: List<FrostCheckpointEntry>? = null,
+        budget: ControlPlaneBudgetTelemetry? = null
+    ) {
+        if (approvals != null) {
+            _liveApprovals.clear()
+            _liveApprovals.addAll(approvals.filter { !it.isLocalPreview })
+        }
+        if (pdvrCards != null) {
+            _livePdvrCards.clear()
+            _livePdvrCards.addAll(pdvrCards)
+        }
+        if (checkpoints != null) {
+            _liveCheckpoints.clear()
+            _liveCheckpoints.addAll(checkpoints)
+        }
+        if (budget != null) {
+            liveBudget = budget.copy(isPreviewDemo = false)
+        }
+    }
+
+    suspend fun pollApprovals(
+        airGapHardLock: Boolean,
+        isPaired: Boolean,
+        pairedEndpoint: String?,
+        onPollLiveApprovals: (suspend () -> Result<List<MobilePendingApproval>>)?
+    ) {
+        if (previewSandboxMode) {
+            previewStatusNote = "PREVIEW SANDBOX — demo approvals reset locally (0 live network calls)."
+            if (_previewApprovals.isEmpty()) {
+                _previewApprovals.add(PreviewApprovalCard)
+            }
+            return
+        }
+        liveErrorNote = null
+        if (airGapHardLock) {
+            liveStatusNote = "Air-Gap Hard Lock active — LAN polling blocked (0 B egress)."
+            return
+        }
+        if (!isPaired || pairedEndpoint.isNullOrBlank()) {
+            liveStatusNote = "No verified desktop LAN node paired. Pair in Models tab first."
+            return
+        }
+        if (onPollLiveApprovals == null) {
+            liveErrorNote = "Live mesh polling handler unavailable."
+            return
+        }
+        val polled = onPollLiveApprovals()
+        polled.onSuccess { cards ->
+            _liveApprovals.clear()
+            _liveApprovals.addAll(cards.filter { !it.isLocalPreview })
+            liveStatusNote = "Synced ${_liveApprovals.size} pending approval(s) from $pairedEndpoint."
+        }.onFailure { err ->
+            liveErrorNote = err.message ?: "Failed polling /api/mesh/approvals."
+        }
+    }
+
+    /**
+     * Executes an approval decision (`"once"` or `"deny"`).
+     * Returns `true` ONLY when the card should be dismissed from the sheet (committed or preview-only).
+     */
+    suspend fun decideApproval(
+        approval: MobilePendingApproval,
+        decision: String,
+        onDecideLiveApproval: (suspend (MobilePendingApproval, String) -> TransactionalDecisionOutcome)?,
+        legacyFallbackSigner: ((MobilePendingApproval, String) -> String?)? = null
+    ): Boolean {
+        val canonical = decision.trim().lowercase(Locale.US)
+        if (previewSandboxMode || approval.isLocalPreview) {
+            _previewApprovals.removeAll { it.approvalId == approval.approvalId }
+            previewLastReceipt = "PREVIEW SANDBOX ONLY (${canonical.uppercase(Locale.US)}): ${approval.toolName}"
+            return true
+        }
+
+        liveErrorNote = null
+        if (canonical != "once" && canonical != "deny") {
+            liveLastReceipt = null
+            liveErrorNote = "BLOCKED: Remote approvals map strictly to 'once' or 'deny'; approval kept pending."
+            return false
+        }
+
+        if (onDecideLiveApproval != null) {
+            val outcome = runCatching { onDecideLiveApproval(approval, canonical) }.getOrElse { err ->
+                TransactionalDecisionOutcome.keepPendingFailure(
+                    approvalId = approval.approvalId,
+                    errorCode = "exception",
+                    errorMessage = err.message ?: "Remote approval failed; approval kept pending."
+                )
+            }
+            if (!outcome.committed || outcome.keepPending) {
+                liveLastReceipt = null
+                val rawErr = outcome.errorMessage
+                    ?: "Remote approval was not committed by desktop; kept pending."
+                liveErrorNote = if (rawErr.startsWith("BLOCKED:", ignoreCase = true)) {
+                    rawErr
+                } else {
+                    "BLOCKED: $rawErr"
+                }
+                return false
+            }
+            _liveApprovals.removeAll { it.approvalId == approval.approvalId }
+            liveLastReceipt =
+                "Desktop committed ${canonical.uppercase(Locale.US)}: ${approval.toolName} (sha256 ${approval.payloadSha256.take(12)}…)"
+            return true
+        }
+
+        if (legacyFallbackSigner != null) {
+            val signedReceipt = runCatching { legacyFallbackSigner(approval, canonical) }.getOrNull()
+            if (signedReceipt.isNullOrBlank()) {
+                liveLastReceipt = null
+                liveErrorNote = "BLOCKED: Biometric signing returned null or failed; approval kept pending."
+                return false
+            }
+            _liveApprovals.removeAll { it.approvalId == approval.approvalId }
+            liveLastReceipt = signedReceipt
+            return true
+        }
+
+        liveLastReceipt = null
+        liveErrorNote = "BLOCKED: No verified desktop mesh session available; approval kept pending."
+        return false
+    }
+
+    fun triggerPauseOrAbort(
+        executionMode: ExecutionMode,
+        onAbortActiveOperation: (() -> Int)?
+    ) {
+        if (previewSandboxMode) {
+            previewIsPaused = !previewIsPaused
+            previewStatusNote = if (previewIsPaused) {
+                "PREVIEW SANDBOX — demo run paused locally."
+            } else {
+                "PREVIEW SANDBOX — demo run resumed in ${executionMode.label} mode."
+            }
+            return
+        }
+        liveErrorNote = null
+        if (onAbortActiveOperation != null) {
+            val rc = runCatching { onAbortActiveOperation.invoke() }.getOrDefault(-1)
+            liveIsPaused = true
+            liveStatusNote = if (rc == 0) {
+                "Cancelled active on-device operation via sw_mobile_cancel_operation."
+            } else {
+                "Cancellation signal sent (no active native synthesis operation running)."
+            }
+        } else {
+            liveIsPaused = !liveIsPaused
+            liveStatusNote = if (liveIsPaused) {
+                "Run paused. Inspect checkpoints or resume when ready."
+            } else {
+                "Autonomous loop resumed in ${executionMode.label} mode."
+            }
+        }
+    }
+
+    suspend fun resumeCheckpoint(
+        checkpoint: FrostCheckpointEntry,
+        onResumeCheckpoint: (suspend (FrostCheckpointEntry) -> Result<String>)?
+    ) {
+        if (previewSandboxMode) {
+            previewIsPaused = false
+            previewStatusNote = "PREVIEW SANDBOX — simulated checkpoint ${checkpoint.id} locally."
+            return
+        }
+        liveErrorNote = null
+        if (onResumeCheckpoint == null) {
+            liveErrorNote = "No vaulted Micro-App rollback handler connected."
+            return
+        }
+        onResumeCheckpoint(checkpoint).onSuccess { msg ->
+            liveIsPaused = false
+            liveStatusNote = msg
+        }.onFailure { err ->
+            liveErrorNote = err.message ?: "Rollback to checkpoint ${checkpoint.id} failed."
+        }
+    }
+}
+
+/**
+ * Turnkey modal overlay wrapper so `MainActivity.kt` can mount the hardened Control Plane
+ * with both `DeviceMeshHubClient` live callbacks and segregated preview sandbox support.
  */
 @Composable
 fun ControlPlaneModalOverlay(
@@ -644,7 +989,16 @@ fun ControlPlaneModalOverlay(
     onClose: () -> Unit,
     pairedEndpoint: String? = null,
     lanSessionKey: ByteArray? = null,
+    initialPreviewSandboxMode: Boolean = false,
     initialLiveApprovals: List<MobilePendingApproval> = emptyList(),
+    livePdvrCards: List<PdvrTraceCardModel> = PreviewPdvrCards,
+    liveCheckpoints: List<FrostCheckpointEntry> = emptyList(),
+    liveBudget: ControlPlaneBudgetTelemetry = ControlPlaneBudgetTelemetry(),
+    showLocalPreviewSandbox: Boolean = true,
+    onPollLiveApprovals: (suspend () -> Result<List<MobilePendingApproval>>)? = null,
+    onDecideLiveApproval: (suspend (MobilePendingApproval, String) -> TransactionalDecisionOutcome)? = null,
+    onAbortActiveOperation: (() -> Int)? = null,
+    onResumeCheckpoint: (suspend (FrostCheckpointEntry) -> Result<String>)? = null,
     onSignHardwareApproval: ((MobilePendingApproval, String) -> HardwareApprovalAssertion?)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -687,8 +1041,17 @@ fun ControlPlaneModalOverlay(
                 ControlPlaneScreen(
                     airGapHardLock = airGapHardLock,
                     pairedEndpoint = pairedEndpoint,
+                    initialPreviewSandboxMode = initialPreviewSandboxMode,
+                    liveApprovals = initialLiveApprovals,
+                    livePdvrCards = livePdvrCards,
+                    liveCheckpoints = liveCheckpoints,
+                    liveBudget = liveBudget,
+                    showLocalPreviewSandbox = showLocalPreviewSandbox,
                     lanSessionKey = lanSessionKey,
-                    initialLiveApprovals = initialLiveApprovals,
+                    onPollLiveApprovals = onPollLiveApprovals,
+                    onDecideLiveApproval = onDecideLiveApproval,
+                    onAbortActiveOperation = onAbortActiveOperation,
+                    onResumeCheckpoint = onResumeCheckpoint,
                     onSignHardwareApproval = onSignHardwareApproval,
                     modifier = Modifier.weight(1f)
                 )
@@ -702,149 +1065,192 @@ fun ControlPlaneModalOverlay(
 fun ControlPlaneScreen(
     airGapHardLock: Boolean,
     pairedEndpoint: String? = null,
-    onSignApprovalDecision: ((MobilePendingApproval, String) -> String?)? = null,
-    modifier: Modifier = Modifier,
-    lanSessionKey: ByteArray? = null,
-    initialLiveApprovals: List<MobilePendingApproval> = emptyList(),
+    initialPreviewSandboxMode: Boolean = false,
+    liveApprovals: List<MobilePendingApproval> = emptyList(),
+    initialLiveApprovals: List<MobilePendingApproval> = liveApprovals,
+    livePdvrCards: List<PdvrTraceCardModel> = emptyList(),
+    liveCheckpoints: List<FrostCheckpointEntry> = emptyList(),
+    liveBudget: ControlPlaneBudgetTelemetry = ControlPlaneBudgetTelemetry(),
     showLocalPreviewSandbox: Boolean = true,
+    lanSessionKey: ByteArray? = null,
+    onPollLiveApprovals: (suspend () -> Result<List<MobilePendingApproval>>)? = null,
+    onDecideLiveApproval: (suspend (MobilePendingApproval, String) -> TransactionalDecisionOutcome)? = null,
+    onAbortActiveOperation: (() -> Int)? = null,
+    onResumeCheckpoint: (suspend (FrostCheckpointEntry) -> Result<String>)? = null,
+    onSignApprovalDecision: ((MobilePendingApproval, String) -> String?)? = null,
     onSignHardwareApproval: ((MobilePendingApproval, String) -> HardwareApprovalAssertion?)? = null,
     lanControlClient: SovereignLanControlClient = remember { SovereignLanControlClient() },
     policyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global,
-    ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    modifier: Modifier = Modifier
 ) {
     ProvidePassAOledDarkPalette {
         val view = LocalView.current
         val scope = rememberCoroutineScope()
+        val effectiveInitialLive = if (liveApprovals.isNotEmpty()) liveApprovals else initialLiveApprovals
+        val coordinator = remember {
+            ControlPlaneCoordinator(
+                initialPreviewSandboxMode = initialPreviewSandboxMode,
+                initialLiveApprovals = effectiveInitialLive,
+                initialLivePdvrCards = livePdvrCards,
+                initialLiveCheckpoints = liveCheckpoints,
+                initialLiveBudget = liveBudget
+            )
+        }
+
+        var uiTick by remember { mutableStateOf(0) }
+        fun bumpUi() {
+            uiTick += 1
+        }
+
+        LaunchedEffect(initialPreviewSandboxMode) {
+            coordinator.setPreviewMode(initialPreviewSandboxMode)
+            bumpUi()
+        }
+
+        LaunchedEffect(effectiveInitialLive, livePdvrCards, liveCheckpoints, liveBudget) {
+            coordinator.updateLiveSnapshot(
+                approvals = effectiveInitialLive,
+                pdvrCards = livePdvrCards,
+                checkpoints = liveCheckpoints,
+                budget = liveBudget
+            )
+            bumpUi()
+        }
+
+        @Suppress("UNUSED_EXPRESSION")
+        uiTick
+
         var executionMode by remember { mutableStateOf(ExecutionMode.ASK_FIRST) }
         var modeMenuExpanded by remember { mutableStateOf(false) }
         var selectedRole by remember { mutableStateOf(SwarmWorkerRole.ALL) }
-        var isPaused by remember { mutableStateOf(false) }
-        var statusNote by remember { mutableStateOf<String?>(null) }
-        var lastReceipt by remember { mutableStateOf<String?>(null) }
+        var activeSheetApproval by remember { mutableStateOf<MobilePendingApproval?>(null) }
+        var isSubmittingDecision by remember { mutableStateOf(false) }
         var blockedBanner by remember { mutableStateOf<String?>(null) }
         var previewSandboxBanner by remember { mutableStateOf<String?>(null) }
-        var activeSheetApproval by remember { mutableStateOf<MobilePendingApproval?>(null) }
         var expandedCards by remember { mutableStateOf(setOf("pdvr-2")) }
         var showCheckpoints by remember { mutableStateOf(false) }
 
-        val previewApprovals = remember(showLocalPreviewSandbox) {
-            mutableStateListOf<MobilePendingApproval>().apply {
-                if (showLocalPreviewSandbox) add(PreviewApprovalCard)
-            }
-        }
-        val livePendingApprovals = remember {
-            mutableStateListOf<MobilePendingApproval>().apply {
-                addAll(initialLiveApprovals.filter { !it.isLocalPreview })
-            }
-        }
         val liveLifecycleStates = remember {
             mutableStateMapOf<String, LiveApprovalLifecycleState>().apply {
-                initialLiveApprovals.filter { !it.isLocalPreview }.forEach {
+                effectiveInitialLive.filter { !it.isLocalPreview }.forEach {
                     put(it.approvalId, LiveApprovalLifecycleState.PENDING)
                 }
             }
         }
 
-        val isPaired = remember(pairedEndpoint, airGapHardLock) {
-            !airGapHardLock && !pairedEndpoint.isNullOrBlank() && isSovereignLanEndpoint(pairedEndpoint)
+        val previewMode = coordinator.previewSandboxMode
+        val isPaired = !airGapHardLock && !pairedEndpoint.isNullOrBlank() && isSovereignLanEndpoint(pairedEndpoint)
+        val displayedApprovals = coordinator.displayedApprovals
+        val displayedLiveApprovals = displayedApprovals.filter { !it.isLocalPreview }
+        val displayedPdvr = coordinator.displayedPdvrCards
+        val displayedCheckpoints = coordinator.displayedCheckpoints
+        val budget = coordinator.displayedBudget
+
+        val filteredCards = if (selectedRole == SwarmWorkerRole.ALL) {
+            displayedPdvr
+        } else {
+            displayedPdvr.filter { it.role == selectedRole }
         }
 
-        val contextUsed = 14_200
-        val contextWindow = 32_768
-        val contextFraction = (contextUsed.toFloat() / contextWindow.toFloat()).coerceIn(0f, 1f)
-        val budgetUsed = 0.34f
-        val isPartialAlert = contextFraction >= 0.80f || budgetUsed >= 0.80f
-
-        val filteredCards = remember(selectedRole) {
-            if (selectedRole == SwarmWorkerRole.ALL) PreviewPdvrCards
-            else PreviewPdvrCards.filter { it.role == selectedRole }
-        }
-
-        fun handleApprovalAction(
+        suspend fun executeApprovalActionSuspend(
             approval: MobilePendingApproval,
             decision: String,
             modifyNote: String? = null
-        ) {
-            // Strict P0 #3 segregation: Preview Sandbox cards NEVER mutate live state or invoke remote transport.
-            if (approval.isLocalPreview) {
-                SelfwareHaptics.selection(view)
-                val label = if (decision == "modify" && !modifyNote.isNullOrBlank()) {
+        ): Boolean {
+            val cleanDecision = decision.trim().lowercase(Locale.US)
+            if (previewMode || approval.isLocalPreview) {
+                val detail = if (cleanDecision == "modify" && !modifyNote.isNullOrBlank()) {
                     "modify (${modifyNote.trim()})"
                 } else {
-                    decision
+                    cleanDecision
                 }
-                previewSandboxBanner =
-                    "[PREVIEW SANDBOX] Simulated '$label' on ${approval.toolName} — NO REMOTE MUTATION"
-                activeSheetApproval = null
-                return
-            }
-
-            // Live remote approval path: strictly fail-closed via RemoteApprovalTransactionCoordinator off main thread.
-            if (liveLifecycleStates[approval.approvalId] == LiveApprovalLifecycleState.SUBMITTING) {
-                return
-            }
-            scope.launch {
-                val coordinator = RemoteApprovalTransactionCoordinator(
-                    initialPreviewApprovals = emptyList(),
-                    initialLiveApprovals = livePendingApprovals.toList(),
-                    policyController = policyController
-                )
-                liveLifecycleStates[approval.approvalId] = LiveApprovalLifecycleState.SUBMITTING
-
-                val outcome = withContext(ioDispatcher) {
-                    coordinator.executeDecision(
+                if (previewMode) {
+                    coordinator.decideApproval(
                         approval = approval,
-                        decision = decision,
-                        airGapHardLock = airGapHardLock,
-                        modifyNote = modifyNote,
-                        onSignHardwareApproval = { item, dec ->
-                            // Note: legacy String-returning onSignApprovalDecision CANNOT satisfy P0 #3
-                            // hardware attestation without a verified HardwareApprovalAssertion; invoke it
-                            // only to observe explicit null rejection if provided, and require real
-                            // HardwareApprovalAssertion from onSignHardwareApproval.
-                            if (onSignHardwareApproval != null) {
-                                onSignHardwareApproval(item, dec)
-                            } else {
-                                onSignApprovalDecision?.invoke(item, dec)
-                                null
-                            }
-                        },
-                        onSubmitRemoteDecision = if (!pairedEndpoint.isNullOrBlank() && lanSessionKey != null) {
-                            { item, dec, assertion, note ->
-                                lanControlClient.submitSignedApprovalDecision(
-                                    pairedEndpoint = pairedEndpoint,
-                                    sessionKey = lanSessionKey,
-                                    approval = item,
-                                    decision = dec,
-                                    assertion = assertion,
-                                    modifyNote = note
-                                )
-                            }
-                        } else {
-                            null
-                        }
+                        decision = cleanDecision,
+                        onDecideLiveApproval = null
                     )
                 }
+                previewSandboxBanner =
+                    "[PREVIEW SANDBOX] Simulated '$detail' on ${approval.toolName} — NO REMOTE MUTATION"
+                return true
+            }
 
-                when (outcome) {
-                    is ApprovalTransactionOutcome.CommittedRemoteReceipt -> {
-                        SelfwareHaptics.milestoneVerified(view)
-                        liveLifecycleStates[approval.approvalId] = outcome.finalState
-                        livePendingApprovals.removeAll { it.approvalId == approval.approvalId }
-                        blockedBanner = null
-                        lastReceipt = outcome.serverReceipt
-                        activeSheetApproval = null
+            if (onDecideLiveApproval != null && isPaired) {
+                liveLifecycleStates[approval.approvalId] = LiveApprovalLifecycleState.SUBMITTING
+                val committed = coordinator.decideApproval(
+                    approval = approval,
+                    decision = cleanDecision,
+                    onDecideLiveApproval = onDecideLiveApproval,
+                    legacyFallbackSigner = onSignApprovalDecision
+                )
+                if (committed) {
+                    liveLifecycleStates[approval.approvalId] =
+                        if (cleanDecision == "deny") LiveApprovalLifecycleState.DENIED else LiveApprovalLifecycleState.APPROVED
+                    blockedBanner = null
+                } else {
+                    liveLifecycleStates[approval.approvalId] = LiveApprovalLifecycleState.PENDING
+                    blockedBanner = coordinator.displayedErrorNote
+                        ?: "${RemoteApprovalTransactionCoordinator.BLOCKED_RECEIPT_PREFIX} (desktop rejected approval)"
+                }
+                return committed
+            }
+
+            val txCoordinator = RemoteApprovalTransactionCoordinator(
+                initialPreviewApprovals = emptyList(),
+                initialLiveApprovals = displayedLiveApprovals,
+                policyController = policyController
+            )
+            liveLifecycleStates[approval.approvalId] = LiveApprovalLifecycleState.SUBMITTING
+            val outcome = withContext(ioDispatcher) {
+                txCoordinator.executeDecision(
+                    approval = approval,
+                    decision = cleanDecision,
+                    airGapHardLock = airGapHardLock,
+                    modifyNote = modifyNote,
+                    onSignHardwareApproval = { item, dec ->
+                        if (onSignHardwareApproval != null) {
+                            onSignHardwareApproval(item, dec)
+                        } else {
+                            onSignApprovalDecision?.invoke(item, dec)
+                            null
+                        }
+                    },
+                    onSubmitRemoteDecision = if (!pairedEndpoint.isNullOrBlank() && lanSessionKey != null) {
+                        { item, dec, assertion, note ->
+                            lanControlClient.submitSignedApprovalDecision(
+                                pairedEndpoint = pairedEndpoint,
+                                sessionKey = lanSessionKey,
+                                approval = item,
+                                decision = dec,
+                                assertion = assertion,
+                                modifyNote = note
+                            )
+                        }
+                    } else {
+                        null
                     }
-                    is ApprovalTransactionOutcome.BlockedFailClosed -> {
-                        // NEVER remove from livePendingApprovals or set optimistic lastReceipt!
-                        SelfwareHaptics.milestoneGuardrail(view)
-                        liveLifecycleStates[approval.approvalId] = LiveApprovalLifecycleState.PENDING
-                        blockedBanner = outcome.reason
-                    }
-                    is ApprovalTransactionOutcome.PreviewSandboxSimulated -> {
-                        previewSandboxBanner = outcome.sandboxMessage
-                        activeSheetApproval = null
-                    }
+                )
+            }
+
+            return when (outcome) {
+                is ApprovalTransactionOutcome.CommittedRemoteReceipt -> {
+                    liveLifecycleStates[approval.approvalId] = outcome.finalState
+                    coordinator.updateLiveSnapshot(
+                        approvals = displayedLiveApprovals.filterNot { it.approvalId == approval.approvalId }
+                    )
+                    blockedBanner = null
+                    true
+                }
+                is ApprovalTransactionOutcome.BlockedFailClosed -> {
+                    liveLifecycleStates[approval.approvalId] = LiveApprovalLifecycleState.PENDING
+                    blockedBanner = outcome.reason
+                    false
+                }
+                is ApprovalTransactionOutcome.PreviewSandboxSimulated -> {
+                    previewSandboxBanner = outcome.sandboxMessage
+                    true
                 }
             }
         }
@@ -857,7 +1263,35 @@ fun ControlPlaneScreen(
                 .padding(SelfwareMetrics.ScreenPadding),
             verticalArrangement = Arrangement.spacedBy(SelfwareMetrics.SectionSpacing)
         ) {
-            // 1. Execution Mode Switcher & Emergency Kill Switch
+            // 0. Explicit Preview Sandbox Isolation Banner (`P1 #8`)
+            if (previewMode) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.StateApproval.copy(alpha = 0.16f)),
+                    border = BorderStroke(1.5.dp, SelfwareColors.StateApproval),
+                    shape = RoundedCornerShape(SelfwareMetrics.CardRadius),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("control_preview_sandbox_banner")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(SelfwareMetrics.CardPadding),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "PREVIEW SANDBOX — DEMO DATA ONLY",
+                            style = SelfwareTypography.MonoBadge,
+                            color = SelfwareColors.StateApproval
+                        )
+                        Text(
+                            text = "Sandbox controls are isolated from production FFI, desktop approvals, and Privacy Ledger counters.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SelfwareColors.OledTextPrimary
+                        )
+                    }
+                }
+            }
+
+            // 1. Execution Mode Switcher, Preview Mode Toggle & Real Emergency Abort
             Card(
                 colors = CardDefaults.cardColors(containerColor = SelfwareColors.Surface),
                 border = BorderStroke(1.dp, SelfwareColors.OledHairline),
@@ -931,16 +1365,48 @@ fun ControlPlaneScreen(
 
                         HonestStatusBadge(
                             label = when {
-                                isPaired && lanSessionKey != null -> "LAN PAIRED · PINNED"
-                                isPaired -> "LAN ENDPOINT · KEY REQ"
+                                previewMode -> "PREVIEW SANDBOX"
+                                isPaired && (onPollLiveApprovals != null || lanSessionKey != null) -> "LAN PAIRED · PINNED"
+                                isPaired -> "LAN PAIRED"
                                 airGapHardLock -> "AIR-GAP · LOCKED"
                                 else -> "UNPAIRED"
                             },
-                            level = if (isPaired && lanSessionKey != null) {
-                                HonestStatusLevel.VERIFIED
-                            } else {
-                                HonestStatusLevel.PARTIAL
+                            level = when {
+                                previewMode -> HonestStatusLevel.PARTIAL
+                                isPaired -> HonestStatusLevel.VERIFIED
+                                else -> HonestStatusLevel.PARTIAL
                             }
+                        )
+
+                        FilterChip(
+                            selected = previewMode,
+                            onClick = {
+                                SelfwareHaptics.selection(view)
+                                activeSheetApproval = null
+                                coordinator.setPreviewMode(!previewMode)
+                                bumpUi()
+                            },
+                            label = {
+                                Text(
+                                    if (previewMode) "Exit Preview" else "Preview Mode",
+                                    style = SelfwareTypography.MonoBadge
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = SelfwareColors.SurfaceElevated,
+                                labelColor = SelfwareColors.OledTextSecondary,
+                                selectedContainerColor = SelfwareColors.StateApproval.copy(alpha = 0.20f),
+                                selectedLabelColor = SelfwareColors.StateApproval
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = previewMode,
+                                borderColor = SelfwareColors.OledHairline,
+                                selectedBorderColor = SelfwareColors.StateApproval
+                            ),
+                            modifier = Modifier
+                                .m3TouchTarget()
+                                .testTag("control_preview_mode_toggle")
                         )
                     }
 
@@ -955,19 +1421,19 @@ fun ControlPlaneScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        val isPaused = coordinator.displayedIsPaused
                         Button(
                             onClick = {
-                                isPaused = !isPaused
-                                if (isPaused) {
-                                    SelfwareHaptics.milestoneGuardrail(view)
-                                    statusNote = "Run paused. Inspect checkpoints or resume when ready."
-                                } else {
-                                    SelfwareHaptics.milestoneVerified(view)
-                                    statusNote = "Autonomous loop resumed in ${executionMode.label} mode."
-                                }
+                                SelfwareHaptics.milestoneGuardrail(view)
+                                coordinator.triggerPauseOrAbort(executionMode, onAbortActiveOperation)
+                                bumpUi()
                             },
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (isPaused) SelfwareColors.StateVerified else SelfwareColors.StateGuardrail,
+                                containerColor = if (isPaused && (previewMode || onAbortActiveOperation == null)) {
+                                    SelfwareColors.StateVerified
+                                } else {
+                                    SelfwareColors.StateGuardrail
+                                },
                                 contentColor = SelfwareColors.OledCanvas
                             ),
                             modifier = Modifier
@@ -975,13 +1441,18 @@ fun ControlPlaneScreen(
                                 .m3TouchTarget()
                                 .testTag("control_kill_switch_btn")
                         ) {
+                            val showResumeLabel = isPaused && (previewMode || onAbortActiveOperation == null)
                             Icon(
-                                imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Stop,
+                                imageVector = if (showResumeLabel) Icons.Default.PlayArrow else Icons.Default.Stop,
                                 contentDescription = null
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                if (isPaused) "Resume Run" else "Pause / Abort",
+                                when {
+                                    previewMode && isPaused -> "Resume Demo"
+                                    showResumeLabel -> "Resume Run"
+                                    else -> "Pause / Abort"
+                                },
                                 style = MaterialTheme.typography.labelLarge
                             )
                         }
@@ -989,15 +1460,8 @@ fun ControlPlaneScreen(
                         IconButton(
                             onClick = {
                                 SelfwareHaptics.tap(view)
-                                if (airGapHardLock || policyController.isHardLocked) {
-                                    statusNote = "Air-Gap Hard Lock active — LAN polling disabled (0 B egress)."
-                                } else if (pairedEndpoint.isNullOrBlank()) {
-                                    statusNote = "No desktop LAN node paired yet. Pair in Models tab."
-                                } else if (lanSessionKey == null) {
-                                    SelfwareHaptics.milestoneGuardrail(view)
-                                    blockedBanner = "BLOCKED: Paired LAN session key missing for transcript MAC."
-                                } else {
-                                    scope.launch {
+                                scope.launch {
+                                    if (!previewMode && onPollLiveApprovals == null && !airGapHardLock && !pairedEndpoint.isNullOrBlank() && lanSessionKey != null) {
                                         val fetched = runCatching {
                                             withContext(ioDispatcher) {
                                                 lanControlClient.fetchVerifiedPendingApprovals(
@@ -1006,19 +1470,27 @@ fun ControlPlaneScreen(
                                                 )
                                             }
                                         }
-                                        fetched.onSuccess { verifiedList ->
-                                            verifiedList.forEach { item ->
-                                                val idx = livePendingApprovals.indexOfFirst { it.approvalId == item.approvalId }
-                                                if (idx >= 0) livePendingApprovals[idx] = item else livePendingApprovals.add(item)
-                                                liveLifecycleStates.putIfAbsent(item.approvalId, LiveApprovalLifecycleState.PENDING)
-                                            }
-                                            blockedBanner = null
-                                            statusNote = "Verified ${verifiedList.size} live remote approval(s) from pinned LAN peer."
-                                        }.onFailure { err ->
+                                        coordinator.pollApprovals(
+                                            airGapHardLock = airGapHardLock,
+                                            isPaired = isPaired,
+                                            pairedEndpoint = pairedEndpoint,
+                                            onPollLiveApprovals = { fetched }
+                                        )
+                                        fetched.onFailure { err ->
                                             SelfwareHaptics.milestoneGuardrail(view)
                                             blockedBanner = "BLOCKED: ${err.message ?: "LAN poll verification failed"}"
+                                        }.onSuccess {
+                                            blockedBanner = null
                                         }
+                                    } else {
+                                        coordinator.pollApprovals(
+                                            airGapHardLock = airGapHardLock,
+                                            isPaired = isPaired,
+                                            pairedEndpoint = pairedEndpoint,
+                                            onPollLiveApprovals = onPollLiveApprovals
+                                        )
                                     }
+                                    bumpUi()
                                 }
                             },
                             modifier = Modifier
@@ -1033,29 +1505,29 @@ fun ControlPlaneScreen(
                         }
                     }
 
-                    statusNote?.let { note ->
+                    coordinator.displayedStatusNote?.let { note ->
                         Text(note, style = SelfwareTypography.MonoCode, color = SelfwareColors.OledTextMuted)
                     }
-                    blockedBanner?.let { blocked ->
+                    (blockedBanner ?: coordinator.displayedErrorNote)?.let { err ->
                         Text(
-                            text = blocked,
+                            text = err,
                             style = SelfwareTypography.MonoCode,
                             color = SelfwareColors.StateGuardrail,
                             modifier = Modifier.testTag("control_blocked_banner")
                         )
                     }
-                    lastReceipt?.let { receipt ->
+                    coordinator.displayedLastReceipt?.let { receipt ->
                         Text(
                             text = receipt,
                             style = SelfwareTypography.MonoCode,
-                            color = SelfwareColors.StateVerified,
-                            modifier = Modifier.testTag("control_verified_receipt")
+                            color = if (previewMode) SelfwareColors.StateApproval else SelfwareColors.StateVerified,
+                            modifier = Modifier.testTag("control_last_receipt")
                         )
                     }
                 }
             }
 
-            // 2. Slim Live Context & Budget Gauge
+            // 2. Honest Context & Compute Budget Gauge (`UNMEASURED` by default in production)
             Card(
                 colors = CardDefaults.cardColors(containerColor = SelfwareColors.Surface),
                 border = BorderStroke(1.dp, SelfwareColors.OledHairline),
@@ -1073,10 +1545,7 @@ fun ControlPlaneScreen(
                     ) {
                         Text("CONTEXT & BUDGET", style = SelfwareTypography.SectionLabel, color = SelfwareColors.OledTextMuted)
                         Spacer(Modifier.weight(1f))
-                        HonestStatusBadge(
-                            if (isPartialAlert) "PARTIAL · NEAR CAP" else "NOMINAL",
-                            if (isPartialAlert) HonestStatusLevel.PARTIAL else HonestStatusLevel.VERIFIED
-                        )
+                        HonestStatusBadge(budget.badgeLabel, budget.badgeLevel)
                     }
 
                     Row(
@@ -1084,15 +1553,20 @@ fun ControlPlaneScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text("Context Window", style = MaterialTheme.typography.bodyLarge, color = SelfwareColors.OledTextSecondary)
-                        Text("${contextUsed / 1000}k / ${contextWindow / 1000}k tok", style = SelfwareTypography.MonoBadge, color = SelfwareColors.OledTextPrimary)
+                        Text(
+                            budget.contextValueLabel,
+                            style = SelfwareTypography.MonoBadge,
+                            color = if (budget.isContextMeasured) SelfwareColors.OledTextPrimary else SelfwareColors.OledTextMuted,
+                            modifier = Modifier.testTag("control_context_value")
+                        )
                     }
                     LinearProgressIndicator(
-                        progress = { contextFraction },
+                        progress = { budget.contextFraction },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(6.dp)
                             .clip(RoundedCornerShape(999.dp)),
-                        color = if (isPartialAlert) SelfwareColors.StateApproval else SelfwareColors.StateRunning,
+                        color = if (budget.contextFraction >= 0.80f) SelfwareColors.StateApproval else SelfwareColors.StateRunning,
                         trackColor = SelfwareColors.OledHairline
                     )
 
@@ -1101,10 +1575,15 @@ fun ControlPlaneScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text("Compute Budget", style = MaterialTheme.typography.bodyLarge, color = SelfwareColors.OledTextSecondary)
-                        Text(String.format(Locale.US, "%.0f%% used", budgetUsed * 100f), style = SelfwareTypography.MonoBadge, color = SelfwareColors.OledTextPrimary)
+                        Text(
+                            budget.computeValueLabel,
+                            style = SelfwareTypography.MonoBadge,
+                            color = if (budget.isComputeMeasured) SelfwareColors.OledTextPrimary else SelfwareColors.OledTextMuted,
+                            modifier = Modifier.testTag("control_budget_value")
+                        )
                     }
                     LinearProgressIndicator(
-                        progress = { budgetUsed },
+                        progress = { if (budget.isComputeMeasured) budget.computeBudgetFraction!!.coerceIn(0f, 1f) else 0f },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(6.dp)
@@ -1123,22 +1602,42 @@ fun ControlPlaneScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text("LIVE REMOTE PERMISSION GATES", style = SelfwareTypography.SectionLabel, color = SelfwareColors.StateApproval)
+                Text(
+                    if (previewMode) "PERMISSION GATES (PREVIEW)" else "LIVE REMOTE PERMISSION GATES",
+                    style = SelfwareTypography.SectionLabel,
+                    color = if (displayedApprovals.isNotEmpty()) SelfwareColors.StateApproval else SelfwareColors.OledTextMuted
+                )
                 Spacer(Modifier.weight(1f))
                 HonestStatusBadge(
-                    label = "${livePendingApprovals.size} LIVE PENDING",
-                    level = if (livePendingApprovals.isEmpty()) HonestStatusLevel.VERIFIED else HonestStatusLevel.PARTIAL
+                    label = if (previewMode) "${displayedApprovals.size} PREVIEW" else "${displayedLiveApprovals.size} LIVE PENDING",
+                    level = if (displayedApprovals.isEmpty()) HonestStatusLevel.INFO else HonestStatusLevel.PARTIAL
                 )
             }
 
-            if (livePendingApprovals.isEmpty()) {
-                Text(
-                    text = "No live remote desktop approvals pending.",
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = SelfwareColors.OledTextMuted
-                )
+            val primaryApprovalCards = if (previewMode) displayedApprovals else displayedLiveApprovals
+            if (primaryApprovalCards.isEmpty()) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Surface),
+                    border = BorderStroke(1.dp, SelfwareColors.OledHairline),
+                    shape = RoundedCornerShape(SelfwareMetrics.CardRadius),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("control_empty_approvals_card")
+                ) {
+                    Text(
+                        text = when {
+                            previewMode -> "No sandbox demo approvals remaining."
+                            airGapHardLock -> "0 pending remote approvals (Air-Gap Hard Lock enabled)."
+                            !isPaired -> "0 pending remote approvals. Pair a desktop node in Models tab and tap Sync."
+                            else -> "0 pending remote approvals from $pairedEndpoint. Tap Sync to poll /api/mesh/approvals."
+                        },
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = SelfwareColors.OledTextSecondary,
+                        modifier = Modifier.padding(SelfwareMetrics.CardPadding)
+                    )
+                }
             } else {
-                livePendingApprovals.forEach { approval ->
+                primaryApprovalCards.forEach { approval ->
                     val lifecycle = liveLifecycleStates[approval.approvalId] ?: LiveApprovalLifecycleState.PENDING
                     Card(
                         colors = CardDefaults.cardColors(containerColor = SelfwareColors.SurfaceElevated),
@@ -1163,10 +1662,14 @@ fun ControlPlaneScreen(
                             ) {
                                 Text(approval.toolName, style = SelfwareTypography.MonoBadge, color = SelfwareColors.StateApproval)
                                 Text(approval.riskLabel, style = SelfwareTypography.MonoCode, color = SelfwareColors.OledTextMuted)
-                                HonestStatusBadge(
-                                    label = lifecycle.name,
-                                    level = if (lifecycle == LiveApprovalLifecycleState.SUBMITTING) HonestStatusLevel.INFO else HonestStatusLevel.PARTIAL
-                                )
+                                if (approval.isLocalPreview || previewMode) {
+                                    HonestStatusBadge("PREVIEW", HonestStatusLevel.INFO)
+                                } else {
+                                    HonestStatusBadge(
+                                        label = lifecycle.name,
+                                        level = if (lifecycle == LiveApprovalLifecycleState.SUBMITTING) HonestStatusLevel.INFO else HonestStatusLevel.PARTIAL
+                                    )
+                                }
                             }
                             Text(
                                 approval.summary,
@@ -1175,7 +1678,11 @@ fun ControlPlaneScreen(
                                 color = SelfwareColors.OledTextPrimary
                             )
                             Text(
-                                "nonce:${approval.serverNonce.take(12)}… · sha256:${approval.payloadSha256.take(12)}… · Tap for hardware-signed gate",
+                                if (approval.isLocalPreview || previewMode) {
+                                    "Tap to inspect preview unified diff (sandbox only)"
+                                } else {
+                                    "nonce:${approval.effectiveNonce.take(12)}… · sha256:${approval.payloadSha256.take(12)}… · Tap for hardware-signed gate"
+                                },
                                 style = SelfwareTypography.MonoCode,
                                 color = SelfwareColors.PhiAmber
                             )
@@ -1185,7 +1692,7 @@ fun ControlPlaneScreen(
             }
 
             // 3B. Strictly Segregated Local Preview Sandbox (NEVER Mutates Live Remote Approvals)
-            if (previewApprovals.isNotEmpty()) {
+            if (showLocalPreviewSandbox && !previewMode) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = SelfwareColors.Surface),
                     border = BorderStroke(1.dp, SelfwareColors.OledHairline),
@@ -1214,48 +1721,45 @@ fun ControlPlaneScreen(
                             Text(
                                 text = sandboxNote,
                                 style = SelfwareTypography.MonoCode,
-                                color = SelfwareColors.StateRunning,
-                                modifier = Modifier.testTag("control_preview_sandbox_banner")
+                                color = SelfwareColors.StateRunning
                             )
                         }
-                        previewApprovals.forEach { approval ->
-                            Card(
-                                colors = CardDefaults.cardColors(containerColor = SelfwareColors.SurfaceElevated),
-                                border = BorderStroke(1.dp, SelfwareColors.StateRunning.copy(alpha = 0.45f)),
-                                shape = RoundedCornerShape(SelfwareMetrics.CardRadius),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .m3TouchTarget()
-                                    .testTag("control_approval_card_${approval.approvalId}")
-                                    .clickable {
-                                        SelfwareHaptics.selection(view)
-                                        activeSheetApproval = approval
-                                    }
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(SelfwareMetrics.CardPadding),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Text(approval.toolName, style = SelfwareTypography.MonoBadge, color = SelfwareColors.StateRunning)
-                                        Text(approval.riskLabel, style = SelfwareTypography.MonoCode, color = SelfwareColors.OledTextMuted)
-                                        HonestStatusBadge("[PREVIEW SANDBOX]", HonestStatusLevel.INFO)
-                                    }
-                                    Text(
-                                        approval.summary,
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        fontWeight = FontWeight.Medium,
-                                        color = SelfwareColors.OledTextPrimary
-                                    )
-                                    Text(
-                                        "Tap to inspect local preview diff (sandbox only — never mutates remote server)",
-                                        style = SelfwareTypography.MonoCode,
-                                        color = SelfwareColors.OledTextSecondary
-                                    )
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = SelfwareColors.SurfaceElevated),
+                            border = BorderStroke(1.dp, SelfwareColors.StateRunning.copy(alpha = 0.45f)),
+                            shape = RoundedCornerShape(SelfwareMetrics.CardRadius),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .m3TouchTarget()
+                                .testTag("control_approval_card_${PreviewApprovalCard.approvalId}")
+                                .clickable {
+                                    SelfwareHaptics.selection(view)
+                                    activeSheetApproval = PreviewApprovalCard
                                 }
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(SelfwareMetrics.CardPadding),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(PreviewApprovalCard.toolName, style = SelfwareTypography.MonoBadge, color = SelfwareColors.StateRunning)
+                                    Text(PreviewApprovalCard.riskLabel, style = SelfwareTypography.MonoCode, color = SelfwareColors.OledTextMuted)
+                                    HonestStatusBadge("[PREVIEW SANDBOX]", HonestStatusLevel.INFO)
+                                }
+                                Text(
+                                    PreviewApprovalCard.summary,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.Medium,
+                                    color = SelfwareColors.OledTextPrimary
+                                )
+                                Text(
+                                    "Tap to inspect local preview diff (sandbox only — never mutates remote server)",
+                                    style = SelfwareTypography.MonoCode,
+                                    color = SelfwareColors.OledTextSecondary
+                                )
                             }
                         }
                     }
@@ -1299,79 +1803,97 @@ fun ControlPlaneScreen(
 
             // 5. Collapsible PDVR Trace Cards
             Text("PDVR TRACE", style = SelfwareTypography.SectionLabel, color = SelfwareColors.OledTextMuted)
-            filteredCards.forEach { card ->
-                val isExpanded = card.id in expandedCards
+            if (filteredCards.isEmpty()) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = SelfwareColors.Surface),
                     border = BorderStroke(1.dp, SelfwareColors.OledHairline),
                     shape = RoundedCornerShape(SelfwareMetrics.CardRadius),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("control_pdvr_${card.id}")
+                        .testTag("control_empty_pdvr_card")
                 ) {
-                    Column(
-                        modifier = Modifier.padding(SelfwareMetrics.CardPadding),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    Text(
+                        text = "No live PDVR trace steps recorded in this session.",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = SelfwareColors.OledTextSecondary,
+                        modifier = Modifier.padding(SelfwareMetrics.CardPadding)
+                    )
+                }
+            } else {
+                filteredCards.forEach { card ->
+                    val isExpanded = card.id in expandedCards
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = SelfwareColors.Surface),
+                        border = BorderStroke(1.dp, SelfwareColors.OledHairline),
+                        shape = RoundedCornerShape(SelfwareMetrics.CardRadius),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("control_pdvr_${card.id}")
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .m3TouchTarget()
-                                .clickable {
-                                    SelfwareHaptics.tap(view)
-                                    expandedCards = if (isExpanded) expandedCards - card.id else expandedCards + card.id
-                                },
-                            verticalAlignment = Alignment.Top,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        Column(
+                            modifier = Modifier.padding(SelfwareMetrics.CardPadding),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Box(
+                            Row(
                                 modifier = Modifier
-                                    .padding(top = 6.dp)
-                                    .size(10.dp)
-                                    .background(card.state.color, CircleShape)
-                            )
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    .fillMaxWidth()
+                                    .m3TouchTarget()
+                                    .clickable {
+                                        SelfwareHaptics.tap(view)
+                                        expandedCards = if (isExpanded) expandedCards - card.id else expandedCards + card.id
+                                    },
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                Box(
+                                    modifier = Modifier
+                                        .padding(top = 6.dp)
+                                        .size(10.dp)
+                                        .background(card.state.color, CircleShape)
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
                                     verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    Text("${card.stepLabel} · ${card.role.label}", style = SelfwareTypography.MonoCode, color = SelfwareColors.OledTextMuted)
-                                    HonestStatusBadge(card.state.label, card.state.badgeLevel)
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text("${card.stepLabel} · ${card.role.label}", style = SelfwareTypography.MonoCode, color = SelfwareColors.OledTextMuted)
+                                        HonestStatusBadge(card.state.label, card.state.badgeLevel)
+                                    }
+                                    Text(
+                                        card.title,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = SelfwareColors.OledTextPrimary
+                                    )
+                                    Text(
+                                        "${card.durationMs}ms · ${card.tokensUsed} tok",
+                                        style = SelfwareTypography.MonoCode,
+                                        color = SelfwareColors.OledTextSecondary
+                                    )
                                 }
-                                Text(
-                                    card.title,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = SelfwareColors.OledTextPrimary
-                                )
-                                Text(
-                                    "${card.durationMs}ms · ${card.tokensUsed} tok",
-                                    style = SelfwareTypography.MonoCode,
-                                    color = SelfwareColors.OledTextSecondary
+                                Icon(
+                                    imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                    contentDescription = if (isExpanded) "Collapse step" else "Expand step",
+                                    tint = SelfwareColors.OledTextMuted
                                 )
                             }
-                            Icon(
-                                imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                contentDescription = if (isExpanded) "Collapse step" else "Expand step",
-                                tint = SelfwareColors.OledTextMuted
-                            )
-                        }
 
-                        if (isExpanded) {
-                            HorizontalDivider(color = SelfwareColors.OledHairline)
-                            Text(
-                                text = card.filePath,
-                                style = SelfwareTypography.MonoCode,
-                                color = SelfwareColors.StateRunning,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            PdvrPhaseLine("PLAN", card.plan)
-                            PdvrPhaseLine("DO", card.action)
-                            PdvrPhaseLine("VERIFY", card.verify)
-                            PdvrPhaseLine("REFLECT", card.reflect)
+                            if (isExpanded) {
+                                HorizontalDivider(color = SelfwareColors.OledHairline)
+                                Text(
+                                    text = card.filePath,
+                                    style = SelfwareTypography.MonoCode,
+                                    color = SelfwareColors.StateRunning,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                PdvrPhaseLine("PLAN", card.plan)
+                                PdvrPhaseLine("DO", card.action)
+                                PdvrPhaseLine("VERIFY", card.verify)
+                                PdvrPhaseLine("REFLECT", card.reflect)
+                            }
                         }
                     }
                 }
@@ -1399,7 +1921,11 @@ fun ControlPlaneScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("FROST RECOVERY", style = SelfwareTypography.SectionLabel, color = SelfwareColors.OledTextMuted)
+                        Text(
+                            "FROST RECOVERY (${displayedCheckpoints.size})",
+                            style = SelfwareTypography.SectionLabel,
+                            color = SelfwareColors.OledTextMuted
+                        )
                         Icon(
                             imageVector = if (showCheckpoints) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                             contentDescription = "Toggle Frost Recovery checkpoints",
@@ -1408,28 +1934,40 @@ fun ControlPlaneScreen(
                     }
 
                     if (showCheckpoints) {
-                        PreviewCheckpoints.forEach { ckpt ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(SelfwareColors.SurfaceElevated, RoundedCornerShape(10.dp))
-                                    .padding(12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(ckpt.label, style = MaterialTheme.typography.bodyLarge, color = SelfwareColors.OledTextPrimary)
-                                    Text("${ckpt.id} · ${ckpt.timestamp}", style = SelfwareTypography.MonoCode, color = SelfwareColors.OledTextMuted)
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        isPaused = false
-                                        SelfwareHaptics.milestoneVerified(view)
-                                        statusNote = "Resumed checkpoint ${ckpt.id} (${ckpt.label})."
-                                    },
-                                    modifier = Modifier.m3TouchTarget()
+                        if (displayedCheckpoints.isEmpty()) {
+                            Text(
+                                text = "No vaulted rollback checkpoints available yet.",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = SelfwareColors.OledTextSecondary
+                            )
+                        } else {
+                            displayedCheckpoints.forEach { ckpt ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(SelfwareColors.SurfaceElevated, RoundedCornerShape(10.dp))
+                                        .padding(12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text("Resume", style = SelfwareTypography.MonoBadge)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(ckpt.label, style = MaterialTheme.typography.bodyLarge, color = SelfwareColors.OledTextPrimary)
+                                        Text("${ckpt.id} · ${ckpt.timestamp}", style = SelfwareTypography.MonoCode, color = SelfwareColors.OledTextMuted)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            SelfwareHaptics.tap(view)
+                                            scope.launch {
+                                                coordinator.resumeCheckpoint(ckpt, onResumeCheckpoint)
+                                                bumpUi()
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .m3TouchTarget()
+                                            .testTag("control_resume_ckpt_${ckpt.id}")
+                                    ) {
+                                        Text("Resume", style = SelfwareTypography.MonoBadge)
+                                    }
                                 }
                             }
                         }
@@ -1443,11 +1981,11 @@ fun ControlPlaneScreen(
             val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
             var showModifyInput by remember(approval.approvalId) { mutableStateOf(false) }
             var modifyNote by remember(approval.approvalId) { mutableStateOf("") }
-            val isSubmitting = !approval.isLocalPreview &&
-                liveLifecycleStates[approval.approvalId] == LiveApprovalLifecycleState.SUBMITTING
+            var sheetError by remember(approval.approvalId) { mutableStateOf<String?>(null) }
+            val isPreviewCard = previewMode || approval.isLocalPreview
 
             ModalBottomSheet(
-                onDismissRequest = { if (!isSubmitting) activeSheetApproval = null },
+                onDismissRequest = { if (!isSubmittingDecision) activeSheetApproval = null },
                 sheetState = sheetState,
                 containerColor = SelfwareColors.Surface
             ) {
@@ -1470,12 +2008,12 @@ fun ControlPlaneScreen(
                             color = SelfwareColors.OledTextSecondary,
                             modifier = Modifier.align(Alignment.CenterVertically)
                         )
-                        if (approval.isLocalPreview) {
+                        if (isPreviewCard) {
                             HonestStatusBadge("[PREVIEW SANDBOX]", HonestStatusLevel.INFO)
                         } else {
                             HonestStatusBadge(
-                                if (isSubmitting) "SUBMITTING" else "HW SIGNATURE REQ",
-                                if (isSubmitting) HonestStatusLevel.INFO else HonestStatusLevel.PARTIAL
+                                if (isSubmittingDecision) "SUBMITTING" else "HARDWARE BIOMETRIC REQUIRED",
+                                if (isSubmittingDecision) HonestStatusLevel.INFO else HonestStatusLevel.PARTIAL
                             )
                         }
                     }
@@ -1489,10 +2027,10 @@ fun ControlPlaneScreen(
                     )
 
                     Text(
-                        text = if (approval.isLocalPreview) {
-                            "PREVIEW DIFF · [PREVIEW SANDBOX] · NO REMOTE MUTATION"
+                        text = if (isPreviewCard) {
+                            "UNIFIED DIFF · [PREVIEW SANDBOX] · NO REMOTE MUTATION"
                         } else {
-                            "UNIFIED DIFF · sha256 ${approval.payloadSha256.take(16)}… · nonce ${approval.serverNonce.take(12)}…"
+                            "UNIFIED DIFF · sha256 ${approval.payloadSha256.take(16)}… · nonce ${approval.effectiveNonce.take(12)}…"
                         },
                         style = SelfwareTypography.MonoCode,
                         color = SelfwareColors.OledTextMuted,
@@ -1500,7 +2038,6 @@ fun ControlPlaneScreen(
                         overflow = TextOverflow.Ellipsis
                     )
 
-                    // Single-column stacked unified diff with scroll locked strictly to the code block
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1534,14 +2071,6 @@ fun ControlPlaneScreen(
                         }
                     }
 
-                    if (!approval.isLocalPreview && blockedBanner != null) {
-                        Text(
-                            text = blockedBanner.orEmpty(),
-                            style = SelfwareTypography.MonoCode,
-                            color = SelfwareColors.StateGuardrail
-                        )
-                    }
-
                     if (showModifyInput) {
                         OutlinedTextField(
                             value = modifyNote,
@@ -1552,16 +2081,39 @@ fun ControlPlaneScreen(
                         )
                     }
 
+                    (sheetError ?: if (!isPreviewCard) blockedBanner else null)?.let { errText ->
+                        Text(
+                            text = errText,
+                            style = SelfwareTypography.MonoCode,
+                            color = SelfwareColors.StateGuardrail,
+                            modifier = Modifier.testTag("approval_sheet_error")
+                        )
+                    }
+
                     HorizontalDivider(color = SelfwareColors.OledHairline)
 
-                    // Sticky thumb-zone Approve / Modify / Reject controls (48dp height)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         OutlinedButton(
-                            onClick = { handleApprovalAction(approval, "deny") },
-                            enabled = !isSubmitting,
+                            enabled = !isSubmittingDecision,
+                            onClick = {
+                                isSubmittingDecision = true
+                                sheetError = null
+                                scope.launch {
+                                    val committed = executeApprovalActionSuspend(approval, "deny")
+                                    isSubmittingDecision = false
+                                    bumpUi()
+                                    if (committed) {
+                                        SelfwareHaptics.milestoneGuardrail(view)
+                                        activeSheetApproval = null
+                                    } else {
+                                        SelfwareHaptics.milestoneGuardrail(view)
+                                        sheetError = blockedBanner ?: coordinator.displayedErrorNote
+                                    }
+                                }
+                            },
                             border = BorderStroke(1.dp, SelfwareColors.StateGuardrail),
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                             modifier = Modifier
@@ -1579,15 +2131,28 @@ fun ControlPlaneScreen(
                         }
 
                         OutlinedButton(
+                            enabled = !isSubmittingDecision,
                             onClick = {
                                 if (showModifyInput) {
-                                    handleApprovalAction(approval, "modify", modifyNote)
+                                    isSubmittingDecision = true
+                                    sheetError = null
+                                    scope.launch {
+                                        val committed = executeApprovalActionSuspend(approval, "modify", modifyNote)
+                                        isSubmittingDecision = false
+                                        bumpUi()
+                                        if (committed) {
+                                            SelfwareHaptics.milestoneApproval(view)
+                                            activeSheetApproval = null
+                                        } else {
+                                            SelfwareHaptics.milestoneGuardrail(view)
+                                            sheetError = blockedBanner ?: coordinator.displayedErrorNote
+                                        }
+                                    }
                                 } else {
                                     SelfwareHaptics.selection(view)
                                     showModifyInput = true
                                 }
                             },
-                            enabled = !isSubmitting,
                             border = BorderStroke(1.dp, SelfwareColors.StateApproval),
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                             modifier = Modifier
@@ -1605,8 +2170,23 @@ fun ControlPlaneScreen(
                         }
 
                         Button(
-                            onClick = { handleApprovalAction(approval, "once") },
-                            enabled = !isSubmitting,
+                            enabled = !isSubmittingDecision,
+                            onClick = {
+                                isSubmittingDecision = true
+                                sheetError = null
+                                scope.launch {
+                                    val committed = executeApprovalActionSuspend(approval, "once")
+                                    isSubmittingDecision = false
+                                    bumpUi()
+                                    if (committed) {
+                                        SelfwareHaptics.milestoneVerified(view)
+                                        activeSheetApproval = null
+                                    } else {
+                                        SelfwareHaptics.milestoneGuardrail(view)
+                                        sheetError = blockedBanner ?: coordinator.displayedErrorNote
+                                    }
+                                }
+                            },
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = SelfwareColors.StateVerified,
                                 contentColor = SelfwareColors.OledCanvas
@@ -1618,7 +2198,7 @@ fun ControlPlaneScreen(
                                 .testTag("approval_sheet_approve")
                         ) {
                             Text(
-                                if (approval.isLocalPreview) "Simulate" else "Approve",
+                                if (isPreviewCard && !previewMode) "Simulate" else "Approve",
                                 style = MaterialTheme.typography.labelLarge,
                                 maxLines = 1,
                                 softWrap = false

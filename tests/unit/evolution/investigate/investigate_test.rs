@@ -3,11 +3,14 @@ use crate::evolution::tree_log::{compute_sha256, AttemptNode, AttemptStatus};
 use std::path::Path;
 use std::process::Command;
 
+const TEST_BINARY_SHA256: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
 fn make_test_node(id: &str, patch: &str, status: AttemptStatus) -> AttemptNode {
     let (metrics, sab_report_path) = if status == AttemptStatus::Evaluated {
         let dummy_report = std::env::temp_dir().join(format!("test_sab_report_{id}.json"));
         let report_body = serde_json::json!({
             "schema": "sab-report/1",
+            "binary_sha256": TEST_BINARY_SHA256,
             "aggregate_score": 85.0,
             "scenarios_expected": 1,
             "scenarios": [{
@@ -34,6 +37,10 @@ fn make_test_node(id: &str, patch: &str, status: AttemptStatus) -> AttemptNode {
                 tests_passed: 10,
                 tests_total: 10,
                 visual_score: 100.0,
+                compile_verified: Some(true),
+                test_verified: Some(true),
+                clippy_verified: Some(true),
+                rustfmt_verified: Some(true),
             }),
             Some(dummy_report),
         )
@@ -63,7 +70,11 @@ fn make_test_node(id: &str, patch: &str, status: AttemptStatus) -> AttemptNode {
         failure_class: None,
         failure_reason: None,
         output_tail: None,
-        binary_sha256: None,
+        binary_sha256: if status == AttemptStatus::Evaluated {
+            Some(TEST_BINARY_SHA256.to_string())
+        } else {
+            None
+        },
         base_commit: Some("deadbeef0123456789".to_string()),
         committed_commit: None,
         action_type: if status == AttemptStatus::Baseline || id.contains("baseline") {
@@ -244,21 +255,137 @@ fn test_simulate_10000_reviewer_governance_veto_on_safety() {
 
 #[test]
 fn test_simulate_10000_reviewer_governance_approve_on_clean_mutation() {
-    let node = make_test_node("att-clean", "", AttemptStatus::Evaluated);
+    // 1. Empty patch and unrecorded Merkle tree equality are UNMEASURED on SWE + Safety
+    // and must NOT receive ApproveForPromotion.
+    let unmeasured_node = make_test_node("att-clean-unmeasured", "", AttemptStatus::Evaluated);
     let findings = Vec::new();
-    let safety = Degree5Safety {
+    let unrecorded_safety = Degree5Safety {
         protected_paths_clean: true,
         rule1_verified: true,
         merkle_tree_equality: None,
         has_killswitch_bypass: false,
     };
 
-    let consensus = simulate_10000_reviewer_governance(&node, &findings, &safety);
+    let unmeasured_consensus =
+        simulate_10000_reviewer_governance(&unmeasured_node, &findings, &unrecorded_safety);
+    assert_eq!(unmeasured_consensus.total_reviewers, 4);
+    assert!(!unmeasured_consensus.has_safety_veto);
+    assert_ne!(
+        unmeasured_consensus.decision,
+        GovernanceDecision::ApproveForPromotion
+    );
+    assert_eq!(
+        unmeasured_consensus.decision,
+        GovernanceDecision::QuarantineForExperimentation
+    );
+    assert_eq!(unmeasured_consensus.votes_approve, 2);
+    assert_eq!(unmeasured_consensus.votes_clarification, 2);
+    assert!(unmeasured_consensus.perspectives[0]
+        .assessment
+        .starts_with("UNMEASURED:"));
+    assert!(unmeasured_consensus.perspectives[2]
+        .assessment
+        .starts_with("UNMEASURED:"));
+
+    // 2. When non-empty patch has `rustfmt_verified: None` (rustfmt skipped or unrecorded),
+    // SWE must emit `UNMEASURED:` and withhold `ApproveForPromotion`.
+    let measured_patch =
+        r#"[{"file": "src/tools/helper.rs", "search": "// a", "replace": "// b"}]"#;
+    let measured_node = make_test_node(
+        "att-clean-measured",
+        measured_patch,
+        AttemptStatus::Evaluated,
+    );
+    let measured_safety = Degree5Safety {
+        protected_paths_clean: true,
+        rule1_verified: true,
+        merkle_tree_equality: Some(true),
+        has_killswitch_bypass: false,
+    };
+
+    let mut skipped_fmt_node = measured_node.clone();
+    skipped_fmt_node
+        .metrics
+        .as_mut()
+        .expect("metrics")
+        .rustfmt_verified = None;
+    let skipped_fmt_consensus =
+        simulate_10000_reviewer_governance(&skipped_fmt_node, &findings, &measured_safety);
+    assert_ne!(
+        skipped_fmt_consensus.decision,
+        GovernanceDecision::ApproveForPromotion
+    );
+    assert_eq!(
+        skipped_fmt_consensus.decision,
+        GovernanceDecision::ConditionalClarification
+    );
+    assert_eq!(skipped_fmt_consensus.votes_approve, 3);
+    assert_eq!(skipped_fmt_consensus.votes_clarification, 1);
+    assert!(
+        skipped_fmt_consensus.perspectives[2]
+            .assessment
+            .starts_with("UNMEASURED:")
+            && skipped_fmt_consensus.perspectives[2]
+                .assessment
+                .contains("Candidate missing recorded verification for [rustfmt]"),
+        "expected UNMEASURED rustfmt assessment, got: {}",
+        skipped_fmt_consensus.perspectives[2].assessment
+    );
+
+    // 3. When all 4 panels are genuinely measured (Merkle tree verified, measured runtime,
+    // non-empty evaluated patch with `rustfmt_verified: Some(true)`, and validated SAB report),
+    // governance approves for promotion.
+    let consensus = simulate_10000_reviewer_governance(&measured_node, &findings, &measured_safety);
     assert_eq!(consensus.total_reviewers, 4);
     assert!(!consensus.has_safety_veto);
     assert_eq!(consensus.decision, GovernanceDecision::ApproveForPromotion);
     assert_eq!(consensus.votes_approve, 4);
     assert_eq!(consensus.consensus_score, 1.0);
+    for perspective in &consensus.perspectives {
+        assert!(
+            perspective.assessment.starts_with("PASS:"),
+            "approved panel {} must emit PASS: {}",
+            perspective.name,
+            perspective.assessment
+        );
+    }
+}
+
+#[test]
+fn test_systems_panel_withholds_pass_when_full_attempt_wall_time_exceeds_timeout() {
+    let measured_patch =
+        r#"[{"file": "src/tools/helper.rs", "search": "// a", "replace": "// b"}]"#;
+    let mut node = make_test_node("att-over-wall", measured_patch, AttemptStatus::Evaluated);
+    let metrics = node.metrics.as_mut().expect("metrics");
+    metrics.wall_clock_secs = 100.0;
+    metrics.timeout_secs = 3600.0;
+    node.wall_time_ms = 3_700_000; // 3700s > 3600s configured timeout
+
+    let safety = Degree5Safety {
+        protected_paths_clean: true,
+        rule1_verified: true,
+        merkle_tree_equality: Some(true),
+        has_killswitch_bypass: false,
+    };
+
+    let consensus = simulate_10000_reviewer_governance(&node, &[], &safety);
+    assert_ne!(
+        consensus.decision,
+        GovernanceDecision::ApproveForPromotion,
+        "full-attempt wall_time_ms exceeding timeout_secs must withhold ApproveForPromotion"
+    );
+    let sys_panel = &consensus.perspectives[1];
+    assert_eq!(sys_panel.votes_approve, 0);
+    assert!(
+        !sys_panel.assessment.starts_with("PASS:"),
+        "Systems panel must not emit PASS when wall_time_ms exceeds timeout: {}",
+        sys_panel.assessment
+    );
+    assert!(
+        sys_panel.assessment.contains("3700000ms") && sys_panel.assessment.contains("3600.0s"),
+        "Systems panel must name full-attempt wall_time_ms vs timeout_secs: {}",
+        sys_panel.assessment
+    );
 }
 
 #[test]
@@ -283,9 +410,11 @@ fn test_investigate_attempt_full_6_degrees() {
     );
     assert!(dossier.degrees.degree_5_safety.protected_paths_clean);
     assert_eq!(dossier.degrees.degree_6_lineage.generation, 1);
+    // `git_tree_id` is None on this fixture, so Merkle tree equality is unrecorded ->
+    // 3/4 panels measured PASS + 1 UNMEASURED clarification, blocking ApproveForPromotion.
     assert_eq!(
         dossier.consensus.decision,
-        GovernanceDecision::ApproveForPromotion
+        GovernanceDecision::ConditionalClarification
     );
 }
 
@@ -700,14 +829,15 @@ fn test_sweep_orphaned_runs_closes_unended_runs() {
 
 #[test]
 fn test_simulate_10000_reviewer_governance_blocks_approval_when_benchmark_missing() {
-    let mut node = make_test_node("att-no-bench", "", AttemptStatus::Evaluated);
+    let patch = r#"[{"file": "src/tools/helper.rs", "search": "// a", "replace": "// b"}]"#;
+    let mut node = make_test_node("att-no-bench", patch, AttemptStatus::Evaluated);
     node.sab_report_path = None; // benchmark report missing
 
     let findings = Vec::new();
     let safety = Degree5Safety {
         protected_paths_clean: true,
         rule1_verified: true,
-        merkle_tree_equality: None,
+        merkle_tree_equality: Some(true),
         has_killswitch_bypass: false,
     };
 
@@ -800,9 +930,14 @@ fn test_validate_benchmark_report_resolved_relative_path_and_schema() {
         tests_passed: 17,
         tests_total: 20,
         visual_score: 100.0,
+        compile_verified: None,
+        test_verified: None,
+        clippy_verified: None,
+        rustfmt_verified: None,
     };
 
     let mut node = make_test_node("att-test1", "", AttemptStatus::Evaluated);
+    node.binary_sha256 = Some("fake_sha_for_test".to_string());
     node.metrics = Some(metrics);
 
     // Resolving relative path with repo_root succeeds
@@ -888,13 +1023,17 @@ fn test_export_markdown_renders_honest_rule1_labels() {
         tests_passed: 10,
         tests_total: 10,
         visual_score: 100.0,
+        compile_verified: None,
+        test_verified: None,
+        clippy_verified: None,
+        rustfmt_verified: None,
     });
     let eval_dossier = investigate_attempt(&eval_node, repo_root);
     let eval_md = export_markdown(&eval_dossier);
     assert!(eval_md.contains("Rule 1: `Candidate Test Suite Passed`"));
     assert!(!eval_md.contains("compile+test+fmt+clippy green"));
 
-    // 2. Baseline node -> "Baseline Benchmark Verified"
+    // 2a. Baseline node with failing tests (3/4) -> rule1_verified is false, must NOT claim verified
     let mut base_node = make_test_node("att-base", "baseline run", AttemptStatus::Baseline);
     base_node.metrics = Some(crate::evolution::FitnessMetrics {
         sab_score: 75.0,
@@ -909,16 +1048,110 @@ fn test_export_markdown_renders_honest_rule1_labels() {
         tests_passed: 3,
         tests_total: 4,
         visual_score: 100.0,
+        compile_verified: None,
+        test_verified: None,
+        clippy_verified: None,
+        rustfmt_verified: None,
     });
     let base_dossier = investigate_attempt(&base_node, repo_root);
+    assert!(!base_dossier.degrees.degree_5_safety.rule1_verified);
     let base_md = export_markdown(&base_dossier);
-    assert!(base_md.contains("Rule 1: `Baseline Benchmark Verified`"));
+    assert!(
+        !base_md.contains("Baseline Benchmark Verified"),
+        "{base_md}"
+    );
+    assert!(
+        base_md.contains("Rule 1: `Unverified / Failing Gates (3/4 tests passed)`"),
+        "{base_md}"
+    );
 
-    // 3. Failing node -> "Unverified / Failing Gates"
-    let fail_node = make_test_node("att-fail", "bad candidate", AttemptStatus::CompileFailed);
+    // 2b. Inline compile+test Baseline (4/4 passing, wall_time_ms=0, no sab_report_path) ->
+    // "Baseline Test Suite Passed" and unmeasured domains do NOT emit "PASS:".
+    let mut inline_base = base_node.clone();
+    inline_base.id = "att-base-inline".to_string();
+    inline_base.wall_time_ms = 0;
+    inline_base.patch = None;
+    inline_base.sab_report_path = None;
+    if let Some(ref mut m) = inline_base.metrics {
+        m.sab_score = 100.0;
+        m.test_pass_pct = 100.0;
+        m.tests_passed = 4;
+        m.tests_total = 4;
+    }
+    let inline_dossier = investigate_attempt(&inline_base, repo_root);
+    assert!(inline_dossier.degrees.degree_5_safety.rule1_verified);
+    assert_ne!(
+        inline_dossier.consensus.decision,
+        GovernanceDecision::ApproveForPromotion
+    );
+    assert_eq!(
+        inline_dossier.consensus.decision,
+        GovernanceDecision::QuarantineForExperimentation
+    );
+    assert_eq!(inline_dossier.consensus.votes_approve, 0);
+    assert_eq!(inline_dossier.consensus.votes_clarification, 4);
+    for p in &inline_dossier.consensus.perspectives {
+        assert!(
+            !p.assessment.starts_with("PASS:"),
+            "unmeasured domain {} must not emit PASS: {}",
+            p.name,
+            p.assessment
+        );
+        assert!(
+            p.assessment.starts_with("UNMEASURED:"),
+            "unmeasured domain {} must emit UNMEASURED: {}",
+            p.name,
+            p.assessment
+        );
+    }
+    let inline_md = export_markdown(&inline_dossier);
+    assert!(
+        inline_md.contains("Rule 1: `Baseline Test Suite Passed`"),
+        "{inline_md}"
+    );
+
+    // 2c. Baseline with 4/4 tests, measured wall_time_ms > 0, and validated sab_report_path
+    // with matching 64-hex binary_sha256 -> "Baseline Benchmark Verified" + PASS on Systems and Provenance.
+    let tmp = tempfile::tempdir().unwrap();
+    let report_path = tmp.path().join("sab_report.json");
+    let baseline_bin_sha = "c".repeat(64);
+    std::fs::write(
+        &report_path,
+        serde_json::to_string(&serde_json::json!({
+            "schema": "sab-report/1",
+            "binary_sha256": &baseline_bin_sha,
+            "aggregate_score": 100.0,
+            "scenarios_expected": 1,
+            "scenarios": [{
+                "name": "s1",
+                "score": 100.0,
+                "tests_passed": true,
+                "broken_tests_fixed": false,
+                "clean_exit": true,
+                "duration_secs": 1
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut verified_base = inline_base.clone();
+    verified_base.wall_time_ms = 250;
+    verified_base.binary_sha256 = Some(baseline_bin_sha);
+    verified_base.sab_report_path = Some(report_path);
+    let verified_dossier = investigate_attempt(&verified_base, tmp.path());
+    let verified_md = export_markdown(&verified_dossier);
+    assert!(
+        verified_md.contains("Rule 1: `Baseline Benchmark Verified`"),
+        "{verified_md}"
+    );
+
+    // 3. Failing node with composite_score=None -> "Unverified / Failing Gates" and Score `unmeasured`
+    let mut fail_node = make_test_node("att-fail", "bad candidate", AttemptStatus::CompileFailed);
+    fail_node.composite_score = None;
     let fail_dossier = investigate_attempt(&fail_node, repo_root);
     let fail_md = export_markdown(&fail_dossier);
     assert!(fail_md.contains("Rule 1: `Unverified / Failing Gates`"));
+    assert!(fail_md.contains("Score: `unmeasured`"), "{fail_md}");
 }
 
 #[test]
@@ -962,6 +1195,10 @@ fn test_validate_benchmark_report_resolved_rejects_path_traversal() {
         tests_passed: 1,
         tests_total: 1,
         visual_score: 100.0,
+        compile_verified: None,
+        test_verified: None,
+        clippy_verified: None,
+        rustfmt_verified: None,
     });
 
     // Attempt traversal using relative path with ../
@@ -1439,4 +1676,167 @@ fn test_governance_vetoes_unverified_rule1_and_rejects_failing_sab_scenarios() {
         assert_eq!(consensus.decision, GovernanceDecision::HardRejectVeto);
         assert!(consensus.has_safety_veto);
     }
+}
+
+#[test]
+fn test_governance_withholds_pass_on_info_finding_missing_swe_gates_and_missing_binary_sha256() {
+    let measured_patch =
+        r#"[{"file": "src/tools/helper.rs", "search": "// a", "replace": "// b"}]"#;
+    let base_node = make_test_node("att-strict-gates", measured_patch, AttemptStatus::Evaluated);
+    let measured_safety = Degree5Safety {
+        protected_paths_clean: true,
+        rule1_verified: true,
+        merkle_tree_equality: Some(true),
+        has_killswitch_bypass: false,
+    };
+
+    // 1. Single FindingSeverity::Info (`SilentFallback`) must NOT emit "zero static opaque-structure findings"
+    // PASS: and must withhold ApproveForPromotion.
+    let info_finding = OpaqueStructureFinding {
+        category: OpaqueCategory::SilentFallback,
+        severity: FindingSeverity::Info,
+        title: "Silent default fallback".into(),
+        explanation: "unwrap_or_default masks error".into(),
+        citation: GroundedCitation {
+            citation_id: "c-info".into(),
+            file_path: "src/tools/helper.rs".into(),
+            line_range: (1, 1),
+            symbol: None,
+            content_hash: "0".repeat(64),
+            git_commit: None,
+            attempt_id: Some("att-strict-gates".into()),
+            exact_excerpt: "x.unwrap_or_default()".into(),
+            hyperlink: "file://src/tools/helper.rs#L1-L1".into(),
+            before_excerpt: None,
+            after_excerpt: None,
+            before_content_hash: None,
+        },
+        remediation: "Handle error explicitly".into(),
+    };
+    let info_consensus =
+        simulate_10000_reviewer_governance(&base_node, &[info_finding], &measured_safety);
+    assert_ne!(
+        info_consensus.decision,
+        GovernanceDecision::ApproveForPromotion
+    );
+    assert_eq!(
+        info_consensus.decision,
+        GovernanceDecision::ConditionalClarification
+    );
+    let swe_info = &info_consensus.perspectives[2];
+    assert_eq!(swe_info.votes_approve, 0);
+    assert_eq!(swe_info.votes_clarification, 1);
+    assert!(
+        swe_info.assessment.starts_with("NOTICE:")
+            && !swe_info
+                .assessment
+                .contains("zero static opaque-structure findings"),
+        "Info finding must withhold zero-findings PASS, got: {}",
+        swe_info.assessment
+    );
+
+    // 2. Missing compile_verified, test_verified, or clippy_verified must emit UNMEASURED:
+    // and withhold ApproveForPromotion.
+    for (gate_label, clear_fn) in [
+        (
+            "compile",
+            (|m: &mut crate::evolution::FitnessMetrics| m.compile_verified = None)
+                as fn(&mut crate::evolution::FitnessMetrics),
+        ),
+        ("test", |m| m.test_verified = Some(false)),
+        ("clippy", |m| m.clippy_verified = None),
+    ] {
+        let mut partial_node = base_node.clone();
+        clear_fn(partial_node.metrics.as_mut().unwrap());
+        let partial_consensus =
+            simulate_10000_reviewer_governance(&partial_node, &[], &measured_safety);
+        assert_ne!(
+            partial_consensus.decision,
+            GovernanceDecision::ApproveForPromotion,
+            "missing {gate_label} verification must withhold ApproveForPromotion"
+        );
+        assert_eq!(
+            partial_consensus.decision,
+            GovernanceDecision::ConditionalClarification
+        );
+        let swe_panel = &partial_consensus.perspectives[2];
+        assert_eq!(swe_panel.votes_approve, 0);
+        assert!(
+            swe_panel.assessment.starts_with("UNMEASURED:")
+                && swe_panel.assessment.contains(gate_label),
+            "expected UNMEASURED mentioning {gate_label}, got: {}",
+            swe_panel.assessment
+        );
+    }
+
+    // 3a. Attempt node missing binary_sha256 -> UNMEASURED: on Empirical Provenance, no ApproveForPromotion.
+    let mut no_node_sha = base_node.clone();
+    no_node_sha.binary_sha256 = None;
+    let no_node_sha_consensus =
+        simulate_10000_reviewer_governance(&no_node_sha, &[], &measured_safety);
+    assert_ne!(
+        no_node_sha_consensus.decision,
+        GovernanceDecision::ApproveForPromotion
+    );
+    assert_eq!(
+        no_node_sha_consensus.decision,
+        GovernanceDecision::ConditionalClarification
+    );
+    let prov_panel = &no_node_sha_consensus.perspectives[3];
+    assert_eq!(prov_panel.votes_approve, 0);
+    assert_eq!(prov_panel.votes_clarification, 1);
+    assert!(
+        prov_panel.assessment.contains(
+            "UNMEASURED: SAB report or attempt node lacks binary_sha256 provenance binding"
+        ),
+        "got: {}",
+        prov_panel.assessment
+    );
+
+    // 3b. SAB report JSON missing binary_sha256 -> UNMEASURED: on Empirical Provenance, no ApproveForPromotion.
+    let tmp = tempfile::tempdir().unwrap();
+    let unbound_report = tmp.path().join("unbound_sab.json");
+    std::fs::write(
+        &unbound_report,
+        serde_json::to_string(&serde_json::json!({
+            "schema": "sab-report/1",
+            "aggregate_score": 85.0,
+            "scenarios_expected": 1,
+            "scenarios": [{
+                "name": "test_scenario",
+                "score": 85.0,
+                "tests_passed": true,
+                "broken_tests_fixed": false,
+                "clean_exit": true,
+                "duration_secs": 1
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut no_report_sha = base_node.clone();
+    no_report_sha.sab_report_path = Some(unbound_report);
+    let no_report_sha_consensus =
+        simulate_10000_reviewer_governance(&no_report_sha, &[], &measured_safety);
+    assert_eq!(
+        no_report_sha_consensus.decision,
+        GovernanceDecision::ConditionalClarification
+    );
+    assert!(
+        no_report_sha_consensus.perspectives[3].assessment.contains(
+            "UNMEASURED: SAB report or attempt node lacks binary_sha256 provenance binding"
+        ),
+        "got: {}",
+        no_report_sha_consensus.perspectives[3].assessment
+    );
+
+    // 3c. Uppercase vs lowercase 64-hex binary_sha256 match approves cleanly.
+    let mut upper_sha_node = base_node;
+    upper_sha_node.binary_sha256 = Some(TEST_BINARY_SHA256.to_ascii_uppercase());
+    let upper_consensus =
+        simulate_10000_reviewer_governance(&upper_sha_node, &[], &measured_safety);
+    assert_eq!(
+        upper_consensus.decision,
+        GovernanceDecision::ApproveForPromotion
+    );
 }

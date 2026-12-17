@@ -811,3 +811,132 @@ fn sandbox_mount_validation_enforces_workspace_containment_and_blocks_escapes() 
         }
     }
 }
+
+#[test]
+fn resolve_container_runtime_probes_liveness_and_fails_closed_on_unknown() {
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("SELFWARE_CONTAINER_RUNTIME".to_string(), "auto".to_string());
+    let resolved = resolve_container_runtime_with_probe(Some(&env), |cand, _, _| cand == "podman")
+        .expect("valid auto preference")
+        .expect("should fall back to podman");
+    assert_eq!(resolved.0, "podman");
+
+    env.insert(
+        "SELFWARE_CONTAINER_RUNTIME".to_string(),
+        "docker".to_string(),
+    );
+    let pinned_dead =
+        resolve_container_runtime_with_probe(Some(&env), |cand, _, _| cand == "podman")
+            .expect("valid docker preference");
+    assert!(
+        pinned_dead.is_none(),
+        "pinned dead docker must not fall back to podman"
+    );
+
+    env.insert(
+        "SELFWARE_CONTAINER_RUNTIME".to_string(),
+        "nerdctl".to_string(),
+    );
+    assert!(
+        resolve_container_runtime_with_probe(Some(&env), |_, _, _| true).is_err(),
+        "unknown SELFWARE_CONTAINER_RUNTIME must fail closed"
+    );
+}
+
+#[tokio::test]
+async fn build_sandbox_container_command_masks_private_dirs_and_applies_podman_selinux() {
+    let ws_tmp = tempfile::tempdir().unwrap();
+    let ws = ws_tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    std::fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+
+    let (cmd, _guard) = crate::tools::container::TEST_SELINUX_ENFORCING_OVERRIDE
+        .scope(true, async {
+            build_sandbox_container_command(
+                "/usr/bin/podman",
+                "alpine:latest",
+                &ws,
+                "echo ok",
+                &HashMap::new(),
+            )
+        })
+        .await
+        .expect("build sandbox command");
+    let args: Vec<String> = cmd
+        .as_std()
+        .get_args()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert!(args.iter().any(|a| a == "--userns=keep-id"), "{args:?}");
+    assert!(
+        args.iter()
+            .any(|a| a.contains("destination=/workspace,relabel=private")),
+        "{args:?}"
+    );
+    assert!(
+        args.iter().any(|a| a.ends_with(":/workspace/.git:ro,z")),
+        "{args:?}"
+    );
+    assert!(
+        args.iter().any(|a| a.ends_with(":/workspace/.env:ro,z")),
+        "{args:?}"
+    );
+    // Verify `--network none` appears after mounts/env right before the image operand.
+    let net_idx = args
+        .windows(2)
+        .position(|w| w == ["--network", "none"])
+        .expect("--network none present");
+    let img_idx = args
+        .iter()
+        .position(|a| a == "alpine:latest")
+        .expect("image operand present");
+    assert!(net_idx < img_idx, "{args:?}");
+}
+
+#[tokio::test]
+async fn sandbox_rejects_flag_like_and_empty_sandbox_image() {
+    let ws_tmp = tempfile::tempdir().unwrap();
+    let ws = ws_tmp.path().canonicalize().unwrap();
+    let cwd = ws.to_string_lossy().into_owned();
+
+    for bad_image in [
+        "--network=host",
+        "--privileged",
+        " --privileged",
+        "-v=/:/host",
+        "",
+        "   ",
+        "alpine:latest --privileged",
+    ] {
+        assert!(
+            validate_sandbox_image(bad_image).is_err(),
+            "validate_sandbox_image must reject `{bad_image}`"
+        );
+        assert!(
+            build_sandbox_container_command("docker", bad_image, &ws, "echo hi", &HashMap::new())
+                .is_err(),
+            "build_sandbox_container_command must reject `{bad_image}`"
+        );
+        let exec_res = scope_test_container_sandbox_enabled(
+            true,
+            scope_test_sandbox_image_env(Some(bad_image), async {
+                ShellExec
+                    .execute(serde_json::json!({
+                        "command": "echo hi",
+                        "cwd": &cwd,
+                    }))
+                    .await
+            }),
+        )
+        .await;
+        assert!(
+            exec_res.is_err(),
+            "ShellExec sandbox mode must reject SELFWARE_SANDBOX_IMAGE=`{bad_image}`"
+        );
+    }
+
+    assert_eq!(
+        validate_sandbox_image("ghcr.io/org/sandbox:1.2.3").unwrap(),
+        "ghcr.io/org/sandbox:1.2.3"
+    );
+}

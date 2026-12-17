@@ -95,6 +95,29 @@ pub(crate) struct InputCensus {
     pub truncated: bool,
     /// True when `SUSPICIOUS_MAX_IDENTIFIERS` dropped one or more candidate identifiers.
     pub suspicious_truncated: bool,
+    /// Human-readable reason(s) why the census was truncated or omitted inputs.
+    pub truncation_reasons: Vec<String>,
+}
+
+impl InputCensus {
+    fn note_truncation(&mut self, reason: &str) {
+        self.truncated = true;
+        if !self.truncation_reasons.iter().any(|r| r == reason) {
+            self.truncation_reasons.push(reason.to_string());
+        }
+    }
+
+    fn formatted_truncation_reasons(&self) -> String {
+        if self.truncation_reasons.is_empty() {
+            if self.suspicious_truncated {
+                "suspicious-identifier cap reached".to_string()
+            } else {
+                "entry or discovery cap reached".to_string()
+            }
+        } else {
+            self.truncation_reasons.join(", ")
+        }
+    }
 }
 
 pub(crate) fn census_task_inputs(root: &Path) -> InputCensus {
@@ -103,28 +126,41 @@ pub(crate) fn census_task_inputs(root: &Path) -> InputCensus {
         suspicious_identifiers: Vec::new(),
         truncated: false,
         suspicious_truncated: false,
+        truncation_reasons: Vec::new(),
     };
     if crate::safety::source_context::discovery_root_is_private(root) {
-        census.truncated = true;
+        census.note_truncation("private discovery root refused");
         return census;
     }
 
+    let skipped_dir = std::cell::Cell::new(false);
+    let skipped_dir_ref = &skipped_dir;
     let walker = walkdir::WalkDir::new(root)
         .max_depth(CENSUS_MAX_DEPTH)
         .into_iter()
         .filter_entry(|e| {
-            !(e.file_type().is_dir()
-                && e.depth() > 0
-                && (SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref())
-                    || e.file_name().to_string_lossy().starts_with('.')))
+            let name = e.file_name();
+            let name_lossy = name.to_string_lossy();
+            let skip = e.depth() > 0
+                && (e.file_type().is_dir() || e.file_type().is_symlink())
+                && (SKIP_DIRS.contains(&name_lossy.as_ref())
+                    || name_lossy.starts_with('.')
+                    || crate::safety::source_context::is_private_discovery_dir_name(name));
+            if skip {
+                skipped_dir_ref.set(true);
+            }
+            !skip
         });
 
     let mut files_seen = 0usize;
     'files: for entry in walker {
+        if skipped_dir.get() {
+            census.note_truncation("skipped private, hidden, or excluded directory");
+        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(_) => {
-                census.truncated = true;
+                census.note_truncation("directory walk error");
                 continue;
             }
         };
@@ -135,24 +171,26 @@ pub(crate) fn census_task_inputs(root: &Path) -> InputCensus {
                     Err(_) => true,
                 };
                 if has_skipped_children {
-                    census.truncated = true;
+                    census.note_truncation("max directory depth cap reached");
                 }
             }
             continue;
         }
         if !entry.file_type().is_file() {
+            census.note_truncation("symlink, gitlink, or non-regular entry skipped");
             continue;
         }
         let path = entry.path();
-        let mut file = match crate::safety::source_context::open_broad_discovery_regular(path) {
-            Ok(file) => file,
-            Err(_) => {
-                census.truncated = true;
-                continue;
-            }
-        };
+        let mut file =
+            match crate::safety::source_context::open_broad_discovery_regular_in_root(root, path) {
+                Ok(file) => file,
+                Err(_) => {
+                    census.note_truncation("unreadable or refused file");
+                    continue;
+                }
+            };
         if files_seen >= CENSUS_MAX_FILES || census.key_paths.len() >= CENSUS_MAX_ENTRIES {
-            census.truncated = true;
+            census.note_truncation("file or entry cap reached");
             break 'files;
         }
         files_seen += 1;
@@ -187,19 +225,20 @@ pub(crate) fn census_task_inputs(root: &Path) -> InputCensus {
             continue;
         }
         let Ok(meta) = file.metadata() else {
-            census.truncated = true;
+            census.note_truncation("unreadable file metadata");
             continue;
         };
         if meta.len() > CENSUS_MAX_FILE_BYTES {
-            census.truncated = true;
+            census.note_truncation("file exceeded size cap");
             continue;
         }
         let mut text = String::new();
         if file.read_to_string(&mut text).is_err() {
-            census.truncated = true;
+            census.note_truncation("unreadable or non-UTF-8 file");
             continue;
         }
 
+        let truncated_before_extract = census.truncated;
         match ext.as_str() {
             "json" => match serde_json::from_str::<serde_json::Value>(&text) {
                 Ok(mut value) => {
@@ -217,7 +256,7 @@ pub(crate) fn census_task_inputs(root: &Path) -> InputCensus {
                     );
                 }
                 Err(_) => {
-                    census.truncated = true;
+                    census.note_truncation("unparseable data file");
                 }
             },
             "yaml" | "yml" => match serde_yaml::from_str::<serde_yaml::Value>(&text) {
@@ -234,11 +273,11 @@ pub(crate) fn census_task_inputs(root: &Path) -> InputCensus {
                         );
                     }
                     Err(_) => {
-                        census.truncated = true;
+                        census.note_truncation("unparseable data file");
                     }
                 },
                 Err(_) => {
-                    census.truncated = true;
+                    census.note_truncation("unparseable data file");
                 }
             },
             "toml" => match toml::from_str::<toml::Value>(&text) {
@@ -258,11 +297,11 @@ pub(crate) fn census_task_inputs(root: &Path) -> InputCensus {
                         );
                     }
                     Err(_) => {
-                        census.truncated = true;
+                        census.note_truncation("unparseable data file");
                     }
                 },
                 Err(_) => {
-                    census.truncated = true;
+                    census.note_truncation("unparseable data file");
                 }
             },
             "csv" => {
@@ -277,6 +316,24 @@ pub(crate) fn census_task_inputs(root: &Path) -> InputCensus {
             }
             _ => {}
         }
+        if !truncated_before_extract
+            && census.truncated
+            && !census
+                .truncation_reasons
+                .iter()
+                .any(|r| r == "unparseable data file")
+        {
+            census.note_truncation("entry or array/suspicious-identifier cap reached");
+        }
+    }
+    if skipped_dir.get() {
+        census.note_truncation("skipped private, hidden, or excluded directory");
+    }
+    if census.suspicious_truncated {
+        census.note_truncation("suspicious-identifier cap reached");
+    }
+    if census.truncated && census.truncation_reasons.is_empty() {
+        census.note_truncation("entry or discovery cap reached");
     }
 
     census
@@ -745,12 +802,18 @@ pub(crate) fn leak_check_identifiers(
     suspicious_identifiers: &[String],
     outputs: &GateOutputs,
 ) -> Vec<String> {
-    leak_check_identifiers_from(suspicious_identifiers, &outputs.paths, outputs.discovered)
+    leak_check_identifiers_from(
+        suspicious_identifiers,
+        &outputs.paths,
+        outputs.root.as_deref(),
+        outputs.discovered,
+    )
 }
 
 fn leak_check_identifiers_from(
     suspicious_identifiers: &[String],
     paths: &[PathBuf],
+    root: Option<&Path>,
     discovered: bool,
 ) -> Vec<String> {
     let mut hits = Vec::new();
@@ -758,7 +821,7 @@ fn leak_check_identifiers_from(
         return hits;
     }
     for path in paths {
-        scan_gate_output_for_leaks(path, discovered, suspicious_identifiers, &mut hits);
+        scan_gate_output_for_leaks(path, root, discovered, suspicious_identifiers, &mut hits);
     }
     hits
 }
@@ -776,56 +839,198 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+fn raw_str_has_private_discovery_component(raw: &str) -> bool {
+    crate::safety::source_context::path_contains_private_discovery_state(Path::new(raw))
+        || raw.split(['/', '\\']).any(|seg| {
+            crate::safety::source_context::is_private_discovery_dir_name(std::ffi::OsStr::new(seg))
+        })
+}
+
+fn path_has_private_discovery_component(path: &Path) -> bool {
+    crate::safety::source_context::path_contains_private_discovery_state(path)
+        || path
+            .to_str()
+            .is_some_and(raw_str_has_private_discovery_component)
+}
+
+fn normalize_relative_in_root(
+    root: &Path,
+    canon_root: Option<&Path>,
+    candidate: &Path,
+) -> Option<PathBuf> {
+    use std::path::Component;
+    let rel_source = if candidate.is_absolute() {
+        if let Ok(stripped) = candidate.strip_prefix(root) {
+            stripped
+        } else if let Some(cr) = canon_root {
+            candidate.strip_prefix(cr).ok()?
+        } else {
+            return None;
+        }
+    } else {
+        candidate
+    };
+    let mut clean = PathBuf::new();
+    for comp in rel_source.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                if crate::safety::source_context::is_private_discovery_dir_name(seg) {
+                    return None;
+                }
+                clean.push(seg);
+            }
+            Component::ParentDir => {
+                if !clean.pop() {
+                    return None;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!clean.as_os_str().is_empty()).then_some(clean)
+}
+
+fn open_exact_gate_output_in_root(
+    root: Option<&Path>,
+    path: &Path,
+) -> std::io::Result<std::fs::File> {
+    let refuse = |msg: &'static str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg);
+    if path_has_private_discovery_component(path)
+        || root.is_some_and(path_has_private_discovery_component)
+    {
+        return Err(refuse("gate output refuses private discovery state"));
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let file = options.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(refuse("gate output requires a regular file"));
+        }
+        unsafe {
+            let fd = file.as_raw_fd();
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags != -1 {
+                libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+            }
+        }
+        file
+    };
+    #[cfg(windows)]
+    let file = {
+        use std::mem::MaybeUninit;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = options.open(path)?;
+        let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, info.as_mut_ptr()) }
+            == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let info = unsafe { info.assume_init() };
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !file.metadata()?.is_file()
+        {
+            return Err(refuse("gate output requires a non-reparse regular file"));
+        }
+        file
+    };
+    #[cfg(not(any(unix, windows)))]
+    return Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "unsupported platform",
+    ));
+    #[cfg(any(unix, windows))]
+    {
+        let real_path = crate::safety::path_validator::fd_real_path(&file, path)?;
+        if path_has_private_discovery_component(&real_path) {
+            return Err(refuse("gate output descriptor resolved into private state"));
+        }
+        if let Some(root) = root {
+            if crate::safety::source_context::discovery_root_is_private(root) {
+                return Err(refuse("gate output root is in private discovery state"));
+            }
+            let canon_root = std::fs::canonicalize(root)?;
+            if path_has_private_discovery_component(&canon_root) {
+                return Err(refuse("gate output canonical root is in private state"));
+            }
+            let rel = normalize_relative_in_root(root, Some(&canon_root), path)
+                .ok_or_else(|| refuse("gate output path escapes root"))?;
+            if !real_path.starts_with(&canon_root) || real_path != canon_root.join(&rel) {
+                return Err(refuse("gate output refuses intermediate symlink or escape"));
+            }
+        } else {
+            crate::safety::source_context::verify_broad_discovery_descriptor_matches_path(
+                path, &real_path,
+            )?;
+        }
+        Ok(file)
+    }
+}
+
 /// Git diff paths stay on the pathname read (skipping deleted/non-regular
 /// entries, failing closed on real I/O read errors). Walked output files are
 /// read from the descriptor checked for `nlink == 1` — a second open by name
 /// can follow a hard-link swap or a final symlink. Streamed in overlapping
 /// chunks so `> 8 MB` sourcemaps/bundles are scanned completely instead of
 /// skipped (`AGENTS.md` Rule 3).
+fn scan_gate_output_for_aks_open(
+    path: &Path,
+    root: Option<&Path>,
+    discovered: bool,
+) -> std::io::Result<std::fs::File> {
+    if discovered {
+        match root {
+            Some(r) => crate::safety::source_context::open_broad_discovery_regular_in_root(r, path),
+            None => crate::safety::source_context::open_broad_discovery_regular(path),
+        }
+    } else {
+        open_exact_gate_output_in_root(root, path)
+    }
+}
+
 fn scan_gate_output_for_leaks(
     path: &Path,
+    root: Option<&Path>,
     discovered: bool,
     suspicious_identifiers: &[String],
     hits: &mut Vec<String>,
 ) {
-    let mut file = if discovered {
-        if crate::safety::source_context::path_contains_private_discovery_state(path) {
+    if path_has_private_discovery_component(path)
+        || root.is_some_and(crate::safety::source_context::discovery_root_is_private)
+    {
+        return;
+    }
+    let mut file = match scan_gate_output_for_aks_open(path, root, discovered) {
+        Ok(f) => f,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(path)
+                    .is_err_and(|m| m.kind() == std::io::ErrorKind::NotFound) =>
+        {
             return;
         }
-        let Ok(f) = crate::safety::source_context::open_broad_discovery_regular(path) else {
+        Err(e) => {
+            hits.push(format!(
+                "{} could not be opened by the leak check ({e})",
+                crate::safety::source_context::quote_untrusted_label(&path.display().to_string())
+            ));
             return;
-        };
-        f
-    } else {
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            Err(e) => {
-                hits.push(format!(
-                    "{} could not be inspected by the leak check ({e})",
-                    crate::safety::source_context::quote_untrusted_label(
-                        &path.display().to_string()
-                    )
-                ));
-                return;
-            }
-        }
-        match std::fs::File::open(path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            Err(e) => {
-                hits.push(format!(
-                    "{} could not be opened by the leak check ({e})",
-                    crate::safety::source_context::quote_untrusted_label(
-                        &path.display().to_string()
-                    )
-                ));
-                return;
-            }
         }
     };
 
@@ -891,6 +1096,7 @@ const MAX_GATE_OUTPUT_FILES: usize = 10_000;
 /// discovery stopped early / skipped deeper or unreadable entries (`truncated`).
 pub(crate) struct GateOutputs {
     paths: Vec<PathBuf>,
+    root: Option<PathBuf>,
     discovered: bool,
     pub truncated: bool,
 }
@@ -910,45 +1116,162 @@ pub(crate) fn collect_gate_outputs(root: &Path, diff_paths: Option<Vec<String>>)
     collect_gate_outputs_with_cap(root, diff_paths, MAX_GATE_OUTPUT_FILES)
 }
 
+fn collect_explicit_gate_outputs(root: &Path, paths: Vec<String>, max_files: usize) -> GateOutputs {
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return GateOutputs {
+            paths: Vec::new(),
+            root: Some(root.to_path_buf()),
+            discovered: false,
+            truncated: !paths.is_empty(),
+        };
+    };
+    if path_has_private_discovery_component(&canon_root) {
+        return GateOutputs {
+            paths: Vec::new(),
+            root: Some(root.to_path_buf()),
+            discovered: false,
+            truncated: true,
+        };
+    }
+    let mut out = Vec::new();
+    let mut truncated = false;
+    'paths: for raw in paths {
+        if raw.ends_with('/')
+            || raw.ends_with('\\')
+            || raw_str_has_private_discovery_component(&raw)
+        {
+            truncated = true;
+            continue;
+        }
+        let joined_raw = root.join(&raw);
+        if path_has_private_discovery_component(&joined_raw) {
+            truncated = true;
+            continue;
+        }
+        let normalized_sep = raw.replace('\\', "/");
+        let Some(rel) =
+            normalize_relative_in_root(root, Some(&canon_root), Path::new(&normalized_sep))
+        else {
+            truncated = true;
+            continue;
+        };
+        let mut anc_rel = PathBuf::new();
+        if let Some(parent_rel) = rel.parent() {
+            for comp in parent_rel.components() {
+                anc_rel.push(comp.as_os_str());
+                let anc_path = root.join(&anc_rel);
+                match std::fs::symlink_metadata(&anc_path) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            truncated = true;
+                            continue 'paths;
+                        }
+                        let Ok(canon_anc) = std::fs::canonicalize(&anc_path) else {
+                            truncated = true;
+                            continue 'paths;
+                        };
+                        if canon_anc != canon_root.join(&anc_rel)
+                            || path_has_private_discovery_component(&canon_anc)
+                        {
+                            truncated = true;
+                            continue 'paths;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(_) => {
+                        truncated = true;
+                        continue 'paths;
+                    }
+                }
+            }
+        }
+        let clean_joined = root.join(&rel);
+        match std::fs::symlink_metadata(&clean_joined) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if out.len() >= max_files {
+                    truncated = true;
+                    break;
+                }
+                out.push(clean_joined);
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || !meta.is_file()
+                    || open_exact_gate_output_in_root(Some(root), &clean_joined).is_err()
+                {
+                    truncated = true;
+                    continue;
+                }
+                if out.len() >= max_files {
+                    truncated = true;
+                    break;
+                }
+                out.push(clean_joined);
+            }
+            Err(_) => {
+                truncated = true;
+            }
+        }
+    }
+    GateOutputs {
+        paths: out,
+        root: Some(root.to_path_buf()),
+        discovered: false,
+        truncated,
+    }
+}
+
 fn collect_gate_outputs_with_cap(
     root: &Path,
     diff_paths: Option<Vec<String>>,
     max_files: usize,
 ) -> GateOutputs {
+    if crate::safety::source_context::discovery_root_is_private(root) {
+        return GateOutputs {
+            paths: Vec::new(),
+            root: Some(root.to_path_buf()),
+            discovered: diff_paths.is_none(),
+            truncated: true,
+        };
+    }
     match diff_paths {
-        Some(paths) => GateOutputs {
-            paths: paths.iter().map(|p| root.join(p)).collect(),
-            discovered: false,
-            truncated: false,
-        },
+        Some(paths) => collect_explicit_gate_outputs(root, paths, max_files),
         None => {
             let mut out = Vec::new();
             let mut truncated = false;
             'dirs: for dir_name in OUTPUT_DIRS {
                 let dir = root.join(dir_name);
                 match std::fs::symlink_metadata(&dir) {
-                    Ok(meta) if meta.is_dir() => {}
-                    Ok(_) => continue,
+                    Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(_) => {
+                    Ok(_) | Err(_) => {
                         truncated = true;
                         continue;
                     }
                 }
                 if crate::safety::source_context::discovery_root_is_private(&dir) {
+                    truncated = true;
                     continue;
                 }
+                let skipped_private_dir = std::cell::Cell::new(false);
+                let skipped_private_ref = &skipped_private_dir;
                 for entry_res in walkdir::WalkDir::new(&dir)
                     .max_depth(3)
                     .into_iter()
                     .filter_entry(|entry| {
                         let name = entry.file_name();
                         let private_dir = entry.depth() > 0
-                            && entry.file_type().is_dir()
+                            && (entry.file_type().is_dir() || entry.file_type().is_symlink())
                             && crate::safety::source_context::is_private_discovery_dir_name(name);
+                        if private_dir {
+                            skipped_private_ref.set(true);
+                        }
                         !private_dir
                     })
                 {
+                    if skipped_private_dir.get() {
+                        truncated = true;
+                    }
                     let entry = match entry_res {
                         Ok(entry) => entry,
                         Err(_) => {
@@ -975,12 +1298,17 @@ fn collect_gate_outputs_with_cap(
                         continue;
                     }
                     if !entry.file_type().is_file() {
+                        truncated = true;
                         continue;
                     }
                     let path = entry.path();
-                    if crate::safety::source_context::path_contains_private_discovery_state(path)
-                        || !crate::safety::source_context::broad_discovery_file_is_safe(path)
+                    if path_has_private_discovery_component(path)
+                        || crate::safety::source_context::open_broad_discovery_regular_in_root(
+                            root, path,
+                        )
+                        .is_err()
                     {
+                        truncated = true;
                         continue;
                     }
                     if out.len() >= max_files {
@@ -989,9 +1317,13 @@ fn collect_gate_outputs_with_cap(
                     }
                     out.push(path.to_path_buf());
                 }
+                if skipped_private_dir.get() {
+                    truncated = true;
+                }
             }
             GateOutputs {
                 paths: out,
+                root: Some(root.to_path_buf()),
                 discovered: true,
                 truncated,
             }
@@ -1004,8 +1336,19 @@ impl InputCensus {
     /// explicitly: an unattributed census note was credited to "AGENTS.md
     /// rule 3" by the model it was shown to (2026-09-22 long-task e2e).
     pub(crate) fn render(&self) -> Option<String> {
+        let is_truncated = self.truncated || self.suspicious_truncated;
         if self.key_paths.is_empty() && self.suspicious_identifiers.is_empty() {
-            return None;
+            if !is_truncated {
+                return None;
+            }
+            let reasons = self.formatted_truncation_reasons();
+            return Some(format!(
+                "SELFWARE INPUT CENSUS (extracted deterministically by the selfware harness — the \
+                 hidden verifier grades the environment's full data contract, not just the \
+                 instruction text):\n\
+                 (census truncated — no fields extracted; reason: {reasons}; more fields may \
+                 exist, inspect the files yourself)\n"
+            ));
         }
         let mut out = String::from(
             "SELFWARE INPUT CENSUS (extracted deterministically by the selfware harness — the \
@@ -1027,8 +1370,11 @@ impl InputCensus {
                     .join(", ")
             ));
         }
-        if self.truncated {
-            out.push_str("(census truncated — more fields exist; read the files yourself)\n");
+        if is_truncated {
+            let reasons = self.formatted_truncation_reasons();
+            out.push_str(&format!(
+                "(census truncated — {reasons}; more fields exist; read the files yourself)\n"
+            ));
         }
         Some(out)
     }
@@ -1054,6 +1400,7 @@ pub(crate) fn census_directive(note: &str) -> String {
 #[cfg(test)]
 trait GateOutputsArg {
     fn gate_paths(&self) -> &[PathBuf];
+    fn gate_root(&self) -> Option<&Path>;
     fn gate_discovered(&self) -> bool;
 }
 
@@ -1061,6 +1408,9 @@ trait GateOutputsArg {
 impl GateOutputsArg for GateOutputs {
     fn gate_paths(&self) -> &[PathBuf] {
         &self.paths
+    }
+    fn gate_root(&self) -> Option<&Path> {
+        self.root.as_deref()
     }
     fn gate_discovered(&self) -> bool {
         self.discovered
@@ -1089,6 +1439,9 @@ mod input_census_test_compat {
         fn gate_paths(&self) -> &[PathBuf] {
             &self.paths
         }
+        fn gate_root(&self) -> Option<&Path> {
+            None
+        }
         fn gate_discovered(&self) -> bool {
             self.discovered
         }
@@ -1101,6 +1454,7 @@ mod input_census_test_compat {
         super::leak_check_identifiers_from(
             suspicious_identifiers,
             outputs.gate_paths(),
+            outputs.gate_root(),
             outputs.gate_discovered(),
         )
     }
@@ -1204,5 +1558,133 @@ mod stream_leak_tests {
             outputs.truncated,
             "WalkDir read error on unreadable output subdirectory must set truncated = true"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn census_and_gate_outputs_flag_truncation_on_symlinks_gitlinks_and_private_dirs() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        let target_json = outside.path().join("ext.json");
+        std::fs::write(&target_json, r#"{"secret_ext": 1}"#).unwrap();
+
+        // 1. Input census with a symlinked JSON file -> truncated = true.
+        let sym_dir = tempfile::tempdir().unwrap();
+        std::fs::write(sym_dir.path().join("ok.json"), r#"{"ok": 1}"#).unwrap();
+        symlink(&target_json, sym_dir.path().join("linked.json")).unwrap();
+        let sym_census = census_task_inputs(sym_dir.path());
+        assert!(
+            sym_census.truncated,
+            "symlinked input must mark census truncated"
+        );
+
+        // 2. Input census with a hidden/private directory -> truncated = true.
+        let hid_dir = tempfile::tempdir().unwrap();
+        std::fs::write(hid_dir.path().join("ok.json"), r#"{"ok": 1}"#).unwrap();
+        std::fs::create_dir_all(hid_dir.path().join(".hidden")).unwrap();
+        std::fs::write(hid_dir.path().join(".hidden/in.json"), r#"{"h": 1}"#).unwrap();
+        assert!(
+            census_task_inputs(hid_dir.path()).truncated,
+            "skipped hidden/private directory must mark census truncated"
+        );
+
+        // 3. Explicit diff_paths with symlink, gitlink dir, trailing slash, or private component -> truncated = true.
+        let gate_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(gate_dir.path().join("submod_gitlink")).unwrap();
+        std::fs::write(gate_dir.path().join("clean.js"), "ok").unwrap();
+        symlink(&target_json, gate_dir.path().join("sym_out.js")).unwrap();
+
+        for bad in [
+            "sym_out.js",
+            "submod_gitlink",
+            "submod_gitlink/",
+            ".selfware/state.json",
+        ] {
+            let res = collect_gate_outputs(
+                gate_dir.path(),
+                Some(vec!["clean.js".to_string(), bad.to_string()]),
+            );
+            assert!(
+                res.truncated,
+                "explicit diff path `{bad}` must mark GateOutputs.truncated = true"
+            );
+        }
+
+        // 4. Walked output root that is a symlink -> truncated = true.
+        let sym_out_root = tempfile::tempdir().unwrap();
+        symlink(outside.path(), sym_out_root.path().join("dist")).unwrap();
+        assert!(
+            collect_gate_outputs(sym_out_root.path(), None).truncated,
+            "symlinked output directory must mark GateOutputs.truncated = true"
+        );
+    }
+
+    #[test]
+    fn empty_truncated_census_renders_warning_naming_truncation_reason_while_clean_empty_returns_none(
+    ) {
+        // 1. Genuinely empty directory with no truncation -> render() returns None.
+        let clean_empty = tempfile::tempdir().unwrap();
+        let clean_census = census_task_inputs(clean_empty.path());
+        assert!(!clean_census.truncated && !clean_census.suspicious_truncated);
+        assert!(clean_census.render().is_none());
+
+        // 2. Refused private discovery root -> empty lists, truncated = true, renders warning.
+        let parent = tempfile::tempdir().unwrap();
+        let private_root = parent.path().join(".claude/data_task");
+        std::fs::create_dir_all(&private_root).unwrap();
+        std::fs::write(private_root.join("input.json"), r#"{"field": 1}"#).unwrap();
+        let priv_census = census_task_inputs(&private_root);
+        assert!(priv_census.key_paths.is_empty());
+        assert!(priv_census.suspicious_identifiers.is_empty());
+        assert!(priv_census.truncated);
+        let priv_note = priv_census
+            .render()
+            .expect("empty truncated census on private root must still render a warning note");
+        assert!(
+            priv_note.starts_with("SELFWARE INPUT CENSUS"),
+            "{priv_note}"
+        );
+        assert!(priv_note.contains("(census truncated"), "{priv_note}");
+        assert!(
+            priv_note.contains("private discovery root refused"),
+            "{priv_note}"
+        );
+
+        // 3. Only a hidden/private directory -> empty lists, truncated = true, renders warning.
+        let hidden_only = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(hidden_only.path().join(".hidden")).unwrap();
+        std::fs::write(hidden_only.path().join(".hidden/data.json"), r#"{"x": 1}"#).unwrap();
+        let hidden_census = census_task_inputs(hidden_only.path());
+        assert!(hidden_census.key_paths.is_empty());
+        assert!(hidden_census.truncated);
+        let hidden_note = hidden_census
+            .render()
+            .expect("empty truncated census with skipped hidden dir must render warning");
+        assert!(
+            hidden_note.contains("skipped private, hidden, or excluded directory"),
+            "{hidden_note}"
+        );
+
+        // 4. Only a symlinked input file (Unix) -> empty lists, truncated = true, renders warning.
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let target = outside.path().join("ext.json");
+            std::fs::write(&target, r#"{"ext": 1}"#).unwrap();
+
+            let sym_only = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(&target, sym_only.path().join("only.json")).unwrap();
+            let sym_census = census_task_inputs(sym_only.path());
+            assert!(sym_census.key_paths.is_empty());
+            assert!(sym_census.truncated);
+            let sym_note = sym_census
+                .render()
+                .expect("empty truncated census with symlink must render warning");
+            assert!(
+                sym_note.contains("symlink, gitlink, or non-regular entry skipped"),
+                "{sym_note}"
+            );
+        }
     }
 }

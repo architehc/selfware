@@ -33,26 +33,75 @@ pub fn set_container_sandbox_image(image: Option<String>) {
     }
 }
 
+/// Validate a sandbox container image name, rejecting empty/whitespace strings,
+/// embedded whitespace/control characters, and leading-`-` flag-like operands.
+pub fn validate_sandbox_image(image: &str) -> Result<&str> {
+    crate::tools::argv_guard::reject_flag_like_operand("shell_exec", "sandbox_image", Some(image))?;
+    let trimmed = image.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("shell_exec `sandbox_image` must not be empty or whitespace-only");
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        anyhow::bail!(
+            "shell_exec `sandbox_image` must not contain whitespace or control characters: {image:?}"
+        );
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn resolve_validated_sandbox_image_from(
+    configured: Option<&str>,
+    env_val: Option<&str>,
+) -> Result<String> {
+    if let Some(cfg_img) = configured {
+        if !cfg_img.trim().is_empty() {
+            return validate_sandbox_image(cfg_img).map(str::to_string);
+        }
+    }
+    if let Some(raw_env) = env_val {
+        return validate_sandbox_image(raw_env).map(str::to_string);
+    }
+    Ok("alpine:latest".to_string())
+}
+
+fn current_sandbox_image_env_var() -> Option<String> {
+    #[cfg(test)]
+    if let Ok(override_val) = TEST_SANDBOX_IMAGE_ENV_OVERRIDE.try_with(|v| v.clone()) {
+        return override_val;
+    }
+    std::env::var("SELFWARE_SANDBOX_IMAGE").ok()
+}
+
+/// Resolve and validate the active container image for sandboxed `shell_exec` execution.
+pub fn validated_container_sandbox_image() -> Result<String> {
+    let configured = CONTAINER_SANDBOX_IMAGE
+        .get()
+        .and_then(|lock| lock.read().ok().and_then(|g| g.clone()));
+    let env_val = current_sandbox_image_env_var();
+    resolve_validated_sandbox_image_from(configured.as_deref(), env_val.as_deref())
+}
+
 /// Resolve the active container image for sandboxed `shell_exec` execution.
 pub fn container_sandbox_image() -> String {
     if let Some(lock) = CONTAINER_SANDBOX_IMAGE.get() {
         if let Ok(guard) = lock.read() {
             if let Some(ref configured) = *guard {
                 if !configured.trim().is_empty() {
-                    return configured.clone();
+                    return configured.trim().to_string();
                 }
             }
         }
     }
-    std::env::var("SELFWARE_SANDBOX_IMAGE")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+    current_sandbox_image_env_var()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "alpine:latest".to_string())
 }
 
 #[cfg(test)]
 tokio::task_local! {
     static TEST_CONTAINER_SANDBOX_OVERRIDE: bool;
+    static TEST_SANDBOX_IMAGE_ENV_OVERRIDE: Option<String>;
 }
 
 #[cfg(test)]
@@ -61,6 +110,16 @@ where
     F: std::future::Future<Output = R>,
 {
     TEST_CONTAINER_SANDBOX_OVERRIDE.scope(enabled, fut).await
+}
+
+#[cfg(test)]
+pub(crate) async fn scope_test_sandbox_image_env<F, R>(env_image: Option<&str>, fut: F) -> R
+where
+    F: std::future::Future<Output = R>,
+{
+    TEST_SANDBOX_IMAGE_ENV_OVERRIDE
+        .scope(env_image.map(str::to_string), fut)
+        .await
 }
 
 /// Check whether `shell_exec` should run inside an isolated container (`docker`/`podman`).
@@ -109,47 +168,140 @@ fn find_executable_in_path(name: &str, path_var: &str) -> Option<std::path::Path
     None
 }
 
-/// Detect an available container runtime (`docker` or `podman`) using an
-/// optional `env_override` `PATH`, returning both the runtime name and
-/// resolved executable path.
-pub(crate) fn resolve_container_runtime_with_env(
-    env_override: Option<&std::collections::BTreeMap<String, String>>,
-) -> Option<(&'static str, std::path::PathBuf)> {
-    if let Some(path_val) = env_override.and_then(|m| m.get("PATH")) {
-        return ["docker", "podman"].into_iter().find_map(|candidate| {
-            let bin = find_executable_in_path(candidate, path_val)?;
-            let mut cmd = std::process::Command::new(&bin);
-            crate::safety::process_env::sanitize_std_command_env_preserve(
-                &mut cmd,
-                crate::safety::process_env::CONTAINER_RUNTIME_ENV,
-            );
-            cmd.env("PATH", path_val);
-            cmd.arg("--version")
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-                .then_some((candidate, bin))
-        });
-    }
+const SYNC_RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-    ["docker", "podman"].into_iter().find_map(|candidate| {
-        let mut cmd = std::process::Command::new(candidate);
+fn run_std_probe_bounded(
+    mut cmd: std::process::Command,
+    capture_stdout: bool,
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(if capture_stdout {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn is_podman_rootless_sync(runtime: &str) -> bool {
+    let mut cmd = std::process::Command::new(runtime);
+    crate::safety::process_env::sanitize_std_command_env_preserve(
+        &mut cmd,
+        crate::safety::process_env::CONTAINER_RUNTIME_ENV,
+    );
+    cmd.args(["info", "--format", "{{.Host.Security.Rootless}}"]);
+    if let Some(out) = run_std_probe_bounded(cmd, true, SYNC_RUNTIME_PROBE_TIMEOUT) {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let trimmed = text.trim();
+            if trimmed == "true" {
+                return true;
+            }
+            if trimmed == "false" {
+                return false;
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        unsafe { libc::geteuid() != 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+pub(crate) fn resolve_container_runtime_with_probe<F>(
+    env_override: Option<&std::collections::BTreeMap<String, String>>,
+    mut probe: F,
+) -> Result<Option<(&'static str, std::path::PathBuf)>>
+where
+    F: FnMut(&'static str, &std::path::Path, Option<&str>) -> bool,
+{
+    let override_val = env_override
+        .and_then(|m| {
+            m.get(crate::tools::container::CONTAINER_RUNTIME_OVERRIDE_ENV)
+                .cloned()
+        })
+        .or_else(|| std::env::var(crate::tools::container::CONTAINER_RUNTIME_OVERRIDE_ENV).ok());
+
+    let pref = crate::tools::container::resolve_runtime_preference(None, override_val.as_deref())?;
+    let candidates: &[&'static str] = match pref {
+        crate::tools::container::RuntimePreference::Auto => &["docker", "podman"],
+        crate::tools::container::RuntimePreference::Docker => &["docker"],
+        crate::tools::container::RuntimePreference::Podman => &["podman"],
+    };
+
+    let path_val = env_override.and_then(|m| m.get("PATH")).map(String::as_str);
+    for &candidate in candidates {
+        let bin = if let Some(p) = path_val {
+            let Some(found) = find_executable_in_path(candidate, p) else {
+                continue;
+            };
+            found
+        } else {
+            std::path::PathBuf::from(candidate)
+        };
+        if probe(candidate, &bin, path_val) {
+            return Ok(Some((candidate, bin)));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn resolve_container_runtime_checked_with_env(
+    env_override: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<Option<(&'static str, std::path::PathBuf)>> {
+    resolve_container_runtime_with_probe(env_override, |_candidate, bin, path_val| {
+        let mut cmd = std::process::Command::new(bin);
         crate::safety::process_env::sanitize_std_command_env_preserve(
             &mut cmd,
             crate::safety::process_env::CONTAINER_RUNTIME_ENV,
         );
-        cmd.arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-            .then(|| (candidate, std::path::PathBuf::from(candidate)))
+        if let Some(p) = path_val {
+            cmd.env("PATH", p);
+        }
+        cmd.arg("info");
+        run_std_probe_bounded(cmd, false, SYNC_RUNTIME_PROBE_TIMEOUT)
+            .is_some_and(|out| out.status.success())
     })
 }
 
-/// Detect an available container runtime (`docker` or `podman`) using an
-/// optional `env_override` `PATH`.
+/// Detect an available responsive container runtime (`docker` or `podman`) using
+/// an optional `env_override` `PATH`, returning both the runtime name and
+/// resolved executable path.
+pub(crate) fn resolve_container_runtime_with_env(
+    env_override: Option<&std::collections::BTreeMap<String, String>>,
+) -> Option<(&'static str, std::path::PathBuf)> {
+    resolve_container_runtime_checked_with_env(env_override)
+        .ok()
+        .flatten()
+}
+
+/// Detect an available responsive container runtime (`docker` or `podman`) using
+/// an optional `env_override` `PATH`.
 #[allow(dead_code)]
 pub(crate) fn detect_container_runtime_with_env(
     env_override: Option<&std::collections::BTreeMap<String, String>>,
@@ -157,53 +309,88 @@ pub(crate) fn detect_container_runtime_with_env(
     resolve_container_runtime_with_env(env_override).map(|(name, _)| name)
 }
 
-/// Detect an available container runtime (`docker` or `podman`) on PATH.
+/// Detect an available responsive container runtime (`docker` or `podman`) on PATH.
 pub fn detect_container_runtime() -> Option<&'static str> {
     detect_container_runtime_with_env(None)
 }
 
 /// Build the hardened, network-isolated container `run` command shared by
-/// `ShellExec::execute` and `schedule::runner::run_due_schedules`.
+/// `ShellExec::execute`, `schedule::runner::run_due_schedules`, and CLI `/sandbox run`.
 pub(crate) fn build_sandbox_container_command(
     runtime: &str,
     image: &str,
     mount_dir: &Path,
     command: &str,
     env: &HashMap<String, String>,
-) -> tokio::process::Command {
+) -> Result<(tokio::process::Command, tempfile::TempDir)> {
+    let validated_image = validate_sandbox_image(image)?;
     let mut c = tokio::process::Command::new(runtime);
     crate::safety::process_env::sanitize_command_env_preserve(
         &mut c,
         crate::safety::process_env::CONTAINER_RUNTIME_ENV,
     );
+    let is_podman = Path::new(runtime).file_name().and_then(|s| s.to_str()) == Some("podman");
+    let selinux = crate::tools::container::is_selinux_enforcing();
+
     c.args([
         "run",
         "--rm",
         "--network",
         "none",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
         "--memory",
         "4g",
         "--cpus",
         "2",
         "--pids-limit",
         "256",
-        "--cap-drop",
-        "ALL",
-        "--security-opt",
-        "no-new-privileges",
-        "--mount",
-        &format!(
-            "type=bind,source={},destination=/workspace",
-            mount_dir.display()
-        ),
-        "-w",
-        "/workspace",
     ]);
+    if is_podman && is_podman_rootless_sync(runtime) {
+        c.arg("--userns=keep-id");
+    }
+    if selinux {
+        if is_podman {
+            c.args([
+                "--mount",
+                &format!(
+                    "type=bind,source={},destination=/workspace,relabel=private",
+                    mount_dir.display()
+                ),
+            ]);
+        } else {
+            c.args(["-v", &format!("{}:/workspace:Z", mount_dir.display())]);
+        }
+    } else {
+        c.args([
+            "--mount",
+            &format!(
+                "type=bind,source={},destination=/workspace",
+                mount_dir.display()
+            ),
+        ]);
+    }
+    c.args(["-w", "/workspace"]);
+
+    let mask_guard = tempfile::tempdir()
+        .map_err(|e| anyhow::anyhow!("Failed to create sandbox mask directory: {e}"))?;
+    let mask_mounts = crate::tools::container::private_dir_mask_mounts_for_host(
+        mount_dir,
+        "/workspace",
+        mask_guard.path(),
+        selinux,
+    )?;
+    for mask in &mask_mounts {
+        c.args(["-v", mask]);
+    }
+
     for (k, v) in env {
         c.arg("-e").arg(format!("{k}={v}"));
     }
-    c.arg(image).arg("sh").arg("-c").arg(command);
-    c
+    c.arg(validated_image).arg("sh").arg("-c").arg(command);
+    Ok((c, mask_guard))
 }
 
 /// A `sed -i 's/old/new/[g]' file` invocation simple enough to intercept.
@@ -860,17 +1047,25 @@ impl Tool for ShellExec {
             }
         }
 
-        let mut cmd = if is_container_sandbox_enabled() {
+        let (mut cmd, _sandbox_mask_guard) = if is_container_sandbox_enabled() {
             let workspace_root = crate::tools::workspace_root::current_path();
             let mount_dir = validate_sandbox_mount_dir(raw_cwd.as_deref(), &workspace_root)?;
-            let runtime = detect_container_runtime().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Container sandbox mode is enabled (--sandbox, /sandbox on, or SELFWARE_SANDBOX=1), \
-                     but neither docker nor podman was found on PATH"
-                )
-            })?;
-            let image = container_sandbox_image();
-            build_sandbox_container_command(runtime, &image, &mount_dir, &args.command, &args.env)
+            let image = validated_container_sandbox_image()?;
+            let (runtime, _runtime_path) = resolve_container_runtime_checked_with_env(None)?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Container sandbox mode is enabled (--sandbox, /sandbox on, or SELFWARE_SANDBOX=1), \
+                         but no responsive docker or podman runtime was found (check daemon status or SELFWARE_CONTAINER_RUNTIME)"
+                    )
+                })?;
+            let (c, guard) = build_sandbox_container_command(
+                runtime,
+                &image,
+                &mount_dir,
+                &args.command,
+                &args.env,
+            )?;
+            (c, Some(guard))
         } else {
             let (shell, flag) = default_shell();
             let mut c = tokio::process::Command::new(shell);
@@ -897,7 +1092,7 @@ impl Tool for ShellExec {
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(crate::tools::workspace_root::current_path);
             crate::safety::git_exec::apply_shell_git_env(&mut c, &git_dir);
-            c
+            (c, None)
         };
 
         cmd.kill_on_drop(true);

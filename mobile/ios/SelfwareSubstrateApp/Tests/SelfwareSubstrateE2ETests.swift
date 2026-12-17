@@ -1526,12 +1526,16 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                     UiNode(id: "w_tm", kind: .timer, title: "Timer", durationSeconds: 60),
                     UiNode(id: "w_vp", kind: .voicePromptButton, title: "Voice", prompt: "Edit"),
                     UiNode(id: "w_sb", kind: .searchBar, placeholder: "Search...", collection: "items"),
+                    UiNode(id: "w_chips", kind: .suggestionChips, title: "Chips", action: "save", options: ["Next"]),
+                    UiNode(id: "w_kb", kind: .kanbanBoard, title: "Kanban", columns: ["To Do", "Done"], collection: "items"),
+                    UiNode(id: "w_fc", kind: .flashcardDeck, title: "Deck", action: "save", collection: "cards"),
                 ],
                 gridColumns: ResponsiveColumns(compact: 1, flagship: 2, foldable: 3, tablet: 4),
                 spans: [
                     .fixed(1), .fixed(1), .fixed(1), .fixed(1),
                     .fixed(1), .fixed(1), .fixed(1), .fixed(1),
                     ResponsiveSpan(compact: 1, flagship: 2, foldable: 2, tablet: 2),
+                    .fixed(1), .fixed(1), .fixed(1),
                     .fixed(1), .fixed(1), .fixed(1),
                 ]
             )

@@ -8,7 +8,7 @@ import XCTest
 final class SchemaAndBundledModelParityTests: XCTestCase {
 
     func testCanonicalEnumCountsMatchRustRegistry() {
-        XCTAssertEqual(UiNodeKind.allCases.count, 25)
+        XCTAssertEqual(UiNodeKind.allCases.count, 28)
         XCTAssertEqual(SwlActionKind.allCases.count, 10)
         XCTAssertEqual(SwlTriggerKind.allCases.count, 3)
         XCTAssertEqual(SummaryOpKind.allCases.count, 8)

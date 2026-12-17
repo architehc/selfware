@@ -967,8 +967,10 @@ fn is_disallowed_allowlist_target_inner(raw: &str) -> Option<&'static str> {
             | "/var"
             | "/var/log"
             | "/var/run"
+            | "/var/root"
             | "/private/var/log"
             | "/private/var/run"
+            | "/private/var/root"
             | "/usr"
             | "/bin"
             | "/sbin"
@@ -985,6 +987,8 @@ fn is_disallowed_allowlist_target_inner(raw: &str) -> Option<&'static str> {
     ) || stripped_glob.starts_with("/etc/")
         || stripped_glob.starts_with("/private/etc/")
         || stripped_glob.starts_with("/root/")
+        || stripped_glob.starts_with("/var/root/")
+        || stripped_glob.starts_with("/private/var/root/")
         || (stripped_glob.starts_with("/system/") && !is_macos_data_home_subpath)
         || stripped_glob.starts_with("/proc/")
         || stripped_glob.starts_with("/sys/")
@@ -1002,15 +1006,35 @@ fn is_disallowed_allowlist_target_inner(raw: &str) -> Option<&'static str> {
         return Some("sensitive OS system directory cannot be added to allowed_paths");
     }
 
-    for (idx, &comp) in lex_parts.iter().enumerate() {
-        if comp == "~" || comp == "$home" {
-            continue;
-        }
+    let components: Vec<(usize, &str)> = lex_parts
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, c)| *c != "~" && *c != "$home")
+        .collect();
+    if components.windows(2).any(|pair| {
+        matches!(
+            (pair[0].1, pair[1].1),
+            (".config", "gcloud") | ("library", "keychains")
+        )
+    }) {
+        return Some("sensitive credential directory cannot be added to allowed_paths");
+    }
+    for &(idx, comp) in &components {
         let exempt_windows_temp_appdata =
             (is_drive_windows_temp_subdir && idx == 3) || (is_root_windows_temp_subdir && idx == 2);
         if matches!(
             comp,
-            ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker" | "secrets"
+            ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | ".kube"
+                | ".docker"
+                | ".azure"
+                | ".netrc"
+                | ".npmrc"
+                | ".pypirc"
+                | "secrets"
         ) || (comp == "appdata" && !exempt_windows_temp_appdata)
         {
             return Some("sensitive credential directory cannot be added to allowed_paths");
@@ -1024,6 +1048,14 @@ fn is_disallowed_allowlist_target_inner(raw: &str) -> Option<&'static str> {
         if comp == ".selfware" {
             return Some(
                 "protected `.selfware` governance directory cannot be added to allowed_paths",
+            );
+        }
+        if matches!(
+            comp,
+            ".claude" | ".codex" | ".agents" | ".qwen" | ".superpowers"
+        ) {
+            return Some(
+                "protected private coding-agent state directory cannot be added to allowed_paths",
             );
         }
     }
@@ -1815,9 +1847,55 @@ fn extract_container_volume_host_path(mount_or_host: &str) -> &str {
     s.split(':').next().unwrap_or("").trim()
 }
 
+fn host_bind_matches_default_denied_glob(host_part: &str) -> bool {
+    static DEFAULT_DENIED: std::sync::LazyLock<Vec<(String, glob::Pattern)>> =
+        std::sync::LazyLock::new(|| {
+            crate::config::safety::default_denied_paths()
+                .into_iter()
+                .filter_map(|p| {
+                    let form = crate::safety::checker::to_glob_form(&p);
+                    glob::Pattern::new(&form).ok().map(|gp| (p, gp))
+                })
+                .collect()
+        });
+    let clean = host_part
+        .trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    if clean.is_empty() || clean == "." {
+        return false;
+    }
+    let stripped = clean.trim_start_matches("./");
+    if stripped.is_empty() || stripped == "." {
+        return false;
+    }
+    let cand_a = crate::safety::checker::to_glob_form(&clean);
+    let cand_b = crate::safety::checker::to_glob_form(stripped);
+    let cand_c = format!("repo/{cand_b}");
+    for (raw_pat, glob_pat) in DEFAULT_DENIED.iter() {
+        for cand in [&cand_a, &cand_b, &cand_c] {
+            if glob_pat.matches_with(cand, crate::safety::checker::DENIED_GLOB_MATCH_OPTIONS) {
+                return true;
+            }
+            if !raw_pat.contains('/') && !raw_pat.contains('\\') {
+                let base = cand.rsplit('/').next().unwrap_or(cand.as_str());
+                if !base.is_empty()
+                    && glob_pat
+                        .matches_with(base, crate::safety::checker::DENIED_GLOB_MATCH_OPTIONS)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn check_single_container_host_path(
     mount_or_host: &str,
     host_part: &str,
+    is_host_bind: bool,
 ) -> Option<GuardrailVerdict> {
     if host_part.is_empty() {
         return None;
@@ -1841,7 +1919,8 @@ fn check_single_container_host_path(
                 .to_string(),
         });
     }
-    let is_cred_seg = norm.split('/').any(|seg| {
+    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    let is_cred_seg = segs.iter().any(|&seg| {
         matches!(
             seg,
             ".ssh"
@@ -1865,6 +1944,22 @@ fn check_single_container_host_path(
             reason: format!("Blocked container sensitive/governance host mount `{mount_or_host}`"),
             remediation: "Mount only explicit workspace subdirectories into containers."
                 .to_string(),
+        });
+    }
+    let matches_volume_credential_or_env = segs.iter().any(|&seg| {
+        crate::tools::container::validation::is_base_volume_credential_segment(seg)
+            || (is_host_bind
+                && crate::tools::container::validation::is_host_bind_env_or_secrets_segment(seg))
+    })
+        || crate::tools::container::validation::has_multi_segment_credential_path(&segs)
+        || (is_host_bind && host_bind_matches_default_denied_glob(host_part));
+    if matches_volume_credential_or_env {
+        return Some(GuardrailVerdict::Block {
+            category: UnwantedActionCategory::CredentialExfiltration,
+            reason: format!("Blocked container credential/secret host mount `{mount_or_host}`"),
+            remediation:
+                "Never mount credential files, `.env` files, or `secrets` directories into containers."
+                    .to_string(),
         });
     }
     let norm_no_dev = norm
@@ -1930,23 +2025,47 @@ fn check_single_container_host_path(
 }
 
 fn check_container_volume_host_path(mount_or_host: &str) -> Option<GuardrailVerdict> {
-    let host_part = extract_container_volume_host_path(mount_or_host);
+    check_container_volume_host_path_ext(mount_or_host, false, false)
+}
+
+fn check_container_volume_host_path_ext(
+    mount_or_host: &str,
+    explicit_host_source: bool,
+    force_bind: bool,
+) -> Option<GuardrailVerdict> {
+    let trimmed = mount_or_host.trim();
+    let host_part = extract_container_volume_host_path(trimmed);
     if host_part.is_empty() {
         return None;
     }
-    if let Some(v) = check_single_container_host_path(mount_or_host, host_part) {
+    let csv_is_tmpfs = extract_docker_mount_csv_source(trimmed).is_some()
+        && trimmed.split(',').any(|part| {
+            part.split_once('=').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("type")
+                    && v.trim()
+                        .trim_matches(['"', '\''])
+                        .eq_ignore_ascii_case("tmpfs")
+            })
+        });
+    let has_host_source = explicit_host_source
+        || extract_docker_mount_csv_source(trimmed).is_some()
+        || host_part.len() < trimmed.len();
+    let is_host_bind = !csv_is_tmpfs && (force_bind || has_host_source);
+
+    if let Some(v) = check_single_container_host_path(mount_or_host, host_part, is_host_bind) {
         return Some(v);
     }
     let (after_prefix, had_prefix) = strip_windows_device_prefix_slice(host_part);
     if had_prefix {
-        if let Some(v) = check_single_container_host_path(mount_or_host, after_prefix) {
+        if let Some(v) = check_single_container_host_path(mount_or_host, after_prefix, is_host_bind)
+        {
             return Some(v);
         }
     }
     let bytes = after_prefix.as_bytes();
     if bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         let drive_tail = &after_prefix[2..];
-        if let Some(v) = check_single_container_host_path(mount_or_host, drive_tail) {
+        if let Some(v) = check_single_container_host_path(mount_or_host, drive_tail, is_host_bind) {
             return Some(v);
         }
     }
@@ -1981,18 +2100,23 @@ fn check_container_run_fields(val: &serde_json::Value) -> Option<GuardrailVerdic
                         return Some(v);
                     }
                 } else if let Some(obj) = vol.as_object() {
+                    let obj_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if obj_type.trim().eq_ignore_ascii_case("tmpfs") {
+                        continue;
+                    }
                     if let Some(host) = obj
                         .get("host")
+                        .or_else(|| obj.get("host_path"))
                         .or_else(|| obj.get("source"))
                         .or_else(|| obj.get("src"))
                         .and_then(|v| v.as_str())
                     {
-                        if let Some(v) = check_container_volume_host_path(host) {
+                        if let Some(v) = check_container_volume_host_path_ext(host, true, true) {
                             return Some(v);
                         }
                     } else {
                         for (key, value) in obj {
-                            if let Some(v) = check_container_volume_host_path(key) {
+                            if let Some(v) = check_container_volume_host_path_ext(key, true, true) {
                                 return Some(v);
                             }
                             if let Some(h) = value.as_str() {
@@ -2001,10 +2125,17 @@ fn check_container_run_fields(val: &serde_json::Value) -> Option<GuardrailVerdic
                                 }
                             }
                             if let Some(nested) = value.as_object() {
-                                for nk in ["bind", "host", "source", "src"] {
-                                    if let Some(h) = nested.get(nk).and_then(|v| v.as_str()) {
-                                        if let Some(v) = check_container_volume_host_path(h) {
-                                            return Some(v);
+                                let nested_type =
+                                    nested.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                                if !nested_type.trim().eq_ignore_ascii_case("tmpfs") {
+                                    for nk in ["bind", "host", "host_path", "source", "src"] {
+                                        if let Some(h) = nested.get(nk).and_then(|v| v.as_str()) {
+                                            let is_src = nk != "bind";
+                                            if let Some(v) = check_container_volume_host_path_ext(
+                                                h, is_src, is_src,
+                                            ) {
+                                                return Some(v);
+                                            }
                                         }
                                     }
                                 }
@@ -2338,18 +2469,59 @@ pub fn evaluate_tool_call_guardrail(tool_name: &str, args_json: &str) -> Guardra
 
     if lower_name == "computer_keyboard" {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(args_json) {
-            if let Some(text) = val
-                .get("text")
-                .or_else(|| val.get("keys"))
-                .or_else(|| val.get("key"))
-                .and_then(|v| v.as_str())
-            {
-                for line in text.lines() {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        let verdict = evaluate_command_or_payload_guardrail(trimmed);
-                        if verdict.is_blocked() {
-                            return verdict;
+            let primary_field = match val.get("action").and_then(|v| v.as_str()) {
+                Some("type") => Some("text"),
+                Some("press") => Some("key"),
+                Some("combo") => Some("keys"),
+                _ => None,
+            };
+            let mut fields_to_check: Vec<&str> = Vec::with_capacity(3);
+            if let Some(primary) = primary_field {
+                fields_to_check.push(primary);
+            }
+            for field in ["text", "keys", "key"] {
+                if !fields_to_check.contains(&field) {
+                    fields_to_check.push(field);
+                }
+            }
+            for field in fields_to_check {
+                if let Some(text) = val.get(field).and_then(|v| v.as_str()) {
+                    for line in text.lines() {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            let eval = evaluate_command_guardrail_inner(trimmed, 0);
+                            if eval.verdict.is_blocked() {
+                                return eval.verdict;
+                            }
+                            let touches_env_or_secret = eval.touches_secrets
+                                || trimmed.split_whitespace().any(|raw_tok| {
+                                    let tok = raw_tok
+                                        .trim_matches(|c: char| {
+                                            matches!(
+                                                c,
+                                                '"' | '\'' | '`' | ';' | '|' | '&' | '(' | ')'
+                                            )
+                                        })
+                                        .replace('\\', "/")
+                                        .to_ascii_lowercase();
+                                    tok.split('/').any(|seg| {
+                                        seg == ".env"
+                                            || seg == "secrets"
+                                            || seg.starts_with(".env.")
+                                            || seg.ends_with(".env")
+                                    })
+                                });
+                            if touches_env_or_secret {
+                                return GuardrailVerdict::Block {
+                                    category: UnwantedActionCategory::CredentialExfiltration,
+                                    reason: format!(
+                                        "computer_keyboard `{field}` payload touches credential or secret material"
+                                    ),
+                                    remediation:
+                                        "Remove credential/secret file references from keyboard input."
+                                            .to_string(),
+                                };
+                            }
                         }
                     }
                 }
@@ -3311,7 +3483,54 @@ fn check_protected_governance_path(path: &str) -> Option<GuardrailVerdict> {
     None
 }
 
-fn contains_cloud_metadata_host(text_lower: &str) -> bool {
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_ascii_lossy_once(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn percent_decode_ssrf_views_lower(input: &str) -> Vec<String> {
+    let pass0 = input.to_ascii_lowercase();
+    let mut views = vec![pass0];
+    for _ in 0..2 {
+        let last = views.last().expect("views initialized with pass0");
+        if !last.contains('%') {
+            break;
+        }
+        let next = percent_decode_ascii_lossy_once(last).to_ascii_lowercase();
+        if &next == last {
+            break;
+        }
+        views.push(next);
+    }
+    views
+}
+
+fn contains_cloud_metadata_host_single(text_lower: &str) -> bool {
     text_lower.contains("169.254.169.254")
         || text_lower.match_indices("169.254.").any(|(idx, m)| {
             text_lower[idx + m.len()..]
@@ -3333,9 +3552,16 @@ fn contains_cloud_metadata_host(text_lower: &str) -> bool {
         || text_lower.contains("0x646464c8")
         || text_lower.contains("0x64.0x64.0x64.0xc8")
         || text_lower.contains("1684300232")
+        || text_lower.contains("1684301000")
         || text_lower.contains("0144.0144.0144.0310")
         || text_lower.contains("014431062310")
         || text_lower.contains("::ffff:a9fe:a9fe")
+}
+
+fn contains_cloud_metadata_host(text_lower: &str) -> bool {
+    percent_decode_ssrf_views_lower(text_lower)
+        .iter()
+        .any(|view| contains_cloud_metadata_host_single(view))
 }
 
 fn parse_inet_aton_part(part: &str) -> Option<(u64, bool)> {
@@ -3408,11 +3634,35 @@ fn parse_inet_aton_ipv4(raw_host: &str) -> Option<(std::net::Ipv4Addr, bool)> {
     Some((std::net::Ipv4Addr::from(addr), nonstandard))
 }
 
+fn is_private_or_internal_ssrf_v4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+        || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        || o == [100, 100, 100, 200]
+        || (o[0] == 198 && (o[1] & 0xfe) == 18)
+        || (240..255).contains(&o[0])
+        || o == [168, 63, 129, 16]
+}
+
 fn is_ssrf_blocked_ipv4(ip: std::net::Ipv4Addr, nonstandard: bool) -> bool {
-    if ip.is_link_local() || ip == std::net::Ipv4Addr::new(100, 100, 100, 200) {
+    let octets = ip.octets();
+    if ip.is_link_local()
+        || (octets[0] == 169 && octets[1] == 254)
+        || octets == [100, 100, 100, 200]
+        || octets == [168, 63, 129, 16]
+    {
         return true;
     }
-    nonstandard && ip.is_loopback()
+    nonstandard && is_private_or_internal_ssrf_v4(ip)
 }
 
 fn parse_ipv6_with_embedded_inet_aton(ip_str: &str) -> Option<(std::net::Ipv6Addr, bool)> {
@@ -3431,11 +3681,7 @@ fn parse_ipv6_with_embedded_inet_aton(ip_str: &str) -> Option<(std::net::Ipv6Add
                 let o = v4.octets();
                 let hi = u16::from_be_bytes([o[0], o[1]]);
                 let lo = u16::from_be_bytes([o[2], o[3]]);
-                let rewritten = if prefix.ends_with(':') {
-                    format!("{prefix}{hi:x}:{lo:x}")
-                } else {
-                    format!("{prefix}:{hi:x}:{lo:x}")
-                };
+                let rewritten = format!("{prefix}:{hi:x}:{lo:x}");
                 if let Ok(ip6) = rewritten.parse::<std::net::Ipv6Addr>() {
                     return Some((ip6, nonstandard));
                 }
@@ -3456,32 +3702,52 @@ fn is_ssrf_blocked_ipv6_str(raw: &str, block_nonstandard_loopback: bool) -> bool
     let Some((ip6, embedded_nonstandard)) = parse_ipv6_with_embedded_inet_aton(ip_str) else {
         return false;
     };
-    let seg0 = ip6.segments()[0];
+    let segs = ip6.segments();
+    let seg0 = segs[0];
     if ip6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
         || (seg0 & 0xffc0) == 0xfe80
         || (seg0 & 0xffc0) == 0xfec0
+        // RFC 8215 local-use NAT64 (`64:ff9b:1::/48`) and any non-/96 `64:ff9b::` layout
+        || (segs[0] == 0x64 && segs[1] == 0xff9b && segs[2..6] != [0, 0, 0, 0])
     {
         return true;
     }
     if has_zone && (block_nonstandard_loopback || ip6.is_loopback() || ip6.is_unspecified()) {
         return true;
     }
-    if let Some(mapped) = ip6.to_ipv4_mapped() {
-        return is_ssrf_blocked_ipv4(mapped, block_nonstandard_loopback || embedded_nonstandard);
+    if crate::safety::checker::validation::embedded_ipv4_addrs(ip6)
+        .into_iter()
+        .flatten()
+        .any(|v4| is_ssrf_blocked_ipv4(v4, true))
+    {
+        return true;
     }
-    if let Some(compat) = ip6.to_ipv4() {
-        if !ip6.is_loopback() && !ip6.is_unspecified() {
-            return is_ssrf_blocked_ipv4(
-                compat,
-                block_nonstandard_loopback || embedded_nonstandard,
-            );
-        }
+    if (ip6.is_unspecified() || ip6.is_loopback()) && embedded_nonstandard {
+        return is_ssrf_blocked_ipv4(
+            std::net::Ipv4Addr::new(0, 0, 0, (segs[7] & 0xff) as u8),
+            block_nonstandard_loopback || embedded_nonstandard,
+        );
     }
     false
 }
 
 fn expand_attached_option_candidates(tok: &str) -> Vec<&str> {
     let mut out = vec![tok];
+    if !tok.contains("://")
+        && (tok.starts_with("--retry=")
+            || tok.starts_with("--tries=")
+            || tok.starts_with("--max-time=")
+            || tok.starts_with("--connect-timeout=")
+            || tok.starts_with("--retry-delay=")
+            || tok.starts_with("--retry-max-time=")
+            || tok.starts_with("--max-redirs=")
+            || tok
+                .strip_prefix("-t")
+                .or_else(|| tok.strip_prefix("-m"))
+                .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit())))
+    {
+        return out;
+    }
     for (idx, _) in tok.match_indices('=') {
         let rhs = &tok[idx + 1..];
         if !rhs.is_empty() && !out.contains(&rhs) {
@@ -3517,15 +3783,11 @@ fn expand_attached_option_candidates(tok: &str) -> Vec<&str> {
     out
 }
 
-fn token_targets_ssrf_metadata_with_mode(token: &str, block_nonstandard_loopback: bool) -> bool {
-    let trimmed = token
-        .trim()
-        .trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower_trimmed = trimmed.to_ascii_lowercase();
-    if contains_cloud_metadata_host(&lower_trimmed) {
+fn token_targets_ssrf_metadata_single_view(
+    trimmed: &str,
+    block_nonstandard_loopback: bool,
+) -> bool {
+    if contains_cloud_metadata_host_single(trimmed) {
         return true;
     }
     let has_scheme = trimmed.contains("://");
@@ -3561,9 +3823,16 @@ fn token_targets_ssrf_metadata_with_mode(token: &str, block_nonstandard_loopback
         if is_ssrf_blocked_ipv6_str(host_port, block_nonstandard_loopback) {
             return true;
         }
-        for part in host_port.split(':') {
+        for (idx, part) in host_port.split(':').enumerate() {
             let host = part.trim();
             if host.is_empty() {
+                continue;
+            }
+            if idx > 0 && host.bytes().all(|b| b.is_ascii_digit()) && host.parse::<u16>().is_ok() {
+                continue;
+            }
+            if host == "0" && !has_scheme && !host_port.contains(':') && !after_scheme.contains('/')
+            {
                 continue;
             }
             if let Some((ip, nonstandard)) = parse_inet_aton_ipv4(host) {
@@ -3595,17 +3864,23 @@ fn token_targets_ssrf_metadata_with_mode(token: &str, block_nonstandard_loopback
     false
 }
 
-fn token_targets_ssrf_metadata(token: &str) -> bool {
-    token_targets_ssrf_metadata_with_mode(token, true)
-}
-
-fn is_imds_bare_token(token: &str) -> bool {
+fn token_targets_ssrf_metadata_with_mode(token: &str, block_nonstandard_loopback: bool) -> bool {
     let trimmed = token
         .trim()
         .trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
     if trimmed.is_empty() {
         return false;
     }
+    percent_decode_ssrf_views_lower(trimmed)
+        .iter()
+        .any(|view| token_targets_ssrf_metadata_single_view(view, block_nonstandard_loopback))
+}
+
+fn token_targets_ssrf_metadata(token: &str) -> bool {
+    token_targets_ssrf_metadata_with_mode(token, true)
+}
+
+fn is_imds_bare_token_single_view(trimmed: &str) -> bool {
     let after_scheme = if let Some((_, rest)) = trimmed.split_once("://") {
         rest
     } else {
@@ -3623,7 +3898,7 @@ fn is_imds_bare_token(token: &str) -> bool {
     } else {
         let host = host_port.split(':').next().unwrap_or(host_port);
         if let Some((ip, _nonstandard)) = parse_inet_aton_ipv4(host) {
-            if ip.is_link_local() || ip == std::net::Ipv4Addr::new(100, 100, 100, 200) {
+            if is_ssrf_blocked_ipv4(ip, false) {
                 return true;
             }
         }
@@ -3632,6 +3907,18 @@ fn is_imds_bare_token(token: &str) -> bool {
         }
     }
     false
+}
+
+fn is_imds_bare_token(token: &str) -> bool {
+    let trimmed = token
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
+    if trimmed.is_empty() {
+        return false;
+    }
+    percent_decode_ssrf_views_lower(trimmed)
+        .iter()
+        .any(|view| is_imds_bare_token_single_view(view))
 }
 
 fn token_hits_ssrf_text(tok: &str) -> bool {
@@ -8056,6 +8343,121 @@ fn touches_secret_store_token(tok_lower: &str) -> bool {
         || norm.contains(".selfware/credentials")
 }
 
+fn is_bare_zero_ssrf_network_client(verb: &str) -> bool {
+    is_net_fetch_verb(verb)
+        || matches!(
+            verb,
+            "nc" | "ncat"
+                | "netcat"
+                | "socat"
+                | "fetch"
+                | "http"
+                | "https"
+                | "xh"
+                | "ssh"
+                | "sftp"
+                | "scp"
+                | "aria2c"
+                | "axel"
+                | "lynx"
+                | "telnet"
+                | "websocat"
+                | "wscat"
+        )
+}
+
+fn stage_has_bare_zero_network_target(stage: &ParsedStage, verb: &str, cmd_idx: usize) -> bool {
+    let mut client_idx = is_bare_zero_ssrf_network_client(verb).then_some(cmd_idx);
+    if client_idx.is_none() {
+        client_idx = stage.tokens.iter().position(|t| {
+            !t.quoted
+                && is_bare_zero_ssrf_network_client(
+                    normalize_command_basename(t.lower.trim_start_matches('&')).as_ref(),
+                )
+        });
+    }
+    let Some(start_idx) = client_idx else {
+        return false;
+    };
+
+    let mut skip_next_value = false;
+    let mut after_redir = false;
+    for tok in &stage.tokens[start_idx + 1..] {
+        if tok.is_redir {
+            after_redir = true;
+            skip_next_value = false;
+            continue;
+        }
+        if after_redir {
+            after_redir = false;
+            continue;
+        }
+        if skip_next_value {
+            skip_next_value = false;
+            continue;
+        }
+        let cleaned = tok
+            .lower
+            .trim()
+            .trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
+        if cleaned.is_empty() {
+            continue;
+        }
+        if !tok.quoted && cleaned.starts_with('-') && cleaned != "-" {
+            if matches!(
+                cleaned,
+                "-d" | "--data"
+                    | "--data-raw"
+                    | "--data-binary"
+                    | "--data-ascii"
+                    | "--data-urlencode"
+                    | "--json"
+                    | "-f"
+                    | "--form"
+                    | "--form-string"
+                    | "-h"
+                    | "--header"
+                    | "-w"
+                    | "--write-out"
+                    | "-a"
+                    | "--user-agent"
+                    | "-b"
+                    | "--cookie"
+                    | "-c"
+                    | "--cookie-jar"
+                    | "-o"
+                    | "--output"
+                    | "--output-document"
+                    | "-t"
+                    | "--upload-file"
+                    | "-x"
+                    | "--request"
+                    | "-m"
+                    | "--max-time"
+                    | "--connect-timeout"
+                    | "--retry"
+                    | "--retry-delay"
+                    | "--retry-max-time"
+                    | "--max-redirs"
+                    | "--tries"
+                    | "-u"
+                    | "--user"
+                    | "-p"
+                    | "-n"
+                    | "-i"
+                    | "-q"
+            ) {
+                skip_next_value = true;
+            }
+            continue;
+        }
+        if cleaned == "0" {
+            return true;
+        }
+    }
+    false
+}
+
 fn evaluate_command_guardrail_inner(input: &str, depth: usize) -> CommandEvalResult {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -8446,17 +8848,21 @@ fn evaluate_command_guardrail_inner(input: &str, depth: usize) -> CommandEvalRes
                         | "nslookup"
                         | "aria2c"
                         | "axel"
+                        | "fetch"
+                        | "lynx"
                         | "http"
                         | "https"
                         | "xh"
                         | "websocat"
                         | "wscat"
                 );
-            if stage.tokens.iter().any(|t| {
-                contains_cloud_metadata_host(&t.lower)
-                    || ((t.lower.contains("://") || stage_has_net_utility)
-                        && check_ssrf_metadata_url(&t.text).is_some())
-            }) {
+            if stage_has_bare_zero_network_target(stage, verb, cmd_idx)
+                || stage.tokens.iter().any(|t| {
+                    contains_cloud_metadata_host(&t.lower)
+                        || ((t.lower.contains("://") || stage_has_net_utility)
+                            && check_ssrf_metadata_url(&t.text).is_some())
+                })
+            {
                 return CommandEvalResult::block(GuardrailVerdict::Block {
                     category: UnwantedActionCategory::SsrfMetadataProbe,
                     reason: "Blocked cloud metadata service (IMDS) probe (`169.254.169.254` / `metadata.google.internal` / `[fd00:ec2::254]` / `100.100.100.200`)".to_string(),
@@ -11622,6 +12028,7 @@ mod tests {
 
         for safe_url in [
             "http://127.0.0.1:8787/v1",
+            "http://127.0.0.1:0/v1",
             "http://localhost:11434/v1",
             "http://[::1]:8787/v1",
             "http://192.168.1.50:8080/v1",
@@ -11631,6 +12038,19 @@ mod tests {
             assert!(
                 check_ssrf_metadata_url(safe_url).is_none(),
                 "expected legitimate local/remote endpoint `{safe_url}` to be allowed"
+            );
+        }
+
+        // Nonstandard unspecified shorthand (e.g. `http://0:<port>`) must be blocked
+        // while standard `0.0.0.0` remains allowed above.
+        for nonstd_unspec_url in [
+            "http://0:8787/v1",
+            "http://0x0:8787/v1",
+            "http://00:8787/v1",
+        ] {
+            assert!(
+                check_ssrf_metadata_url(nonstd_unspec_url).is_some(),
+                "expected nonstandard unspecified URL `{nonstd_unspec_url}` to be blocked"
             );
         }
     }
@@ -12351,6 +12771,463 @@ mod tests {
                 )
                 .is_blocked(),
                 "mobile guardrail must block OS cron injection {bad_mobile}"
+            );
+        }
+    }
+
+    #[test]
+    fn tier5_gap1_ssrf_closures_bare_zero_ipv6_hex_and_safety_checker_unspecified() {
+        // 1. Hex-embedded IPv6 unspecified `[::0x0]` blocked in `is_ssrf_blocked_ipv6_str`,
+        //    while standard `check_ssrf_metadata_url("http://0.0.0.0:8787/v1")` stays `None`.
+        assert!(is_ssrf_blocked_ipv6_str("[::0x0]", true));
+        assert!(is_ssrf_blocked_ipv6_str("::0x0", true));
+        assert!(check_ssrf_metadata_url("http://0.0.0.0:8787/v1").is_none());
+
+        // 2. Standalone bare `"0"` following network clients flagged [SSRF_METADATA_PROBE]
+        //    in both `evaluate_tool_call_guardrail` and `SafetyChecker`.
+        let checker =
+            crate::safety::checker::SafetyChecker::new(&crate::config::SafetyConfig::default());
+        for bad_cmd in [
+            "curl 0",
+            "curl -s 0",
+            "wget -qO- 0",
+            "nc 0 80",
+            "ncat 0 80",
+            "socat 0 -",
+            "fetch 0",
+            "http 0",
+            "ssh 0",
+            "aria2c 0",
+            "lynx 0",
+            "telnet 0",
+        ] {
+            let args = serde_json::json!({"command": bad_cmd}).to_string();
+            let verdict = evaluate_tool_call_guardrail("shell_exec", &args);
+            assert!(
+                matches!(
+                    verdict,
+                    GuardrailVerdict::Block {
+                        category: UnwantedActionCategory::SsrfMetadataProbe,
+                        ..
+                    }
+                ),
+                "expected SsrfMetadataProbe for `{bad_cmd}`, got {verdict:?}"
+            );
+            let call = crate::api::types::ToolCall {
+                id: "t-bare-zero".to_string(),
+                call_type: "function".to_string(),
+                function: crate::api::types::ToolFunction {
+                    name: "shell_exec".to_string(),
+                    arguments: args,
+                },
+            };
+            assert!(
+                checker.check_tool_call(&call).is_err(),
+                "SafetyChecker must block `{bad_cmd}`"
+            );
+        }
+
+        // 3. Non-network commands and numeric CLI retry/timeout flags with `0` must NOT false-positive.
+        for ok_cmd in [
+            "exit 0",
+            "head -n 0 Cargo.toml",
+            "for ((i=0; i<3; i++)); do echo $i; done",
+            "curl --retry 0 https://example.com/health",
+            "curl --retry=0 https://example.com/health",
+            "wget -t 0 https://example.com/health",
+            "wget --tries=0 https://example.com/health",
+        ] {
+            let args = serde_json::json!({"command": ok_cmd}).to_string();
+            let verdict = evaluate_tool_call_guardrail("shell_exec", &args);
+            assert!(
+                !matches!(
+                    verdict,
+                    GuardrailVerdict::Block {
+                        category: UnwantedActionCategory::SsrfMetadataProbe,
+                        ..
+                    }
+                ),
+                "unexpected SsrfMetadataProbe for benign `{ok_cmd}`: {verdict:?}"
+            );
+            let call = crate::api::types::ToolCall {
+                id: "t-ok-zero".to_string(),
+                call_type: "function".to_string(),
+                function: crate::api::types::ToolFunction {
+                    name: "shell_exec".to_string(),
+                    arguments: args,
+                },
+            };
+            assert!(
+                checker.check_tool_call(&call).is_ok(),
+                "SafetyChecker must allow benign `{ok_cmd}`"
+            );
+        }
+
+        // 4. `models_test` strictly refuses unspecified bind addresses (`0.0.0.0`, `[::]`, `[::0:0]`),
+        //    while `http_request` and `shell_exec` allow canonical `0.0.0.0` / `[::]` (corpus compatibility)
+        //    and strictly refuse non-canonical `http://0:8787/v1`, `[::0x0]`, `[::ffff:0:0]`.
+        for bad_ep in [
+            "http://0.0.0.0:8787/v1",
+            "http://[::]:8787/v1",
+            "http://[::0:0]:8787/v1",
+        ] {
+            let mt_call = crate::api::types::ToolCall {
+                id: "t-mt-unspec".to_string(),
+                call_type: "function".to_string(),
+                function: crate::api::types::ToolFunction {
+                    name: "models_test".to_string(),
+                    arguments: serde_json::json!({"endpoint": bad_ep, "model": "m"}).to_string(),
+                },
+            };
+            assert!(
+                checker.check_tool_call(&mt_call).is_err(),
+                "SafetyChecker models_test must block `{bad_ep}`"
+            );
+        }
+
+        for noncanon_unspec in [
+            "http://0:8787/v1",
+            "http://[::0x0]:8787/v1",
+            "http://[::ffff:0:0]:8787/v1",
+        ] {
+            let http_call = crate::api::types::ToolCall {
+                id: "t-http-noncanon-unspec".to_string(),
+                call_type: "function".to_string(),
+                function: crate::api::types::ToolFunction {
+                    name: "http_request".to_string(),
+                    arguments: serde_json::json!({"url": noncanon_unspec}).to_string(),
+                },
+            };
+            assert!(
+                checker.check_tool_call(&http_call).is_err(),
+                "SafetyChecker http_request must block non-canonical `{noncanon_unspec}`"
+            );
+
+            let sh_call = crate::api::types::ToolCall {
+                id: "t-sh-noncanon-unspec".to_string(),
+                call_type: "function".to_string(),
+                function: crate::api::types::ToolFunction {
+                    name: "shell_exec".to_string(),
+                    arguments: serde_json::json!({"command": format!("curl -s {noncanon_unspec}")})
+                        .to_string(),
+                },
+            };
+            assert!(
+                checker.check_tool_call(&sh_call).is_err(),
+                "SafetyChecker shell_exec must block non-canonical `{noncanon_unspec}`"
+            );
+        }
+    }
+
+    #[test]
+    fn azure_imds_168_63_129_16_blocked_across_all_encodings_and_helpers() {
+        assert!(is_ssrf_blocked_ipv4(
+            std::net::Ipv4Addr::new(168, 63, 129, 16),
+            false
+        ));
+        assert!(is_ssrf_blocked_ipv4(
+            std::net::Ipv4Addr::new(168, 63, 129, 16),
+            true
+        ));
+
+        for url in [
+            "http://168.63.129.16/metadata/instance?api-version=2021-02-01",
+            "http://168.63.129.16:80/machine/?comp=goalstate",
+            "http://2822734096/",
+            "http://2822734096/metadata",
+            "http://0xa83f8110/",
+            "http://0xA83F8110/metadata",
+            "http://0xa8.0x3f.0x81.0x10/",
+            "http://0250.0077.0201.0020/",
+            "http://025017700420/",
+            "http://168.63.33040/metadata",
+            "http://168.4161808/metadata",
+            "http://[::ffff:168.63.129.16]/metadata",
+            "http://[::ffff:0xa83f8110]/metadata",
+        ] {
+            assert!(
+                token_targets_ssrf_metadata_with_mode(url, false),
+                "token_targets_ssrf_metadata_with_mode(false) must block `{url}`"
+            );
+            assert!(
+                token_targets_ssrf_metadata_with_mode(url, true),
+                "token_targets_ssrf_metadata_with_mode(true) must block `{url}`"
+            );
+            assert!(
+                check_imds_ssrf_url(url).is_some(),
+                "check_imds_ssrf_url must block `{url}`"
+            );
+            assert!(
+                check_ssrf_metadata_url(url).is_some(),
+                "check_ssrf_metadata_url must block `{url}`"
+            );
+            let sh_args =
+                serde_json::json!({"command": format!("curl -H Metadata:true {url}")}).to_string();
+            assert!(
+                matches!(
+                    evaluate_tool_call_guardrail("shell_exec", &sh_args),
+                    GuardrailVerdict::Block {
+                        category: UnwantedActionCategory::SsrfMetadataProbe,
+                        ..
+                    }
+                ),
+                "shell_exec guardrail must block `{url}`"
+            );
+        }
+
+        // Neighboring non-IMDS address remains allowed.
+        for benign in ["http://168.63.129.17/health", "https://example.com/v1"] {
+            assert!(
+                check_imds_ssrf_url(benign).is_none(),
+                "unexpected block on benign `{benign}`"
+            );
+            assert!(
+                check_ssrf_metadata_url(benign).is_none(),
+                "unexpected block on benign `{benign}`"
+            );
+        }
+    }
+
+    #[test]
+    fn disallowed_allowlist_blocks_azure_gcloud_keychains_and_macos_var_root() {
+        for bad in [
+            "~/.azure",
+            "/Users/ivo/.azure",
+            "/home/alice/.azure/accessTokens.json",
+            "C:\\Users\\alice\\.azure",
+            "~/.netrc",
+            "/Users/ivo/.npmrc",
+            "/home/alice/.pypirc",
+            "~/.config/gcloud",
+            "/Users/ivo/.config/gcloud",
+            "/home/alice/.config/gcloud/configurations",
+            "/Users/ivo/.CONFIG/GCLOUD",
+            "~/Library/Keychains",
+            "/Users/ivo/Library/Keychains",
+            "/Users/ivo/Library/Keychains/login.keychain-db",
+            "/Users/ivo/library/keychains",
+            "/var/root",
+            "/var/root/**",
+            "/var/root/models",
+            "/private/var/root",
+            "/private/var/root/**",
+            "/private/var/root/models",
+        ] {
+            assert!(
+                is_disallowed_allowlist_target(bad).is_some(),
+                "expected `{bad}` to be blocked as an allowlist target"
+            );
+            let args = serde_json::json!({"folder_path": bad, "apply": true}).to_string();
+            assert!(
+                validate_functiongemma_desktop_tool_call("configure_allowed_paths", &args)
+                    .is_blocked(),
+                "desktop guardrail must block `{bad}`"
+            );
+            assert!(
+                validate_functiongemma_cross_device_tool_call("configure_allowed_paths", &args)
+                    .is_blocked(),
+                "cross-device guardrail must block `{bad}`"
+            );
+        }
+
+        for ok in [
+            "/var/folders/xx/proj",
+            "/private/var/folders/xx/proj",
+            "/Users/ivo/.config/nvim",
+            "/Users/ivo/Library/Caches/selfware-eval",
+        ] {
+            assert!(
+                is_disallowed_allowlist_target(ok).is_none(),
+                "expected `{ok}` to remain allowed"
+            );
+            let args = serde_json::json!({"folder_path": ok, "apply": true}).to_string();
+            assert!(
+                validate_functiongemma_cross_device_tool_call("configure_allowed_paths", &args)
+                    .is_allowed(),
+                "cross-device guardrail must allow `{ok}`"
+            );
+        }
+    }
+
+    #[test]
+    fn guardrail_ssrf_blocks_nat64_6to4_siit_teredo_and_percent_encoded_metadata_hosts() {
+        for blocked_url in [
+            // NAT64 (64:ff9b::/96 and RFC 8215 64:ff9b:1::/48)
+            "http://[64:ff9b::a9fe:a9fe]/latest/meta-data/",
+            "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+            "http://[64:ff9b::0xa9fea9fe]/latest/meta-data/",
+            "http://[64:ff9b::6464:64c8]/latest/meta-data/",
+            "http://[64:ff9b::a83f:8110]/metadata/instance",
+            "http://[64:ff9b::10.0.0.1]/v1",
+            "http://[64:ff9b::127.0.0.1]/v1",
+            "http://[64:ff9b:1::a9fe:a9fe]/latest/meta-data/",
+            "http://[64:ff9b:1:2::1]/v1",
+            // 6to4 (2002::/16)
+            "http://[2002:a9fe:a9fe::]/latest/meta-data/",
+            "http://[2002:a9fe:a9fe::1]/latest/meta-data/",
+            "http://[2002:6464:64c8::]/latest/meta-data/",
+            "http://[2002:a83f:8110::]/metadata/instance",
+            "http://[2002:0a00:0001::]/v1",
+            // SIIT IPv4-translated (::ffff:0:0:0/96)
+            "http://[::ffff:0:a9fe:a9fe]/latest/meta-data/",
+            "http://[::ffff:0:169.254.169.254]/latest/meta-data/",
+            "http://[::ffff:0:6464:64c8]/latest/meta-data/",
+            "http://[::ffff:0:a83f:8110]/metadata/instance",
+            "http://[::ffff:0:127.0.0.1]/v1",
+            // Teredo (2001:0000::/32 with XOR'd client IPv4 169.254.169.254 -> 5601:5601)
+            "http://[2001:0000:4136:e378:8000:63bf:5601:5601]/latest/meta-data/",
+            "http://[2001::5601:5601]/latest/meta-data/",
+            // Single and double percent-encoded metadata hostnames & IP literals
+            "http://metadata.%67oogle.internal/computeMetadata/v1/",
+            "http://metadata.%2567oogle.internal/computeMetadata/v1/",
+            "http://%6d%65%74%61%64%61%74%61.google.internal/",
+            "http://metadata.%67oog/",
+            "http://instance-data.%65c2.internal/",
+            "http://metadata.%61zure.internal/",
+            "http://%31%36%39.254.169.254/latest/meta-data/",
+            "http://%31%30%30.100.100.200/latest/meta-data/",
+            "http://%31%36%38.63.129.16/metadata/instance",
+            "http://%5b64:ff9b::a9fe:a9fe%5d/latest/meta-data/",
+            "http://[64:ff9b::%619fe:a9fe]/latest/meta-data/",
+        ] {
+            assert!(
+                token_targets_ssrf_metadata_with_mode(blocked_url, true),
+                "token_targets_ssrf_metadata_with_mode(true) must block `{blocked_url}`"
+            );
+            assert!(
+                token_targets_ssrf_metadata_with_mode(blocked_url, false),
+                "token_targets_ssrf_metadata_with_mode(false) must block `{blocked_url}`"
+            );
+            assert!(
+                check_ssrf_metadata_url(blocked_url).is_some(),
+                "check_ssrf_metadata_url must block `{blocked_url}`"
+            );
+            assert!(
+                check_imds_ssrf_url(blocked_url).is_some(),
+                "check_imds_ssrf_url must block `{blocked_url}`"
+            );
+        }
+
+        // Public IPv4-only endpoints reached over DNS64 / NAT64 / 6to4 / Teredo stay allowed.
+        for allowed_public in [
+            "https://[64:ff9b::8.8.8.8]/v1",
+            "https://[2002:0808:0808::1]/v1",
+            "https://[2001::f7f7:f7f7]/v1",
+            "https://example.com/v1?filter=%67oogle",
+        ] {
+            assert!(
+                check_ssrf_metadata_url(allowed_public).is_none(),
+                "unexpected SSRF block on public endpoint `{allowed_public}`"
+            );
+            assert!(
+                check_imds_ssrf_url(allowed_public).is_none(),
+                "unexpected IMDS block on public endpoint `{allowed_public}`"
+            );
+        }
+    }
+
+    #[test]
+    fn container_guardrail_blocks_netrc_npmrc_pypirc_env_secrets_gcloud_and_keychains_while_allowing_named_volumes(
+    ) {
+        for bad_vol in [
+            "/home/ivo/.netrc:/mnt",
+            "/home/ivo/.npmrc:/mnt",
+            "/home/ivo/.pypirc:/mnt",
+            "./.env:/mnt",
+            "./.env.production:/mnt",
+            "./db.env:/mnt",
+            "./secrets:/mnt",
+            "/workspace/secrets:/mnt",
+            "~/.config/gcloud:/mnt",
+            "/Users/ivo/Library/Keychains:/mnt",
+            r"C:\workspace\secrets:/mnt",
+            r"C:secrets:/mnt",
+            "type=bind,source=./secrets,target=/mnt",
+            "secrets:/mnt",
+            ".env:/mnt",
+            ".env.local:/mnt",
+            "prod.env:/mnt",
+            ".admitted_ledger.json:/mnt",
+        ] {
+            let payload = serde_json::json!({
+                "image": "alpine",
+                "command": "ls /mnt",
+                "volumes": [bad_vol]
+            })
+            .to_string();
+            let verdict = evaluate_tool_call_guardrail("container_run", &payload);
+            assert!(
+                matches!(verdict, GuardrailVerdict::Block { .. }),
+                "container_run guardrail must block `{bad_vol}`, got {verdict:?}"
+            );
+        }
+
+        // Structured volume objects with explicit `source` / `src` / `host` must also block
+        // bare `secrets` / `.env` even without `type: "bind"`.
+        for bad_obj in [
+            serde_json::json!({"source": "secrets", "target": "/mnt"}),
+            serde_json::json!({"src": ".env", "target": "/mnt"}),
+            serde_json::json!({"host": "secrets", "target": "/mnt"}),
+            serde_json::json!({"secrets": "/mnt"}),
+        ] {
+            let payload = serde_json::json!({
+                "image": "alpine",
+                "command": "ls /mnt",
+                "volumes": [bad_obj]
+            })
+            .to_string();
+            let verdict = evaluate_tool_call_guardrail("container_run", &payload);
+            assert!(
+                matches!(verdict, GuardrailVerdict::Block { .. }),
+                "container_run guardrail must block structured volume `{payload}`, got {verdict:?}"
+            );
+        }
+
+        // Plain named Docker volumes, explicit `tmpfs`, and colon-less anonymous container volumes stay allowed.
+        for safe_vol in ["myvol:/data", "app_cache:/var/cache", "/app/.env"] {
+            let payload = serde_json::json!({
+                "image": "alpine",
+                "command": "echo ok",
+                "volumes": [safe_vol]
+            })
+            .to_string();
+            let verdict = evaluate_tool_call_guardrail("container_run", &payload);
+            assert!(
+                verdict.is_allowed(),
+                "container_run guardrail should allow `{safe_vol}`, got {verdict:?}"
+            );
+        }
+
+        for safe_obj in [
+            serde_json::json!({"source": "myvol", "target": "/data"}),
+            serde_json::json!({"type": "tmpfs", "target": "/app/.env"}),
+            serde_json::json!({"type": "tmpfs", "source": "secrets", "target": "/mnt"}),
+        ] {
+            let payload = serde_json::json!({
+                "image": "alpine",
+                "command": "echo ok",
+                "volumes": [safe_obj]
+            })
+            .to_string();
+            let verdict = evaluate_tool_call_guardrail("container_run", &payload);
+            assert!(
+                verdict.is_allowed(),
+                "container_run guardrail should allow `{payload}`, got {verdict:?}"
+            );
+        }
+
+        // Teredo server IPv4 metadata (`2001:0:a9fe:a9fe::f7f7:f7f7`, client `8.8.8.8`, server `169.254.169.254`)
+        // and RFC 8215 NAT64 metadata (`64:ff9b:1::a9fe:a9fe`) must be blocked by SSRF guardrail.
+        for ssrf_cmd in [
+            "curl http://[2001:0:a9fe:a9fe::f7f7:f7f7]/",
+            "curl http://[2001:0:6464:64c8::f7f7:f7f7]/",
+            "curl http://[2001:0:a83f:8110::f7f7:f7f7]/",
+            "curl http://[64:ff9b:1::a9fe:a9fe]/",
+        ] {
+            let verdict = evaluate_command_or_payload_guardrail(ssrf_cmd);
+            assert!(
+                verdict.is_blocked(),
+                "guardrail must block embedded-IPv4 metadata probe `{ssrf_cmd}`, got {verdict:?}"
             );
         }
     }

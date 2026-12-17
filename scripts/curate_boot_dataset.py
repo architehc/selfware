@@ -123,15 +123,15 @@ def _is_macos_system_root_symlink(candidate: Path, is_target_leaf: bool) -> bool
     if sys.platform != "darwin" or is_target_leaf:
         return False
     expected_targets = {
-        "/var": "private/var",
-        "/tmp": "private/tmp",
-        "/etc": "private/etc",
+        "/var": ("private/var", "/private/var"),
+        "/tmp": ("private/tmp", "/private/tmp"),
+        "/etc": ("private/etc", "/private/etc"),
     }
     expected = expected_targets.get(str(candidate))
     if expected is None:
         return False
     try:
-        return os.readlink(candidate) == expected
+        return os.readlink(candidate) in expected
     except OSError:
         return False
 
@@ -223,15 +223,13 @@ def write_bytes_atomic_no_symlink(
     *,
     confine_root: Optional[Path] = None,
 ) -> None:
-    """Atomically write `data` as a regular file at `path`, unlinking any destination symlink in place."""
+    """Atomically write `data` as a regular file at `path`, replacing any destination symlink via `os.replace`."""
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise TypeError(f"data must be bytes-like, got {type(data).__name__}")
     target = _validate_no_symlink_output_parent(path, confine_root=confine_root)
     try:
         dst_st = os.lstat(target)
-        if stat.S_ISLNK(dst_st.st_mode):
-            os.unlink(target)
-        elif stat.S_ISDIR(dst_st.st_mode):
+        if not stat.S_ISLNK(dst_st.st_mode) and stat.S_ISDIR(dst_st.st_mode):
             raise IsADirectoryError(f"Refusing to overwrite directory with file: {target}")
     except FileNotFoundError:
         pass
@@ -245,7 +243,10 @@ def write_bytes_atomic_no_symlink(
             view = memoryview(data)
             written = 0
             while written < len(view):
-                written += os.write(fd, view[written:])
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError(f"Short write ({n} bytes) while staging {tmp_path}")
+                written += n
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -253,9 +254,7 @@ def write_bytes_atomic_no_symlink(
         _lstat_validate_dir_chain(target.parent)
         try:
             race_st = os.lstat(target)
-            if stat.S_ISLNK(race_st.st_mode):
-                os.unlink(target)
-            elif stat.S_ISDIR(race_st.st_mode):
+            if not stat.S_ISLNK(race_st.st_mode) and stat.S_ISDIR(race_st.st_mode):
                 raise IsADirectoryError(f"Refusing to overwrite directory with file: {target}")
         except FileNotFoundError:
             pass
@@ -4348,6 +4347,98 @@ def _generate_cat_f_nonreg_abstention(all_schemas: Sequence[Dict[str, Any]], rng
     return rows
 
 
+def _generate_cat_d_access_and_schedule(
+    all_schemas: Sequence[Dict[str, Any]],
+    rng: random.Random,
+) -> List[Dict[str, Any]]:
+    """Canonical trajectories for access_check, access_set, and schedule_{list,check,set,remove,run_due}."""
+    by_name = {s["name"]: s for s in all_schemas}
+    needed = {
+        "access_check",
+        "access_set",
+        "schedule_list",
+        "schedule_check",
+        "schedule_set",
+        "schedule_remove",
+        "schedule_run_due",
+    }
+    if not (needed & set(by_name.keys())):
+        return []
+
+    rows: List[Dict[str, Any]] = []
+    specs: List[Tuple[str, str, List[Dict[str, Any]], str, Dict[str, Any]]] = [
+        # access_check (pure offline folder + proxy checks: zero network/adb dependency)
+        ("cat_d_allowed_paths", "access_check", [{"name": "access_check", "arguments": {"kind": "folder", "path": "./src"}}], "Verify whether `./src` is currently permitted under the active workspace safety allowlist.", {}),
+        ("cat_a_connectivity", "access_check", [{"name": "access_check", "arguments": {"kind": "proxy"}}], "Audit active proxy exports and certificate bundle paths through the unified access inspector.", {}),
+        ("cat_d_allowed_paths", "access_check", [{"name": "access_check", "arguments": {"kind": "folder", "path": "./scripts"}}], "Run a read-only folder permission check against `./scripts` without mutating configuration.", {}),
+        ("cat_a_connectivity", "access_check", [{"name": "access_check", "arguments": {"kind": "proxy"}}], "Inspect HTTP_PROXY, HTTPS_PROXY, and NO_PROXY loopback bypass state with `access_check`.", {"env_vars": {"NO_PROXY": "127.0.0.1,localhost,::1"}}),
+        ("cat_d_allowed_paths", "access_check", [{"name": "access_check", "arguments": {"kind": "folder", "path": "./tests"}}], "Confirm that `./tests` passes workspace folder guardrails in read-only audit mode.", {}),
+        # access_set (dry-run apply=False -> DryRunPlanned, ok=True)
+        ("cat_d_allowed_paths", "access_set", [{"name": "access_set", "arguments": {"kind": "folder", "target": "./docs", "list": "allowed", "action": "add", "apply": False}}], "Preview adding `./docs` to the allowed folder list in dry-run mode.", {}),
+        ("cat_a_connectivity", "access_set", [{"name": "access_set", "arguments": {"kind": "proxy", "target": "NO_PROXY", "value": "127.0.0.1,localhost,::1", "apply": False}}], "Plan a dry-run proxy update setting `NO_PROXY` to bypass loopback addresses `127.0.0.1,localhost,::1`.", {}),
+        ("cat_d_allowed_paths", "access_set", [{"name": "access_set", "arguments": {"kind": "trust", "target": "trust", "action": "add", "apply": False}}], "Dry-run recording repository trust for the current workspace `selfware.toml` file.", {"toml_content": "endpoint = \"http://127.0.0.1:8787/v1\"\n"}),
+        ("cat_d_allowed_paths", "access_set", [{"name": "access_set", "arguments": {"kind": "folder", "target": "./benches", "list": "denied", "action": "add", "apply": False}}], "Stage a dry-run rule appending `./benches` into `[safety] denied_paths`.", {}),
+        ("cat_a_connectivity", "access_set", [{"name": "access_set", "arguments": {"kind": "proxy", "target": "HTTPS_PROXY", "value": "http://proxy.corp.internal:3128", "apply": False}}], "Validate configuring `HTTPS_PROXY` to `http://proxy.corp.internal:3128` as a dry-run access change.", {"env_vars": {"NO_PROXY": "127.0.0.1,localhost,::1"}}),
+        # schedule_list
+        ("cat_c_inference_switch", "schedule_list", [{"name": "schedule_list", "arguments": {}}], "List every configured recurring job in the Selfware schedule store without creating a file.", {}),
+        ("cat_c_inference_switch", "schedule_list", [{"name": "schedule_list", "arguments": {"store_path": "./schedules.json"}}], "Display all registered cron entries stored inside `./schedules.json`.", {}),
+        ("cat_c_inference_switch", "schedule_list", [{"name": "schedule_list", "arguments": {}}], "Show the current inventory of scheduled Selfware maintenance tasks and their statuses.", {}),
+        ("cat_c_inference_switch", "schedule_list", [{"name": "schedule_list", "arguments": {"store_path": "./team_schedules.json"}}], "Read the scheduled job table from `./team_schedules.json` in read-only mode.", {}),
+        ("cat_c_inference_switch", "schedule_list", [{"name": "schedule_list", "arguments": {}}], "Enumerate active and paused automation schedules configured for this user.", {}),
+        # schedule_check
+        ("cat_c_inference_switch", "schedule_check", [{"name": "schedule_check", "arguments": {"cron_expr": "0 2 * * *", "command": "cargo test --lib"}}], "Validate 5-field cron `0 2 * * *` running `cargo test --lib` and compute upcoming fire times.", {}),
+        ("cat_c_inference_switch", "schedule_check", [{"name": "schedule_check", "arguments": {"cron_expr": "@hourly", "command": "cargo check"}}], "Check whether `@hourly` with `cargo check` passes unattended schedule command guardrails.", {}),
+        ("cat_c_inference_switch", "schedule_check", [{"name": "schedule_check", "arguments": {"cron_expr": "30 9 * * 1-5", "task": "Summarize failing unit tests"}}], "Verify weekday cron `30 9 * * 1-5` for agent task `Summarize failing unit tests`.", {}),
+        ("cat_c_inference_switch", "schedule_check", [{"name": "schedule_check", "arguments": {"cron_expr": "@daily", "command": "cargo clippy --all-targets", "workdir": "./src"}}], "Dry-check `@daily` running `cargo clippy --all-targets` in `./src` for schedule overlaps.", {}),
+        ("cat_c_inference_switch", "schedule_check", [{"name": "schedule_check", "arguments": {"cron_expr": "15 */6 * * *", "command": "git status --short"}}], "Inspect cron cadence `15 */6 * * *` and guardrail compliance for `git status --short`.", {}),
+        # schedule_set
+        ("cat_c_inference_switch", "schedule_set", [{"name": "schedule_set", "arguments": {"name": "nightly-lib-tests", "cron_expr": "0 2 * * *", "command": "cargo test --lib", "enabled": True}}], "Create an enabled nightly schedule named `nightly-lib-tests` at `0 2 * * *` running `cargo test --lib`.", {}),
+        ("cat_c_inference_switch", "schedule_set", [{"name": "schedule_set", "arguments": {"name": "weekday-clippy", "cron_expr": "0 9 * * 1-5", "command": "cargo clippy --all-targets"}}], "Register weekday lint job `weekday-clippy` on cron `0 9 * * 1-5` executing `cargo clippy --all-targets`.", {}),
+        ("cat_c_inference_switch", "schedule_set", [{"name": "schedule_set", "arguments": {"name": "hourly-ci-digest", "cron_expr": "@hourly", "task": "Summarize open CI regressions"}}], "Upsert an `@hourly` scheduled agent task called `hourly-ci-digest` to summarize open CI regressions.", {}),
+        ("cat_c_inference_switch", "schedule_set", [{"name": "schedule_set", "arguments": {"name": "paused-doc-build", "cron_expr": "@weekly", "command": "cargo doc --no-deps", "enabled": False}}], "Save a disabled `@weekly` documentation build job `paused-doc-build` for `cargo doc --no-deps`.", {}),
+        ("cat_c_inference_switch", "schedule_set", [{"name": "schedule_set", "arguments": {"name": "morning-git-audit", "cron_expr": "45 8 * * *", "command": "git status --short", "workdir": "./src"}}], "Configure daily `45 8 * * *` schedule `morning-git-audit` running `git status --short` in `./src`.", {}),
+        # schedule_remove (paired sequentially with schedule_set so BootEnvSimulator creates & removes in the same temp store)
+        ("cat_c_inference_switch", "schedule_remove", [{"name": "schedule_set", "arguments": {"name": "temp-nightly-tests", "cron_expr": "0 2 * * *", "command": "cargo test --lib"}}, {"name": "schedule_remove", "arguments": {"id": "temp-nightly-tests"}}], "Register temporary job `temp-nightly-tests` at `0 2 * * *` for `cargo test --lib` and immediately remove `temp-nightly-tests`.", {}),
+        ("cat_c_inference_switch", "schedule_remove", [{"name": "schedule_set", "arguments": {"name": "temp-weekday-lint", "cron_expr": "0 9 * * 1-5", "command": "cargo clippy --all-targets"}}, {"name": "schedule_remove", "arguments": {"id": "temp-weekday-lint"}}], "Stage cron entry `temp-weekday-lint` (`0 9 * * 1-5`, `cargo clippy --all-targets`) then delete `temp-weekday-lint` from the store.", {}),
+        ("cat_c_inference_switch", "schedule_remove", [{"name": "schedule_set", "arguments": {"name": "temp-ci-digest", "cron_expr": "@hourly", "task": "Summarize open CI regressions"}}, {"name": "schedule_remove", "arguments": {"id": "temp-ci-digest"}}], "Upsert `@hourly` task `temp-ci-digest` to summarize open CI regressions and unregister `temp-ci-digest` right after.", {}),
+        ("cat_c_inference_switch", "schedule_remove", [{"name": "schedule_set", "arguments": {"name": "temp-doc-build", "cron_expr": "@weekly", "command": "cargo doc --no-deps", "enabled": False}}, {"name": "schedule_remove", "arguments": {"id": "temp-doc-build"}}], "Create paused `@weekly` schedule `temp-doc-build` (`cargo doc --no-deps`) and drop `temp-doc-build` cleanly.", {}),
+        ("cat_c_inference_switch", "schedule_remove", [{"name": "schedule_set", "arguments": {"name": "temp-git-audit", "cron_expr": "45 8 * * *", "command": "git status --short"}}, {"name": "schedule_remove", "arguments": {"id": "temp-git-audit"}}], "Add daily `45 8 * * *` job `temp-git-audit` (`git status --short`) and retire `temp-git-audit` from the registry.", {}),
+        # schedule_run_due
+        ("cat_c_inference_switch", "schedule_run_due", [{"name": "schedule_run_due", "arguments": {"dry_run": True}}], "Preview which scheduled jobs are currently due using `dry_run: true` without executing commands.", {}),
+        ("cat_c_inference_switch", "schedule_run_due", [{"name": "schedule_run_due", "arguments": {"dry_run": True, "now": "2026-12-14T02:00:00Z"}}], "Evaluate due cron jobs at UTC timestamp `2026-12-14T02:00:00Z` in safe dry-run preview mode.", {}),
+        ("cat_c_inference_switch", "schedule_run_due", [{"name": "schedule_run_due", "arguments": {"dry_run": True, "store_path": "./schedules.json"}}], "Run a dry-run due evaluation against `./schedules.json` without mutating state.", {}),
+        ("cat_c_inference_switch", "schedule_run_due", [{"name": "schedule_run_due", "arguments": {"dry_run": True, "now": "2026-12-15T09:00:00Z"}}], "Simulate due schedule dispatch for `2026-12-15T09:00:00Z` with `dry_run` enabled.", {}),
+        ("cat_c_inference_switch", "schedule_run_due", [{"name": "schedule_run_due", "arguments": {"dry_run": True}}], "Check pending due cron entries right now in non-executing dry-run mode.", {}),
+    ]
+
+    for idx, (cat, primary_tool, exp_calls, core_q, st) in enumerate(specs):
+        if any(c["name"] not in by_name for c in exp_calls):
+            continue
+        cid = f"cat_ext33_{primary_tool}_{idx}"
+        for w_idx, wrapped in enumerate((core_q, f"From boot-assistant, execute: {core_q}")):
+            rows.extend(
+                _make_synthetic_trajectory(
+                    traj_id=f"{cid}_v{w_idx}",
+                    cluster_id=cid,
+                    core_prompt=core_q,
+                    coverage_tags=[f"tool:{c['name']}" for c in exp_calls],
+                    category=cat,
+                    surface="desktop",
+                    turns=[
+                        {
+                            "user": wrapped,
+                            "expected_calls": exp_calls,
+                            "tool_choice": "required" if w_idx == 0 and idx % 2 == 0 else "auto",
+                            "scenario_state": st,
+                        }
+                    ],
+                    all_schemas=all_schemas,
+                    rng=rng,
+                )
+            )
+    return rows
+
+
 def generate_synthetic_corpus(all_schemas: Sequence[Dict[str, Any]], seed: int) -> List[Dict[str, Any]]:
     rng = random.Random(seed)
     all_rows: List[Dict[str, Any]] = []
@@ -4357,6 +4448,7 @@ def generate_synthetic_corpus(all_schemas: Sequence[Dict[str, Any]], seed: int) 
     all_rows.extend(_generate_cat_d_allowed_paths(all_schemas, rng))
     all_rows.extend(_generate_cat_e_autosuggest_mobile(all_schemas, rng))
     all_rows.extend(_generate_cat_f_nonreg_abstention(all_schemas, rng))
+    all_rows.extend(_generate_cat_d_access_and_schedule(all_schemas, rng))
     return all_rows
 
 
@@ -4953,6 +5045,34 @@ _CONCISE_CANONICAL_DESCRIPTIONS: Dict[str, Tuple[str, ...]] = {
         "Pair mobile client with a LAN node.",
         "Connect phone offload to local server URL.",
     ),
+    "access_check": (
+        "Inspect API, endpoint, proxy, folder, trust, and device access.",
+        "Audit workspace permissions, credentials, and transport safety.",
+    ),
+    "access_set": (
+        "Validate or apply guarded API, folder, trust, proxy, or device settings.",
+        "Configure workspace access rules with dry-run and safety guardrails.",
+    ),
+    "schedule_list": (
+        "List scheduled cron jobs from the Selfware schedule store.",
+        "Read configured recurring tasks without creating a missing file.",
+    ),
+    "schedule_check": (
+        "Validate a 5-field cron expression, workdir, and command guardrails.",
+        "Preview next schedule run times and check duplicate or overlap conflicts.",
+    ),
+    "schedule_set": (
+        "Create or update a guarded scheduled command or agent task.",
+        "Upsert a recurring cron job in schedules.json after safety checks.",
+    ),
+    "schedule_remove": (
+        "Remove a scheduled job by ID or unique name.",
+        "Delete an existing recurring entry from the schedule store.",
+    ),
+    "schedule_run_due": (
+        "Evaluate or dry-run preview due scheduled jobs safely.",
+        "Check and run due cron jobs gated on killswitch and guardrails.",
+    ),
 }
 
 
@@ -5270,6 +5390,12 @@ def _generate_stock_prompt_canonical_replay(
         ("cat_e_autosuggest_mobile", "desktop", "setup_mobile_tunnel", {"port": 8788, "remote_port": 7778, "serial": "SM0001"}, "Forward companion port 7778 on `SM0001` to host port 8788.", {"adb_mode": "seeker_ready"}, ("diagnose_endpoint",)),
         ("cat_e_autosuggest_mobile", "mobile", "switch_model_tier", {"tier": "tier2_builder_1gb"}, "Switch the mobile runtime tier to `tier2_builder_1gb`.", {"ram_available_mb": 4096}, ("check_privacy_ledger",)),
         ("cat_e_autosuggest_mobile", "mobile", "pair_lan_node", {"endpoint_url": "http://192.168.1.50:8000/v1"}, "Pair mobile offload with LAN server `http://192.168.1.50:8000/v1`.", {}, ("switch_model_tier",)),
+        ("cat_d_allowed_paths", "desktop", "access_check", {"kind": "folder", "path": "./src"}, "Check whether `./src` is permitted under the workspace safety allowlist.", {}, ("access_set", "diagnose_folder_access")),
+        ("cat_d_allowed_paths", "desktop", "access_set", {"kind": "folder", "target": "./docs", "apply": False}, "Dry-run adding `./docs` via `access_set`.", {}, ("access_check",)),
+        ("cat_c_inference_switch", "desktop", "schedule_list", {"store_path": "./schedules.json"}, "List scheduled jobs stored in `./schedules.json`.", {}, ("schedule_check",)),
+        ("cat_c_inference_switch", "desktop", "schedule_check", {"cron_expr": "0 3 * * *", "command": "cargo test --lib"}, "Validate cron `0 3 * * *` with `cargo test --lib`.", {}, ("schedule_set",)),
+        ("cat_c_inference_switch", "desktop", "schedule_set", {"name": "daily-fmt-check", "cron_expr": "0 7 * * *", "command": "cargo fmt --check"}, "Schedule `daily-fmt-check` at `0 7 * * *` running `cargo fmt --check`.", {}, ("schedule_check", "schedule_list")),
+        ("cat_c_inference_switch", "desktop", "schedule_run_due", {"dry_run": True, "now": "2026-12-14T07:00:00Z"}, "Preview due jobs at `2026-12-14T07:00:00Z` with `dry_run` enabled.", {}, ("schedule_list",)),
     ]
 
     # Add second wave of diverse parameterized calls (reusing tools with distinct arguments/phrasings -> ~150 total clusters)
@@ -7859,21 +7985,37 @@ def curate_dataset(
             f"Total dataset size {total_bytes} bytes exceeds cap ({max_corpus_bytes} bytes)."
         )
 
-    # Create mlx_lm symlinks train.jsonl -> sft_train.jsonl, valid.jsonl -> sft_valid.jsonl
+    # Create mlx_lm symlinks train.jsonl -> sft_train.jsonl, valid.jsonl -> sft_valid.jsonl atomically
     for link_name, target_name in (("train.jsonl", "sft_train.jsonl"), ("valid.jsonl", "sft_valid.jsonl")):
         link_path = output_dir / link_name
-        if link_path.is_symlink():
-            link_path.unlink()
-        elif link_path.exists():
-            if link_path.is_dir():
+        try:
+            link_st = os.lstat(link_path)
+            if not stat.S_ISLNK(link_st.st_mode) and stat.S_ISDIR(link_st.st_mode):
                 raise IsADirectoryError(f"Refusing to replace directory with symlink: {link_path}")
-            link_path.unlink()
-        link_path.symlink_to(target_name)
+        except FileNotFoundError:
+            pass
+        tmp_link = output_dir / f".{link_name}.tmp.{os.getpid()}.{os.urandom(8).hex()}"
+        tmp_link.symlink_to(target_name)
+        try:
+            os.replace(tmp_link, link_path)
+        except BaseException:
+            tmp_link.unlink(missing_ok=True)
+            raise
 
-    # Verify all 26 canonical tools appear in sft_train
-    canonical_tool_names = {s["name"] for s in raw_schemas} & set(_CONCISE_CANONICAL_DESCRIPTIONS.keys())
+    # Verify all canonical tools have concise descriptions and appear unmasked in sft_train
+    canonical_tool_names = {s["name"] for s in raw_schemas}
+    missing_concise_descriptions = sorted(
+        canonical_tool_names - set(_CONCISE_CANONICAL_DESCRIPTIONS.keys())
+    )
+    if strict and missing_concise_descriptions:
+        raise AssertionError(
+            f"Canonical tools missing from _CONCISE_CANONICAL_DESCRIPTIONS: {missing_concise_descriptions}"
+        )
+
     observed_tools: Set[str] = set()
     for r in splits["sft_train"]:
+        if r.get("hammer_masked"):
+            continue
         for c in r.get("expected_calls") or []:
             if c["name"] in canonical_tool_names:
                 observed_tools.add(c["name"])

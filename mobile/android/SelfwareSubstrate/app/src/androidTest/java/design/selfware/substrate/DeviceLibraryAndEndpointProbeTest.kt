@@ -111,7 +111,7 @@ class DeviceLibraryAndEndpointProbeTest {
                 .put("cpu_isa", dp.cpuIsa)
                 .put("gpu_backend", dp.gpuBackend)
                 .put("gpu_name", dp.gpuName ?: "none")
-                .put("kv_precision", dp.recommendedKvPrecision.name)
+                .put("kv_precision", dp.recommendedKvPrecision?.name ?: "UNMEASURED")
                 .put("max_context", dp.recommendedMaxContext)
                 .put("tier", dp.deviceTier)
 
@@ -127,7 +127,7 @@ class DeviceLibraryAndEndpointProbeTest {
                 client.evaluateModelCompatibility(context = ctx, modelsDir = modelsDir)
             }.getOrNull()
             if (compat != null) {
-                rustRecommendedKv = dp.recommendedKvPrecision.name
+                rustRecommendedKv = dp.recommendedKvPrecision?.name ?: "UNMEASURED"
                 for (m in compat.models) {
                     rustModelsSummary.put(
                         JSONObject()

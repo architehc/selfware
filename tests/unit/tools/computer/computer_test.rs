@@ -30,6 +30,10 @@ fn test_mouse_tool_schema() {
     assert!(actions.contains(&json!("scroll")));
     assert!(actions.contains(&json!("drag")));
     assert!(schema["properties"]["expected_visual"].is_object());
+    assert_eq!(schema["properties"]["delta_x"]["minimum"], json!(-100));
+    assert_eq!(schema["properties"]["delta_x"]["maximum"], json!(100));
+    assert_eq!(schema["properties"]["delta_y"]["minimum"], json!(-100));
+    assert_eq!(schema["properties"]["delta_y"]["maximum"], json!(100));
     let required = schema["required"].as_array().unwrap();
     assert!(required.contains(&json!("action")));
 }
@@ -59,7 +63,7 @@ async fn test_mouse_tool_move_to() {
     let result = tool
         .execute(json!({"action": "move_to", "x": 100, "y": 200}))
         .await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         let result = result.unwrap();
         assert_eq!(result["status"], "ok");
@@ -67,7 +71,7 @@ async fn test_mouse_tool_move_to() {
         assert_eq!(result["x"], 100);
         assert_eq!(result["y"], 200);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     assert!(result.unwrap_err().to_string().contains("not supported"));
 }
 
@@ -77,13 +81,13 @@ async fn test_mouse_tool_click() {
     let result = tool
         .execute(json!({"action": "click", "x": 50, "y": 50}))
         .await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         let result = result.unwrap();
         assert_eq!(result["status"], "ok");
         assert_eq!(result["action"], "click");
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     assert!(result.unwrap_err().to_string().contains("not supported"));
 }
 
@@ -93,13 +97,13 @@ async fn test_mouse_tool_double_click() {
     let result = tool
         .execute(json!({"action": "double_click", "x": 50, "y": 50}))
         .await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         let result = result.unwrap();
         assert_eq!(result["status"], "ok");
         assert_eq!(result["action"], "double_click");
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     assert!(result.unwrap_err().to_string().contains("not supported"));
 }
 
@@ -109,13 +113,13 @@ async fn test_mouse_tool_right_click() {
     let result = tool
         .execute(json!({"action": "right_click", "x": 10, "y": 20}))
         .await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         let result = result.unwrap();
         assert_eq!(result["status"], "ok");
         assert_eq!(result["action"], "right_click");
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     assert!(result.unwrap_err().to_string().contains("not supported"));
 }
 
@@ -125,14 +129,14 @@ async fn test_mouse_tool_scroll() {
     let result = tool
         .execute(json!({"action": "scroll", "delta_x": 0, "delta_y": -3}))
         .await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         let result = result.unwrap();
         assert_eq!(result["status"], "ok");
         assert_eq!(result["action"], "scroll");
         assert_eq!(result["delta_y"], -3);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     assert!(result.unwrap_err().to_string().contains("not supported"));
 }
 
@@ -140,14 +144,37 @@ async fn test_mouse_tool_scroll() {
 async fn test_mouse_tool_scroll_defaults() {
     let tool = ComputerMouseTool;
     let result = tool.execute(json!({"action": "scroll"})).await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         let result = result.unwrap();
         assert_eq!(result["delta_x"], 0);
         assert_eq!(result["delta_y"], 0);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     assert!(result.unwrap_err().to_string().contains("not supported"));
+}
+
+#[tokio::test]
+async fn test_mouse_tool_scroll_rejects_out_of_range_deltas() {
+    let tool = ComputerMouseTool;
+    for bad_args in [
+        json!({"action": "scroll", "delta_y": 10000}),
+        json!({"action": "scroll", "delta_y": 101}),
+        json!({"action": "scroll", "delta_y": -101}),
+        json!({"action": "scroll", "delta_x": 101, "delta_y": 0}),
+        json!({"action": "scroll", "delta_x": -101, "delta_y": 0}),
+        json!({"action": "scroll", "delta_y": 4_294_967_296_i64}),
+    ] {
+        let err = tool
+            .execute(bad_args.clone())
+            .await
+            .expect_err(&format!("out-of-range scroll must fail: {bad_args}"))
+            .to_string();
+        assert!(
+            err.contains("out of range [-100, 100]"),
+            "expected explicit range error for {bad_args}, got: {err}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -158,13 +185,13 @@ async fn test_mouse_tool_drag() {
             "action": "drag", "x": 10, "y": 20, "end_x": 100, "end_y": 200
         }))
         .await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         let result = result.unwrap();
         assert_eq!(result["status"], "ok");
         assert_eq!(result["action"], "drag");
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     assert!(result.unwrap_err().to_string().contains("not supported"));
 }
 
@@ -172,13 +199,13 @@ async fn test_mouse_tool_drag() {
 async fn test_mouse_tool_defaults_to_zero_coords() {
     let tool = ComputerMouseTool;
     let result = tool.execute(json!({"action": "move_to"})).await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         let result = result.unwrap();
         assert_eq!(result["x"], 0);
         assert_eq!(result["y"], 0);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     assert!(result.unwrap_err().to_string().contains("not supported"));
 }
 
@@ -251,13 +278,13 @@ async fn test_keyboard_tool_press() {
     let result = tool
         .execute(json!({"action": "press", "key": "Enter"}))
         .await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
         let result = result.unwrap();
         assert_eq!(result["status"], "ok");
         assert_eq!(result["key"], "Enter");
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     assert!(result.unwrap_err().to_string().contains("not supported"));
 }
 
@@ -274,13 +301,13 @@ async fn test_keyboard_tool_combo() {
     let result = tool
         .execute(json!({"action": "combo", "keys": "ctrl+s"}))
         .await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
         let result = result.unwrap();
         assert_eq!(result["status"], "ok");
         assert_eq!(result["keys"], "ctrl+s");
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     assert!(result.unwrap_err().to_string().contains("not supported"));
 }
 
@@ -289,6 +316,29 @@ async fn test_keyboard_tool_combo_missing_keys() {
     let tool = ComputerKeyboardTool;
     let result = tool.execute(json!({"action": "combo"})).await;
     assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn test_keyboard_tool_sendkeys_rejects_super_and_cmd_modifiers() {
+    // Direct check on the Windows/WSL PowerShell SendKeys builder across all host OSes:
+    assert!(crate::computer::keyboard::build_sendkeys_combo("super+t").is_err());
+    assert!(crate::computer::keyboard::build_sendkeys_combo("cmd+c").is_err());
+    assert!(crate::computer::keyboard::build_sendkeys_combo("win+e").is_err());
+
+    // On Windows (where `ComputerKeyboardTool` dispatches through PowerShell SendKeys),
+    // `computer_keyboard` must propagate the error rather than reporting `"status": "ok"`.
+    #[cfg(target_os = "windows")]
+    {
+        let tool = ComputerKeyboardTool;
+        assert!(tool
+            .execute(json!({"action": "combo", "keys": "super+t"}))
+            .await
+            .is_err());
+        assert!(tool
+            .execute(json!({"action": "combo", "keys": "cmd+c"}))
+            .await
+            .is_err());
+    }
 }
 
 // ── Screen tool tests ─────────────────────────────────────────────

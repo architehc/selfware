@@ -194,6 +194,8 @@ const SELFWARE_ENV_VARS: &[&str] = &[
     "SELFWARE_DEBUG_RAW",
     "SELFWARE_DEBUG_GATE",
     "SELFWARE_DEBUG_TURNS",
+    "SELFWARE_OFFLINE",
+    "HF_HUB_OFFLINE",
 ];
 
 impl EnvGuard {
@@ -269,6 +271,8 @@ pub(crate) fn mock_agent_config(endpoint: &str) -> crate::config::Config {
             native_function_calling: false,
             min_completion_steps: 0,
             require_verification_before_completion: false,
+            offline_mode: false,
+            auto_offline_fallback: false,
             ..Default::default()
         },
         safety: crate::config::SafetyConfig {

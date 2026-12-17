@@ -428,20 +428,72 @@ async fn streaming_session_usage_events_match_run_ledger_for_repeated_snapshots(
         )
         .await
         .unwrap();
-    let (prompt, completion) = events
-        .0
-        .lock()
-        .unwrap()
-        .iter()
-        .fold((0, 0), |(p, c), event| match event {
-            AgentEvent::TokenUsage {
-                prompt_tokens,
-                completion_tokens,
-            } => (p + prompt_tokens, c + completion_tokens),
-            _ => (p, c),
-        });
-    assert_eq!((prompt, completion), (10, 9));
+    let (prompt, completion, total) =
+        events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .fold((0, 0, 0), |(p, c, t), event| match event {
+                AgentEvent::TokenUsageWithTotal {
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                } => (p + prompt_tokens, c + completion_tokens, t + total_tokens),
+                _ => (p, c, t),
+            });
+    assert_eq!((prompt, completion, total), (10, 9, 19));
     assert_eq!(agent.run_summary().total_tokens, 19);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn streaming_usage_preserves_provider_total_above_component_sum() {
+    #[derive(Default)]
+    struct Events(std::sync::Mutex<Vec<AgentEvent>>);
+    impl super::super::tui_events::EventEmitter for Events {
+        fn emit(&self, event: AgentEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+    const SSE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":21}}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":9,\"total_tokens\":27}}\n\n";
+    let (endpoint, _, server) =
+        crate::api::client::review_regressions::server(vec![(200, SSE)]).await;
+    let events = std::sync::Arc::new(Events::default());
+    let mut config = crate::config::Config {
+        endpoint,
+        ..Default::default()
+    };
+    config.cache.enabled = false;
+    let agent = Agent::new(config)
+        .await
+        .unwrap()
+        .with_event_emitter(events.clone());
+    agent
+        .chat_streaming(
+            vec![Message::user("Explain reasoning excess")],
+            None,
+            ThinkingMode::Enabled,
+            None,
+        )
+        .await
+        .unwrap();
+    let (prompt, completion, total) =
+        events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .fold((0, 0, 0), |(p, c, t), event| match event {
+                AgentEvent::TokenUsageWithTotal {
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                } => (p + prompt_tokens, c + completion_tokens, t + total_tokens),
+                _ => (p, c, t),
+            });
+    assert_eq!((prompt, completion, total), (10, 9, 27));
+    assert_eq!(agent.run_summary().total_tokens, 27);
     server.await.unwrap();
 }
 
@@ -872,6 +924,7 @@ fn llm_cache_key_distinguishes_multimodal_content_hidden_by_display() {
                 image_url: ImageUrl {
                     url: url.into(),
                     detail: Some("high".into()),
+                    measured_tokens: None,
                 },
             },
             ContentBlock::Text {

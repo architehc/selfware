@@ -27,9 +27,9 @@ import verify_mobile_artifact_bound_evidence as vma  # noqa: E402
 
 
 def _make_synthetic_repo(root: pathlib.Path, *, pkg_ios_ver: int = 17) -> None:
-    """Populate a minimal synthetic repository tree matching all `v0.9.17` contracts."""
+    """Populate a minimal synthetic repository tree matching all `v0.9.20` contracts."""
     (root / "Cargo.toml").write_text(
-        '[package]\nname = "selfware"\nversion = "0.9.17"\nedition = "2021"\n',
+        '[package]\nname = "selfware"\nversion = "0.9.20"\nedition = "2021"\n',
         encoding="utf-8",
     )
 
@@ -86,7 +86,7 @@ def _make_synthetic_repo(root: pathlib.Path, *, pkg_ios_ver: int = 17) -> None:
     gradle_kts = root / "mobile" / "android" / "SelfwareSubstrate" / "app" / "build.gradle.kts"
     gradle_kts.parent.mkdir(parents=True, exist_ok=True)
     gradle_kts.write_text(
-        'android {\n    defaultConfig {\n        versionCode = 917\n        versionName = "0.9.17"\n    }\n}\n',
+        'android {\n    defaultConfig {\n        versionCode = 920\n        versionName = "0.9.20"\n    }\n}\n',
         encoding="utf-8",
     )
 
@@ -100,7 +100,7 @@ def _make_synthetic_repo(root: pathlib.Path, *, pkg_ios_ver: int = 17) -> None:
         'settings:\n'
         '  base:\n'
         '    IPHONEOS_DEPLOYMENT_TARGET: "17.0"\n'
-        '    MARKETING_VERSION: "0.9.17"\n'
+        '    MARKETING_VERSION: "0.9.20"\n'
         'targets:\n'
         '  SelfwareSubstrate:\n'
         '    deploymentTarget: "17.0"\n'
@@ -119,7 +119,7 @@ def _make_synthetic_repo(root: pathlib.Path, *, pkg_ios_ver: int = 17) -> None:
     readme = root / "mobile" / "README.md"
     readme.parent.mkdir(parents=True, exist_ok=True)
     readme.write_text(
-        "# Selfware Mobile Substrate v0.9.17 (iOS 17.0+ & Android 10+)\n\n"
+        "# Selfware Mobile Substrate v0.9.20 (iOS 17.0+ & Android 10+)\n\n"
         "Binds to the `3`-symbol C99 ABI and `2` `JNIEXPORT` bridge functions.\n",
         encoding="utf-8",
     )
@@ -131,9 +131,9 @@ def _make_four_artifacts(base_dir: pathlib.Path) -> Dict[str, pathlib.Path]:
     ipa = base_dir / "SelfwareSubstrate.ipa"
     xcfw = base_dir / "SelfwareCore.xcframework"
 
-    apk.write_bytes(b"PK\x03\x04-valid-arm64-debug-apk-payload-v0.9.17")
-    test_apk.write_bytes(b"PK\x03\x04-valid-arm64-androidTest-apk-payload-v0.9.17")
-    ipa.write_bytes(b"PK\x03\x04-valid-signed-ios-ipa-payload-v0.9.17")
+    apk.write_bytes(b"PK\x03\x04-valid-arm64-debug-apk-payload-v0.9.20")
+    test_apk.write_bytes(b"PK\x03\x04-valid-arm64-androidTest-apk-payload-v0.9.20")
+    ipa.write_bytes(b"PK\x03\x04-valid-signed-ios-ipa-payload-v0.9.20")
 
     (xcfw / "ios-arm64" / "Headers").mkdir(parents=True, exist_ok=True)
     (xcfw / "Info.plist").write_text("<plist version=\"1.0\"></plist>\n", encoding="utf-8")
@@ -151,24 +151,26 @@ def _make_four_artifacts(base_dir: pathlib.Path) -> Dict[str, pathlib.Path]:
 
 
 class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
-    def test_live_repository_contracts_pass_137_c99_99_jni_v0917(self) -> None:
+    def test_live_repository_contracts_pass_146_c99_110_jni_v0920(self) -> None:
         res = vma.check_all_repo_contracts(REPO_ROOT, require_package_swift_ios17=True)
         self.assertTrue(res["ok"], msg=f"Live repo contracts failed: {res}")
 
         abi = res["abi_and_readme_parity"]
         self.assertTrue(abi["headers_byte_identical"])
-        self.assertEqual(abi["c99_header_symbol_count"], 137)
-        self.assertEqual(abi["rust_ffi_symbol_count"], 137)
-        self.assertEqual(abi["jni_export_count"], 99)
+        self.assertEqual(abi["c99_header_symbol_count"], 146)
+        self.assertEqual(abi["rust_ffi_symbol_count"], 146)
+        self.assertEqual(abi["jni_export_count"], 110)
 
         ver = res["version_alignment"]
-        self.assertEqual(ver["cargo_toml_version"], "0.9.17")
-        self.assertEqual(ver["project_yml_marketing_versions"], ["0.9.17"])
-        self.assertEqual(ver["android_gradle_version_name"], "0.9.17")
+        self.assertEqual(ver["cargo_toml_version"], "0.9.20")
+        self.assertTrue(ver["project_yml_marketing_versions"])
+        self.assertEqual(set(ver["project_yml_marketing_versions"]), {"0.9.20"})
+        self.assertEqual(ver["android_gradle_version_name"], "0.9.20")
 
         ios = res["ios_deployment_targets"]
         self.assertEqual(ios["project_yml_options_ios"], ["17.0"])
-        self.assertEqual(ios["project_yml_iphoneos_deployment_target"], ["17.0"])
+        self.assertTrue(ios["project_yml_iphoneos_deployment_target"])
+        self.assertEqual(set(ios["project_yml_iphoneos_deployment_target"]), {"17.0"})
         self.assertEqual(ios["package_swift_ios_major"], 17)
         self.assertTrue(ios["package_swift_ios_ge_17"])
 
@@ -239,7 +241,7 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             # 3. Stale README C99 or JNI count fails closed
             readme = root / "mobile" / "README.md"
             readme.write_text(
-                "# Selfware Mobile Substrate v0.9.17 (iOS 17.0+)\n"
+                "# Selfware Mobile Substrate v0.9.20 (iOS 17.0+)\n"
                 "Binds to the 14-symbol C99 ABI and 13-symbol libselfware_mobile_jni.so.\n",
                 encoding="utf-8",
             )
@@ -282,7 +284,7 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             # Regressing MARKETING_VERSION to 0.10.0 fails closed
             _make_synthetic_repo(root, pkg_ios_ver=17)
             proj_yml.write_text(
-                proj_yml.read_text(encoding="utf-8").replace('MARKETING_VERSION: "0.9.17"', 'MARKETING_VERSION: "0.10.0"'),
+                proj_yml.read_text(encoding="utf-8").replace('MARKETING_VERSION: "0.9.20"', 'MARKETING_VERSION: "0.10.0"'),
                 encoding="utf-8",
             )
             bad_ver = vma.verify_version_alignment(root)

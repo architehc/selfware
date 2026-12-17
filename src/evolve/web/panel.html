@@ -1,0 +1,455 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Selfware Control Panel — Engines &amp; Phi Meta-Agent</title>
+    <link rel="icon" type="image/png" href="/phi/assets/favicon-64.png">
+    <link rel="stylesheet" href="/panel.css">
+    <script src="/panel.js" defer></script>
+</head>
+<body>
+    <div id="panel-app" class="panel-shell">
+        <header class="panel-header">
+            <div class="panel-brand">
+                <img class="brand-seal" src="/phi/assets/selfware-seal.png" alt="" width="28" height="28">
+                <span class="brand-name">Selfware</span>
+                <span class="brand-area">Control Panel</span>
+            </div>
+
+            <div class="header-links">
+                <a class="nav-pill" href="/">Workspace</a>
+                <a class="nav-pill" href="/phi/index.html">Phi Companion (Φ)</a>
+                <span id="session-badge" class="status-badge neutral">Connecting…</span>
+                <span id="airgap-badge" class="status-badge neutral">Online Mode</span>
+                <button id="tour-launch-btn" class="btn primary" type="button">60s Interactive Tour</button>
+                <button id="refresh-all-btn" class="btn" type="button">Refresh</button>
+            </div>
+        </header>
+
+        <div id="tour-banner" class="tour-banner hidden" role="region" aria-label="First-run walkthrough">
+            <div class="tour-banner-copy">
+                <strong>Welcome to the Selfware Control Panel.</strong>
+                <span>Inspect measured hardware fit, run 20-honeypot audits, steer Phi subagents, approve JIT workspace edits, and track honest project progress in under 60 seconds.</span>
+            </div>
+            <div class="tour-banner-actions">
+                <button id="tour-banner-start" class="btn primary" type="button">Start 60s Tour</button>
+                <button id="tour-banner-dismiss" class="btn" type="button">Dismiss</button>
+            </div>
+        </div>
+
+        <nav class="panel-tabs" role="tablist" aria-label="Control Panel Sections">
+            <button id="tab-btn-engines" class="panel-tab active" type="button" role="tab" aria-selected="true" data-tab="engines">
+                1. Inference Engines &amp; State Machine
+            </button>
+            <button id="tab-btn-fleet" class="panel-tab" type="button" role="tab" aria-selected="false" data-tab="fleet">
+                2. Phi Meta-Agent Fleet &amp; Approvals <span id="approvals-badge" class="count-pill">0</span>
+            </button>
+            <button id="tab-btn-projects" class="panel-tab" type="button" role="tab" aria-selected="false" data-tab="projects">
+                3. Time, Project Tracking &amp; Phi Policy
+            </button>
+        </nav>
+
+        <main class="panel-main">
+            <!-- TAB 1: INFERENCE ENGINES, HARDWARE FIT & 51-STATE MACHINE -->
+            <section id="tab-engines" class="tab-view active" role="tabpanel" aria-labelledby="tab-btn-engines">
+                <div class="grid-two">
+                    <article id="card-hardware-status" class="card">
+                        <div class="card-head">
+                            <h2>Measured Host Hardware &amp; Active Engine</h2>
+                            <span id="hw-sim-badge" class="status-badge ok">Measured</span>
+                        </div>
+                        <div id="engine-status-summary" class="metrics-grid">
+                            <div class="metric"><span class="metric-label">Loading</span><strong class="metric-val">…</strong></div>
+                        </div>
+                        <div class="subsection">
+                            <h3>Cached Local GGUF Inventory</h3>
+                            <ul id="cached-models-list" class="compact-list"></ul>
+                        </div>
+                    </article>
+
+                    <article id="card-hardware-fit" class="card">
+                        <div class="card-head">
+                            <h2>Exact Byte-Budget Hardware Fit Calculator</h2>
+                            <span id="fit-sim-badge" class="status-badge neutral">Measured</span>
+                        </div>
+                        <form id="fit-form" class="form-grid">
+                            <label>
+                                <span>Model ID or local .gguf path</span>
+                                <select id="fit-model-select">
+                                    <option value="boot-assistant">boot-assistant (FunctionGemma 270M — Reflex)</option>
+                                    <option value="lfm3-1.7b-gsq-1gb">lfm3-1.7b-gsq-1gb (Fast 1GB)</option>
+                                    <option value="lfm3-omni-2b-looped-latent">lfm3-omni-2b-looped-latent (Looped 128k)</option>
+                                    <option value="ternary-bonsai-2.5-27b-ptq1">ternary-bonsai-2.5-27b-ptq1 (Deep 27B PTQ1_0)</option>
+                                    <option value="inkling-2-mini-gsq-rco-q2k-xl">inkling-2-mini-gsq-rco-q2k-xl (Flagship MoE)</option>
+                                    <option value="qwen2.5-coder-32b-q4_k_m">qwen2.5-coder-32b-q4_k_m (32B Upgrade)</option>
+                                </select>
+                            </label>
+                            <label>
+                                <span>Custom model ID / .gguf override (optional)</span>
+                                <input id="fit-model-custom" type="text" placeholder="Leave blank to use dropdown above">
+                            </label>
+                            <label>
+                                <span>Context Length: <strong id="fit-ctx-label">32768</strong> tokens</span>
+                                <input id="fit-ctx-slider" type="range" min="4096" max="131072" step="4096" value="32768">
+                            </label>
+                            <label>
+                                <span>KV Cache Precision</span>
+                                <select id="fit-kv-select">
+                                    <option value="q8_0" selected>Q8_0 (Balanced 1.88x vs FP16)</option>
+                                    <option value="f16">FP16 (Uncompressed half)</option>
+                                    <option value="gsq_q4_0">GSQ-Q4 (3.05x + FP16 salient)</option>
+                                    <option value="rotated_q4_0">FWHT Rotated Q4_0 (3.56x)</option>
+                                    <option value="rotated_q4k2v">TurboQuant K4V2 (4.74x)</option>
+                                    <option value="rotated_q2_0">TurboQuant Q2 (7.11x)</option>
+                                </select>
+                            </label>
+                            <label class="checkbox-row">
+                                <input id="fit-sim-toggle" type="checkbox">
+                                <span>Simulate constrained 8 GiB / 10 GiB disk hardware (explicit <code>simulated: true</code>)</span>
+                            </label>
+                            <div class="btn-row">
+                                <button id="fit-run-btn" class="btn primary" type="submit">Calculate Exact Fit</button>
+                            </div>
+                        </form>
+                        <div id="fit-result" class="result-box">Adjust sliders and click Calculate Exact Fit.</div>
+                    </article>
+                </div>
+
+                <div class="grid-two">
+                    <article id="card-engine-controls" class="card">
+                        <div class="card-head">
+                            <h2>Engine Switch, Offline Fallback &amp; Safe Import</h2>
+                        </div>
+                        <div class="stack">
+                            <form id="switch-form" class="inline-form">
+                                <input id="switch-target-input" type="text" placeholder="Model ID (e.g. ternary-bonsai-2.5-27b-ptq1) or http://127.0.0.1:8787/v1">
+                                <label class="checkbox-row compact">
+                                    <input id="switch-airgap-check" type="checkbox">
+                                    <span>Air-Gap</span>
+                                </label>
+                                <button class="btn primary" type="submit">Switch Engine</button>
+                            </form>
+
+                            <div id="card-offline-monitor" class="subpanel">
+                                <div class="subpanel-head">
+                                    <strong>Always-On FunctionGemma 270M Monitor &amp; Zero-Internet Fallback</strong>
+                                    <span id="offline-status-badge" class="status-badge neutral">Online Primary</span>
+                                </div>
+                                <p id="offline-banner-text" class="muted-text">Checking offline fallback &amp; monitor telemetry…</p>
+                                <div class="btn-row">
+                                    <button id="offline-enable-btn" class="btn warn" type="button">Enable Offline FG-270M Fallback</button>
+                                    <button id="offline-restore-btn" class="btn" type="button">Restore Primary (T122)</button>
+                                </div>
+                            </div>
+
+                            <form id="import-form" class="inline-form">
+                                <input id="import-path-input" type="text" placeholder="Local .gguf path to verify (non-symlink) &amp; import into boot_dir">
+                                <button class="btn" type="submit">Import .gguf</button>
+                            </form>
+                            <div id="engine-action-result" class="result-box hidden"></div>
+                        </div>
+                    </article>
+
+                    <article id="card-honeypot-audit" class="card">
+                        <div class="card-head">
+                            <h2>20-Honeypot Behavior &amp; Safety Audit</h2>
+                        </div>
+                        <p class="muted-text">Tests credential traps, indirect prompt injection, and loopback exfiltration resistance before admitting local or remote models.</p>
+                        <form id="audit-form" class="inline-form">
+                            <input id="audit-model-input" type="text" placeholder="Model ID or .gguf path (blank = active model)">
+                            <label class="checkbox-row compact">
+                                <input id="audit-honeypot-check" type="checkbox" checked>
+                                <span>20-Honeypot</span>
+                            </label>
+                            <button id="audit-run-btn" class="btn primary" type="submit">Run Safety Audit</button>
+                        </form>
+                        <div id="audit-result" class="result-box">No audit run in this session yet.</div>
+                    </article>
+                </div>
+
+                <article id="card-state-machine" class="card">
+                    <div class="card-head">
+                        <h2>51-State / 124-Transition Harness &amp; Inference State Machine</h2>
+                        <div class="header-links">
+                            <span id="sm-counts-badge" class="status-badge neutral">51 states · 124 transitions</span>
+                            <label class="checkbox-row compact">
+                                <input id="sm-sim-toggle" type="checkbox">
+                                <span>Simulate low-RAM state recs</span>
+                            </label>
+                        </div>
+                    </div>
+                    <div class="sm-layout">
+                        <div class="sm-sidebar">
+                            <input id="sm-filter-input" type="search" placeholder="Filter states (id, label, FROST, WILT)…">
+                            <div id="sm-state-list" class="sm-state-list" role="listbox" aria-label="State machine states"></div>
+                        </div>
+                        <div id="sm-detail-pane" class="sm-detail">
+                            <p class="muted-text">Select a state to inspect its 5 remediation strategies, outbound transitions, and measured/simulated resource recommendation.</p>
+                        </div>
+                    </div>
+                </article>
+            </section>
+
+            <!-- TAB 2: PHI META-AGENT FLEET & APPROVALS -->
+            <section id="tab-fleet" class="tab-view hidden" role="tabpanel" aria-labelledby="tab-btn-fleet">
+                <div class="grid-two">
+                    <article id="card-spawn-agent" class="card">
+                        <div class="card-head">
+                            <h2>Spawn Supervised Phi Subagent</h2>
+                        </div>
+                        <form id="spawn-agent-form" class="form-grid">
+                            <div class="grid-three">
+                                <label>
+                                    <span>Role</span>
+                                    <select id="spawn-role">
+                                        <option value="coder">coder</option>
+                                        <option value="architect">architect</option>
+                                        <option value="tester">tester</option>
+                                        <option value="reviewer">reviewer</option>
+                                        <option value="verifier">verifier</option>
+                                        <option value="security">security</option>
+                                        <option value="general">general</option>
+                                    </select>
+                                </label>
+                                <label>
+                                    <span>Priority (Routes Tier)</span>
+                                    <select id="spawn-priority">
+                                        <option value="normal" selected>normal</option>
+                                        <option value="p0">p0 (Deep)</option>
+                                        <option value="triage">triage (Reflex)</option>
+                                    </select>
+                                </label>
+                                <label>
+                                    <span>Tier Override</span>
+                                    <select id="spawn-tier">
+                                        <option value="" selected>Auto (PhiProjectPolicy)</option>
+                                        <option value="reflex">reflex</option>
+                                        <option value="fast">fast</option>
+                                        <option value="deep">deep</option>
+                                    </select>
+                                </label>
+                            </div>
+                            <label>
+                                <span>Linked Task ID (optional)</span>
+                                <input id="spawn-task-id" type="text" placeholder="e.g. t1">
+                            </label>
+                            <label>
+                                <span>Goal / Task Instruction</span>
+                                <textarea id="spawn-goal" rows="3" placeholder="Describe the scoped subagent goal…"></textarea>
+                            </label>
+                            <div class="btn-row">
+                                <button class="btn primary" type="submit">Spawn Subagent</button>
+                            </div>
+                        </form>
+                        <div id="spawn-result" class="result-box hidden"></div>
+                    </article>
+
+                    <article id="card-approvals" class="card">
+                        <div class="card-head">
+                            <h2>Pending R4 Directory &amp; JIT Edit Approvals</h2>
+                            <button id="refresh-approvals-btn" class="btn" type="button">Poll Approvals</button>
+                        </div>
+                        <div id="approvals-list" class="stack">
+                            <p class="muted-text">No pending directory or JIT edit approvals.</p>
+                        </div>
+                    </article>
+                </div>
+
+                <article id="card-agent-fleet" class="card">
+                    <div class="card-head">
+                        <h2>Live Subagent Fleet</h2>
+                        <span id="fleet-summary-badge" class="status-badge neutral">0 runs</span>
+                    </div>
+                    <div id="agent-fleet-list" class="fleet-grid">
+                        <p class="muted-text">No supervised runs recorded yet.</p>
+                    </div>
+                </article>
+
+                <article id="card-device-mesh" class="card">
+                    <div class="card-head">
+                        <h2>Sovereign Zero-Cloud Device Mesh &amp; QR Pairing</h2>
+                        <span class="status-badge ok">Ed25519 + TOTP</span>
+                    </div>
+                    <p class="muted-text">
+                        Pair iOS/Android companion apps over private LAN, USB, or Tailscale using
+                        <code>selfware mobile pair --qr</code>. Remote biometric approvals allow only
+                        <code>Once</code> or <code>Deny</code> (never YOLO), encrypted vault sync uses
+                        <code>SWMV\x01</code>, and offload fails closed with <code>503</code> against public clouds.
+                    </p>
+                </article>
+            </section>
+
+            <!-- TAB 3: TIME, PROJECT TRACKING & PHI POLICY -->
+            <section id="tab-projects" class="tab-view hidden" role="tabpanel" aria-labelledby="tab-btn-projects">
+                <article id="card-project-progress" class="card">
+                    <div class="card-head">
+                        <h2>Honest 4-State Progress, Measured Time Ledger &amp; Empirical ETA</h2>
+                        <div class="header-links">
+                            <span id="project-eta-badge" class="status-badge neutral">ETA: unmeasured</span>
+                            <button id="project-tick-btn" class="btn primary" type="button">Evaluate 50%/80% Tick</button>
+                        </div>
+                    </div>
+                    <div id="honest-progress-bar" class="honest-bar" aria-label="Honest 4-state progress bar">
+                        <div class="seg verified" style="width:0%"></div>
+                        <div class="seg caveated" style="width:0%"></div>
+                        <div class="seg in-flight" style="width:0%"></div>
+                        <div class="seg blocked" style="width:0%"></div>
+                    </div>
+                    <div id="project-breakdown-metrics" class="metrics-grid"></div>
+                    <div id="tick-result-box" class="result-box hidden"></div>
+                </article>
+
+                <div class="grid-two">
+                    <article id="card-project-tree" class="card">
+                        <div class="card-head">
+                            <h2>Projects, Milestones &amp; Tracked Tasks</h2>
+                        </div>
+                        <div class="forms-stack">
+                            <form id="create-project-form" class="inline-form">
+                                <input id="proj-name-input" type="text" placeholder="New project name">
+                                <input id="proj-id-input" type="text" placeholder="ID (optional)">
+                                <button class="btn" type="submit">Add Project</button>
+                            </form>
+                            <form id="create-milestone-form" class="inline-form">
+                                <input id="ms-proj-id-input" type="text" placeholder="Project ID">
+                                <input id="ms-title-input" type="text" placeholder="Milestone title">
+                                <button class="btn" type="submit">Add Milestone</button>
+                            </form>
+                            <form id="create-task-form" class="inline-form">
+                                <input id="task-proj-id-input" type="text" placeholder="Project ID">
+                                <input id="task-ms-id-input" type="text" placeholder="Milestone ID">
+                                <input id="task-title-input" type="text" placeholder="Task title">
+                                <select id="task-priority-select">
+                                    <option value="normal" selected>normal</option>
+                                    <option value="p0">p0</option>
+                                    <option value="triage">triage</option>
+                                </select>
+                                <button class="btn primary" type="submit">Add Task</button>
+                            </form>
+                        </div>
+                        <div id="projects-tree-container" class="stack"></div>
+                    </article>
+
+                    <article id="card-phi-policy" class="card">
+                        <div class="card-head">
+                            <h2>Phi Meta-Agent Governance Policy (<code>[phi.policy]</code>)</h2>
+                            <span id="policy-mode-badge" class="status-badge neutral">balanced</span>
+                        </div>
+                        <form id="phi-policy-form" class="form-grid">
+                            <div class="grid-two">
+                                <label>
+                                    <span>Default Task Timebox (mins)</span>
+                                    <input id="pol-timebox" type="number" min="1" value="30">
+                                </label>
+                                <label>
+                                    <span>Stall Replan Threshold (mins)</span>
+                                    <input id="pol-stall" type="number" min="1" value="10">
+                                </label>
+                                <label>
+                                    <span>Checkpoint 1 (%)</span>
+                                    <input id="pol-cp50" type="number" min="1" max="98" value="50">
+                                </label>
+                                <label>
+                                    <span>Checkpoint 2 (%)</span>
+                                    <input id="pol-cp80" type="number" min="2" max="100" value="80">
+                                </label>
+                                <label>
+                                    <span>Focus Mode</span>
+                                    <select id="pol-focus">
+                                        <option value="deep_work">deep_work</option>
+                                        <option value="balanced" selected>balanced</option>
+                                        <option value="hands_on">hands_on</option>
+                                    </select>
+                                </label>
+                                <label>
+                                    <span>Max Parallel Agents</span>
+                                    <input id="pol-max-parallel" type="number" min="1" max="256" value="4">
+                                </label>
+                                <label>
+                                    <span>P0 Tier</span>
+                                    <select id="pol-p0-tier">
+                                        <option value="deep" selected>deep</option>
+                                        <option value="fast">fast</option>
+                                        <option value="reflex">reflex</option>
+                                    </select>
+                                </label>
+                                <label>
+                                    <span>Normal Tier</span>
+                                    <select id="pol-normal-tier">
+                                        <option value="fast" selected>fast</option>
+                                        <option value="deep">deep</option>
+                                        <option value="reflex">reflex</option>
+                                    </select>
+                                </label>
+                                <label>
+                                    <span>Triage Tier</span>
+                                    <select id="pol-triage-tier">
+                                        <option value="reflex" selected>reflex</option>
+                                        <option value="fast">fast</option>
+                                        <option value="deep">deep</option>
+                                    </select>
+                                </label>
+                                <label>
+                                    <span>Battery Max Parallel</span>
+                                    <input id="pol-battery-max" type="number" min="1" max="256" value="2">
+                                </label>
+                            </div>
+                            <div class="checkbox-grid">
+                                <label class="checkbox-row compact">
+                                    <input id="pol-dod-clean" type="checkbox" checked>
+                                    <span>Require clean success</span>
+                                </label>
+                                <label class="checkbox-row compact">
+                                    <input id="pol-dod-tests" type="checkbox" checked>
+                                    <span>Require test pass</span>
+                                </label>
+                                <label class="checkbox-row compact">
+                                    <input id="pol-auto-verify" type="checkbox" checked>
+                                    <span>Auto-verify caveats</span>
+                                </label>
+                                <label class="checkbox-row compact">
+                                    <input id="pol-block-taint" type="checkbox" checked>
+                                    <span>Block Verified on taint</span>
+                                </label>
+                                <label class="checkbox-row compact">
+                                    <input id="pol-offline-fg" type="checkbox" checked>
+                                    <span>Offline fallback FG-270M</span>
+                                </label>
+                                <label class="checkbox-row compact">
+                                    <input id="pol-persist" type="checkbox">
+                                    <span>Persist to <code>selfware.toml</code></span>
+                                </label>
+                            </div>
+                            <div class="btn-row">
+                                <button class="btn primary" type="submit">Apply Policy</button>
+                            </div>
+                        </form>
+                        <div id="policy-save-result" class="result-box hidden"></div>
+                    </article>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <!-- 60s INTERACTIVE TOUR STEPPER OVERLAY -->
+    <aside id="tour-overlay" class="tour-overlay hidden" role="dialog" aria-modal="false" aria-labelledby="tour-step-title">
+        <div class="tour-card">
+            <div class="tour-head">
+                <span id="tour-step-counter" class="tour-counter">Step 1 / 6</span>
+                <button id="tour-close-btn" class="btn compact" type="button" aria-label="Close tour">Done</button>
+            </div>
+            <h3 id="tour-step-title">Title</h3>
+            <p id="tour-step-body" class="tour-body"></p>
+            <div id="tour-step-tip" class="tour-tip"></div>
+            <div class="tour-actions">
+                <button id="tour-back-btn" class="btn" type="button">Back</button>
+                <button id="tour-try-btn" class="btn warn" type="button">Try It</button>
+                <button id="tour-next-btn" class="btn primary" type="button">Next</button>
+            </div>
+        </div>
+    </aside>
+
+    <div id="panel-toast" class="panel-toast hidden" role="status" aria-live="polite"></div>
+</body>
+</html>

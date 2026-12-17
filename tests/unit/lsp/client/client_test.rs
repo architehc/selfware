@@ -94,8 +94,9 @@ fn test_uri_to_path() {
 
 #[test]
 fn test_parse_locations_null() {
-    let locs = LspClient::parse_locations(&Value::Null).unwrap();
+    let (locs, dropped) = LspClient::parse_locations(&Value::Null).unwrap();
     assert!(locs.is_empty());
+    assert_eq!(dropped, 0);
 }
 
 #[test]
@@ -107,8 +108,9 @@ fn test_parse_locations_single() {
             "end": { "line": 10, "character": 15 }
         }
     });
-    let locs = LspClient::parse_locations(&val).unwrap();
+    let (locs, dropped) = LspClient::parse_locations(&val).unwrap();
     assert_eq!(locs.len(), 1);
+    assert_eq!(dropped, 0);
     assert_eq!(locs[0].file, "/src/main.rs");
     assert_eq!(locs[0].line, 10);
     assert_eq!(locs[0].column, 5);
@@ -126,8 +128,9 @@ fn test_parse_locations_array() {
             "range": { "start": { "line": 5, "character": 0 }, "end": { "line": 5, "character": 8 } }
         }
     ]);
-    let locs = LspClient::parse_locations(&val).unwrap();
+    let (locs, dropped) = LspClient::parse_locations(&val).unwrap();
     assert_eq!(locs.len(), 2);
+    assert_eq!(dropped, 0);
     assert_eq!(locs[0].file, "/a.rs");
     assert_eq!(locs[1].file, "/b.rs");
 }
@@ -145,8 +148,9 @@ fn test_parse_locations_location_link() {
             "end": { "line": 25, "character": 1 }
         }
     }]);
-    let locs = LspClient::parse_locations(&val).unwrap();
+    let (locs, dropped) = LspClient::parse_locations(&val).unwrap();
     assert_eq!(locs.len(), 1);
+    assert_eq!(dropped, 0);
     assert_eq!(locs[0].file, "/target.rs");
     assert_eq!(locs[0].line, 20);
     assert_eq!(locs[0].column, 4);
@@ -1013,9 +1017,64 @@ fn uri_to_path_and_parse_locations_reject_remote_file_authorities() {
             "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 4 } }
         }
     ]);
-    let locs = LspClient::parse_locations(&val).unwrap();
+    let (locs, dropped) = LspClient::parse_locations(&val).unwrap();
     assert_eq!(locs.len(), 1, "{locs:?}");
+    assert_eq!(dropped, 2);
     assert_eq!(locs[0].file, "/src/local.rs");
+
+    // Single invalid location object and malformed array elements also count as dropped.
+    let single_remote = serde_json::json!({
+        "uri": "file://evil.host/src/main.rs",
+        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 4 } }
+    });
+    let (single_locs, single_dropped) = LspClient::parse_locations(&single_remote).unwrap();
+    assert!(single_locs.is_empty());
+    assert_eq!(single_dropped, 1);
+
+    let malformed_range = serde_json::json!([
+        { "uri": "file:///src/local.rs" },
+        { "uri": "https://example.com/a.rs", "range": { "start": { "line": 0, "character": 0 } } }
+    ]);
+    let (mal_locs, mal_dropped) = LspClient::parse_locations(&malformed_range).unwrap();
+    assert!(mal_locs.is_empty());
+    assert_eq!(mal_dropped, 2);
+}
+
+#[test]
+fn parse_hover_counts_dropped_array_parts_and_unparseable_non_null_contents() {
+    assert_eq!(LspClient::parse_hover(&Value::Null), (None, 0));
+    assert_eq!(
+        LspClient::parse_hover(&serde_json::json!({ "contents": [] })),
+        (None, 0)
+    );
+    assert_eq!(
+        LspClient::parse_hover(&serde_json::json!({ "contents": "fn ok()" })),
+        (Some("fn ok()".to_string()), 0)
+    );
+    assert_eq!(
+        LspClient::parse_hover(&serde_json::json!({
+            "contents": { "kind": "markdown", "value": "```rust\nfn ok()\n```" }
+        })),
+        (Some("```rust\nfn ok()\n```".to_string()), 0)
+    );
+    assert_eq!(
+        LspClient::parse_hover(&serde_json::json!({
+            "contents": ["fn ok()", 123, { "language": "rust" }]
+        })),
+        (Some("fn ok()".to_string()), 2)
+    );
+    assert_eq!(
+        LspClient::parse_hover(&serde_json::json!({
+            "contents": [42, { "kind": "markdown" }]
+        })),
+        (None, 2)
+    );
+    assert_eq!(
+        LspClient::parse_hover(&serde_json::json!({
+            "contents": { "kind": "markdown" }
+        })),
+        (None, 1)
+    );
 }
 
 #[cfg(unix)]

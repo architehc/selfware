@@ -649,7 +649,27 @@ impl PhiSteward {
             });
         }
 
-        // 3. ORIENT: Unrecorded / opaque mutations in the observation journal.
+        // 3. REPAY / ORIENT: Unattributed, opaque, or warning-state observations in the journal.
+        let unattributed_records = observations
+            .iter()
+            .filter(|r| r.kind == "unattributed")
+            .count();
+        if unattributed_records > 0 {
+            out.push(StewardProposal {
+                id: "repay:unattributed-mutations".to_string(),
+                kind: ProposalKind::Repay,
+                rank: ProposalKind::Repay.rank(),
+                title: "Reconcile unattributed workspace mutations".to_string(),
+                rationale: "One or more mutating tool calls could not be attributed to specific paths, degrading ledger completeness."
+                    .to_string(),
+                evidence: vec![format!("{unattributed_records} unattributed mutation(s)")],
+                target_path: None,
+                suggested_prompt:
+                    "Run `git status` and `git diff` to identify and review every unattributed file modification."
+                        .to_string(),
+            });
+        }
+
         let opaque_mutations = observations.iter().filter(|r| r.may_have_mutated).count();
         if opaque_mutations > 0 {
             out.push(StewardProposal {
@@ -663,6 +683,31 @@ impl PhiSteward {
                 target_path: None,
                 suggested_prompt:
                     "Run `git status` and `git diff --stat` to reconcile any unattributed workspace changes."
+                        .to_string(),
+            });
+        }
+
+        let warning_signals = observations
+            .iter()
+            .filter(|r| {
+                !r.may_have_mutated
+                    && r.kind != "unattributed"
+                    && r.outcome.as_deref() != Some("Failed")
+                    && (r.reason.is_some() || r.outcome.as_deref() != Some("Passed"))
+            })
+            .count();
+        if warning_signals > 0 {
+            out.push(StewardProposal {
+                id: "orient:warning-signals".to_string(),
+                kind: ProposalKind::Orient,
+                rank: ProposalKind::Orient.rank(),
+                title: "Verify warning or inconclusive check runs".to_string(),
+                rationale: "One or more check runs completed with unknown or inconclusive verification posture and discharged no obligations."
+                    .to_string(),
+                evidence: vec![format!("{warning_signals} warning/inconclusive run(s)")],
+                target_path: None,
+                suggested_prompt:
+                    "Re-run a concrete test suite with non-empty test execution to replace inconclusive check signals."
                         .to_string(),
             });
         }
@@ -710,6 +755,28 @@ pub enum FoxEmotion {
     Sleep,
     Skeptical,
     Unimpressed,
+}
+
+/// Canonical signal posture class for Phi telemetry and status payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhiSignalState {
+    /// Complete, verified local observation signals with no warning/degraded flags.
+    ObservedSignals,
+    /// Active warning posture (failing runs, outstanding debt, open circuit breaker).
+    Warning,
+    /// Incomplete, truncated, unreadable, or unattributed observation posture.
+    Degraded,
+}
+
+impl PhiSignalState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ObservedSignals => "observed_signals",
+            Self::Warning => "warning",
+            Self::Degraded => "degraded",
+        }
+    }
 }
 
 /// Posture snapshot driving the animated Fox Digital Twin in `/phi/`.
@@ -800,6 +867,50 @@ pub fn derive_fox_posture_from_counts_with_removals(
     )
 }
 
+/// Completeness- and failure-aware Fox Digital Twin posture derivation.
+///
+/// Preserves all Lean PT4 invariants on [`derive_fox_posture_from_counts`] while
+/// ensuring warning/degraded captures (`!obs_complete` or `failed_runs > 0`)
+/// never collapse to benign `Flow` or `Greeting`.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_fox_posture_from_counts_with_completeness(
+    outstanding: usize,
+    unreviewed_lines: usize,
+    untested_lines: usize,
+    removal_obligations: usize,
+    unknown_size_obligations: usize,
+    passed_runs: usize,
+    failed_runs: usize,
+    obs_complete: bool,
+    phase: ActivityPhase,
+    policy: &PhiPolicy,
+    channel: PresenceChannel,
+) -> FoxPosture {
+    let mut posture = derive_fox_posture_from_counts_with_removals(
+        outstanding,
+        unreviewed_lines,
+        untested_lines,
+        removal_obligations,
+        unknown_size_obligations,
+        passed_runs,
+        phase,
+        policy,
+        channel,
+    );
+    if posture.debt_ratio <= 0.45 {
+        if failed_runs > 0 && posture.emotion != FoxEmotion::Error {
+            posture.emotion = FoxEmotion::Error;
+            posture.note = Some("something is red".to_string());
+        } else if !obs_complete
+            && matches!(posture.emotion, FoxEmotion::Flow | FoxEmotion::Greeting)
+        {
+            posture.emotion = FoxEmotion::Guard;
+            posture.note = Some("observation incomplete or uncertain".to_string());
+        }
+    }
+    posture
+}
+
 fn derive_fox_posture_with_debt(
     debt_ratio: f64,
     no_outstanding: bool,
@@ -870,6 +981,7 @@ struct TrackedSignal {
     dismissed: bool,
     quota: usize,
     last_channel: PresenceChannel,
+    last_seen_at_ms: Option<u64>,
 }
 
 /// Attention-economy router ensuring the Fox Digital Twin earns the right to speak.
@@ -918,15 +1030,15 @@ impl PhiPresence {
             dismissed: false,
             quota: base,
             last_channel: PresenceChannel::Silent,
+            last_seen_at_ms: None,
         });
+        let already_seen = state
+            .last_seen_at_ms
+            .is_some_and(|prev| now_ms.saturating_sub(prev) < self.glance_cooldown_ms);
+        state.last_seen_at_ms = Some(now_ms);
         state.seen += 1;
         if state.quota == 0 {
             state.quota = base;
-        }
-
-        if state.dismissed {
-            state.last_channel = PresenceChannel::Ambient;
-            return PresenceChannel::Ambient;
         }
 
         let settled = !self.busy
@@ -934,6 +1046,11 @@ impl PhiPresence {
         if !settled {
             state.last_channel = PresenceChannel::Ambient;
             return PresenceChannel::Ambient;
+        }
+
+        if state.dismissed || already_seen || state.ignored >= 2 {
+            state.last_channel = PresenceChannel::Silent;
+            return PresenceChannel::Silent;
         }
 
         if state.seen < state.quota
@@ -944,7 +1061,10 @@ impl PhiPresence {
             return PresenceChannel::Ambient;
         }
 
-        let may_interrupt = severity != SignalSeverity::Low && state.spoke >= 1 && self.budget > 0;
+        let may_interrupt = severity != SignalSeverity::Low
+            && state.spoke >= 1
+            && self.budget > 0
+            && state.ignored == 0;
         let channel = if may_interrupt {
             self.budget -= 1;
             PresenceChannel::Interrupt
@@ -969,6 +1089,7 @@ impl PhiPresence {
             dismissed: false,
             quota: base,
             last_channel: PresenceChannel::Silent,
+            last_seen_at_ms: None,
         });
         state.ignored += 1;
         state.quota += base * state.ignored * 2;
@@ -983,7 +1104,8 @@ impl PhiPresence {
             ignored: 0,
             dismissed: true,
             quota: base,
-            last_channel: PresenceChannel::Ambient,
+            last_channel: PresenceChannel::Silent,
+            last_seen_at_ms: None,
         });
         state.dismissed = true;
     }
@@ -995,6 +1117,7 @@ impl PhiPresence {
             state.ignored = 0;
             state.spoke = 0;
             state.quota = 0;
+            state.last_seen_at_ms = None;
         }
         self.budget += 1;
     }

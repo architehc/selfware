@@ -175,8 +175,9 @@ pub struct Inkling2Config {
     pub vocab_size_padded: usize,
     /// True unpadded tokenizer vocabulary size (`vocab_size_unpadded`, e.g. `200058`).
     pub vocab_size_unpadded: usize,
-    /// Training context window declared in GGUF metadata (`context_length`).
-    pub context_length_train: usize,
+    /// Training context window declared in GGUF metadata (`context_length`),
+    /// or `None` when omitted or zeroed in GGUF metadata.
+    pub context_length_train: Option<usize>,
     /// Effective active context limit enforced by this engine instance.
     pub max_context: usize,
 }
@@ -466,9 +467,11 @@ impl Inkling2Config {
         let context_length_train = gguf
             .kv_u32(&format!("{pfx}.context_length"))
             .map(|v| v as usize)
-            .unwrap_or(1_048_576)
-            .max(1);
-        let max_context = requested_max_context.min(context_length_train);
+            .filter(|&v| v > 0);
+        let max_context = match context_length_train {
+            Some(train) => requested_max_context.min(train),
+            None => requested_max_context,
+        };
 
         Ok(Self {
             architecture: arch,
@@ -2246,19 +2249,19 @@ impl NativeInkling2Engine {
             bail!("inkling2_loop requested max_context must be > 0 (got 0)");
         }
         let mut config = Inkling2Config::from_gguf(&gguf, max_context)?;
-        if max_context > config.context_length_train {
-            if context_explicit {
-                bail!(
-                    "Explicitly configured context_length ({max_context}) exceeds model GGUF training context ({}) — pass `--ctx-size <= {}` or remove the explicit override",
-                    config.context_length_train,
-                    config.context_length_train,
+        if let Some(train) = config.context_length_train {
+            if max_context > train {
+                if context_explicit {
+                    bail!(
+                        "Explicitly configured context_length ({max_context}) exceeds model GGUF training context ({train}) — pass `--ctx-size <= {train}` or remove the explicit override",
+                    );
+                }
+                tracing::warn!(
+                    requested_context = max_context,
+                    effective_context = train,
+                    "Clamping unpinned context window to model GGUF training context"
                 );
             }
-            tracing::warn!(
-                requested_context = max_context,
-                effective_context = config.context_length_train,
-                "Clamping unpinned context window to model GGUF training context"
-            );
         }
         let tokenizer = gguf.load_tokenizer()?;
         ensure!(
@@ -3021,6 +3024,26 @@ impl NativeInkling2Engine {
         reuse_prefix: bool,
         on_piece: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(NativeStreamResult, bool, usize)> {
+        self.generate_streaming_internal_cancellable(
+            prompt,
+            opts,
+            reuse_prefix,
+            on_piece,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn generate_streaming_internal_cancellable(
+        &mut self,
+        prompt: &str,
+        opts: &NativeGenOptions,
+        reuse_prefix: bool,
+        on_piece: &mut dyn FnMut(&str) -> bool,
+        mut logit_mask: Option<&mut dyn FnMut(&mut [f32], Option<u32>)>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(NativeStreamResult, bool, usize)> {
         let (prompt_ids, new_token_cache) = if reuse_prefix {
             let prev = if !self.cached_prompt_tokens.is_empty()
                 && !self.token_cache.prompt_text.is_empty()
@@ -3141,7 +3164,8 @@ impl NativeInkling2Engine {
             for stop in ckpt_stops {
                 let seg = &prompt_ids[cursor..stop];
                 let compute_last = stop == prompt_tokens;
-                if let Err(err) = self.prefill_tokens(seg, cursor, compute_last) {
+                if let Err(err) = self.prefill_tokens_cancellable(seg, cursor, compute_last, cancel)
+                {
                     self.reset_kv();
                     return Err(err);
                 }
@@ -3153,7 +3177,7 @@ impl NativeInkling2Engine {
                 cursor = stop;
             }
         } else {
-            if let Err(err) = self.prefill_tokens(&prompt_ids, 0, true) {
+            if let Err(err) = self.prefill_tokens_cancellable(&prompt_ids, 0, true, cancel) {
                 self.reset_kv();
                 return Err(err);
             }
@@ -3196,6 +3220,9 @@ impl NativeInkling2Engine {
             tok.is_eog(id) || extra.contains(&id)
         };
 
+        if let Some(mask) = logit_mask.as_deref_mut() {
+            mask(&mut self.scratch.logits, None);
+        }
         let mut next_tok = sample_logits_with_scratch(
             &self.scratch.logits,
             opts.temperature,
@@ -3239,6 +3266,9 @@ impl NativeInkling2Engine {
             debug_assert_eq!(self.cached_prompt_tokens.len(), self.kv_cache.seq_len());
             decode_steps += 1;
             pos += 1;
+            if let Some(mask) = logit_mask.as_deref_mut() {
+                mask(&mut self.scratch.logits, Some(next_tok));
+            }
             next_tok = sample_logits_with_scratch(
                 &self.scratch.logits,
                 opts.temperature,
@@ -3466,14 +3496,31 @@ impl NativeInkling2Engine {
     /// Metal) whenever `tokens.len() >= 2` while preserving Inkling-2's looped
     /// recurrent depth passes, causal ShortConv state, and paged KV appends
     /// identically.
+    #[cfg(test)]
     fn prefill_tokens(
         &mut self,
         tokens: &[u32],
         pos0: usize,
         compute_last_logits: bool,
     ) -> Result<()> {
+        self.prefill_tokens_cancellable(tokens, pos0, compute_last_logits, None)
+    }
+
+    fn prefill_tokens_cancellable(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        compute_last_logits: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
         if tokens.is_empty() {
             return Ok(());
+        }
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(super::native_server::NativeInferenceError::Cancelled(
+                "request cancelled during prompt prefill".to_string(),
+            )
+            .into());
         }
         if tokens.len() == 1 {
             return self.forward_step(tokens[0], pos0, compute_last_logits);
@@ -3495,6 +3542,12 @@ impl NativeInkling2Engine {
 
         let mut offset = 0usize;
         while offset < tokens.len() {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(super::native_server::NativeInferenceError::Cancelled(
+                    "request cancelled during prompt prefill".to_string(),
+                )
+                .into());
+            }
             let chunk_len = (tokens.len() - offset).min(max_batch);
             let is_last_chunk = offset + chunk_len == tokens.len();
             if chunk_len == 1 {
@@ -5940,9 +5993,10 @@ fn cpu_matvec_batch(
 }
 
 /// Dispatch a multi-token prefill GEMM `[B, in_cols] -> [B, out_rows]` onto
-/// Metal (`encode_matvec_multi_token` / `matvec_quant_multi_token`) when
+/// GPU (`encode_matvec_multi_token` on Metal single-CB or
+/// `GpuComputeExecutor::matvec_quant_multi_token` across Metal/CUDA/AMD) when
 /// eligible, falling back cleanly to CPU [`k_quants::matvec_batch_q8_0`] on
-/// non-Metal hosts, small matrices, or any GPU dispatch error.
+/// small matrices or any GPU dispatch error.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_matvec_batch(
     gpu: Option<&GpuComputeExecutor>,
@@ -5956,15 +6010,15 @@ fn dispatch_matvec_batch(
     num_threads: usize,
 ) -> Result<()> {
     if let Some(g) = gpu.filter(|g| gpu_matrix_eligible(g, mat)) {
+        let x_elems = batch_size * mat.in_cols;
+        let out_elems = batch_size * mat.out_rows;
+        let f32_sz = std::mem::size_of::<f32>();
         if let Some((metal, region)) = g.as_metal() {
-            let x_elems = batch_size * mat.in_cols;
-            let out_elems = batch_size * mat.out_rows;
-            let f32_sz = std::mem::size_of::<f32>();
-            let metal_res = if let Some(moe) = metal_moe.filter(|m| {
+            if let Some(moe) = metal_moe.filter(|m| {
                 m.prefill_x_buf.byte_len() >= x_elems * f32_sz
                     && m.prefill_out_buf.byte_len() >= out_elems * f32_sz
             }) {
-                (|| -> Result<()> {
+                let metal_res = (|| -> Result<()> {
                     moe.prefill_x_buf.as_mut_slice::<f32>()?[..x_elems]
                         .copy_from_slice(&x_flat[..x_elems]);
                     let mut batch = metal.begin_batch()?;
@@ -5984,59 +6038,48 @@ fn dispatch_matvec_batch(
                     out_flat[..out_elems]
                         .copy_from_slice(&moe.prefill_out_buf.as_slice::<f32>()?[..out_elems]);
                     Ok(())
-                })()
-            } else {
-                metal.matvec_quant_multi_token(
-                    mat.qtype,
-                    region,
-                    mat.range.start,
-                    mat.out_rows,
-                    mat.in_cols,
-                    batch_size,
-                    &x_flat[..x_elems],
-                    &mut out_flat[..out_elems],
-                )
-            };
-            match metal_res {
-                Ok(()) => return Ok(()),
-                Err(err) => {
-                    g.latch_runtime_fallback();
-                    tracing::warn!(
-                        error = %err,
-                        qtype = %mat.qtype.name(),
-                        batch_size,
-                        "Inkling-2 Metal multi-token prefill GEMM failed; falling back to CPU"
-                    );
+                })();
+                match metal_res {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        g.latch_runtime_fallback();
+                        tracing::warn!(
+                            error = %err,
+                            qtype = %mat.qtype.name(),
+                            batch_size,
+                            "Inkling-2 Metal single-CB multi-token prefill GEMM failed; falling back to CPU"
+                        );
+                        return cpu_matvec_batch(
+                            raw_file,
+                            mat,
+                            x_flat,
+                            out_flat,
+                            batch_size,
+                            isa,
+                            num_threads,
+                        );
+                    }
                 }
             }
-        } else {
-            // Non-Metal GPU (CUDA / AMD HIP): dispatch all B tokens via
-            // `GpuComputeExecutor::matvec_quant_batch` with clean CPU fallback.
-            let mut jobs: Vec<GpuMatvecJob<'_>> = x_flat
-                .chunks_exact(mat.in_cols)
-                .zip(out_flat.chunks_exact_mut(mat.out_rows))
-                .take(batch_size)
-                .map(|(x, out)| GpuMatvecJob {
-                    qtype: mat.qtype,
-                    byte_offset: mat.range.start,
-                    out_rows: mat.out_rows,
-                    in_cols: mat.in_cols,
-                    x,
-                    out,
-                })
-                .collect();
-            match g.matvec_quant_batch(&mut jobs) {
-                Ok(()) => return Ok(()),
-                Err(err) => {
-                    g.latch_runtime_fallback();
-                    tracing::warn!(
-                        error = %err,
-                        backend = %g.kind(),
-                        qtype = %mat.qtype.name(),
-                        batch_size,
-                        "Inkling-2 GPU prefill batch dispatch failed; falling back to CPU"
-                    );
-                }
+        }
+        match g.matvec_quant_multi_token(
+            mat.qtype,
+            mat.range.start,
+            mat.out_rows,
+            mat.in_cols,
+            batch_size,
+            &x_flat[..x_elems],
+            &mut out_flat[..out_elems],
+        ) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    backend = %g.kind(),
+                    qtype = %mat.qtype.name(),
+                    batch_size,
+                    "Inkling-2 GPU multi-token prefill GEMM failed; falling back to CPU"
+                );
             }
         }
     }
@@ -6226,6 +6269,12 @@ impl NativeCausalModel for NativeInkling2Engine {
         self.config.max_context
     }
 
+    fn measured_max_context(&self) -> Option<usize> {
+        self.config
+            .context_length_train
+            .map(|_| self.config.max_context)
+    }
+
     fn kv_stats(&self) -> KvCacheStats {
         self.kv_cache.stats()
     }
@@ -6289,6 +6338,74 @@ impl NativeCausalModel for NativeInkling2Engine {
     fn reset_kv(&mut self) {
         NativeInkling2Engine::reset_kv(self);
     }
+
+    fn supports_native_prefill_cancellation(&self) -> bool {
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_streaming_cancellable(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        reuse_prefix: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+        grammar_mask: Option<&mut super::native_server::FunctionGemmaCallGrammarMask>,
+        on_piece: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(NativeStreamResult, usize)> {
+        let opts = NativeGenOptions {
+            max_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            include_special_tokens: false,
+            stop_token_ids: Vec::new(),
+        };
+        let mut wrapped_on_piece = |piece: &str| {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return false;
+            }
+            on_piece(piece)
+        };
+        let outcome = if let Some(mask) = grammar_mask {
+            let res = {
+                let mut mask_fn = |logits: &mut [f32], prev: Option<u32>| {
+                    mask.apply_logits(logits, prev);
+                };
+                self.generate_streaming_internal_cancellable(
+                    prompt,
+                    &opts,
+                    reuse_prefix,
+                    &mut wrapped_on_piece,
+                    Some(&mut mask_fn),
+                    Some(cancel),
+                )
+            };
+            if let Some(mask_err) = mask.mask_error() {
+                return Err(
+                    super::native_server::NativeInferenceError::GrammarMaskFailed(mask_err.clone())
+                        .into(),
+                );
+            }
+            res
+        } else {
+            self.generate_streaming_internal_cancellable(
+                prompt,
+                &opts,
+                reuse_prefix,
+                &mut wrapped_on_piece,
+                None,
+                Some(cancel),
+            )
+        };
+        let (res, _cancelled, reused) = outcome?;
+        Ok((res, reused))
+    }
 }
 
 // ============================================================================
@@ -6312,10 +6429,7 @@ fn resolve_native_thread_count(cfg: &Inkling2Config) -> usize {
     }
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
     {
-        thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            .clamp(1, 12)
+        super::k_quants::detect_physical_pcore_threads().clamp(1, 12)
     }
 }
 
@@ -6985,6 +7099,13 @@ mod tests {
     /// - Padded vocabulary (`vocab_unpadded = 264`, `vocab_padded = 272`) +
     ///   final logit softcap `30.0`.
     fn build_micro_inkling2_gguf(spec: &MicroSpec) -> Vec<u8> {
+        build_micro_inkling2_gguf_with_ctx(spec, Some(64))
+    }
+
+    fn build_micro_inkling2_gguf_with_ctx(
+        spec: &MicroSpec,
+        context_length: Option<u32>,
+    ) -> Vec<u8> {
         let n_phys = spec.n_phys;
         let n_embd = 32usize;
         let n_head = 4usize;
@@ -7024,14 +7145,18 @@ mod tests {
 
         let swa_pattern: Vec<bool> = (0..n_phys).map(|i| i % 2 == 0).collect();
 
-        let kvs = vec![
+        let mut kvs = vec![
             (
                 "general.architecture",
                 TestKvVal::Str("inkling2_loop".into()),
             ),
             ("general.name", TestKvVal::Str("Micro-Inkling2-Loop".into())),
             ("inkling2_loop.block_count", TestKvVal::U32(n_phys as u32)),
-            ("inkling2_loop.context_length", TestKvVal::U32(64)),
+        ];
+        if let Some(ctx) = context_length {
+            kvs.push(("inkling2_loop.context_length", TestKvVal::U32(ctx)));
+        }
+        kvs.extend([
             (
                 "inkling2_loop.embedding_length",
                 TestKvVal::U32(n_embd as u32),
@@ -7145,7 +7270,7 @@ mod tests {
             ("tokenizer.ggml.eos_token_id", TestKvVal::U32(263)),
             ("tokenizer.ggml.eot_token_id", TestKvVal::U32(263)),
             ("tokenizer.ggml.add_bos_token", TestKvVal::Bool(false)),
-        ];
+        ]);
 
         let mut tensors = vec![
             TestTensor {
@@ -9041,5 +9166,106 @@ mod tests {
                 "NativeInkling2Engine::from_gguf_with_kv must reject max_context == 0 (kv={kv:?})"
             );
         }
+    }
+
+    #[test]
+    fn inkling2_missing_or_zero_context_length_stays_unmeasured() {
+        let spec = default_micro_spec();
+        for ctx in [None, Some(0)] {
+            let bytes = build_micro_inkling2_gguf_with_ctx(&spec, ctx);
+            let gguf = GgufModelFile::from_bytes(bytes).unwrap();
+            let cfg = Inkling2Config::from_gguf(&gguf, 32).expect("parse Inkling2Config");
+            assert_eq!(cfg.context_length_train, None);
+            assert_eq!(cfg.max_context, 32);
+
+            let engine = NativeInkling2Engine::from_gguf_with_kv_opts(
+                gguf,
+                32,
+                Some(KvPrecision::Q8_0),
+                "micro-inkling2-unmeasured".to_string(),
+                true,
+            )
+            .expect("explicit ctx allowed when GGUF context_length unmeasured");
+            assert_eq!(engine.config().context_length_train, None);
+            assert_eq!(engine.max_context(), 32);
+            assert_eq!(NativeCausalModel::measured_max_context(&engine), None);
+        }
+
+        let measured_gguf =
+            GgufModelFile::from_bytes(build_micro_inkling2_gguf_with_ctx(&spec, Some(64))).unwrap();
+        let measured_engine = NativeInkling2Engine::from_gguf_with_kv(
+            measured_gguf,
+            32,
+            Some(KvPrecision::Q8_0),
+            "micro-inkling2-measured".to_string(),
+        )
+        .expect("load measured micro inkling2");
+        assert_eq!(measured_engine.config().context_length_train, Some(64));
+        assert_eq!(
+            NativeCausalModel::measured_max_context(&measured_engine),
+            Some(32)
+        );
+    }
+
+    #[test]
+    fn inkling2_supports_native_prefill_cancellation_and_resets_kv_on_mid_prefill_cancel() {
+        let spec = default_micro_spec();
+        let gguf = GgufModelFile::from_bytes(build_micro_inkling2_gguf_with_ctx(&spec, Some(128)))
+            .unwrap();
+        let mut engine = NativeInkling2Engine::from_gguf_with_kv(
+            gguf,
+            128,
+            Some(KvPrecision::Q8_0),
+            "micro-inkling2-cancel".to_string(),
+        )
+        .expect("load micro inkling2");
+
+        assert!(NativeCausalModel::supports_native_prefill_cancellation(
+            &engine
+        ));
+
+        let mut noop = |_s: &str| true;
+        let _ = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "hello world",
+            1,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut noop,
+        )
+        .expect("seed prefix cache");
+        assert!(engine.cached_prefix_len() > 0);
+
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let long_prompt = "hello world ".repeat(8);
+        let err = NativeCausalModel::generate_streaming_cancellable(
+            &mut engine,
+            &long_prompt,
+            4,
+            0.0,
+            1,
+            1.0,
+            42,
+            true,
+            &cancel,
+            None,
+            &mut noop,
+        )
+        .expect_err("cancelled prefill must abort");
+        assert!(
+            matches!(
+                err.downcast_ref::<super::super::native_server::NativeInferenceError>(),
+                Some(super::super::native_server::NativeInferenceError::Cancelled(msg))
+                    if msg == "request cancelled during prompt prefill"
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            engine.cached_prefix_len(),
+            0,
+            "prefill cancellation must reset KV cache cleanly"
+        );
     }
 }

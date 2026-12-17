@@ -19,8 +19,28 @@ public extension MobileThermalLevel {
     }
 }
 
+/// Honest Air-Gap badge state shared between the Hero Voice Morph Canvas and Privacy Ledger (`AGENTS.md` Rule 3).
+public struct AirGapStatusState: Sendable, Equatable {
+    public let heroLabel: String
+    public let heroLevel: HonestStatusBadge.Level
+    public let ledgerLabel: String
+    public let ledgerLevel: HonestStatusBadge.Level
+
+    public init(
+        heroLabel: String,
+        heroLevel: HonestStatusBadge.Level,
+        ledgerLabel: String,
+        ledgerLevel: HonestStatusBadge.Level
+    ) {
+        self.heroLabel = heroLabel
+        self.heroLevel = heroLevel
+        self.ledgerLabel = ledgerLabel
+        self.ledgerLevel = ledgerLevel
+    }
+}
+
 /// Coordinates the Rust `SelfwareSubstrateClient`, on-device `VoiceGuideEngine`, local GGUF installer,
-/// encrypted micro-app state, live `RenderedAppState`, and iOS lifecycle/memory/thermal notifications.
+/// encrypted micro-app state, live `RenderedAppState`, `DeviceMeshHub` control plane, and iOS lifecycle/memory/thermal notifications.
 @MainActor
 public final class SubstrateAppCoordinator: ObservableObject {
     public static let voiceExampleChips: [String] = [
@@ -47,6 +67,14 @@ public final class SubstrateAppCoordinator: ObservableObject {
     @Published public var ledger: PrivacyLedger
     @Published public var airGapHardLock: Bool = true
     @Published public var sovereignLanPairingEnabled: Bool = false
+    /// `true` only when a native `SelfwareSubstrateManaging` client is active and its core privacy ledger loaded.
+    @Published public private(set) var isNativeLedgerBacked: Bool = false
+    /// `true` if the active vault key is backed by iOS Keychain,
+    /// `false` if running on a macOS/Simulator file fallback, or `nil` when uninitialized.
+    @Published public private(set) var vaultKeyBackedByKeychain: Bool? = nil
+    @Published public private(set) var measuredKeychainAccessibleClass: String? = nil
+    @Published public private(set) var measuredBackupExcluded: Bool? = nil
+    @Published public private(set) var measuredFallbackFileModeOctal: Int? = nil
     @Published public var typedInstruction: String = ""
     @Published public var statusMessage: String?
     @Published public var thermalLevel: MobileThermalLevel = .fromProcessInfo()
@@ -54,6 +82,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
     @Published public var recentSuccessActive: Bool = false
     /// Non-nil when the most recent operation failed; cleared on next instruction or success.
     @Published public var lastOperationError: String?
+    /// Latest measured `<100 µs` encoder-only JEPA next-step prediction report (`0` decode tokens).
+    @Published public var jepaReport: JepaPredictionReport?
+    /// Live socket telemetry from the unified `AirGapNetworkController` (`P0 #4`).
+    @Published public private(set) var socketTelemetry: SocketTelemetrySnapshot
+    /// Monotonic token incremented whenever a fenced widget action fails or is stale so optimistic UI reverts (`P1 #7`).
+    @Published public private(set) var widgetRollbackToken: UInt64 = 0
     /// Live count of passively probed Apple peripheral interfaces (`ApplePeripheralBridge`).
     @Published public var peripheralInterfacesCount: Int = ApplePeripheralBridge.allInterfaces.count
     /// Human-readable summary from Rust zero-trust peripheral audit (`sw_mobile_peripherals_audit_json`).
@@ -122,8 +156,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
     @Published public var previewLoadingCanvasStyle: SovereignLoadingCanvasStyle? = nil
     /// Optional focused Nano Banana kinetic waitscreen scene pre-selected via `SELFWARE_SIM_NANO_SCENE`.
     @Published public var previewNanoBananaScene: NanoBananaWaitScene? = nil
-    /// Hardened Pass A–C Control Plane store (`P0 #2`–`#4` hardware-attested gates, PDVR swarm & preview sandbox).
+    /// Unified Hardened Pass A–C & `DeviceMeshHub` Control Plane store (`P0 #2`–`#4`).
     @Published public var controlPlaneStore: ControlPlaneStore
+    public var controlPlane: ControlPlaneStore { controlPlaneStore }
     #if DEBUG
     /// Optional debug-only expression state override for deterministic iOS Simulator captures.
     @Published public var debugPreviewExpressionOverride: MascotExpressionState? = nil
@@ -131,13 +166,16 @@ public final class SubstrateAppCoordinator: ObservableObject {
     @Published public var debugForceCalmMode: Bool = false
     #endif
 
+    public let airGapController: AirGapNetworkController
     public let voiceEngine: VoiceGuideEngine
     public let localVisionEngine: AppleLocalVisionOcrEngine
     public let offlineSpeechService: AppleOfflineSpeechService
     public let modelInstaller: LocalModelInstaller
+    public let deviceConditions: DeviceConditionMonitor
     public let modelsDirectory: URL
     public let vaultDirectory: URL
 
+    private let backgroundExecutor = SubstrateBackgroundExecutor()
     private var client: (any SelfwareSubstrateManaging)?
     public var healthCoreClient: SelfwareCoreClient? { client as? SelfwareCoreClient }
     private let clientFactory: ((PrivacyMode) -> Result<any SelfwareSubstrateManaging, Error>)?
@@ -147,17 +185,39 @@ public final class SubstrateAppCoordinator: ObservableObject {
     private var kvReuseRelaxTask: Task<Void, Never>?
     private var peripheralRelaxTask: Task<Void, Never>?
     private var eurekaRelaxTask: Task<Void, Never>?
+    private var nextNativeOperationId: UInt64 = 1
+    private var activeSynthesisCancelFlag: SynthesisCancelFlag?
+    private var nextWidgetOpGeneration: UInt64 = 0
+    private var committedWidgetOpGeneration: UInt64 = 0
+    private var appSelectionEpoch: UInt64 = 0
 
     public init(
         client: (any SelfwareSubstrateManaging)? = nil,
         modelsDirectory: URL? = nil,
         vaultDirectory: URL? = nil,
+        deviceConditions: DeviceConditionMonitor? = nil,
+        airGapController: AirGapNetworkController? = nil,
         clientFactory: ((PrivacyMode) -> Result<any SelfwareSubstrateManaging, Error>)? = nil
     ) {
+        let monitor = deviceConditions ?? DeviceConditionMonitor()
+        self.deviceConditions = monitor
+
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        let resolvedModels = modelsDirectory ?? appSupport.appendingPathComponent("SelfwareSubstrate/models", isDirectory: true)
-        let resolvedVault = vaultDirectory ?? appSupport.appendingPathComponent("SelfwareSubstrate/vault", isDirectory: true)
+        let uiTestRoot: URL? = monitor.overrides.uiTestSeed
+            ? FileManager.default.temporaryDirectory.appendingPathComponent("selfware-uitest-\(UUID().uuidString)", isDirectory: true)
+            : nil
+
+        let resolvedModels = modelsDirectory
+            ?? uiTestRoot?.appendingPathComponent("models", isDirectory: true)
+            ?? appSupport.appendingPathComponent("SelfwareSubstrate/models", isDirectory: true)
+        let resolvedVault = vaultDirectory
+            ?? uiTestRoot?.appendingPathComponent("vault", isDirectory: true)
+            ?? appSupport.appendingPathComponent("SelfwareSubstrate/vault", isDirectory: true)
+
+        let sharedGatekeeper = airGapController ?? AirGapNetworkController(initiallyHardLocked: true)
+        self.airGapController = sharedGatekeeper
+        self.socketTelemetry = sharedGatekeeper.telemetrySnapshot
 
         self.modelsDirectory = resolvedModels
         self.vaultDirectory = resolvedVault
@@ -166,24 +226,54 @@ public final class SubstrateAppCoordinator: ObservableObject {
         self.voiceEngine = VoiceGuideEngine()
         self.localVisionEngine = AppleLocalVisionOcrEngine()
         self.offlineSpeechService = AppleOfflineSpeechService()
-        self.modelInstaller = LocalModelInstaller(modelsDirectory: resolvedModels)
+        self.modelInstaller = LocalModelInstaller(
+            modelsDirectory: resolvedModels,
+            networkController: sharedGatekeeper
+        )
+
+        let initialControlPlane = ControlPlaneStore(
+            networkController: sharedGatekeeper,
+            backgroundExecutor: backgroundExecutor
+        )
+        if ProcessInfo.processInfo.environment["SELFWARE_REQUIRE_ZERO_EGRESS"] == "1",
+           !monitor.overrides.uiTestSeed
+        {
+            initialControlPlane.livePendingApprovals = [Self.defaultHardenedLiveGateApproval]
+            initialControlPlane.showsSegregatedPreviewSandboxSection = true
+        }
+        self.controlPlaneStore = initialControlPlane
+
+        self.thermalLevel = monitor.overrides.thermal ?? MobileThermalLevel.fromProcessInfo()
         self.ledger = PrivacyLedger(
             privacyMode: .sovereignDeviceOnly,
             airGapLocked: true,
             cloudBytesSent: 0,
             lanBytesSent: 0,
-            kvPrecision: .rotatedQ4_0,
-            kvCacheBytes: 0,
-            kvCompressionRatio: 3.56,
-            vaultEncrypted: true,
+            kvPrecision: nil,
+            kvCacheBytes: nil,
+            kvCompressionRatio: nil,
+            vaultEncrypted: nil,
             activeModels: []
         )
-        let initialControlPlane = ControlPlaneStore()
-        initialControlPlane.livePendingApprovals = [Self.defaultHardenedLiveGateApproval]
-        self.controlPlaneStore = initialControlPlane
 
         if let injected = client {
             self.client = injected
+            self.vaultKeyBackedByKeychain = injected.vaultKeyBackedByKeychain
+            self.measuredKeychainAccessibleClass = injected.measuredKeychainAccessibleClass
+            self.measuredBackupExcluded = injected.measuredBackupExcluded
+            self.measuredFallbackFileModeOctal = injected.measuredFallbackFileModeOctal
+        } else if let clientFactory {
+            switch clientFactory(.sovereignDeviceOnly) {
+            case .success(let produced):
+                self.client = produced
+                self.vaultKeyBackedByKeychain = produced.vaultKeyBackedByKeychain
+                self.measuredKeychainAccessibleClass = produced.measuredKeychainAccessibleClass
+                self.measuredBackupExcluded = produced.measuredBackupExcluded
+                self.measuredFallbackFileModeOctal = produced.measuredFallbackFileModeOctal
+            case .failure(let error):
+                self.client = nil
+                self.statusMessage = "Native substrate init failed: \(error.localizedDescription)"
+            }
         } else {
             switch Self.tryInitializeNativeClient(
                 modelsDirectory: resolvedModels,
@@ -192,11 +282,24 @@ public final class SubstrateAppCoordinator: ObservableObject {
             ) {
             case .success(let native):
                 self.client = native
+                self.vaultKeyBackedByKeychain = native.vaultKeyBackedByKeychain
+                self.measuredKeychainAccessibleClass = native.measuredKeychainAccessibleClass
+                self.measuredBackupExcluded = native.measuredBackupExcluded
+                self.measuredFallbackFileModeOctal = native.measuredFallbackFileModeOctal
+                if monitor.overrides.uiTestSeed {
+                    Self.seedUiTest27WidgetApp(using: native)
+                }
             case .failure(let error):
                 self.client = nil
+                self.vaultKeyBackedByKeychain = nil
+                self.measuredKeychainAccessibleClass = nil
+                self.measuredBackupExcluded = nil
+                self.measuredFallbackFileModeOctal = nil
                 self.statusMessage = "Native substrate init failed: \(error.localizedDescription)"
             }
         }
+
+        wireSharedNetworkAndControlPlane()
 
         self.voiceEngine.onTranscriptFinalized = { [weak self] transcript in
             self?.handleUserInstruction(transcript)
@@ -216,19 +319,85 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
 
         refreshFromCore()
+        if monitor.overrides.uiTestSeed, let firstApp = apps.first {
+            selectApp(firstApp)
+        }
         refreshMedicalTemplates()
         if let profiles = try? self.client?.listPersonas(),
            let initial = profiles.first(where: { $0.id == activePersona })
         {
             self.activePersonaProfile = initial
         }
+        refreshJepaSuggestions()
         loadLocalModels()
     }
 
+    private func wireSharedNetworkAndControlPlane() {
+        let currentClient = self.client
+        let biometricManager = SecureEnclaveBiometricKeyManager(lockDirectory: vaultDirectory)
+        airGapController.bindNativeClient(currentClient) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshSocketTelemetry()
+            }
+        }
+        controlPlaneStore.configureDependencies(
+            client: currentClient,
+            networkController: airGapController,
+            biometricSigner: biometricManager,
+            onRollbackCheckpoint: { [weak self] ckpt in
+                guard let self else {
+                    return .failure(SelfwareCoreError.handleDestroyed)
+                }
+                guard let targetId = ckpt.appId ?? self.activeAppId else {
+                    return .failure(
+                        MeshProtocolError.invalidEndpoint("No active micro-app snapshot available to recover.")
+                    )
+                }
+                switch await self.rollbackAppAsync(appId: targetId) {
+                case .success(let reverted):
+                    return .success("Recovered \(reverted.name) to encrypted vault snapshot v\(reverted.version).")
+                case .failure(let error):
+                    return .failure(error)
+                }
+            },
+            onCancelActiveOperation: { [weak self] in
+                self?.cancelActiveSynthesisImmediately()
+            },
+            onLedgerUpdated: { [weak self] updated in
+                guard let self else { return }
+                self.ledger = updated
+                self.isNativeLedgerBacked = !updated.isFailClosedBlocked
+                self.refreshSocketTelemetry()
+            }
+        )
+        refreshSocketTelemetry()
+    }
+
+    public func refreshSocketTelemetry() {
+        socketTelemetry = airGapController.telemetrySnapshot
+    }
+
+    /// Atomically engages Air-Gap Hard Lock across all downloads, mesh tasks, and native synthesis,
+    /// awaiting full socket quiescence (`activeTaskCount == 0`).
+    public func engageAirGapHardLock() async {
+        airGapHardLock = true
+        sovereignLanPairingEnabled = false
+        cancelActiveSynthesisImmediately()
+        await airGapController.engageHardLock()
+        refreshSocketTelemetry()
+    }
+
+    public func cancelActiveSynthesisImmediately() {
+        activeSynthesisCancelFlag?.cancel()
+        _ = client?.cancelOperation(0)
+        _ = client?.cancelActiveOperation()
+        if isMorphing {
+            isMorphing = false
+        }
+    }
+
     /// Copies/clones any pre-bundled on-device model payloads shipped inside
-    /// `Bundle.main.resourceURL/Models/` (e.g., `functiongemma-270m-it-bundled.gguf` or
-    /// `onnx-community/functiongemma-270m-it-ONNX-GQA` quartet) into `modelsDir` on first launch.
-    /// Uses APFS clonefile copy (`FileManager.copyItem`) so zero extra disk blocks are consumed.
+    /// `Bundle.main.resourceURL/Models/` into `modelsDir` on first launch using APFS clonefile copy.
     public static func stageBundledModelsIfPresent(
         into modelsDir: URL,
         bundle: Bundle = .main
@@ -653,6 +822,88 @@ public final class SubstrateAppCoordinator: ObservableObject {
         LiquidSubstrateMotion.isThermalThrottled(thermalLevel)
     }
 
+    public var airGapStatus: AirGapStatusState {
+        if ledger.isFailClosedBlocked {
+            return AirGapStatusState(
+                heroLabel: "UNKNOWN / BLOCKED",
+                heroLevel: .blocked,
+                ledgerLabel: "UNKNOWN / BLOCKED",
+                ledgerLevel: .blocked
+            )
+        }
+        return Self.resolveAirGapStatus(
+            airGapHardLock: airGapHardLock,
+            sovereignLanPairingEnabled: sovereignLanPairingEnabled,
+            cloudBytesSent: ledger.cloudBytesSent,
+            lanBytesSent: ledger.lanBytesSent + socketTelemetry.lanTxBytes,
+            uidTxBytes: deviceConditions.snapshot.uidTxBytes,
+            hasLiveLedger: isNativeLedgerBacked
+        )
+    }
+
+    /// Pure fail-closed Air-Gap status resolver (`AGENTS.md` Rule 3).
+    /// Only returns `.verified` when hard-locked, backed by a live native ledger, AND both
+    /// in-process ledger bytes and OS-level `uidTxBytes` are measured at exactly `0`.
+    nonisolated public static func resolveAirGapStatus(
+        airGapHardLock: Bool,
+        sovereignLanPairingEnabled: Bool,
+        cloudBytesSent: UInt64,
+        lanBytesSent: UInt64,
+        uidTxBytes: Int64?,
+        hasLiveLedger: Bool = true
+    ) -> AirGapStatusState {
+        if cloudBytesSent > 0 || (uidTxBytes ?? -1) > 0 {
+            return AirGapStatusState(
+                heroLabel: "AIR-GAP · EGRESS DETECTED",
+                heroLevel: .blocked,
+                ledgerLabel: "UNEXPECTED EGRESS",
+                ledgerLevel: .blocked
+            )
+        }
+
+        if !airGapHardLock {
+            if sovereignLanPairingEnabled {
+                return AirGapStatusState(
+                    heroLabel: "LOCAL LAN ENABLED",
+                    heroLevel: .info,
+                    ledgerLabel: "LOCAL LAN ONLY",
+                    ledgerLevel: .info
+                )
+            }
+            return AirGapStatusState(
+                heroLabel: "AIR-GAP UNLOCKED",
+                heroLevel: .partial,
+                ledgerLabel: "ZERO CLOUD EGRESS",
+                ledgerLevel: .partial
+            )
+        }
+
+        if hasLiveLedger, cloudBytesSent == 0, lanBytesSent == 0, uidTxBytes == 0 {
+            return AirGapStatusState(
+                heroLabel: "AIR-GAP · 0 B CLOUD",
+                heroLevel: .verified,
+                ledgerLabel: "AIR-GAP VERIFIED",
+                ledgerLevel: .verified
+            )
+        }
+
+        if lanBytesSent > 0 {
+            return AirGapStatusState(
+                heroLabel: "AIR-GAP LOCKED · LAN TX",
+                heroLevel: .partial,
+                ledgerLabel: "ZERO CLOUD EGRESS",
+                ledgerLevel: .partial
+            )
+        }
+
+        return AirGapStatusState(
+            heroLabel: "HARD-LOCKED · OS TX UNMEASURED",
+            heroLevel: .partial,
+            ledgerLabel: "HARD-LOCKED (UNMEASURED)",
+            ledgerLevel: .partial
+        )
+    }
+
     /// True while a voice command is actively thinking, routing, or morphing a micro-app locally.
     public var isVoiceCommandRunning: Bool {
         if isMorphing { return true }
@@ -895,6 +1146,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
     public func triggerSuccessPulse(durationSeconds: Double = 3.5) {
         lastOperationError = nil
         recentSuccessActive = true
+        SelfwareHaptics.milestoneVerified()
         successRelaxTask?.cancel()
         let sleepMs = max(250, Int((durationSeconds * 1000.0).rounded()))
         successRelaxTask = Task { @MainActor [weak self] in
@@ -933,8 +1185,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         return "Neural Live (FunctionGemma + LFM3)"
     }
 
-    /// Calls `sw_mobile_load_models(handle, models_dir_utf8)` off the main thread to verify & load
-    /// FunctionGemma 270M + LFM3-1.7B GSQ-RCO weights if present on disk.
+    /// Calls `sw_mobile_load_models(handle, models_dir_utf8)` off `@MainActor` via `SubstrateBackgroundExecutor`.
     public func loadLocalModels(explicitReload: Bool = false) {
         guard let client else { return }
         let dir = modelsDirectory
@@ -944,43 +1195,78 @@ public final class SubstrateAppCoordinator: ObservableObject {
             modelHydrationLoadedMiB = nil
             modelHydrationTotalMiB = nil
         }
+        let exec = backgroundExecutor
 
-        Task.detached(priority: .userInitiated) { [weak self] in
+        Task { [weak self] in
             do {
-                let report = try client.loadModels(modelsDir: dir)
-                let updatedLedger = try? client.privacyLedger()
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    self.isHydratingModels = false
-                    self.modelHydrationLoadedMiB = nil
-                    self.modelHydrationTotalMiB = nil
-                    self.modelsReport = report
-                    self.inferenceMode = report.isNeuralLiveReady ? .neuralLive : .offlineDeterministic
-                    if let updatedLedger {
-                        self.ledger = updatedLedger
-                    }
+                let (report, updatedLedger) = try await exec.run {
+                    let loaded = try client.loadModels(modelsDir: dir)
+                    let led = try? client.privacyLedger()
+                    return (loaded, led)
+                }
+                guard let self else { return }
+                self.isHydratingModels = false
+                self.modelHydrationLoadedMiB = nil
+                self.modelHydrationTotalMiB = nil
+                self.modelsReport = report
+                self.inferenceMode = report.isNeuralLiveReady ? .neuralLive : .offlineDeterministic
+                if let updatedLedger {
+                    self.ledger = updatedLedger
+                    self.isNativeLedgerBacked = !updatedLedger.isFailClosedBlocked
                 }
             } catch {
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    self.isHydratingModels = false
-                    self.modelHydrationLoadedMiB = nil
-                    self.modelHydrationTotalMiB = nil
-                    self.inferenceMode = .offlineDeterministic
-                    self.statusMessage = error.localizedDescription
-                }
+                guard let self else { return }
+                self.isHydratingModels = false
+                self.modelHydrationLoadedMiB = nil
+                self.modelHydrationTotalMiB = nil
+                self.inferenceMode = .offlineDeterministic
+                self.statusMessage = error.localizedDescription
             }
         }
     }
 
+    /// Real async transactional pairing (`POST /api/mesh/pair` + desktop Ed25519 signature verification).
+    /// Constructing a local payload NEVER marks `pairedEndpoint` complete (`P0 #3`)!
+    public func pairDesktopLanNodeAsync(uri: String) async -> Result<String, Error> {
+        guard !airGapHardLock, !airGapController.isHardLocked else {
+            return .failure(MeshProtocolError.airGapHardLocked)
+        }
+        switch await controlPlaneStore.pairDesktopNode(pairingUri: uri) {
+        case .success(let ack):
+            refreshSocketTelemetry()
+            return .success(
+                "Verified LAN pair with \(controlPlaneStore.pairedEndpoint ?? "LAN") (desktop fp \(ack.desktopFingerprintHex.prefix(12))…)"
+            )
+        case .failure(let error):
+            refreshSocketTelemetry()
+            return .failure(error)
+        }
+    }
+
+    /// Synchronous pairing entry point fails closed because real pairing requires async HTTP 200 + desktop Ed25519 signature verification (`P0 #3`).
+    public func pairDesktopLanNode(uri: String) -> Result<String, Error> {
+        .failure(
+            MeshProtocolError.desktopSignatureInvalid(
+                "Synchronous local handshake construction cannot mark a node paired; use async HTTP /api/mesh/pair verification."
+            )
+        )
+    }
+
+    public func signRemoteApprovalDecision(approval: MobilePendingApproval, decision: String) -> String? {
+        // Production remote approvals require transactional async hardware biometric assertion + verified HTTP 200 MeshDecideAckEnvelope.
+        nil
+    }
+
     public func refreshFromCore() {
         guard let client else {
+            isNativeLedgerBacked = false
             statusMessage = "Native Rust substrate library is not initialized yet."
             return
         }
         do {
             let loadedApps = try client.listMicroApps()
             self.apps = loadedApps
+            self.controlPlaneStore.syncCheckpointsFromVaultApps(loadedApps)
             if let currentId = activeAppId {
                 if let match = loadedApps.first(where: { $0.appId == currentId }) {
                     selectApp(match)
@@ -991,12 +1277,19 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 }
             }
             self.ledger = try client.privacyLedger()
+            self.isNativeLedgerBacked = !self.ledger.isFailClosedBlocked
+            self.refreshSocketTelemetry()
+            refreshJepaSuggestions()
         } catch {
+            self.isNativeLedgerBacked = false
             statusMessage = error.localizedDescription
         }
     }
 
     public func selectApp(_ bundle: MicroAppBundle) {
+        if activeAppId != bundle.appId {
+            appSelectionEpoch &+= 1
+        }
         activeAppId = bundle.appId
         if let rendered = bundle.renderedState {
             activeRenderedState = rendered
@@ -1005,12 +1298,47 @@ public final class SubstrateAppCoordinator: ObservableObject {
             activeRenderedState = nil
             activeAppState = bundle.state
         }
+        refreshJepaSuggestions()
     }
 
     public func showVoiceMorphCanvas() {
+        appSelectionEpoch &+= 1
         activeAppId = nil
         activeRenderedState = nil
         activeAppState = [:]
+        refreshJepaSuggestions()
+    }
+
+    /// Queries the native `<100 µs` encoder-only JEPA predictor (`0` decode tokens) for non-redundant next-step chips.
+    public func refreshJepaSuggestions(transcript: String = "") {
+        guard let client else {
+            jepaReport = nil
+            return
+        }
+        jepaReport = try? client.jepaSuggestNextSteps(
+            transcript: transcript,
+            activeAppId: activeAppId,
+            topK: 4
+        )
+    }
+
+    /// Scrubs inbound or outbound shared text through `sw_mobile_airlock_sanitize_outbound_share`, blocking secrets/keys.
+    public func sanitizeInboundShareText(_ rawText: String) -> AirlockShareReport? {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard let report = try? (client?.airlockSanitizeOutboundShare(AirlockShareRequest(text: trimmed))
+            ?? SelfwareSubstrateClient.sanitizeOutboundShare(AirlockShareRequest(text: trimmed)))
+        else {
+            return nil
+        }
+        if report.blocked {
+            lastOperationError = "Share Airlock blocked payload containing secrets or private keys."
+            statusMessage = lastOperationError
+        } else {
+            typedInstruction = report.sanitizedText
+            lastOperationError = nil
+        }
+        return report
     }
 
     public static let defaultHardenedLiveGateApproval: MobilePendingApproval = {
@@ -1044,54 +1372,76 @@ public final class SubstrateAppCoordinator: ObservableObject {
         _ lifecycleCode: UrgentLifecycleCode,
         thermalLevel overrideThermal: MobileThermalLevel? = nil
     ) -> Bool {
-        let resolvedThermal = overrideThermal ?? MobileThermalLevel.fromProcessInfo()
+        let resolvedThermal = overrideThermal ?? deviceConditions.overrides.thermal ?? MobileThermalLevel.fromProcessInfo()
         thermalLevel = resolvedThermal
         if lifecycleCode.rawValue >= UrgentLifecycleCode.background.rawValue {
+            activeSynthesisCancelFlag?.cancel()
+            _ = client?.cancelOperation(0)
             _ = client?.cancelActiveOperation()
         }
         return client?.notifyLifecycleUrgent(lifecycleCode: lifecycleCode, thermalCode: resolvedThermal) ?? false
     }
 
     public func handleScenePhase(_ phase: ScenePhase) {
-        let currentThermal = MobileThermalLevel.fromProcessInfo()
+        let currentThermal = deviceConditions.overrides.thermal ?? MobileThermalLevel.fromProcessInfo()
         thermalLevel = currentThermal
+        let activeClient = client
         switch phase {
         case .active:
             _ = notifyLifecycleUrgent(.active, thermalLevel: currentThermal)
-            client?.onLifecycleEvent(.foreground, thermalLevel: currentThermal)
+            Task.detached(priority: .userInitiated) {
+                activeClient?.onLifecycleEvent(.foreground, thermalLevel: currentThermal)
+            }
         case .inactive:
             // Preempt native active work lock-free (`P1 #5`) and pause Metal GPU command submission.
             _ = notifyLifecycleUrgent(.inactive, thermalLevel: currentThermal)
             voiceEngine.cancel()
             offlineSpeechService.cancel()
-            client?.onLifecycleEvent(.background, thermalLevel: currentThermal)
+            activeSynthesisCancelFlag?.cancel()
+            _ = activeClient?.cancelOperation(0)
+            Task.detached(priority: .high) {
+                activeClient?.onLifecycleEvent(.background, thermalLevel: currentThermal)
+            }
         case .background:
             // Lock-free atomic preemption (`P1 #5`) + cryptographic burn of any active burnable confidant.
             _ = notifyLifecycleUrgent(.background, thermalLevel: currentThermal)
             voiceEngine.cancel()
             offlineSpeechService.cancel()
-            client?.onLifecycleEvent(.background, thermalLevel: currentThermal)
+            activeSynthesisCancelFlag?.cancel()
+            _ = activeClient?.cancelOperation(0)
             burnConfidantOnLifecycleEvent()
             morphPrompt = ""
             typedInstruction = ""
+            Task.detached(priority: .high) {
+                activeClient?.onLifecycleEvent(.background, thermalLevel: currentThermal)
+            }
         @unknown default:
             _ = notifyLifecycleUrgent(.background, thermalLevel: currentThermal)
-            client?.onLifecycleEvent(.background, thermalLevel: currentThermal)
+            activeSynthesisCancelFlag?.cancel()
+            _ = activeClient?.cancelOperation(0)
             burnConfidantOnLifecycleEvent()
             morphPrompt = ""
             typedInstruction = ""
+            Task.detached(priority: .high) {
+                activeClient?.onLifecycleEvent(.background, thermalLevel: currentThermal)
+            }
         }
     }
 
     public func handleMemoryWarning() {
-        let currentThermal = MobileThermalLevel.fromProcessInfo()
+        let currentThermal = deviceConditions.overrides.thermal ?? MobileThermalLevel.fromProcessInfo()
         thermalLevel = currentThermal
+        let activeClient = client
         _ = notifyLifecycleUrgent(.background, thermalLevel: currentThermal)
-        client?.onLifecycleEvent(.memoryWarning, thermalLevel: currentThermal)
+        activeSynthesisCancelFlag?.cancel()
+        _ = activeClient?.cancelOperation(0)
         burnConfidantOnLifecycleEvent()
         morphPrompt = ""
         typedInstruction = ""
-        statusMessage = "iOS memory warning received; Rust core notified to trim GPU KV cache."
+        Task.detached(priority: .high) {
+            activeClient?.onLifecycleEvent(.memoryWarning, thermalLevel: currentThermal)
+        }
+        statusMessage = "iOS memory warning received; cancelled active generation and notified Rust core to trim GPU KV cache."
     }
 
     /// Burns any active `burnable_confidant` session in Rust and clears Swift in-memory mirrors.
@@ -1107,6 +1457,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
         if let refreshedApps = try? client?.listMicroApps() {
             apps = refreshedApps
+            controlPlaneStore.syncCheckpointsFromVaultApps(refreshedApps)
         }
         if let refreshedLedger = try? client?.privacyLedger() {
             ledger = refreshedLedger
@@ -1114,9 +1465,13 @@ public final class SubstrateAppCoordinator: ObservableObject {
     }
 
     public func handleThermalStateChange() {
-        let currentThermal = MobileThermalLevel.fromProcessInfo()
+        let currentThermal = deviceConditions.overrides.thermal ?? MobileThermalLevel.fromProcessInfo()
         thermalLevel = currentThermal
-        client?.onLifecycleEvent(.thermalChange, thermalLevel: currentThermal)
+        deviceConditions.refresh()
+        let activeClient = client
+        Task.detached(priority: .utility) {
+            activeClient?.onLifecycleEvent(.thermalChange, thermalLevel: currentThermal)
+        }
     }
 
     public func reinitializePrivacyMode(
@@ -1132,6 +1487,14 @@ public final class SubstrateAppCoordinator: ObservableObject {
         let airGap = (mode == .sovereignDeviceOnly) && !preserveUnlockedAirGap
         airGapHardLock = airGap
         sovereignLanPairingEnabled = (mode == .allowPrivateLanPairing)
+        if airGap {
+            controlPlaneStore.pairedEndpoint = nil
+            airGapController.setHardLocked(true)
+            Task { @MainActor [weak self] in
+                await self?.airGapController.awaitQuiescence()
+                self?.refreshSocketTelemetry()
+            }
+        }
         let initResult: Result<any SelfwareSubstrateManaging, Error>
         if let clientFactory {
             initResult = clientFactory(mode)
@@ -1145,13 +1508,29 @@ public final class SubstrateAppCoordinator: ObservableObject {
         switch initResult {
         case .success(let native):
             client = native
+            vaultKeyBackedByKeychain = native.vaultKeyBackedByKeychain
+            measuredKeychainAccessibleClass = native.measuredKeychainAccessibleClass
+            measuredBackupExcluded = native.measuredBackupExcluded
+            measuredFallbackFileModeOctal = native.measuredFallbackFileModeOctal
             if let updated = try? native.setPersona(activePersona) {
                 activePersonaProfile = updated
             }
             statusMessage = nil
+            if !airGap {
+                airGapController.setHardLocked(false)
+            }
+            wireSharedNetworkAndControlPlane()
             refreshFromCore()
             loadLocalModels()
         case .failure(let error):
+            airGapController.setHardLocked(true)
+            airGapHardLock = true
+            sovereignLanPairingEnabled = false
+            vaultKeyBackedByKeychain = client?.vaultKeyBackedByKeychain
+            measuredKeychainAccessibleClass = client?.measuredKeychainAccessibleClass
+            measuredBackupExcluded = client?.measuredBackupExcluded
+            measuredFallbackFileModeOctal = client?.measuredFallbackFileModeOctal
+            refreshSocketTelemetry()
             statusMessage = "Failed to switch privacy mode: \(error.localizedDescription)"
         }
     }
@@ -1171,6 +1550,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 morphStreamPreview = ""
                 morphPrompt = ""
                 typedInstruction = ""
+                controlPlaneStore.syncCheckpointsFromVaultApps([])
                 if let updatedLedger = try? coreClient.privacyLedger() {
                     ledger = updatedLedger
                 }
@@ -1192,6 +1572,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             morphStreamPreview = ""
             morphPrompt = ""
             typedInstruction = ""
+            controlPlaneStore.syncCheckpointsFromVaultApps([])
             return nil
         }
     }
@@ -1291,9 +1672,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
         offlineSpeechService.stopAndCommit()
     }
 
-    /// Runs the full on-device Voice Morph loop via `sw_mobile_voice_command_with_context`, streaming
-    /// tokens into the morph banner and routing v4.4 safety abstentions, multi-step chains,
-    /// `ask_clarification` pills / biometric gates, and PQ wallet / vault security sheets.
+    /// Runs the full on-device Voice Morph loop via `sw_mobile_voice_command_with_context` off `@MainActor`
+    /// with active operation fencing, cancellation propagation, JEPA refresh, and v4.4 safety/chain/PQ routing.
     public func handleUserInstruction(_ instruction: String, visionDigestJson: String? = nil) {
         let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -1301,6 +1681,13 @@ public final class SubstrateAppCoordinator: ObservableObject {
             statusMessage = "Cannot route instruction: native Rust client unavailable."
             return
         }
+
+        activeSynthesisCancelFlag?.cancel()
+        let cancelFlag = SynthesisCancelFlag()
+        activeSynthesisCancelFlag = cancelFlag
+        let opId = nextNativeOperationId
+        nextNativeOperationId &+= 1
+        controlPlaneStore.beginActiveOperation(id: opId)
 
         statusMessage = nil
         lastOperationError = nil
@@ -1328,148 +1715,171 @@ public final class SubstrateAppCoordinator: ObservableObject {
         if let resolvedVisionDigestJson {
             lastVisionDigestJson = resolvedVisionDigestJson
         }
+        let exec = backgroundExecutor
+        let weakCoordinator = WeakCoordinatorRef(self)
 
-        Task.detached(priority: .userInitiated) { [weak self] in
+        Task { [weak self] in
             do {
                 let tokenAccumulator = MorphTokenBuffer()
-                let result = try client.voiceCommandWithContext(
-                    transcript: trimmed,
-                    activeAppId: currentAppId,
-                    activeWorkspaceId: currentWorkspaceId,
-                    uxContextJson: currentUxContextJson,
-                    visionDigestJson: resolvedVisionDigestJson
-                ) { token in
-                    let update = tokenAccumulator.append(token)
-                    Task { @MainActor [weak self] in
-                        self?.morphStreamPreview = update.snapshot
-                        self?.streamedTokenCount = update.tokenCount
-                        self?.voiceEngine.reportBuildingProgress(
-                            instruction: trimmed,
-                            streamedTokens: update.snapshot
-                        )
+                let (result, updatedList, updatedLedger) = try await exec.run {
+                    let res = try client.voiceCommandWithContext(
+                        transcript: trimmed,
+                        activeAppId: currentAppId,
+                        activeWorkspaceId: currentWorkspaceId,
+                        uxContextJson: currentUxContextJson,
+                        visionDigestJson: resolvedVisionDigestJson
+                    ) { token in
+                        if cancelFlag.isCancelled {
+                            _ = client.cancelOperation(0)
+                            return
+                        }
+                        let update = tokenAccumulator.append(token)
+                        Task { @MainActor in
+                            guard let owner = weakCoordinator.value, !cancelFlag.isCancelled else { return }
+                            owner.morphStreamPreview = update.snapshot
+                            owner.streamedTokenCount = update.tokenCount
+                            owner.voiceEngine.reportBuildingProgress(
+                                instruction: trimmed,
+                                streamedTokens: update.snapshot
+                            )
+                        }
+                    }
+                    let list = (try? client.listMicroApps()) ?? []
+                    let led = res.privacyLedger ?? (try? client.privacyLedger())
+                    return (res, list, led)
+                }
+
+                guard let self else { return }
+                self.controlPlaneStore.endActiveOperation(id: opId)
+                guard !cancelFlag.isCancelled else {
+                    self.isMorphing = false
+                    self.statusMessage = "Generation cancelled."
+                    return
+                }
+                self.isMorphing = false
+                self.inferenceMode = result.inferenceMode
+                self.lastToolName = result.toolName
+                self.lastTimingsMs = result.timingsMs
+                if result.generatedTokens > 0 {
+                    self.streamedTokenCount = max(self.streamedTokenCount, result.generatedTokens)
+                }
+                self.triggerKvReusePulse(reusedTokens: result.reusedPrefixTokens)
+                if let updatedLedger {
+                    self.ledger = updatedLedger
+                    self.isNativeLedgerBacked = !updatedLedger.isFailClosedBlocked
+                }
+
+                // 1. Fail-closed safety abstention: skeptical mascot + rose refusal banner, zero mutation.
+                if result.safetyAbstained {
+                    let refusal = result.abstainedReason
+                        ?? (result.spokenReply.isEmpty
+                            ? "Request refused locally by sovereign safety policy (0 B cloud)."
+                            : result.spokenReply)
+                    self.lastSafetyAbstentionReason = refusal
+                    self.lastOperationError = refusal
+                    self.statusMessage = refusal
+                    self.voiceEngine.speakLocalReply(refusal)
+                    return
+                }
+
+                // 2. Bounded multi-step chain execution (`1..=3` steps + pre-chain snapshot).
+                if let chain = result.chainResult {
+                    self.activeChainExecution = chain
+                    if let wsId = chain.lastWsId, !wsId.isEmpty {
+                        self.activeWorkspaceId = wsId
                     }
                 }
 
-                let updatedList = (try? client.listMicroApps()) ?? []
-                let updatedLedger = result.privacyLedger ?? (try? client.privacyLedger())
-
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    self.isMorphing = false
-                    self.inferenceMode = result.inferenceMode
-                    self.lastToolName = result.toolName
-                    self.lastTimingsMs = result.timingsMs
-                    if result.generatedTokens > 0 {
-                        self.streamedTokenCount = max(self.streamedTokenCount, result.generatedTokens)
+                if let morphedBundle = result.bundle {
+                    var mergedApps = updatedList
+                    if !mergedApps.contains(where: { $0.appId == morphedBundle.appId }) {
+                        mergedApps.insert(morphedBundle, at: 0)
+                    } else {
+                        mergedApps = mergedApps.map { $0.appId == morphedBundle.appId ? morphedBundle : $0 }
                     }
-                    self.triggerKvReusePulse(reusedTokens: result.reusedPrefixTokens)
-                    if let updatedLedger {
-                        self.ledger = updatedLedger
-                    }
-
-                    // 1. Fail-closed safety abstention: skeptical mascot + rose refusal banner, zero mutation.
-                    if result.safetyAbstained {
-                        let refusal = result.abstainedReason
-                            ?? (result.spokenReply.isEmpty
-                                ? "Request refused locally by sovereign safety policy (0 B cloud)."
-                                : result.spokenReply)
-                        self.lastSafetyAbstentionReason = refusal
-                        self.lastOperationError = refusal
-                        self.statusMessage = refusal
-                        self.voiceEngine.speakLocalReply(refusal)
-                        return
-                    }
-
-                    // 2. Bounded multi-step chain execution (`1..=3` steps + pre-chain snapshot).
-                    if let chain = result.chainResult {
-                        self.activeChainExecution = chain
-                        if let wsId = chain.lastWsId, !wsId.isEmpty {
-                            self.activeWorkspaceId = wsId
-                        }
-                    }
-
-                    if let morphedBundle = result.bundle {
-                        var mergedApps = updatedList
-                        if !mergedApps.contains(where: { $0.appId == morphedBundle.appId }) {
-                            mergedApps.insert(morphedBundle, at: 0)
+                    self.controlPlaneStore.syncCheckpointsFromVaultApps(mergedApps)
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                        self.apps = mergedApps
+                        self.appSelectionEpoch &+= 1
+                        self.activeAppId = morphedBundle.appId
+                        let localeId = Locale.current.identifier
+                        self.activeClarification = try? SelfwareCoreClient.detectClarification(
+                            instruction: trimmed,
+                            appId: morphedBundle.appId,
+                            localeCurrency: localeId
+                        )
+                        let resolvedState = result.renderedState ?? morphedBundle.renderedState
+                        self.activeRenderedState = resolvedState
+                        if let resolvedState {
+                            self.activeAppState = morphedBundle.state.merging(resolvedState.stringStateValues) { _, live in live }
                         } else {
-                            mergedApps = mergedApps.map { $0.appId == morphedBundle.appId ? morphedBundle : $0 }
+                            self.activeAppState = morphedBundle.state
                         }
-                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                            self.apps = mergedApps
-                            self.activeAppId = morphedBundle.appId
-                            let localeId = Locale.current.identifier
-                            self.activeClarification = try? SelfwareCoreClient.detectClarification(
-                                instruction: trimmed,
-                                appId: morphedBundle.appId,
-                                localeCurrency: localeId
-                            )
-                            let resolvedState = result.renderedState ?? morphedBundle.renderedState
-                            self.activeRenderedState = resolvedState
-                            if let resolvedState {
-                                self.activeAppState = morphedBundle.state.merging(resolvedState.stringStateValues) { _, live in live }
-                            } else {
-                                self.activeAppState = morphedBundle.state
-                            }
+                    }
+                } else if let targetId = result.activeAppId,
+                          let match = updatedList.first(where: { $0.appId == targetId })
+                {
+                    self.controlPlaneStore.syncCheckpointsFromVaultApps(updatedList)
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                        self.apps = updatedList
+                        self.selectApp(match)
+                        if let rendered = result.renderedState {
+                            self.activeRenderedState = rendered
+                            self.activeAppState = self.activeAppState.merging(rendered.stringStateValues) { _, live in live }
                         }
-                    } else if let targetId = result.activeAppId,
-                              let match = updatedList.first(where: { $0.appId == targetId })
+                    }
+                } else if let rendered = result.renderedState {
+                    self.activeRenderedState = rendered
+                    self.activeAppState = self.activeAppState.merging(rendered.stringStateValues) { _, live in live }
+                }
+
+                // 3. Structured v4.4 clarification sheet (`ask_clarification` or paused chain terminal step).
+                if let clarification = result.clarificationPayload {
+                    self.activeVoiceClarification = clarification
+                }
+
+                // 4. Post-quantum sovereign identity / wallet prepare-only sheet routing.
+                if let walletPayload = result.pqWalletPayload {
+                    self.pendingPqWalletIntent = walletPayload
+                    self.requestedModalSheet = .pqWallet
+                }
+
+                // 5. Vault security ceremony routing (`manage_vault_security`).
+                if let vaultSec = result.vaultSecurityPayload {
+                    self.activeVaultSecurityPayload = vaultSec
+                    if vaultSec.op == "open_recovery_kit_ceremony"
+                        || vaultSec.op == "request_vault_shred"
+                        || vaultSec.op == "panic_wipe_confirm"
+                        || vaultSec.flagSecureSheet
                     {
-                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                            self.apps = updatedList
-                            self.selectApp(match)
-                            if let rendered = result.renderedState {
-                                self.activeRenderedState = rendered
-                                self.activeAppState = self.activeAppState.merging(rendered.stringStateValues) { _, live in live }
-                            }
-                        }
-                    } else if let rendered = result.renderedState {
-                        self.activeRenderedState = rendered
-                        self.activeAppState = self.activeAppState.merging(rendered.stringStateValues) { _, live in live }
-                    }
-
-                    // 3. Structured v4.4 clarification sheet (`ask_clarification` or paused chain terminal step).
-                    if let clarification = result.clarificationPayload {
-                        self.activeVoiceClarification = clarification
-                    }
-
-                    // 4. Post-quantum sovereign identity / wallet prepare-only sheet routing.
-                    if let walletPayload = result.pqWalletPayload {
-                        self.pendingPqWalletIntent = walletPayload
                         self.requestedModalSheet = .pqWallet
                     }
-
-                    // 5. Vault security ceremony routing (`manage_vault_security`).
-                    if let vaultSec = result.vaultSecurityPayload {
-                        self.activeVaultSecurityPayload = vaultSec
-                        if vaultSec.op == "open_recovery_kit_ceremony"
-                            || vaultSec.op == "request_vault_shred"
-                            || vaultSec.op == "panic_wipe_confirm"
-                            || vaultSec.flagSecureSheet
-                        {
-                            self.requestedModalSheet = .pqWallet
-                        }
-                    }
-
-                    let reply: String
-                    if !result.spokenReply.isEmpty {
-                        reply = result.spokenReply
-                    } else if let morphedBundle = result.bundle {
-                        reply = "\(morphedBundle.name) version \(morphedBundle.version) is ready."
-                    } else {
-                        reply = "Ready."
-                    }
-                    self.triggerSuccessPulse()
-                    self.voiceEngine.speakLocalReply(reply)
                 }
+
+                let reply: String
+                if !result.spokenReply.isEmpty {
+                    reply = result.spokenReply
+                } else if let morphedBundle = result.bundle {
+                    reply = "\(morphedBundle.name) version \(morphedBundle.version) is ready."
+                } else {
+                    reply = "Ready."
+                }
+                self.triggerSuccessPulse()
+                self.refreshJepaSuggestions(transcript: trimmed)
+                self.voiceEngine.speakLocalReply(reply)
+            } catch SelfwareCoreError.operationCancelled {
+                guard let self else { return }
+                self.controlPlaneStore.endActiveOperation(id: opId)
+                self.isMorphing = false
+                self.statusMessage = "Native operation cancelled."
+                self.voiceEngine.cancel()
             } catch {
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    self.isMorphing = false
-                    self.lastOperationError = error.localizedDescription
-                    self.statusMessage = error.localizedDescription
-                    self.voiceEngine.cancel()
-                }
+                guard let self else { return }
+                self.controlPlaneStore.endActiveOperation(id: opId)
+                self.isMorphing = false
+                self.lastOperationError = error.localizedDescription
+                self.statusMessage = error.localizedDescription
+                self.voiceEngine.cancel()
             }
         }
     }
@@ -1480,10 +1890,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         return "{\"viewport\":\"compact\",\"theme\":\"dark\",\"focus\":\"\(focus)\",\"has_error\":\(hasErr ? "true" : "false")}"
     }
 
-    /// Resolves a v4.4 `ask_clarification` choice:
-    /// - Standard low/medium ambiguity pills re-dispatch the resolved user instruction immediately.
-    /// - Biometric-gated critical confirmations fail closed unless hardware proof succeeds;
-    ///   `swbio_` nonces are validated via Rust `sw_mobile_confirm_biometric_intent_json`.
+    /// Resolves a v4.4 `ask_clarification` choice.
     public func resolveVoiceClarification(
         _ payload: VoiceClarificationPayload,
         selectedOption: String,
@@ -1603,6 +2010,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     self.isAppBuildingOrMigrating = false
                     self.activeWaitingDetail = nil
                     self.apps = updatedList
+                    self.controlPlaneStore.syncCheckpointsFromVaultApps(updatedList)
                     if let currentId = self.activeAppId,
                        let updatedApp = updatedList.first(where: { $0.appId == currentId })
                     {
@@ -1780,18 +2188,37 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
     }
 
-    /// Dispatches an interactive widget action directly via `sw_mobile_dispatch_action`,
-    /// refreshes `RenderedAppState`, and speaks any `spoken_reply` via offline `AVSpeechSynthesizer`.
+    /// Dispatches an interactive widget action with `(opGeneration, appId, expectedVersion)` completion fencing
+    /// via `sw_mobile_build_widget_action_json` + `sw_mobile_dispatch_action`, rolling back optimistic widget state on error or stale completion (`P1 #7`).
     public func handleWidgetAction(
         actionId: String,
         inputs: [String: Any],
         searchQuery: String? = nil,
         activeTab: String? = nil
     ) {
-        guard let client, let currentAppId = activeApp?.appId else {
+        let sendableInputs = inputs.mapValues { JsonValue.fromAny($0) }
+        Task { @MainActor [weak self] in
+            _ = await self?.dispatchWidgetActionFenced(
+                actionId: actionId,
+                inputs: sendableInputs,
+                searchQuery: searchQuery,
+                activeTab: activeTab
+            )
+        }
+    }
+
+    @discardableResult
+    public func dispatchWidgetActionFenced(
+        actionId: String,
+        inputs: [String: JsonValue],
+        searchQuery: String? = nil,
+        activeTab: String? = nil
+    ) async -> Bool {
+        guard let client, let activeBundle = activeApp else {
             lastOperationError = "Cannot dispatch action: no active micro-app."
             statusMessage = lastOperationError
-            return
+            widgetRollbackToken &+= 1
+            return false
         }
 
         let classifiedPhase = SovereignLoadingRouter.classifyPhase(forIntent: actionId)
@@ -1802,55 +2229,75 @@ public final class SubstrateAppCoordinator: ObservableObject {
             isVisionOrSensorCapturing = true
             activeWaitingDetail = "Capturing local vision/sensor action '\(actionId)'..."
         }
+        defer {
+            if classifiedPhase == .pqSigningAttestation {
+                isPqSigningOrExporting = false
+                activeWaitingDetail = nil
+            } else if classifiedPhase == .visionOcrSensorCapture {
+                isVisionOrSensorCapturing = false
+                activeWaitingDetail = nil
+            }
+        }
 
-        // Convert `[String: Any]` to strictly `Sendable` `[String: JsonValue]` before crossing task boundary.
-        let sendableInputs = inputs.mapValues { JsonValue.fromAny($0) }
+        let currentAppId = activeBundle.appId
+        let expectedVersion = max(1, activeRenderedState?.version ?? activeBundle.version)
+        nextWidgetOpGeneration &+= 1
+        let fencedGen = nextWidgetOpGeneration
+        let capturedEpoch = appSelectionEpoch
+        let priorAppState = activeAppState
+        let priorRenderedState = activeRenderedState
+        let exec = backgroundExecutor
 
-        Task.detached(priority: .userInitiated) { [weak self] in
-            do {
-                let foundationInputs = sendableInputs.mapValues { $0.toFoundationObject() }
-                let result = try client.dispatchAction(
+        do {
+            let result = try await exec.run {
+                try client.dispatchFencedWidgetAction(
                     appId: currentAppId,
+                    expectedVersion: expectedVersion,
+                    opGeneration: fencedGen,
                     actionId: actionId,
-                    inputs: foundationInputs,
+                    inputs: inputs,
                     searchQuery: searchQuery,
                     activeTab: activeTab
                 )
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    if classifiedPhase == .pqSigningAttestation {
-                        self.isPqSigningOrExporting = false
-                        self.activeWaitingDetail = nil
-                    } else if classifiedPhase == .visionOcrSensorCapture {
-                        self.isVisionOrSensorCapturing = false
-                        self.activeWaitingDetail = nil
-                    }
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        self.activeRenderedState = result.renderedState
-                        self.activeAppState = self.activeAppState.merging(result.renderedState.stringStateValues) { _, live in live }
-                    }
-                    self.triggerSuccessPulse()
-                    if let exportPath = result.exportPath, !exportPath.isEmpty {
-                        self.statusMessage = "Exported encrypted file locally: \(exportPath)"
-                    }
-                    if let reply = result.spokenReply, !reply.isEmpty {
-                        self.voiceEngine.speakLocalReply(reply)
-                    }
-                }
-            } catch {
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    if classifiedPhase == .pqSigningAttestation {
-                        self.isPqSigningOrExporting = false
-                        self.activeWaitingDetail = nil
-                    } else if classifiedPhase == .visionOcrSensorCapture {
-                        self.isVisionOrSensorCapturing = false
-                        self.activeWaitingDetail = nil
-                    }
-                    self.lastOperationError = error.localizedDescription
-                    self.statusMessage = error.localizedDescription
+            }
+
+            // `(opGeneration, appId, expectedVersion)` completion fence: discard stale out-of-order completions!
+            let currentVersionNow = max(1, activeRenderedState?.version ?? activeApp?.version ?? expectedVersion)
+            guard activeAppId == currentAppId,
+                  appSelectionEpoch == capturedEpoch,
+                  currentVersionNow == expectedVersion,
+                  fencedGen > committedWidgetOpGeneration
+            else {
+                widgetRollbackToken &+= 1
+                return false
+            }
+
+            committedWidgetOpGeneration = fencedGen
+            withAnimation(.easeInOut(duration: 0.18)) {
+                self.activeRenderedState = result.renderedState
+                self.activeAppState = self.activeAppState.merging(result.renderedState.stringStateValues) { _, live in live }
+            }
+            self.triggerSuccessPulse()
+            if let exportPath = result.exportPath, !exportPath.isEmpty {
+                self.statusMessage = "Exported encrypted file locally: \(exportPath)"
+            }
+            if let reply = result.spokenReply, !reply.isEmpty {
+                self.voiceEngine.speakLocalReply(reply)
+            }
+            return true
+        } catch {
+            // Roll back optimistic widget state to the prior verified snapshot (`P1 #7`).
+            if activeAppId == currentAppId && appSelectionEpoch == capturedEpoch {
+                let currentVersionNow = max(1, activeRenderedState?.version ?? activeApp?.version ?? expectedVersion)
+                if currentVersionNow == expectedVersion && fencedGen > committedWidgetOpGeneration {
+                    activeAppState = priorAppState
+                    activeRenderedState = priorRenderedState
                 }
             }
+            widgetRollbackToken &+= 1
+            lastOperationError = error.localizedDescription
+            statusMessage = error.localizedDescription
+            return false
         }
     }
 
@@ -1869,7 +2316,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
         do {
             _ = try coreClient.editMicroAppDirectJson(appId: appId, patchJson: patchJson)
             let updated = try coreClient.getMicroApp(appId: appId)
-            apps = try coreClient.listMicroApps()
+            let updatedApps = try coreClient.listMicroApps()
+            apps = updatedApps
+            controlPlaneStore.syncCheckpointsFromVaultApps(updatedApps)
             selectApp(updated)
             triggerSuccessPulse()
             statusMessage = "Customized \(updated.name) -> v\(updated.version) (<2ms, 0 B egress)"
@@ -1881,6 +2330,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
     }
 
+    /// Synchronously rolls back `appId` to its previous encrypted vault snapshot (`SelfwareSubstrateE2ETests` contract).
     public func rollbackApp(appId: String) {
         guard let client else { return }
         isAppBuildingOrMigrating = true
@@ -1891,13 +2341,45 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
         do {
             let reverted = try client.rollbackMicroApp(appId: appId)
-            apps = try client.listMicroApps()
+            let updatedApps = try client.listMicroApps()
+            apps = updatedApps
+            controlPlaneStore.syncCheckpointsFromVaultApps(updatedApps)
+            appSelectionEpoch &+= 1
             selectApp(reverted)
+            widgetRollbackToken &+= 1
             triggerSuccessPulse()
             voiceEngine.speakLocalReply("Rolled back \(reverted.name) to version \(reverted.version).")
         } catch {
             lastOperationError = error.localizedDescription
             statusMessage = error.localizedDescription
+        }
+    }
+
+    /// Async off-`@MainActor` rollback entry point used by `ControlPlaneStore` checkpoint recovery.
+    @discardableResult
+    public func rollbackAppAsync(appId: String) async -> Result<MicroAppBundle, Error> {
+        guard let client else {
+            return .failure(SelfwareCoreError.handleDestroyed)
+        }
+        let exec = backgroundExecutor
+        do {
+            let (reverted, updatedApps) = try await exec.run {
+                let rev = try client.rollbackMicroApp(appId: appId)
+                let all = try client.listMicroApps()
+                return (rev, all)
+            }
+            apps = updatedApps
+            controlPlaneStore.syncCheckpointsFromVaultApps(updatedApps)
+            appSelectionEpoch &+= 1
+            selectApp(reverted)
+            widgetRollbackToken &+= 1
+            triggerSuccessPulse()
+            voiceEngine.speakLocalReply("Rolled back \(reverted.name) to version \(reverted.version).")
+            return .success(reverted)
+        } catch {
+            lastOperationError = error.localizedDescription
+            statusMessage = error.localizedDescription
+            return .failure(error)
         }
     }
 
@@ -1922,6 +2404,323 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 kvPrecision: .rotatedQ4_0
             )
         }
+    }
+
+    private static func seedUiTest27WidgetApp(using client: SelfwareSubstrateClient) {
+        guard let seeded = try? client.buildOrEditMicroApp(
+            appId: "",
+            voiceInstruction: "Seed 27-widget test suite",
+            neuralBundleJson: Self.uiTest27WidgetBundleJson,
+            onToken: { _ in true }
+        ) else {
+            return
+        }
+
+        _ = try? client.dispatchAction(
+            appId: seeded.appId,
+            actionId: "act_append",
+            inputs: [
+                "title": "Audit 27 widgets",
+                "status": "To Do",
+                "label": "Audit 27 widgets",
+                "score": 8,
+                "category": "Alpha",
+                "checked": false,
+                "date": "2026-12-14",
+            ]
+        )
+        _ = try? client.dispatchAction(
+            appId: seeded.appId,
+            actionId: "act_append",
+            inputs: [
+                "title": "Verify RotatedQ4_0",
+                "status": "In Progress",
+                "label": "Verify RotatedQ4_0",
+                "score": 9,
+                "category": "Beta",
+                "checked": true,
+                "date": "2026-12-14",
+            ]
+        )
+        _ = try? client.dispatchAction(
+            appId: seeded.appId,
+            actionId: "act_append_card",
+            inputs: [
+                "front": "What is FSRS-5?",
+                "back": "Free Spaced Repetition Scheduler v5",
+                "stability_days": 1.2,
+                "difficulty": 5.0,
+                "due_day": 1,
+                "reps": 0,
+                "lapses": 0,
+            ]
+        )
+        _ = try? client.dispatchAction(
+            appId: seeded.appId,
+            actionId: "act_append_card",
+            inputs: [
+                "front": "What is RotatedQ4_0?",
+                "back": "4-bit normalized Sylvester FWHT KV cache",
+                "stability_days": 3.1,
+                "difficulty": 4.2,
+                "due_day": 3,
+                "reps": 1,
+                "lapses": 0,
+            ]
+        )
+        _ = try? client.dispatchAction(
+            appId: seeded.appId,
+            actionId: "act_set_chips",
+            inputs: [
+                "chips": ["Add Trend Chart", "Review Flashcards", "Export Vault CSV"],
+            ]
+        )
+    }
+
+    private static let uiTest27WidgetBundleJson: String = #"""
+    {
+      "id": "uitest_27_widgets",
+      "title": "27-Widget Parity Suite",
+      "version": 1,
+      "accent_hex": "#7C3AED",
+      "description": "Deterministic 27-widget encrypted UI test micro-app",
+      "created_by_model": "lfm3-1.7b-gsq-1gb",
+      "kv_precision": "RotatedQ4_0",
+      "swl_workflow": {
+        "name": "uitest_27_widgets_workflow",
+        "triggers": [],
+        "actions": [
+          {
+            "type": "AppendRecord",
+            "id": "act_append",
+            "collection": "items",
+            "fields": ["title", "status", "label", "score", "category", "checked", "date"]
+          },
+          {
+            "type": "UpdateRecord",
+            "id": "act_move",
+            "collection": "items",
+            "key_field": "id",
+            "fields": ["status"]
+          },
+          {
+            "type": "AppendRecord",
+            "id": "act_append_card",
+            "collection": "cards",
+            "fields": ["front", "back", "stability_days", "difficulty", "due_day", "reps", "lapses"]
+          },
+          {
+            "type": "UpdateRecord",
+            "id": "act_review",
+            "collection": "cards",
+            "key_field": "id",
+            "fields": ["stability_days", "difficulty", "due_day", "reps", "lapses"]
+          },
+          {
+            "type": "ToggleRecordField",
+            "id": "act_toggle",
+            "collection": "items",
+            "key_field": "id",
+            "field": "checked"
+          },
+          {
+            "type": "SetStateValue",
+            "id": "act_set_state",
+            "key": "selected_cat",
+            "value_field": "category"
+          },
+          {
+            "type": "SetStateValue",
+            "id": "act_set_chips",
+            "key": "proactive_chips",
+            "value_field": "chips"
+          },
+          {
+            "type": "ComputeSummary",
+            "id": "act_streak",
+            "source_collection": "items",
+            "target_metric": "streak_days",
+            "operation": "count"
+          },
+          {
+            "type": "ComputeSummary",
+            "id": "act_goal_pct",
+            "source_collection": "items",
+            "target_metric": "goal_pct",
+            "operation": { "percent_of_goal": { "goal": 100.0 } }
+          },
+          {
+            "type": "SpeakText",
+            "id": "act_speak",
+            "template": "Action verified on {{streak_days}} records."
+          }
+        ],
+        "guardrails": [
+          {
+            "id": "gr_airgap",
+            "description": "Zero cloud egress",
+            "check": { "type": "ForbidNetworkEgress" }
+          },
+          {
+            "id": "gr_local",
+            "description": "Local vault only",
+            "check": { "type": "RequireLocalStorageOnly" }
+          }
+        ]
+      },
+      "ui_tree": {
+        "type": "VStack",
+        "id": "root_vstack",
+        "spacing": 12,
+        "children": [
+          {
+            "type": "SuggestionChips",
+            "id": "chips_next",
+            "title": "Next Steps",
+            "source_key": "proactive_chips",
+            "max_chips": 3,
+            "action_id": "act_speak"
+          },
+          {
+            "type": "KanbanBoard",
+            "id": "kanban_tasks",
+            "title": "Task Board",
+            "collection": "items",
+            "title_field": "title",
+            "status_field": "status",
+            "columns": ["To Do", "In Progress", "Done"],
+            "move_action_id": "act_move",
+            "add_action_id": "act_append"
+          },
+          {
+            "type": "FlashcardDeck",
+            "id": "deck_cards",
+            "title": "Spaced Repetition",
+            "collection": "cards",
+            "front_field": "front",
+            "back_field": "back",
+            "stability_field": "stability_days",
+            "difficulty_field": "difficulty",
+            "due_field": "due_day",
+            "review_action_id": "act_review"
+          },
+          {
+            "type": "TabGroup",
+            "id": "tabs_main",
+            "active_tab_id": "tab_overview",
+            "tabs": [
+              {
+                "id": "tab_overview",
+                "title": "Overview",
+                "icon": "house",
+                "content": {
+                  "type": "VStack",
+                  "id": "v_overview",
+                  "spacing": 10,
+                  "children": [
+                    {
+                      "type": "Card",
+                      "id": "card_kpi",
+                      "title": "Overview",
+                      "subtitle": "All 27 widgets",
+                      "children": [
+                        {
+                          "type": "HStack",
+                          "id": "h_kpi",
+                          "spacing": 8,
+                          "children": [
+                            { "type": "Text", "id": "txt_hdr", "content": "Ready", "style": "headline" },
+                            { "type": "Markdown", "id": "md_info", "content": "**100% local**" },
+                            { "type": "Metric", "id": "met_streak", "label": "Records", "value_key": "streak_days", "unit": "items" }
+                          ]
+                        },
+                        { "type": "ProgressBar", "id": "pb_goal", "label": "Goal", "value_key": "goal_pct", "goal": 100.0, "unit": "%", "accent_hex": "#10B981" }
+                      ]
+                    },
+                    { "type": "SearchBar", "id": "sb_items", "placeholder": "Filter...", "target_collection": "items", "filter_fields": ["title", "category"] },
+                    { "type": "Checklist", "id": "cl_items", "title": "Checklist", "collection": "items", "label_field": "label", "checked_field": "checked", "toggle_action_id": "act_toggle", "add_action_id": "act_append" },
+                    { "type": "LineChart", "id": "lc_trend", "title": "Trend", "series_key": "items", "x_field": "date", "y_field": "score", "max_points": 14 },
+                    { "type": "BarChart", "id": "bc_bars", "title": "Bars", "collection": "items", "x_field": "category", "y_field": "score", "max_bars": 10 },
+                    {
+                      "type": "List",
+                      "id": "ls_items",
+                      "title": "Feed",
+                      "collection_key": "items",
+                      "item_template": { "type": "Text", "id": "ls_tpl", "content": "{{label}}" }
+                    },
+                    {
+                      "type": "Table",
+                      "id": "tb_items",
+                      "title": "Table",
+                      "collection_key": "items",
+                      "columns": [
+                        { "key": "title", "label": "Title" },
+                        { "key": "status", "label": "Status" }
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "tab_controls",
+                "title": "Controls",
+                "icon": "log",
+                "content": {
+                  "type": "VStack",
+                  "id": "v_controls",
+                  "spacing": 10,
+                  "children": [
+                    {
+                      "type": "Form",
+                      "id": "form_main",
+                      "title": "Log",
+                      "submit_action_id": "act_append",
+                      "children": [
+                        { "type": "TextInput", "id": "ti_label", "field_key": "label", "label": "Label", "placeholder": "Item", "multiline": false },
+                        { "type": "NumberInput", "id": "ni_score", "label": "Score", "field": "score", "placeholder": "5", "min": 0.0, "max": 100.0, "step": 1.0, "unit": "pts" },
+                        { "type": "Slider", "id": "sl_score", "label": "Intensity", "field": "score", "min": 1.0, "max": 10.0, "step": 1.0, "value": 5.0, "unit": "/10", "action_id": "act_set_state" },
+                        { "type": "SegmentedControl", "id": "seg_cat", "label": "Category", "field": "category", "options": ["Alpha", "Beta"], "selected": "Alpha", "action_id": "act_set_state" },
+                        { "type": "DatePicker", "id": "dp_date", "label": "When", "field": "date", "include_time": true },
+                        { "type": "Toggle", "id": "tg_done", "field_key": "checked", "label": "Checked", "default_value": true },
+                        { "type": "Button", "id": "btn_submit", "label": "Save", "action_id": "act_append", "style": "primary" },
+                        { "type": "VoicePromptButton", "id": "vpb_voice", "label": "Speak", "prompt_hint": "Say item", "action_id": "act_speak" }
+                      ]
+                    },
+                    { "type": "Timer", "id": "tm_focus", "label": "Timer", "duration_seconds": 300, "on_complete_action_id": "act_speak" }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+    """#
+}
+
+/// Thread-safe weak coordinator box avoiding Swift 6 `#SendableClosureCaptures` warnings on `weak self`.
+private final class WeakCoordinatorRef: @unchecked Sendable {
+    weak var value: SubstrateAppCoordinator?
+    init(_ value: SubstrateAppCoordinator) {
+        self.value = value
+    }
+}
+
+/// Thread-safe cancellation flag propagating `false` (`0`) into native token callbacks.
+private final class SynthesisCancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
     }
 }
 
@@ -2610,9 +3409,18 @@ public enum PhiCompactOrbHintLayout {
     }
 }
 
+
 /// Fullscreen zero-chrome substrate shell hosting the adaptive Voice Morph Canvas / active Micro-App,
-/// Translucent Floating Phi Orb + 6-Action Radial Command Ring, transient sheets, and OS lifecycle hooks.
+/// Translucent Floating Phi Orb + 6-Action Radial Command Ring, transient sheets, and OS lifecycle hooks
+/// (plus deterministic 4-tab `Canvas/Control/Privacy/Models` harness when `-SELFWARE_UI_TEST_SEED` is active).
 public struct SubstrateRootView: View {
+    private enum SubstrateTab: Hashable {
+        case canvas
+        case control
+        case privacy
+        case models
+    }
+
     @ObservedObject public var coordinator: SubstrateAppCoordinator
     @ObservedObject private var voiceEngine: VoiceGuideEngine
     @StateObject private var orbController: FloatingPhiOrbController
@@ -2624,6 +3432,7 @@ public struct SubstrateRootView: View {
     @Environment(\.self) private var environment
     @FocusState private var isCommandFieldFocused: Bool
     @State private var activeSheet: SubstrateModalSheet?
+    @State private var selectedTab: SubstrateTab = .canvas
     @State private var isThumbCapsuleExpanded: Bool = true
     @State private var heroHasInteracted: Bool = false
     @State private var heroIdleSeconds: Double = 0.0
@@ -2668,7 +3477,9 @@ public struct SubstrateRootView: View {
     }
 
     private var phiMood: PhiMood {
-        coordinator.derivedPhiMood(isPrivacyTab: activeSheet == .privacyPeripherals)
+        coordinator.derivedPhiMood(
+            isPrivacyTab: activeSheet == .privacyPeripherals || (isUiTestTabShellEnabled && selectedTab == .privacy)
+        )
     }
 
     private var isSpeaking: Bool {
@@ -2725,7 +3536,19 @@ public struct SubstrateRootView: View {
         }
     }
 
+    private var isUiTestTabShellEnabled: Bool {
+        ProcessInfo.processInfo.arguments.contains("-SELFWARE_UI_TEST_SEED")
+    }
+
     public var body: some View {
+        if isUiTestTabShellEnabled {
+            uiTestTabShellBody
+        } else {
+            zeroChromeOrbBody
+        }
+    }
+
+    private var zeroChromeOrbBody: some View {
         GeometryReader { safeProxy in
             let safeInsets = safeProxy.safeAreaInsets
             let viewport = ResponsiveLayoutResolver.fullScreenViewportMetrics(
@@ -2834,7 +3657,8 @@ public struct SubstrateRootView: View {
                         },
                         onCustomize: {
                             coordinator.showCustomizeAppSheet = true
-                        }
+                        },
+                        optimisticRollbackToken: coordinator.widgetRollbackToken
                     )
                     .transition(.opacity.combined(with: .scale(scale: 0.98)))
                 } else {
@@ -2959,6 +3783,12 @@ public struct SubstrateRootView: View {
             }
         }
         .tint(coordinator.dynamicAccentColor)
+        .environment(\.openURL, OpenURLAction { _ in .discarded })
+        .onChangeCompat(of: coordinator.lastOperationError) { newError in
+            if newError != nil {
+                SelfwareHaptics.milestoneGuardrail()
+            }
+        }
         .sheet(item: $activeSheet) { sheet in
             if sheet == .controlPlane {
                 modalSheetContent(sheet)
@@ -3123,6 +3953,14 @@ public struct SubstrateRootView: View {
                     interfaceToggles: coordinator.interfaceToggles,
                     devicePromptResult: coordinator.devicePromptResult,
                     lastKillSwitchReceipt: coordinator.lastKillSwitchReceipt,
+                    networkController: coordinator.airGapController,
+                    deviceConditions: coordinator.deviceConditions,
+                    isNativeLedgerBacked: coordinator.isNativeLedgerBacked,
+                    vaultKeyBackedByKeychain: coordinator.vaultKeyBackedByKeychain,
+                    measuredKeychainAccessibleClass: coordinator.measuredKeychainAccessibleClass,
+                    measuredBackupExcluded: coordinator.measuredBackupExcluded,
+                    measuredFallbackFileModeOctal: coordinator.measuredFallbackFileModeOctal,
+                    socketTelemetry: coordinator.socketTelemetry,
                     onRefresh: {
                         coordinator.runPrivacyAirlockVerification()
                     },
@@ -3177,9 +4015,13 @@ public struct SubstrateRootView: View {
             ModelManagerView(
                 installer: coordinator.modelInstaller,
                 airGapHardLock: coordinator.airGapHardLock,
+                activeBackendLabel: coordinator.activeComputeBackendLabel,
+                pairedEndpoint: coordinator.controlPlane.pairedEndpoint,
                 compatibilityReport: coordinator.modelCompatibilityReport,
                 onEvaluateCompatibility: { coordinator.evaluateModelCompatibility(verifySha256: true) },
                 onReloadModels: { coordinator.loadLocalModels(explicitReload: true) },
+                onPairDesktopUri: { uri in coordinator.pairDesktopLanNode(uri: uri) },
+                onPairDesktopUriAsync: { uri in await coordinator.pairDesktopLanNodeAsync(uri: uri) },
                 onClose: { activeSheet = nil }
             )
         case .workspaceScm:
@@ -4054,10 +4896,12 @@ public struct SubstrateRootView: View {
                         if viewport.viewportClass == .tablet {
                             Spacer(minLength: 0)
                         }
+                        let heroAirGap = coordinator.airGapStatus
                         HonestStatusBadge(
-                            coordinator.airGapHardLock ? "AIR-GAP · 0\u{00A0}B CLOUD" : "LOCAL LAN ENABLED",
-                            level: coordinator.airGapHardLock ? .verified : .info
+                            heroAirGap.heroLabel,
+                            level: heroAirGap.heroLevel
                         )
+                        .accessibilityIdentifier("sw.hero.airGapBadge")
                         Spacer(minLength: 0)
                     }
 
@@ -4619,6 +5463,461 @@ public struct SubstrateRootView: View {
         } else {
             coordinator.voiceEngine.startListening()
         }
+    }
+
+    // MARK: - Deterministic 4-Tab XCUITest Shell (`-SELFWARE_UI_TEST_SEED`)
+
+    private var hasActiveLiveMessage: Bool {
+        if coordinator.isMorphing || coordinator.lastOperationError != nil {
+            return true
+        }
+        if coordinator.recentSuccessActive && !voiceEngine.latestSpokenReply.isEmpty {
+            return true
+        }
+        switch voiceEngine.state {
+        case .idle:
+            return false
+        default:
+            return true
+        }
+    }
+
+    private var uiTestTabShellBody: some View {
+        TabView(selection: $selectedTab) {
+            NavigationStack {
+                uiTestVoiceMorphWorkspaceView
+            }
+            .tabItem {
+                Label("Canvas", systemImage: "waveform.circle.fill")
+            }
+            .tag(SubstrateTab.canvas)
+
+            NavigationStack {
+                ControlPlaneView(
+                    store: coordinator.controlPlane,
+                    airGapHardLock: coordinator.airGapHardLock,
+                    onSignApprovalDecision: { approval, decision in
+                        coordinator.signRemoteApprovalDecision(approval: approval, decision: decision)
+                    }
+                )
+            }
+            .tabItem {
+                Label("Control", systemImage: "slider.horizontal.3")
+            }
+            .tag(SubstrateTab.control)
+
+            NavigationStack {
+                PrivacyLedgerView(
+                    ledger: coordinator.ledger,
+                    airGapHardLock: $coordinator.airGapHardLock,
+                    sovereignLanPairingEnabled: $coordinator.sovereignLanPairingEnabled,
+                    networkController: coordinator.airGapController,
+                    deviceConditions: coordinator.deviceConditions,
+                    isNativeLedgerBacked: coordinator.isNativeLedgerBacked,
+                    vaultKeyBackedByKeychain: coordinator.vaultKeyBackedByKeychain,
+                    measuredKeychainAccessibleClass: coordinator.measuredKeychainAccessibleClass,
+                    measuredBackupExcluded: coordinator.measuredBackupExcluded,
+                    measuredFallbackFileModeOctal: coordinator.measuredFallbackFileModeOctal,
+                    socketTelemetry: coordinator.socketTelemetry,
+                    onRefresh: { coordinator.refreshFromCore() },
+                    onPrivacyModeChanged: { coordinator.reinitializePrivacyMode($0) }
+                )
+            }
+            .tabItem {
+                Label("Privacy", systemImage: "lock.shield.fill")
+            }
+            .tag(SubstrateTab.privacy)
+
+            NavigationStack {
+                ModelManagerView(
+                    installer: coordinator.modelInstaller,
+                    airGapHardLock: coordinator.airGapHardLock,
+                    activeBackendLabel: coordinator.activeComputeBackendLabel,
+                    pairedEndpoint: coordinator.controlPlane.pairedEndpoint,
+                    compatibilityReport: coordinator.modelCompatibilityReport,
+                    onEvaluateCompatibility: { coordinator.evaluateModelCompatibility(verifySha256: true) },
+                    onReloadModels: { coordinator.loadLocalModels() },
+                    onPairDesktopUri: { uri in coordinator.pairDesktopLanNode(uri: uri) },
+                    onPairDesktopUriAsync: { uri in await coordinator.pairDesktopLanNodeAsync(uri: uri) }
+                )
+            }
+            .tabItem {
+                Label("Models", systemImage: "cpu.fill")
+            }
+            .tag(SubstrateTab.models)
+        }
+        .tint(coordinator.dynamicAccentColor)
+        .preferredColorScheme(.dark)
+        .environment(\.openURL, OpenURLAction { _ in .discarded })
+        .onChangeCompat(of: selectedTab) { _ in
+            SelfwareHaptics.selection()
+        }
+        .onChangeCompat(of: coordinator.lastOperationError) { newError in
+            if newError != nil {
+                SelfwareHaptics.milestoneGuardrail()
+            }
+        }
+        .onChangeCompat(of: scenePhase) { newPhase in
+            coordinator.handleScenePhase(newPhase)
+        }
+        .onChangeCompat(of: voiceEngine.shouldFocusComposer) { shouldFocus in
+            if shouldFocus {
+                isCommandFieldFocused = true
+                voiceEngine.shouldFocusComposer = false
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
+            coordinator.handleThermalStateChange()
+        }
+        #if canImport(UIKit)
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            coordinator.handleMemoryWarning()
+        }
+        #endif
+    }
+
+    private var uiTestVoiceMorphWorkspaceView: some View {
+        VStack(spacing: 0) {
+            if !coordinator.apps.isEmpty {
+                appSwitcherStrip
+                Divider().background(SelfwarePalette.hairline)
+            }
+
+            if coordinator.isMorphing {
+                streamingMorphBanner
+            }
+
+            if let active = coordinator.activeApp {
+                SubstrateRendererView(
+                    bundle: active,
+                    renderedState: coordinator.activeRenderedState,
+                    inferenceMode: coordinator.isNeuralLiveActive ? .neuralLive : .offlineDeterministic,
+                    computeBackend: coordinator.modelsReport?.backend,
+                    thermalThrottled: coordinator.isThermalThrottled,
+                    appState: $coordinator.activeAppState,
+                    onDispatchAction: { actionId, inputs, searchQuery, activeTab in
+                        coordinator.handleWidgetAction(
+                            actionId: actionId,
+                            inputs: inputs,
+                            searchQuery: searchQuery,
+                            activeTab: activeTab
+                        )
+                    },
+                    onVoicePrompt: { prompt in
+                        coordinator.voiceEngine.startListening(seedPrompt: prompt)
+                    },
+                    onRollback: { appId in
+                        coordinator.rollbackApp(appId: appId)
+                    },
+                    onCustomize: {
+                        coordinator.showCustomizeAppSheet = true
+                    },
+                    optimisticRollbackToken: coordinator.widgetRollbackToken
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.98)))
+            } else {
+                uiTestHeroCanvas
+            }
+
+            Divider().background(SelfwarePalette.hairline)
+            voiceCommandDock
+        }
+        .background(SelfwarePalette.canvas.ignoresSafeArea())
+        .navigationTitle(coordinator.activeApp?.name ?? "Voice Morph Canvas")
+    }
+
+    private var appSwitcherStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button {
+                    SelfwareHaptics.selection()
+                    withAnimation(
+                        calmMode
+                            ? .easeInOut(duration: SelfwareMetrics.fastTransitionSeconds)
+                            : .easeOut(duration: SelfwareMetrics.standardTransitionSeconds)
+                    ) {
+                        coordinator.showVoiceMorphCanvas()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles")
+                        Text("New Morph")
+                    }
+                    .font(SelfwareTypography.monoBadge)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: SelfwareMetrics.minTouchTarget)
+                    .foregroundStyle(coordinator.activeAppId == nil ? SelfwarePalette.canvas : SelfwarePalette.textSecondary)
+                    .background(coordinator.activeAppId == nil ? coordinator.dynamicAccentColor : SelfwarePalette.panelAlt)
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                coordinator.activeAppId == nil ? Color.clear : SelfwarePalette.hairline,
+                                lineWidth: 1
+                            )
+                    )
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("sw.newMorphButton")
+
+                ForEach(coordinator.apps) { app in
+                    let isSelected = app.appId == coordinator.activeAppId
+                    let chipAccent = Color.fromHexOrAmber(app.accentHex)
+                    Button {
+                        SelfwareHaptics.selection()
+                        withAnimation(
+                            calmMode
+                                ? .easeInOut(duration: SelfwareMetrics.fastTransitionSeconds)
+                                : .easeOut(duration: SelfwareMetrics.standardTransitionSeconds)
+                        ) {
+                            coordinator.selectApp(app)
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(isSelected ? SelfwarePalette.canvas : chipAccent)
+                                .frame(width: 7, height: 7)
+                            Text(app.name)
+                                .lineLimit(1)
+                            Text("v\(app.version)")
+                                .foregroundStyle(isSelected ? SelfwarePalette.canvas.opacity(0.78) : SelfwarePalette.textMuted)
+                        }
+                        .font(SelfwareTypography.monoBadge)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: SelfwareMetrics.minTouchTarget)
+                        .foregroundStyle(isSelected ? SelfwarePalette.canvas : SelfwarePalette.textPrimary)
+                        .background(isSelected ? chipAccent : SelfwarePalette.panelAlt)
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(isSelected ? Color.clear : SelfwarePalette.hairline, lineWidth: 1)
+                        )
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("sw.appChip.\(app.appId)")
+                }
+            }
+            .padding(.horizontal, SelfwareMetrics.screenPadding)
+            .padding(.vertical, 8)
+        }
+        .background(SelfwarePalette.panel)
+    }
+
+    private var uiTestHeroCanvas: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: SelfwareMetrics.sectionSpacing) {
+                let airGapStatus = coordinator.airGapStatus
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        HonestStatusBadge(
+                            airGapStatus.heroLabel,
+                            level: airGapStatus.heroLevel
+                        )
+                        .fixedSize(horizontal: true, vertical: false)
+                        .accessibilityIdentifier("sw.hero.airGapBadge")
+                        Spacer(minLength: 4)
+                        HonestStatusBadge(
+                            coordinator.activeComputeBackendLabel,
+                            level: coordinator.isNeuralLiveActive ? .verified : .partial
+                        )
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HonestStatusBadge(
+                            airGapStatus.heroLabel,
+                            level: airGapStatus.heroLevel
+                        )
+                        .fixedSize(horizontal: true, vertical: false)
+                        .accessibilityIdentifier("sw.hero.airGapBadge")
+                        HonestStatusBadge(
+                            coordinator.activeComputeBackendLabel,
+                            level: coordinator.isNeuralLiveActive ? .verified : .partial
+                        )
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+
+                VStack(spacing: 14) {
+                    PhiMascotView(
+                        mood: phiMood,
+                        viseme: voiceEngine.currentViseme,
+                        isListening: isListening,
+                        isSpeaking: isSpeaking,
+                        audioLevel: voiceEngine.audioLevel,
+                        audioBands: voiceEngine.audioBands,
+                        streamingTokenCount: coordinator.isMorphing ? coordinator.streamedTokenCount : 0,
+                        thermalThrottled: coordinator.isThermalThrottled,
+                        style: .hero,
+                        onTap: {
+                            SelfwareHaptics.tap()
+                            toggleVoiceCapture()
+                        }
+                    )
+
+                    VStack(spacing: 6) {
+                        Text("Speak to become any app.")
+                            .font(SelfwareTypography.screenTitle)
+                            .foregroundStyle(SelfwarePalette.textPrimary)
+                            .multilineTextAlignment(.center)
+                        Text(
+                            isListening
+                                ? (voiceEngine.isLocalPcmOnly ? "Mic live · Tap Phi to stop" : "Listening on-device · Tap Phi to stop")
+                                : "Encrypted, offline native apps — built by voice or text."
+                        )
+                        .font(SelfwareTypography.body)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                        .multilineTextAlignment(.center)
+                    }
+
+                    if isListening {
+                        quickVoiceMorphChipBar
+                    }
+
+                    if hasActiveLiveMessage {
+                        phiSpeechBubble
+                    }
+                }
+                .selfwareCard(
+                    background: SelfwarePalette.panel,
+                    borderColor: (isListening ? SelfwarePalette.statusVerified : SelfwarePalette.hairline),
+                    lineWidth: isListening ? 1.5 : 1,
+                    padding: 20
+                )
+
+                VStack(alignment: .leading, spacing: SelfwareMetrics.elementSpacing) {
+                    Text("STARTERS")
+                        .font(SelfwareTypography.sectionLabel)
+                        .foregroundStyle(SelfwarePalette.textMuted)
+
+                    ForEach(SubstrateAppCoordinator.voiceExampleChips, id: \.self) { example in
+                        exampleChipButton(example)
+                    }
+                }
+            }
+            .selfwareCenteredColumn(maxWidth: SelfwareMetrics.heroMaxColumnWidth)
+            .padding(SelfwareMetrics.screenPadding)
+            .padding(.bottom, 20)
+        }
+    }
+
+    private var voiceCommandDock: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if coordinator.activeApp != nil || isListening || coordinator.isMorphing || hasActiveLiveMessage {
+                voiceStateBanner
+            }
+
+            if isListening && coordinator.activeApp != nil {
+                quickVoiceMorphChipBar
+            } else if coordinator.activeApp != nil,
+                      !isListening && !coordinator.isMorphing,
+                      let liveJepa = coordinator.jepaReport,
+                      !liveJepa.suggestions.isEmpty
+            {
+                JepaNextStepChipsBar(
+                    report: liveJepa,
+                    accentColor: coordinator.dynamicAccentColor
+                ) { suggestion in
+                    SelfwareHaptics.tap()
+                    coordinator.handleUserInstruction(suggestion.voicePrompt)
+                }
+            }
+
+            HStack(spacing: 10) {
+                if coordinator.activeApp != nil {
+                    dockedPhiCompanion
+                } else {
+                    Button {
+                        SelfwareHaptics.tap()
+                        toggleVoiceCapture()
+                    } label: {
+                        Image(systemName: isListening ? "stop.circle.fill" : "mic.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(isListening ? SelfwarePalette.statusVerified : coordinator.dynamicAccentColor)
+                            .higTouchTarget()
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isListening ? "Stop On-Device Voice Capture" : "Speak a Voice Morph Command")
+                }
+
+                TextField("Describe an app or edit…", text: $coordinator.typedInstruction)
+                    .font(SelfwareTypography.body)
+                    .foregroundStyle(SelfwarePalette.textPrimary)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: SelfwareMetrics.minTouchTarget)
+                    .background(SelfwarePalette.panelAlt)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .strokeBorder(
+                                isCommandFieldFocused ? coordinator.dynamicAccentColor : SelfwarePalette.hairline,
+                                lineWidth: isCommandFieldFocused ? 1.5 : 1
+                            )
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .focused($isCommandFieldFocused)
+                    .submitLabel(.send)
+                    .onSubmit {
+                        submitTypedInstruction()
+                    }
+                    .accessibilityIdentifier("sw.commandField")
+
+                Button {
+                    SelfwareHaptics.tap()
+                    submitTypedInstruction()
+                } label: {
+                    #if os(macOS)
+                    Label("Morph", systemImage: "arrow.up.circle.fill")
+                        .font(.callout.weight(.semibold))
+                    #else
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.title2)
+                        .higTouchTarget()
+                    #endif
+                }
+                #if os(macOS)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.return, modifiers: [.command])
+                #endif
+                .disabled(
+                    coordinator.isMorphing
+                        || coordinator.typedInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+                .tint(coordinator.dynamicAccentColor)
+                .accessibilityLabel("Run Local Voice Morph Command")
+                .accessibilityIdentifier("sw.morphSubmitButton")
+            }
+        }
+        .padding(.horizontal, SelfwareMetrics.screenPadding)
+        .padding(.vertical, 10)
+        .background(SelfwarePalette.panel)
+    }
+
+    private var dockedPhiCompanion: some View {
+        PhiMascotView(
+            mood: phiMood,
+            viseme: voiceEngine.currentViseme,
+            isListening: isListening,
+            isSpeaking: isSpeaking,
+            audioLevel: voiceEngine.audioLevel,
+            audioBands: voiceEngine.audioBands,
+            streamingTokenCount: coordinator.isMorphing ? coordinator.streamedTokenCount : 0,
+            thermalThrottled: coordinator.isThermalThrottled,
+            style: .compact,
+            size: 46,
+            onTap: {
+                SelfwareHaptics.tap()
+                toggleVoiceCapture()
+            }
+        )
+        #if os(macOS)
+        .help(isListening ? "Stop On-Device Voice Capture" : "Tap Phi to speak a Voice Morph command strictly on-device")
+        #endif
+    }
+
+    private func submitTypedInstruction() {
+        let text = coordinator.typedInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !coordinator.isMorphing else { return }
+        coordinator.typedInstruction = ""
+        coordinator.handleUserInstruction(text)
     }
 }
 

@@ -122,8 +122,6 @@ public final class FencedWidgetActionCoordinator: ObservableObject {
         snapshotsByGeneration.count
     }
 
-    /// Synchronizes the coordinator when the user switches apps or morphs to a new bundle version,
-    /// invalidating in-flight completions from prior apps/versions.
     public func syncActiveBundle(appId: String, version: UInt64) {
         if activeAppId != appId || activeVersion != version {
             currentGeneration &+= 1
@@ -133,8 +131,6 @@ public final class FencedWidgetActionCoordinator: ObservableObject {
         }
     }
 
-    /// Captures a pre-mutation widget state snapshot, applies `optimisticPatch`, advances `currentGeneration`,
-    /// and issues a `WidgetActionFenceToken` bound to `(opGeneration, activeAppId, activeVersion)`.
     public func beginOptimisticAction(
         actionId: String,
         appState: inout [String: String],
@@ -163,15 +159,12 @@ public final class FencedWidgetActionCoordinator: ObservableObject {
         return fence
     }
 
-    /// Returns `true` strictly when all three fence fields `(opGeneration, appId, expectedVersion)` match active state.
     public func isFenceCurrent(_ fence: WidgetActionFenceToken) -> Bool {
         fence.opGeneration == currentGeneration
             && fence.appId == activeAppId
             && fence.expectedVersion == activeVersion
     }
 
-    /// Commits an async widget action completion iff `isFenceCurrent(fence)` holds.
-    /// Stale `opGeneration`, cross-app `appId`, or stale `expectedVersion` completions are dropped fail-closed.
     @discardableResult
     public func commitAsyncCompletion(
         fence: WidgetActionFenceToken,
@@ -191,8 +184,6 @@ public final class FencedWidgetActionCoordinator: ObservableObject {
         return true
     }
 
-    /// Rolls back optimistic widget state from the pre-mutation snapshot when an async action fails.
-    /// Refuses to clobber state if the user has already switched apps or issued a newer generation.
     @discardableResult
     public func rollbackFailedAction(
         fence: WidgetActionFenceToken,
@@ -217,7 +208,6 @@ public final class FencedWidgetActionCoordinator: ObservableObject {
         return true
     }
 
-    /// Convenience overload rolling back `appState` alone when auxiliary bindings are unused.
     @discardableResult
     public func rollbackFailedAction(
         fence: WidgetActionFenceToken,
@@ -237,8 +227,6 @@ public final class FencedWidgetActionCoordinator: ObservableObject {
         )
     }
 
-    /// Executes an async widget action under `(opGeneration, appId, expectedVersion)` fencing,
-    /// committing on verified completion or atomically rolling back `appState` on error.
     @discardableResult
     public func executeFencedAsyncAction(
         actionId: String,
@@ -284,7 +272,6 @@ public final class FencedWidgetActionCoordinator: ObservableObject {
 
 /// Progressive "Liquid Substrate" spring-bloom entrance modifier (`opacity 0 -> 1`, `scale 0.95 -> 1.0`,
 /// `offsetY 10pt -> 0`, staggered with delay strictly capped `<= 280 ms`).
-/// Automatically disabled when Reduce Motion or thermal throttling is active.
 private struct LiquidMaterializeModifier: ViewModifier {
     let materializationKey: String
     let siblingIndex: Int
@@ -375,21 +362,22 @@ private struct VaultSealRecordsBadge: View {
         let backgroundOpacity = colorScheme == .dark
             ? (sealShimmerActive ? 0.22 : 0.14)
             : (sealShimmerActive ? 0.10 : 0.06)
-        HStack(spacing: 4) {
+        HStack(spacing: 5) {
             if sealShimmerActive {
                 Image(systemName: "lock.fill")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(SelfwarePalette.statusVerifiedInk)
             }
             Text("\(totalRecords) RECORDS")
-                .font(.caption.monospaced().weight(.semibold))
+                .font(SelfwareTypography.monoBadge)
+                .monospacedDigit()
                 .foregroundStyle(inkColor)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
         .background(tintColor.opacity(backgroundOpacity))
         .overlay(
-            RoundedRectangle(cornerRadius: 6)
+            RoundedRectangle(cornerRadius: 8)
                 .strokeBorder(
                     sealShimmerActive && !calmMode
                         ? AnyShapeStyle(
@@ -409,12 +397,14 @@ private struct VaultSealRecordsBadge: View {
                     lineWidth: sealShimmerActive ? 1.6 : 1.0
                 )
         )
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
         .shadow(
             color: sealShimmerActive ? SelfwarePalette.statusVerified.opacity(0.45) : .clear,
             radius: sealShimmerActive ? 6 : 0
         )
+        .accessibilityElement(children: .combine)
         .accessibilityLabel("Encrypted vault records: \(totalRecords)")
+        .accessibilityIdentifier("sw.vaultSealRecordsBadge")
         .onAppear {
             lastSeenCount = totalRecords
         }
@@ -451,8 +441,80 @@ private struct VaultSealRecordsBadge: View {
     }
 }
 
+/// Compact, non-intrusive `<100 µs` encoder-only JEPA next-step suggestion chips bar.
+/// Displays measured latency (`JEPA · <N>µs · 0 tok`) when `report.suggestions` is non-empty.
+public struct JepaNextStepChipsBar: View {
+    public let report: JepaPredictionReport
+    public let accentColor: Color
+    public let onSelectSuggestion: (JepaNextStepSuggestion) -> Void
+
+    public init(
+        report: JepaPredictionReport,
+        accentColor: Color = SelfwarePalette.phiAmber,
+        onSelectSuggestion: @escaping (JepaNextStepSuggestion) -> Void
+    ) {
+        self.report = report
+        self.accentColor = accentColor
+        self.onSelectSuggestion = onSelectSuggestion
+    }
+
+    public static func formatLatencyBadge(_ report: JepaPredictionReport) -> String {
+        "JEPA · \(report.encoderLatencyUs)µs · \(report.generatedTokens) tok"
+    }
+
+    public var body: some View {
+        if !report.suggestions.isEmpty {
+            let badgeText = Self.formatLatencyBadge(report)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Text(badgeText)
+                        .font(SelfwareTypography.monoBadge)
+                        .monospacedDigit()
+                        .foregroundStyle(SelfwarePalette.statusVerifiedInk)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(SelfwarePalette.statusVerified.opacity(0.14))
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(SelfwarePalette.statusVerified.opacity(0.45), lineWidth: 1)
+                        )
+                        .clipShape(Capsule())
+                        .accessibilityLabel("JEPA next-step predictor latency: \(badgeText)")
+                        .accessibilityIdentifier("sw.jepaLatencyBadge")
+
+                    ForEach(report.suggestions) { suggestion in
+                        Button {
+                            SelfwareHaptics.tap()
+                            onSelectSuggestion(suggestion)
+                        } label: {
+                            Text(suggestion.chipLabel)
+                                .font(SelfwareTypography.monoBadge)
+                                .foregroundStyle(SelfwarePalette.textPrimary)
+                                .lineLimit(1)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: SelfwareMetrics.minTouchTarget)
+                                .background(SelfwarePalette.panelAlt)
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(accentColor.opacity(0.45), lineWidth: 1)
+                                )
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("JEPA suggestion: \(suggestion.chipLabel)")
+                        .accessibilityIdentifier("sw.jepaChip.\(suggestion.id)")
+                    }
+                }
+                .padding(.horizontal, 2)
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("sw.jepaNextStepChipsBar")
+        }
+    }
+}
+
 /// Native 120 Hz declarative SwiftUI renderer for versioned `MicroAppBundle` trees.
-/// Renders all 25 `UiNodeKind` primitives directly with SwiftUI + Metal (no WebView or dynamic JS/JIT)
+/// Renders all 28 `UiNodeKind` primitives directly with SwiftUI + Metal (no WebView or dynamic JS/JIT)
 /// and binds every interactive control to `sw_mobile_dispatch_action` + dynamic `accentHex` morphing.
 public struct SubstrateRendererView: View {
     public let bundle: MicroAppBundle
@@ -467,11 +529,24 @@ public struct SubstrateRendererView: View {
     public let onRollback: (String) -> Void
     public let onCustomize: (() -> Void)?
     public let fencedCoordinator: FencedWidgetActionCoordinator?
+    public let jepaReport: JepaPredictionReport?
+    public let onJepaSuggestionSelected: ((JepaNextStepSuggestion) -> Void)?
+    public let optimisticRollbackToken: UInt64
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var searchQueries: [String: String] = [:]
     @State private var activeTabOverrides: [String: String] = [:]
     @StateObject private var internalFenceCoordinator = FencedWidgetActionCoordinator()
+
+    public static func normalizeKanbanColumns(_ rawColumns: [String]) -> [String] {
+        let normalized = Array(
+            rawColumns
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .prefix(8)
+        )
+        return normalized.isEmpty ? ["To Do", "In Progress", "Done"] : normalized
+    }
 
     public init(
         bundle: MicroAppBundle,
@@ -485,7 +560,10 @@ public struct SubstrateRendererView: View {
         onDispatchAction: @escaping SubstrateActionDispatcher,
         onVoicePrompt: @escaping (String) -> Void,
         onRollback: @escaping (String) -> Void,
-        onCustomize: (() -> Void)? = nil
+        onCustomize: (() -> Void)? = nil,
+        jepaReport: JepaPredictionReport? = nil,
+        onJepaSuggestionSelected: ((JepaNextStepSuggestion) -> Void)? = nil,
+        optimisticRollbackToken: UInt64 = 0
     ) {
         self.bundle = bundle
         self.renderedState = renderedState ?? bundle.renderedState
@@ -499,6 +577,9 @@ public struct SubstrateRendererView: View {
         self.onVoicePrompt = onVoicePrompt
         self.onRollback = onRollback
         self.onCustomize = onCustomize
+        self.jepaReport = jepaReport
+        self.onJepaSuggestionSelected = onJepaSuggestionSelected
+        self.optimisticRollbackToken = optimisticRollbackToken
     }
 
     /// Backward-compatible initializer bridging `(String, [String: String]) -> Void` handlers.
@@ -597,6 +678,13 @@ public struct SubstrateRendererView: View {
                 TemplateReadableContainer(spec: templateSpec) {
                     VStack(alignment: .leading, spacing: CGFloat(templateSpec?.spacing ?? 14.0)) {
                         headerBanner
+                        if let jepaReport, !jepaReport.suggestions.isEmpty, let onJepaSuggestionSelected {
+                            JepaNextStepChipsBar(
+                                report: jepaReport,
+                                accentColor: dynamicAccentColor,
+                                onSelectSuggestion: onJepaSuggestionSelected
+                            )
+                        }
                         if let split = ResponsiveLayoutResolver.splitMasterDetailChildren(
                             root: bundle.ui,
                             spec: templateSpec
@@ -616,6 +704,7 @@ public struct SubstrateRendererView: View {
                                             accentColor: dynamicAccentColor,
                                             renderedState: effectiveRenderedState,
                                             templateSpec: templateSpec,
+                                            optimisticRollbackToken: optimisticRollbackToken,
                                             appState: $appState,
                                             searchQueries: $searchQueries,
                                             activeTabOverrides: $activeTabOverrides,
@@ -639,6 +728,7 @@ public struct SubstrateRendererView: View {
                                             accentColor: dynamicAccentColor,
                                             renderedState: effectiveRenderedState,
                                             templateSpec: templateSpec,
+                                            optimisticRollbackToken: optimisticRollbackToken,
                                             appState: $appState,
                                             searchQueries: $searchQueries,
                                             activeTabOverrides: $activeTabOverrides,
@@ -661,6 +751,7 @@ public struct SubstrateRendererView: View {
                                 accentColor: dynamicAccentColor,
                                 renderedState: effectiveRenderedState,
                                 templateSpec: templateSpec,
+                                optimisticRollbackToken: optimisticRollbackToken,
                                 appState: $appState,
                                 searchQueries: $searchQueries,
                                 activeTabOverrides: $activeTabOverrides,
@@ -680,6 +771,7 @@ public struct SubstrateRendererView: View {
         }
         .background(SelfwarePalette.canvas.ignoresSafeArea())
         .tint(dynamicAccentColor)
+        .environment(\.openURL, OpenURLAction { _ in .discarded })
         .onAppear {
             let activeFence = fencedCoordinator ?? internalFenceCoordinator
             activeFence.syncActiveBundle(
@@ -697,20 +789,20 @@ public struct SubstrateRendererView: View {
     }
 
     private var headerBanner: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Circle()
                     .fill(dynamicAccentColor)
                     .frame(width: 9, height: 9)
                 Text(bundle.name)
-                    .font(.headline)
+                    .font(SelfwareTypography.cardTitle)
                     .foregroundStyle(SelfwarePalette.textPrimary)
                 Spacer()
                 HonestStatusBadge("v\(bundle.version)", level: .info)
             }
             if !bundle.summary.isEmpty {
                 Text(bundle.summary)
-                    .font(.subheadline)
+                    .font(SelfwareTypography.bodySecondary)
                     .foregroundStyle(SelfwarePalette.textSecondary)
             }
             HStack(spacing: 8) {
@@ -721,7 +813,7 @@ public struct SubstrateRendererView: View {
                 if let totalRecords = effectiveRenderedState?.recordCounts.values.reduce(0, +), totalRecords > 0 {
                     VaultSealRecordsBadge(totalRecords: totalRecords, thermalThrottled: thermalThrottled)
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 if let onCustomize {
                     Button {
                         onCustomize()
@@ -734,6 +826,7 @@ public struct SubstrateRendererView: View {
                         .foregroundStyle(dynamicAccentInkColor)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
+                        .frame(minHeight: SelfwareMetrics.minTouchTarget - 8)
                         .background(dynamicAccentColor.opacity(0.12))
                         .clipShape(Capsule())
                     }
@@ -743,32 +836,32 @@ public struct SubstrateRendererView: View {
                 }
                 if bundle.canRollback {
                     Button {
+                        SelfwareHaptics.tap()
                         onRollback(bundle.appId)
                     } label: {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 6) {
                             Image(systemName: "arrow.uturn.backward")
-                            Text("Undo -> v\(bundle.previousVersions.last ?? max(1, bundle.version - 1))")
+                            Text("Undo v\(bundle.previousVersions.last ?? max(1, bundle.version - 1))")
                         }
-                        .font(.caption.monospaced().weight(.semibold))
+                        .font(SelfwareTypography.monoBadge)
                         .foregroundStyle(dynamicAccentInkColor)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: SelfwareMetrics.minTouchTarget)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Rollback \(bundle.name) to previous version")
+                    .accessibilityIdentifier("sw.header.rollback")
                 }
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(SelfwarePalette.panel)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+        .selfwareCard(
+            background: SelfwarePalette.panel,
+            borderColor: SelfwarePalette.hairline
         )
-        .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 }
 
-/// Recursive renderer for a single `UiNode` covering all 25 native widget kinds
+/// Recursive renderer for a single `UiNode` covering all 28 native widget kinds
 /// (bounded to depth 24 for stack safety).
 public struct UiNodeView: View {
     public static let maxRenderDepth = 24
@@ -781,6 +874,7 @@ public struct UiNodeView: View {
     public let accentColor: Color
     public let renderedState: RenderedAppState?
     public let templateSpec: LayoutTemplateSpec?
+    public let optimisticRollbackToken: UInt64
     @Binding public var appState: [String: String]
     @Binding public var searchQueries: [String: String]
     @Binding public var activeTabOverrides: [String: String]
@@ -802,6 +896,7 @@ public struct UiNodeView: View {
         accentColor: Color = SelfwarePalette.chromeAccent,
         renderedState: RenderedAppState? = nil,
         templateSpec: LayoutTemplateSpec? = nil,
+        optimisticRollbackToken: UInt64 = 0,
         appState: Binding<[String: String]>,
         searchQueries: Binding<[String: String]> = .constant([:]),
         activeTabOverrides: Binding<[String: String]> = .constant([:]),
@@ -816,6 +911,7 @@ public struct UiNodeView: View {
         self.accentColor = accentColor
         self.renderedState = renderedState
         self.templateSpec = templateSpec
+        self.optimisticRollbackToken = optimisticRollbackToken
         self._appState = appState
         self._searchQueries = searchQueries
         self._activeTabOverrides = activeTabOverrides
@@ -825,6 +921,10 @@ public struct UiNodeView: View {
 
     private var nodeMaterializationKey: String {
         "\(bundleVersionKey)::\(node.id)"
+    }
+
+    private var widgetAccessibilityId: String {
+        "sw.\(node.kind.rawValue).\(node.id)"
     }
 
     public var body: some View {
@@ -850,6 +950,8 @@ public struct UiNodeView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier(widgetAccessibilityId)
 
         case .hStack:
             if ResponsiveLayoutResolver.shouldWrapHStack(node, viewport: viewportMetrics) {
@@ -859,6 +961,8 @@ public struct UiNodeView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier(widgetAccessibilityId)
             } else {
                 HStack(alignment: .top, spacing: CGFloat(node.spacing ?? 10)) {
                     ForEach(Array(node.children.enumerated()), id: \.offset) { idx, child in
@@ -866,6 +970,8 @@ public struct UiNodeView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier(widgetAccessibilityId)
             }
 
         case .grid:
@@ -881,6 +987,9 @@ public struct UiNodeView: View {
                         thermalThrottled: thermalThrottled
                     )
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier(widgetAccessibilityId)
 
         case .card:
             VStack(alignment: .leading, spacing: 10) {
@@ -913,6 +1022,7 @@ public struct UiNodeView: View {
             )
             .accessibilityElement(children: .contain)
             .accessibilityLabel(node.title ?? "Card")
+            .accessibilityIdentifier(widgetAccessibilityId)
 
         case .text:
             Text(node.text ?? node.title ?? "")
@@ -920,12 +1030,15 @@ public struct UiNodeView: View {
                 .foregroundStyle(resolvedTextColor(node.style))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityLabel(node.text ?? node.title ?? "")
+                .accessibilityIdentifier(widgetAccessibilityId)
 
         case .markdown:
             markdownView(node.text ?? "")
+                .accessibilityIdentifier(widgetAccessibilityId)
 
         case .metric:
             metricView
+                .accessibilityIdentifier(widgetAccessibilityId)
 
         case .lineChart:
             SubstrateLineChartView(
@@ -935,15 +1048,19 @@ public struct UiNodeView: View {
                 accentColor: accentColor,
                 accentInkColor: accentInkColor
             )
+            .accessibilityIdentifier(widgetAccessibilityId)
 
         case .list:
             listView
+                .accessibilityIdentifier(widgetAccessibilityId)
 
         case .table:
             tableView
+                .accessibilityIdentifier(widgetAccessibilityId)
 
         case .form:
             formView
+                .accessibilityIdentifier(widgetAccessibilityId)
 
         case .textInput:
             textInputView
@@ -956,6 +1073,7 @@ public struct UiNodeView: View {
 
         case .timer:
             SubstrateTimerView(
+                nodeId: node.id,
                 title: node.title ?? "Timer",
                 initialSeconds: max(1, node.durationSeconds ?? 60),
                 actionId: node.action,
@@ -973,18 +1091,21 @@ public struct UiNodeView: View {
                     )
                 }
             )
+            .accessibilityIdentifier(widgetAccessibilityId)
 
         case .voicePromptButton:
             voicePromptButtonView
 
         case .tabGroup:
             tabGroupView
+                .accessibilityIdentifier(widgetAccessibilityId)
 
         case .slider:
             sliderView
 
         case .progressBar:
             progressBarView
+                .accessibilityIdentifier(widgetAccessibilityId)
 
         case .barChart:
             SubstrateBarChartView(
@@ -994,9 +1115,11 @@ public struct UiNodeView: View {
                 accentColor: resolvedNodeAccent,
                 accentInkColor: resolvedNodeAccentInk
             )
+            .accessibilityIdentifier(widgetAccessibilityId)
 
         case .checklist:
             SubstrateChecklistView(
+                nodeId: node.id,
                 title: node.title,
                 records: filteredCollectionRecords(for: node.collection ?? node.stateKey),
                 fallbackItems: node.items,
@@ -1005,6 +1128,7 @@ public struct UiNodeView: View {
                 canQuickAdd: !(node.addActionId ?? "").isEmpty,
                 accentColor: accentColor,
                 accentInkColor: accentInkColor,
+                optimisticRollbackToken: optimisticRollbackToken,
                 onToggle: { itemId, nextChecked in
                     let actionId = node.toggleActionId ?? node.action ?? "toggle_item"
                     let checkedKey = node.checkedField ?? "checked"
@@ -1030,6 +1154,7 @@ public struct UiNodeView: View {
                     )
                 }
             )
+            .accessibilityIdentifier(widgetAccessibilityId)
 
         case .numberInput:
             numberInputView
@@ -1042,6 +1167,15 @@ public struct UiNodeView: View {
 
         case .searchBar:
             searchBarView
+
+        case .suggestionChips:
+            suggestionChipsView
+
+        case .kanbanBoard:
+            kanbanBoardView
+
+        case .flashcardDeck:
+            flashcardDeckView
         }
     }
 
@@ -1055,6 +1189,7 @@ public struct UiNodeView: View {
             accentColor: accentColor,
             renderedState: renderedState,
             templateSpec: templateSpec,
+            optimisticRollbackToken: optimisticRollbackToken,
             appState: $appState,
             searchQueries: $searchQueries,
             activeTabOverrides: $activeTabOverrides,
@@ -1295,7 +1430,6 @@ public struct UiNodeView: View {
         return accentInkColor
     }
 
-    /// Dispatches a declared SWL action while forwarding any active live search query and active tab ID.
     private func dispatchWithContext(
         actionId: String,
         inputs: [String: Any],
@@ -1454,18 +1588,33 @@ public struct UiNodeView: View {
         return node.rows
     }
 
-    // MARK: - Individual Native Widget Renderers (Original 15)
+    // MARK: - Individual Native Widget Renderers
+
+    public static func sanitizedMarkdownAttributedString(_ source: String) -> AttributedString {
+        var attributed = (try? AttributedString(
+            markdown: source,
+            options: AttributedString.MarkdownParsingOptions(
+                interpretedSyntax: .inlineOnlyPreservingWhitespace
+            )
+        )) ?? AttributedString(source)
+
+        let linkRanges = attributed.runs.compactMap { run in
+            run.link != nil ? run.range : nil
+        }
+        for range in linkRanges {
+            attributed[range].link = nil
+        }
+        return attributed
+    }
 
     private func markdownView(_ source: String) -> some View {
-        let attributed: AttributedString = (try? AttributedString(
-            markdown: source,
-            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        )) ?? AttributedString(source)
+        let attributed = Self.sanitizedMarkdownAttributedString(source)
 
         return Text(attributed)
             .font(.body)
             .foregroundStyle(SelfwarePalette.textPrimary)
             .tint(accentInkColor)
+            .environment(\.openURL, OpenURLAction { _ in .discarded })
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityLabel(source)
     }
@@ -1607,6 +1756,7 @@ public struct UiNodeView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10))
             }
         }
+        .accessibilityElement(children: .contain)
     }
 
     private var tableView: some View {
@@ -1671,16 +1821,17 @@ public struct UiNodeView: View {
             }
             if let action = node.action, !action.isEmpty {
                 Button {
+                    SelfwareHaptics.tap()
                     dispatchWithContext(actionId: action, inputs: typedInputsFromAppState())
                 } label: {
                     Text(node.text ?? "Submit")
                         .font(.callout.weight(.semibold))
                         .foregroundStyle(prominentButtonForeground)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget - 8)
                 }
                 .selfwareProminentButton(tint: prominentButtonTint)
                 .accessibilityLabel(node.text ?? "Submit form")
+                .accessibilityIdentifier("sw.form.submit.\(node.id)")
             }
         }
         .padding(14)
@@ -1695,6 +1846,7 @@ public struct UiNodeView: View {
             index: siblingIndex,
             thermalThrottled: thermalThrottled
         )
+        .accessibilityElement(children: .contain)
     }
 
     private var textInputView: some View {
@@ -1715,11 +1867,13 @@ public struct UiNodeView: View {
                     .textFieldStyle(.roundedBorder)
                     .font(.body)
                     .accessibilityLabel(node.title ?? node.placeholder ?? "Text Input")
+                    .accessibilityIdentifier(widgetAccessibilityId)
             } else {
                 TextField(node.placeholder ?? "Enter value", text: binding)
                     .textFieldStyle(.roundedBorder)
                     .font(.body)
                     .accessibilityLabel(node.title ?? node.placeholder ?? "Text Input")
+                    .accessibilityIdentifier(widgetAccessibilityId)
             }
         }
     }
@@ -1747,28 +1901,31 @@ public struct UiNodeView: View {
         }
         .tint(accentColor)
         .padding(10)
+        .frame(minHeight: SelfwareMetrics.minTouchTarget)
         .background(SelfwarePalette.panelAlt)
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .accessibilityLabel(node.title ?? "Toggle")
+        .accessibilityIdentifier(widgetAccessibilityId)
     }
 
     @ViewBuilder
     private var buttonView: some View {
         let styleKind = node.style?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "primary"
         let actionBtn = Button {
+            SelfwareHaptics.tap()
             dispatchWithContext(actionId: node.action ?? node.id, inputs: typedInputsFromAppState())
         } label: {
             Text(node.title ?? node.text ?? "Run Action")
-                .font(.callout.weight(.semibold))
+                .font(SelfwareTypography.body.weight(.semibold))
                 .foregroundStyle(
                     styleKind == "secondary"
                         ? borderedButtonInkColor
                         : (styleKind == "destructive" ? Color.white : prominentButtonForeground)
                 )
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
         }
         .accessibilityLabel(node.title ?? node.text ?? "Action Button")
+        .accessibilityIdentifier(widgetAccessibilityId)
 
         switch styleKind {
         case "secondary":
@@ -1787,42 +1944,44 @@ public struct UiNodeView: View {
     private var voicePromptButtonView: some View {
         let prompt = node.prompt ?? node.text ?? node.title ?? "Modify this micro-app"
         return Button {
+            SelfwareHaptics.tap()
             if let actionId = node.action, !actionId.isEmpty {
                 appState["voice_target_action_id"] = actionId
             }
             onVoicePrompt(prompt)
         } label: {
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Image(systemName: "waveform.circle.fill")
                     .font(.title3)
                     .foregroundStyle(voicePromptIconInkColor)
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(node.title ?? "Speak to Modify")
-                        .font(.callout.weight(.semibold))
+                        .font(SelfwareTypography.body.weight(.semibold))
                     Text(prompt)
-                        .font(.caption)
+                        .font(SelfwareTypography.bodySecondary)
                         .foregroundStyle(SelfwarePalette.textSecondary)
                         .lineLimit(2)
                 }
                 Spacer()
             }
-            .padding(12)
-            .frame(maxWidth: .infinity)
+            .padding(14)
+            .frame(maxWidth: .infinity, minHeight: 52)
             .foregroundStyle(SelfwarePalette.textPrimary)
             .background(accentColor.opacity(0.10))
             .background(SelfwarePalette.panel)
             .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(accentColor, lineWidth: 1)
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(accentColor.opacity(0.75), lineWidth: 1)
             )
-            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
         }
         .buttonStyle(.plain)
         .accessibilityLabel("On-Device Voice Prompt: \(node.title ?? prompt)")
         .accessibilityHint("Starts 100 percent on-device voice guidance with this prompt.")
+        .accessibilityIdentifier(widgetAccessibilityId)
     }
 
-    // MARK: - Phase 4 Interactive Widget Renderers (9 New Native 120 Hz Widgets)
+    // MARK: - Phase 4 Interactive Widget Renderers
 
     private var tabGroupView: some View {
         let tabs = node.tabs
@@ -1840,7 +1999,8 @@ public struct UiNodeView: View {
                         ForEach(Array(tabs.enumerated()), id: \.offset) { _, tab in
                             let isSelected = tab.id == selectedTab?.id
                             Button {
-                                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                SelfwareHaptics.selection()
+                                withAnimation(.easeOut(duration: SelfwareMetrics.fastTransitionSeconds)) {
                                     activeTabOverrides[node.id] = tab.id
                                 }
                                 if let actionId = node.action, !actionId.isEmpty {
@@ -1854,13 +2014,13 @@ public struct UiNodeView: View {
                                 HStack(spacing: 6) {
                                     if let icon = tab.icon, !icon.isEmpty {
                                         Image(systemName: safeSFSymbolName(icon))
-                                            .font(.caption.weight(.semibold))
+                                            .font(.footnote.weight(.semibold))
                                     }
                                     Text(tab.title)
-                                        .font(.caption.weight(.semibold))
+                                        .font(SelfwareTypography.monoBadge)
                                 }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: SelfwareMetrics.minTouchTarget)
                                 .foregroundStyle(
                                     isSelected
                                         ? prominentButtonForeground
@@ -1868,12 +2028,14 @@ public struct UiNodeView: View {
                                 )
                                 .background(isSelected ? prominentButtonTint : SelfwarePalette.panelAlt)
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 10)
+                                    RoundedRectangle(cornerRadius: SelfwareMetrics.chipCornerRadius)
                                         .strokeBorder(isSelected ? prominentButtonTint : SelfwarePalette.hairline, lineWidth: 1)
                                 )
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                                .clipShape(RoundedRectangle(cornerRadius: SelfwareMetrics.chipCornerRadius))
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel(tab.title)
+                            .accessibilityIdentifier("sw.tabGroup.tab.\(node.id).\(tab.id)")
                             .accessibilityAddTraits(isSelected ? .isSelected : [])
                         }
                     }
@@ -1885,6 +2047,7 @@ public struct UiNodeView: View {
                     .id(selectedTab.id)
             }
         }
+        .accessibilityElement(children: .contain)
     }
 
     private var sliderView: some View {
@@ -1940,6 +2103,9 @@ public struct UiNodeView: View {
                 }
             )
             .tint(accentColor)
+            .accessibilityLabel(node.title ?? "Slider")
+            .accessibilityValue(formattedDisplay)
+            .accessibilityIdentifier(widgetAccessibilityId)
             HStack {
                 Text(formatCompactNumber(minVal))
                 Spacer()
@@ -1955,17 +2121,13 @@ public struct UiNodeView: View {
                 .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 10))
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(node.title ?? "Slider")
-        .accessibilityValue(formattedDisplay)
+        .accessibilityElement(children: .contain)
     }
 
     private var progressBarView: some View {
         let key = node.valueKey ?? node.stateKey ?? node.id
         let goal = max(node.goal ?? 100.0, 1e-6)
         let ratio: Double = {
-            // `crates/selfware-mobile/src/runtime.rs` keys `RenderedAppState.progress` by ProgressBar node `id`,
-            // while external snapshots may also key by `value_key`. Support both deterministically.
             if let liveProgress = renderedState?.progress[node.id] ?? renderedState?.progress[key] {
                 return liveProgress > 1.0 && goal > 1.0 ? min(max(liveProgress / goal, 0.0), 1.0) : min(max(liveProgress, 0.0), 1.0)
             }
@@ -2058,6 +2220,7 @@ public struct UiNodeView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Decrease \(node.title ?? "number")")
+                .accessibilityIdentifier("sw.numberInput.dec.\(node.id)")
 
                 TextField(node.placeholder ?? "0", text: textBinding)
                     .textFieldStyle(.roundedBorder)
@@ -2068,6 +2231,7 @@ public struct UiNodeView: View {
                     .keyboardType(.decimalPad)
                     #endif
                     .accessibilityLabel(node.title ?? "Number Input")
+                    .accessibilityIdentifier(widgetAccessibilityId)
 
                 if let unit = SelfwareUnitFormatter.cleanUnit(node.unit) {
                     Text(unit)
@@ -2087,6 +2251,7 @@ public struct UiNodeView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Increase \(node.title ?? "number")")
+                .accessibilityIdentifier("sw.numberInput.inc.\(node.id)")
             }
         }
     }
@@ -2125,6 +2290,7 @@ public struct UiNodeView: View {
             .tint(accentColor)
             .frame(maxWidth: .infinity)
             .accessibilityLabel(node.title ?? "Segmented Control")
+            .accessibilityIdentifier(widgetAccessibilityId)
         }
     }
 
@@ -2160,6 +2326,7 @@ public struct UiNodeView: View {
                 )
                 .tint(accentColor)
                 .foregroundStyle(SelfwarePalette.textPrimary)
+                .accessibilityIdentifier(widgetAccessibilityId)
             }
             .frame(minHeight: 44)
 
@@ -2178,6 +2345,7 @@ public struct UiNodeView: View {
                 .tint(accentColor)
                 .foregroundStyle(SelfwarePalette.textPrimary)
                 .frame(minHeight: 44, alignment: .leading)
+                .accessibilityIdentifier(widgetAccessibilityId)
                 if includeTime {
                     DatePicker(
                         node.title ?? "Time",
@@ -2231,6 +2399,7 @@ public struct UiNodeView: View {
                     }
                 }
                 .accessibilityLabel(node.placeholder ?? "Search")
+                .accessibilityIdentifier(widgetAccessibilityId)
             if !binding.wrappedValue.isEmpty {
                 Button {
                     searchQueries[targetKey] = ""
@@ -2249,6 +2418,7 @@ public struct UiNodeView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Clear search")
+                .accessibilityIdentifier("sw.searchBar.clear.\(node.id)")
             }
         }
         .padding(.horizontal, 12)
@@ -2259,6 +2429,118 @@ public struct UiNodeView: View {
                 .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    // MARK: - M2.2 27-Widget Parity Renderers (SuggestionChips, KanbanBoard, FlashcardDeck)
+
+    private var suggestionChipsView: some View {
+        let sourceKey = node.sourceKey ?? node.valueKey ?? node.stateKey ?? "proactive_chips"
+        let limit = min(max(node.maxChips ?? 2, 1), 6)
+        return SubstrateSuggestionChipsView(
+            nodeId: node.id,
+            title: node.title,
+            sourceKey: sourceKey,
+            maxChips: limit,
+            stateValue: renderedState?.stateValues[sourceKey],
+            fallbackStateText: appState[sourceKey],
+            fallbackItems: node.items,
+            accentColor: accentColor,
+            onSelectChip: { label, prompt in
+                if let actionId = node.action, !actionId.isEmpty {
+                    dispatchWithContext(
+                        actionId: actionId,
+                        inputs: [
+                            "chip": label,
+                            "source_key": sourceKey,
+                            "prompt": prompt,
+                        ]
+                    )
+                } else {
+                    onVoicePrompt(prompt)
+                }
+            }
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(widgetAccessibilityId)
+    }
+
+    private var kanbanBoardView: some View {
+        let collection = node.collection ?? node.stateKey ?? "tasks"
+        let columns = SubstrateRendererView.normalizeKanbanColumns(node.columns)
+        let titleField = node.titleField ?? "title"
+        let statusField = node.statusField ?? "status"
+        return SubstrateKanbanBoardView(
+            nodeId: node.id,
+            title: node.title,
+            columns: columns,
+            records: filteredCollectionRecords(for: collection),
+            titleField: titleField,
+            statusField: statusField,
+            canAdd: !(node.addActionId ?? "").isEmpty,
+            accentColor: accentColor,
+            optimisticRollbackToken: optimisticRollbackToken,
+            onMoveCard: { cardId, nextStatus in
+                let actionId = node.moveActionId ?? node.action ?? "move_card"
+                dispatchWithContext(
+                    actionId: actionId,
+                    inputs: [
+                        "id": cardId,
+                        statusField: nextStatus,
+                    ]
+                )
+            },
+            onAddCard: { cardTitle, initialStatus in
+                guard let actionId = node.addActionId, !actionId.isEmpty else { return }
+                dispatchWithContext(
+                    actionId: actionId,
+                    inputs: [
+                        titleField: cardTitle,
+                        statusField: initialStatus,
+                    ]
+                )
+            }
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(widgetAccessibilityId)
+    }
+
+    private var flashcardDeckView: some View {
+        let collection = node.collection ?? node.stateKey ?? "cards"
+        let frontField = node.frontField ?? "front"
+        let backField = node.backField ?? "back"
+        let stabilityField = node.stabilityField ?? "stability_days"
+        let difficultyField = node.difficultyField ?? "difficulty"
+        let dueField = node.dueField ?? "due_day"
+        return SubstrateFlashcardDeckView(
+            nodeId: node.id,
+            title: node.title,
+            records: filteredCollectionRecords(for: collection),
+            frontField: frontField,
+            backField: backField,
+            stabilityField: stabilityField,
+            difficultyField: difficultyField,
+            dueField: dueField,
+            accentColor: accentColor,
+            optimisticRollbackToken: optimisticRollbackToken,
+            onReviewCard: { cardId, grade, nextStability, nextDifficulty, nextDueDay, nextReps, nextLapses in
+                let actionId = node.reviewActionId ?? node.action ?? "review_card"
+                dispatchWithContext(
+                    actionId: actionId,
+                    inputs: [
+                        "id": cardId,
+                        "grade": grade,
+                        "fsrs_grade": grade,
+                        stabilityField: nextStability,
+                        difficultyField: nextDifficulty,
+                        dueField: nextDueDay,
+                        "reps": nextReps,
+                        "lapses": nextLapses,
+                    ]
+                )
+            }
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(widgetAccessibilityId)
     }
 
     // MARK: - Formatting & Icon Utilities
@@ -2493,6 +2775,7 @@ private struct SubstrateBarChartView: View {
 // MARK: - Interactive Native Checklist Widget (Tap-to-Toggle + Inline Quick-Add)
 
 private struct SubstrateChecklistView: View {
+    let nodeId: String
     let title: String?
     let records: [[String: JsonValue]]
     let fallbackItems: [UiListItem]
@@ -2501,6 +2784,7 @@ private struct SubstrateChecklistView: View {
     let canQuickAdd: Bool
     let accentColor: Color
     let accentInkColor: Color
+    let optimisticRollbackToken: UInt64
     let onToggle: (_ itemId: String, _ nextChecked: Bool) -> Void
     let onAdd: (_ text: String) -> Void
 
@@ -2562,6 +2846,7 @@ private struct SubstrateChecklistView: View {
                 VStack(spacing: 0) {
                     ForEach(Array(rows.enumerated()), id: \.offset) { idx, row in
                         Button {
+                            SelfwareHaptics.tap()
                             let next = !row.checked
                             localCheckedOverrides[row.id] = next
                             onToggle(row.id, next)
@@ -2578,10 +2863,12 @@ private struct SubstrateChecklistView: View {
                             }
                             .padding(.vertical, 10)
                             .padding(.horizontal, 12)
+                            .frame(minHeight: SelfwareMetrics.minTouchTarget)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(row.label)
                         .accessibilityValue(row.checked ? "Checked" : "Unchecked")
+                        .accessibilityIdentifier("sw.checklist.row.\(nodeId).\(row.id)")
 
                         if idx < rows.count - 1 {
                             Divider().background(SelfwarePalette.hairline)
@@ -2598,6 +2885,7 @@ private struct SubstrateChecklistView: View {
                         .textFieldStyle(.roundedBorder)
                         .submitLabel(.done)
                         .onSubmit(commitQuickAdd)
+                        .accessibilityIdentifier("sw.checklist.addField.\(nodeId)")
                     Button(action: commitQuickAdd) {
                         Image(systemName: "plus.circle.fill")
                             .font(.title2)
@@ -2608,6 +2896,7 @@ private struct SubstrateChecklistView: View {
                     .buttonStyle(.plain)
                     .disabled(quickAddText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityLabel("Add checklist item")
+                    .accessibilityIdentifier("sw.checklist.addButton.\(nodeId)")
                 }
             }
         }
@@ -2618,6 +2907,13 @@ private struct SubstrateChecklistView: View {
                 .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 12))
+        .onChange(of: optimisticRollbackToken) { _, _ in
+            localCheckedOverrides.removeAll()
+        }
+        .onChange(of: records) { _, _ in
+            localCheckedOverrides.removeAll()
+        }
+        .accessibilityElement(children: .contain)
     }
 
     private func commitQuickAdd() {
@@ -2631,6 +2927,7 @@ private struct SubstrateChecklistView: View {
 // MARK: - Interactive Native Countdown Timer Widget
 
 private struct SubstrateTimerView: View {
+    let nodeId: String
     let title: String
     let initialSeconds: Int
     let actionId: String?
@@ -2645,6 +2942,7 @@ private struct SubstrateTimerView: View {
     private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     init(
+        nodeId: String,
         title: String,
         initialSeconds: Int,
         actionId: String?,
@@ -2653,6 +2951,7 @@ private struct SubstrateTimerView: View {
         accentInkColor: Color,
         onSaveSession: @escaping (_ actionId: String, _ elapsedSeconds: Int, _ completed: Bool) -> Void
     ) {
+        self.nodeId = nodeId
         self.title = title
         self.initialSeconds = initialSeconds
         self.actionId = actionId
@@ -2689,15 +2988,21 @@ private struct SubstrateTimerView: View {
                     } label: {
                         Text(isRunning ? "Pause" : "Start")
                             .foregroundStyle(prominentForegroundColor)
+                            .frame(minHeight: SelfwareMetrics.minTouchTarget - 8)
                     }
                     .selfwareProminentButton(tint: accentColor)
+                    .accessibilityIdentifier("sw.timer.toggle.\(nodeId)")
 
-                    Button("Reset") {
+                    Button {
                         isRunning = false
                         remainingSeconds = initialSeconds
+                    } label: {
+                        Text("Reset")
+                            .frame(minHeight: SelfwareMetrics.minTouchTarget - 8)
                     }
                     .buttonStyle(.bordered)
                     .tint(accentInkColor)
+                    .accessibilityIdentifier("sw.timer.reset.\(nodeId)")
                 }
             }
 
@@ -2708,10 +3013,11 @@ private struct SubstrateTimerView: View {
                 } label: {
                     Label("Save Session (\(max(1, elapsedSeconds))s)", systemImage: "checkmark.seal.fill")
                         .font(.caption.monospaced().weight(.semibold))
-                        .frame(maxWidth: .infinity)
+                        .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget - 8)
                 }
                 .buttonStyle(.bordered)
                 .tint(accentInkColor)
+                .accessibilityIdentifier("sw.timer.save.\(nodeId)")
             }
         }
         .padding(12)
@@ -2750,5 +3056,705 @@ private struct SubstrateTimerView: View {
         let minutes = remainingSeconds / 60
         let seconds = remainingSeconds % 60
         return String(format: "%02d:%02d", minutes, seconds)
+    }
+}
+
+// MARK: - M2.2 27-Widget Parity Views (SuggestionChips, KanbanBoard, FlashcardDeck)
+
+private struct SubstrateSuggestionChipsView: View {
+    let nodeId: String
+    let title: String?
+    let sourceKey: String
+    let maxChips: Int
+    let stateValue: JsonValue?
+    let fallbackStateText: String?
+    let fallbackItems: [UiListItem]
+    let accentColor: Color
+    let onSelectChip: (_ label: String, _ voicePrompt: String) -> Void
+
+    private struct ChipEntry: Identifiable {
+        let id: String
+        let label: String
+        let voicePrompt: String
+    }
+
+    private var chips: [ChipEntry] {
+        var resolved: [ChipEntry] = []
+
+        if let stateValue {
+            switch stateValue {
+            case .array(let elements):
+                for (idx, item) in elements.enumerated() {
+                    switch item {
+                    case .string(let s):
+                        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            resolved.append(ChipEntry(id: "\(nodeId)-chip-\(idx)", label: trimmed, voicePrompt: trimmed))
+                        }
+                    case .object(let obj):
+                        let label = obj["chip_label"]?.stringValue
+                            ?? obj["label"]?.stringValue
+                            ?? obj["title"]?.stringValue
+                            ?? obj["id"]?.stringValue
+                            ?? ""
+                        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            let prompt = obj["voice_prompt"]?.stringValue
+                                ?? obj["prompt"]?.stringValue
+                                ?? obj["value"]?.stringValue
+                                ?? trimmed
+                            resolved.append(ChipEntry(
+                                id: obj["id"]?.stringValue ?? "\(nodeId)-chip-\(idx)",
+                                label: trimmed,
+                                voicePrompt: prompt
+                            ))
+                        }
+                    default:
+                        let text = item.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !text.isEmpty {
+                            resolved.append(ChipEntry(id: "\(nodeId)-chip-\(idx)", label: text, voicePrompt: text))
+                        }
+                    }
+                }
+            case .string(let raw):
+                resolved.append(contentsOf: parseChipsFromString(raw))
+            default:
+                break
+            }
+        }
+
+        if resolved.isEmpty, let fallbackStateText, !fallbackStateText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            resolved.append(contentsOf: parseChipsFromString(fallbackStateText))
+        }
+
+        if resolved.isEmpty {
+            for (idx, item) in fallbackItems.enumerated() {
+                resolved.append(ChipEntry(
+                    id: item.id,
+                    label: item.title,
+                    voicePrompt: item.subtitle ?? item.title
+                ))
+                if idx + 1 >= maxChips { break }
+            }
+        }
+
+        return Array(resolved.prefix(maxChips))
+    }
+
+    private func parseChipsFromString(_ raw: String) -> [ChipEntry] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        if trimmed.hasPrefix("["),
+           let data = trimmed.data(using: .utf8),
+           let arr = try? JSONDecoder().decode([JsonValue].self, from: data)
+        {
+            return arr.enumerated().compactMap { idx, val in
+                if case .object(let obj) = val {
+                    let lbl = obj["chip_label"]?.stringValue ?? obj["label"]?.stringValue ?? obj["title"]?.stringValue ?? ""
+                    let pmt = obj["voice_prompt"]?.stringValue ?? obj["prompt"]?.stringValue ?? lbl
+                    guard !lbl.isEmpty else { return nil }
+                    return ChipEntry(id: obj["id"]?.stringValue ?? "\(nodeId)-s-\(idx)", label: lbl, voicePrompt: pmt)
+                }
+                let text = val.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return nil }
+                return ChipEntry(id: "\(nodeId)-s-\(idx)", label: text, voicePrompt: text)
+            }
+        }
+        return trimmed
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .enumerated()
+            .map { idx, part in
+                ChipEntry(id: "\(nodeId)-csv-\(idx)", label: part, voicePrompt: part)
+            }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let title, !title.isEmpty {
+                HStack {
+                    Image(systemName: "sparkles")
+                        .font(.caption)
+                        .foregroundStyle(accentColor)
+                    Text(title)
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                }
+            }
+
+            if chips.isEmpty {
+                Text("No suggestions for '\(sourceKey)' yet.")
+                    .font(.caption)
+                    .foregroundStyle(SelfwarePalette.textMuted)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Array(chips.enumerated()), id: \.element.id) { idx, chip in
+                            Button {
+                                SelfwareHaptics.tap()
+                                onSelectChip(chip.label, chip.voicePrompt)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "sparkle")
+                                        .font(.footnote)
+                                        .foregroundStyle(accentColor)
+                                    Text(chip.label)
+                                        .font(SelfwareTypography.monoBadge)
+                                        .foregroundStyle(SelfwarePalette.textPrimary)
+                                }
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: SelfwareMetrics.minTouchTarget)
+                                .background(accentColor.opacity(0.14))
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(accentColor.opacity(0.55), lineWidth: 1)
+                                )
+                                .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(chip.label)
+                            .accessibilityIdentifier("sw.suggestionChip.\(nodeId).\(idx)")
+                        }
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(SelfwarePalette.panel)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+private struct SubstrateKanbanBoardView: View {
+    let nodeId: String
+    let title: String?
+    let columns: [String]
+    let records: [[String: JsonValue]]
+    let titleField: String
+    let statusField: String
+    let canAdd: Bool
+    let accentColor: Color
+    let optimisticRollbackToken: UInt64
+    let onMoveCard: (_ cardId: String, _ nextStatus: String) -> Void
+    let onAddCard: (_ cardTitle: String, _ initialStatus: String) -> Void
+
+    @State private var quickAddTitle: String = ""
+    @State private var localStatusOverrides: [String: String] = [:]
+
+    private struct KanbanCardModel: Identifiable {
+        let id: String
+        let title: String
+        let status: String
+    }
+
+    private var cards: [KanbanCardModel] {
+        let fallbackLane = columns.first ?? "To Do"
+        return records.enumerated().map { idx, rec in
+            let id = rec["id"]?.stringValue ?? "card-\(idx)"
+            let cardTitle = rec[titleField]?.stringValue
+                ?? rec["title"]?.stringValue
+                ?? rec["label"]?.stringValue
+                ?? "Card \(idx + 1)"
+            let rawStatus = localStatusOverrides[id]
+                ?? rec[statusField]?.stringValue
+                ?? rec["status"]?.stringValue
+                ?? fallbackLane
+            let matchedLane = columns.first {
+                $0.caseInsensitiveCompare(rawStatus.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
+            } ?? fallbackLane
+            return KanbanCardModel(id: id, title: cardTitle, status: matchedLane)
+        }
+    }
+
+    private func nextColumn(after current: String) -> String {
+        guard !columns.isEmpty else { return current }
+        if let idx = columns.firstIndex(where: { $0.caseInsensitiveCompare(current) == .orderedSame }) {
+            return columns[(idx + 1) % columns.count]
+        }
+        return columns[0]
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let title, !title.isEmpty {
+                HStack {
+                    Text(title)
+                        .font(.headline)
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                    Spacer()
+                    Text("\(cards.count) cards")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(SelfwarePalette.textMuted)
+                }
+            }
+
+            if canAdd {
+                HStack(spacing: 8) {
+                    TextField("Add card to \(columns.first ?? "To Do")...", text: $quickAddTitle)
+                        .textFieldStyle(.roundedBorder)
+                        .submitLabel(.done)
+                        .onSubmit(commitAdd)
+                        .accessibilityIdentifier("sw.kanbanAddField.\(nodeId)")
+                    Button(action: commitAdd) {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(accentColor)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(quickAddTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityLabel("Add Kanban card")
+                    .accessibilityIdentifier("sw.kanbanAdd.\(nodeId)")
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: true) {
+                HStack(alignment: .top, spacing: 10) {
+                    ForEach(columns, id: \.self) { column in
+                        let laneCards = cards.filter { $0.status == column }
+                        let targetNext = nextColumn(after: column)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text(column.uppercased())
+                                    .font(.caption.monospaced().weight(.bold))
+                                    .foregroundStyle(accentColor)
+                                Spacer()
+                                Text("\(laneCards.count)")
+                                    .font(.caption2.monospaced().weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(accentColor.opacity(0.16))
+                                    .clipShape(Capsule())
+                                    .foregroundStyle(accentColor)
+                            }
+                            .accessibilityElement(children: .combine)
+                            .accessibilityIdentifier("sw.kanbanLane.\(nodeId).\(column)")
+
+                            if laneCards.isEmpty {
+                                Text("Empty lane")
+                                    .font(.caption2)
+                                    .foregroundStyle(SelfwarePalette.textMuted)
+                                    .padding(.vertical, 6)
+                            } else {
+                                ForEach(laneCards) { card in
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text(card.title)
+                                            .font(.callout.weight(.medium))
+                                            .foregroundStyle(SelfwarePalette.textPrimary)
+                                            .fixedSize(horizontal: false, vertical: true)
+
+                                        if columns.count > 1 {
+                                            Button {
+                                                SelfwareHaptics.tap()
+                                                localStatusOverrides[card.id] = targetNext
+                                                onMoveCard(card.id, targetNext)
+                                            } label: {
+                                                HStack(spacing: 4) {
+                                                    Text("Move -> \(targetNext)")
+                                                        .font(.caption2.monospaced().weight(.semibold))
+                                                    Image(systemName: "arrow.right.circle.fill")
+                                                        .font(.caption2)
+                                                }
+                                                .foregroundStyle(accentColor)
+                                                .padding(.horizontal, 10)
+                                                .frame(minHeight: SelfwareMetrics.minTouchTarget - 8)
+                                                .background(accentColor.opacity(0.12))
+                                                .clipShape(Capsule())
+                                            }
+                                            .buttonStyle(.plain)
+                                            .accessibilityLabel("Move \(card.title) to \(targetNext)")
+                                            .accessibilityIdentifier("sw.kanbanMove.\(nodeId).\(card.id)")
+                                        }
+                                    }
+                                    .padding(10)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(SelfwarePalette.panel)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8)
+                                            .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                                    )
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    .accessibilityElement(children: .contain)
+                                    .accessibilityIdentifier("sw.kanbanCard.\(nodeId).\(card.id)")
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .frame(width: 210, alignment: .topLeading)
+                        .background(SelfwarePalette.panelAlt)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(SelfwarePalette.panel)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .onChange(of: optimisticRollbackToken) { _, _ in
+            localStatusOverrides.removeAll()
+        }
+        .onChange(of: records) { _, _ in
+            localStatusOverrides.removeAll()
+        }
+    }
+
+    private func commitAdd() {
+        let trimmed = quickAddTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        quickAddTitle = ""
+        onAddCard(trimmed, columns.first ?? "To Do")
+    }
+}
+
+/// FSRS-5 spaced-repetition scheduler matching `crates/selfware-mobile/src/micro_app.rs` (`fsrs5_review`).
+private enum SelfwareFsrs5 {
+    static let decay: Double = -0.5
+    static let factor: Double = 19.0 / 81.0
+    static let weights: [Double] = [
+        0.40255, 1.18385, 3.173, 15.69105,
+        7.1949, 0.5345, 1.4604, 0.0046,
+        1.54575, 0.1192, 1.01925,
+        1.9395, 0.11, 0.29605, 2.2698,
+        0.2315, 2.9898, 0.51655, 0.6621,
+    ]
+
+    struct Outcome {
+        let stabilityDays: Double
+        let difficulty: Double
+        let scheduledDays: Int
+        let reps: Int
+        let lapses: Int
+    }
+
+    static func review(
+        stabilityDays: Double?,
+        difficulty: Double?,
+        reps: Int,
+        lapses: Int,
+        elapsedDays: Double,
+        grade: Int,
+        desiredRetention: Double = 0.9
+    ) -> Outcome {
+        let clampedGrade = min(max(grade, 1), 4)
+        let g = Double(clampedGrade)
+        let isInitial = reps == 0 || (stabilityDays ?? 0.0) <= 0.0 || !(stabilityDays ?? 0.0).isFinite
+
+        let nextS: Double
+        let nextD: Double
+        let nextReps: Int
+        let nextLapses: Int
+
+        if isInitial {
+            nextS = max(weights[clampedGrade - 1], 0.1)
+            let d0 = weights[4] - exp(weights[5] * (g - 1.0)) + 1.0
+            nextD = min(max(d0, 1.0), 10.0)
+            nextReps = 1
+            nextLapses = clampedGrade == 1 ? 1 : 0
+        } else {
+            let s = max(stabilityDays ?? 0.1, 0.1)
+            let rawD = difficulty ?? 5.0
+            let d = rawD.isFinite ? min(max(rawD, 1.0), 10.0) : 5.0
+            let cleanElapsed = elapsedDays.isFinite ? max(elapsedDays, 0.0) : 0.0
+            let r = cleanElapsed <= 0.0 ? 1.0 : min(max(pow(1.0 + factor * (cleanElapsed / s), decay), 0.0), 1.0)
+
+            let d0Easy = weights[4] - exp(weights[5] * 3.0) + 1.0
+            let deltaD = -weights[6] * (g - 3.0)
+            let dLinear = d + deltaD * ((10.0 - d) / 9.0)
+            nextD = min(max(weights[7] * d0Easy + (1.0 - weights[7]) * dLinear, 1.0), 10.0)
+
+            if clampedGrade == 1 {
+                let sLapse = weights[11]
+                    * pow(d, -weights[12])
+                    * (pow(s + 1.0, weights[13]) - 1.0)
+                    * exp(weights[14] * (1.0 - r))
+                nextS = min(max(sLapse, 0.1), s)
+                nextLapses = lapses + 1
+            } else {
+                let hardPenalty = clampedGrade == 2 ? weights[15] : 1.0
+                let easyBonus = clampedGrade == 4 ? weights[16] : 1.0
+                let sInc = exp(weights[8])
+                    * (11.0 - d)
+                    * pow(s, -weights[9])
+                    * (exp(weights[10] * (1.0 - r)) - 1.0)
+                    * hardPenalty
+                    * easyBonus
+                    + 1.0
+                nextS = max(s * max(sInc, 1.0), 0.1)
+                nextLapses = lapses
+            }
+            nextReps = reps + 1
+        }
+
+        let rTarget = min(max(desiredRetention, 0.5), 0.99)
+        let rawInterval = max((nextS / factor) * (pow(rTarget, 1.0 / decay) - 1.0), 0.1)
+        let intervalDays = clampedGrade == 1 ? min(rawInterval, 1.0) : rawInterval
+        let scheduledDays = min(max(Int(intervalDays.rounded()), 1), 36_500)
+        return Outcome(
+            stabilityDays: nextS,
+            difficulty: nextD,
+            scheduledDays: scheduledDays,
+            reps: nextReps,
+            lapses: nextLapses
+        )
+    }
+}
+
+private struct SubstrateFlashcardDeckView: View {
+    let nodeId: String
+    let title: String?
+    let records: [[String: JsonValue]]
+    let frontField: String
+    let backField: String
+    let stabilityField: String
+    let difficultyField: String
+    let dueField: String
+    let accentColor: Color
+    let optimisticRollbackToken: UInt64
+    let onReviewCard: (
+        _ cardId: String,
+        _ grade: Int,
+        _ nextStability: Double,
+        _ nextDifficulty: Double,
+        _ nextDueDay: Int,
+        _ nextReps: Int,
+        _ nextLapses: Int
+    ) -> Void
+
+    @State private var currentIndex: Int = 0
+    @State private var isFlipped: Bool = false
+    @State private var localStateOverrides: [String: (stability: Double, difficulty: Double, due: Int, reps: Int, lapses: Int)] = [:]
+
+    private struct FlashcardModel: Identifiable {
+        let id: String
+        let front: String
+        let back: String
+        let stabilityDays: Double
+        let difficulty: Double
+        let dueDay: Int
+        let reps: Int
+        let lapses: Int
+    }
+
+    private var cards: [FlashcardModel] {
+        records.enumerated().map { idx, rec in
+            let id = rec["id"]?.stringValue ?? "fc-\(idx)"
+            let front = rec[frontField]?.stringValue
+                ?? rec["front"]?.stringValue
+                ?? rec["label"]?.stringValue
+                ?? "Card \(idx + 1)"
+            let back = rec[backField]?.stringValue
+                ?? rec["back"]?.stringValue
+                ?? rec["answer"]?.stringValue
+                ?? "—"
+            let ov = localStateOverrides[id]
+            let stability = ov?.stability ?? rec[stabilityField]?.doubleValue ?? 0.0
+            let difficulty = ov?.difficulty ?? rec[difficultyField]?.doubleValue ?? 5.0
+            let due = ov?.due ?? Int(rec[dueField]?.doubleValue ?? 0.0)
+            let reps = ov?.reps ?? Int(rec["reps"]?.doubleValue ?? 0.0)
+            let lapses = ov?.lapses ?? Int(rec["lapses"]?.doubleValue ?? 0.0)
+            return FlashcardModel(
+                id: id,
+                front: front,
+                back: back,
+                stabilityDays: stability,
+                difficulty: difficulty,
+                dueDay: due,
+                reps: reps,
+                lapses: lapses
+            )
+        }
+    }
+
+    private let grades: [(grade: Int, label: String, color: Color)] = [
+        (1, "Again", SelfwarePalette.statusBlocked),
+        (2, "Hard", SelfwarePalette.statusPartial),
+        (3, "Good", SelfwarePalette.statusVerified),
+        (4, "Easy", SelfwarePalette.statusInfo),
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(title ?? "Flashcard Deck")
+                    .font(.headline)
+                    .foregroundStyle(SelfwarePalette.textPrimary)
+                Spacer()
+                if !cards.isEmpty {
+                    let safeIdx = min(max(currentIndex, 0), cards.count - 1)
+                    Text("\(safeIdx + 1) / \(cards.count)")
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(accentColor)
+                        .accessibilityIdentifier("sw.flashcard.progress.\(nodeId)")
+                }
+            }
+
+            if cards.isEmpty {
+                Text("No flashcards in deck yet.")
+                    .font(.caption)
+                    .foregroundStyle(SelfwarePalette.textMuted)
+            } else {
+                let safeIdx = min(max(currentIndex, 0), cards.count - 1)
+                let card = cards[safeIdx]
+
+                HStack(spacing: 8) {
+                    Text(
+                        String(
+                            format: "FSRS-5 · S: %.1fd · D: %.1f · Due: Day %d",
+                            card.stabilityDays,
+                            card.difficulty,
+                            card.dueDay
+                        )
+                    )
+                    .font(.caption2.monospaced().weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+                    .accessibilityIdentifier("sw.flashcard.fsrs.\(nodeId)")
+                    Spacer()
+                    Button {
+                        isFlipped = false
+                        currentIndex = (safeIdx - 1 + cards.count) % cards.count
+                    } label: {
+                        Image(systemName: "chevron.left.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(accentColor)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(cards.count <= 1)
+                    .accessibilityLabel("Previous flashcard")
+                    .accessibilityIdentifier("sw.flashcard.prev.\(nodeId)")
+
+                    Button {
+                        isFlipped = false
+                        currentIndex = (safeIdx + 1) % cards.count
+                    } label: {
+                        Image(systemName: "chevron.right.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(accentColor)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(cards.count <= 1)
+                    .accessibilityLabel("Next flashcard")
+                    .accessibilityIdentifier("sw.flashcard.next.\(nodeId)")
+                }
+
+                Button {
+                    SelfwareHaptics.tap()
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        isFlipped.toggle()
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            HonestStatusBadge(isFlipped ? "BACK" : "FRONT", level: isFlipped ? .verified : .info)
+                            Spacer()
+                            Text("Tap to flip")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(SelfwarePalette.textMuted)
+                        }
+                        Text(isFlipped ? card.back : card.front)
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(SelfwarePalette.textPrimary)
+                            .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(SelfwarePalette.panelAlt)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(isFlipped ? SelfwarePalette.statusVerified.opacity(0.6) : accentColor.opacity(0.45), lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isFlipped ? "Back: \(card.back)" : "Front: \(card.front)")
+                .accessibilityIdentifier("sw.flashcard.flip.\(nodeId)")
+
+                HStack(spacing: 8) {
+                    ForEach(grades, id: \.grade) { entry in
+                        Button {
+                            SelfwareHaptics.tap()
+                            let outcome = SelfwareFsrs5.review(
+                                stabilityDays: card.stabilityDays,
+                                difficulty: card.difficulty,
+                                reps: card.reps,
+                                lapses: card.lapses,
+                                elapsedDays: 1.0,
+                                grade: entry.grade
+                            )
+                            let nextDue = card.dueDay + outcome.scheduledDays
+                            localStateOverrides[card.id] = (
+                                stability: outcome.stabilityDays,
+                                difficulty: outcome.difficulty,
+                                due: nextDue,
+                                reps: outcome.reps,
+                                lapses: outcome.lapses
+                            )
+                            onReviewCard(
+                                card.id,
+                                entry.grade,
+                                outcome.stabilityDays,
+                                outcome.difficulty,
+                                nextDue,
+                                outcome.reps,
+                                outcome.lapses
+                            )
+                            isFlipped = false
+                            if cards.count > 1 {
+                                currentIndex = (safeIdx + 1) % cards.count
+                            }
+                        } label: {
+                            VStack(spacing: 2) {
+                                Text("\(entry.grade)")
+                                    .font(.caption2.monospaced().weight(.bold))
+                                Text(entry.label)
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+                            .foregroundStyle(entry.color)
+                            .background(entry.color.opacity(0.14))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .strokeBorder(entry.color.opacity(0.5), lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Grade \(entry.label)")
+                        .accessibilityIdentifier("sw.flashcard.grade.\(nodeId).\(entry.grade)")
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(SelfwarePalette.panel)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .onChange(of: optimisticRollbackToken) { _, _ in
+            localStateOverrides.removeAll()
+        }
+        .onChange(of: records) { _, _ in
+            localStateOverrides.removeAll()
+        }
     }
 }

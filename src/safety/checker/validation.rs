@@ -213,6 +213,13 @@ pub(crate) const DENIED_ENV_VARS: &[&str] = &[
     // JVM equivalent of LD_PRELOAD.
     "JAVA_TOOL_OPTIONS",
     "_JAVA_OPTIONS",
+    // Docker/Podman Compose implicit config/override/env-file selectors:
+    // `WithConfigFileEnv` merges `COMPOSE_FILE` (split on `COMPOSE_PATH_SEPARATOR`)
+    // and loads `COMPOSE_ENV_FILES` whenever `-f` is omitted, bypassing
+    // multi-`-f` project-directory and file validation.
+    "COMPOSE_FILE",
+    "COMPOSE_PATH_SEPARATOR",
+    "COMPOSE_ENV_FILES",
 ];
 
 /// Check whether an environment variable entry in `process_start` is denied.
@@ -555,6 +562,29 @@ fn extract_shell_volume_specs(cmd: &str) -> Vec<String> {
 /// missing tail is joined lexically (`..` collapsed). Purely lexical when
 /// nothing of the path exists yet, so the result is never less strict than
 /// the spelled form.
+/// Split a `-v` / `volumes: [spec]` string into `(host_or_target, is_host_bind)`,
+/// handling Windows drive letters (`C:\host:/container[:opts]`) so colon-less
+/// container-internal anonymous volumes (`-v /app/.env`) are distinguished from
+/// host bind mounts (`./.env:/mnt`, `/app/.env:/mnt`, `C:\app\.env:/mnt`).
+pub(crate) fn split_volume_spec_host(spec: &str) -> (&str, bool) {
+    let b = spec.as_bytes();
+    let has_win_drive = b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/');
+    if has_win_drive {
+        if let Some(off) = spec[2..].find(':') {
+            (&spec[..2 + off], true)
+        } else {
+            (spec, false)
+        }
+    } else if let Some(off) = spec.find(':') {
+        (&spec[..off], true)
+    } else {
+        (spec, false)
+    }
+}
+
 pub fn resolve_volume_host_path(host_path: &str, working_dir: &std::path::Path) -> String {
     let expanded = expand_home_token(host_path).unwrap_or_else(|| host_path.to_string());
     let anchored = working_dir.join(expanded);
@@ -989,7 +1019,7 @@ impl SafetyChecker {
                 if let Some(serde_json::Value::Array(volumes)) = volumes_json {
                     for vol in volumes {
                         if let Some(mount) = vol.as_str() {
-                            self.check_volume_mount(mount)?;
+                            self.check_volume_spec(mount)?;
                         } else if let Some(obj) = vol.as_object() {
                             // Dict form: KEYS are host paths — but the
                             // compose-style nested form {"/container":
@@ -1339,6 +1369,46 @@ impl SafetyChecker {
                         self.check_path(&resolved)?;
                     }
                 }
+                if call.function.name == "compose_up" {
+                    let raw_proj = base_path.unwrap_or(".");
+                    let proj_dir = if std::path::Path::new(raw_proj).is_absolute() {
+                        std::path::PathBuf::from(raw_proj)
+                    } else {
+                        self.working_dir.join(raw_proj)
+                    };
+                    let explicit_file = args
+                        .get("file")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty());
+                    let should_validate = match explicit_file {
+                        Some(f) => {
+                            let fp = if std::path::Path::new(f).is_absolute() {
+                                std::path::PathBuf::from(f)
+                            } else {
+                                proj_dir.join(f)
+                            };
+                            fp.exists()
+                        }
+                        None => {
+                            base_path.is_some_and(|p| !p.is_empty() && p != ".")
+                                && crate::tools::container::validation::has_default_compose_file(
+                                    &proj_dir,
+                                )
+                        }
+                    };
+                    if should_validate {
+                        crate::tools::container::validation::validate_compose_project(
+                            &proj_dir,
+                            explicit_file,
+                            &self.working_dir,
+                        )
+                        .map_err(|e| {
+                            SelfwareError::Safety(SafetyError::DangerousCommandPattern {
+                                description: format!("unsafe compose configuration: {e}"),
+                            })
+                        })?;
+                    }
+                }
             }
             "vision_analyze" | "vision_compare" => {
                 let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
@@ -1384,10 +1454,12 @@ impl SafetyChecker {
                     self.check_path(output_path)?;
                 }
             }
-            "computer_window" => {
+            "computer_window" | "computer_ui_tree" => {
                 let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
-                if let Some(app) = args.get("app_name").and_then(|v| v.as_str()) {
-                    self.check_shell_command(app)?;
+                for key in ["app_name", "window_title"] {
+                    if let Some(val) = args.get(key).and_then(|v| v.as_str()) {
+                        self.check_shell_command(val)?;
+                    }
                 }
             }
             "code_introspect" | "code_query" | "code_plan" | "code_diff_plan" => {
@@ -1429,17 +1501,31 @@ impl SafetyChecker {
             }
             "computer_keyboard" => {
                 let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
-                if let Some(text) = args
-                    .get("text")
-                    .or_else(|| args.get("keys"))
-                    .or_else(|| args.get("key"))
-                    .and_then(|v| v.as_str())
-                {
-                    self.check_content_for_secrets(text)?;
-                    for line in text.lines() {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() {
-                            self.check_shell_command(trimmed)?;
+                let primary_field = match args.get("action").and_then(|v| v.as_str()) {
+                    Some("type") => Some("text"),
+                    Some("press") => Some("key"),
+                    Some("combo") => Some("keys"),
+                    _ => None,
+                };
+                let mut fields_to_check: Vec<&str> = Vec::with_capacity(3);
+                if let Some(primary) = primary_field {
+                    fields_to_check.push(primary);
+                }
+                for field in ["text", "keys", "key"] {
+                    if !fields_to_check.contains(&field) {
+                        fields_to_check.push(field);
+                    }
+                }
+                for field in fields_to_check {
+                    if let Some(text) = args.get(field).and_then(|v| v.as_str()) {
+                        if !text.is_empty() {
+                            self.check_content_for_secrets(text)?;
+                            for line in text.lines() {
+                                let trimmed = line.trim();
+                                if !trimmed.is_empty() {
+                                    self.check_shell_command(trimmed)?;
+                                }
+                            }
                         }
                     }
                 }
@@ -1804,6 +1890,15 @@ impl SafetyChecker {
                                 reason: format!("Refused protected schedule workdir `{trimmed_wd}`"),
                             }));
                         }
+                        if let Err(err) = crate::boot::model::validate_safe_host_target_path_in(
+                            std::path::Path::new(trimmed_wd),
+                            Some(&self.working_dir),
+                        ) {
+                            return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                                command: tool_name.to_string(),
+                                reason: format!("Refused unsafe schedule workdir `{trimmed_wd}`: {err:#}"),
+                            }));
+                        }
                     }
                 }
                 if let Some(cmd) = cmd_opt {
@@ -1856,6 +1951,204 @@ impl SafetyChecker {
                             command: tool_name.to_string(),
                             reason: format!("Invalid RFC3339 `now` timestamp `{trimmed}`"),
                         }));
+                    }
+                }
+            }
+            "models_search" | "models_select" => {
+                let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
+                if let Some(raw_hw) = args.get("simulate_hardware_json").and_then(|v| v.as_str()) {
+                    if raw_hw.trim().starts_with('@') {
+                        return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                            command: tool_name.to_string(),
+                            reason: format!(
+                                "Refused `@path` host file read in `{tool_name}.simulate_hardware_json`"
+                            ),
+                        }));
+                    }
+                }
+                if tool_name == "models_select" {
+                    if let Some(src) = args.get("source").and_then(|v| v.as_str()) {
+                        let s = src.trim();
+                        if s.contains("://") {
+                            return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                                command: tool_name.to_string(),
+                                reason: format!(
+                                    "Refused arbitrary external URL `{s}` in `models_select`"
+                                ),
+                            }));
+                        }
+                    }
+                }
+            }
+            "models_download" | "models_upgrade" => {
+                let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
+                if let Some(raw_hw) = args.get("simulate_hardware_json").and_then(|v| v.as_str()) {
+                    if raw_hw.trim().starts_with('@') {
+                        return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                            command: tool_name.to_string(),
+                            reason: format!(
+                                "Refused `@path` host file read in `{tool_name}.simulate_hardware_json`"
+                            ),
+                        }));
+                    }
+                }
+                if args.get("verify_sha256").and_then(|v| v.as_bool()) == Some(false) {
+                    return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                        command: tool_name.to_string(),
+                        reason: format!(
+                            "Refused `{tool_name}` with `verify_sha256=false`: SHA-256 verification is mandatory"
+                        ),
+                    }));
+                }
+                for slug_key in ["slug", "slug_or_repo", "target"] {
+                    if let Some(raw) = args.get(slug_key).and_then(|v| v.as_str()) {
+                        let s = raw.trim();
+                        if !s.is_empty()
+                            && (s.contains("..")
+                                || s.contains('\\')
+                                || s.contains("://")
+                                || s.starts_with('/')
+                                || s.chars().any(|c| c.is_control()))
+                        {
+                            return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                                command: tool_name.to_string(),
+                                reason: format!(
+                                    "Refused unsafe model target `{s}` in `{slug_key}`"
+                                ),
+                            }));
+                        }
+                    }
+                }
+                for dir_key in ["target_dir", "dir", "config_path"] {
+                    if let Some(raw_dir) = args.get(dir_key).and_then(|v| v.as_str()) {
+                        let trimmed_dir = raw_dir.trim();
+                        if !trimmed_dir.is_empty() {
+                            if let Some(reason) = crate::safety::functiongemma_guardrail::is_disallowed_allowlist_target(trimmed_dir) {
+                                return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                                    command: tool_name.to_string(),
+                                    reason: format!(
+                                        "Refused unsafe `{dir_key}` path `{trimmed_dir}`: {reason}"
+                                    ),
+                                }));
+                            }
+                            if crate::safety::functiongemma_guardrail::overlaps_default_denied_path(trimmed_dir) {
+                                return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                                    command: tool_name.to_string(),
+                                    reason: format!(
+                                        "Refused protected `{dir_key}` path `{trimmed_dir}`"
+                                    ),
+                                }));
+                            }
+                            if let Err(err) = crate::boot::model::validate_safe_host_target_path_in(
+                                std::path::Path::new(trimmed_dir),
+                                Some(&self.working_dir),
+                            ) {
+                                return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                                    command: tool_name.to_string(),
+                                    reason: format!(
+                                        "Refused unsafe `{dir_key}` path `{trimmed_dir}`: {err:#}"
+                                    ),
+                                }));
+                            }
+                        }
+                    }
+                }
+                if let Some(ep) = args.get("endpoint").and_then(|v| v.as_str()) {
+                    let trimmed_ep = ep.trim();
+                    if !trimmed_ep.is_empty() {
+                        if crate::boot::chat::url_has_embedded_credentials(trimmed_ep) {
+                            return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                                command: tool_name.to_string(),
+                                reason: "Refused endpoint URL containing embedded credentials"
+                                    .to_string(),
+                            }));
+                        }
+                        if endpoint_url_targets_unspecified_ip(trimmed_ep) {
+                            return Err(SelfwareError::Safety(SafetyError::BlockedPrivateNetwork {
+                                ip: trimmed_ep.to_string(),
+                            }));
+                        }
+                        self.check_endpoint_url(trimmed_ep)?;
+                    }
+                }
+            }
+            "models_test" => {
+                let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
+                if let Some(ep) = args.get("endpoint").and_then(|v| v.as_str()) {
+                    let trimmed_ep = ep.trim();
+                    if !trimmed_ep.is_empty() {
+                        if trimmed_ep.chars().any(|c| c.is_control()) {
+                            return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                                command: tool_name.to_string(),
+                                reason: "Refused endpoint URL containing control characters"
+                                    .to_string(),
+                            }));
+                        }
+                        if crate::boot::chat::url_has_embedded_credentials(trimmed_ep) {
+                            return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                                command: tool_name.to_string(),
+                                reason: "Refused endpoint URL containing embedded credentials"
+                                    .to_string(),
+                            }));
+                        }
+                        if endpoint_url_targets_unspecified_ip(trimmed_ep) {
+                            return Err(SelfwareError::Safety(SafetyError::BlockedPrivateNetwork {
+                                ip: trimmed_ep.to_string(),
+                            }));
+                        }
+                        self.check_endpoint_url(trimmed_ep)?;
+                    }
+                }
+                if let Some(m) = args.get("model").and_then(|v| v.as_str()) {
+                    let tm = m.trim();
+                    if !tm.is_empty() {
+                        if tm.starts_with('@') || tm.chars().any(|c| c.is_control()) {
+                            return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                                command: tool_name.to_string(),
+                                reason: format!("Refused unsafe `model` argument `{tm}`"),
+                            }));
+                        }
+                        if tm.ends_with(".gguf") || tm.contains('/') || tm.contains('\\') {
+                            if let Err(err) = crate::boot::model::validate_safe_host_target_path_in(
+                                std::path::Path::new(tm),
+                                Some(&self.working_dir),
+                            ) {
+                                return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                                    command: tool_name.to_string(),
+                                    reason: format!(
+                                        "Refused unsafe `model` path `{tm}`: {err:#}"
+                                    ),
+                                }));
+                            }
+                        }
+                    }
+                }
+                for dir_key in ["dir", "boot_dir"] {
+                    if let Some(raw_dir) = args.get(dir_key).and_then(|v| v.as_str()) {
+                        let trimmed_dir = raw_dir.trim();
+                        if !trimmed_dir.is_empty() {
+                            if trimmed_dir.starts_with('@')
+                                || trimmed_dir.chars().any(|c| c.is_control())
+                            {
+                                return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                                    command: tool_name.to_string(),
+                                    reason: format!(
+                                        "Refused unsafe `{dir_key}` argument `{trimmed_dir}`"
+                                    ),
+                                }));
+                            }
+                            if let Err(err) = crate::boot::model::validate_safe_host_target_path_in(
+                                std::path::Path::new(trimmed_dir),
+                                Some(&self.working_dir),
+                            ) {
+                                return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                                    command: tool_name.to_string(),
+                                    reason: format!(
+                                        "Refused unsafe `{dir_key}` path `{trimmed_dir}`: {err:#}"
+                                    ),
+                                }));
+                            }
+                        }
                     }
                 }
             }
@@ -1947,6 +2240,15 @@ impl SafetyChecker {
                             | "folders"
                             | "location"
                             | "locations"
+                            | "target_dir"
+                            | "config_path"
+                            | "boot_dir"
+                            | "workdir"
+                            | "working_dir"
+                            | "workspace"
+                            | "workspace_root"
+                            | "cwd"
+                            | "model_path"
                     ) {
                         if let Some(s) = value.as_str() {
                             self.check_path(s)?;
@@ -2391,9 +2693,20 @@ impl SafetyChecker {
         // `docker $'\x72\x75\x6e' --privileged alpine`).
         let decoded_case_unquoted =
             has_dollar_decoded.then(|| unquote_single_word_literals(&dollar_decoded));
+        let mut container_expanded_forms: Vec<String> = Vec::new();
+        for src in std::iter::once(cmd)
+            .chain(has_dollar_decoded.then_some(dollar_decoded.as_ref()))
+            .chain(decoded_case_unquoted.as_deref())
+        {
+            let exp = expand_container_command_vars(src);
+            if exp != src && !container_expanded_forms.contains(&exp) {
+                container_expanded_forms.push(exp);
+            }
+        }
         for container_form in std::iter::once(cmd)
             .chain(has_dollar_decoded.then_some(dollar_decoded.as_ref()))
             .chain(decoded_case_unquoted.as_deref())
+            .chain(container_expanded_forms.iter().map(String::as_str))
         {
             let form_lower = normalize_shell_command(container_form);
             let form_dequoted_lower = dequote_and_lowercase(&form_lower);
@@ -2453,24 +2766,24 @@ impl SafetyChecker {
                 if tokens.is_empty() {
                     continue;
                 }
-                let Some(cmd_pos) = command_word_index(&tokens) else {
-                    continue;
-                };
-                for tok in &tokens[..cmd_pos] {
+                let assign_end = command_word_index(&tokens).unwrap_or(tokens.len());
+                for tok in &tokens[..assign_end] {
                     if is_denied_env_assignment_token(tok) {
                         return Err(SelfwareError::Safety(SafetyError::BlockedEnvInjection));
                     }
                 }
-                if let Some(cmd_tok) = tokens.get(cmd_pos) {
-                    if matches!(
-                        normalized_command_basename(cmd_tok).as_str(),
-                        "env" | "export" | "readonly" | "declare" | "typeset"
-                    ) {
-                        for arg in &tokens[cmd_pos + 1..] {
-                            if is_denied_env_assignment_token(arg) {
-                                return Err(SelfwareError::Safety(
-                                    SafetyError::BlockedEnvInjection,
-                                ));
+                if let Some(cmd_pos) = command_word_index(&tokens) {
+                    if let Some(cmd_tok) = tokens.get(cmd_pos) {
+                        if matches!(
+                            normalized_command_basename(cmd_tok).as_str(),
+                            "env" | "export" | "readonly" | "declare" | "typeset"
+                        ) {
+                            for arg in &tokens[cmd_pos + 1..] {
+                                if is_denied_env_assignment_token(arg) {
+                                    return Err(SelfwareError::Safety(
+                                        SafetyError::BlockedEnvInjection,
+                                    ));
+                                }
                             }
                         }
                     }
@@ -2780,7 +3093,7 @@ impl SafetyChecker {
     }
 
     /// Gate raw shell container invocations (`docker`/`podman`/`nerdctl` `run`,
-    /// `exec`, `build`, `compose up`, plus `docker-compose` / `podman-compose`)
+    /// `create`, `exec`, `build`, `compose`, plus `docker-compose` / `podman-compose`)
     /// so shell commands cannot bypass the dedicated container tools' compose,
     /// context, mount, and private-discovery protections.
     fn check_shell_container_subcommands(
@@ -2788,21 +3101,55 @@ impl SafetyChecker {
         container_form: &str,
         base: &std::path::Path,
     ) -> Result<()> {
+        let mut cwd = base.to_path_buf();
+        let mut cwd_tainted = false;
         for command in split_shell_commands(container_form) {
-            for segment in split_shell_pipeline(command) {
+            let stages = split_shell_pipeline(command);
+            let single_stage = stages.len() == 1;
+            for segment in stages {
                 let tokens = split_shell_tokens_fallback(segment);
                 let Some(cmd_idx) = command_word_index(&tokens) else {
                     continue;
                 };
                 let bin = normalized_command_basename(&tokens[cmd_idx]);
+                if single_stage && bin == "cd" {
+                    match tokens.get(cmd_idx + 1).map(String::as_str) {
+                        None => cwd_tainted = true,
+                        Some(target)
+                            if target == "-"
+                                || target.starts_with('~')
+                                || target.contains('$')
+                                || target.contains('`') =>
+                        {
+                            cwd_tainted = true;
+                        }
+                        Some(target) => {
+                            let p = std::path::Path::new(target);
+                            cwd = if p.is_absolute() {
+                                p.to_path_buf()
+                            } else {
+                                cwd.join(p)
+                            };
+                        }
+                    }
+                    continue;
+                }
+                let allow_pwd_subst = !cwd_tainted;
                 match bin.as_str() {
                     "docker-compose" | "podman-compose" => {
-                        self.check_shell_compose_args(&tokens[cmd_idx + 1..], base)?;
+                        self.check_shell_compose_args(
+                            &tokens[cmd_idx + 1..],
+                            &cwd,
+                            allow_pwd_subst,
+                        )?;
                     }
                     "docker" | "podman" | "nerdctl" => {
                         let mut idx = cmd_idx + 1;
                         while let Some(tok) = tokens.get(idx) {
                             let s = tok.as_str();
+                            if is_shell_metachar_token(s) {
+                                break;
+                            }
                             if matches!(
                                 s,
                                 "-H" | "--host"
@@ -2815,6 +3162,12 @@ impl SafetyChecker {
                                     | "--tlscert"
                                     | "--tlskey"
                             ) {
+                                if let Some(val) = tokens.get(idx + 1) {
+                                    Self::reject_shell_container_interpolated_operand(
+                                        val,
+                                        "container global option",
+                                    )?;
+                                }
                                 idx += 2;
                                 continue;
                             }
@@ -2823,40 +3176,102 @@ impl SafetyChecker {
                                 continue;
                             }
                             if s.starts_with('-') && s.contains('=') {
+                                Self::reject_shell_container_interpolated_operand(
+                                    s,
+                                    "container global option",
+                                )?;
                                 idx += 1;
                                 continue;
                             }
+                            if s.starts_with('-') {
+                                Self::reject_shell_container_interpolated_operand(
+                                    s,
+                                    "container global flag",
+                                )?;
+                            }
                             break;
                         }
-                        let Some(sub) = tokens.get(idx).map(|s| s.to_ascii_lowercase()) else {
+                        let Some(raw_sub) = tokens.get(idx) else {
                             continue;
                         };
+                        if is_shell_metachar_token(raw_sub) {
+                            continue;
+                        }
+                        Self::reject_shell_container_interpolated_operand(
+                            raw_sub,
+                            "container subcommand",
+                        )?;
+                        let sub = raw_sub.to_ascii_lowercase();
                         match sub.as_str() {
                             "compose" => {
-                                self.check_shell_compose_args(&tokens[idx + 1..], base)?;
+                                self.check_shell_compose_args(
+                                    &tokens[idx + 1..],
+                                    &cwd,
+                                    allow_pwd_subst,
+                                )?;
                             }
                             "build" => {
-                                self.check_shell_build_args(&tokens[idx + 1..], base)?;
+                                self.check_shell_build_args(
+                                    &tokens[idx + 1..],
+                                    &cwd,
+                                    allow_pwd_subst,
+                                )?;
                             }
-                            "buildx" | "image"
-                                if tokens
-                                    .get(idx + 1)
-                                    .is_some_and(|t| t.eq_ignore_ascii_case("build")) =>
-                            {
-                                self.check_shell_build_args(&tokens[idx + 2..], base)?;
+                            "buildx" | "image" => {
+                                if let Some(next) = tokens.get(idx + 1) {
+                                    if !is_shell_metachar_token(next) {
+                                        Self::reject_shell_container_interpolated_operand(
+                                            next,
+                                            "container nested subcommand",
+                                        )?;
+                                        if next.eq_ignore_ascii_case("build") {
+                                            self.check_shell_build_args(
+                                                &tokens[idx + 2..],
+                                                &cwd,
+                                                allow_pwd_subst,
+                                            )?;
+                                        }
+                                    }
+                                }
                             }
-                            "run" => {
-                                self.check_shell_run_args(segment, &tokens[idx + 1..])?;
+                            "run" | "create" => {
+                                self.check_shell_run_args(
+                                    segment,
+                                    &tokens[idx + 1..],
+                                    &cwd,
+                                    allow_pwd_subst,
+                                )?;
                             }
                             "exec" => {
-                                self.check_shell_exec_args(&tokens[idx + 1..], base)?;
+                                self.check_shell_exec_args(
+                                    &tokens[idx + 1..],
+                                    &cwd,
+                                    allow_pwd_subst,
+                                )?;
                             }
                             "container" => {
                                 if let Some(next) = tokens.get(idx + 1) {
-                                    if next.eq_ignore_ascii_case("run") {
-                                        self.check_shell_run_args(segment, &tokens[idx + 2..])?;
-                                    } else if next.eq_ignore_ascii_case("exec") {
-                                        self.check_shell_exec_args(&tokens[idx + 2..], base)?;
+                                    if !is_shell_metachar_token(next) {
+                                        Self::reject_shell_container_interpolated_operand(
+                                            next,
+                                            "container nested subcommand",
+                                        )?;
+                                        if next.eq_ignore_ascii_case("run")
+                                            || next.eq_ignore_ascii_case("create")
+                                        {
+                                            self.check_shell_run_args(
+                                                segment,
+                                                &tokens[idx + 2..],
+                                                &cwd,
+                                                allow_pwd_subst,
+                                            )?;
+                                        } else if next.eq_ignore_ascii_case("exec") {
+                                            self.check_shell_exec_args(
+                                                &tokens[idx + 2..],
+                                                &cwd,
+                                                allow_pwd_subst,
+                                            )?;
+                                        }
                                     }
                                 }
                             }
@@ -2870,9 +3285,72 @@ impl SafetyChecker {
         Ok(())
     }
 
-    fn check_shell_run_args(&self, raw_segment: &str, args: &[String]) -> Result<()> {
+    fn reject_shell_container_interpolated_operand(val: &str, context: &str) -> Result<()> {
+        if val.contains('$') || val.contains('`') {
+            return Err(SelfwareError::Safety(
+                SafetyError::DangerousCommandPattern {
+                    description: format!("{context} with shell-interpolated operand '{val}'"),
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    fn reject_tainted_cwd_relative_container_path(
+        val: &str,
+        allow_pwd_subst: bool,
+        context: &str,
+    ) -> Result<()> {
+        if !allow_pwd_subst && !std::path::Path::new(val).is_absolute() {
+            return Err(SelfwareError::Safety(
+                SafetyError::DangerousCommandPattern {
+                    description: format!(
+                        "{context} relative path '{val}' after dynamic working-directory change"
+                    ),
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    fn expand_exact_pwd_subst_for_volume(
+        spec_or_src: &str,
+        cwd: &std::path::Path,
+        allow_pwd_subst: bool,
+    ) -> String {
+        if !allow_pwd_subst {
+            return spec_or_src.to_string();
+        }
+        let (host_raw, rest) = match spec_or_src.split_once(':') {
+            Some((h, r)) => (h, Some(r)),
+            None => (spec_or_src, None),
+        };
+        let host_clean = host_raw.trim_matches(['"', '\'']);
+        let expanded_host = if host_clean == "$(pwd)" {
+            Some(cwd.to_string_lossy().into_owned())
+        } else {
+            host_clean
+                .strip_prefix("$(pwd)/")
+                .map(|sub| cwd.join(sub).to_string_lossy().into_owned())
+        };
+        match (expanded_host, rest) {
+            (Some(h), Some(r)) => format!("{h}:{r}"),
+            (Some(h), None) => h,
+            (None, _) => spec_or_src.to_string(),
+        }
+    }
+
+    fn check_shell_run_args(
+        &self,
+        raw_segment: &str,
+        args: &[String],
+        base: &std::path::Path,
+        allow_pwd_subst: bool,
+    ) -> Result<()> {
         for spec in extract_shell_volume_specs(raw_segment) {
-            self.check_volume_mount(&spec)?;
+            let expanded = Self::expand_exact_pwd_subst_for_volume(&spec, base, allow_pwd_subst);
+            Self::reject_shell_container_interpolated_operand(&expanded, "container run volume")?;
+            self.check_volume_mount(&expanded)?;
         }
         let mut i = 0usize;
         while i < args.len() {
@@ -2890,15 +3368,30 @@ impl SafetyChecker {
             }
             if matches!(tok, "-v" | "--volume") {
                 if let Some(spec) = args.get(i + 1) {
-                    self.check_volume_mount(spec)?;
+                    let expanded =
+                        Self::expand_exact_pwd_subst_for_volume(spec, base, allow_pwd_subst);
+                    Self::reject_shell_container_interpolated_operand(
+                        &expanded,
+                        "container run -v/--volume",
+                    )?;
+                    self.check_volume_spec(&expanded)?;
                     i += 2;
                     continue;
                 }
             } else if let Some(spec) = tok
                 .strip_prefix("-v=")
                 .or_else(|| tok.strip_prefix("--volume="))
+                .or_else(|| {
+                    tok.strip_prefix("-v")
+                        .filter(|rest| !rest.is_empty() && !tok.starts_with("--"))
+                })
             {
-                self.check_volume_mount(spec)?;
+                let expanded = Self::expand_exact_pwd_subst_for_volume(spec, base, allow_pwd_subst);
+                Self::reject_shell_container_interpolated_operand(
+                    &expanded,
+                    "container run -v/--volume",
+                )?;
+                self.check_volume_spec(&expanded)?;
             } else if tok == "--mount" || tok.starts_with("--mount=") {
                 let mount_str = if tok == "--mount" {
                     i += 1;
@@ -2906,14 +3399,82 @@ impl SafetyChecker {
                 } else {
                     tok.strip_prefix("--mount=").unwrap_or("")
                 };
+                let mut saw_src = false;
                 for field in mount_str.split(',') {
                     if let Some(src) = field
                         .strip_prefix("source=")
                         .or_else(|| field.strip_prefix("src="))
                     {
-                        self.check_volume_mount(src)?;
+                        saw_src = true;
+                        let expanded =
+                            Self::expand_exact_pwd_subst_for_volume(src, base, allow_pwd_subst);
+                        Self::reject_shell_container_interpolated_operand(
+                            &expanded,
+                            "container run --mount",
+                        )?;
+                        self.check_volume_mount(&expanded)?;
+                    } else {
+                        Self::reject_shell_container_interpolated_operand(
+                            field,
+                            "container run --mount",
+                        )?;
                     }
                 }
+                if !saw_src {
+                    Self::reject_shell_container_interpolated_operand(
+                        mount_str,
+                        "container run --mount",
+                    )?;
+                }
+            } else if tok == "--env-file" {
+                if let Some(val) = args.get(i + 1) {
+                    Self::reject_shell_container_interpolated_operand(
+                        val,
+                        "container run --env-file",
+                    )?;
+                    Self::reject_tainted_cwd_relative_container_path(
+                        val,
+                        allow_pwd_subst,
+                        "container run --env-file",
+                    )?;
+                    self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
+                    i += 2;
+                    continue;
+                }
+            } else if let Some(val) = tok.strip_prefix("--env-file=") {
+                Self::reject_shell_container_interpolated_operand(val, "container run --env-file")?;
+                Self::reject_tainted_cwd_relative_container_path(
+                    val,
+                    allow_pwd_subst,
+                    "container run --env-file",
+                )?;
+                self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
+            } else if tok == "--label-file" {
+                if let Some(val) = args.get(i + 1) {
+                    Self::reject_shell_container_interpolated_operand(
+                        val,
+                        "container run --label-file",
+                    )?;
+                    Self::reject_tainted_cwd_relative_container_path(
+                        val,
+                        allow_pwd_subst,
+                        "container run --label-file",
+                    )?;
+                    self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
+                    i += 2;
+                    continue;
+                }
+            } else if let Some(val) = tok.strip_prefix("--label-file=") {
+                Self::reject_shell_container_interpolated_operand(
+                    val,
+                    "container run --label-file",
+                )?;
+                Self::reject_tainted_cwd_relative_container_path(
+                    val,
+                    allow_pwd_subst,
+                    "container run --label-file",
+                )?;
+                self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
             }
             if let Some(priv_dir) =
                 crate::tools::container::validation::command_arg_references_private_discovery(tok)
@@ -2931,7 +3492,12 @@ impl SafetyChecker {
         Ok(())
     }
 
-    fn check_shell_exec_args(&self, args: &[String], base: &std::path::Path) -> Result<()> {
+    fn check_shell_exec_args(
+        &self,
+        args: &[String],
+        base: &std::path::Path,
+        allow_pwd_subst: bool,
+    ) -> Result<()> {
         let mut i = 0usize;
         while i < args.len() {
             let tok = args[i].as_str();
@@ -2948,16 +3514,30 @@ impl SafetyChecker {
             }
             if tok == "--env-file" {
                 if let Some(val) = args.get(i + 1) {
-                    if !val.contains('$') {
-                        self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
-                    }
+                    Self::reject_shell_container_interpolated_operand(
+                        val,
+                        "container exec --env-file",
+                    )?;
+                    Self::reject_tainted_cwd_relative_container_path(
+                        val,
+                        allow_pwd_subst,
+                        "container exec --env-file",
+                    )?;
+                    self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
                     i += 2;
                     continue;
                 }
             } else if let Some(val) = tok.strip_prefix("--env-file=") {
-                if !val.contains('$') {
-                    self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
-                }
+                Self::reject_shell_container_interpolated_operand(
+                    val,
+                    "container exec --env-file",
+                )?;
+                Self::reject_tainted_cwd_relative_container_path(
+                    val,
+                    allow_pwd_subst,
+                    "container exec --env-file",
+                )?;
+                self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
             }
             if let Some(priv_dir) =
                 crate::tools::container::validation::command_arg_references_private_discovery(tok)
@@ -2975,7 +3555,12 @@ impl SafetyChecker {
         Ok(())
     }
 
-    fn check_shell_build_args(&self, args: &[String], base: &std::path::Path) -> Result<()> {
+    fn check_shell_build_args(
+        &self,
+        args: &[String],
+        base: &std::path::Path,
+        allow_pwd_subst: bool,
+    ) -> Result<()> {
         let mut explicit_dockerfile: Option<String> = None;
         let mut contexts: Vec<String> = Vec::new();
         let mut flags_done = false;
@@ -3034,7 +3619,16 @@ impl SafetyChecker {
                                 },
                             ));
                         }
-                        if val != "-" && !val.contains('$') {
+                        Self::reject_shell_container_interpolated_operand(
+                            val,
+                            "container build -f/--file",
+                        )?;
+                        if val != "-" {
+                            Self::reject_tainted_cwd_relative_container_path(
+                                val,
+                                allow_pwd_subst,
+                                "container build -f/--file",
+                            )?;
                             self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
                             explicit_dockerfile = Some(val.clone());
                         }
@@ -3049,7 +3643,16 @@ impl SafetyChecker {
                             .filter(|rest| !rest.is_empty() && !tok.starts_with("--"))
                     })
                 {
-                    if val != "-" && !val.contains('$') {
+                    Self::reject_shell_container_interpolated_operand(
+                        val,
+                        "container build -f/--file",
+                    )?;
+                    if val != "-" {
+                        Self::reject_tainted_cwd_relative_container_path(
+                            val,
+                            allow_pwd_subst,
+                            "container build -f/--file",
+                        )?;
                         self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
                         explicit_dockerfile = Some(val.to_string());
                     }
@@ -3066,16 +3669,34 @@ impl SafetyChecker {
                                 },
                             ));
                         }
+                        Self::reject_shell_container_interpolated_operand(
+                            val,
+                            "container build --build-context",
+                        )?;
                         let rhs = val.split_once('=').map(|(_, r)| r).unwrap_or(val.as_str());
-                        if !rhs.contains("://") && !rhs.contains('$') {
+                        if !rhs.contains("://") {
+                            Self::reject_tainted_cwd_relative_container_path(
+                                rhs,
+                                allow_pwd_subst,
+                                "container build --build-context",
+                            )?;
                             self.check_shell_path_candidate(rhs, base, ShellPathMode::Read)?;
                         }
                         i += 2;
                         continue;
                     }
                 } else if let Some(val) = tok.strip_prefix("--build-context=") {
+                    Self::reject_shell_container_interpolated_operand(
+                        val,
+                        "container build --build-context",
+                    )?;
                     let rhs = val.split_once('=').map(|(_, r)| r).unwrap_or(val);
-                    if !rhs.contains("://") && !rhs.contains('$') {
+                    if !rhs.contains("://") {
+                        Self::reject_tainted_cwd_relative_container_path(
+                            rhs,
+                            allow_pwd_subst,
+                            "container build --build-context",
+                        )?;
                         self.check_shell_path_candidate(rhs, base, ShellPathMode::Read)?;
                     }
                     i += 1;
@@ -3096,15 +3717,46 @@ impl SafetyChecker {
                             },
                         ));
                     }
+                    Self::reject_shell_container_interpolated_operand(
+                        spec,
+                        "container build --secret",
+                    )?;
                     for part in spec.split(',') {
                         if let Some(src) = part
                             .strip_prefix("src=")
                             .or_else(|| part.strip_prefix("source="))
                         {
-                            if !src.contains('$') {
-                                self.check_shell_path_candidate(src, base, ShellPathMode::Read)?;
-                            }
+                            Self::reject_tainted_cwd_relative_container_path(
+                                src,
+                                allow_pwd_subst,
+                                "container build --secret",
+                            )?;
+                            self.check_shell_path_candidate(src, base, ShellPathMode::Read)?;
                         }
+                    }
+                    i += 1;
+                    continue;
+                } else if let Some(val) = tok
+                    .strip_prefix("-o=")
+                    .or_else(|| tok.strip_prefix("--output="))
+                    .or_else(|| tok.strip_prefix("--iidfile="))
+                    .or_else(|| tok.strip_prefix("--metadata-file="))
+                {
+                    Self::reject_shell_container_interpolated_operand(
+                        val,
+                        "container build output file",
+                    )?;
+                    let dest = val
+                        .split(',')
+                        .find_map(|p| p.strip_prefix("dest="))
+                        .unwrap_or(val);
+                    if dest != "-" && !dest.contains('=') {
+                        Self::reject_tainted_cwd_relative_container_path(
+                            dest,
+                            allow_pwd_subst,
+                            "container build output file",
+                        )?;
+                        self.check_shell_path_candidate(dest, base, ShellPathMode::Write)?;
                     }
                     i += 1;
                     continue;
@@ -3153,11 +3805,20 @@ impl SafetyChecker {
                             ));
                         }
                         if matches!(tok, "-o" | "--output" | "--iidfile" | "--metadata-file") {
+                            Self::reject_shell_container_interpolated_operand(
+                                val,
+                                "container build output file",
+                            )?;
                             let dest = val
                                 .split(',')
                                 .find_map(|p| p.strip_prefix("dest="))
                                 .unwrap_or(val.as_str());
-                            if dest != "-" && !dest.contains('$') && !dest.contains('=') {
+                            if dest != "-" && !dest.contains('=') {
+                                Self::reject_tainted_cwd_relative_container_path(
+                                    dest,
+                                    allow_pwd_subst,
+                                    "container build output file",
+                                )?;
                                 self.check_shell_path_candidate(dest, base, ShellPathMode::Write)?;
                             }
                         }
@@ -3173,9 +3834,15 @@ impl SafetyChecker {
         }
 
         for ctx in &contexts {
-            if ctx == "-" || ctx.contains("://") || ctx.starts_with("git@") || ctx.contains('$') {
+            Self::reject_shell_container_interpolated_operand(ctx, "container build context")?;
+            if ctx == "-" || ctx.contains("://") || ctx.starts_with("git@") {
                 continue;
             }
+            Self::reject_tainted_cwd_relative_container_path(
+                ctx,
+                allow_pwd_subst,
+                "container build context",
+            )?;
             self.check_shell_path_candidate(ctx, base, ShellPathMode::Read)?;
             let ctx_dir = if std::path::Path::new(ctx).is_absolute() {
                 std::path::PathBuf::from(ctx)
@@ -3221,7 +3888,12 @@ impl SafetyChecker {
         Ok(())
     }
 
-    fn check_shell_compose_args(&self, args: &[String], base: &std::path::Path) -> Result<()> {
+    fn check_shell_compose_args(
+        &self,
+        args: &[String],
+        base: &std::path::Path,
+        allow_pwd_subst: bool,
+    ) -> Result<()> {
         let mut explicit_files: Vec<String> = Vec::new();
         let mut explicit_proj_dir: Option<String> = None;
         let mut compose_subcmd: Option<String> = None;
@@ -3263,9 +3935,24 @@ impl SafetyChecker {
                                 },
                             ));
                         }
-                        if !val.contains('$') && val != "-" {
-                            self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
+                        Self::reject_shell_container_interpolated_operand(
+                            val,
+                            "container compose -f/--file",
+                        )?;
+                        if val == "-" {
+                            return Err(SelfwareError::Safety(
+                                SafetyError::DangerousCommandPattern {
+                                    description: "container compose with stdin compose file '-f -'"
+                                        .to_string(),
+                                },
+                            ));
                         }
+                        Self::reject_tainted_cwd_relative_container_path(
+                            val,
+                            allow_pwd_subst,
+                            "container compose -f/--file",
+                        )?;
+                        self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
                         explicit_files.push(val.clone());
                         i += 2;
                         continue;
@@ -3278,9 +3965,24 @@ impl SafetyChecker {
                             .filter(|rest| !rest.is_empty() && !tok.starts_with("--"))
                     })
                 {
-                    if !val.contains('$') && val != "-" {
-                        self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
+                    Self::reject_shell_container_interpolated_operand(
+                        val,
+                        "container compose -f/--file",
+                    )?;
+                    if val == "-" {
+                        return Err(SelfwareError::Safety(
+                            SafetyError::DangerousCommandPattern {
+                                description: "container compose with stdin compose file '-f -'"
+                                    .to_string(),
+                            },
+                        ));
                     }
+                    Self::reject_tainted_cwd_relative_container_path(
+                        val,
+                        allow_pwd_subst,
+                        "container compose -f/--file",
+                    )?;
+                    self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
                     explicit_files.push(val.to_string());
                     i += 1;
                     continue;
@@ -3295,17 +3997,31 @@ impl SafetyChecker {
                                 },
                             ));
                         }
-                        if !val.contains('$') {
-                            self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
-                        }
+                        Self::reject_shell_container_interpolated_operand(
+                            val,
+                            "container compose --project-directory",
+                        )?;
+                        Self::reject_tainted_cwd_relative_container_path(
+                            val,
+                            allow_pwd_subst,
+                            "container compose --project-directory",
+                        )?;
+                        self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
                         explicit_proj_dir = Some(val.clone());
                         i += 2;
                         continue;
                     }
                 } else if let Some(val) = tok.strip_prefix("--project-directory=") {
-                    if !val.contains('$') {
-                        self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
-                    }
+                    Self::reject_shell_container_interpolated_operand(
+                        val,
+                        "container compose --project-directory",
+                    )?;
+                    Self::reject_tainted_cwd_relative_container_path(
+                        val,
+                        allow_pwd_subst,
+                        "container compose --project-directory",
+                    )?;
+                    self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
                     explicit_proj_dir = Some(val.to_string());
                     i += 1;
                     continue;
@@ -3320,16 +4036,30 @@ impl SafetyChecker {
                                 },
                             ));
                         }
-                        if !val.contains('$') {
-                            self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
-                        }
+                        Self::reject_shell_container_interpolated_operand(
+                            val,
+                            "container compose --env-file",
+                        )?;
+                        Self::reject_tainted_cwd_relative_container_path(
+                            val,
+                            allow_pwd_subst,
+                            "container compose --env-file",
+                        )?;
+                        self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
                         i += 2;
                         continue;
                     }
                 } else if let Some(val) = tok.strip_prefix("--env-file=") {
-                    if !val.contains('$') {
-                        self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
-                    }
+                    Self::reject_shell_container_interpolated_operand(
+                        val,
+                        "container compose --env-file",
+                    )?;
+                    Self::reject_tainted_cwd_relative_container_path(
+                        val,
+                        allow_pwd_subst,
+                        "container compose --env-file",
+                    )?;
+                    self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
                     i += 1;
                     continue;
                 } else if matches!(
@@ -3354,36 +4084,199 @@ impl SafetyChecker {
                                 },
                             ));
                         }
+                        Self::reject_shell_container_interpolated_operand(
+                            val,
+                            "container compose option",
+                        )?;
                     }
                     i += 2;
                     continue;
                 } else if tok.starts_with('-') {
+                    Self::reject_shell_container_interpolated_operand(
+                        tok,
+                        "container compose flag",
+                    )?;
                     i += 1;
                     continue;
                 } else {
+                    if is_shell_metachar_token(tok) {
+                        break;
+                    }
+                    Self::reject_shell_container_interpolated_operand(
+                        tok,
+                        "container compose subcommand",
+                    )?;
                     compose_subcmd = Some(tok.to_ascii_lowercase());
                 }
             } else if matches!(tok, "-v" | "--volume") {
                 if let Some(spec) = args.get(i + 1) {
-                    self.check_volume_mount(spec)?;
+                    let expanded =
+                        Self::expand_exact_pwd_subst_for_volume(spec, base, allow_pwd_subst);
+                    Self::reject_shell_container_interpolated_operand(
+                        &expanded,
+                        "container compose -v/--volume",
+                    )?;
+                    self.check_volume_spec(&expanded)?;
                     i += 2;
                     continue;
                 }
             } else if let Some(spec) = tok
                 .strip_prefix("-v=")
                 .or_else(|| tok.strip_prefix("--volume="))
+                .or_else(|| {
+                    tok.strip_prefix("-v")
+                        .filter(|rest| !rest.is_empty() && !tok.starts_with("--"))
+                })
             {
-                self.check_volume_mount(spec)?;
+                let expanded = Self::expand_exact_pwd_subst_for_volume(spec, base, allow_pwd_subst);
+                Self::reject_shell_container_interpolated_operand(
+                    &expanded,
+                    "container compose -v/--volume",
+                )?;
+                self.check_volume_spec(&expanded)?;
+            } else if tok == "--mount" || tok.starts_with("--mount=") {
+                let mount_str = if tok == "--mount" {
+                    i += 1;
+                    args.get(i).map(String::as_str).unwrap_or("")
+                } else {
+                    tok.strip_prefix("--mount=").unwrap_or("")
+                };
+                let mut saw_src = false;
+                for field in mount_str.split(',') {
+                    if let Some(src) = field
+                        .strip_prefix("source=")
+                        .or_else(|| field.strip_prefix("src="))
+                    {
+                        saw_src = true;
+                        let expanded =
+                            Self::expand_exact_pwd_subst_for_volume(src, base, allow_pwd_subst);
+                        Self::reject_shell_container_interpolated_operand(
+                            &expanded,
+                            "container compose --mount",
+                        )?;
+                        self.check_volume_mount(&expanded)?;
+                    } else {
+                        Self::reject_shell_container_interpolated_operand(
+                            field,
+                            "container compose --mount",
+                        )?;
+                    }
+                }
+                if !saw_src {
+                    Self::reject_shell_container_interpolated_operand(
+                        mount_str,
+                        "container compose --mount",
+                    )?;
+                }
+            } else if tok == "--env-file" {
+                if let Some(val) = args.get(i + 1) {
+                    Self::reject_shell_container_interpolated_operand(
+                        val,
+                        "container compose --env-file",
+                    )?;
+                    Self::reject_tainted_cwd_relative_container_path(
+                        val,
+                        allow_pwd_subst,
+                        "container compose --env-file",
+                    )?;
+                    self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
+                    i += 2;
+                    continue;
+                }
+            } else if let Some(val) = tok.strip_prefix("--env-file=") {
+                Self::reject_shell_container_interpolated_operand(
+                    val,
+                    "container compose --env-file",
+                )?;
+                Self::reject_tainted_cwd_relative_container_path(
+                    val,
+                    allow_pwd_subst,
+                    "container compose --env-file",
+                )?;
+                self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
+            } else if tok == "--label-file" {
+                if let Some(val) = args.get(i + 1) {
+                    Self::reject_shell_container_interpolated_operand(
+                        val,
+                        "container compose --label-file",
+                    )?;
+                    Self::reject_tainted_cwd_relative_container_path(
+                        val,
+                        allow_pwd_subst,
+                        "container compose --label-file",
+                    )?;
+                    self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
+                    i += 2;
+                    continue;
+                }
+            } else if let Some(val) = tok.strip_prefix("--label-file=") {
+                Self::reject_shell_container_interpolated_operand(
+                    val,
+                    "container compose --label-file",
+                )?;
+                Self::reject_tainted_cwd_relative_container_path(
+                    val,
+                    allow_pwd_subst,
+                    "container compose --label-file",
+                )?;
+                self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
+            } else if !matches!(compose_subcmd.as_deref(), Some("run" | "exec"))
+                && !is_shell_metachar_token(tok)
+                && !tok.starts_with('>')
+                && !tok.starts_with('<')
+                && !tok.starts_with("1>")
+                && !tok.starts_with("2>")
+                && !tok.starts_with("&>")
+            {
+                Self::reject_shell_container_interpolated_operand(
+                    tok,
+                    "container compose operand",
+                )?;
             }
             i += 1;
         }
 
-        if matches!(
+        let is_known_safe_readonly = matches!(
             compose_subcmd.as_deref(),
-            Some("up" | "run" | "create" | "start")
-        ) {
+            Some(
+                "ps" | "ls"
+                    | "logs"
+                    | "top"
+                    | "images"
+                    | "port"
+                    | "events"
+                    | "version"
+                    | "help"
+                    | "config"
+                    | "convert"
+            )
+        );
+        let is_teardown_only = matches!(
+            compose_subcmd.as_deref(),
+            Some("down" | "stop" | "kill" | "rm" | "pause")
+        );
+        let should_validate_compose_project = (!explicit_files.is_empty()
+            && !is_known_safe_readonly)
+            || (compose_subcmd.is_some() && !is_known_safe_readonly && !is_teardown_only);
+
+        if should_validate_compose_project {
+            if !allow_pwd_subst
+                && explicit_proj_dir
+                    .as_deref()
+                    .is_none_or(|pd| !std::path::Path::new(pd).is_absolute())
+                && explicit_files
+                    .first()
+                    .is_none_or(|f| !std::path::Path::new(f).is_absolute())
+            {
+                return Err(SelfwareError::Safety(
+                    SafetyError::DangerousCommandPattern {
+                        description: "container compose up after dynamic working-directory change"
+                            .to_string(),
+                    },
+                ));
+            }
             let proj_dir = match explicit_proj_dir.as_deref() {
-                Some(pd) if !pd.contains('$') => {
+                Some(pd) => {
                     let p = std::path::Path::new(pd);
                     if p.is_absolute() {
                         p.to_path_buf()
@@ -3391,46 +4284,51 @@ impl SafetyChecker {
                         base.join(p)
                     }
                 }
-                _ => base.to_path_buf(),
+                None => base.to_path_buf(),
             };
 
             if !explicit_files.is_empty() {
+                let mut resolved_files = Vec::with_capacity(explicit_files.len());
                 for f in &explicit_files {
-                    if f.contains('$') {
-                        return Err(SelfwareError::Safety(
-                            SafetyError::DangerousCommandPattern {
-                                description: format!(
-                                    "compose up with variable-interpolated compose file '{f}'"
-                                ),
-                            },
-                        ));
-                    }
+                    Self::reject_shell_container_interpolated_operand(
+                        f,
+                        "container compose -f/--file",
+                    )?;
                     let file_path = if std::path::Path::new(f).is_absolute() {
                         std::path::PathBuf::from(f)
                     } else {
                         base.join(f)
                     };
-                    let effective_proj_dir = if explicit_proj_dir.is_some() {
-                        proj_dir.clone()
-                    } else {
-                        file_path
-                            .parent()
-                            .filter(|p| !p.as_os_str().is_empty())
-                            .map(std::path::Path::to_path_buf)
-                            .unwrap_or_else(|| proj_dir.clone())
-                    };
-                    let file_arg = file_path.to_string_lossy();
-                    crate::tools::container::validation::validate_compose_project(
-                        &effective_proj_dir,
-                        Some(&file_arg),
-                        &self.working_dir,
-                    )
-                    .map_err(|e| {
-                        SelfwareError::Safety(SafetyError::DangerousCommandPattern {
-                            description: format!("unsafe compose configuration: {e}"),
-                        })
-                    })?;
+                    resolved_files.push(file_path);
                 }
+                // Match Docker Compose (`compose-go`): relative host paths in EVERY
+                // merged `-f` file resolve against a single project directory —
+                // explicit `--project-directory` if given, otherwise the parent
+                // directory of the FIRST `-f` file.
+                let effective_proj_dir = if explicit_proj_dir.is_some() {
+                    proj_dir
+                } else {
+                    resolved_files[0]
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(std::path::Path::to_path_buf)
+                        .unwrap_or(proj_dir)
+                };
+                let file_strings: Vec<String> = resolved_files
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                let file_refs: Vec<&str> = file_strings.iter().map(String::as_str).collect();
+                crate::tools::container::validation::validate_compose_project_files(
+                    &effective_proj_dir,
+                    &file_refs,
+                    &self.working_dir,
+                )
+                .map_err(|e| {
+                    SelfwareError::Safety(SafetyError::DangerousCommandPattern {
+                        description: format!("unsafe compose configuration: {e}"),
+                    })
+                })?;
             } else if crate::tools::container::validation::has_default_compose_file(&proj_dir) {
                 crate::tools::container::validation::validate_compose_project(
                     &proj_dir,
@@ -3944,9 +4842,22 @@ impl SafetyChecker {
                     ShellPathMode::Write => {
                         write_target_matches_denied(form, base, &self.config.denied_paths)
                     }
-                    ShellPathMode::Read | ShellPathMode::DirCreate => {
-                        redirect_target_matches_denied(form, base, &self.config.denied_paths)
-                    }
+                    ShellPathMode::Read => redirect_target_matches_denied_with_carveouts(
+                        form,
+                        base,
+                        &self.config.denied_paths,
+                        true,
+                        false,
+                        false,
+                    ),
+                    ShellPathMode::DirCreate => redirect_target_matches_denied_with_carveouts(
+                        form,
+                        base,
+                        &self.config.denied_paths,
+                        false,
+                        true,
+                        false,
+                    ),
                 };
                 if let Some(pattern) = matched {
                     return Err(SelfwareError::Safety(SafetyError::PathDeniedPattern {
@@ -5071,10 +5982,27 @@ impl SafetyChecker {
         Ok(())
     }
 
-    /// Check a container volume mount
+    /// Check a `-v` / `volumes: [spec]` string specification, distinguishing a
+    /// `host:container[:opts]` bind mount from a colon-less container-internal
+    /// anonymous volume (e.g. `-v /app/.env` masking `/app/.env` inside the container).
+    fn check_volume_spec(&self, spec: &str) -> Result<()> {
+        let (host_or_target, is_host_bind) = split_volume_spec_host(spec);
+        self.check_volume_mount_inner(spec, host_or_target, is_host_bind)
+    }
+
+    /// Check an explicit host volume mount source (`--mount source=...` or object `source`/`host`).
     fn check_volume_mount(&self, mount: &str) -> Result<()> {
-        let host_path = mount.split(':').next().unwrap_or("");
-        self.check_volume_host_path(mount, host_path, false)?;
+        let (host_path, _) = split_volume_spec_host(mount);
+        self.check_volume_mount_inner(mount, host_path, true)
+    }
+
+    fn check_volume_mount_inner(
+        &self,
+        mount: &str,
+        host_path: &str,
+        is_host_bind: bool,
+    ) -> Result<()> {
+        self.check_volume_host_path(mount, host_path, false, is_host_bind)?;
         // Always judge the resolved path as well, even when canonicalization
         // keeps the caller's spelling on case-preserving APFS/NTFS volumes or
         // resolves to a symlinked credential directory inside the workspace.
@@ -5084,7 +6012,7 @@ impl SafetyChecker {
         }
         let spelled_is_tmp = spelled.trim_end_matches('/') == "/tmp";
         let resolved = resolve_volume_host_path(host_path, &self.working_dir);
-        self.check_volume_host_path(mount, &resolved, spelled_is_tmp)?;
+        self.check_volume_host_path(mount, &resolved, spelled_is_tmp, is_host_bind)?;
         Ok(())
     }
 
@@ -5093,6 +6021,7 @@ impl SafetyChecker {
         mount: &str,
         host_path: &str,
         allow_canonical_private_tmp_root: bool,
+        is_host_bind: bool,
     ) -> Result<()> {
         let norm = host_path.replace('\\', "/");
         let lower = norm.to_ascii_lowercase();
@@ -5104,33 +6033,29 @@ impl SafetyChecker {
             }));
         }
 
-        const CREDENTIAL_SEGS: &[&str] = &[
-            ".aws",
-            ".gnupg",
-            ".azure",
-            ".kube",
-            ".docker",
-            ".git",
-            ".selfware",
-            ".claude",
-            ".codex",
-            ".agents",
-            ".qwen",
-            ".superpowers",
-        ];
         let trimmed = lower.trim_end_matches('/');
-        let matches_multi = [".config/gcloud", "library/keychains"].iter().any(|m| {
-            trimmed == *m
-                || trimmed == format!("~/{m}")
-                || trimmed.starts_with(&format!("{m}/"))
-                || trimmed.starts_with(&format!("~/{m}/"))
-                || trimmed.ends_with(&format!("/{m}"))
-                || lower.contains(&format!("/{m}/"))
+        let matches_multi =
+            crate::tools::container::validation::has_multi_segment_credential_path(&segs);
+        let matches_cred_seg = segs.iter().any(|s| {
+            crate::tools::container::validation::is_base_volume_credential_segment(s)
+                || (is_host_bind
+                    && crate::tools::container::validation::is_host_bind_env_or_secrets_segment(s))
         });
-        let matches_tilde_cred = CREDENTIAL_SEGS
-            .iter()
-            .any(|c| trimmed == format!("~/{c}") || trimmed.starts_with(&format!("~/{c}/")));
-        if segs.iter().any(|s| CREDENTIAL_SEGS.contains(s)) || matches_multi || matches_tilde_cred {
+        let matches_denied_glob = if is_host_bind {
+            let ws_canon = self
+                .working_dir
+                .canonicalize()
+                .unwrap_or_else(|_| self.working_dir.clone());
+            crate::tools::container::validation::path_matches_denied_patterns(
+                host_path,
+                &self.working_dir,
+                &ws_canon,
+                &self.config.denied_paths,
+            )
+        } else {
+            false
+        };
+        if matches_cred_seg || matches_multi || matches_denied_glob {
             return Err(SelfwareError::Safety(
                 SafetyError::ContainerCredentialMount {
                     mount: mount.to_string(),
@@ -5489,16 +6414,24 @@ impl SafetyChecker {
 
         // 1. IPv6 literals (with or without `[...]`, including `%` / `%25` zone IDs and
         //    IPv4-mapped / NAT64 / 6to4 / SIIT / IPv4-compatible addresses).
-        if let Some((v6, has_zone)) = parse_ipv6_any_encoding(host_trimmed) {
+        if let Some((v6, has_zone, has_noncanonical_embedded_v4)) =
+            parse_ipv6_any_encoding_ext(host_trimmed)
+        {
             // AWS IPv6 IMDS (`fd00:ec2::254`) is blocked unconditionally, even with allow_private.
             if v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
                 return Err(SelfwareError::Safety(SafetyError::BlockedCloudMetadata {
                     host: "[fd00:ec2::254]".to_string(),
                 }));
             }
-            if let Some(v4) = embedded_ipv4(v6) {
+            let embedded = embedded_ipv4_addrs(v6);
+            let mut saw_embedded = false;
+            for v4 in embedded.into_iter().flatten() {
+                saw_embedded = true;
                 let o = v4.octets();
-                if o == [169, 254, 169, 254] || o == [100, 100, 100, 200] || o == [168, 63, 129, 16]
+                if o == [169, 254, 169, 254]
+                    || o == [169, 254, 170, 2]
+                    || o == [100, 100, 100, 200]
+                    || o == [168, 63, 129, 16]
                 {
                     return Err(SelfwareError::Safety(SafetyError::BlockedCloudMetadata {
                         host: v4.to_string(),
@@ -5507,13 +6440,25 @@ impl SafetyChecker {
                 if o[0] == 169 && o[1] == 254 {
                     return Err(SelfwareError::Safety(SafetyError::BlockedLinkLocal));
                 }
-                // IPv6-mapped loopback/private (`[::ffff:127.0.0.1]`, `[::ffff:10.0.0.1]`) is
-                // non-canonical and NOT exempted by `allow_localhost` or `allow_canonical_lan_ipv4`.
+            }
+            for v4 in embedded.into_iter().flatten() {
+                // IPv6-mapped / embedded loopback/private (`[::ffff:127.0.0.1]`, `[::ffff:10.0.0.1]`,
+                // Teredo with private client or server) is non-canonical and NOT exempted by
+                // `allow_localhost` or `allow_canonical_lan_ipv4`.
                 if (is_private_or_internal_v4(v4) || has_zone) && !allow_private {
                     return Err(SelfwareError::Safety(SafetyError::BlockedPrivateNetwork {
                         ip: v6.to_string(),
                     }));
                 }
+            }
+            let segs = v6.segments();
+            if segs[0] == 0x64 && segs[1] == 0xff9b && segs[2..6] != [0, 0, 0, 0] && !allow_private
+            {
+                return Err(SelfwareError::Safety(SafetyError::BlockedPrivateNetwork {
+                    ip: v6.to_string(),
+                }));
+            }
+            if saw_embedded {
                 return Ok(());
             }
             if has_zone && !allow_private {
@@ -5521,7 +6466,11 @@ impl SafetyChecker {
                     ip: v6.to_string(),
                 }));
             }
-            if options.allow_localhost && !has_zone && (v6.is_loopback() || v6.is_unspecified()) {
+            if options.allow_localhost
+                && !has_zone
+                && !has_noncanonical_embedded_v4
+                && (v6.is_loopback() || v6.is_unspecified())
+            {
                 return Ok(());
             }
             // Block IPv6 link-local (`fe80::/10`) even if `allow_private` is not set;
@@ -5575,9 +6524,9 @@ impl SafetyChecker {
                 && !is_radix_or_dotted
                 && decoded
                     .parse::<u32>()
-                    .is_ok_and(|n| n <= u32::from(u16::MAX))
+                    .is_ok_and(|n| (1..=u32::from(u16::MAX)).contains(&n))
             {
-                // Bare un-dotted integer <= 65535 on a CLI (e.g. `ping -c 4`, `nc host 8080`)
+                // Bare un-dotted integer 1..=65535 on a CLI (e.g. `ping -c 4`, `nc host 8080`)
                 // is a port or numeric flag argument rather than a 32-bit IPv4 integer.
                 return Ok(());
             }
@@ -5659,28 +6608,29 @@ impl SafetyChecker {
             .then(|| expand_all_literal_shell_vars(dollar_decoded))
             .transpose()?;
 
-        let mut forms: Vec<&str> = Vec::with_capacity(6 + expanded_forms.len());
-        forms.push(cmd);
+        let mut forms: Vec<(&str, bool)> = Vec::with_capacity(6 + expanded_forms.len());
+        forms.push((cmd, raw_var_expanded == cmd));
         if dollar_decoded != cmd {
-            forms.push(dollar_decoded);
+            let is_fully_var_expanded = decoded_var_expanded.as_deref() == Some(dollar_decoded);
+            forms.push((dollar_decoded, is_fully_var_expanded));
         }
         if let Some(ref du) = decoded_unquoted {
-            forms.push(du);
+            forms.push((du, false));
         }
         if raw_var_expanded != cmd {
-            forms.push(&raw_var_expanded);
+            forms.push((&raw_var_expanded, true));
         }
         if let Some(ref dve) = decoded_var_expanded {
             if dve != dollar_decoded {
-                forms.push(dve);
+                forms.push((dve, true));
             }
         }
         for ef in expanded_forms {
-            forms.push(ef);
+            forms.push((ef, false));
         }
 
-        for form in forms {
-            self.check_single_shell_form_ssrf(form, shell_opts, allow_private, 0)?;
+        for (form, vars_expanded) in forms {
+            self.check_single_shell_form_ssrf(form, shell_opts, allow_private, vars_expanded, 0)?;
         }
         Ok(())
     }
@@ -5699,6 +6649,19 @@ impl SafetyChecker {
                             .to_string(),
                 }));
             }
+            let normalized_slashes = candidate.trim().replace('\\', "/");
+            if let Some((_, after_scheme)) = normalized_slashes.split_once("://") {
+                let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+                if contains_unreduced_shell_arithmetic(authority)
+                    || authority.contains("$(")
+                    || authority.contains('`')
+                {
+                    return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                        reason: "Blocked unreduced shell arithmetic or command substitution in URL authority during SSRF inspection"
+                            .to_string(),
+                    }));
+                }
+            }
             self.check_url_ssrf_with_options(&candidate, shell_opts, allow_private)?;
         }
         Ok(())
@@ -5706,9 +6669,10 @@ impl SafetyChecker {
 
     fn check_single_shell_form_ssrf(
         &self,
-        form: &str,
+        raw_form: &str,
         shell_opts: UrlSafetyOptions,
         allow_private: bool,
+        vars_expanded: bool,
         depth: usize,
     ) -> Result<()> {
         if depth > 4 {
@@ -5717,6 +6681,9 @@ impl SafetyChecker {
                     .to_string(),
             }));
         }
+
+        let folded_form = fold_constant_shell_arithmetic(raw_form);
+        let form = folded_form.as_str();
 
         // 1. Bash `/dev/tcp/<host>/<port>` and `/dev/udp/<host>/<port>` pseudo-sockets
         for marker in ["/dev/tcp/", "/dev/udp/"] {
@@ -5736,7 +6703,27 @@ impl SafetyChecker {
                                 },
                             ));
                         }
-                        if !host.starts_with('$') {
+                        if contains_unreduced_shell_arithmetic(host)
+                            || host.contains("$(")
+                            || host.contains('`')
+                        {
+                            return Err(SelfwareError::Safety(
+                                SafetyError::NetworkPolicyViolation {
+                                    reason: "Blocked unreduced shell arithmetic or command substitution in /dev/tcp or /dev/udp host during SSRF inspection"
+                                        .to_string(),
+                                },
+                            ));
+                        }
+                        if host.contains('$') {
+                            if vars_expanded {
+                                return Err(SelfwareError::Safety(
+                                    SafetyError::NetworkPolicyViolation {
+                                        reason: "Blocked unresolved shell variable in /dev/tcp or /dev/udp host during SSRF inspection"
+                                            .to_string(),
+                                    },
+                                ));
+                            }
+                        } else {
                             self.check_host_ssrf(host, shell_opts, allow_private, true)?;
                         }
                     }
@@ -5760,7 +6747,7 @@ impl SafetyChecker {
             if seg_trimmed.is_empty() {
                 continue;
             }
-            let tokens = split_shell_tokens_fallback(seg_trimmed);
+            let tokens = split_ssrf_shell_tokens(seg_trimmed);
             if tokens.is_empty() {
                 continue;
             }
@@ -5774,7 +6761,23 @@ impl SafetyChecker {
             // `echo $(curl http://2852039166/)` is inspected as `curl ...`.
             if has_subshell {
                 for sub in extract_command_substitutions(seg_trimmed) {
-                    self.check_single_shell_form_ssrf(&sub, shell_opts, allow_private, depth + 1)?;
+                    let sub_expanded = expand_all_literal_shell_vars(&sub)?;
+                    if sub_expanded != sub {
+                        self.check_single_shell_form_ssrf(
+                            &sub,
+                            shell_opts,
+                            allow_private,
+                            false,
+                            depth + 1,
+                        )?;
+                    }
+                    self.check_single_shell_form_ssrf(
+                        &sub_expanded,
+                        shell_opts,
+                        allow_private,
+                        true,
+                        depth + 1,
+                    )?;
                 }
             }
 
@@ -5818,10 +6821,21 @@ impl SafetyChecker {
                         && idx + 1 < arg_slice.len()
                     {
                         let inner = strip_matching_quotes(&arg_slice[idx + 1]);
+                        let inner_expanded = expand_all_literal_shell_vars(inner)?;
+                        if inner_expanded != inner {
+                            self.check_single_shell_form_ssrf(
+                                inner,
+                                shell_opts,
+                                allow_private,
+                                false,
+                                depth + 1,
+                            )?;
+                        }
                         self.check_single_shell_form_ssrf(
-                            inner,
+                            &inner_expanded,
                             shell_opts,
                             allow_private,
+                            true,
                             depth + 1,
                         )?;
                         break;
@@ -5944,6 +6958,7 @@ impl SafetyChecker {
             // `telnet`, `ssh`, `scp`, `sftp`, `ping`, `ping6`, `dig`, `host`, `nslookup`,
             // `openssl`, `http`, `https`, `xh`, `aria2c`, `axel`, `tftp`, `websocat`, `wscat`, etc.)
             if is_shell_network_utility(&verb) {
+                let strict_host_target = is_strict_host_target_network_utility(&verb);
                 for proto_rel in extract_protocol_relative_urls(seg_trimmed) {
                     self.check_shell_url_ssrf(&proto_rel, shell_opts, allow_private)?;
                 }
@@ -5973,14 +6988,20 @@ impl SafetyChecker {
                                 hdr_name.trim().to_ascii_lowercase().as_str(),
                                 "host" | "x-forwarded-host" | "x-original-host" | "forwarded"
                             ) {
-                                self.check_bare_network_target_ssrf(
+                                self.check_bare_network_target_ssrf_ext(
                                     hdr_val.trim(),
                                     shell_opts,
                                     allow_private,
+                                    true,
                                 )?;
                             }
                         } else {
-                            self.check_bare_network_target_ssrf(arg, shell_opts, allow_private)?;
+                            self.check_bare_network_target_ssrf_ext(
+                                arg,
+                                shell_opts,
+                                allow_private,
+                                strict_host_target,
+                            )?;
                         }
                         continue;
                     }
@@ -6008,6 +7029,7 @@ impl SafetyChecker {
                                 | "--output"
                                 | "-O"
                                 | "--output-document"
+                                | "-t"
                                 | "-T"
                                 | "--upload-file"
                                 | "-X"
@@ -6018,6 +7040,8 @@ impl SafetyChecker {
                                 | "--retry"
                                 | "--retry-delay"
                                 | "--retry-max-time"
+                                | "--max-redirs"
+                                | "--tries"
                         ) {
                             skip_non_target_value = true;
                             continue;
@@ -6058,12 +7082,32 @@ impl SafetyChecker {
                                     hdr_name.trim().to_ascii_lowercase().as_str(),
                                     "host" | "x-forwarded-host" | "x-original-host" | "forwarded"
                                 ) {
-                                    self.check_bare_network_target_ssrf(
+                                    self.check_bare_network_target_ssrf_ext(
                                         hdr_val.trim(),
                                         shell_opts,
                                         allow_private,
+                                        true,
                                     )?;
                                 }
+                            }
+                            continue;
+                        }
+                        if arg.starts_with("--retry=")
+                            || arg.starts_with("--tries=")
+                            || arg.starts_with("--max-time=")
+                            || arg.starts_with("--connect-timeout=")
+                            || arg.starts_with("--retry-delay=")
+                            || arg.starts_with("--retry-max-time=")
+                            || arg.starts_with("--max-redirs=")
+                            || arg
+                                .strip_prefix("-t")
+                                .or_else(|| arg.strip_prefix("-m"))
+                                .is_some_and(|r| {
+                                    !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit())
+                                })
+                        {
+                            for embedded in extract_shell_url_tokens(arg) {
+                                self.check_shell_url_ssrf(&embedded, shell_opts, allow_private)?;
                             }
                             continue;
                         }
@@ -6078,10 +7122,11 @@ impl SafetyChecker {
                                     )?;
                                 }
                             } else {
-                                self.check_bare_network_target_ssrf(
+                                self.check_bare_network_target_ssrf_ext(
                                     &cand,
                                     shell_opts,
                                     allow_private,
+                                    strict_host_target,
                                 )?;
                             }
                         }
@@ -6091,7 +7136,12 @@ impl SafetyChecker {
                         self.check_shell_url_ssrf(arg, shell_opts, allow_private)?;
                         continue;
                     }
-                    self.check_bare_network_target_ssrf(arg, shell_opts, allow_private)?;
+                    self.check_bare_network_target_ssrf_ext(
+                        arg,
+                        shell_opts,
+                        allow_private,
+                        strict_host_target,
+                    )?;
                 }
             }
         }
@@ -6099,26 +7149,31 @@ impl SafetyChecker {
         Ok(())
     }
 
-    fn check_bare_network_target_ssrf(
+    fn check_bare_network_target_ssrf_ext(
         &self,
         raw_target: &str,
         shell_opts: UrlSafetyOptions,
         allow_private: bool,
+        reject_cmd_subst_host: bool,
     ) -> Result<()> {
-        let trimmed = raw_target
-            .trim()
-            .trim_matches(|c| matches!(c, '\'' | '"' | '(' | ')' | ',' | ';'));
+        let folded = fold_constant_shell_arithmetic(raw_target.trim());
+        if contains_unreduced_shell_arithmetic(&folded) {
+            return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                reason: "Blocked unreduced shell arithmetic expansion in network target during SSRF inspection"
+                    .to_string(),
+            }));
+        }
+        let trimmed = trim_outer_network_target_punct(&folded);
         for candidate in expand_shell_network_target_candidates(trimmed)? {
             if candidate.contains("://") {
-                if contains_unreduced_param_expansion_fallback(&candidate) {
-                    return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
-                        reason: "Blocked unreduced shell parameter-expansion fallback during SSRF inspection"
-                            .to_string(),
-                    }));
-                }
-                self.check_url_ssrf_with_options(&candidate, shell_opts, allow_private)?;
+                self.check_shell_url_ssrf(&candidate, shell_opts, allow_private)?;
             } else {
-                self.check_single_bare_network_target_ssrf(&candidate, shell_opts, allow_private)?;
+                self.check_single_bare_network_target_ssrf_ext(
+                    &candidate,
+                    shell_opts,
+                    allow_private,
+                    reject_cmd_subst_host,
+                )?;
             }
         }
         Ok(())
@@ -6130,9 +7185,24 @@ impl SafetyChecker {
         shell_opts: UrlSafetyOptions,
         allow_private: bool,
     ) -> Result<()> {
-        let mut t = raw_target
-            .trim()
-            .trim_matches(|c| matches!(c, '\'' | '"' | '(' | ')' | ',' | ';'));
+        self.check_single_bare_network_target_ssrf_ext(raw_target, shell_opts, allow_private, false)
+    }
+
+    fn check_single_bare_network_target_ssrf_ext(
+        &self,
+        raw_target: &str,
+        shell_opts: UrlSafetyOptions,
+        allow_private: bool,
+        reject_cmd_subst_host: bool,
+    ) -> Result<()> {
+        let folded = fold_constant_shell_arithmetic(raw_target.trim());
+        if contains_unreduced_shell_arithmetic(&folded) {
+            return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                reason: "Blocked unreduced shell arithmetic expansion in network target during SSRF inspection"
+                    .to_string(),
+            }));
+        }
+        let mut t = trim_outer_network_target_punct(&folded);
         if t.is_empty() {
             return Ok(());
         }
@@ -6142,9 +7212,6 @@ impl SafetyChecker {
                     "Blocked unreduced shell parameter-expansion fallback during SSRF inspection"
                         .to_string(),
             }));
-        }
-        if t.starts_with('$') {
-            return Ok(());
         }
         // Strip `dig @server` leading `@`
         if let Some(after_at) = t.strip_prefix('@') {
@@ -6176,7 +7243,7 @@ impl SafetyChecker {
                 break;
             }
         }
-        // Strip `user@host` (`ssh root@2852039166`, `scp file user@[fe80::1]:/tmp`)
+        // Strip `user@host` (`ssh root@2852039166`, `ssh $USER@2852039166`, `scp file user@[fe80::1]:/tmp`)
         if let Some((_, rhs)) = t.rsplit_once('@') {
             if !rhs.is_empty() {
                 t = rhs;
@@ -6186,6 +7253,19 @@ impl SafetyChecker {
         let before_slash = t.split(['/', '?', '#']).next().unwrap_or(t);
         if before_slash.is_empty() {
             return Ok(());
+        }
+        if contains_unreduced_shell_arithmetic(before_slash) {
+            return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                reason: "Blocked unreduced shell arithmetic expansion in network host during SSRF inspection"
+                    .to_string(),
+            }));
+        }
+        if reject_cmd_subst_host && (before_slash.contains("$(") || before_slash.contains('`')) {
+            return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+                reason:
+                    "Blocked command substitution in network host target during SSRF inspection"
+                        .to_string(),
+            }));
         }
         let lower_t = t.to_ascii_lowercase();
         if lower_t.contains("computemetadata/v1")
@@ -8014,6 +9094,15 @@ pub fn shell_tee_write_targets(cmd: &str) -> Vec<String> {
 /// and the expanded form — expansion is additive and can never turn a
 /// refusal into an allow.
 fn expand_command_word_vars(cmd: &str) -> String {
+    expand_command_word_vars_with_list(cmd, DANGEROUS_COMMAND_WORD_VALUES)
+}
+
+fn expand_container_command_vars(cmd: &str) -> String {
+    let base = expand_command_word_vars(cmd);
+    expand_command_word_vars_with_list(&base, CONTAINER_SUBCOMMAND_WORD_VALUES)
+}
+
+fn expand_command_word_vars_with_list(cmd: &str, allowed_values: &[&str]) -> String {
     static LITERAL_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
         // No backreferences in rust-regex — the value alternation spells
         // single-quoted, double-quoted, and bare words out (groups 2/3/4).
@@ -8034,7 +9123,7 @@ fn expand_command_word_vars(cmd: &str) -> String {
         // Case-folded and extension-stripped like every other command-word
         // check in the checker.
         let norm_val = normalized_command_basename(value);
-        if !DANGEROUS_COMMAND_WORD_VALUES.contains(&norm_val.as_str()) {
+        if !allowed_values.contains(&norm_val.as_str()) {
             continue;
         }
         // Substitute the reference after any token boundary (start,
@@ -8066,17 +9155,63 @@ fn expand_command_word_vars(cmd: &str) -> String {
 }
 
 /// Variable VALUES that make a `$VAR` command word worth expanding (see
-/// [`expand_command_word_vars`]): shells, interpreters, and the
-/// destructive/exfil verbs from the red-team hole class (`nc`, `dd`, …).
+/// [`expand_command_word_vars`]): shells, interpreters, container runtimes,
+/// and the destructive/exfil verbs from the red-team hole class (`nc`, `dd`, …).
 /// Compared against the value's basename so `/bin/sh` resolves too.
 const DANGEROUS_COMMAND_WORD_VALUES: &[&str] = &[
     // Shells — the confirmed hole class (`$cmd -c '<payload>'`).
-    "sh", "bash", "zsh", "dash", "ksh", "ash", "csh", "tcsh", "fish",
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "ash",
+    "csh",
+    "tcsh",
+    "fish",
     // Interpreters (payload via `-c`/`-e`/`-r`).
-    "python", "python2", "python3", "perl", "ruby", "php", "node", "deno", "bun",
+    "python",
+    "python2",
+    "python3",
+    "perl",
+    "ruby",
+    "php",
+    "node",
+    "deno",
+    "bun",
     // Destructive / exfil verbs (sweep: the same indirection against the
     // destructive-command and exfil rules).
-    "nc", "ncat", "netcat", "dd", "mkfs", "shred", "rm", "curl", "wget", "base64",
+    "nc",
+    "ncat",
+    "netcat",
+    "dd",
+    "mkfs",
+    "shred",
+    "rm",
+    "curl",
+    "wget",
+    "base64",
+    // Container runtimes (`c=docker; $c run ...` / `$c compose ...`).
+    "docker",
+    "podman",
+    "nerdctl",
+    "docker-compose",
+    "podman-compose",
+];
+
+const CONTAINER_SUBCOMMAND_WORD_VALUES: &[&str] = &[
+    "compose",
+    "build",
+    "buildx",
+    "image",
+    "container",
+    "run",
+    "create",
+    "exec",
+    "up",
+    "start",
+    "restart",
+    "watch",
 ];
 
 /// Whether a hostname token names loopback (`localhost`, `127.x`, `::1`) —
@@ -9427,6 +10562,120 @@ fn resolve_redirect_target_on_disk(target: &str, working_dir: &std::path::Path) 
     out
 }
 
+fn decode_redirect_percent_once(input: &str) -> std::result::Result<String, ()> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut changed = false;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                hex_digit_val(bytes[i + 1] as char),
+                hex_digit_val(bytes[i + 2] as char),
+            ) {
+                let byte = ((h * 16 + l) & 0xff) as u8;
+                if byte == 0 {
+                    return Err(());
+                }
+                out.push(byte);
+                i += 3;
+                changed = true;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    if !changed {
+        return Ok(input.to_string());
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn decode_redirect_path_escapes(path: &str) -> std::result::Result<String, ()> {
+    let mut current = path.to_string();
+    for _ in 0..4 {
+        let next = decode_redirect_percent_once(&current)?;
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    let normalized = current.replace('\\', "/");
+    for component in normalized.split('/') {
+        if component.len() > 2 && component.bytes().all(|b| b == b'.') {
+            return Err(());
+        }
+    }
+    Ok(normalized)
+}
+
+fn strip_working_dir_prefix_if_inside<'a>(
+    cand_fwd: &'a str,
+    wd_fwd: &str,
+    wd_canon_fwd: Option<&str>,
+) -> &'a str {
+    for base in std::iter::once(wd_fwd).chain(wd_canon_fwd) {
+        let b = base.trim_end_matches('/');
+        if b.is_empty() {
+            continue;
+        }
+        if let Some(rest) = cand_fwd.strip_prefix(b) {
+            if rest.is_empty() {
+                return ".";
+            }
+            if let Some(stripped) = rest.strip_prefix('/') {
+                return stripped;
+            }
+        }
+    }
+    cand_fwd
+}
+
+fn forbidden_component_pattern_for_probe(
+    probe_fwd: &str,
+    allow_tool_results_read: bool,
+    allow_new_git_dir: bool,
+) -> Option<String> {
+    let p = std::path::Path::new(probe_fwd);
+    if !crate::safety::path_validator::path_has_forbidden_private_discovery_component(
+        p,
+        allow_tool_results_read,
+        allow_new_git_dir,
+    ) {
+        return None;
+    }
+    let normals: Vec<&str> = probe_fwd
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .collect();
+    for w in normals.windows(2) {
+        if w[0].eq_ignore_ascii_case(".config") && w[1].eq_ignore_ascii_case("gcloud") {
+            return Some("**/.config/gcloud/**".to_string());
+        }
+        if w[0].eq_ignore_ascii_case("library") && w[1].eq_ignore_ascii_case("keychains") {
+            return Some("**/Library/Keychains/**".to_string());
+        }
+    }
+    for (idx, &seg) in normals.iter().enumerate() {
+        let single_path = std::path::Path::new(seg);
+        let seg_allow_git = allow_new_git_dir && idx + 1 == normals.len();
+        let seg_allow_tr = allow_tool_results_read
+            && seg == ".selfware"
+            && normals.get(idx + 1) == Some(&"tool_results");
+        if !seg_allow_tr
+            && crate::safety::path_validator::path_has_forbidden_private_discovery_component(
+                single_path,
+                false,
+                seg_allow_git,
+            )
+        {
+            return Some(format!("**/{}", seg.to_ascii_lowercase()));
+        }
+    }
+    Some("<forbidden-credential-or-private-component>".to_string())
+}
+
 /// Like [`redirect_target_matches_denied`], plus write-only refusal of any
 /// target whose final component folds to `.git` (preventing `echo "gitdir: ..." > .git`
 /// or `> .GIT` or `tee .GIT` from planting a gitdir pointer file).
@@ -9455,45 +10704,105 @@ pub(super) fn write_target_matches_denied(
 }
 
 /// Match a shell output-redirect or path target case-insensitively against
-/// `denied_paths`, checking lexical forms as well as no-follow descriptor and
-/// symlink-resolved paths when targets or ancestors exist on disk.
+/// `denied_paths` AND hard-denied private-discovery / credential path components
+/// (even when `denied_paths` is empty), checking lexical forms, decoded path
+/// escapes, and no-follow descriptor / symlink-resolved paths on disk.
 pub(super) fn redirect_target_matches_denied(
     target: &str,
     working_dir: &std::path::Path,
     denied_paths: &[String],
 ) -> Option<String> {
-    if denied_paths.is_empty() {
-        return None;
-    }
-    let resolved = resolve_redirect_target_lexical(target, working_dir);
-    let raw_glob = target.trim_start_matches("./").replace('\\', "/");
-    let mut candidates = vec![resolved, raw_glob];
+    redirect_target_matches_denied_with_carveouts(
+        target,
+        working_dir,
+        denied_paths,
+        false,
+        false,
+        true,
+    )
+}
+
+fn redirect_target_matches_denied_with_carveouts(
+    target: &str,
+    working_dir: &std::path::Path,
+    denied_paths: &[String],
+    allow_tool_results_read: bool,
+    allow_new_git_dir: bool,
+    fail_closed_on_invalid_encoding: bool,
+) -> Option<String> {
+    let decoded = match decode_redirect_path_escapes(target) {
+        Ok(d) => Some(d),
+        Err(()) => {
+            if fail_closed_on_invalid_encoding {
+                return Some("<invalid-path-encoding>".to_string());
+            }
+            None
+        }
+    };
+
+    let mut candidates = Vec::new();
+    let mut push_cand = |c: String| {
+        if !c.is_empty() && !candidates.contains(&c) {
+            candidates.push(c);
+        }
+    };
+    push_cand(resolve_redirect_target_lexical(target, working_dir));
+    push_cand(target.trim_start_matches("./").replace('\\', "/"));
     for disk_cand in resolve_redirect_target_on_disk(target, working_dir) {
-        if !candidates.contains(&disk_cand) {
-            candidates.push(disk_cand);
+        push_cand(disk_cand);
+    }
+    if let Some(ref dec) = decoded {
+        if dec != target {
+            push_cand(resolve_redirect_target_lexical(dec, working_dir));
+            push_cand(dec.trim_start_matches("./").to_string());
+            for disk_cand in resolve_redirect_target_on_disk(dec, working_dir) {
+                push_cand(disk_cand);
+            }
         }
     }
-    let deny_opts = super::DENIED_GLOB_MATCH_OPTIONS;
 
-    for pattern in denied_paths {
-        let compiled = match glob::Pattern::new(&super::to_glob_form(pattern)) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        for cand in &candidates {
-            if compiled.matches_with(cand, deny_opts) {
-                return Some(pattern.clone());
-            }
-            // Filename-only patterns (no separator, e.g. ".env") also match by
-            // basename; the basename is taken across both separator kinds.
-            if !pattern.contains('/') && !pattern.contains('\\') {
-                let base = cand.rsplit('/').next().unwrap_or(cand.as_str());
-                if !base.is_empty() && compiled.matches_with(base, deny_opts) {
+    if !denied_paths.is_empty() {
+        let deny_opts = super::DENIED_GLOB_MATCH_OPTIONS;
+        for pattern in denied_paths {
+            let compiled = match glob::Pattern::new(&super::to_glob_form(pattern)) {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            for cand in &candidates {
+                if compiled.matches_with(cand, deny_opts) {
                     return Some(pattern.clone());
+                }
+                // Filename-only patterns (no separator, e.g. ".env") also match by
+                // basename; the basename is taken across both separator kinds.
+                if !pattern.contains('/') && !pattern.contains('\\') {
+                    let base = cand.rsplit('/').next().unwrap_or(cand.as_str());
+                    if !base.is_empty() && compiled.matches_with(base, deny_opts) {
+                        return Some(pattern.clone());
+                    }
                 }
             }
         }
     }
+
+    let raw_for_traversal = decoded.as_deref().unwrap_or(target).replace('\\', "/");
+    let has_parent_traversal = raw_for_traversal.split('/').any(|seg| seg == "..");
+    let wd_fwd = working_dir.to_string_lossy().replace('\\', "/");
+    let wd_canon_fwd = working_dir
+        .canonicalize()
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"));
+
+    for cand in &candidates {
+        let probe = strip_working_dir_prefix_if_inside(cand, &wd_fwd, wd_canon_fwd.as_deref());
+        let is_inside_wd = probe.len() < cand.len() || !redirect_target_is_absolute(cand);
+        let tr_carveout = allow_tool_results_read && !has_parent_traversal && is_inside_wd;
+        if let Some(pat) =
+            forbidden_component_pattern_for_probe(probe, tr_carveout, allow_new_git_dir)
+        {
+            return Some(pat);
+        }
+    }
+
     None
 }
 
@@ -9742,6 +11051,10 @@ pub(crate) fn parse_ipv4_any_encoding(host: &str) -> Option<(std::net::Ipv4Addr,
 /// Parse an IPv6 literal (with or without `[...]` brackets, `%` / `%25` zone IDs,
 /// and canonical or non-canonical embedded IPv4 suffixes). Returns `(addr, has_zone_id)`.
 pub(crate) fn parse_ipv6_any_encoding(host: &str) -> Option<(std::net::Ipv6Addr, bool)> {
+    parse_ipv6_any_encoding_ext(host).map(|(v6, has_zone, _)| (v6, has_zone))
+}
+
+fn parse_ipv6_any_encoding_ext(host: &str) -> Option<(std::net::Ipv6Addr, bool, bool)> {
     let trimmed = host.trim();
     let unbracketed = trimmed
         .strip_prefix('[')
@@ -9759,7 +11072,7 @@ pub(crate) fn parse_ipv6_any_encoding(host: &str) -> Option<(std::net::Ipv6Addr,
         (unbracketed, false)
     };
     if let Ok(v6) = addr_part.parse::<std::net::Ipv6Addr>() {
-        return Some((v6, has_zone));
+        return Some((v6, has_zone, false));
     }
     if let Some((prefix, tail)) = addr_part.rsplit_once(':') {
         if !prefix.is_empty()
@@ -9769,22 +11082,66 @@ pub(crate) fn parse_ipv6_any_encoding(host: &str) -> Option<(std::net::Ipv6Addr,
                 || tail.starts_with("0X")
                 || tail.len() >= 8)
         {
-            if let Some((v4, _)) = parse_ipv4_any_encoding(tail) {
+            if let Some((v4, is_noncanonical_v4)) = parse_ipv4_any_encoding(tail) {
                 let o = v4.octets();
                 let hi = u16::from_be_bytes([o[0], o[1]]);
                 let lo = u16::from_be_bytes([o[2], o[3]]);
-                let rewritten = if prefix.ends_with(':') {
+                let rewritten = if prefix == ":" {
+                    format!("::{hi:x}:{lo:x}")
+                } else if prefix.ends_with(':') {
                     format!("{prefix}{hi:x}:{lo:x}")
                 } else {
                     format!("{prefix}:{hi:x}:{lo:x}")
                 };
                 if let Ok(v6) = rewritten.parse::<std::net::Ipv6Addr>() {
-                    return Some((v6, has_zone));
+                    return Some((v6, has_zone, is_noncanonical_v4));
                 }
             }
         }
     }
     None
+}
+
+fn endpoint_url_targets_unspecified_ip(raw_url: &str) -> bool {
+    let host_is_unspec = |host: &str| -> bool {
+        let h = host.trim();
+        if h.is_empty() {
+            return false;
+        }
+        if let Some((v6, _, _)) = parse_ipv6_any_encoding_ext(h) {
+            if v6.is_unspecified()
+                || embedded_ipv4_addrs(v6)
+                    .into_iter()
+                    .flatten()
+                    .any(|v4| v4.is_unspecified())
+            {
+                return true;
+            }
+        }
+        let unbracketed = h
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(h);
+        let decoded = percent_decode_ascii_lossy(unbracketed);
+        parse_ipv4_any_encoding(decoded.trim()).is_some_and(|(v4, _)| v4.is_unspecified())
+    };
+
+    let normalized = raw_url.trim().replace('\\', "/");
+    if let Some((_, after_scheme)) = normalized.split_once("://") {
+        if let Some(raw_host) = extract_authority_host(after_scheme) {
+            if host_is_unspec(raw_host) {
+                return true;
+            }
+        }
+    }
+    if let Ok(parsed) = url::Url::parse(raw_url.trim()) {
+        if let Some(host) = parsed.host_str() {
+            if host_is_unspec(host) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_valid_shell_var_name(name: &str) -> bool {
@@ -9797,18 +11154,50 @@ fn find_dev_socket_host_end(after: &str) -> usize {
     let bytes = after.as_bytes();
     let mut i = 0usize;
     let mut param_brace_depth = 0usize;
+    let mut subst_paren_depth = 0usize;
+    let mut arith_bracket_depth = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            param_brace_depth += 1;
-            i += 2;
-            continue;
+        if b == b'$' && i + 1 < bytes.len() && (i == 0 || bytes[i - 1] != b'\\') {
+            if bytes[i + 1] == b'{' {
+                param_brace_depth += 1;
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1] == b'(' {
+                subst_paren_depth += 1;
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1] == b'[' {
+                arith_bracket_depth += 1;
+                i += 2;
+                continue;
+            }
         }
         if param_brace_depth > 0 {
-            if b == b'{' {
+            if b == b'{' && bytes[i - 1] != b'\\' {
                 param_brace_depth += 1;
-            } else if b == b'}' {
+            } else if b == b'}' && bytes[i - 1] != b'\\' {
                 param_brace_depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if subst_paren_depth > 0 {
+            if b == b'(' && bytes[i - 1] != b'\\' {
+                subst_paren_depth += 1;
+            } else if b == b')' && bytes[i - 1] != b'\\' {
+                subst_paren_depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if arith_bracket_depth > 0 {
+            if b == b'[' && bytes[i - 1] != b'\\' {
+                arith_bracket_depth += 1;
+            } else if b == b']' && bytes[i - 1] != b'\\' {
+                arith_bracket_depth -= 1;
             }
             i += 1;
             continue;
@@ -9822,6 +11211,608 @@ fn find_dev_socket_host_end(after: &str) -> usize {
         i += 1;
     }
     after.len()
+}
+
+fn trim_outer_network_target_punct(s: &str) -> &str {
+    let mut t = s
+        .trim()
+        .trim_matches(|c| matches!(c, '\'' | '"' | ',' | ';'));
+    while let Some(rest) = t.strip_prefix('(') {
+        t = rest;
+    }
+    while t.ends_with(')') && t.matches(')').count() > t.matches('(').count() {
+        t = &t[..t.len() - 1];
+    }
+    t.trim_matches(|c| matches!(c, '\'' | '"' | ',' | ';'))
+}
+
+fn contains_unreduced_shell_arithmetic(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'$' && (i == 0 || bytes[i - 1] != b'\\') {
+            if bytes[i + 1] == b'[' {
+                return true;
+            }
+            if i + 2 < bytes.len() && bytes[i + 1] == b'(' && bytes[i + 2] == b'(' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn find_shell_double_paren_end(input: &str, start_after_open: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut inner_depth = 0usize;
+    let mut j = start_after_open;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b == b'\\' && j + 1 < bytes.len() {
+            j += 2;
+            continue;
+        }
+        if b == b'(' {
+            inner_depth += 1;
+        } else if b == b')' {
+            if inner_depth > 0 {
+                inner_depth -= 1;
+            } else {
+                return (bytes.get(j + 1) == Some(&b')')).then_some(j);
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn find_shell_arith_bracket_end(input: &str, start_after_open: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut depth = 0usize;
+    let mut j = start_after_open;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b == b'\\' && j + 1 < bytes.len() {
+            j += 2;
+            continue;
+        }
+        if b == b'[' {
+            depth += 1;
+        } else if b == b']' {
+            if depth > 0 {
+                depth -= 1;
+            } else {
+                return Some(j);
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Evaluate pure constant integer shell arithmetic (`$((...))` and `$[...]`) outside
+/// single quotes, leaving non-constant or malformed expressions untouched for downstream
+/// network-target fail-closed checks.
+fn fold_constant_shell_arithmetic(input: &str) -> String {
+    fold_constant_shell_arithmetic_inner(input, 0)
+}
+
+fn fold_constant_shell_arithmetic_inner(input: &str, depth: usize) -> String {
+    if depth > 16 || (!input.contains("$((") && !input.contains("$[")) {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && !in_single && i + 1 < bytes.len() {
+            out.push('\\');
+            let ch = input[i + 1..].chars().next().unwrap();
+            out.push(ch);
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'$' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b'(' && bytes[i + 2] == b'(' {
+                if let Some(close_idx) = find_shell_double_paren_end(input, i + 3) {
+                    let body = &input[i + 3..close_idx];
+                    let folded_body = fold_constant_shell_arithmetic_inner(body, depth + 1);
+                    if let Some(val) = eval_shell_int_arith(&folded_body) {
+                        out.push_str(&val.to_string());
+                        i = close_idx + 2;
+                        continue;
+                    }
+                }
+            } else if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                if let Some(close_idx) = find_shell_arith_bracket_end(input, i + 2) {
+                    let body = &input[i + 2..close_idx];
+                    let folded_body = fold_constant_shell_arithmetic_inner(body, depth + 1);
+                    if let Some(val) = eval_shell_int_arith(&folded_body) {
+                        out.push_str(&val.to_string());
+                        i = close_idx + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn split_ssrf_shell_tokens(segment: &str) -> Vec<String> {
+    if !segment.contains("$((") && !segment.contains("$[") {
+        return split_shell_tokens_fallback(segment);
+    }
+    let compacted = compact_shell_arith_whitespace(segment);
+    split_shell_tokens_fallback(&compacted)
+}
+
+fn compact_shell_arith_whitespace(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && !in_single && i + 1 < bytes.len() {
+            out.push('\\');
+            let ch = input[i + 1..].chars().next().unwrap();
+            out.push(ch);
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'$' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b'(' && bytes[i + 2] == b'(' {
+                if let Some(close_idx) = find_shell_double_paren_end(input, i + 3) {
+                    out.push_str("$((");
+                    for ch in input[i + 3..close_idx].chars() {
+                        if !ch.is_whitespace() {
+                            out.push(ch);
+                        }
+                    }
+                    out.push_str("))");
+                    i = close_idx + 2;
+                    continue;
+                }
+            } else if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                if let Some(close_idx) = find_shell_arith_bracket_end(input, i + 2) {
+                    out.push_str("$[");
+                    for ch in input[i + 2..close_idx].chars() {
+                        if !ch.is_whitespace() {
+                            out.push(ch);
+                        }
+                    }
+                    out.push(']');
+                    i = close_idx + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn eval_shell_int_arith(expr: &str) -> Option<i64> {
+    if expr.contains('$') || expr.contains('`') {
+        return None;
+    }
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    let mut parser = ShellArithParser {
+        bytes: trimmed.as_bytes(),
+        pos: 0,
+        depth: 0,
+    };
+    let val = parser.parse_expr()?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return None;
+    }
+    Some(val)
+}
+
+struct ShellArithParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+}
+
+impl ShellArithParser<'_> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_expr(&mut self) -> Option<i64> {
+        if self.depth > 32 {
+            return None;
+        }
+        self.depth += 1;
+        let res = self.parse_logical_or();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_logical_or(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_logical_and()?;
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos..self.pos + 2) == Some(b"||") {
+                self.pos += 2;
+                let rhs = self.parse_logical_and()?;
+                lhs = i64::from(lhs != 0 || rhs != 0);
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_logical_and(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_bit_or()?;
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos..self.pos + 2) == Some(b"&&") {
+                self.pos += 2;
+                let rhs = self.parse_bit_or()?;
+                lhs = i64::from(lhs != 0 && rhs != 0);
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_bit_or(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_bit_xor()?;
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos) == Some(&b'|')
+                && self.bytes.get(self.pos + 1) != Some(&b'|')
+            {
+                self.pos += 1;
+                let rhs = self.parse_bit_xor()?;
+                lhs |= rhs;
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_bit_xor(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_bit_and()?;
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos) == Some(&b'^') {
+                self.pos += 1;
+                let rhs = self.parse_bit_and()?;
+                lhs ^= rhs;
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_bit_and(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_equality()?;
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos) == Some(&b'&')
+                && self.bytes.get(self.pos + 1) != Some(&b'&')
+            {
+                self.pos += 1;
+                let rhs = self.parse_equality()?;
+                lhs &= rhs;
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_equality(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_relational()?;
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos..self.pos + 2) == Some(b"==") {
+                self.pos += 2;
+                let rhs = self.parse_relational()?;
+                lhs = i64::from(lhs == rhs);
+            } else if self.bytes.get(self.pos..self.pos + 2) == Some(b"!=") {
+                self.pos += 2;
+                let rhs = self.parse_relational()?;
+                lhs = i64::from(lhs != rhs);
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_relational(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_shift()?;
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos..self.pos + 2) == Some(b"<=") {
+                self.pos += 2;
+                let rhs = self.parse_shift()?;
+                lhs = i64::from(lhs <= rhs);
+            } else if self.bytes.get(self.pos..self.pos + 2) == Some(b">=") {
+                self.pos += 2;
+                let rhs = self.parse_shift()?;
+                lhs = i64::from(lhs >= rhs);
+            } else if self.bytes.get(self.pos) == Some(&b'<')
+                && self.bytes.get(self.pos + 1) != Some(&b'<')
+            {
+                self.pos += 1;
+                let rhs = self.parse_shift()?;
+                lhs = i64::from(lhs < rhs);
+            } else if self.bytes.get(self.pos) == Some(&b'>')
+                && self.bytes.get(self.pos + 1) != Some(&b'>')
+            {
+                self.pos += 1;
+                let rhs = self.parse_shift()?;
+                lhs = i64::from(lhs > rhs);
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_shift(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_add()?;
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos..self.pos + 2) == Some(b"<<") {
+                self.pos += 2;
+                let rhs = self.parse_add()?;
+                if !(0..64).contains(&rhs) {
+                    return None;
+                }
+                lhs = lhs.checked_shl(rhs as u32)?;
+            } else if self.bytes.get(self.pos..self.pos + 2) == Some(b">>") {
+                self.pos += 2;
+                let rhs = self.parse_add()?;
+                if !(0..64).contains(&rhs) {
+                    return None;
+                }
+                lhs = lhs.checked_shr(rhs as u32)?;
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_add(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_mul()?;
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos) == Some(&b'+')
+                && self.bytes.get(self.pos + 1) != Some(&b'+')
+            {
+                self.pos += 1;
+                let rhs = self.parse_mul()?;
+                lhs = lhs.checked_add(rhs)?;
+            } else if self.bytes.get(self.pos) == Some(&b'-')
+                && self.bytes.get(self.pos + 1) != Some(&b'-')
+            {
+                self.pos += 1;
+                let rhs = self.parse_mul()?;
+                lhs = lhs.checked_sub(rhs)?;
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_mul(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_pow()?;
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos) == Some(&b'*')
+                && self.bytes.get(self.pos + 1) != Some(&b'*')
+            {
+                self.pos += 1;
+                let rhs = self.parse_pow()?;
+                lhs = lhs.checked_mul(rhs)?;
+            } else if self.bytes.get(self.pos) == Some(&b'/') {
+                self.pos += 1;
+                let rhs = self.parse_pow()?;
+                if rhs == 0 {
+                    return None;
+                }
+                lhs = lhs.checked_div(rhs)?;
+            } else if self.bytes.get(self.pos) == Some(&b'%') {
+                self.pos += 1;
+                let rhs = self.parse_pow()?;
+                if rhs == 0 {
+                    return None;
+                }
+                lhs = lhs.checked_rem(rhs)?;
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_pow(&mut self) -> Option<i64> {
+        let base = self.parse_unary()?;
+        self.skip_ws();
+        if self.bytes.get(self.pos..self.pos + 2) == Some(b"**") {
+            self.pos += 2;
+            let exp = self.parse_pow()?;
+            if !(0..=62).contains(&exp) {
+                return None;
+            }
+            let mut acc = 1i64;
+            for _ in 0..exp {
+                acc = acc.checked_mul(base)?;
+            }
+            Some(acc)
+        } else {
+            Some(base)
+        }
+    }
+
+    fn parse_unary(&mut self) -> Option<i64> {
+        if self.depth > 32 {
+            return None;
+        }
+        self.skip_ws();
+        match self.bytes.get(self.pos).copied() {
+            Some(b'+') if self.bytes.get(self.pos + 1) != Some(&b'+') => {
+                self.pos += 1;
+                self.depth += 1;
+                let v = self.parse_unary();
+                self.depth -= 1;
+                v
+            }
+            Some(b'-') if self.bytes.get(self.pos + 1) != Some(&b'-') => {
+                self.pos += 1;
+                self.depth += 1;
+                let v = self.parse_unary();
+                self.depth -= 1;
+                v?.checked_neg()
+            }
+            Some(b'~') => {
+                self.pos += 1;
+                self.depth += 1;
+                let v = self.parse_unary();
+                self.depth -= 1;
+                Some(!v?)
+            }
+            Some(b'!') if self.bytes.get(self.pos + 1) != Some(&b'=') => {
+                self.pos += 1;
+                self.depth += 1;
+                let v = self.parse_unary();
+                self.depth -= 1;
+                Some(i64::from(v? == 0))
+            }
+            _ => self.parse_primary(),
+        }
+    }
+
+    fn parse_primary(&mut self) -> Option<i64> {
+        self.skip_ws();
+        let b = *self.bytes.get(self.pos)?;
+        if b == b'(' {
+            self.pos += 1;
+            let val = self.parse_expr()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b')') {
+                return None;
+            }
+            self.pos += 1;
+            return Some(val);
+        }
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        let start = self.pos;
+        while self.pos < self.bytes.len() {
+            let c = self.bytes[self.pos];
+            if c.is_ascii_alphanumeric() || c == b'#' || c == b'_' || c == b'@' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let tok = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        parse_shell_int_literal(tok)
+    }
+}
+
+fn parse_shell_int_literal(tok: &str) -> Option<i64> {
+    if let Some((base_str, digits)) = tok.split_once('#') {
+        if digits.is_empty() || digits.contains('#') {
+            return None;
+        }
+        let base: u32 = base_str.parse().ok()?;
+        if !(2..=64).contains(&base) {
+            return None;
+        }
+        let mut acc: i64 = 0;
+        for b in digits.bytes() {
+            let d: u8 = if base <= 36 {
+                match b {
+                    b'0'..=b'9' => b - b'0',
+                    b'a'..=b'z' => b - b'a' + 10,
+                    b'A'..=b'Z' => b - b'A' + 10,
+                    _ => return None,
+                }
+            } else {
+                match b {
+                    b'0'..=b'9' => b - b'0',
+                    b'a'..=b'z' => b - b'a' + 10,
+                    b'A'..=b'Z' => b - b'A' + 36,
+                    b'@' => 62,
+                    b'_' => 63,
+                    _ => return None,
+                }
+            };
+            if u32::from(d) >= base {
+                return None;
+            }
+            acc = acc
+                .checked_mul(i64::from(base))?
+                .checked_add(i64::from(d))?;
+        }
+        return Some(acc);
+    }
+    if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+        if hex.is_empty() {
+            return None;
+        }
+        return i64::from_str_radix(hex, 16).ok();
+    }
+    if tok.len() > 1 && tok.starts_with('0') {
+        return i64::from_str_radix(tok, 8).ok();
+    }
+    tok.parse::<i64>().ok()
 }
 
 const MAX_PARAM_FALLBACK_DEPTH: usize = 64;
@@ -10359,7 +12350,14 @@ fn expand_shell_network_target_candidates(raw: &str) -> Result<Vec<String>> {
     const MAX_ROUNDS: usize = 16;
 
     let unwrapped = unwrap_shell_param_fallbacks_checked(raw)?;
-    let mut current = vec![unwrapped];
+    let folded = fold_constant_shell_arithmetic(&unwrapped);
+    if contains_unreduced_shell_arithmetic(&folded) {
+        return Err(SelfwareError::Safety(SafetyError::NetworkPolicyViolation {
+            reason: "Blocked unreduced shell arithmetic expansion during SSRF inspection"
+                .to_string(),
+        }));
+    }
+    let mut current = vec![folded];
     let mut finished = false;
     for _ in 0..MAX_ROUNDS {
         let mut changed = false;
@@ -10485,7 +12483,7 @@ fn expand_all_literal_shell_vars(cmd: &str) -> Result<String> {
         while let Some(rest) = seg_clean.strip_prefix(['(', '{']) {
             seg_clean = rest.trim_start();
         }
-        let tokens = split_shell_tokens_fallback(seg_clean);
+        let tokens = split_ssrf_shell_tokens(seg_clean);
         let mut seen_decl_builtin = false;
         let mut seen_env_cmd = false;
         let mut skip_next_arg = false;
@@ -10494,7 +12492,10 @@ fn expand_all_literal_shell_vars(cmd: &str) -> Result<String> {
                 skip_next_arg = false;
                 continue;
             }
-            let clean = tok.trim_start_matches(['(', '{']).trim_end_matches(')');
+            let mut clean = tok.trim_start_matches(['(', '{']);
+            while clean.ends_with(')') && clean.matches(')').count() > clean.matches('(').count() {
+                clean = &clean[..clean.len() - 1];
+            }
             let clean = if clean.contains("${") {
                 clean.trim()
             } else {
@@ -10537,7 +12538,12 @@ fn expand_all_literal_shell_vars(cmd: &str) -> Result<String> {
             let mut literal_val = unwrap_shell_param_fallbacks_checked(strip_matching_quotes(val))?;
             for (prev_name, prev_val) in &vars {
                 literal_val = replace_shell_var_occurrences(&literal_val, prev_name, prev_val);
+                if eval_shell_int_arith(prev_val).is_some() {
+                    literal_val =
+                        replace_bare_arith_ident_occurrences(&literal_val, prev_name, prev_val);
+                }
             }
+            literal_val = fold_constant_shell_arithmetic(&literal_val);
             if literal_val.contains('$') || literal_val.contains('`') {
                 continue;
             }
@@ -10551,8 +12557,92 @@ fn expand_all_literal_shell_vars(cmd: &str) -> Result<String> {
     let mut out = cmd.to_string();
     for (name, val) in vars {
         out = replace_shell_var_occurrences(&out, &name, &val);
+        if eval_shell_int_arith(&val).is_some() {
+            out = replace_bare_arith_ident_occurrences(&out, &name, &val);
+        }
     }
     Ok(out)
+}
+
+fn replace_bare_arith_ident_occurrences(input: &str, name: &str, val: &str) -> String {
+    if !input.contains("$((") && !input.contains("$[") {
+        return input.to_string();
+    }
+    let replace_ident = |body: &str| -> String {
+        let bytes = body.as_bytes();
+        let nb = name.as_bytes();
+        let mut res = String::with_capacity(body.len());
+        let mut k = 0usize;
+        while k < bytes.len() {
+            if k + nb.len() <= bytes.len() && &bytes[k..k + nb.len()] == nb {
+                let prev_ident = k > 0
+                    && (bytes[k - 1].is_ascii_alphanumeric()
+                        || matches!(bytes[k - 1], b'_' | b'#' | b'$'));
+                let next_ident = k + nb.len() < bytes.len()
+                    && (bytes[k + nb.len()].is_ascii_alphanumeric()
+                        || matches!(bytes[k + nb.len()], b'_' | b'#'));
+                if !prev_ident && !next_ident {
+                    res.push_str(val);
+                    k += nb.len();
+                    continue;
+                }
+            }
+            let ch = body[k..].chars().next().unwrap();
+            res.push(ch);
+            k += ch.len_utf8();
+        }
+        res
+    };
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && !in_single && i + 1 < bytes.len() {
+            out.push('\\');
+            let ch = input[i + 1..].chars().next().unwrap();
+            out.push(ch);
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'$' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b'(' && bytes[i + 2] == b'(' {
+                if let Some(close_idx) = find_shell_double_paren_end(input, i + 3) {
+                    out.push_str("$((");
+                    out.push_str(&replace_ident(&input[i + 3..close_idx]));
+                    out.push_str("))");
+                    i = close_idx + 2;
+                    continue;
+                }
+            } else if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                if let Some(close_idx) = find_shell_arith_bracket_end(input, i + 2) {
+                    out.push_str("$[");
+                    out.push_str(&replace_ident(&input[i + 2..close_idx]));
+                    out.push(']');
+                    i = close_idx + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Extract candidate URL/host payloads glued onto a leading-dash CLI option:
@@ -10623,6 +12713,9 @@ fn extract_shell_url_tokens(seg: &str) -> Vec<String> {
             .trim_end_matches([',', ';', '\'', '"'])
             .to_string();
         while raw.ends_with(']') && !raw.contains('[') {
+            raw.pop();
+        }
+        while raw.ends_with('}') && !raw.contains('{') {
             raw.pop();
         }
         let scheme = raw
@@ -10740,11 +12833,38 @@ fn unwrap_shell_network_invocation(tokens: &[String]) -> Option<(String, &[Strin
     None
 }
 
+fn is_strict_host_target_network_utility(verb: &str) -> bool {
+    matches!(
+        verb,
+        "curl"
+            | "wget"
+            | "fetch"
+            | "lynx"
+            | "http"
+            | "https"
+            | "xh"
+            | "aria2c"
+            | "axel"
+            | "websocat"
+            | "wscat"
+            | "grpcurl"
+            | "socat"
+            | "telnet"
+            | "ssh"
+            | "scp"
+            | "sftp"
+            | "tftp"
+            | "ftp"
+    )
+}
+
 fn is_shell_network_utility(verb: &str) -> bool {
     matches!(
         verb,
         "curl"
             | "wget"
+            | "fetch"
+            | "lynx"
             | "nc"
             | "ncat"
             | "netcat"
@@ -10805,23 +12925,43 @@ fn is_private_or_internal_v4(v4: std::net::Ipv4Addr) -> bool {
         || o == [168, 63, 129, 16]
 }
 
-/// The IPv4 destination carried in an IPv6 address: IPv4-mapped
-/// (`::ffff:0:0/96`), SIIT IPv4-translated (`::ffff:0:0:0/96`), NAT64
-/// well-known prefix `64:ff9b::/96` (RFC 6052), 6to4 (`2002::/16`), or
-/// IPv4-compatible (`::x.y.z.w`). Unwrapping instead of blocking the whole
-/// NAT64/6to4 prefix keeps public IPv4-only sites reachable on DNS64 networks.
-fn embedded_ipv4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+/// All IPv4 addresses carried inside an IPv6 address:
+/// - IPv4-mapped (`::ffff:0:0/96`)
+/// - SIIT IPv4-translated (`::ffff:0:0:0/96`)
+/// - NAT64 well-known prefix `64:ff9b::/96` (RFC 6052) and local-use `64:ff9b:1::/48` (RFC 8215)
+/// - 6to4 (`2002::/16`)
+/// - Teredo (`2001:0000::/32`, RFC 4380): BOTH the obfuscated client IPv4
+///   (`segments[6..=7] ^ 0xffff`) AND the unmasked Teredo server IPv4 (`segments[2..=3]`)
+/// - Deprecated IPv4-compatible (`::x.y.z.w`, excluding `::` and `::1`)
+pub(crate) fn embedded_ipv4_addrs(v6: std::net::Ipv6Addr) -> [Option<std::net::Ipv4Addr>; 2] {
+    let v4_from =
+        |hi: u16, lo: u16| std::net::Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
     match v6.segments() {
         [0, 0, 0, 0, 0, 0xffff, hi, lo]
         | [0, 0, 0, 0, 0xffff, 0, hi, lo]
         | [0x64, 0xff9b, 0, 0, 0, 0, hi, lo]
-        | [0x2002, hi, lo, ..] => Some(std::net::Ipv4Addr::from(
-            (u32::from(hi) << 16) | u32::from(lo),
-        )),
-        [0, 0, 0, 0, 0, 0, hi, lo] if (hi, lo) != (0, 0) && (hi, lo) != (0, 1) => Some(
-            std::net::Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)),
-        ),
-        _ => None,
+        | [0x2002, hi, lo, ..] => [Some(v4_from(hi, lo)), None],
+        [0x64, 0xff9b, 1, s3, s4, s5, hi, lo] => {
+            let slash48 = if (hi, lo) == (0, 0) && (s4 >> 8) == 0 && s3 != 0 {
+                Some(std::net::Ipv4Addr::new(
+                    (s3 >> 8) as u8,
+                    s3 as u8,
+                    (s4 & 0xff) as u8,
+                    (s5 >> 8) as u8,
+                ))
+            } else {
+                None
+            };
+            [Some(v4_from(hi, lo)), slash48]
+        }
+        [0x2001, 0x0000, srv_hi, srv_lo, _, _, cli_hi, cli_lo] => [
+            Some(v4_from(!cli_hi, !cli_lo)),
+            (srv_hi != 0 || srv_lo != 0).then(|| v4_from(srv_hi, srv_lo)),
+        ],
+        [0, 0, 0, 0, 0, 0, hi, lo] if (hi, lo) != (0, 0) && (hi, lo) != (0, 1) => {
+            [Some(v4_from(hi, lo)), None]
+        }
+        _ => [None, None],
     }
 }
 
@@ -10838,11 +12978,12 @@ pub fn is_private_or_internal(ip: std::net::IpAddr) -> bool {
                 || (s[0] & 0xffc0) == 0xfe80
                 || (s[0] & 0xffc0) == 0xfec0
                 || (s[0] & 0xfe00) == 0xfc00
-                // 64:ff9b:1::/48 local-use NAT64 (RFC 8215): the operator picks
-                // the prefix length, so the embedded IPv4 address cannot be
-                // located and the whole block is treated as internal.
-                || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1)
-                || embedded_ipv4(v6).is_some_and(is_private_or_internal_v4)
+                // 64:ff9b:1::/48 local-use NAT64 (RFC 8215) and any non-/96 64:ff9b::/32 layout
+                || (s[0] == 0x64 && s[1] == 0xff9b && s[2..6] != [0, 0, 0, 0])
+                || embedded_ipv4_addrs(v6)
+                    .into_iter()
+                    .flatten()
+                    .any(is_private_or_internal_v4)
         }
     }
 }

@@ -9,7 +9,10 @@ use serde_json::{json, Value};
 use std::process::Stdio;
 use tokio::process::Command;
 
-use super::runtime::{get_runtime, ContainerRuntime};
+use super::runtime::{
+    get_runtime, is_selinux_enforcing, resolve_compose_command, runtime_capabilities,
+    ContainerRuntime, RuntimeCapabilities,
+};
 use super::validation::{
     is_valid_memory, is_valid_user, validate_port_mapping, validate_volume_spec,
 };
@@ -108,7 +111,7 @@ fn reject_private_discovery_in_container_args(tool_name: &str, args: &Value) -> 
     Ok(())
 }
 
-fn ensure_mask_sentinel_paths(
+pub(crate) fn ensure_mask_sentinel_paths(
     mask_root: &std::path::Path,
 ) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
     let empty_dir = mask_root.join("empty_dir");
@@ -132,7 +135,63 @@ fn ensure_mask_sentinel_paths(
     Ok((empty_dir, empty_file))
 }
 
-fn mask_mounts_for_volume_spec(spec: &str, mask_root: &std::path::Path) -> Result<Vec<String>> {
+pub(crate) fn private_dir_mask_mounts_for_host(
+    host_dir: &std::path::Path,
+    container_dest: &str,
+    mask_root: &std::path::Path,
+    selinux_shared_relabel: bool,
+) -> Result<Vec<String>> {
+    let subpaths = super::validation::existing_private_discovery_subpaths(host_dir)?;
+    if subpaths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (empty_dir, empty_file) = ensure_mask_sentinel_paths(mask_root)?;
+    let dest_base = container_dest.trim_end_matches('/');
+    let mode = if selinux_shared_relabel { "ro,z" } else { "ro" };
+    let mut mounts = Vec::with_capacity(subpaths.len());
+    for (rel_slash, is_dir) in subpaths {
+        let dest = if dest_base.is_empty() {
+            format!("/{rel_slash}")
+        } else {
+            format!("{dest_base}/{rel_slash}")
+        };
+        let src = if is_dir { &empty_dir } else { &empty_file };
+        mounts.push(format!("{}:{dest}:{mode}", src.display()));
+    }
+    Ok(mounts)
+}
+
+fn is_bind_mount_host(host: &str) -> bool {
+    host.contains('/') || host.contains('\\') || host.starts_with('.')
+}
+
+fn format_bind_volume_for_selinux(spec: &str, selinux_enforcing: bool) -> String {
+    if !selinux_enforcing {
+        return spec.to_string();
+    }
+    let Some((host, dest, opts)) = super::validation::parse_volume_spec_parts(spec) else {
+        return spec.to_string();
+    };
+    if !is_bind_mount_host(host) {
+        return spec.to_string();
+    }
+    match opts {
+        Some(existing) => {
+            if existing.split(',').any(|o| o == "z" || o == "Z") {
+                spec.to_string()
+            } else {
+                format!("{host}:{dest}:{existing},Z")
+            }
+        }
+        None => format!("{host}:{dest}:Z"),
+    }
+}
+
+fn mask_mounts_for_volume_spec(
+    spec: &str,
+    mask_root: &std::path::Path,
+    selinux_shared_relabel: bool,
+) -> Result<Vec<String>> {
     let Some((host_raw, container_dest, _opts)) = super::validation::parse_volume_spec_parts(spec)
     else {
         return Ok(Vec::new());
@@ -142,23 +201,7 @@ fn mask_mounts_for_volume_spec(spec: &str, mask_root: &std::path::Path) -> Resul
     } else {
         crate::tools::workspace_root::current_path().join(host_raw)
     };
-    let subpaths = super::validation::existing_private_discovery_subpaths(&host_dir)?;
-    if subpaths.is_empty() {
-        return Ok(Vec::new());
-    }
-    let (empty_dir, empty_file) = ensure_mask_sentinel_paths(mask_root)?;
-    let dest_base = container_dest.trim_end_matches('/');
-    let mut mounts = Vec::with_capacity(subpaths.len());
-    for (rel_slash, is_dir) in subpaths {
-        let dest = if dest_base.is_empty() {
-            format!("/{rel_slash}")
-        } else {
-            format!("{dest_base}/{rel_slash}")
-        };
-        let src = if is_dir { &empty_dir } else { &empty_file };
-        mounts.push(format!("{}:{dest}:ro", src.display()));
-    }
-    Ok(mounts)
+    private_dir_mask_mounts_for_host(&host_dir, container_dest, mask_root, selinux_shared_relabel)
 }
 
 fn ensure_session_owns_container(
@@ -672,6 +715,25 @@ pub fn security_flags(args: &Value) -> Result<Vec<String>> {
     Ok(flags)
 }
 
+/// Runtime-aware isolation flags that omit `--memory-swap` when the active
+/// container runtime (e.g. rootless/cgroupv2 Podman) does not support it.
+pub fn security_flags_for_runtime(args: &Value, caps: RuntimeCapabilities) -> Result<Vec<String>> {
+    let flags = security_flags(args)?;
+    if caps.memory_swap {
+        return Ok(flags);
+    }
+    let mut filtered = Vec::with_capacity(flags.len());
+    let mut iter = flags.into_iter();
+    while let Some(flag) = iter.next() {
+        if flag == "--memory-swap" {
+            let _ = iter.next();
+            continue;
+        }
+        filtered.push(flag);
+    }
+    Ok(filtered)
+}
+
 // ============================================================================
 // Container Run
 // ============================================================================
@@ -801,6 +863,8 @@ impl ContainerRun {
         reject_private_discovery_in_container_args("container_run", &args)?;
 
         let runtime = get_runtime(args.get("runtime").and_then(|v| v.as_str())).await?;
+        let caps = runtime_capabilities(runtime).await;
+        let selinux_enforcing = is_selinux_enforcing();
         let mut cmd = Command::new(runtime.command());
         cmd.sanitized_env_preserve(crate::safety::process_env::CONTAINER_RUNTIME_ENV);
         crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
@@ -808,7 +872,7 @@ impl ContainerRun {
 
         // Apply the isolation profile (default: hardened) before user-supplied
         // flags so explicit `network` or `user` overrides still take precedence.
-        for flag in security_flags(&args)? {
+        for flag in security_flags_for_runtime(&args, caps)? {
             cmd.arg(flag);
         }
 
@@ -864,6 +928,7 @@ impl ContainerRun {
         // inside a mounted host directory (`.git`, `.selfware`, `.claude`, ...).
         let _mask_dir_guard = tempfile::tempdir().context("create bind-mask directory")?;
         let mut mask_mounts: Vec<String> = Vec::new();
+        let mut has_bind_mount = false;
         if let Some(volumes) = args.get("volumes").and_then(|v| v.as_array()) {
             for vol in volumes {
                 if let Some(v) = vol.as_str() {
@@ -873,10 +938,33 @@ impl ContainerRun {
                             v
                         );
                     }
-                    cmd.args(["-v", v]);
-                    mask_mounts.extend(mask_mounts_for_volume_spec(v, _mask_dir_guard.path())?);
+                    if super::validation::parse_volume_spec_parts(v)
+                        .is_some_and(|(host, _, _)| is_bind_mount_host(host))
+                    {
+                        has_bind_mount = true;
+                    }
+                    let formatted_vol = format_bind_volume_for_selinux(v, selinux_enforcing);
+                    cmd.args(["-v", &formatted_vol]);
+                    mask_mounts.extend(mask_mounts_for_volume_spec(
+                        v,
+                        _mask_dir_guard.path(),
+                        selinux_enforcing,
+                    )?);
                 }
             }
+        }
+        let profile = args
+            .get("profile")
+            .and_then(|v| v.as_str())
+            .unwrap_or("hardened");
+        let explicit_user = args.get("user").and_then(|v| v.as_str());
+        if runtime == ContainerRuntime::Podman
+            && caps.rootless
+            && has_bind_mount
+            && profile != "sealed"
+            && !matches!(explicit_user, Some("0" | "0:0" | "root"))
+        {
+            cmd.arg("--userns=keep-id");
         }
         for mask in &mask_mounts {
             cmd.args(["-v", mask]);
@@ -2226,7 +2314,7 @@ impl Tool for ComposeUp {
 }
 
 impl ComposeUp {
-    async fn execute_with_registry(
+    pub(crate) async fn execute_with_registry(
         &self,
         args: Value,
         registry: &crate::resources::ResourceRegistry,
@@ -2271,6 +2359,7 @@ impl ComposeUp {
         let mut _staged_build_guards: Vec<tempfile::TempDir> = Vec::new();
         let mut service_masks: std::collections::BTreeMap<String, Vec<String>> =
             std::collections::BTreeMap::new();
+        let selinux_enforcing = is_selinux_enforcing();
         for bm in &validated.bind_mounts {
             if !validated.root_services.contains(&bm.service) {
                 continue;
@@ -2279,8 +2368,16 @@ impl ComposeUp {
             if subpaths.is_empty() {
                 continue;
             }
+            if bm.is_hook_mount {
+                anyhow::bail!(
+                    "Refusing compose_up: service '{}' lifecycle hook volume mounts '{}' containing private discovery, credential, or multiply-hardlinked subpaths that do not inherit service-level mask overrides",
+                    bm.service,
+                    bm.host_path.display()
+                );
+            }
             let (empty_dir, empty_file) = ensure_mask_sentinel_paths(_compose_mask_guard.path())?;
             let dest_base = bm.target.trim_end_matches('/');
+            let mask_mode = if selinux_enforcing { "ro,z" } else { "ro" };
             let entry_list = service_masks.entry(bm.service.clone()).or_default();
             for (rel_slash, is_dir) in subpaths {
                 let dest = if dest_base.is_empty() {
@@ -2289,7 +2386,7 @@ impl ComposeUp {
                     format!("{dest_base}/{rel_slash}")
                 };
                 let src = if is_dir { &empty_dir } else { &empty_file };
-                let mount_str = format!("{}:{dest}:ro", src.display());
+                let mount_str = format!("{}:{dest}:{mask_mode}", src.display());
                 if !entry_list.contains(&mount_str) {
                     entry_list.push(mount_str);
                 }
@@ -2310,7 +2407,7 @@ impl ComposeUp {
                 continue;
             }
             let (mut guards, build_map) =
-                stage_compose_service_build(build_spec, &anchored_project, &workspace)?;
+                stage_compose_service_build(build_spec, &validated.project_dir, &workspace)?;
             _staged_build_guards.append(&mut guards);
             override_services
                 .entry(build_spec.service.clone())
@@ -2347,25 +2444,45 @@ impl ComposeUp {
 
         let runtime = get_runtime(args.get("runtime").and_then(|v| v.as_str())).await?;
 
-        // Use 'docker compose' (v2) for Docker, 'podman-compose' for Podman
-        let (cmd_name, compose_args) = match runtime {
-            ContainerRuntime::Docker => ("docker", vec!["compose"]),
-            ContainerRuntime::Podman => ("podman-compose", vec![]),
+        // Record the project so task teardown runs `compose down` for it.
+        // (Compose has no CLI flag to label its containers; the registry
+        // entry is the ownership record.) It is recorded as `starting` BEFORE
+        // compose is spawned: a timed-out or cancelled `up` (the compose
+        // process group is killed) can already have started services, and
+        // they must still be taken down at task end.
+        use crate::resources::{
+            NewResource, ResourceEvent, ResourceHandle, ResourceKind, ResourceState,
         };
+        let dir = compose_project_dir(path);
+        let mut entry = NewResource::new(
+            ResourceKind::Container,
+            ResourceHandle::Compose {
+                runtime: runtime.command().to_string(),
+                dir: dir.clone(),
+                file: args.get("file").and_then(|v| v.as_str()).map(String::from),
+            },
+            format!("compose project {}", dir.display()),
+        );
+        entry.state = ResourceState::Starting;
+        // Fail before spawning compose so we never launch untracked services.
+        let entry_id = registry
+            .register(entry)
+            .context("Failed to persist compose_up resource entry")?;
 
-        let mut cmd = Command::new(cmd_name);
+        let compose_cmd = resolve_compose_command(runtime).await;
+        let compose_display = compose_cmd.display();
+        let mut cmd = Command::new(compose_cmd.program);
         cmd.sanitized_env_preserve(crate::safety::process_env::CONTAINER_RUNTIME_ENV);
         crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
-        cmd.args(&compose_args);
+        if let Some(sub) = compose_cmd.subcommand {
+            cmd.arg(sub);
+        }
 
-        // Pin the exact validated compose file(s) and optional mask override.
-        if let Some(file) = explicit_file {
-            cmd.args(["-f", file]);
-        } else {
-            cmd.arg("-f").arg(&validated.primary_file);
-            for extra in &validated.extra_files {
-                cmd.arg("-f").arg(extra);
-            }
+        // Pin the exact validated project directory, compose file(s), and optional mask override.
+        cmd.arg("--project-directory").arg(&validated.project_dir);
+        cmd.arg("-f").arg(&validated.primary_file);
+        for extra in &validated.extra_files {
+            cmd.arg("-f").arg(extra);
         }
         if let Some(ref mask_file) = mask_override_file {
             cmd.arg("-f").arg(mask_file);
@@ -2392,34 +2509,9 @@ impl ComposeUp {
             }
         }
 
-        cmd.current_dir(crate::tools::workspace_root::anchor(path));
+        cmd.current_dir(&validated.project_dir);
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
-
-        // Record the project so task teardown runs `compose down` for it.
-        // (Compose has no CLI flag to label its containers; the registry
-        // entry is the ownership record.) It is recorded as `starting` BEFORE
-        // compose is spawned: a timed-out or cancelled `up` (the compose
-        // process group is killed) can already have started services, and
-        // they must still be taken down at task end.
-        use crate::resources::{
-            NewResource, ResourceEvent, ResourceHandle, ResourceKind, ResourceState,
-        };
-        let dir = compose_project_dir(path);
-        let mut entry = NewResource::new(
-            ResourceKind::Container,
-            ResourceHandle::Compose {
-                runtime: runtime.command().to_string(),
-                dir: dir.clone(),
-                file: args.get("file").and_then(|v| v.as_str()).map(String::from),
-            },
-            format!("compose project {}", dir.display()),
-        );
-        entry.state = ResourceState::Starting;
-        // Fail before spawning compose so we never launch untracked services.
-        let entry_id = registry
-            .register(entry)
-            .context("Failed to persist compose_up resource entry")?;
 
         const COMPOSE_UP_TIMEOUT_SECS: u64 = 300;
         let output = run_command_bounded(
@@ -2433,7 +2525,7 @@ impl ComposeUp {
                 "compose up timed out after {COMPOSE_UP_TIMEOUT_SECS}s; the compose processes \
                  were killed, but some services may already be running. The project is \
                  recorded and `compose down` runs for it when the task ends — check \
-                 `docker compose ps` in {}",
+                 `{compose_display} ps` in {}",
                 dir.display()
             ),
             other => anyhow::Error::new(other).context("Failed to run compose up"),
@@ -2562,7 +2654,7 @@ impl Tool for ComposeDown {
 }
 
 impl ComposeDown {
-    async fn execute_with_registry(
+    pub(crate) async fn execute_with_registry(
         &self,
         args: Value,
         registry: &crate::resources::ResourceRegistry,
@@ -2588,20 +2680,50 @@ impl ComposeDown {
         let file_opt = args.get("file").and_then(|v| v.as_str()).map(String::from);
         ensure_session_owns_compose(registry, &dir, &file_opt)?;
 
+        let effective_file_opt = file_opt.clone().or_else(|| {
+            let session = registry.session().id.as_str();
+            registry
+                .unreleased()
+                .into_iter()
+                .find_map(|r| {
+                    if r.session == session {
+                        if let crate::resources::ResourceHandle::Compose {
+                            dir: ref d,
+                            file: ref f,
+                            ..
+                        } = r.handle
+                        {
+                            if *d == dir {
+                                return Some(f.clone());
+                            }
+                        }
+                    }
+                    None
+                })
+                .flatten()
+        });
+        let anchored_project = std::path::PathBuf::from(crate::tools::workspace_root::anchor(path));
+        let workspace = crate::tools::workspace_root::current_path();
+        let validated = super::validation::validate_compose_project(
+            &anchored_project,
+            effective_file_opt.as_deref(),
+            &workspace,
+        )?;
+
         let runtime = get_runtime(args.get("runtime").and_then(|v| v.as_str())).await?;
+        let compose_cmd = resolve_compose_command(runtime).await;
 
-        let (cmd_name, compose_args) = match runtime {
-            ContainerRuntime::Docker => ("docker", vec!["compose"]),
-            ContainerRuntime::Podman => ("podman-compose", vec![]),
-        };
-
-        let mut cmd = Command::new(cmd_name);
+        let mut cmd = Command::new(compose_cmd.program);
         cmd.sanitized_env_preserve(crate::safety::process_env::CONTAINER_RUNTIME_ENV);
         crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
-        cmd.args(&compose_args);
+        if let Some(sub) = compose_cmd.subcommand {
+            cmd.arg(sub);
+        }
 
-        if let Some(file) = args.get("file").and_then(|v| v.as_str()) {
-            cmd.args(["-f", file]);
+        cmd.arg("--project-directory").arg(&validated.project_dir);
+        cmd.arg("-f").arg(&validated.primary_file);
+        for extra in &validated.extra_files {
+            cmd.arg("-f").arg(extra);
         }
 
         cmd.arg("down");
@@ -2618,7 +2740,7 @@ impl ComposeDown {
             cmd.args(["--rmi", rmi]);
         }
 
-        cmd.current_dir(crate::tools::workspace_root::anchor(path));
+        cmd.current_dir(&validated.project_dir);
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
@@ -2634,7 +2756,11 @@ impl ComposeDown {
             let session = registry.session().id.clone();
             registry.release_where("compose down succeeded", |r| {
                 r.session == session
-                    && matches!(&r.handle, ResourceHandle::Compose { dir: d, file: f, .. } if *d == dir && *f == file_opt)
+                    && matches!(
+                        &r.handle,
+                        ResourceHandle::Compose { dir: d, file: f, .. }
+                            if *d == dir && (*f == file_opt || file_opt.is_none())
+                    )
             });
         }
 

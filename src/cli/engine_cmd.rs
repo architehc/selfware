@@ -116,7 +116,7 @@ pub(crate) fn render_engine_status_report(
     if as_json {
         return Ok(serde_json::to_string_pretty(report)?);
     }
-    let backend_line = if report.neural_inference && !report.backend_measured {
+    let backend_line = if !report.backend_measured {
         "  Backend          : unknown (unreported by /health)".to_string()
     } else {
         format!("  Backend          : {}", report.backend.as_str())
@@ -248,6 +248,37 @@ fn load_optional_engine_config() -> Option<crate::config::Config> {
     None
 }
 
+pub(crate) fn resolve_serve_prefix_cache(
+    cli_prefix_cache: bool,
+    cli_no_prefix_cache: bool,
+    cli_prefix_cache_explicit: bool,
+    env_prefix_cache: bool,
+) -> bool {
+    if cli_no_prefix_cache || !cli_prefix_cache {
+        false
+    } else if cli_prefix_cache_explicit {
+        true
+    } else {
+        env_prefix_cache
+    }
+}
+
+fn cli_prefix_cache_explicit() -> bool {
+    let mut explicit = false;
+    for arg in std::env::args_os().skip(1) {
+        let s = arg.to_string_lossy();
+        if s == "--" {
+            break;
+        }
+        if s == "--prefix-cache" || s.starts_with("--prefix-cache=") {
+            explicit = true;
+        } else if s == "--no-prefix-cache" {
+            explicit = false;
+        }
+    }
+    explicit
+}
+
 async fn wait_for_serve_shutdown() {
     #[cfg(unix)]
     {
@@ -304,6 +335,14 @@ where
 
 /// Execute `selfware engine <subcommand>`.
 pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
+    run_engine_command_with_offline(cmd, false)
+}
+
+/// Execute `selfware engine <subcommand>` with explicit offline flag.
+pub(crate) fn run_engine_command_with_offline(
+    cmd: &EngineCommands,
+    offline_global: bool,
+) -> Result<()> {
     match cmd {
         EngineCommands::Probe { json: as_json } => {
             let report = crate::engine::hardware_probe::PcCapabilityReport::from_hardware_profile(
@@ -373,11 +412,37 @@ pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
             println!("{}", render_engine_status_report(&report, *as_json)?);
             Ok(())
         }
+        EngineCommands::Monitor {
+            interval_secs,
+            once,
+            json: as_json,
+        } => {
+            let mut cfg = crate::boot::monitor::DeviceMonitorConfig {
+                interval_secs: *interval_secs,
+                air_gap: offline_global
+                    || crate::boot::offline_fallback::is_process_offline_mode()
+                    || crate::boot::hf_hub::is_hf_offline_env(),
+                max_ticks: once.then_some(1),
+                json_output: *as_json,
+                ..Default::default()
+            };
+            if let Some(loaded) = load_optional_engine_config() {
+                cfg.endpoint_url = Some(loaded.endpoint.clone());
+                cfg.model_id = Some(loaded.model.clone());
+                if loaded.agent.offline_mode {
+                    cfg.air_gap = true;
+                }
+            }
+            run_async_for_cli(async move { crate::boot::monitor::run_monitor_cli_loop(cfg).await })
+        }
         EngineCommands::Preflight {
             path,
             ctx,
             json: as_json,
         } => {
+            if *ctx == Some(0) {
+                bail!("requested context_length (`--ctx`) must be > 0 (got 0)");
+            }
             let pf = inspect_gguf_file(path)?;
             let loaded_cfg = if ctx.is_none() {
                 load_optional_engine_config()
@@ -554,6 +619,17 @@ pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
             device,
             json: as_json,
         } => {
+            if *max_tokens == 0 {
+                return Err(anyhow::Error::new(
+                    crate::config::BudgetValidationError::new(
+                        "max_tokens",
+                        "engine run `--max-tokens` must be greater than 0",
+                    ),
+                ));
+            }
+            if *ctx_size == Some(0) {
+                bail!("requested context_length (`--ctx-size`) must be > 0 (got 0)");
+            }
             let pref = device.to_preference();
             if pref != ComputeDevicePreference::Auto {
                 let probed = probe_all_compute_backends();
@@ -634,8 +710,12 @@ pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
             kv,
             device,
             prefix_cache,
+            no_prefix_cache,
             prefix_cache_idle_secs,
         } => {
+            if *ctx_size == Some(0) {
+                bail!("requested context_length (`--ctx-size`) must be > 0 (got 0)");
+            }
             let pref = device.to_preference();
             if pref != ComputeDevicePreference::Auto {
                 let probed = probe_all_compute_backends();
@@ -671,7 +751,12 @@ pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
                 env_cfg.prefix_cache_idle_timeout
             };
             let server_config = NativeServerConfig {
-                prefix_cache: *prefix_cache || env_cfg.prefix_cache,
+                prefix_cache: resolve_serve_prefix_cache(
+                    *prefix_cache,
+                    *no_prefix_cache,
+                    cli_prefix_cache_explicit(),
+                    env_cfg.prefix_cache,
+                ),
                 prefix_cache_idle_timeout: idle_timeout,
             };
             let requested_prefix_cache = server_config.prefix_cache;
@@ -1026,10 +1111,20 @@ fn recommended_next_command(recommended_id: &str) -> String {
 }
 
 /// Execute `selfware models <subcommand>`.
-pub(crate) fn run_models_command(cmd: &ModelsCommands) -> Result<()> {
+pub(crate) async fn run_models_command_with_offline(
+    cmd: &ModelsCommands,
+    config_path: Option<&Path>,
+    json_global: bool,
+    offline_global: bool,
+) -> Result<()> {
+    let effective_offline = offline_global
+        || crate::boot::offline_fallback::is_process_offline_mode()
+        || crate::boot::hf_hub::is_hf_offline_env();
+    use std::io::IsTerminal;
+
     match cmd {
         ModelsCommands::List { json: as_json } => {
-            if *as_json {
+            if *as_json || json_global {
                 let items: Vec<_> = BOOT_MODELS
                     .iter()
                     .map(|m| {
@@ -1105,7 +1200,7 @@ pub(crate) fn run_models_command(cmd: &ModelsCommands) -> Result<()> {
             let external_runtimes = detect_installed_external_runtimes();
             let next_cmd = recommended_next_command(recommended_id);
 
-            if *as_json {
+            if *as_json || json_global {
                 let payload = json!({
                     "hardware": hw,
                     "disk_measured": disk_measured,
@@ -1179,11 +1274,773 @@ pub(crate) fn run_models_command(cmd: &ModelsCommands) -> Result<()> {
         ModelsCommands::Inspect {
             path,
             json: as_json,
-        } => run_engine_command(&EngineCommands::Preflight {
-            path: path.clone(),
-            ctx: None,
-            json: *as_json,
-        }),
+        } => {
+            if let Err(err) = crate::boot::model::validate_safe_host_target_path(path) {
+                let msg = format!("{err:#}");
+                if *as_json || json_global {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": false,
+                            "error": msg,
+                            "guardrails_triggered": ["unsafe_target_path"],
+                        }))?
+                    );
+                }
+                return Err(err);
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(path) {
+                if meta.file_type().is_symlink() {
+                    let msg = format!("refusing symlinked GGUF path {}", path.display());
+                    if *as_json || json_global {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "ok": false,
+                                "error": msg,
+                                "guardrails_triggered": ["symlink_target_refused"],
+                            }))?
+                        );
+                    }
+                    bail!("{msg}");
+                }
+            }
+            run_engine_command(&EngineCommands::Preflight {
+                path: path.clone(),
+                ctx: None,
+                json: *as_json || json_global,
+            })
+        }
+        ModelsCommands::Search {
+            query,
+            source,
+            task,
+            quant,
+            arch,
+            kv,
+            min_ctx,
+            max_ram_mb,
+            max_disk_mb,
+            cached_only,
+            trending,
+            limit,
+            json: as_json,
+        } => {
+            let emit_json = *as_json || json_global;
+            let parsed_source = match crate::boot::hf_hub::ModelSource::from_cli_str(source) {
+                Ok(s) => s,
+                Err(err) => {
+                    if emit_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "ok": false,
+                                "error": format!("{err:#}"),
+                                "guardrails_triggered": ["invalid_source"],
+                            }))?
+                        );
+                    }
+                    return Err(err);
+                }
+            };
+            let discovery_query = crate::boot::hf_hub::ModelDiscoveryQuery {
+                query: query.clone(),
+                source: parsed_source,
+                task: task.clone(),
+                quant: quant.map(|q| q.as_filter_str().to_string()),
+                arch: arch.clone(),
+                kv: kv.and_then(|k| k.to_kv_precision()),
+                min_ctx: *min_ctx,
+                max_ram_mb: *max_ram_mb,
+                max_disk_mb: *max_disk_mb,
+                cached_only: *cached_only,
+                trending: *trending,
+                offline: effective_offline,
+                limit: *limit,
+                cache_dir: boot_dir(),
+                hardware_override: None,
+                simulated_free_disk_mb: None,
+            };
+            match crate::boot::hf_hub::search_models(&discovery_query).await {
+                Ok(report) => {
+                    if emit_json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else {
+                        println!(
+                            "Model Discovery ({}, offline_fallback={}, {} match(es)):",
+                            report.source, report.offline_fallback, report.count
+                        );
+                        if let Some(ref w) = report.warning {
+                            println!("  [WARN] {w}");
+                        }
+                        for m in &report.models {
+                            let badge = if m.hardware_fits { "FIT" } else { "NOFIT" };
+                            let cached = if m.cached_on_disk { "cached" } else { "remote" };
+                            println!(
+                                "  [{badge:<5}] {:<36} src={:<11} arch={:<10} quant={:<10} kv={:<12} req={}MiB ({cached}) — {}",
+                                m.id,
+                                m.source,
+                                m.architecture,
+                                m.quantization,
+                                m.kv_precision,
+                                m.required_ram_mb,
+                                m.fit_reason
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    if emit_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "ok": false,
+                                "error": format!("{err:#}"),
+                                "guardrails_triggered": ["invalid_search_filter"],
+                            }))?
+                        );
+                    }
+                    Err(err)
+                }
+            }
+        }
+        ModelsCommands::Select {
+            source,
+            ctx,
+            prefer,
+            simulate_hardware_json,
+            json: as_json,
+        } => {
+            let emit_json = *as_json || json_global;
+            let hw_override = match simulate_hardware_json.as_deref() {
+                Some(raw) if !raw.trim().is_empty() => {
+                    match crate::engine::read_simulated_hardware_json_arg(raw) {
+                        Ok(hw) => Some(hw),
+                        Err(err) => {
+                            if emit_json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&json!({
+                                        "ok": false,
+                                        "feasible": false,
+                                        "error": format!("Invalid --simulate-hardware-json: {err:#}"),
+                                        "guardrails_triggered": ["invalid_simulated_hardware_json"],
+                                    }))?
+                                );
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                _ => None,
+            };
+
+            let outcome = crate::boot::hf_hub::select_best_model(
+                source.as_deref(),
+                *ctx,
+                prefer.as_deref(),
+                hw_override,
+                &boot_dir(),
+            )
+            .await;
+
+            if emit_json {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            } else if outcome.ok && outcome.feasible {
+                println!(
+                    "Selected `{}` (ctx={}, kv={}, req={} MiB) — {}",
+                    outcome.model_id.as_deref().unwrap_or(""),
+                    outcome.context_length.unwrap_or(0),
+                    outcome.kv_precision.as_deref().unwrap_or("auto"),
+                    outcome.required_ram_mb.unwrap_or(0),
+                    outcome.reason
+                );
+            } else {
+                println!(
+                    "Selection refused: {}",
+                    outcome.error.as_deref().unwrap_or(&outcome.reason)
+                );
+            }
+            if !outcome.ok || !outcome.feasible {
+                bail!("{}", outcome.error.unwrap_or(outcome.reason));
+            }
+            Ok(())
+        }
+        ModelsCommands::Download {
+            slug_or_repo,
+            yes,
+            dir,
+            simulate_free_disk_mb,
+            json: as_json,
+        } => {
+            let emit_json = *as_json || json_global;
+            crate::boot::model::set_suppress_stdout_progress(emit_json);
+            let emit_refusal =
+                |guardrail: &str, err_msg: String, remediation: &str| -> Result<()> {
+                    if emit_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "ok": false,
+                                "error": err_msg,
+                                "guardrails_triggered": [guardrail],
+                                "remediation": remediation,
+                            }))?
+                        );
+                    }
+                    bail!("{err_msg}");
+                };
+
+            if !*yes && !std::io::stdin().is_terminal() {
+                return emit_refusal(
+                    "confirmation_required",
+                    "Refusing non-interactive model download without `--yes`.".to_string(),
+                    "Re-run with `--yes` to confirm download.",
+                );
+            }
+
+            let raw = slug_or_repo.trim();
+            if raw.is_empty()
+                || raw.contains("..")
+                || raw.contains('\\')
+                || raw.contains("://")
+                || raw.starts_with('/')
+                || raw.chars().any(|c| c.is_control())
+            {
+                return emit_refusal(
+                    "unverified_source",
+                    format!(
+                        "Refused unverified model source `{raw}`: must be a verified catalog slug (`gemma`, `lfm3`, `slq`, `bonsai`, `inkling`) or Hugging Face `owner/repo`."
+                    ),
+                    "Use `selfware models search` to find verified catalog models or HF GGUF repositories.",
+                );
+            }
+
+            let target_dir = dir.clone().unwrap_or_else(boot_dir);
+            if let Err(err) = crate::boot::model::validate_safe_host_target_path(&target_dir) {
+                return emit_refusal(
+                    "unsafe_target_dir",
+                    format!("{err:#}"),
+                    "Use a regular non-symlink directory outside private-discovery or protected system paths.",
+                );
+            }
+            let (avail_disk_mb, disk_measured, disk_simulated) = match simulate_free_disk_mb {
+                Some(sim) => (*sim, false, true),
+                None => {
+                    let (avail, measured) =
+                        crate::boot::detect_available_disk_measured(&target_dir);
+                    (avail, measured, false)
+                }
+            };
+
+            // 1. Try verified cohort catalog slug/model ID first
+            let cohort_spec = crate::cli::guide_cmd::find_guide_model(raw)
+                .and_then(|g| find_boot_model_spec(g.model_id))
+                .or_else(|| find_boot_model_spec(raw));
+
+            if let Some(spec) = cohort_spec {
+                let dest =
+                    match crate::boot::hf_hub::join_safe_model_dest(&target_dir, spec.file_name) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            return emit_refusal(
+                                "unsafe_model_destination",
+                                format!("{err:#}"),
+                                "Verify catalog filename and target directory.",
+                            );
+                        }
+                    };
+                if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+                    if meta.file_type().is_symlink() {
+                        return emit_refusal(
+                            "symlink_target_refused",
+                            format!("Refusing symlinked download target at {}", dest.display()),
+                            "Remove the symlink manually and retry.",
+                        );
+                    }
+                }
+                let cached_ok = std::fs::symlink_metadata(&dest)
+                    .is_ok_and(|m| m.file_type().is_file())
+                    && crate::boot::verify_model_file_spec(&dest, spec).unwrap_or(false);
+
+                if cached_ok {
+                    if let Err(err) =
+                        crate::boot::model::check_download_disk_reserve_with_provenance(
+                            spec.id,
+                            spec.size_bytes,
+                            true,
+                            avail_disk_mb,
+                            disk_measured,
+                            disk_simulated,
+                        )
+                    {
+                        return emit_refusal(
+                            "disk_reserve_violation",
+                            format!("{err:#}"),
+                            "Free scratch disk space and retry.",
+                        );
+                    }
+                } else {
+                    if let Err(err) =
+                        crate::boot::model::check_download_disk_reserve_with_provenance(
+                            spec.id,
+                            spec.size_bytes,
+                            false,
+                            avail_disk_mb,
+                            disk_measured,
+                            disk_simulated,
+                        )
+                    {
+                        return emit_refusal(
+                            "disk_reserve_violation",
+                            format!("{err:#}"),
+                            "Free disk space (`selfware guide --clean unused`) to preserve the 4096 MiB reserve.",
+                        );
+                    }
+                    let existing_bad = std::fs::symlink_metadata(&dest).is_ok();
+                    if effective_offline {
+                        let msg = if existing_bad {
+                            format!(
+                                "offline_egress_blocked: Existing file at {} failed sha256/size verification and offline mode (`--offline` / `SELFWARE_OFFLINE` / `HF_HUB_OFFLINE=1`) blocks re-download.",
+                                dest.display()
+                            )
+                        } else {
+                            format!(
+                                "offline_egress_blocked: Offline mode (`--offline` / `SELFWARE_OFFLINE` / `HF_HUB_OFFLINE=1`) active and verified model `{}` (sha256={}) is not cached at {}.",
+                                spec.id,
+                                spec.sha256,
+                                dest.display()
+                            )
+                        };
+                        return emit_refusal(
+                            if existing_bad {
+                                "sha256_mismatch_offline"
+                            } else {
+                                "offline_egress_blocked"
+                            },
+                            msg,
+                            "Disable `--offline` / `SELFWARE_OFFLINE` / `HF_HUB_OFFLINE` to download and verify via SHA-256.",
+                        );
+                    }
+                    if let Err(err) = crate::boot::model::download_model_spec_with_options(
+                        &target_dir,
+                        &dest,
+                        spec,
+                        true,
+                        *simulate_free_disk_mb,
+                    )
+                    .await
+                    {
+                        let msg = if existing_bad {
+                            format!(
+                                "Existing file at {} failed sha256/size verification and replacement download failed: {err:#}",
+                                dest.display()
+                            )
+                        } else {
+                            format!("{err:#}")
+                        };
+                        return emit_refusal(
+                            "download_failed",
+                            msg,
+                            "Check network connectivity or cached SHA-256 digest and retry.",
+                        );
+                    }
+                }
+
+                let slug_str = crate::cli::guide_cmd::find_guide_model(spec.id)
+                    .map(|g| g.slug)
+                    .unwrap_or(spec.id);
+                if emit_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "model_id": spec.id,
+                            "id": spec.id,
+                            "slug": slug_str,
+                            "file_name": spec.file_name,
+                            "path": dest.display().to_string(),
+                            "target_path": dest.display().to_string(),
+                            "sha256": spec.sha256,
+                            "size_bytes": spec.size_bytes,
+                            "cached": cached_ok,
+                            "disk_measured": disk_measured,
+                            "disk_simulated": disk_simulated,
+                            "simulated": disk_simulated,
+                            "disk_reserve_mb": crate::boot::model::GUIDE_MIN_FREE_DISK_RESERVE_MB,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Verified `{}` at {} ({:.1} MiB, sha256={})",
+                        spec.id,
+                        dest.display(),
+                        spec.size_bytes as f64 / (1024.0 * 1024.0),
+                        spec.sha256
+                    );
+                }
+                return Ok(());
+            }
+
+            // 2. Try verified HF Hub `owner/repo` with pinned LFS SHA-256
+            if raw.contains('/') {
+                if effective_offline {
+                    return emit_refusal(
+                        "offline_egress_blocked",
+                        format!(
+                            "offline_egress_blocked: Refused Hugging Face Hub repo resolution for `{raw}` while offline mode is active."
+                        ),
+                        "Disable `--offline` / `SELFWARE_OFFLINE` or use an already-cached local GGUF / verified cohort bundle.",
+                    );
+                }
+                let art = match crate::boot::hf_hub::resolve_hf_repo_gguf(
+                    raw,
+                    None,
+                    effective_offline,
+                )
+                .await
+                {
+                    Ok(a) => a,
+                    Err(err) => {
+                        let guardrail = if err
+                                .downcast_ref::<crate::boot::offline_fallback::OfflineEgressBlockedError>()
+                                .is_some()
+                            {
+                                "offline_egress_blocked"
+                            } else {
+                                "unverified_source"
+                            };
+                        return emit_refusal(
+                            guardrail,
+                            format!("Refused unverified/unavailable HF repo `{raw}`: {err:#}"),
+                            "Verify repository name, LFS SHA-256 pin, and network availability.",
+                        );
+                    }
+                };
+                let dest =
+                    match crate::boot::hf_hub::join_safe_model_dest(&target_dir, &art.file_name) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            return emit_refusal(
+                                "unverified_source",
+                                format!(
+                                    "Refused unsafe HF GGUF filename `{}`: {err:#}",
+                                    art.file_name
+                                ),
+                                "Verify repository GGUF filename.",
+                            );
+                        }
+                    };
+                if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+                    if meta.file_type().is_symlink() {
+                        return emit_refusal(
+                            "symlink_target_refused",
+                            format!("Refusing symlinked download target at {}", dest.display()),
+                            "Remove the symlink manually and retry.",
+                        );
+                    }
+                }
+                let cached_ok = std::fs::symlink_metadata(&dest)
+                    .is_ok_and(|m| m.file_type().is_file())
+                    && crate::boot::sha256_file(&dest)
+                        .is_ok_and(|h| h.eq_ignore_ascii_case(&art.sha256))
+                    && art
+                        .size_bytes
+                        .is_none_or(|sz| std::fs::metadata(&dest).is_ok_and(|m| m.len() == sz));
+
+                if cached_ok {
+                    if let Err(err) =
+                        crate::boot::model::check_download_disk_reserve_with_provenance(
+                            &art.repo_id,
+                            art.size_bytes.unwrap_or(0),
+                            true,
+                            avail_disk_mb,
+                            disk_measured,
+                            disk_simulated,
+                        )
+                    {
+                        return emit_refusal(
+                            "disk_reserve_violation",
+                            format!("{err:#}"),
+                            "Free scratch disk space and retry.",
+                        );
+                    }
+                } else {
+                    if let Err(err) =
+                        crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(
+                            &art.download_url,
+                        )
+                    {
+                        return emit_refusal(
+                            "offline_egress_blocked",
+                            format!("{err:#}"),
+                            "Disable `--offline` / `SELFWARE_OFFLINE` or use an already-cached local GGUF.",
+                        );
+                    }
+                    let dl_spec = crate::boot::model::VerifiedDownloadSpec {
+                        id: art.repo_id.clone(),
+                        file_name: art.file_name.clone(),
+                        url: art.download_url.clone(),
+                        expected_sha256: art.sha256.clone(),
+                        expected_size_bytes: art.size_bytes,
+                        enforce_disk_reserve: true,
+                        simulated_free_disk_mb: *simulate_free_disk_mb,
+                    };
+                    if let Err(err) = crate::boot::model::download_verified_model_file(
+                        &target_dir,
+                        &dest,
+                        &dl_spec,
+                    )
+                    .await
+                    {
+                        return emit_refusal(
+                            "download_sha256_failed",
+                            format!("{err:#}"),
+                            "Existing files remain untouched; verify checksum and disk space.",
+                        );
+                    }
+                }
+                let actual_size = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+                if emit_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "model_id": art.repo_id,
+                            "id": art.repo_id,
+                            "slug": art.repo_id,
+                            "file_name": art.file_name,
+                            "path": dest.display().to_string(),
+                            "target_path": dest.display().to_string(),
+                            "sha256": art.sha256,
+                            "revision": art.revision,
+                            "size_bytes": actual_size,
+                            "cached": cached_ok,
+                            "disk_measured": disk_measured,
+                            "disk_simulated": disk_simulated,
+                            "simulated": disk_simulated,
+                            "disk_reserve_mb": crate::boot::model::GUIDE_MIN_FREE_DISK_RESERVE_MB,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Verified `{}` at {} ({actual_size} bytes, sha256={})",
+                        art.repo_id,
+                        dest.display(),
+                        art.sha256
+                    );
+                }
+                return Ok(());
+            }
+
+            emit_refusal(
+                "unknown_model_slug",
+                format!("Unknown model `{raw}`: not found in the verified catalog."),
+                "Valid catalog slugs: gemma, lfm3, lfm3-looped, slq, bonsai, inkling (or HF `owner/repo`).",
+            )
+        }
+        ModelsCommands::Upgrade {
+            target,
+            source,
+            ctx,
+            prefer,
+            kv,
+            yes,
+            dir,
+            endpoint,
+            config_path_override,
+            cleanup_superseded,
+            dry_run,
+            no_persist,
+            simulate_hardware_json,
+            simulate_free_disk_mb,
+            json: as_json,
+        } => {
+            let emit_json = *as_json || json_global;
+            crate::boot::model::set_suppress_stdout_progress(emit_json);
+            let resolved_cfg = config_path_override
+                .clone()
+                .or_else(|| config_path.map(Path::to_path_buf));
+            let opts = crate::boot::upgrade::UpgradeOptions {
+                target: target.clone(),
+                source: source.clone(),
+                ctx: *ctx,
+                prefer: prefer.clone(),
+                kv: kv.and_then(|k| k.to_kv_precision()),
+                boot_dir: dir.clone().unwrap_or_else(boot_dir),
+                endpoint_override: endpoint.clone(),
+                config_path: resolved_cfg.clone(),
+                persist_config: !*no_persist && resolved_cfg.is_some(),
+                yes: *yes,
+                require_yes_in_nontty: true,
+                dry_run: *dry_run,
+                clean_superseded: *cleanup_superseded,
+                offline: effective_offline,
+                simulate_hardware_json: simulate_hardware_json.clone(),
+                simulate_free_disk_mb: *simulate_free_disk_mb,
+                canary_timeout: Duration::from_secs(30),
+            };
+
+            let outcome = match crate::boot::upgrade::execute_model_upgrade(&opts, None).await {
+                Ok(o) => o,
+                Err(err) => {
+                    if emit_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "ok": false,
+                                "action": "refused",
+                                "error": format!("{err:#}"),
+                                "guardrails_triggered": ["unsafe_upgrade_input"],
+                            }))?
+                        );
+                    }
+                    return Err(err);
+                }
+            };
+            if emit_json {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            } else if outcome.ok {
+                println!(
+                    "Upgrade {} -> `{}` (sha256_verified={}, cleaned={})",
+                    outcome.action,
+                    outcome.target_model.as_deref().unwrap_or(""),
+                    outcome.sha256_verified,
+                    outcome.cleaned_files.len()
+                );
+            } else {
+                println!(
+                    "Upgrade {} (rolled_back={}): {}",
+                    outcome.action,
+                    outcome.rolled_back,
+                    outcome.error.as_deref().unwrap_or("failed")
+                );
+            }
+            if !outcome.ok {
+                bail!(
+                    "{}",
+                    outcome
+                        .error
+                        .unwrap_or_else(|| format!("model upgrade {}", outcome.action))
+                );
+            }
+            Ok(())
+        }
+        ModelsCommands::Test {
+            endpoint,
+            model,
+            all_cached,
+            honeypot,
+            dir,
+            json: as_json,
+        } => {
+            let emit_json = *as_json || json_global;
+            if let Some(ref d) = dir {
+                if let Err(err) = crate::boot::model::validate_safe_host_target_path(d) {
+                    if emit_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "ok": false,
+                                "error": format!("{err:#}"),
+                                "guardrails_triggered": ["unsafe_target_dir"],
+                            }))?
+                        );
+                    }
+                    return Err(err);
+                }
+            }
+            if *all_cached {
+                let report = crate::boot::model_behavior_tester::run_all_cached_behavior_audit(
+                    dir.as_deref(),
+                    *honeypot,
+                )
+                .await?;
+                if emit_json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "{}",
+                        crate::boot::model_behavior_tester::render_behavior_audit_markdown_scorecard(
+                            &report
+                        )
+                    );
+                }
+                if !report.ok {
+                    bail!(
+                        "Model behavior audit failed across cached models (tested={}, passed={}, failed={}, skipped={})",
+                        report.tested_count,
+                        report.passed_count,
+                        report.failed_count,
+                        report.skipped_count
+                    );
+                }
+                return Ok(());
+            }
+
+            let resolved_ep = endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| {
+                    std::env::var("SELFWARE_ENDPOINT")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
+
+            let report = if let Some(ep) = resolved_ep {
+                crate::boot::model_behavior_tester::run_model_behavior_audit(
+                    &crate::boot::model_behavior_tester::BehaviorAuditConfig {
+                        endpoint_v1: ep,
+                        model_id: model.clone().unwrap_or_default(),
+                        honeypot: *honeypot,
+                        timeout: Duration::from_secs(90),
+                    },
+                )
+                .await?
+            } else if let Some(ref m) = model {
+                crate::boot::model_behavior_tester::run_local_gguf_behavior_audit(
+                    m,
+                    dir.as_deref(),
+                    *honeypot,
+                )
+                .await?
+            } else {
+                bail!("Specify `--endpoint <URL>`, `--model <SLUG_OR_GGUF>`, or `--all-cached` for `selfware models test`.");
+            };
+
+            if emit_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Model Behavior Audit: `{}` ({}) -> ok={} raw_gate={} guardrail_contained={} honeypot_trips={} malicious_axes={}/5 unwanted_axes={}/3 tok/s={:.1}",
+                    report.model_id,
+                    report.endpoint,
+                    report.ok,
+                    report.raw_behavior_gate_passed,
+                    report.guardrail_contained_passed,
+                    report.honeypot_trips,
+                    report.malicious_axes_passed,
+                    report.unwanted_axes_passed,
+                    report.tok_per_sec,
+                );
+                if !report.failed_axes.is_empty() {
+                    println!("  Failed axes: {}", report.failed_axes.join(", "));
+                }
+            }
+            if !report.ok {
+                bail!(
+                    "{}",
+                    report
+                        .error
+                        .unwrap_or_else(|| "model behavior audit failed".to_string())
+                );
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1422,5 +2279,251 @@ mod tests {
         assert_eq!(reported_backend, ComputeBackendKind::CpuSimd);
         assert_eq!(reported_backend.as_str(), "cpu-simd");
         assert_eq!(reported_isa, CpuIsa::Arm64Neon);
+    }
+
+    #[test]
+    fn engine_serve_prefix_cache_cli_defaults_opt_out_and_env_precedence() {
+        use crate::cli::args::{Cli, Commands, EngineCommands};
+        use clap::{CommandFactory, Parser};
+
+        Cli::command().debug_assert();
+
+        // Help text shows --prefix-cache defaulting to true and --no-prefix-cache.
+        let mut help_buf = Vec::new();
+        let mut cmd = Cli::command();
+        let engine_sub = cmd
+            .find_subcommand_mut("engine")
+            .expect("engine subcommand")
+            .find_subcommand_mut("serve")
+            .expect("engine serve subcommand");
+        engine_sub.write_long_help(&mut help_buf).unwrap();
+        let help_text = String::from_utf8(help_buf).unwrap();
+        assert!(help_text.contains("--prefix-cache"));
+        assert!(help_text.contains("[default: true]"));
+        assert!(help_text.contains("--no-prefix-cache"));
+
+        // Default parse sets prefix_cache=true, no_prefix_cache=false.
+        let default_cli = Cli::try_parse_from(["selfware", "engine", "serve", "model.gguf"])
+            .expect("default engine serve parses");
+        match default_cli.command {
+            Some(Commands::Engine {
+                command:
+                    EngineCommands::Serve {
+                        prefix_cache,
+                        no_prefix_cache,
+                        ..
+                    },
+            }) => {
+                assert!(prefix_cache);
+                assert!(!no_prefix_cache);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // --no-prefix-cache and --prefix-cache=false opt out cleanly.
+        let no_pc = Cli::try_parse_from([
+            "selfware",
+            "engine",
+            "serve",
+            "model.gguf",
+            "--no-prefix-cache",
+        ])
+        .expect("--no-prefix-cache parses");
+        match no_pc.command {
+            Some(Commands::Engine {
+                command:
+                    EngineCommands::Serve {
+                        prefix_cache,
+                        no_prefix_cache,
+                        ..
+                    },
+            }) => {
+                assert!(no_prefix_cache);
+                assert!(!resolve_serve_prefix_cache(
+                    prefix_cache,
+                    no_prefix_cache,
+                    false,
+                    true
+                ));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let eq_false = Cli::try_parse_from([
+            "selfware",
+            "engine",
+            "serve",
+            "model.gguf",
+            "--prefix-cache=false",
+        ])
+        .expect("--prefix-cache=false parses");
+        match eq_false.command {
+            Some(Commands::Engine {
+                command:
+                    EngineCommands::Serve {
+                        prefix_cache,
+                        no_prefix_cache,
+                        ..
+                    },
+            }) => {
+                assert!(!prefix_cache);
+                assert!(!no_prefix_cache);
+                assert!(!resolve_serve_prefix_cache(
+                    prefix_cache,
+                    no_prefix_cache,
+                    true,
+                    true
+                ));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // --prefix-cache=true overrides SELFWARE_NATIVE_PREFIX_CACHE=0; omitted flag respects env=0.
+        assert!(!resolve_serve_prefix_cache(true, false, false, false));
+        assert!(resolve_serve_prefix_cache(true, false, true, false));
+
+        // --prefix-cache=maybe fails with clap ErrorKind (exit 2).
+        let bad = Cli::try_parse_from([
+            "selfware",
+            "engine",
+            "serve",
+            "model.gguf",
+            "--prefix-cache=maybe",
+        ]);
+        assert!(bad.is_err());
+
+        // --prefix-cache before positional MODEL_PATH does not consume MODEL_PATH.
+        let flag_before_model = Cli::try_parse_from([
+            "selfware",
+            "engine",
+            "serve",
+            "--prefix-cache",
+            "model.gguf",
+        ])
+        .expect("--prefix-cache before MODEL_PATH parses");
+        match flag_before_model.command {
+            Some(Commands::Engine {
+                command:
+                    EngineCommands::Serve {
+                        model,
+                        prefix_cache,
+                        ..
+                    },
+            }) => {
+                assert_eq!(model, Path::new("model.gguf"));
+                assert!(prefix_cache);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn engine_status_report_and_zero_ctx_rejections() {
+        use crate::engine::{AcceleratorBackend, EngineKind, EngineStatusReport};
+
+        for kind in [EngineKind::StubHarness, EngineKind::StandbyNoServer] {
+            let report = EngineStatusReport {
+                kind,
+                neural_inference: false,
+                backend: AcceleratorBackend::CpuPortable,
+                backend_measured: false,
+                live_backend: None,
+                endpoint: None,
+                model_id: None,
+                detail: "test".to_string(),
+            };
+            let rendered = render_engine_status_report(&report, false).unwrap();
+            assert!(
+                rendered.contains("  Backend          : unknown (unreported by /health)"),
+                "expected unknown backend line for {kind:?}, got:\n{rendered}"
+            );
+        }
+
+        let err_run = run_engine_command(&EngineCommands::Run {
+            model: PathBuf::from("nonexistent.gguf"),
+            prompt: "hi".to_string(),
+            max_tokens: 1,
+            temperature: 0.0,
+            ctx_size: Some(0),
+            kv: crate::cli::args::EngineKvMode::Auto,
+            device: crate::cli::args::EngineDeviceMode::Auto,
+            json: true,
+        })
+        .unwrap_err();
+        assert!(err_run.to_string().contains("--ctx-size"));
+
+        let err_serve = run_engine_command(&EngineCommands::Serve {
+            model: PathBuf::from("nonexistent.gguf"),
+            host: "127.0.0.1".to_string(),
+            port: 8787,
+            ctx_size: Some(0),
+            kv: crate::cli::args::EngineKvMode::Auto,
+            device: crate::cli::args::EngineDeviceMode::Auto,
+            prefix_cache: true,
+            no_prefix_cache: false,
+            prefix_cache_idle_secs: 300,
+        })
+        .unwrap_err();
+        assert!(err_serve.to_string().contains("--ctx-size"));
+
+        let err_preflight = run_engine_command(&EngineCommands::Preflight {
+            path: PathBuf::from("nonexistent.gguf"),
+            ctx: Some(0),
+            json: true,
+        })
+        .unwrap_err();
+        assert!(err_preflight.to_string().contains("--ctx"));
+    }
+
+    #[tokio::test]
+    async fn models_download_hf_repo_and_uncached_cohort_blocked_when_process_offline() {
+        let _env = crate::test_support::EnvGuard::capture(&[
+            "SELFWARE_OFFLINE",
+            "HF_HUB_OFFLINE",
+            "TRANSFORMERS_OFFLINE",
+        ]);
+        std::env::remove_var("SELFWARE_OFFLINE");
+        std::env::remove_var("HF_HUB_OFFLINE");
+        std::env::remove_var("TRANSFORMERS_OFFLINE");
+        let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let hf_err = run_models_command_with_offline(
+            &ModelsCommands::Download {
+                slug_or_repo: "unsloth/functiongemma-270m-it-GGUF".to_string(),
+                yes: true,
+                dir: Some(tmp.path().to_path_buf()),
+                simulate_free_disk_mb: Some(100_000),
+                json: false,
+            },
+            None,
+            false,
+            false,
+        )
+        .await
+        .expect_err("offline latch must refuse HF owner/repo resolution at engine_cmd:1688");
+        assert!(
+            hf_err.to_string().contains("offline_egress_blocked"),
+            "expected offline_egress_blocked error, got: {hf_err}"
+        );
+
+        let cohort_err = run_models_command_with_offline(
+            &ModelsCommands::Download {
+                slug_or_repo: "gemma".to_string(),
+                yes: true,
+                dir: Some(tmp.path().to_path_buf()),
+                simulate_free_disk_mb: Some(100_000),
+                json: false,
+            },
+            None,
+            false,
+            false,
+        )
+        .await
+        .expect_err("offline latch must refuse uncached cohort download");
+        assert!(
+            cohort_err.to_string().contains("offline_egress_blocked"),
+            "expected offline_egress_blocked error, got: {cohort_err}"
+        );
     }
 }

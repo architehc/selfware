@@ -809,8 +809,9 @@ async fn multimodal_image_url_engine_error_fails_fast_without_500_retries() {
             },
             ContentBlock::ImageUrl {
                 image_url: ImageUrl {
-                    url: "data:image/png;base64,iVBORw0KGgo=".into(),
+                    url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC".into(),
                     detail: None,
+                    measured_tokens: Some(256),
                 },
             },
         ]),

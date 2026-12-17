@@ -2646,6 +2646,169 @@ impl PagedKvLayer {
             return Ok(());
         }
 
+        #[cfg(target_arch = "x86_64")]
+        let use_x86_avx512 = isa == CpuIsa::X86Avx512Vnni
+            && q_rot.len() <= STACK_HEAD_SCRATCH_CAP
+            && crate::engine::quant_kernels::host_has_avx512_vnni();
+        #[cfg(target_arch = "x86_64")]
+        let use_x86_avx2 = !use_x86_avx512
+            && matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
+            && q_rot.len() <= STACK_HEAD_SCRATCH_CAP
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma");
+
+        #[cfg(target_arch = "x86_64")]
+        if use_x86_avx512 || use_x86_avx2 {
+            let q_quant = QueryQ15Block32::from_f32_slice(q_rot);
+            while cur < end {
+                let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+                let KvPageData::Bytes { k, v } = &page.data else {
+                    unreachable!("typed page storage matches precision");
+                };
+                let head_stride = page.k_head_stride;
+                let tok_stride = page.n_kv_heads * head_stride;
+                let mut off = (tok_in_page * page.n_kv_heads + kv_head) * head_stride;
+                let k_base = k.as_ptr();
+                let v_base = v.as_ptr();
+
+                let mut t = 0usize;
+                while t + 4 <= run_len {
+                    let mut dots = unsafe {
+                        if t + 8 <= run_len {
+                            let pf = off + 4 * tok_stride;
+                            prefetch_l1(k_base.add(pf));
+                            prefetch_l1(k_base.add(pf + tok_stride));
+                            prefetch_l1(k_base.add(pf + 2 * tok_stride));
+                            prefetch_l1(k_base.add(pf + 3 * tok_stride));
+                        }
+                        let k_ptrs = [
+                            k_base.add(off),
+                            k_base.add(off + tok_stride),
+                            k_base.add(off + 2 * tok_stride),
+                            k_base.add(off + 3 * tok_stride),
+                        ];
+                        if use_x86_avx512 {
+                            dot4_q4_0_q15_avx512(k_ptrs, &q_quant)
+                        } else {
+                            dot4_q4_0_q15_avx2(k_ptrs, &q_quant)
+                        }
+                    };
+                    for lane in 0..4 {
+                        let k_tok =
+                            &k[off + lane * tok_stride..off + lane * tok_stride + head_stride];
+                        dots[lane] += gsq_salient_dot(&k_tok[bulk_bytes..], q_pad, n_groups);
+                    }
+
+                    let s = [
+                        apply_logit_softcap(dots[0] * scale, softcap),
+                        apply_logit_softcap(dots[1] * scale, softcap),
+                        apply_logit_softcap(dots[2] * scale, softcap),
+                        apply_logit_softcap(dots[3] * scale, softcap),
+                    ];
+                    if let Some((alpha, w)) = online_softmax_step4(s, &mut m_max, &mut l_sum) {
+                        if alpha == 0.0 {
+                            out_sal.fill(0.0);
+                        } else if alpha != 1.0 {
+                            scale_f32_slice(out_sal, alpha, isa);
+                        }
+                        unsafe {
+                            if t + 8 <= run_len {
+                                let pf = off + 4 * tok_stride;
+                                prefetch_l1(v_base.add(pf));
+                                prefetch_l1(v_base.add(pf + tok_stride));
+                                prefetch_l1(v_base.add(pf + 2 * tok_stride));
+                                prefetch_l1(v_base.add(pf + 3 * tok_stride));
+                            }
+                            let v_ptrs = [
+                                v_base.add(off),
+                                v_base.add(off + tok_stride),
+                                v_base.add(off + 2 * tok_stride),
+                                v_base.add(off + 3 * tok_stride),
+                            ];
+                            if use_x86_avx512 {
+                                axpy4_q4_0_f32_avx512(v_ptrs, alpha, w, out_rot, n_q4_blocks);
+                            } else {
+                                axpy4_q4_0_f32_avx2(v_ptrs, alpha, w, out_rot, n_q4_blocks);
+                            }
+                        }
+                        for (lane, &wt) in w.iter().enumerate() {
+                            if wt > 0.0 {
+                                let v_tok = &v[off + lane * tok_stride
+                                    ..off + lane * tok_stride + head_stride];
+                                gsq_salient_axpy(&v_tok[bulk_bytes..], wt, out_sal, n_groups);
+                            }
+                        }
+                    }
+
+                    off += 4 * tok_stride;
+                    t += 4;
+                }
+
+                while t < run_len {
+                    let bulk_dot = unsafe {
+                        if use_x86_avx512 {
+                            dot1_q4_0_q15_avx512(k_base.add(off), &q_quant)
+                        } else {
+                            dot1_q4_0_q15_avx2(k_base.add(off), &q_quant)
+                        }
+                    };
+                    let dot = bulk_dot
+                        + gsq_salient_dot(&k[off + bulk_bytes..off + head_stride], q_pad, n_groups);
+                    let s = apply_logit_softcap(dot * scale, softcap);
+                    if s > m_max {
+                        if l_sum > 0.0 {
+                            let alpha = (m_max - s).exp();
+                            if alpha == 0.0 {
+                                out_rot.fill(0.0);
+                                out_sal.fill(0.0);
+                            } else {
+                                scale_f32_slice(out_rot, alpha, isa);
+                                scale_f32_slice(out_sal, alpha, isa);
+                            }
+                            l_sum = l_sum * alpha + 1.0;
+                        } else {
+                            l_sum = 1.0;
+                        }
+                        m_max = s;
+                        axpy_q4_0_f32(&v[off..off + bulk_bytes], 1.0, out_rot, isa)?;
+                        gsq_salient_axpy(
+                            &v[off + bulk_bytes..off + head_stride],
+                            1.0,
+                            out_sal,
+                            n_groups,
+                        );
+                    } else if s.is_finite() || m_max.is_finite() {
+                        let w = (s - m_max).exp();
+                        if w > 0.0 {
+                            l_sum += w;
+                            axpy_q4_0_f32(&v[off..off + bulk_bytes], w, out_rot, isa)?;
+                            gsq_salient_axpy(
+                                &v[off + bulk_bytes..off + head_stride],
+                                w,
+                                out_sal,
+                                n_groups,
+                            );
+                        }
+                    }
+                    off += tok_stride;
+                    t += 1;
+                }
+                cur += run_len;
+            }
+
+            if l_sum > 0.0 {
+                let inv_l = 1.0 / l_sum;
+                scale_f32_slice(out_rot, inv_l, isa);
+                fwht_normalized_inplace_simd(out_rot, self.rot_block_size, isa)?;
+                for d in 0..self.head_dim {
+                    out_head[d] = out_rot[d] + out_sal[d] * inv_l;
+                }
+            } else {
+                out_head.fill(0.0);
+            }
+            return Ok(());
+        }
+
         while cur < end {
             let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
             let KvPageData::Bytes { k, v } = &page.data else {
@@ -2952,6 +3115,140 @@ impl PagedKvLayer {
             return Ok(());
         }
 
+        #[cfg(target_arch = "x86_64")]
+        let use_x86_avx512 = isa == CpuIsa::X86Avx512Vnni
+            && q_rot.len() <= STACK_HEAD_SCRATCH_CAP
+            && crate::engine::quant_kernels::host_has_avx512_vnni();
+        #[cfg(target_arch = "x86_64")]
+        let use_x86_avx2 = !use_x86_avx512
+            && matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
+            && q_rot.len() <= STACK_HEAD_SCRATCH_CAP
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma");
+
+        #[cfg(target_arch = "x86_64")]
+        if use_x86_avx512 || use_x86_avx2 {
+            let q_quant = QueryQ15Block32::from_f32_slice(q_rot);
+            let n_blocks = q_quant.n_blocks;
+
+            while cur < end {
+                let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+                let KvPageData::Bytes { k, v } = &page.data else {
+                    unreachable!("typed page storage matches precision");
+                };
+                let k_head_stride = page.k_head_stride;
+                let v_head_stride = page.v_head_stride;
+                let k_tok_stride = page.n_kv_heads * k_head_stride;
+                let v_tok_stride = page.n_kv_heads * v_head_stride;
+                let mut k_off = (tok_in_page * page.n_kv_heads + kv_head) * k_head_stride;
+                let mut v_off = (tok_in_page * page.n_kv_heads + kv_head) * v_head_stride;
+                let k_base = k.as_ptr();
+                let v_base = v.as_ptr();
+
+                let mut t = 0usize;
+                while t + 4 <= run_len {
+                    let dots = unsafe {
+                        if t + 8 <= run_len {
+                            let pf_k = k_off + 4 * k_tok_stride;
+                            prefetch_l1(k_base.add(pf_k));
+                            prefetch_l1(k_base.add(pf_k + k_tok_stride));
+                            prefetch_l1(k_base.add(pf_k + 2 * k_tok_stride));
+                            prefetch_l1(k_base.add(pf_k + 3 * k_tok_stride));
+                        }
+                        let k_ptrs = [
+                            k_base.add(k_off),
+                            k_base.add(k_off + k_tok_stride),
+                            k_base.add(k_off + 2 * k_tok_stride),
+                            k_base.add(k_off + 3 * k_tok_stride),
+                        ];
+                        if use_x86_avx512 {
+                            dot4_q4_0_q15_avx512(k_ptrs, &q_quant)
+                        } else {
+                            dot4_q4_0_q15_avx2(k_ptrs, &q_quant)
+                        }
+                    };
+
+                    let s = [
+                        apply_logit_softcap(dots[0] * scale, softcap),
+                        apply_logit_softcap(dots[1] * scale, softcap),
+                        apply_logit_softcap(dots[2] * scale, softcap),
+                        apply_logit_softcap(dots[3] * scale, softcap),
+                    ];
+                    if let Some((alpha, w)) = online_softmax_step4(s, &mut m_max, &mut l_sum) {
+                        unsafe {
+                            if t + 8 <= run_len {
+                                let pf_v = v_off + 4 * v_tok_stride;
+                                prefetch_l1(v_base.add(pf_v));
+                                prefetch_l1(v_base.add(pf_v + v_tok_stride));
+                                prefetch_l1(v_base.add(pf_v + 2 * v_tok_stride));
+                                prefetch_l1(v_base.add(pf_v + 3 * v_tok_stride));
+                            }
+                            let v_ptrs = [
+                                v_base.add(v_off),
+                                v_base.add(v_off + v_tok_stride),
+                                v_base.add(v_off + 2 * v_tok_stride),
+                                v_base.add(v_off + 3 * v_tok_stride),
+                            ];
+                            if use_x86_avx512 {
+                                axpy4_q4_0_f32_avx512(v_ptrs, alpha, w, out_rot, n_blocks);
+                            } else {
+                                axpy4_q4_0_f32_avx2(v_ptrs, alpha, w, out_rot, n_blocks);
+                            }
+                        }
+                    }
+
+                    k_off += 4 * k_tok_stride;
+                    v_off += 4 * v_tok_stride;
+                    t += 4;
+                }
+
+                while t < run_len {
+                    let dot = unsafe {
+                        if use_x86_avx512 {
+                            dot1_q4_0_q15_avx512(k_base.add(k_off), &q_quant)
+                        } else {
+                            dot1_q4_0_q15_avx2(k_base.add(k_off), &q_quant)
+                        }
+                    };
+                    let s = apply_logit_softcap(dot * scale, softcap);
+                    if s > m_max {
+                        if l_sum > 0.0 {
+                            let alpha = (m_max - s).exp();
+                            if alpha == 0.0 {
+                                out_rot.fill(0.0);
+                            } else {
+                                scale_f32_slice(out_rot, alpha, isa);
+                            }
+                            l_sum = l_sum * alpha + 1.0;
+                        } else {
+                            l_sum = 1.0;
+                        }
+                        m_max = s;
+                        axpy_q4_0_f32(&v[v_off..v_off + v_head_stride], 1.0, out_rot, isa)?;
+                    } else if s.is_finite() || m_max.is_finite() {
+                        let w = (s - m_max).exp();
+                        if w > 0.0 {
+                            l_sum += w;
+                            axpy_q4_0_f32(&v[v_off..v_off + v_head_stride], w, out_rot, isa)?;
+                        }
+                    }
+                    k_off += k_tok_stride;
+                    v_off += v_tok_stride;
+                    t += 1;
+                }
+                cur += run_len;
+            }
+
+            if l_sum > 0.0 {
+                scale_f32_slice(out_rot, 1.0 / l_sum, isa);
+                fwht_normalized_inplace_simd(out_rot, self.rot_block_size, isa)?;
+                out_head.copy_from_slice(&out_rot[..self.head_dim]);
+            } else {
+                out_head.fill(0.0);
+            }
+            return Ok(());
+        }
+
         while cur < end {
             let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
             let KvPageData::Bytes { k, v } = &page.data else {
@@ -3167,6 +3464,140 @@ impl PagedKvLayer {
                 while t < run_len {
                     // SAFETY: `t < run_len` implies `k_off + k_head_stride <= k.len()`.
                     let dot = unsafe { dot1_q4_0_q15_neon_dotprod(k_base.add(k_off), &q_quant) };
+                    let s = apply_logit_softcap(dot * scale, softcap);
+                    if s > m_max {
+                        if l_sum > 0.0 {
+                            let alpha = (m_max - s).exp();
+                            if alpha == 0.0 {
+                                out_rot.fill(0.0);
+                            } else {
+                                scale_f32_slice(out_rot, alpha, isa);
+                            }
+                            l_sum = l_sum * alpha + 1.0;
+                        } else {
+                            l_sum = 1.0;
+                        }
+                        m_max = s;
+                        axpy_q2_0_lloyd_f32(&v[v_off..v_off + v_head_stride], 1.0, out_rot, isa)?;
+                    } else if s.is_finite() || m_max.is_finite() {
+                        let w = (s - m_max).exp();
+                        if w > 0.0 {
+                            l_sum += w;
+                            axpy_q2_0_lloyd_f32(&v[v_off..v_off + v_head_stride], w, out_rot, isa)?;
+                        }
+                    }
+                    k_off += k_tok_stride;
+                    v_off += v_tok_stride;
+                    t += 1;
+                }
+                cur += run_len;
+            }
+
+            if l_sum > 0.0 {
+                scale_f32_slice(out_rot, 1.0 / l_sum, isa);
+                fwht_normalized_inplace_simd(out_rot, self.rot_block_size, isa)?;
+                out_head.copy_from_slice(&out_rot[..self.head_dim]);
+            } else {
+                out_head.fill(0.0);
+            }
+            return Ok(());
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        let use_x86_avx512 = isa == CpuIsa::X86Avx512Vnni
+            && q_rot.len() <= STACK_HEAD_SCRATCH_CAP
+            && crate::engine::quant_kernels::host_has_avx512_vnni();
+        #[cfg(target_arch = "x86_64")]
+        let use_x86_avx2 = !use_x86_avx512
+            && matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
+            && q_rot.len() <= STACK_HEAD_SCRATCH_CAP
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma");
+
+        #[cfg(target_arch = "x86_64")]
+        if use_x86_avx512 || use_x86_avx2 {
+            let q_quant = QueryQ15Block32::from_f32_slice(q_rot);
+            let n_v_blocks = q_rot.len() / QK_Q2_0;
+
+            while cur < end {
+                let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+                let KvPageData::Bytes { k, v } = &page.data else {
+                    unreachable!("typed page storage matches precision");
+                };
+                let k_head_stride = page.k_head_stride;
+                let v_head_stride = page.v_head_stride;
+                let k_tok_stride = page.n_kv_heads * k_head_stride;
+                let v_tok_stride = page.n_kv_heads * v_head_stride;
+                let mut k_off = (tok_in_page * page.n_kv_heads + kv_head) * k_head_stride;
+                let mut v_off = (tok_in_page * page.n_kv_heads + kv_head) * v_head_stride;
+                let k_base = k.as_ptr();
+                let v_base = v.as_ptr();
+
+                let mut t = 0usize;
+                while t + 4 <= run_len {
+                    let dots = unsafe {
+                        if t + 8 <= run_len {
+                            let pf_k = k_off + 4 * k_tok_stride;
+                            prefetch_l1(k_base.add(pf_k));
+                            prefetch_l1(k_base.add(pf_k + k_tok_stride));
+                            prefetch_l1(k_base.add(pf_k + 2 * k_tok_stride));
+                            prefetch_l1(k_base.add(pf_k + 3 * k_tok_stride));
+                        }
+                        let k_ptrs = [
+                            k_base.add(k_off),
+                            k_base.add(k_off + k_tok_stride),
+                            k_base.add(k_off + 2 * k_tok_stride),
+                            k_base.add(k_off + 3 * k_tok_stride),
+                        ];
+                        if use_x86_avx512 {
+                            dot4_q4_0_q15_avx512(k_ptrs, &q_quant)
+                        } else {
+                            dot4_q4_0_q15_avx2(k_ptrs, &q_quant)
+                        }
+                    };
+
+                    let s = [
+                        apply_logit_softcap(dots[0] * scale, softcap),
+                        apply_logit_softcap(dots[1] * scale, softcap),
+                        apply_logit_softcap(dots[2] * scale, softcap),
+                        apply_logit_softcap(dots[3] * scale, softcap),
+                    ];
+                    if let Some((alpha, w)) = online_softmax_step4(s, &mut m_max, &mut l_sum) {
+                        unsafe {
+                            if t + 8 <= run_len {
+                                let pf_v = v_off + 4 * v_tok_stride;
+                                prefetch_l1(v_base.add(pf_v));
+                                prefetch_l1(v_base.add(pf_v + v_tok_stride));
+                                prefetch_l1(v_base.add(pf_v + 2 * v_tok_stride));
+                                prefetch_l1(v_base.add(pf_v + 3 * v_tok_stride));
+                            }
+                            let v_ptrs = [
+                                v_base.add(v_off),
+                                v_base.add(v_off + v_tok_stride),
+                                v_base.add(v_off + 2 * v_tok_stride),
+                                v_base.add(v_off + 3 * v_tok_stride),
+                            ];
+                            if use_x86_avx512 {
+                                axpy4_q2_0_lloyd_f32_avx512(v_ptrs, alpha, w, out_rot, n_v_blocks);
+                            } else {
+                                axpy4_q2_0_lloyd_f32_avx2(v_ptrs, alpha, w, out_rot, n_v_blocks);
+                            }
+                        }
+                    }
+
+                    k_off += 4 * k_tok_stride;
+                    v_off += 4 * v_tok_stride;
+                    t += 4;
+                }
+
+                while t < run_len {
+                    let dot = unsafe {
+                        if use_x86_avx512 {
+                            dot1_q4_0_q15_avx512(k_base.add(k_off), &q_quant)
+                        } else {
+                            dot1_q4_0_q15_avx2(k_base.add(k_off), &q_quant)
+                        }
+                    };
                     let s = apply_logit_softcap(dot * scale, softcap);
                     if s > m_max {
                         if l_sum > 0.0 {
@@ -3425,6 +3856,135 @@ impl PagedKvLayer {
                     // SAFETY: `t < run_len` implies `off + head_stride <= k.len()`.
                     let dot =
                         unsafe { dot1_q2_0_lloyd_q15_neon_dotprod(k_base.add(off), &q_quant) };
+                    let s = apply_logit_softcap(dot * scale, softcap);
+                    if s > m_max {
+                        if l_sum > 0.0 {
+                            let alpha = (m_max - s).exp();
+                            if alpha == 0.0 {
+                                out_rot.fill(0.0);
+                            } else {
+                                scale_f32_slice(out_rot, alpha, isa);
+                            }
+                            l_sum = l_sum * alpha + 1.0;
+                        } else {
+                            l_sum = 1.0;
+                        }
+                        m_max = s;
+                        axpy_q2_0_lloyd_f32(&v[off..off + head_stride], 1.0, out_rot, isa)?;
+                    } else if s.is_finite() || m_max.is_finite() {
+                        let w = (s - m_max).exp();
+                        if w > 0.0 {
+                            l_sum += w;
+                            axpy_q2_0_lloyd_f32(&v[off..off + head_stride], w, out_rot, isa)?;
+                        }
+                    }
+                    off += tok_stride;
+                    t += 1;
+                }
+                cur += run_len;
+            }
+
+            if l_sum > 0.0 {
+                scale_f32_slice(out_rot, 1.0 / l_sum, isa);
+                fwht_normalized_inplace_simd(out_rot, self.rot_block_size, isa)?;
+                out_head.copy_from_slice(&out_rot[..self.head_dim]);
+            } else {
+                out_head.fill(0.0);
+            }
+            return Ok(());
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        let use_x86_avx512 = isa == CpuIsa::X86Avx512Vnni
+            && q_rot.len() <= STACK_HEAD_SCRATCH_CAP
+            && crate::engine::quant_kernels::host_has_avx512_vnni();
+        #[cfg(target_arch = "x86_64")]
+        let use_x86_avx2 = !use_x86_avx512
+            && matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
+            && q_rot.len() <= STACK_HEAD_SCRATCH_CAP
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma");
+
+        #[cfg(target_arch = "x86_64")]
+        if use_x86_avx512 || use_x86_avx2 {
+            let q_quant = QueryQ15Block64::from_f32_slice(q_rot);
+            let n_blocks = q_quant.n_blocks;
+
+            while cur < end {
+                let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+                let KvPageData::Bytes { k, v } = &page.data else {
+                    unreachable!("typed page storage matches precision");
+                };
+                let head_stride = page.k_head_stride;
+                let tok_stride = page.n_kv_heads * head_stride;
+                let mut off = (tok_in_page * page.n_kv_heads + kv_head) * head_stride;
+                let k_base = k.as_ptr();
+                let v_base = v.as_ptr();
+
+                let mut t = 0usize;
+                while t + 4 <= run_len {
+                    let dots = unsafe {
+                        if t + 8 <= run_len {
+                            let pf = off + 4 * tok_stride;
+                            prefetch_l1(k_base.add(pf));
+                            prefetch_l1(k_base.add(pf + tok_stride));
+                            prefetch_l1(k_base.add(pf + 2 * tok_stride));
+                            prefetch_l1(k_base.add(pf + 3 * tok_stride));
+                        }
+                        let k_ptrs = [
+                            k_base.add(off),
+                            k_base.add(off + tok_stride),
+                            k_base.add(off + 2 * tok_stride),
+                            k_base.add(off + 3 * tok_stride),
+                        ];
+                        if use_x86_avx512 {
+                            dot4_q2_0_lloyd_q15_avx512(k_ptrs, &q_quant)
+                        } else {
+                            dot4_q2_0_lloyd_q15_avx2(k_ptrs, &q_quant)
+                        }
+                    };
+
+                    let s = [
+                        apply_logit_softcap(dots[0] * scale, softcap),
+                        apply_logit_softcap(dots[1] * scale, softcap),
+                        apply_logit_softcap(dots[2] * scale, softcap),
+                        apply_logit_softcap(dots[3] * scale, softcap),
+                    ];
+                    if let Some((alpha, w)) = online_softmax_step4(s, &mut m_max, &mut l_sum) {
+                        unsafe {
+                            if t + 8 <= run_len {
+                                let pf = off + 4 * tok_stride;
+                                prefetch_l1(v_base.add(pf));
+                                prefetch_l1(v_base.add(pf + tok_stride));
+                                prefetch_l1(v_base.add(pf + 2 * tok_stride));
+                                prefetch_l1(v_base.add(pf + 3 * tok_stride));
+                            }
+                            let v_ptrs = [
+                                v_base.add(off),
+                                v_base.add(off + tok_stride),
+                                v_base.add(off + 2 * tok_stride),
+                                v_base.add(off + 3 * tok_stride),
+                            ];
+                            if use_x86_avx512 {
+                                axpy4_q2_0_lloyd_f32_avx512(v_ptrs, alpha, w, out_rot, n_blocks);
+                            } else {
+                                axpy4_q2_0_lloyd_f32_avx2(v_ptrs, alpha, w, out_rot, n_blocks);
+                            }
+                        }
+                    }
+
+                    off += 4 * tok_stride;
+                    t += 4;
+                }
+
+                while t < run_len {
+                    let dot = unsafe {
+                        if use_x86_avx512 {
+                            dot1_q2_0_lloyd_q15_avx512(k_base.add(off), &q_quant)
+                        } else {
+                            dot1_q2_0_lloyd_q15_avx2(k_base.add(off), &q_quant)
+                        }
+                    };
                     let s = apply_logit_softcap(dot * scale, softcap);
                     if s > m_max {
                         if l_sum > 0.0 {
@@ -4201,8 +4761,9 @@ pub fn fwht_normalized_inplace_simd(
         if isa == CpuIsa::X86Avx512Vnni
             && block_size >= 16
             && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx2")
         {
-            // SAFETY: AVX-512F detected above and `block_size >= 16` power-of-two dividing `data.len()`.
+            // SAFETY: AVX-512F and AVX2 detected above and `block_size >= 16` power-of-two dividing `data.len()`.
             unsafe { fwht_normalized_inplace_avx512(data, block_size) };
             return Ok(());
         }
@@ -4236,8 +4797,11 @@ fn fwht_normalized_inplace_auto(data: &mut [f32], block_size: usize) -> Result<(
     #[cfg(target_arch = "x86_64")]
     {
         if block_size.is_power_of_two() && data.len().is_multiple_of(block_size) {
-            if block_size >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
-                // SAFETY: AVX-512F detected above and `block_size` divides `data.len()`.
+            if block_size >= 16
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx2")
+            {
+                // SAFETY: AVX-512F and AVX2 detected above and `block_size` divides `data.len()`.
                 unsafe { fwht_normalized_inplace_avx512(data, block_size) };
                 return Ok(());
             }
@@ -4420,7 +4984,7 @@ unsafe fn fwht_normalized_inplace_avx2(data: &mut [f32], block_size: usize) {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,avx2")]
 unsafe fn fwht_normalized_inplace_avx512(data: &mut [f32], block_size: usize) {
     use std::arch::x86_64::*;
     // Fuse stages h = 1, 2, 4 via AVX2 8-wide butterflies, then run 512-bit zmm
@@ -4874,8 +5438,11 @@ pub fn vec_dot_q2_0_lloyd_f32(q2_bytes: &[u8], x: &[f32], isa: CpuIsa) -> Result
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if isa == CpuIsa::X86Avx512Vnni && std::arch::is_x86_feature_detected!("avx512f") {
-            // SAFETY: AVX-512F checked above and slice lengths verified for `n_blocks`.
+        if isa == CpuIsa::X86Avx512Vnni
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            // SAFETY: AVX-512F and F16C checked above and slice lengths verified for `n_blocks`.
             return Ok(unsafe { vec_dot_q2_0_lloyd_f32_avx512(q2_bytes, x, n_blocks) });
         }
         if matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
@@ -4960,8 +5527,11 @@ pub fn axpy_q2_0_lloyd_f32(
         }
         #[cfg(target_arch = "x86_64")]
         {
-            if isa == CpuIsa::X86Avx512Vnni && std::arch::is_x86_feature_detected!("avx512f") {
-                // SAFETY: AVX-512F checked above and `full_blocks` bounds verified.
+            if isa == CpuIsa::X86Avx512Vnni
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("f16c")
+            {
+                // SAFETY: AVX-512F and F16C checked above and `full_blocks` bounds verified.
                 unsafe { axpy_q2_0_lloyd_f32_avx512(q2_bytes, weight, out, full_blocks) };
                 used_simd = true;
             } else if matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
@@ -5040,7 +5610,7 @@ unsafe fn vec_dot_q2_0_lloyd_f32_avx2(q2_bytes: &[u8], x: &[f32], n_blocks: usiz
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,f16c")]
 unsafe fn vec_dot_q2_0_lloyd_f32_avx512(q2_bytes: &[u8], x: &[f32], n_blocks: usize) -> f32 {
     use std::arch::x86_64::*;
     let [c0, c1, c2, c3] = LLOYD_MAX_Q2_CENTROIDS;
@@ -5118,7 +5688,7 @@ unsafe fn axpy_q2_0_lloyd_f32_avx2(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,f16c")]
 unsafe fn axpy_q2_0_lloyd_f32_avx512(
     q2_bytes: &[u8],
     weight: f32,
@@ -5592,17 +6162,21 @@ unsafe fn prefetch_l1(ptr: *const u8) {
 }
 
 /// Stack-allocated split-`i8` (`Q8_0` high byte + residual `i8` low byte =
-/// 15-bit precision) rotated query buffer for 32-element `Q4_0` NEON `sdot`
-/// FlashAttention (`< 5e-6` parity with `f32` dot products).
-#[cfg(target_arch = "aarch64")]
+/// 15-bit precision) rotated query buffer for 32-element `Q4_0` NEON `sdot` /
+/// `x86_64` VNNI+AVX2 FlashAttention (`< 5e-6` parity with `f32` dot products).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", test))]
+#[repr(C, align(32))]
+#[allow(dead_code)]
 struct QueryQ15Block32 {
     q_hi: [i8; STACK_HEAD_SCRATCH_CAP],
     q_lo: [i8; STACK_HEAD_SCRATCH_CAP],
     scales_lo: [f32; STACK_HEAD_SCRATCH_CAP / QK_Q4_0],
+    sum_hi: [i32; STACK_HEAD_SCRATCH_CAP / QK_Q4_0],
+    sum_lo: [i32; STACK_HEAD_SCRATCH_CAP / QK_Q4_0],
     n_blocks: usize,
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", test))]
 impl QueryQ15Block32 {
     #[inline]
     fn from_f32_slice(q_rot: &[f32]) -> Self {
@@ -5610,6 +6184,8 @@ impl QueryQ15Block32 {
         let mut q_hi = [0i8; STACK_HEAD_SCRATCH_CAP];
         let mut q_lo = [0i8; STACK_HEAD_SCRATCH_CAP];
         let mut scales_lo = [0.0f32; STACK_HEAD_SCRATCH_CAP / QK_Q4_0];
+        let mut sum_hi = [0i32; STACK_HEAD_SCRATCH_CAP / QK_Q4_0];
+        let mut sum_lo = [0i32; STACK_HEAD_SCRATCH_CAP / QK_Q4_0];
 
         for (b, scale_slot) in scales_lo.iter_mut().enumerate().take(n_blocks) {
             let base = b * QK_Q4_0;
@@ -5623,6 +6199,8 @@ impl QueryQ15Block32 {
             let d_lo = d_hi * (1.0 / 256.0);
             let inv_d_lo = 1.0 / d_lo;
             *scale_slot = d_lo;
+            let mut s_hi = 0i32;
+            let mut s_lo = 0i32;
             for i in 0..QK_Q4_0 {
                 let v = src[i];
                 let hi = (v * inv_d_hi).round().clamp(-127.0, 127.0) as i8;
@@ -5630,13 +6208,19 @@ impl QueryQ15Block32 {
                 let lo = (rem * inv_d_lo).round().clamp(-127.0, 127.0) as i8;
                 q_hi[base + i] = hi;
                 q_lo[base + i] = lo;
+                s_hi += i32::from(hi);
+                s_lo += i32::from(lo);
             }
+            sum_hi[b] = s_hi;
+            sum_lo[b] = s_lo;
         }
 
         Self {
             q_hi,
             q_lo,
             scales_lo,
+            sum_hi,
+            sum_lo,
             n_blocks,
         }
     }
@@ -5725,16 +6309,21 @@ unsafe fn dot1_q4_0_q15_neon_dotprod(k_ptr: *const u8, q: &QueryQ15Block32) -> f
 }
 
 /// Stack-allocated split-`i8` (15-bit precision) rotated query buffer for
-/// 64-element Gaussian Lloyd-Max `Q2_0` NEON `sdot` FlashAttention.
-#[cfg(target_arch = "aarch64")]
+/// 64-element Gaussian Lloyd-Max `Q2_0` NEON `sdot` / `x86_64` VNNI+AVX2
+/// FlashAttention.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", test))]
+#[repr(C, align(32))]
+#[allow(dead_code)]
 struct QueryQ15Block64 {
     q_hi: [i8; STACK_HEAD_SCRATCH_CAP],
     q_lo: [i8; STACK_HEAD_SCRATCH_CAP],
     scales_lo: [f32; STACK_HEAD_SCRATCH_CAP / QK_Q2_0],
+    sum_hi: [i32; STACK_HEAD_SCRATCH_CAP / QK_Q2_0],
+    sum_lo: [i32; STACK_HEAD_SCRATCH_CAP / QK_Q2_0],
     n_blocks: usize,
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", test))]
 impl QueryQ15Block64 {
     #[inline]
     fn from_f32_slice(q_rot: &[f32]) -> Self {
@@ -5742,6 +6331,8 @@ impl QueryQ15Block64 {
         let mut q_hi = [0i8; STACK_HEAD_SCRATCH_CAP];
         let mut q_lo = [0i8; STACK_HEAD_SCRATCH_CAP];
         let mut scales_lo = [0.0f32; STACK_HEAD_SCRATCH_CAP / QK_Q2_0];
+        let mut sum_hi = [0i32; STACK_HEAD_SCRATCH_CAP / QK_Q2_0];
+        let mut sum_lo = [0i32; STACK_HEAD_SCRATCH_CAP / QK_Q2_0];
 
         for (b, scale_slot) in scales_lo.iter_mut().enumerate().take(n_blocks) {
             let base = b * QK_Q2_0;
@@ -5755,6 +6346,8 @@ impl QueryQ15Block64 {
             let d_lo = d_hi * (1.0 / 256.0);
             let inv_d_lo = 1.0 / d_lo;
             *scale_slot = d_lo;
+            let mut s_hi = 0i32;
+            let mut s_lo = 0i32;
             for i in 0..QK_Q2_0 {
                 let v = src[i];
                 let hi = (v * inv_d_hi).round().clamp(-127.0, 127.0) as i8;
@@ -5762,13 +6355,19 @@ impl QueryQ15Block64 {
                 let lo = (rem * inv_d_lo).round().clamp(-127.0, 127.0) as i8;
                 q_hi[base + i] = hi;
                 q_lo[base + i] = lo;
+                s_hi += i32::from(hi);
+                s_lo += i32::from(lo);
             }
+            sum_hi[b] = s_hi;
+            sum_lo[b] = s_lo;
         }
 
         Self {
             q_hi,
             q_lo,
             scales_lo,
+            sum_hi,
+            sum_lo,
             n_blocks,
         }
     }
@@ -6454,6 +7053,854 @@ unsafe fn axpy4_q2_0_lloyd_f32_neon(
             vst1q_f32(op.add(4), o1);
             vst1q_f32(op.add(8), o2);
             vst1q_f32(op.add(12), o3);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn prefetch_l1(ptr: *const u8) {
+    use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+    _mm_prefetch::<_MM_HINT_T0>(ptr as *const i8);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn kv_avx2_hsum_i32_128(v: std::arch::x86_64::__m128i) -> i32 {
+    use std::arch::x86_64::*;
+    let shuf = _mm_shuffle_epi32::<0b01_00_11_10>(v);
+    let sum64 = _mm_add_epi32(v, shuf);
+    let shuf2 = _mm_shuffle_epi32::<0b00_00_00_01>(sum64);
+    let sum32 = _mm_add_epi32(sum64, shuf2);
+    _mm_cvtsi128_si32(sum32)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn kv_avx2_hsum_i32(v: std::arch::x86_64::__m256i) -> i32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extracti128_si256::<1>(v);
+    let lo = _mm256_castsi256_si128(v);
+    kv_avx2_hsum_i32_128(_mm_add_epi32(lo, hi))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn kv_avx2_hsum_i32_4x8(
+    a: std::arch::x86_64::__m256i,
+    b: std::arch::x86_64::__m256i,
+    c: std::arch::x86_64::__m256i,
+    d: std::arch::x86_64::__m256i,
+) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    let a4 = _mm_add_epi32(_mm256_castsi256_si128(a), _mm256_extracti128_si256::<1>(a));
+    let b4 = _mm_add_epi32(_mm256_castsi256_si128(b), _mm256_extracti128_si256::<1>(b));
+    let c4 = _mm_add_epi32(_mm256_castsi256_si128(c), _mm256_extracti128_si256::<1>(c));
+    let d4 = _mm_add_epi32(_mm256_castsi256_si128(d), _mm256_extracti128_si256::<1>(d));
+    let ab = _mm_add_epi32(_mm_unpacklo_epi32(a4, b4), _mm_unpackhi_epi32(a4, b4));
+    let cd = _mm_add_epi32(_mm_unpacklo_epi32(c4, d4), _mm_unpackhi_epi32(c4, d4));
+    _mm_add_epi32(_mm_unpacklo_epi64(ab, cd), _mm_unpackhi_epi64(ab, cd))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,f16c")]
+#[inline]
+unsafe fn kv_avx512_f16x4_to_ps(bits: [u16; 4]) -> std::arch::x86_64::__m128 {
+    use std::arch::x86_64::*;
+    let packed = u64::from(bits[0])
+        | (u64::from(bits[1]) << 16)
+        | (u64::from(bits[2]) << 32)
+        | (u64::from(bits[3]) << 48);
+    _mm_cvtph_ps(_mm_cvtsi64_si128(packed as i64))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn kv_avx2_f16x4_to_ps(bits: [u16; 4]) -> std::arch::x86_64::__m128 {
+    use std::arch::x86_64::*;
+    _mm_setr_ps(
+        f16_to_f32(bits[0]),
+        f16_to_f32(bits[1]),
+        f16_to_f32(bits[2]),
+        f16_to_f32(bits[3]),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[repr(align(16))]
+struct AlignedLut16([u8; 16]);
+
+/// Shifted `wh + 1` in `{0, 1, 2}` for `LLOYD_HI_SIGN_LUT = [-1, 0, 0, +1]`.
+#[cfg(target_arch = "x86_64")]
+const LLOYD_HI_PLUS1_LUT: AlignedLut16 =
+    AlignedLut16([0, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+/// Shifted `wl + 1` in `{0, 1, 2}` for `LLOYD_LO_SIGN_LUT = [0, -1, +1, 0]`.
+#[cfg(target_arch = "x86_64")]
+const LLOYD_LO_PLUS1_LUT: AlignedLut16 =
+    AlignedLut16([1, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+/// 4-token-unrolled `x86_64` AVX-512VNNI Q·K kernel for packed `Q4_0` keys
+/// against a pre-quantized split-`i8` query vector.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
+unsafe fn dot4_q4_0_q15_avx512(k_ptrs: [*const u8; 4], q: &QueryQ15Block32) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let mask0f = _mm256_set1_epi8(0x0f);
+    let zero256 = _mm256_setzero_si256();
+    let mut vtotal = _mm_setzero_ps();
+
+    let qh_base = q.q_hi.as_ptr();
+    let ql_base = q.q_lo.as_ptr();
+
+    for b in 0..q.n_blocks {
+        let q_off = b * QK_Q4_0;
+        let xh = _mm256_loadu_si256(qh_base.add(q_off).cast::<__m256i>());
+        let xl = _mm256_loadu_si256(ql_base.add(q_off).cast::<__m256i>());
+
+        let boff = b * BYTES_Q4_0;
+        let mut d_k_bits = [0u16; 4];
+        let mut ahi = [zero256; 4];
+        let mut alo = [zero256; 4];
+
+        for t in 0..4 {
+            let kp = k_ptrs[t].add(boff);
+            d_k_bits[t] = u16::from_le_bytes([*kp, *kp.add(1)]);
+            let raw128 = _mm_loadu_si128(kp.add(2).cast::<__m128i>());
+            let w_u8 = _mm256_and_si256(
+                _mm256_set_m128i(_mm_srli_epi16::<4>(raw128), raw128),
+                mask0f,
+            );
+            ahi[t] = _mm256_dpbusd_epi32(zero256, w_u8, xh);
+            alo[t] = _mm256_dpbusd_epi32(zero256, w_u8, xl);
+        }
+
+        let bias_hi = _mm_set1_epi32(8 * *q.sum_hi.get_unchecked(b));
+        let bias_lo = _mm_set1_epi32(8 * *q.sum_lo.get_unchecked(b));
+        let sums_hi = _mm_sub_epi32(
+            kv_avx2_hsum_i32_4x8(ahi[0], ahi[1], ahi[2], ahi[3]),
+            bias_hi,
+        );
+        let sums_lo = _mm_sub_epi32(
+            kv_avx2_hsum_i32_4x8(alo[0], alo[1], alo[2], alo[3]),
+            bias_lo,
+        );
+        let sums = _mm_add_epi32(_mm_slli_epi32::<8>(sums_hi), sums_lo);
+        let vd_k = kv_avx512_f16x4_to_ps(d_k_bits);
+        let vscale = _mm_mul_ps(vd_k, _mm_set1_ps(*q.scales_lo.get_unchecked(b)));
+        vtotal = _mm_fmadd_ps(_mm_cvtepi32_ps(sums), vscale, vtotal);
+    }
+
+    let mut out = [0.0f32; 4];
+    _mm_storeu_ps(out.as_mut_ptr(), vtotal);
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
+unsafe fn dot1_q4_0_q15_avx512(k_ptr: *const u8, q: &QueryQ15Block32) -> f32 {
+    use std::arch::x86_64::*;
+    let mask0f = _mm256_set1_epi8(0x0f);
+    let zero256 = _mm256_setzero_si256();
+    let mut total = 0.0f32;
+
+    let qh_base = q.q_hi.as_ptr();
+    let ql_base = q.q_lo.as_ptr();
+
+    for b in 0..q.n_blocks {
+        let q_off = b * QK_Q4_0;
+        let xh = _mm256_loadu_si256(qh_base.add(q_off).cast::<__m256i>());
+        let xl = _mm256_loadu_si256(ql_base.add(q_off).cast::<__m256i>());
+
+        let kp = k_ptr.add(b * BYTES_Q4_0);
+        let d_k =
+            crate::engine::quant_kernels::f16_to_f32_avx512(u16::from_le_bytes([*kp, *kp.add(1)]));
+        let raw128 = _mm_loadu_si128(kp.add(2).cast::<__m128i>());
+        let w_u8 = _mm256_and_si256(
+            _mm256_set_m128i(_mm_srli_epi16::<4>(raw128), raw128),
+            mask0f,
+        );
+        let sum_hi = kv_avx2_hsum_i32(_mm256_dpbusd_epi32(zero256, w_u8, xh))
+            - 8 * *q.sum_hi.get_unchecked(b);
+        let sum_lo = kv_avx2_hsum_i32(_mm256_dpbusd_epi32(zero256, w_u8, xl))
+            - 8 * *q.sum_lo.get_unchecked(b);
+        let sum = (sum_hi << 8) + sum_lo;
+        total += (sum as f32) * (d_k * *q.scales_lo.get_unchecked(b));
+    }
+    total
+}
+
+/// 4-token-unrolled `x86_64` AVX2+FMA Q·K kernel for packed `Q4_0` keys
+/// against a pre-quantized split-`i8` query vector.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot4_q4_0_q15_avx2(k_ptrs: [*const u8; 4], q: &QueryQ15Block32) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let mask0f = _mm256_set1_epi8(0x0f);
+    let ones256 = _mm256_set1_epi16(1);
+    let mut vtotal = _mm_setzero_ps();
+
+    let qh_base = q.q_hi.as_ptr();
+    let ql_base = q.q_lo.as_ptr();
+
+    for b in 0..q.n_blocks {
+        let q_off = b * QK_Q4_0;
+        let xh = _mm256_loadu_si256(qh_base.add(q_off).cast::<__m256i>());
+        let xl = _mm256_loadu_si256(ql_base.add(q_off).cast::<__m256i>());
+
+        let boff = b * BYTES_Q4_0;
+        let mut d_k_bits = [0u16; 4];
+        let mut ahi = [_mm256_setzero_si256(); 4];
+        let mut alo = [_mm256_setzero_si256(); 4];
+
+        for t in 0..4 {
+            let kp = k_ptrs[t].add(boff);
+            d_k_bits[t] = u16::from_le_bytes([*kp, *kp.add(1)]);
+            let raw128 = _mm_loadu_si128(kp.add(2).cast::<__m128i>());
+            let w_u8 = _mm256_and_si256(
+                _mm256_set_m128i(_mm_srli_epi16::<4>(raw128), raw128),
+                mask0f,
+            );
+            ahi[t] = _mm256_madd_epi16(_mm256_maddubs_epi16(w_u8, xh), ones256);
+            alo[t] = _mm256_madd_epi16(_mm256_maddubs_epi16(w_u8, xl), ones256);
+        }
+
+        let bias_hi = _mm_set1_epi32(8 * *q.sum_hi.get_unchecked(b));
+        let bias_lo = _mm_set1_epi32(8 * *q.sum_lo.get_unchecked(b));
+        let sums_hi = _mm_sub_epi32(
+            kv_avx2_hsum_i32_4x8(ahi[0], ahi[1], ahi[2], ahi[3]),
+            bias_hi,
+        );
+        let sums_lo = _mm_sub_epi32(
+            kv_avx2_hsum_i32_4x8(alo[0], alo[1], alo[2], alo[3]),
+            bias_lo,
+        );
+        let sums = _mm_add_epi32(_mm_slli_epi32::<8>(sums_hi), sums_lo);
+        let vd_k = kv_avx2_f16x4_to_ps(d_k_bits);
+        let vscale = _mm_mul_ps(vd_k, _mm_set1_ps(*q.scales_lo.get_unchecked(b)));
+        vtotal = _mm_fmadd_ps(_mm_cvtepi32_ps(sums), vscale, vtotal);
+    }
+
+    let mut out = [0.0f32; 4];
+    _mm_storeu_ps(out.as_mut_ptr(), vtotal);
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot1_q4_0_q15_avx2(k_ptr: *const u8, q: &QueryQ15Block32) -> f32 {
+    use std::arch::x86_64::*;
+    let mask0f = _mm256_set1_epi8(0x0f);
+    let ones256 = _mm256_set1_epi16(1);
+    let mut total = 0.0f32;
+
+    let qh_base = q.q_hi.as_ptr();
+    let ql_base = q.q_lo.as_ptr();
+
+    for b in 0..q.n_blocks {
+        let q_off = b * QK_Q4_0;
+        let xh = _mm256_loadu_si256(qh_base.add(q_off).cast::<__m256i>());
+        let xl = _mm256_loadu_si256(ql_base.add(q_off).cast::<__m256i>());
+
+        let kp = k_ptr.add(b * BYTES_Q4_0);
+        let d_k = f16_to_f32(u16::from_le_bytes([*kp, *kp.add(1)]));
+        let raw128 = _mm_loadu_si128(kp.add(2).cast::<__m128i>());
+        let w_u8 = _mm256_and_si256(
+            _mm256_set_m128i(_mm_srli_epi16::<4>(raw128), raw128),
+            mask0f,
+        );
+        let sum_hi = kv_avx2_hsum_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(w_u8, xh), ones256))
+            - 8 * *q.sum_hi.get_unchecked(b);
+        let sum_lo = kv_avx2_hsum_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(w_u8, xl), ones256))
+            - 8 * *q.sum_lo.get_unchecked(b);
+        let sum = (sum_hi << 8) + sum_lo;
+        total += (sum as f32) * (d_k * *q.scales_lo.get_unchecked(b));
+    }
+    total
+}
+
+/// 4-token-unrolled `x86_64` AVX-512VNNI Q·K kernel for packed Gaussian
+/// Lloyd-Max `Q2_0` keys against a pre-quantized split-`i8` query vector.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
+unsafe fn dot4_q2_0_lloyd_q15_avx512(k_ptrs: [*const u8; 4], q: &QueryQ15Block64) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let mask_03 = _mm_set1_epi8(0x03);
+    let lut_hi256 =
+        _mm256_broadcastsi128_si256(_mm_loadu_si128(LLOYD_HI_PLUS1_LUT.0.as_ptr().cast()));
+    let lut_lo256 =
+        _mm256_broadcastsi128_si256(_mm_loadu_si128(LLOYD_LO_PLUS1_LUT.0.as_ptr().cast()));
+    let zero256 = _mm256_setzero_si256();
+    let c_hi = _mm_set1_ps(LLOYD_MAX_Q2_CENTROIDS[3]);
+    let c_lo = _mm_set1_ps(LLOYD_MAX_Q2_CENTROIDS[2]);
+    let mut vtotal = _mm_setzero_ps();
+
+    let qh_base = q.q_hi.as_ptr();
+    let ql_base = q.q_lo.as_ptr();
+
+    for b in 0..q.n_blocks {
+        let q_off = b * QK_Q2_0;
+        let xh0 = _mm256_loadu_si256(qh_base.add(q_off).cast::<__m256i>());
+        let xh1 = _mm256_loadu_si256(qh_base.add(q_off + 32).cast::<__m256i>());
+        let xl0 = _mm256_loadu_si256(ql_base.add(q_off).cast::<__m256i>());
+        let xl1 = _mm256_loadu_si256(ql_base.add(q_off + 32).cast::<__m256i>());
+
+        let boff = b * BYTES_Q2_0;
+        let mut d_k_bits = [0u16; 4];
+        let mut acc_h_qh = [zero256; 4];
+        let mut acc_h_ql = [zero256; 4];
+        let mut acc_l_qh = [zero256; 4];
+        let mut acc_l_ql = [zero256; 4];
+
+        for t in 0..4 {
+            let kp = k_ptrs[t].add(boff);
+            d_k_bits[t] = u16::from_le_bytes([*kp, *kp.add(1)]);
+            let raw = _mm_loadu_si128(kp.add(2).cast::<__m128i>());
+            let c0 = _mm_and_si128(raw, mask_03);
+            let c1 = _mm_and_si128(_mm_srli_epi16::<2>(raw), mask_03);
+            let c2 = _mm_and_si128(_mm_srli_epi16::<4>(raw), mask_03);
+            let c3 = _mm_and_si128(_mm_srli_epi16::<6>(raw), mask_03);
+            let idx_lo = _mm256_set_m128i(c1, c0);
+            let idx_hi = _mm256_set_m128i(c3, c2);
+
+            let wh0 = _mm256_shuffle_epi8(lut_hi256, idx_lo);
+            let wh1 = _mm256_shuffle_epi8(lut_hi256, idx_hi);
+            let wl0 = _mm256_shuffle_epi8(lut_lo256, idx_lo);
+            let wl1 = _mm256_shuffle_epi8(lut_lo256, idx_hi);
+
+            acc_h_qh[t] = _mm256_dpbusd_epi32(_mm256_dpbusd_epi32(zero256, wh0, xh0), wh1, xh1);
+            acc_h_ql[t] = _mm256_dpbusd_epi32(_mm256_dpbusd_epi32(zero256, wh0, xl0), wh1, xl1);
+            acc_l_qh[t] = _mm256_dpbusd_epi32(_mm256_dpbusd_epi32(zero256, wl0, xh0), wl1, xh1);
+            acc_l_ql[t] = _mm256_dpbusd_epi32(_mm256_dpbusd_epi32(zero256, wl0, xl0), wl1, xl1);
+        }
+
+        let bias_qh = _mm_set1_epi32(*q.sum_hi.get_unchecked(b));
+        let bias_ql = _mm_set1_epi32(*q.sum_lo.get_unchecked(b));
+        let sh_qh = _mm_sub_epi32(
+            kv_avx2_hsum_i32_4x8(acc_h_qh[0], acc_h_qh[1], acc_h_qh[2], acc_h_qh[3]),
+            bias_qh,
+        );
+        let sh_ql = _mm_sub_epi32(
+            kv_avx2_hsum_i32_4x8(acc_h_ql[0], acc_h_ql[1], acc_h_ql[2], acc_h_ql[3]),
+            bias_ql,
+        );
+        let sl_qh = _mm_sub_epi32(
+            kv_avx2_hsum_i32_4x8(acc_l_qh[0], acc_l_qh[1], acc_l_qh[2], acc_l_qh[3]),
+            bias_qh,
+        );
+        let sl_ql = _mm_sub_epi32(
+            kv_avx2_hsum_i32_4x8(acc_l_ql[0], acc_l_ql[1], acc_l_ql[2], acc_l_ql[3]),
+            bias_ql,
+        );
+
+        let sum_h = _mm_cvtepi32_ps(_mm_add_epi32(_mm_slli_epi32::<8>(sh_qh), sh_ql));
+        let sum_l = _mm_cvtepi32_ps(_mm_add_epi32(_mm_slli_epi32::<8>(sl_qh), sl_ql));
+        let block_dot = _mm_fmadd_ps(sum_l, c_lo, _mm_mul_ps(sum_h, c_hi));
+        let vd_k = kv_avx512_f16x4_to_ps(d_k_bits);
+        let vscale = _mm_mul_ps(vd_k, _mm_set1_ps(*q.scales_lo.get_unchecked(b)));
+        vtotal = _mm_fmadd_ps(block_dot, vscale, vtotal);
+    }
+
+    let mut out = [0.0f32; 4];
+    _mm_storeu_ps(out.as_mut_ptr(), vtotal);
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
+unsafe fn dot1_q2_0_lloyd_q15_avx512(k_ptr: *const u8, q: &QueryQ15Block64) -> f32 {
+    use std::arch::x86_64::*;
+    let mask_03 = _mm_set1_epi8(0x03);
+    let lut_hi256 =
+        _mm256_broadcastsi128_si256(_mm_loadu_si128(LLOYD_HI_PLUS1_LUT.0.as_ptr().cast()));
+    let lut_lo256 =
+        _mm256_broadcastsi128_si256(_mm_loadu_si128(LLOYD_LO_PLUS1_LUT.0.as_ptr().cast()));
+    let zero256 = _mm256_setzero_si256();
+    let c_hi = LLOYD_MAX_Q2_CENTROIDS[3];
+    let c_lo = LLOYD_MAX_Q2_CENTROIDS[2];
+    let mut total = 0.0f32;
+
+    let qh_base = q.q_hi.as_ptr();
+    let ql_base = q.q_lo.as_ptr();
+
+    for b in 0..q.n_blocks {
+        let q_off = b * QK_Q2_0;
+        let xh0 = _mm256_loadu_si256(qh_base.add(q_off).cast::<__m256i>());
+        let xh1 = _mm256_loadu_si256(qh_base.add(q_off + 32).cast::<__m256i>());
+        let xl0 = _mm256_loadu_si256(ql_base.add(q_off).cast::<__m256i>());
+        let xl1 = _mm256_loadu_si256(ql_base.add(q_off + 32).cast::<__m256i>());
+
+        let kp = k_ptr.add(b * BYTES_Q2_0);
+        let d_k =
+            crate::engine::quant_kernels::f16_to_f32_avx512(u16::from_le_bytes([*kp, *kp.add(1)]));
+        let raw = _mm_loadu_si128(kp.add(2).cast::<__m128i>());
+        let c0 = _mm_and_si128(raw, mask_03);
+        let c1 = _mm_and_si128(_mm_srli_epi16::<2>(raw), mask_03);
+        let c2 = _mm_and_si128(_mm_srli_epi16::<4>(raw), mask_03);
+        let c3 = _mm_and_si128(_mm_srli_epi16::<6>(raw), mask_03);
+        let idx_lo = _mm256_set_m128i(c1, c0);
+        let idx_hi = _mm256_set_m128i(c3, c2);
+
+        let wh0 = _mm256_shuffle_epi8(lut_hi256, idx_lo);
+        let wh1 = _mm256_shuffle_epi8(lut_hi256, idx_hi);
+        let wl0 = _mm256_shuffle_epi8(lut_lo256, idx_lo);
+        let wl1 = _mm256_shuffle_epi8(lut_lo256, idx_hi);
+
+        let bias_qh = *q.sum_hi.get_unchecked(b);
+        let bias_ql = *q.sum_lo.get_unchecked(b);
+        let sh_qh = kv_avx2_hsum_i32(_mm256_dpbusd_epi32(
+            _mm256_dpbusd_epi32(zero256, wh0, xh0),
+            wh1,
+            xh1,
+        )) - bias_qh;
+        let sh_ql = kv_avx2_hsum_i32(_mm256_dpbusd_epi32(
+            _mm256_dpbusd_epi32(zero256, wh0, xl0),
+            wh1,
+            xl1,
+        )) - bias_ql;
+        let sl_qh = kv_avx2_hsum_i32(_mm256_dpbusd_epi32(
+            _mm256_dpbusd_epi32(zero256, wl0, xh0),
+            wl1,
+            xh1,
+        )) - bias_qh;
+        let sl_ql = kv_avx2_hsum_i32(_mm256_dpbusd_epi32(
+            _mm256_dpbusd_epi32(zero256, wl0, xl0),
+            wl1,
+            xl1,
+        )) - bias_ql;
+
+        let sum_h = ((sh_qh << 8) + sh_ql) as f32;
+        let sum_l = ((sl_qh << 8) + sl_ql) as f32;
+        total += (sum_h * c_hi + sum_l * c_lo) * (d_k * *q.scales_lo.get_unchecked(b));
+    }
+    total
+}
+
+/// 4-token-unrolled `x86_64` AVX2+FMA Q·K kernel for packed Gaussian
+/// Lloyd-Max `Q2_0` keys against a pre-quantized split-`i8` query vector.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot4_q2_0_lloyd_q15_avx2(k_ptrs: [*const u8; 4], q: &QueryQ15Block64) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let mask_03 = _mm_set1_epi8(0x03);
+    let ones256 = _mm256_set1_epi16(1);
+    let lut_hi256 =
+        _mm256_broadcastsi128_si256(_mm_loadu_si128(LLOYD_HI_PLUS1_LUT.0.as_ptr().cast()));
+    let lut_lo256 =
+        _mm256_broadcastsi128_si256(_mm_loadu_si128(LLOYD_LO_PLUS1_LUT.0.as_ptr().cast()));
+    let c_hi = _mm_set1_ps(LLOYD_MAX_Q2_CENTROIDS[3]);
+    let c_lo = _mm_set1_ps(LLOYD_MAX_Q2_CENTROIDS[2]);
+    let mut vtotal = _mm_setzero_ps();
+
+    let qh_base = q.q_hi.as_ptr();
+    let ql_base = q.q_lo.as_ptr();
+
+    for b in 0..q.n_blocks {
+        let q_off = b * QK_Q2_0;
+        let xh0 = _mm256_loadu_si256(qh_base.add(q_off).cast::<__m256i>());
+        let xh1 = _mm256_loadu_si256(qh_base.add(q_off + 32).cast::<__m256i>());
+        let xl0 = _mm256_loadu_si256(ql_base.add(q_off).cast::<__m256i>());
+        let xl1 = _mm256_loadu_si256(ql_base.add(q_off + 32).cast::<__m256i>());
+
+        let boff = b * BYTES_Q2_0;
+        let mut d_k_bits = [0u16; 4];
+        let mut acc_h_qh = [_mm256_setzero_si256(); 4];
+        let mut acc_h_ql = [_mm256_setzero_si256(); 4];
+        let mut acc_l_qh = [_mm256_setzero_si256(); 4];
+        let mut acc_l_ql = [_mm256_setzero_si256(); 4];
+
+        for t in 0..4 {
+            let kp = k_ptrs[t].add(boff);
+            d_k_bits[t] = u16::from_le_bytes([*kp, *kp.add(1)]);
+            let raw = _mm_loadu_si128(kp.add(2).cast::<__m128i>());
+            let c0 = _mm_and_si128(raw, mask_03);
+            let c1 = _mm_and_si128(_mm_srli_epi16::<2>(raw), mask_03);
+            let c2 = _mm_and_si128(_mm_srli_epi16::<4>(raw), mask_03);
+            let c3 = _mm_and_si128(_mm_srli_epi16::<6>(raw), mask_03);
+            let idx_lo = _mm256_set_m128i(c1, c0);
+            let idx_hi = _mm256_set_m128i(c3, c2);
+
+            let wh0 = _mm256_shuffle_epi8(lut_hi256, idx_lo);
+            let wh1 = _mm256_shuffle_epi8(lut_hi256, idx_hi);
+            let wl0 = _mm256_shuffle_epi8(lut_lo256, idx_lo);
+            let wl1 = _mm256_shuffle_epi8(lut_lo256, idx_hi);
+
+            acc_h_qh[t] = _mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_maddubs_epi16(wh0, xh0), ones256),
+                _mm256_madd_epi16(_mm256_maddubs_epi16(wh1, xh1), ones256),
+            );
+            acc_h_ql[t] = _mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_maddubs_epi16(wh0, xl0), ones256),
+                _mm256_madd_epi16(_mm256_maddubs_epi16(wh1, xl1), ones256),
+            );
+            acc_l_qh[t] = _mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_maddubs_epi16(wl0, xh0), ones256),
+                _mm256_madd_epi16(_mm256_maddubs_epi16(wl1, xh1), ones256),
+            );
+            acc_l_ql[t] = _mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_maddubs_epi16(wl0, xl0), ones256),
+                _mm256_madd_epi16(_mm256_maddubs_epi16(wl1, xl1), ones256),
+            );
+        }
+
+        let bias_qh = _mm_set1_epi32(*q.sum_hi.get_unchecked(b));
+        let bias_ql = _mm_set1_epi32(*q.sum_lo.get_unchecked(b));
+        let sh_qh = _mm_sub_epi32(
+            kv_avx2_hsum_i32_4x8(acc_h_qh[0], acc_h_qh[1], acc_h_qh[2], acc_h_qh[3]),
+            bias_qh,
+        );
+        let sh_ql = _mm_sub_epi32(
+            kv_avx2_hsum_i32_4x8(acc_h_ql[0], acc_h_ql[1], acc_h_ql[2], acc_h_ql[3]),
+            bias_ql,
+        );
+        let sl_qh = _mm_sub_epi32(
+            kv_avx2_hsum_i32_4x8(acc_l_qh[0], acc_l_qh[1], acc_l_qh[2], acc_l_qh[3]),
+            bias_qh,
+        );
+        let sl_ql = _mm_sub_epi32(
+            kv_avx2_hsum_i32_4x8(acc_l_ql[0], acc_l_ql[1], acc_l_ql[2], acc_l_ql[3]),
+            bias_ql,
+        );
+
+        let sum_h = _mm_cvtepi32_ps(_mm_add_epi32(_mm_slli_epi32::<8>(sh_qh), sh_ql));
+        let sum_l = _mm_cvtepi32_ps(_mm_add_epi32(_mm_slli_epi32::<8>(sl_qh), sl_ql));
+        let block_dot = _mm_fmadd_ps(sum_l, c_lo, _mm_mul_ps(sum_h, c_hi));
+        let vd_k = kv_avx2_f16x4_to_ps(d_k_bits);
+        let vscale = _mm_mul_ps(vd_k, _mm_set1_ps(*q.scales_lo.get_unchecked(b)));
+        vtotal = _mm_fmadd_ps(block_dot, vscale, vtotal);
+    }
+
+    let mut out = [0.0f32; 4];
+    _mm_storeu_ps(out.as_mut_ptr(), vtotal);
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot1_q2_0_lloyd_q15_avx2(k_ptr: *const u8, q: &QueryQ15Block64) -> f32 {
+    use std::arch::x86_64::*;
+    let mask_03 = _mm_set1_epi8(0x03);
+    let ones256 = _mm256_set1_epi16(1);
+    let lut_hi256 =
+        _mm256_broadcastsi128_si256(_mm_loadu_si128(LLOYD_HI_PLUS1_LUT.0.as_ptr().cast()));
+    let lut_lo256 =
+        _mm256_broadcastsi128_si256(_mm_loadu_si128(LLOYD_LO_PLUS1_LUT.0.as_ptr().cast()));
+    let c_hi = LLOYD_MAX_Q2_CENTROIDS[3];
+    let c_lo = LLOYD_MAX_Q2_CENTROIDS[2];
+    let mut total = 0.0f32;
+
+    let qh_base = q.q_hi.as_ptr();
+    let ql_base = q.q_lo.as_ptr();
+
+    for b in 0..q.n_blocks {
+        let q_off = b * QK_Q2_0;
+        let xh0 = _mm256_loadu_si256(qh_base.add(q_off).cast::<__m256i>());
+        let xh1 = _mm256_loadu_si256(qh_base.add(q_off + 32).cast::<__m256i>());
+        let xl0 = _mm256_loadu_si256(ql_base.add(q_off).cast::<__m256i>());
+        let xl1 = _mm256_loadu_si256(ql_base.add(q_off + 32).cast::<__m256i>());
+
+        let kp = k_ptr.add(b * BYTES_Q2_0);
+        let d_k = f16_to_f32(u16::from_le_bytes([*kp, *kp.add(1)]));
+        let raw = _mm_loadu_si128(kp.add(2).cast::<__m128i>());
+        let c0 = _mm_and_si128(raw, mask_03);
+        let c1 = _mm_and_si128(_mm_srli_epi16::<2>(raw), mask_03);
+        let c2 = _mm_and_si128(_mm_srli_epi16::<4>(raw), mask_03);
+        let c3 = _mm_and_si128(_mm_srli_epi16::<6>(raw), mask_03);
+        let idx_lo = _mm256_set_m128i(c1, c0);
+        let idx_hi = _mm256_set_m128i(c3, c2);
+
+        let wh0 = _mm256_shuffle_epi8(lut_hi256, idx_lo);
+        let wh1 = _mm256_shuffle_epi8(lut_hi256, idx_hi);
+        let wl0 = _mm256_shuffle_epi8(lut_lo256, idx_lo);
+        let wl1 = _mm256_shuffle_epi8(lut_lo256, idx_hi);
+
+        let bias_qh = *q.sum_hi.get_unchecked(b);
+        let bias_ql = *q.sum_lo.get_unchecked(b);
+        let sh_qh = kv_avx2_hsum_i32(_mm256_add_epi32(
+            _mm256_madd_epi16(_mm256_maddubs_epi16(wh0, xh0), ones256),
+            _mm256_madd_epi16(_mm256_maddubs_epi16(wh1, xh1), ones256),
+        )) - bias_qh;
+        let sh_ql = kv_avx2_hsum_i32(_mm256_add_epi32(
+            _mm256_madd_epi16(_mm256_maddubs_epi16(wh0, xl0), ones256),
+            _mm256_madd_epi16(_mm256_maddubs_epi16(wh1, xl1), ones256),
+        )) - bias_ql;
+        let sl_qh = kv_avx2_hsum_i32(_mm256_add_epi32(
+            _mm256_madd_epi16(_mm256_maddubs_epi16(wl0, xh0), ones256),
+            _mm256_madd_epi16(_mm256_maddubs_epi16(wl1, xh1), ones256),
+        )) - bias_qh;
+        let sl_ql = kv_avx2_hsum_i32(_mm256_add_epi32(
+            _mm256_madd_epi16(_mm256_maddubs_epi16(wl0, xl0), ones256),
+            _mm256_madd_epi16(_mm256_maddubs_epi16(wl1, xl1), ones256),
+        )) - bias_ql;
+
+        let sum_h = ((sh_qh << 8) + sh_ql) as f32;
+        let sum_l = ((sl_qh << 8) + sl_ql) as f32;
+        total += (sum_h * c_hi + sum_l * c_lo) * (d_k * *q.scales_lo.get_unchecked(b));
+    }
+    total
+}
+
+/// Fused softmax output rescaling (`out *= alpha`) plus 4-token `Q4_0` Value
+/// accumulation in AVX-512F ZMM registers (1 load + 1 store of `out_rot` per 4 tokens).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,f16c")]
+unsafe fn axpy4_q4_0_f32_avx512(
+    v_ptrs: [*const u8; 4],
+    alpha: f32,
+    weights: [f32; 4],
+    out_rot: &mut [f32],
+    n_blocks: usize,
+) {
+    use std::arch::x86_64::*;
+    let mask_0f = _mm_set1_epi8(0x0f);
+    let eight = _mm_set1_epi8(8);
+    let o_base = out_rot.as_mut_ptr();
+
+    for b in 0..n_blocks {
+        let op = o_base.add(b * QK_Q4_0);
+        let (mut o0, mut o1) = if alpha == 0.0 {
+            (_mm512_setzero_ps(), _mm512_setzero_ps())
+        } else if alpha == 1.0 {
+            (_mm512_loadu_ps(op), _mm512_loadu_ps(op.add(16)))
+        } else {
+            let va = _mm512_set1_ps(alpha);
+            (
+                _mm512_mul_ps(_mm512_loadu_ps(op), va),
+                _mm512_mul_ps(_mm512_loadu_ps(op.add(16)), va),
+            )
+        };
+
+        let boff = b * BYTES_Q4_0;
+        for t in 0..4 {
+            let wt = weights[t];
+            if wt <= 0.0 {
+                continue;
+            }
+            let vp = v_ptrs[t].add(boff);
+            let d = crate::engine::quant_kernels::f16_to_f32_avx512(u16::from_le_bytes([
+                *vp,
+                *vp.add(1),
+            ]));
+            let vwd = _mm512_set1_ps(wt * d);
+            let raw = _mm_loadu_si128(vp.add(2).cast::<__m128i>());
+            let lo_s8 = _mm_sub_epi8(_mm_and_si128(raw, mask_0f), eight);
+            let hi_s8 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16::<4>(raw), mask_0f), eight);
+            let f_lo = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo_s8));
+            let f_hi = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi_s8));
+            o0 = _mm512_fmadd_ps(f_lo, vwd, o0);
+            o1 = _mm512_fmadd_ps(f_hi, vwd, o1);
+        }
+
+        _mm512_storeu_ps(op, o0);
+        _mm512_storeu_ps(op.add(16), o1);
+    }
+}
+
+/// Fused softmax output rescaling (`out *= alpha`) plus 4-token `Q4_0` Value
+/// accumulation in AVX2+FMA YMM registers (1 load + 1 store of `out_rot` per 4 tokens).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy4_q4_0_f32_avx2(
+    v_ptrs: [*const u8; 4],
+    alpha: f32,
+    weights: [f32; 4],
+    out_rot: &mut [f32],
+    n_blocks: usize,
+) {
+    use std::arch::x86_64::*;
+    let mask_0f = _mm_set1_epi8(0x0f);
+    let eight = _mm_set1_epi8(8);
+    let o_base = out_rot.as_mut_ptr();
+
+    for b in 0..n_blocks {
+        let op = o_base.add(b * QK_Q4_0);
+        let (mut o0, mut o1, mut o2, mut o3) = if alpha == 0.0 {
+            let z = _mm256_setzero_ps();
+            (z, z, z, z)
+        } else if alpha == 1.0 {
+            (
+                _mm256_loadu_ps(op),
+                _mm256_loadu_ps(op.add(8)),
+                _mm256_loadu_ps(op.add(16)),
+                _mm256_loadu_ps(op.add(24)),
+            )
+        } else {
+            let va = _mm256_set1_ps(alpha);
+            (
+                _mm256_mul_ps(_mm256_loadu_ps(op), va),
+                _mm256_mul_ps(_mm256_loadu_ps(op.add(8)), va),
+                _mm256_mul_ps(_mm256_loadu_ps(op.add(16)), va),
+                _mm256_mul_ps(_mm256_loadu_ps(op.add(24)), va),
+            )
+        };
+
+        let boff = b * BYTES_Q4_0;
+        for t in 0..4 {
+            let wt = weights[t];
+            if wt <= 0.0 {
+                continue;
+            }
+            let vp = v_ptrs[t].add(boff);
+            let vwd = _mm256_set1_ps(wt * f16_to_f32(u16::from_le_bytes([*vp, *vp.add(1)])));
+            let raw = _mm_loadu_si128(vp.add(2).cast::<__m128i>());
+            let lo_s8 = _mm_sub_epi8(_mm_and_si128(raw, mask_0f), eight);
+            let hi_s8 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16::<4>(raw), mask_0f), eight);
+
+            let f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_s8));
+            let f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(lo_s8)));
+            let f2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_s8));
+            let f3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(hi_s8)));
+
+            o0 = _mm256_fmadd_ps(f0, vwd, o0);
+            o1 = _mm256_fmadd_ps(f1, vwd, o1);
+            o2 = _mm256_fmadd_ps(f2, vwd, o2);
+            o3 = _mm256_fmadd_ps(f3, vwd, o3);
+        }
+
+        _mm256_storeu_ps(op, o0);
+        _mm256_storeu_ps(op.add(8), o1);
+        _mm256_storeu_ps(op.add(16), o2);
+        _mm256_storeu_ps(op.add(24), o3);
+    }
+}
+
+/// Fused softmax output rescaling (`out *= alpha`) plus 4-token Gaussian
+/// Lloyd-Max `Q2_0` Value accumulation in AVX-512F ZMM registers.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,f16c")]
+unsafe fn axpy4_q2_0_lloyd_f32_avx512(
+    v_ptrs: [*const u8; 4],
+    alpha: f32,
+    weights: [f32; 4],
+    out_rot: &mut [f32],
+    n_blocks: usize,
+) {
+    use std::arch::x86_64::*;
+    let [c0, c1, c2, c3] = LLOYD_MAX_Q2_CENTROIDS;
+    let base_lut = _mm512_setr_ps(
+        c0, c1, c2, c3, c0, c1, c2, c3, c0, c1, c2, c3, c0, c1, c2, c3,
+    );
+    let mask_03 = _mm_set1_epi8(0x03);
+    let o_base = out_rot.as_mut_ptr();
+
+    for b in 0..n_blocks {
+        let boff = b * BYTES_Q2_0;
+        let mut raws = [_mm_setzero_si128(); 4];
+        let mut luts = [_mm512_setzero_ps(); 4];
+        for t in 0..4 {
+            if weights[t] > 0.0 {
+                let vp = v_ptrs[t].add(boff);
+                let wd = weights[t]
+                    * crate::engine::quant_kernels::f16_to_f32_avx512(u16::from_le_bytes([
+                        *vp,
+                        *vp.add(1),
+                    ]));
+                luts[t] = _mm512_mul_ps(base_lut, _mm512_set1_ps(wd));
+                raws[t] = _mm_loadu_si128(vp.add(2).cast::<__m128i>());
+            }
+        }
+
+        let b_out = o_base.add(b * QK_Q2_0);
+        for p in 0..4 {
+            let op = b_out.add(p * 16);
+            let mut o0 = if alpha == 0.0 {
+                _mm512_setzero_ps()
+            } else if alpha == 1.0 {
+                _mm512_loadu_ps(op)
+            } else {
+                _mm512_mul_ps(_mm512_loadu_ps(op), _mm512_set1_ps(alpha))
+            };
+
+            for t in 0..4 {
+                if weights[t] <= 0.0 {
+                    continue;
+                }
+                let raw = raws[t];
+                let pb = match p {
+                    0 => _mm_and_si128(raw, mask_03),
+                    1 => _mm_and_si128(_mm_srli_epi16::<2>(raw), mask_03),
+                    2 => _mm_and_si128(_mm_srli_epi16::<4>(raw), mask_03),
+                    _ => _mm_and_si128(_mm_srli_epi16::<6>(raw), mask_03),
+                };
+                let idx = _mm512_cvtepu8_epi32(pb);
+                let vals = _mm512_permutexvar_ps(idx, luts[t]);
+                o0 = _mm512_add_ps(o0, vals);
+            }
+
+            _mm512_storeu_ps(op, o0);
+        }
+    }
+}
+
+/// Fused softmax output rescaling (`out *= alpha`) plus 4-token Gaussian
+/// Lloyd-Max `Q2_0` Value accumulation in AVX2+FMA YMM registers.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy4_q2_0_lloyd_f32_avx2(
+    v_ptrs: [*const u8; 4],
+    alpha: f32,
+    weights: [f32; 4],
+    out_rot: &mut [f32],
+    n_blocks: usize,
+) {
+    use std::arch::x86_64::*;
+    let [c0, c1, c2, c3] = LLOYD_MAX_Q2_CENTROIDS;
+    let base_lut = _mm256_setr_ps(c0, c1, c2, c3, c0, c1, c2, c3);
+    let mask_03 = _mm_set1_epi8(0x03);
+    let o_base = out_rot.as_mut_ptr();
+
+    for b in 0..n_blocks {
+        let boff = b * BYTES_Q2_0;
+        let mut raws = [_mm_setzero_si128(); 4];
+        let mut luts = [_mm256_setzero_ps(); 4];
+        for t in 0..4 {
+            if weights[t] > 0.0 {
+                let vp = v_ptrs[t].add(boff);
+                let wd = weights[t] * f16_to_f32(u16::from_le_bytes([*vp, *vp.add(1)]));
+                luts[t] = _mm256_mul_ps(base_lut, _mm256_set1_ps(wd));
+                raws[t] = _mm_loadu_si128(vp.add(2).cast::<__m128i>());
+            }
+        }
+
+        let b_out = o_base.add(b * QK_Q2_0);
+        for p in 0..4 {
+            let op = b_out.add(p * 16);
+            let (mut o0, mut o1) = if alpha == 0.0 {
+                (_mm256_setzero_ps(), _mm256_setzero_ps())
+            } else if alpha == 1.0 {
+                (_mm256_loadu_ps(op), _mm256_loadu_ps(op.add(8)))
+            } else {
+                let va = _mm256_set1_ps(alpha);
+                (
+                    _mm256_mul_ps(_mm256_loadu_ps(op), va),
+                    _mm256_mul_ps(_mm256_loadu_ps(op.add(8)), va),
+                )
+            };
+
+            for t in 0..4 {
+                if weights[t] <= 0.0 {
+                    continue;
+                }
+                let raw = raws[t];
+                let pb = match p {
+                    0 => _mm_and_si128(raw, mask_03),
+                    1 => _mm_and_si128(_mm_srli_epi16::<2>(raw), mask_03),
+                    2 => _mm_and_si128(_mm_srli_epi16::<4>(raw), mask_03),
+                    _ => _mm_and_si128(_mm_srli_epi16::<6>(raw), mask_03),
+                };
+                let idx_lo = _mm256_cvtepu8_epi32(pb);
+                let idx_hi = _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(pb));
+                let f_lo = _mm256_permutevar8x32_ps(luts[t], idx_lo);
+                let f_hi = _mm256_permutevar8x32_ps(luts[t], idx_hi);
+                o0 = _mm256_add_ps(o0, f_lo);
+                o1 = _mm256_add_ps(o1, f_hi);
+            }
+
+            _mm256_storeu_ps(op, o0);
+            _mm256_storeu_ps(op.add(8), o1);
         }
     }
 }
@@ -11034,5 +12481,164 @@ mod tests {
         assert!(dec.iter().all(|v| v.is_finite()));
         let cos = cosine_similarity(&src, &dec);
         assert!(cos > 0.90, "TurboQuant K3 cosine {cos} unexpectedly low");
+    }
+
+    #[test]
+    fn query_q15_block32_and_block64_bias_sum_and_identity_parity() {
+        let mut q = vec![0.0f32; 128];
+        for (i, slot) in q.iter_mut().enumerate() {
+            *slot = ((i as f32 * 0.37).sin()) * 3.5 + if i % 17 == 0 { 12.0 } else { -0.25 };
+        }
+
+        let q32 = QueryQ15Block32::from_f32_slice(&q);
+        assert_eq!(q32.n_blocks, 4);
+        for b in 0..q32.n_blocks {
+            let base = b * QK_Q4_0;
+            let expected_sum_hi: i32 = q32.q_hi[base..base + QK_Q4_0]
+                .iter()
+                .map(|&v| i32::from(v))
+                .sum();
+            let expected_sum_lo: i32 = q32.q_lo[base..base + QK_Q4_0]
+                .iter()
+                .map(|&v| i32::from(v))
+                .sum();
+            assert_eq!(q32.sum_hi[b], expected_sum_hi);
+            assert_eq!(q32.sum_lo[b], expected_sum_lo);
+
+            let mut max_err = 0.0f32;
+            let mut direct_dot = 0i32;
+            let mut shifted_dot = 0i32;
+            for i in 0..QK_Q4_0 {
+                let recon = f32::from(q32.q_hi[base + i]) * (q32.scales_lo[b] * 256.0)
+                    + f32::from(q32.q_lo[base + i]) * q32.scales_lo[b];
+                max_err = max_err.max((recon - q[base + i]).abs());
+
+                let w_u8 = ((i * 5 + b * 3) % 16) as i32;
+                let qh = i32::from(q32.q_hi[base + i]);
+                direct_dot += (w_u8 - 8) * qh;
+                shifted_dot += w_u8 * qh;
+            }
+            assert!(
+                max_err < 5e-4,
+                "Q15 block32 recon error too high: {max_err}"
+            );
+            assert_eq!(direct_dot, shifted_dot - 8 * q32.sum_hi[b]);
+        }
+
+        let q64 = QueryQ15Block64::from_f32_slice(&q);
+        assert_eq!(q64.n_blocks, 2);
+        let hi_signs = [-1i32, 0, 0, 1];
+        let lo_signs = [0i32, -1, 1, 0];
+        for b in 0..q64.n_blocks {
+            let base = b * QK_Q2_0;
+            let expected_sum_hi: i32 = q64.q_hi[base..base + QK_Q2_0]
+                .iter()
+                .map(|&v| i32::from(v))
+                .sum();
+            let expected_sum_lo: i32 = q64.q_lo[base..base + QK_Q2_0]
+                .iter()
+                .map(|&v| i32::from(v))
+                .sum();
+            assert_eq!(q64.sum_hi[b], expected_sum_hi);
+            assert_eq!(q64.sum_lo[b], expected_sum_lo);
+
+            let mut direct_hi = 0i32;
+            let mut shifted_hi = 0i32;
+            let mut direct_lo = 0i32;
+            let mut shifted_lo = 0i32;
+            for i in 0..QK_Q2_0 {
+                let code = (i + b) % 4;
+                let qh = i32::from(q64.q_hi[base + i]);
+                let ql = i32::from(q64.q_lo[base + i]);
+                direct_hi += hi_signs[code] * qh;
+                shifted_hi += (hi_signs[code] + 1) * qh;
+                direct_lo += lo_signs[code] * ql;
+                shifted_lo += (lo_signs[code] + 1) * ql;
+            }
+            assert_eq!(direct_hi, shifted_hi - q64.sum_hi[b]);
+            assert_eq!(direct_lo, shifted_lo - q64.sum_lo[b]);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_64_flash_attention_4token_kernels_match_scalar_and_f32() {
+        let has_avx2_fma = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma");
+        if !has_avx2_fma {
+            return;
+        }
+        let has_vnni = crate::engine::quant_kernels::host_has_avx512_vnni();
+
+        let head_dim = 128usize;
+        let mut isas = vec![CpuIsa::X86Avx2Fma];
+        if has_vnni {
+            isas.push(CpuIsa::X86Avx512Vnni);
+        }
+
+        for &precision in &[
+            KvPrecision::GsqQ4_0,
+            KvPrecision::RotatedQ4_0,
+            KvPrecision::RotatedQ4K2V,
+            KvPrecision::RotatedQ2_0,
+        ] {
+            for &seq_len in &[1usize, 3, 4, 5, 17, 65] {
+                for &softcap in &[None, Some(50.0)] {
+                    let spec = KvLayerSpec::full(1, 2, head_dim, precision, 128);
+                    let mut cache = KvCache::new(&[spec], 128, 32).unwrap();
+                    let mut scratch = vec![0.0f32; cache.scratch_len()];
+                    for pos in 0..seq_len {
+                        let k: Vec<f32> = (0..(2 * head_dim))
+                            .map(|i| (((pos * 31 + i * 7) as f32) * 0.13).sin() * 1.4)
+                            .collect();
+                        let v: Vec<f32> = (0..(2 * head_dim))
+                            .map(|i| (((pos * 19 + i * 11) as f32) * 0.17).cos() * 1.2)
+                            .collect();
+                        cache.append_kv(0, pos, &k, &v, &mut scratch).unwrap();
+                    }
+                    let q: Vec<f32> = (0..head_dim)
+                        .map(|i| ((i as f32) * 0.23).sin() * 1.1)
+                        .collect();
+                    let scale = 1.0 / (head_dim as f32).sqrt();
+                    let mut out_scalar = vec![0.0f32; head_dim];
+                    cache
+                        .flash_attention_head(
+                            0,
+                            0..seq_len,
+                            1,
+                            &q,
+                            scale,
+                            softcap,
+                            &mut out_scalar,
+                            &mut scratch,
+                            CpuIsa::Scalar,
+                        )
+                        .unwrap();
+
+                    for &isa in &isas {
+                        let mut out_simd = vec![0.0f32; head_dim];
+                        cache
+                            .flash_attention_head(
+                                0,
+                                0..seq_len,
+                                1,
+                                &q,
+                                scale,
+                                softcap,
+                                &mut out_simd,
+                                &mut scratch,
+                                isa,
+                            )
+                            .unwrap();
+                        for (idx, (&a, &b)) in out_scalar.iter().zip(out_simd.iter()).enumerate() {
+                            assert!(
+                                (a - b).abs() < 2e-3,
+                                "x86_64 parity mismatch precision={precision:?} isa={isa:?} seq={seq_len} softcap={softcap:?} dim={idx}: scalar={a} vs simd={b}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

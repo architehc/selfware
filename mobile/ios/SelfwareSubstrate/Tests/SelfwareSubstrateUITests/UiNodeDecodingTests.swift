@@ -1,17 +1,44 @@
+import CoreLocation
 import Foundation
+import LocalAuthentication
+import Network
+import Security
 import SelfwareCoreBridge
 import SelfwareSubstrateUI
 import XCTest
 
+func XCTAssertTrue(
+    _ expression: @autoclosure () throws -> Bool,
+    _ message: @autoclosure () -> String = "",
+    file: StaticString = #filePath,
+    line: UInt = #line
+) {
+    XCTAssert(try expression(), message(), file: file, line: line)
+}
+
+func XCTAssertTrue(
+    _ expression: @autoclosure () throws -> Bool?,
+    _ message: @autoclosure () -> String = "",
+    file: StaticString = #filePath,
+    line: UInt = #line
+) {
+    do {
+        let value = try expression()
+        XCTAssertEqual(value, true, message(), file: file, line: line)
+    } catch {
+        XCTFail("XCTAssertTrue threw error: \(error) - \(message())", file: file, line: line)
+    }
+}
+
 final class UiNodeDecodingTests: XCTestCase {
-    func testDecodesFullMicroAppBundleWithAll24WidgetKinds() throws {
+    func testDecodesFullMicroAppBundleWithAll27WidgetKinds() throws {
         let json = """
         {
           "app_id": "sovereign-migraine-morph",
           "name": "Private Migraine & Lab Tracker",
           "version": 3,
           "accent_hex": "#7C3AED",
-          "summary": "Offline voice-built personal measurement dashboard with all 24 widgets",
+          "summary": "Offline voice-built personal measurement dashboard with all 27 widgets",
           "previous_versions": [1, 2],
           "updated_at": "2026-12-03T13:30:00Z",
           "state": {
@@ -240,6 +267,37 @@ final class UiNodeDecodingTests: XCTestCase {
                 "type": "VoicePromptButton",
                 "title": "Refine by Voice",
                 "prompt": "Add a weekly trigger breakdown"
+              },
+              {
+                "id": "next-chips",
+                "type": "SuggestionChips",
+                "title": "Suggested Next Steps",
+                "source_key": "proactive_chips",
+                "max_chips": 3,
+                "action_id": "log_entry"
+              },
+              {
+                "id": "relief-board",
+                "type": "KanbanBoard",
+                "title": "Recovery Tasks",
+                "collection": "tasks",
+                "title_field": "title",
+                "status_field": "status",
+                "columns": ["To Do", "In Progress", "Done"],
+                "move_action_id": "move_task",
+                "add_action_id": "add_task"
+              },
+              {
+                "id": "trigger-cards",
+                "type": "FlashcardDeck",
+                "title": "Trigger Drills",
+                "collection": "cards",
+                "front_field": "front",
+                "back_field": "back",
+                "stability_field": "stability_days",
+                "difficulty_field": "difficulty",
+                "due_field": "due_day",
+                "review_action_id": "review_card"
               }
             ]
           }
@@ -257,12 +315,38 @@ final class UiNodeDecodingTests: XCTestCase {
         XCTAssertTrue(bundle.canRollback)
         XCTAssertEqual(bundle.state["alerts_enabled"], "true")
 
-        // Verify every single one of the 24 legacy declarative widget kinds decoded cleanly
+        // Verify every single one of the 27 non-Grid declarative widget kinds decoded cleanly
         // without requiring any M1 Grid fields (100% backward compatibility).
         let decodedKinds = bundle.ui.distinctKinds()
-        XCTAssertEqual(decodedKinds.count, 24)
+        XCTAssertEqual(decodedKinds.count, 27)
         XCTAssertEqual(decodedKinds, Set(UiNodeKind.allCases).subtracting([.grid]))
-        XCTAssertGreaterThanOrEqual(bundle.ui.totalNodeCount(), 26)
+        XCTAssertGreaterThanOrEqual(bundle.ui.totalNodeCount(), 29)
+
+        // Spot-check M2.2 27-widget parity fields.
+        let chips = bundle.ui.children[6]
+        XCTAssertEqual(chips.kind, .suggestionChips)
+        XCTAssertEqual(chips.sourceKey, "proactive_chips")
+        XCTAssertEqual(chips.maxChips, 3)
+        XCTAssertEqual(chips.action, "log_entry")
+
+        let kanban = bundle.ui.children[7]
+        XCTAssertEqual(kanban.kind, .kanbanBoard)
+        XCTAssertEqual(kanban.collection, "tasks")
+        XCTAssertEqual(kanban.titleField, "title")
+        XCTAssertEqual(kanban.statusField, "status")
+        XCTAssertEqual(kanban.columns, ["To Do", "In Progress", "Done"])
+        XCTAssertEqual(kanban.moveActionId, "move_task")
+        XCTAssertEqual(kanban.addActionId, "add_task")
+
+        let deck = bundle.ui.children[8]
+        XCTAssertEqual(deck.kind, .flashcardDeck)
+        XCTAssertEqual(deck.collection, "cards")
+        XCTAssertEqual(deck.frontField, "front")
+        XCTAssertEqual(deck.backField, "back")
+        XCTAssertEqual(deck.stabilityField, "stability_days")
+        XCTAssertEqual(deck.difficultyField, "difficulty")
+        XCTAssertEqual(deck.dueField, "due_day")
+        XCTAssertEqual(deck.reviewActionId, "review_card")
 
         // Spot-check newly added Phase 4 widget properties.
         let searchBar = bundle.ui.children[0]
@@ -500,8 +584,8 @@ final class UiNodeDecodingTests: XCTestCase {
         XCTAssertEqual(ledger.lanBytesSent, 0)
         XCTAssertEqual(ledger.kvPrecision, .rotatedQ4_0)
         XCTAssertEqual(ledger.kvCacheBytes, 50_331_648)
-        XCTAssertEqual(ledger.kvCompressionRatio, 3.56, accuracy: 0.001)
-        XCTAssertTrue(ledger.vaultEncrypted)
+        XCTAssertEqual(try XCTUnwrap(ledger.kvCompressionRatio), 3.56, accuracy: 0.001)
+        XCTAssertEqual(ledger.vaultEncrypted, true)
         XCTAssertEqual(ledger.activeModels.count, 2)
         XCTAssertTrue(ledger.activeModels.allSatisfy(\.sha256Verified))
     }
@@ -864,7 +948,7 @@ final class UiNodeDecodingTests: XCTestCase {
     }
 
     func testDecodesAll25WidgetKindsGridResponsiveColumnsSpansWrapAndLayoutTemplates() throws {
-        XCTAssertEqual(UiNodeKind.allCases.count, 25)
+        XCTAssertEqual(UiNodeKind.allCases.count, 28)
         XCTAssertEqual(AppLayoutTemplate.allCases.count, 6)
 
         // Tolerant ResponsiveColumns decoding: integer shorthand, partial dict, full dict, clamped 1...12
@@ -887,11 +971,11 @@ final class UiNodeDecodingTests: XCTestCase {
         )
         XCTAssertEqual(spanCascade, ResponsiveSpan(compact: 1, flagship: 2, foldable: 2, tablet: 2))
 
-        // Full 25-widget bundle with Grid, spans, HStack.wrap_on_compact, Table.columns, and layout_template
+        // Full 28-widget bundle with Grid, spans, HStack.wrap_on_compact, Table.columns, and layout_template
         let json = """
         {
-          "id": "dash_25",
-          "title": "Responsive 25-Widget Console",
+          "id": "dash_28",
+          "title": "Responsive 28-Widget Console",
           "version": 1,
           "layout_template": "dashboard_grid",
           "ui_tree": {
@@ -953,13 +1037,16 @@ final class UiNodeDecodingTests: XCTestCase {
                     ]
                   },
                   { "id": "tm", "type": "Timer", "title": "Focus", "duration_seconds": 60 },
-                  { "id": "vp", "type": "VoicePromptButton", "title": "Ask", "prompt": "Update" }
+                  { "id": "vp", "type": "VoicePromptButton", "title": "Ask", "prompt": "Update" },
+                  { "id": "sg", "type": "SuggestionChips", "title": "Next", "source_key": "proactive_chips", "max_chips": 2, "action_id": "save" },
+                  { "id": "kb", "type": "KanbanBoard", "title": "Board", "collection": "tasks", "title_field": "title", "status_field": "status", "columns": ["To Do", "Done"], "move_action_id": "move", "add_action_id": "add" },
+                  { "id": "fd", "type": "FlashcardDeck", "title": "Deck", "collection": "cards", "front_field": "front", "back_field": "back", "review_action_id": "review" }
                 ]
               }
             ]
           },
           "rendered_state": {
-            "app_id": "dash_25",
+            "app_id": "dash_28",
             "version": 1,
             "layout_template": "dashboard_grid",
             "metrics": {},
@@ -996,7 +1083,7 @@ final class UiNodeDecodingTests: XCTestCase {
         XCTAssertNil(table.gridColumns)
 
         let kinds = bundle.ui.distinctKinds()
-        XCTAssertEqual(kinds.count, 25)
+        XCTAssertEqual(kinds.count, 28)
         XCTAssertEqual(kinds, Set(UiNodeKind.allCases))
 
         // Round-trip encode/decode preserves Grid columns, spans, wrapOnCompact, Table columns, and layout_template
@@ -1077,5 +1164,1260 @@ final class UiNodeDecodingTests: XCTestCase {
         )
         XCTAssertFalse(simGate.fits)
         XCTAssertEqual(simGate.status, .unsupported)
+    }
+
+    func testDecodesJepaPredictionReportEnvelope() throws {
+        let jepaJson = """
+        {
+          "ok": true,
+          "report": {
+            "suggestions": [
+              {
+                "id": "add_trend_line_chart",
+                "chip_label": "Add 7-Day Trend",
+                "voice_prompt": "Add a 7-day trend chart",
+                "rationale": "Tracks weekly trajectory",
+                "confidence": 0.91,
+                "energy_score": 0.09
+              }
+            ],
+            "speculative_voice_ack": {
+              "full_text": "Got it, preparing your next view.",
+              "clauses": [
+                {
+                  "text": "Got it,",
+                  "pitch_multiplier": 1.04,
+                  "rate_multiplier": 1.03,
+                  "pause_after_ms": 80,
+                  "viseme_hint": "etc"
+                }
+              ],
+              "estimated_total_ms": 950,
+              "planning_latency_us": 42
+            },
+            "encoder_latency_us": 78,
+            "generated_tokens": 0,
+            "model_footprint_bytes": 98304,
+            "neural_fusion_used": false,
+            "latent_dim": 128
+          }
+        }
+        """
+
+        struct Envelope: Decodable {
+            let ok: Bool
+            let report: JepaPredictionReport
+        }
+
+        let env = try JSONDecoder().decode(Envelope.self, from: XCTUnwrap(jepaJson.data(using: .utf8)))
+        XCTAssertTrue(env.ok)
+        XCTAssertEqual(env.report.suggestions.count, 1)
+        XCTAssertEqual(env.report.suggestions.first?.chipLabel, "Add 7-Day Trend")
+        XCTAssertEqual(env.report.suggestions.first?.voicePrompt, "Add a 7-day trend chart")
+        XCTAssertEqual(env.report.generatedTokens, 0)
+        XCTAssertEqual(env.report.latentDim, 128)
+        XCTAssertEqual(env.report.speculativeVoiceAck.clauses.count, 1)
+    }
+
+    @MainActor
+    func testDeviceConditionMonitorParsesDeterministicLaunchOverrides() {
+        let monitor = DeviceConditionMonitor(
+            arguments: [
+                "SelfwareSubstrate",
+                "-SELFWARE_UI_TEST_SEED",
+                "-SELFWARE_SIMULATE_THERMAL", "serious",
+                "-SELFWARE_SIMULATE_NETWORK", "3g",
+                "-SELFWARE_SIMULATE_BIOMETRIC", "matched",
+                "-SELFWARE_SIMULATE_LOCATION", "37.7749,-122.4194",
+                "-SELFWARE_SIMULATE_BATTERY", "76",
+            ],
+            enableHardwareMonitors: false
+        )
+
+        XCTAssertTrue(monitor.overrides.uiTestSeed)
+        XCTAssertEqual(monitor.snapshot.batteryThermal.thermalLevel, .serious)
+        XCTAssertEqual(monitor.snapshot.batteryThermal.batteryPercent, 76)
+        XCTAssertEqual(monitor.snapshot.batteryThermal.availability, .simulated)
+        XCTAssertEqual(monitor.snapshot.network.radioProfile, "3G")
+        XCTAssertTrue(monitor.snapshot.network.isConstrained)
+        XCTAssertEqual(monitor.snapshot.biometrics.lastOutcome, "Simulated Matched")
+        XCTAssertEqual(monitor.snapshot.biometrics.biometryTypeLabel, "Simulated (matched)")
+        XCTAssertEqual(monitor.snapshot.biometrics.availability, .simulated)
+        XCTAssertEqual(monitor.snapshot.biometrics.availability.badgeLabel, "SIMULATED")
+        XCTAssertEqual(monitor.snapshot.location.formattedCoordinates, "37.7749, -122.4194")
+        XCTAssertEqual(monitor.snapshot.location.latitude ?? 0.0, 37.7749, accuracy: 0.0001)
+        XCTAssertEqual(monitor.snapshot.location.longitude ?? 0.0, -122.4194, accuracy: 0.0001)
+    }
+
+    @MainActor
+    func testDeviceConditionMonitorRejectsInvalidGpsAndHardensOverrides() {
+        // Out-of-range and non-finite GPS coordinates must be rejected.
+        for badCoords in ["999,-999", "NaN,Infinity", "90.1,0", "0,-180.1", "37.7"] {
+            let monitor = DeviceConditionMonitor(
+                arguments: ["SelfwareSubstrate", "-SELFWARE_SIMULATE_LOCATION", badCoords],
+                enableHardwareMonitors: false
+            )
+            XCTAssertNil(monitor.overrides.locationCoords, "Expected '\(badCoords)' to be rejected")
+            XCTAssertNil(monitor.snapshot.location.latitude)
+            XCTAssertEqual(monitor.snapshot.location.formattedCoordinates, "Not sampled")
+        }
+
+        // Valid boundary coordinates accepted; battery clamped 0...100.
+        let boundary = DeviceConditionMonitor(
+            arguments: [
+                "SelfwareSubstrate",
+                "-SELFWARE_SIMULATE_LOCATION", "-90,180",
+                "-SELFWARE_SIMULATE_BATTERY", "150",
+            ],
+            enableHardwareMonitors: false
+        )
+        XCTAssertEqual(boundary.overrides.locationCoords?.lat ?? 0.0, -90.0, accuracy: 0.0001)
+        XCTAssertEqual(boundary.overrides.locationCoords?.lon ?? 0.0, 180.0, accuracy: 0.0001)
+        XCTAssertEqual(boundary.snapshot.batteryThermal.batteryPercent, 100)
+
+        let negativeBattery = DeviceConditionMonitor(
+            arguments: ["SelfwareSubstrate", "-SELFWARE_SIMULATE_BATTERY", "-5"],
+            enableHardwareMonitors: false
+        )
+        XCTAssertEqual(negativeBattery.snapshot.batteryThermal.batteryPercent, 0)
+
+        // BrowserStack network profile tokens, reset, and honest unknown handling.
+        let lossy2g = DeviceConditionMonitor(
+            arguments: ["SelfwareSubstrate", "-SELFWARE_SIMULATE_NETWORK", "2g-gprs-lossy"],
+            enableHardwareMonitors: false
+        )
+        XCTAssertEqual(lossy2g.snapshot.network.radioProfile, "2G")
+        XCTAssertEqual(lossy2g.snapshot.network.interfaceLabel, "Cellular")
+        XCTAssertTrue(lossy2g.snapshot.network.isConstrained)
+        XCTAssertEqual(lossy2g.snapshot.network.availability, .simulated)
+
+        let umts3g = DeviceConditionMonitor(
+            arguments: ["SelfwareSubstrate", "-SELFWARE_SIMULATE_NETWORK", "3g-umts-good"],
+            enableHardwareMonitors: false
+        )
+        XCTAssertEqual(umts3g.snapshot.network.radioProfile, "3G")
+        XCTAssertTrue(umts3g.snapshot.network.isConstrained)
+
+        let lte4g = DeviceConditionMonitor(
+            arguments: ["SelfwareSubstrate", "-SELFWARE_SIMULATE_NETWORK", "4g-lte-advanced-good"],
+            enableHardwareMonitors: false
+        )
+        XCTAssertEqual(lte4g.snapshot.network.radioProfile, "4G")
+        XCTAssertFalse(lte4g.snapshot.network.isConstrained)
+
+        let wifi = DeviceConditionMonitor(
+            arguments: ["SelfwareSubstrate", "-SELFWARE_SIMULATE_NETWORK", "wifi"],
+            enableHardwareMonitors: false
+        )
+        XCTAssertEqual(wifi.snapshot.network.radioProfile, "Wi-Fi")
+        XCTAssertEqual(wifi.snapshot.network.interfaceLabel, "Wi-Fi")
+
+        let resetNet = DeviceConditionMonitor(
+            arguments: [
+                "SelfwareSubstrate",
+                "-SELFWARE_SIMULATE_NETWORK", "2g-gprs-lossy",
+                "-SELFWARE_SIMULATE_NETWORK", "reset",
+            ],
+            enableHardwareMonitors: false
+        )
+        XCTAssertNil(resetNet.overrides.networkProfile)
+        XCTAssertEqual(resetNet.snapshot.network.statusLabel, "Passive Monitoring")
+        XCTAssertEqual(resetNet.snapshot.network.availability, .unavailable)
+
+        let unknownNet = DeviceConditionMonitor(
+            arguments: ["SelfwareSubstrate", "-SELFWARE_SIMULATE_NETWORK", "6g-quantum"],
+            enableHardwareMonitors: false
+        )
+        XCTAssertEqual(unknownNet.snapshot.network.statusLabel, "Unknown/Unsupported (6g-quantum)")
+        XCTAssertEqual(unknownNet.snapshot.network.radioProfile, "Unknown/Unsupported (6g-quantum)")
+        XCTAssertNotEqual(unknownNet.snapshot.network.interfaceLabel, "Wi-Fi")
+        XCTAssertFalse(unknownNet.snapshot.network.isConstrained)
+        XCTAssertEqual(unknownNet.snapshot.network.availability, .unavailable)
+
+        // Biometric token parity across matched/pass, failed/fail, available, unavailable (never invents "Face ID").
+        let bioFailed = DeviceConditionMonitor(
+            arguments: ["SelfwareSubstrate", "-SELFWARE_SIMULATE_BIOMETRIC", "failed"],
+            enableHardwareMonitors: false
+        )
+        XCTAssertEqual(bioFailed.snapshot.biometrics.biometryTypeLabel, "Simulated (failed)")
+        XCTAssertEqual(bioFailed.snapshot.biometrics.availability.badgeLabel, "SIMULATED")
+        XCTAssertEqual(bioFailed.snapshot.biometrics.lastOutcome, "Simulated Failed")
+        bioFailed.authenticateBiometrics()
+        XCTAssertEqual(bioFailed.snapshot.biometrics.lastOutcome, "Simulated Failed")
+
+        let bioFailAlias = DeviceConditionMonitor(
+            arguments: ["SelfwareSubstrate", "-SELFWARE_SIMULATE_BIOMETRIC", "fail"],
+            enableHardwareMonitors: false
+        )
+        XCTAssertEqual(bioFailAlias.snapshot.biometrics.biometryTypeLabel, "Simulated (fail)")
+        XCTAssertEqual(bioFailAlias.snapshot.biometrics.availability.badgeLabel, "SIMULATED")
+        XCTAssertEqual(bioFailAlias.snapshot.biometrics.lastOutcome, "Simulated Failed")
+
+        let bioPassAlias = DeviceConditionMonitor(
+            arguments: ["SelfwareSubstrate", "-SELFWARE_SIMULATE_BIOMETRIC", "pass"],
+            enableHardwareMonitors: false
+        )
+        XCTAssertEqual(bioPassAlias.snapshot.biometrics.biometryTypeLabel, "Simulated (pass)")
+        XCTAssertEqual(bioPassAlias.snapshot.biometrics.availability.badgeLabel, "SIMULATED")
+        XCTAssertEqual(bioPassAlias.snapshot.biometrics.lastOutcome, "Simulated Matched")
+        bioPassAlias.authenticateBiometrics()
+        XCTAssertEqual(bioPassAlias.snapshot.biometrics.lastOutcome, "Simulated Matched")
+
+        let bioAvailable = DeviceConditionMonitor(
+            arguments: ["SelfwareSubstrate", "-SELFWARE_SIMULATE_BIOMETRIC", "available"],
+            enableHardwareMonitors: false
+        )
+        XCTAssertEqual(bioAvailable.snapshot.biometrics.biometryTypeLabel, "Simulated (available)")
+        XCTAssertEqual(bioAvailable.snapshot.biometrics.availability.badgeLabel, "SIMULATED")
+        XCTAssertEqual(bioAvailable.snapshot.biometrics.lastOutcome, "Ready (Simulated)")
+
+        let bioUnavailable = DeviceConditionMonitor(
+            arguments: ["SelfwareSubstrate", "-SELFWARE_SIMULATE_BIOMETRIC", "unavailable"],
+            enableHardwareMonitors: false
+        )
+        XCTAssertEqual(bioUnavailable.snapshot.biometrics.lastOutcome, "Simulated Unavailable")
+        XCTAssertEqual(bioUnavailable.snapshot.biometrics.biometryTypeLabel, "None")
+    }
+
+    func testKanbanColumnsNormalizationMatchesGrammarContract() {
+        XCTAssertEqual(
+            SubstrateRendererView.normalizeKanbanColumns([]),
+            ["To Do", "In Progress", "Done"]
+        )
+        XCTAssertEqual(
+            SubstrateRendererView.normalizeKanbanColumns(["", "   ", "\n\t"]),
+            ["To Do", "In Progress", "Done"]
+        )
+        XCTAssertEqual(
+            SubstrateRendererView.normalizeKanbanColumns(["  Backlog ", "", "Active", "  "]),
+            ["Backlog", "Active"]
+        )
+        let tenColumns = (1...10).map { "Lane \($0)" }
+        let normalized = SubstrateRendererView.normalizeKanbanColumns(tenColumns)
+        XCTAssertEqual(normalized.count, 8)
+        XCTAssertEqual(normalized, (1...8).map { "Lane \($0)" })
+    }
+
+    func testAirGapStatusResolutionHonestMeasuredCounters() {
+        // 1. Default iOS state: airGapHardLock=true, cloud=0, lan=0, uidTxBytes=nil -> NEVER .verified.
+        let unmeasured = SubstrateAppCoordinator.resolveAirGapStatus(
+            airGapHardLock: true,
+            sovereignLanPairingEnabled: false,
+            cloudBytesSent: 0,
+            lanBytesSent: 0,
+            uidTxBytes: nil,
+            hasLiveLedger: true
+        )
+        XCTAssertEqual(unmeasured.heroLevel, .partial)
+        XCTAssertEqual(unmeasured.ledgerLevel, .partial)
+        XCTAssertEqual(unmeasured.heroLabel, "HARD-LOCKED · OS TX UNMEASURED")
+        XCTAssertEqual(unmeasured.ledgerLabel, "HARD-LOCKED (UNMEASURED)")
+        XCTAssertFalse(unmeasured.heroLabel.contains("VERIFIED"))
+        XCTAssertFalse(unmeasured.ledgerLabel.contains("VERIFIED"))
+
+        // 2. Negative uidTxBytes (e.g. UNSUPPORTED -1) -> non-.verified (.partial).
+        let negativeUid = SubstrateAppCoordinator.resolveAirGapStatus(
+            airGapHardLock: true,
+            sovereignLanPairingEnabled: false,
+            cloudBytesSent: 0,
+            lanBytesSent: 0,
+            uidTxBytes: -1,
+            hasLiveLedger: true
+        )
+        XCTAssertEqual(negativeUid.heroLevel, .partial)
+        XCTAssertEqual(negativeUid.ledgerLevel, .partial)
+        XCTAssertEqual(negativeUid.ledgerLabel, "HARD-LOCKED (UNMEASURED)")
+
+        // 3. Positive OS UID TX bytes -> .blocked even if Rust ledger says cloud=0.
+        let uidEgress = SubstrateAppCoordinator.resolveAirGapStatus(
+            airGapHardLock: true,
+            sovereignLanPairingEnabled: false,
+            cloudBytesSent: 0,
+            lanBytesSent: 0,
+            uidTxBytes: 128,
+            hasLiveLedger: true
+        )
+        XCTAssertEqual(uidEgress.heroLevel, .blocked)
+        XCTAssertEqual(uidEgress.ledgerLevel, .blocked)
+        XCTAssertEqual(uidEgress.heroLabel, "AIR-GAP · EGRESS DETECTED")
+        XCTAssertEqual(uidEgress.ledgerLabel, "UNEXPECTED EGRESS")
+
+        // 4. Non-zero Rust cloudBytesSent -> .blocked even if uidTxBytes == 0.
+        let cloudEgress = SubstrateAppCoordinator.resolveAirGapStatus(
+            airGapHardLock: true,
+            sovereignLanPairingEnabled: false,
+            cloudBytesSent: 1,
+            lanBytesSent: 0,
+            uidTxBytes: 0,
+            hasLiveLedger: true
+        )
+        XCTAssertEqual(cloudEgress.heroLevel, .blocked)
+        XCTAssertEqual(cloudEgress.ledgerLevel, .blocked)
+        XCTAssertEqual(cloudEgress.ledgerLabel, "UNEXPECTED EGRESS")
+
+        // 5. Native ledger offline/not backed -> non-.verified (.partial) even with uidTxBytes == 0.
+        let offlineLedger = SubstrateAppCoordinator.resolveAirGapStatus(
+            airGapHardLock: true,
+            sovereignLanPairingEnabled: false,
+            cloudBytesSent: 0,
+            lanBytesSent: 0,
+            uidTxBytes: 0,
+            hasLiveLedger: false
+        )
+        XCTAssertEqual(offlineLedger.heroLevel, .partial)
+        XCTAssertEqual(offlineLedger.ledgerLevel, .partial)
+        XCTAssertEqual(offlineLedger.ledgerLabel, "HARD-LOCKED (UNMEASURED)")
+
+        // 6. Hard-locked with non-zero private LAN traffic -> .partial, never .verified.
+        let lanTraffic = SubstrateAppCoordinator.resolveAirGapStatus(
+            airGapHardLock: true,
+            sovereignLanPairingEnabled: false,
+            cloudBytesSent: 0,
+            lanBytesSent: 64,
+            uidTxBytes: 0,
+            hasLiveLedger: true
+        )
+        XCTAssertEqual(lanTraffic.heroLevel, .partial)
+        XCTAssertEqual(lanTraffic.ledgerLevel, .partial)
+        XCTAssertEqual(lanTraffic.heroLabel, "AIR-GAP LOCKED · LAN TX")
+        XCTAssertEqual(lanTraffic.ledgerLabel, "ZERO CLOUD EGRESS")
+
+        // 7. Exact measured zero across all counters + live ledger -> ONLY .verified case.
+        let verified = SubstrateAppCoordinator.resolveAirGapStatus(
+            airGapHardLock: true,
+            sovereignLanPairingEnabled: false,
+            cloudBytesSent: 0,
+            lanBytesSent: 0,
+            uidTxBytes: 0,
+            hasLiveLedger: true
+        )
+        XCTAssertEqual(verified.heroLevel, .verified)
+        XCTAssertEqual(verified.ledgerLevel, .verified)
+        XCTAssertEqual(verified.heroLabel, "AIR-GAP · 0 B CLOUD")
+        XCTAssertEqual(verified.ledgerLabel, "AIR-GAP VERIFIED")
+
+        // 8. Unlocked states: LAN pairing (.info) vs unlocked (.partial).
+        let lanPairing = SubstrateAppCoordinator.resolveAirGapStatus(
+            airGapHardLock: false,
+            sovereignLanPairingEnabled: true,
+            cloudBytesSent: 0,
+            lanBytesSent: 0,
+            uidTxBytes: nil,
+            hasLiveLedger: true
+        )
+        XCTAssertEqual(lanPairing.heroLevel, .info)
+        XCTAssertEqual(lanPairing.ledgerLevel, .info)
+        XCTAssertEqual(lanPairing.heroLabel, "LOCAL LAN ENABLED")
+        XCTAssertEqual(lanPairing.ledgerLabel, "LOCAL LAN ONLY")
+
+        let unlocked = SubstrateAppCoordinator.resolveAirGapStatus(
+            airGapHardLock: false,
+            sovereignLanPairingEnabled: false,
+            cloudBytesSent: 0,
+            lanBytesSent: 0,
+            uidTxBytes: nil,
+            hasLiveLedger: true
+        )
+        XCTAssertEqual(unlocked.heroLevel, .partial)
+        XCTAssertEqual(unlocked.ledgerLevel, .partial)
+        XCTAssertEqual(unlocked.heroLabel, "AIR-GAP UNLOCKED")
+        XCTAssertEqual(unlocked.ledgerLabel, "ZERO CLOUD EGRESS")
+    }
+
+    @MainActor
+    func testDeviceConditionMonitorFailClosedAvailabilityStates() {
+        // NWPathMonitor status classification must map unvalidated .satisfied to .available ("CONNECTED", never .verified)
+        // and fail closed on .unsatisfied and .requiresConnection.
+        let satisfied = DeviceConditionMonitor.classifyNetworkPathStatus(.satisfied)
+        XCTAssertEqual(satisfied.statusLabel, "Satisfied")
+        XCTAssertEqual(satisfied.availability, .available)
+        XCTAssertEqual(satisfied.availability.badgeLabel, "CONNECTED")
+        XCTAssertNotEqual(satisfied.availability, .verified)
+        XCTAssertNotEqual(satisfied.availability.badgeLabel, "VERIFIED")
+
+        let validatedSatisfied = DeviceConditionMonitor.classifyNetworkPathStatus(.satisfied, routeValidated: true)
+        XCTAssertEqual(validatedSatisfied.statusLabel, "Satisfied")
+        XCTAssertEqual(validatedSatisfied.availability, .verified)
+        XCTAssertEqual(validatedSatisfied.availability.badgeLabel, "VERIFIED")
+
+        let unsatisfied = DeviceConditionMonitor.classifyNetworkPathStatus(.unsatisfied)
+        XCTAssertEqual(unsatisfied.statusLabel, "Unsatisfied")
+        XCTAssertEqual(unsatisfied.availability, .unavailable)
+
+        let requiresConn = DeviceConditionMonitor.classifyNetworkPathStatus(.requiresConnection)
+        XCTAssertEqual(requiresConn.statusLabel, "Requires Connection")
+        XCTAssertEqual(requiresConn.availability, .unavailable)
+
+        // Location must be .unavailable when authorized without a coordinate sample.
+        let authAlwaysNoSample = DeviceConditionMonitor.resolveLocationStatus(.authorizedAlways, hasSample: false)
+        XCTAssertEqual(authAlwaysNoSample.authLabel, "AuthorizedAlways")
+        XCTAssertEqual(authAlwaysNoSample.availability, .unavailable)
+
+        let authAlwaysWithSample = DeviceConditionMonitor.resolveLocationStatus(.authorizedAlways, hasSample: true)
+        XCTAssertEqual(authAlwaysWithSample.authLabel, "AuthorizedAlways")
+        XCTAssertEqual(authAlwaysWithSample.availability, .verified)
+
+        #if os(iOS)
+        let whenInUseNoSample = DeviceConditionMonitor.resolveLocationStatus(.authorizedWhenInUse, hasSample: false)
+        XCTAssertEqual(whenInUseNoSample.authLabel, "AuthorizedWhenInUse")
+        XCTAssertEqual(whenInUseNoSample.availability, .unavailable)
+
+        let whenInUseWithSample = DeviceConditionMonitor.resolveLocationStatus(.authorizedWhenInUse, hasSample: true)
+        XCTAssertEqual(whenInUseWithSample.authLabel, "AuthorizedWhenInUse")
+        XCTAssertEqual(whenInUseWithSample.availability, .verified)
+        #endif
+
+        XCTAssertEqual(DeviceConditionMonitor.resolveLocationStatus(.notDetermined, hasSample: true).availability, .permissionRequired)
+        XCTAssertEqual(DeviceConditionMonitor.resolveLocationStatus(.denied, hasSample: true).availability, .denied)
+        XCTAssertEqual(DeviceConditionMonitor.resolveLocationStatus(.restricted, hasSample: true).availability, .denied)
+
+        // Battery/Thermal must be .unavailable when batteryPercent == nil without overrides (macOS host / Simulator).
+        XCTAssertEqual(
+            DeviceConditionMonitor.resolveBatteryThermalAvailability(
+                batteryPercent: nil,
+                hasThermalOverride: false,
+                hasBatteryOverride: false
+            ),
+            .unavailable
+        )
+        XCTAssertEqual(
+            DeviceConditionMonitor.resolveBatteryThermalAvailability(
+                batteryPercent: nil,
+                hasThermalOverride: true,
+                hasBatteryOverride: false
+            ),
+            .simulated
+        )
+        XCTAssertEqual(
+            DeviceConditionMonitor.resolveBatteryThermalAvailability(
+                batteryPercent: 80,
+                hasThermalOverride: false,
+                hasBatteryOverride: false
+            ),
+            .verified
+        )
+
+        // Biometrics: Simulator is always .simulated ("Simulated Biometrics"); physical iOS canEvaluatePolicy alone
+        // is .available ("Face ID Enrolled" / "Touch ID Enrolled") until evaluatePolicy succeeds (.verified).
+        let simEnrolledFaceId = DeviceConditionMonitor.resolveBiometricCondition(
+            biometryType: .faceID,
+            canEvaluate: true,
+            biometricAuthenticated: true,
+            isSimulator: true
+        )
+        XCTAssertEqual(simEnrolledFaceId.availability, .simulated)
+        XCTAssertEqual(simEnrolledFaceId.availability.badgeLabel, "SIMULATED")
+        XCTAssertEqual(simEnrolledFaceId.biometryTypeLabel, "Simulated Biometrics")
+        XCTAssertNotEqual(simEnrolledFaceId.availability, .verified)
+        XCTAssertNotEqual(simEnrolledFaceId.biometryTypeLabel, "Face ID")
+
+        let hwFaceIdEnrolledUnverified = DeviceConditionMonitor.resolveBiometricCondition(
+            biometryType: .faceID,
+            canEvaluate: true,
+            biometricAuthenticated: false,
+            isSimulator: false
+        )
+        XCTAssertEqual(hwFaceIdEnrolledUnverified.availability, .available)
+        XCTAssertEqual(hwFaceIdEnrolledUnverified.biometryTypeLabel, "Face ID Enrolled")
+        XCTAssertNotEqual(hwFaceIdEnrolledUnverified.availability, .verified)
+
+        let hwTouchIdEnrolledUnverified = DeviceConditionMonitor.resolveBiometricCondition(
+            biometryType: .touchID,
+            canEvaluate: true,
+            biometricAuthenticated: false,
+            isSimulator: false
+        )
+        XCTAssertEqual(hwTouchIdEnrolledUnverified.availability, .available)
+        XCTAssertEqual(hwTouchIdEnrolledUnverified.biometryTypeLabel, "Touch ID Enrolled")
+        XCTAssertNotEqual(hwTouchIdEnrolledUnverified.availability, .verified)
+
+        let hwFaceIdVerified = DeviceConditionMonitor.resolveBiometricCondition(
+            biometryType: .faceID,
+            canEvaluate: true,
+            biometricAuthenticated: true,
+            isSimulator: false
+        )
+        XCTAssertEqual(hwFaceIdVerified.availability, .verified)
+        XCTAssertEqual(hwFaceIdVerified.biometryTypeLabel, "Face ID")
+        XCTAssertEqual(hwFaceIdVerified.lastOutcome, "Verified")
+
+        let hwBioUnavailable = DeviceConditionMonitor.resolveBiometricCondition(
+            biometryType: .none,
+            canEvaluate: false,
+            biometricAuthenticated: true,
+            isSimulator: false
+        )
+        XCTAssertEqual(hwBioUnavailable.availability, .unavailable)
+
+        // Passive monitor without hardware probes must remain fail-closed and leave uidTxBytes nil on Darwin/iOS.
+        let passive = DeviceConditionMonitor(arguments: ["SelfwareSubstrate"], enableHardwareMonitors: false)
+        XCTAssertNil(passive.snapshot.uidTxBytes)
+        XCTAssertNotEqual(passive.snapshot.biometrics.availability, .verified)
+        XCTAssertEqual(passive.snapshot.network.availability, .unavailable)
+        if passive.snapshot.batteryThermal.batteryPercent == nil {
+            XCTAssertEqual(passive.snapshot.batteryThermal.availability, .unavailable)
+        }
+    }
+
+    @MainActor
+    func testUiTest27WidgetSeedBundleInitializesCleanlyViaNativeRustBridge() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("selfware-seed-test-\(UUID().uuidString)", isDirectory: true)
+        let modelsDir = root.appendingPathComponent("models", isDirectory: true)
+        let vaultDir = root.appendingPathComponent("vault", isDirectory: true)
+        try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let monitor = DeviceConditionMonitor(
+            arguments: ["SelfwareSubstrate", "-SELFWARE_UI_TEST_SEED"],
+            enableHardwareMonitors: false
+        )
+        let coordinator = SubstrateAppCoordinator(
+            client: nil,
+            modelsDirectory: modelsDir,
+            vaultDirectory: vaultDir,
+            deviceConditions: monitor
+        )
+
+        XCTAssertTrue(coordinator.isNativeLedgerBacked, "Expected live native ledger; statusMessage=\(coordinator.statusMessage ?? "nil")")
+        XCTAssertEqual(coordinator.apps.first?.appId, "uitest_27_widgets")
+        XCTAssertEqual(coordinator.activeAppId, "uitest_27_widgets")
+        XCTAssertEqual(coordinator.airGapStatus.heroLevel, .partial)
+        XCTAssertEqual(coordinator.airGapStatus.ledgerLevel, .partial)
+        XCTAssertEqual(coordinator.airGapStatus.ledgerLabel, "HARD-LOCKED (UNMEASURED)")
+    }
+
+    func testKvPrecisionRejectsUnknownStringsAndInvalidJsonTypes() {
+        for invalidJson in [#" "unknown_kv" "#, #" "" "#, "99", "-1", "true", "null", "{}"] {
+            let data = Data(invalidJson.utf8)
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(KvPrecision.self, from: data),
+                "Expected KvPrecision to throw on \(invalidJson)"
+            )
+        }
+        XCTAssertEqual(try JSONDecoder().decode(KvPrecision.self, from: Data(#""q8_0""#.utf8)), .q8_0)
+        XCTAssertEqual(try JSONDecoder().decode(KvPrecision.self, from: Data("2".utf8)), .q8_0)
+        XCTAssertEqual(try JSONDecoder().decode(KvPrecision.self, from: Data(#""fp16""#.utf8)), .f16)
+        XCTAssertEqual(try JSONDecoder().decode(KvPrecision.self, from: Data(#""q4_0""#.utf8)), .q4_0)
+        XCTAssertNotEqual(try JSONDecoder().decode(KvPrecision.self, from: Data(#""q4_0""#.utf8)), .rotatedQ4_0)
+        XCTAssertEqual(try JSONDecoder().decode(KvPrecision.self, from: Data(#""gsq_q4_0""#.utf8)), .gsqQ4_0)
+        XCTAssertEqual(try JSONDecoder().decode(KvPrecision.self, from: Data(#""rotated_q4_0""#.utf8)), .rotatedQ4_0)
+        XCTAssertEqual(try JSONDecoder().decode(KvPrecision.self, from: Data(#""rotatedq4_0""#.utf8)), .rotatedQ4_0)
+        XCTAssertEqual(try JSONDecoder().decode(KvPrecision.self, from: Data(#""rotated_q4k2v""#.utf8)), .rotatedQ4K2V)
+        XCTAssertEqual(try JSONDecoder().decode(KvPrecision.self, from: Data(#""rotatedq4k2v""#.utf8)), .rotatedQ4K2V)
+        XCTAssertNotEqual(try JSONDecoder().decode(KvPrecision.self, from: Data(#""rotated_q4k2v""#.utf8)), .rotatedQ4_0)
+    }
+
+    func testUnmeasuredAndUnknownKvAndVaultTelemetryDecodeAsNilNeverFabricated() throws {
+        // Missing optional telemetry (matching Rust `crates/selfware-mobile/src/privacy.rs`).
+        let minimalLedgerJson = """
+        {
+          "privacy_mode": "sovereign_device_only",
+          "cloud_bytes_sent": 0,
+          "lan_bytes_sent": 0,
+          "on_device_voice_only": true,
+          "egress_blocks": 0,
+          "verified_models": []
+        }
+        """
+        let minimal = try JSONDecoder().decode(
+            PrivacyLedger.self,
+            from: XCTUnwrap(minimalLedgerJson.data(using: .utf8))
+        )
+        XCTAssertNil(minimal.kvPrecision)
+        XCTAssertNil(minimal.kvCacheBytes)
+        XCTAssertNil(minimal.kvCompressionRatio)
+        XCTAssertNil(minimal.vaultEncrypted)
+
+        // Unknown / null / invalid-type telemetry must also decode as nil (never .rotatedQ4_0/0/3.56/true).
+        let bogusLedgerJson = """
+        {
+          "privacy_mode": 0,
+          "cloud_bytes_sent": 0,
+          "lan_bytes_sent": 0,
+          "kv_precision": "bogus_kv",
+          "kv_cache_bytes": null,
+          "kv_compression_ratio": "not-a-double",
+          "vault_encrypted": "yes"
+        }
+        """
+        let bogus = try JSONDecoder().decode(
+            PrivacyLedger.self,
+            from: XCTUnwrap(bogusLedgerJson.data(using: .utf8))
+        )
+        XCTAssertNil(bogus.kvPrecision)
+        XCTAssertNil(bogus.kvCacheBytes)
+        XCTAssertNil(bogus.kvCompressionRatio)
+        XCTAssertNil(bogus.vaultEncrypted)
+
+        // Round-trip encode/decode preserves nil telemetry without fabricating defaults.
+        let reencoded = try JSONEncoder().encode(minimal)
+        let redecoded = try JSONDecoder().decode(PrivacyLedger.self, from: reencoded)
+        XCTAssertNil(redecoded.kvPrecision)
+        XCTAssertNil(redecoded.kvCacheBytes)
+        XCTAssertNil(redecoded.kvCompressionRatio)
+        XCTAssertNil(redecoded.vaultEncrypted)
+
+        // DeviceProbeReport and LoadedModelsReport Rule 5 siblings decode unknown/missing KV precision as nil.
+        let probeMissingKv = """
+        {
+          "total_ram_bytes": 6442450944,
+          "available_ram_bytes": 3221225472,
+          "jetsam_tier": "6 GB",
+          "recommended_kv_precision": "bogus_kv",
+          "recommended_max_context": 4096,
+          "gpu_backend": "Metal"
+        }
+        """
+        let probe = try JSONDecoder().decode(
+            DeviceProbeReport.self,
+            from: XCTUnwrap(probeMissingKv.data(using: .utf8))
+        )
+        XCTAssertNil(probe.recommendedKvPrecision)
+
+        let reportUnknownKv = """
+        {
+          "ok": true,
+          "report": {
+            "models_dir": "/var/mobile/models",
+            "residency_policy": "dual_resident",
+            "router_loaded": true,
+            "builder_loaded": true,
+            "builder_backend": "apple-metal",
+            "kv_precision": "unknown_kv"
+          }
+        }
+        """
+        let loadReport = try JSONDecoder().decode(
+            LoadedModelsReport.self,
+            from: XCTUnwrap(reportUnknownKv.data(using: .utf8))
+        )
+        XCTAssertTrue(loadReport.ok)
+        XCTAssertEqual(loadReport.backend, "apple-metal")
+        XCTAssertEqual(loadReport.memoryMode, "dual_resident")
+        XCTAssertNil(loadReport.kvPrecision)
+
+        // UI badge and row resolution stay honest when nil, plain q4_0, gsq_q4_0, or RotatedQ4_0.
+        XCTAssertEqual(PrivacyLedgerView.resolveKvTelemetryBadge(nil).label, "KV UNMEASURED")
+        XCTAssertEqual(PrivacyLedgerView.resolveKvTelemetryBadge(nil).level, .partial)
+        XCTAssertEqual(PrivacyLedgerView.resolveKvTelemetryBadge(.rotatedQ4_0).label, "4-BIT FWHT ACTIVE")
+        XCTAssertEqual(PrivacyLedgerView.resolveKvTelemetryBadge(.rotatedQ4_0).level, .verified)
+        XCTAssertEqual(PrivacyLedgerView.resolveKvTelemetryBadge(.rotatedQ4K2V).label, "K4/V2 TURBOQUANT")
+        XCTAssertEqual(PrivacyLedgerView.resolveKvTelemetryBadge(.rotatedQ4K2V).level, .info)
+        XCTAssertNotEqual(PrivacyLedgerView.resolveKvTelemetryBadge(.rotatedQ4K2V).level, .verified)
+        XCTAssertFalse(PrivacyLedgerView.resolveKvTelemetryBadge(.rotatedQ4K2V).label.contains("FWHT"))
+        XCTAssertEqual(PrivacyLedgerView.resolveKvTelemetryBadge(.q4_0).label, "4-BIT Q4_0")
+        XCTAssertEqual(PrivacyLedgerView.resolveKvTelemetryBadge(.q4_0).level, .info)
+        XCTAssertNotEqual(PrivacyLedgerView.resolveKvTelemetryBadge(.q4_0).level, .verified)
+        XCTAssertFalse(PrivacyLedgerView.resolveKvTelemetryBadge(.q4_0).label.contains("FWHT"))
+        XCTAssertEqual(PrivacyLedgerView.resolveKvTelemetryBadge(.gsqQ4_0).label, "4-BIT GSQ Q4_0")
+        XCTAssertEqual(PrivacyLedgerView.resolveKvTelemetryBadge(.gsqQ4_0).level, .info)
+        XCTAssertNotEqual(PrivacyLedgerView.resolveKvTelemetryBadge(.gsqQ4_0).level, .verified)
+        XCTAssertEqual(PrivacyLedgerView.resolveKvTelemetryBadge(.q8_0).label, KvPrecision.q8_0.label)
+        XCTAssertEqual(PrivacyLedgerView.resolveKvTelemetryBadge(.q8_0).level, .info)
+
+        XCTAssertEqual(PrivacyLedgerView.formatKvPrecisionRow(nil), "UNMEASURED")
+        XCTAssertEqual(PrivacyLedgerView.formatKvCacheBytesRow(nil), "UNMEASURED")
+        XCTAssertEqual(PrivacyLedgerView.formatKvCompressionRow(nil), "UNMEASURED")
+        XCTAssertEqual(
+            PrivacyLedgerView.formatKvCompressionRow(3.56, precision: .rotatedQ4_0),
+            "3.56x (18B / 32-elem block)"
+        )
+        XCTAssertEqual(
+            PrivacyLedgerView.formatKvCompressionRow(3.56, precision: .q4_0),
+            "3.56x (18B / 32-elem block)"
+        )
+        XCTAssertEqual(PrivacyLedgerView.formatKvCompressionRow(1.88, precision: .q8_0), "1.88x")
+        XCTAssertEqual(PrivacyLedgerView.formatKvCompressionRow(1.00, precision: .f16), "1.00x")
+        XCTAssertEqual(PrivacyLedgerView.formatKvCompressionRow(5.12, precision: .rotatedQ4K2V), "5.12x")
+        XCTAssertEqual(PrivacyLedgerView.formatKvCompressionRow(3.56, precision: nil), "3.56x")
+
+        XCTAssertEqual(PrivacyLedgerView.resolveVaultSecurityBadge(nil).label, "UNMEASURED")
+        XCTAssertEqual(PrivacyLedgerView.resolveVaultSecurityBadge(nil).level, .partial)
+        XCTAssertEqual(PrivacyLedgerView.resolveVaultSecurityBadge(false).label, "UNENCRYPTED")
+        XCTAssertEqual(PrivacyLedgerView.resolveVaultSecurityBadge(false).level, .blocked)
+        XCTAssertEqual(PrivacyLedgerView.resolveVaultSecurityBadge(true).label, "ENCRYPTED")
+        XCTAssertEqual(PrivacyLedgerView.resolveVaultSecurityBadge(true).level, .partial)
+        XCTAssertEqual(
+            PrivacyLedgerView.resolveVaultSecurityBadge(true, vaultCipherAttested: "AES-256-GCM").label,
+            "ENCRYPTED"
+        )
+        XCTAssertEqual(
+            PrivacyLedgerView.resolveVaultSecurityBadge(true, vaultCipherAttested: "AES-256-GCM").level,
+            .partial
+        )
+        let parsedAttestation = PrivacyLedgerView.parseVaultCipherAttested(
+            fromJson: #"{"vault_encrypted":true,"vault_cipher_attested":"SWMV-AES-256-GCM"}"#
+        )
+        XCTAssertEqual(parsedAttestation, "SWMV-AES-256-GCM")
+        XCTAssertEqual(
+            PrivacyLedgerView.resolveVaultSecurityBadge(true, vaultCipherAttested: parsedAttestation).label,
+            "AES-256-GCM"
+        )
+        XCTAssertEqual(
+            PrivacyLedgerView.resolveVaultSecurityBadge(true, vaultCipherAttested: parsedAttestation).level,
+            .verified
+        )
+        XCTAssertEqual(
+            PrivacyLedgerView.resolveVaultSecurityBadge(false, vaultCipherAttested: "SWMV-AES-256-GCM").level,
+            .blocked
+        )
+        XCTAssertEqual(
+            PrivacyLedgerView.resolveVaultSecurityBadge(nil, vaultCipherAttested: "SWMV-AES-256-GCM").level,
+            .partial
+        )
+    }
+
+    func testBareStringAndBlankSha256VerifiedModelsFailClosed() throws {
+        // Bare string entries in verified_models must NEVER claim sha256Verified == true or loaded == true.
+        let bareSingleResidentJson = """
+        {
+          "ok": true,
+          "models_dir": "/var/mobile/models",
+          "router_ready": false,
+          "builder_ready": true,
+          "backend": "metal",
+          "verified_models": [
+            "functiongemma-270m-it-UD-Q6_K_XL.gguf",
+            "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO"
+          ],
+          "memory_mode": "single_resident_swap"
+        }
+        """
+        let bareReport = try JSONDecoder().decode(
+            LoadedModelsReport.self,
+            from: XCTUnwrap(bareSingleResidentJson.data(using: .utf8))
+        )
+        XCTAssertEqual(bareReport.verifiedModels.count, 2)
+        for model in bareReport.verifiedModels {
+            XCTAssertEqual(model.role, "unverified-local-model")
+            XCTAssertEqual(model.sha256, "")
+            XCTAssertFalse(model.sha256Verified)
+            XCTAssertFalse(model.loaded)
+        }
+        XCTAssertFalse(
+            bareReport.isNeuralLiveReady,
+            "single_resident_swap with bare-string verified_models must fail closed"
+        )
+
+        // Explicit blank sha256 on an object entry must clamp sha256Verified to false,
+        // while Rust VerifiedModelBadge omitting sha256 key keeps sha256Verified == true.
+        let blankShaEntryJson = """
+        {
+          "model_id": "forged-model",
+          "quant_format": "Q4_0",
+          "sha256": "   ",
+          "sha256_verified": true,
+          "size_bytes": 1024
+        }
+        """
+        let forged = try JSONDecoder().decode(
+            VerifiedModelEntry.self,
+            from: XCTUnwrap(blankShaEntryJson.data(using: .utf8))
+        )
+        XCTAssertEqual(forged.sha256, "")
+        XCTAssertFalse(forged.sha256Verified)
+        XCTAssertFalse(forged.loaded)
+
+        let rustBadgeJson = """
+        {
+          "model_id": "lfm3-1.7b-gsq-1gb",
+          "quant_format": "IQ4_XS_RCO",
+          "sha256_verified": true,
+          "size_bytes": 999984736
+        }
+        """
+        let rustBadge = try JSONDecoder().decode(
+            VerifiedModelEntry.self,
+            from: XCTUnwrap(rustBadgeJson.data(using: .utf8))
+        )
+        XCTAssertEqual(rustBadge.sha256, "")
+        XCTAssertTrue(rustBadge.sha256Verified)
+        XCTAssertTrue(rustBadge.loaded)
+    }
+
+    func testPrivacyLedgerKeychainAttestationLabelsAreHonest() throws {
+        // Boolean alone without measured attributes MUST fail closed to UNMEASURED (.partial).
+        let unmeasuredKeychain = PrivacyLedgerView.resolveKeychainProtectionBadge(true)
+        XCTAssertEqual(unmeasuredKeychain.label, "UNMEASURED")
+        XCTAssertEqual(unmeasuredKeychain.level, .partial)
+        XCTAssertEqual(PrivacyLedgerView.resolveKeychainProtectionLabel(true), "UNMEASURED")
+
+        let unmeasuredFallback = PrivacyLedgerView.resolveKeychainProtectionBadge(false)
+        XCTAssertEqual(unmeasuredFallback.label, "UNMEASURED")
+        XCTAssertEqual(unmeasuredFallback.level, .partial)
+        XCTAssertEqual(PrivacyLedgerView.resolveKeychainProtectionLabel(false), "UNMEASURED")
+
+        XCTAssertEqual(PrivacyLedgerView.resolveKeychainProtectionLabel(nil), "UNMEASURED")
+        XCTAssertEqual(PrivacyLedgerView.resolveBackupExclusionLabel(true), "UNMEASURED")
+        XCTAssertEqual(PrivacyLedgerView.resolveBackupExclusionLabel(false), "UNMEASURED")
+        XCTAssertEqual(PrivacyLedgerView.resolveBackupExclusionLabel(nil), "UNMEASURED")
+
+        // Measured Keychain protection classes and backup exclusion flags render honestly.
+        let verifiedKeychain = PrivacyLedgerView.resolveKeychainProtectionBadge(
+            true,
+            measuredKeychainAccessibleClass: "AfterFirstUnlockThisDeviceOnly"
+        )
+        XCTAssertEqual(verifiedKeychain.label, "AfterFirstUnlockThisDeviceOnly")
+        XCTAssertEqual(verifiedKeychain.level, .verified)
+
+        let nonDeviceOnlyKeychain = PrivacyLedgerView.resolveKeychainProtectionBadge(
+            true,
+            measuredKeychainAccessibleClass: "AfterFirstUnlock"
+        )
+        XCTAssertEqual(nonDeviceOnlyKeychain.label, "AfterFirstUnlock")
+        XCTAssertEqual(nonDeviceOnlyKeychain.level, .partial)
+
+        let verifiedBackupExcluded = PrivacyLedgerView.resolveBackupExclusionBadge(
+            true,
+            measuredBackupExcluded: true
+        )
+        XCTAssertEqual(verifiedBackupExcluded.label, "Disabled (Excluded)")
+        XCTAssertEqual(verifiedBackupExcluded.level, .verified)
+
+        let syncableBackupBadge = PrivacyLedgerView.resolveBackupExclusionBadge(
+            true,
+            measuredBackupExcluded: false
+        )
+        XCTAssertEqual(syncableBackupBadge.label, "Enabled (Not Excluded)")
+        XCTAssertEqual(syncableBackupBadge.level, .blocked)
+
+        // Measured Dev File Fallback POSIX mode and backup exclusion resource values.
+        let strictFallback = PrivacyLedgerView.resolveKeychainProtectionBadge(
+            false,
+            measuredFallbackFileModeOctal: 0o600
+        )
+        XCTAssertEqual(strictFallback.label, "Dev File Fallback (0600, Not Keychain)")
+        XCTAssertEqual(strictFallback.level, .info)
+
+        let leakyFallback = PrivacyLedgerView.resolveKeychainProtectionBadge(
+            false,
+            measuredFallbackFileModeOctal: 0o644
+        )
+        XCTAssertEqual(leakyFallback.label, "Dev File Fallback (0644, Not Keychain)")
+        XCTAssertEqual(leakyFallback.level, .blocked)
+
+        let excludedFileBadge = PrivacyLedgerView.resolveBackupExclusionBadge(
+            false,
+            measuredBackupExcluded: true
+        )
+        XCTAssertEqual(excludedFileBadge.label, "Local File Backup Excluded")
+        XCTAssertEqual(excludedFileBadge.level, .info)
+
+        let nonExcludedFileBadge = PrivacyLedgerView.resolveBackupExclusionBadge(
+            false,
+            measuredBackupExcluded: false
+        )
+        XCTAssertEqual(nonExcludedFileBadge.label, "Local File NOT Backup Excluded")
+        XCTAssertEqual(nonExcludedFileBadge.level, .blocked)
+
+        // Inspect Keychain attribute dictionary parsing directly.
+        let strictAttrProv = SelfwareKeychainVaultKey.inspectKeychainAttributes([
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String,
+            kSecAttrSynchronizable as String: false,
+        ])
+        XCTAssertTrue(strictAttrProv.fromKeychain)
+        XCTAssertEqual(strictAttrProv.measuredKeychainAccessibleClass, "AfterFirstUnlockThisDeviceOnly")
+        XCTAssertEqual(strictAttrProv.measuredKeychainSynchronizable, false)
+        XCTAssertEqual(strictAttrProv.measuredBackupExcluded, true)
+
+        let migratableAttrProv = SelfwareKeychainVaultKey.inspectKeychainAttributes([
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock as String,
+            kSecAttrSynchronizable as String: false,
+        ])
+        XCTAssertEqual(migratableAttrProv.measuredKeychainAccessibleClass, "AfterFirstUnlock")
+        XCTAssertEqual(migratableAttrProv.measuredBackupExcluded, false)
+
+        let missingAttrProv = SelfwareKeychainVaultKey.inspectKeychainAttributes([:])
+        XCTAssertNil(missingAttrProv.measuredKeychainAccessibleClass)
+        XCTAssertNil(missingAttrProv.measuredBackupExcluded)
+
+        // Inspect on-disk fallback file mode (0600 vs 0644) and isExcludedFromBackup resource value.
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sw-fallback-prov-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        var keyFile = tmpDir.appendingPathComponent(".vault.key")
+        try Data(repeating: 0x5A, count: 32).write(to: keyFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: keyFile.path)
+        let leakyProv = SelfwareKeychainVaultKey.inspectFallbackFileProvenance(at: keyFile)
+        XCTAssertFalse(leakyProv.fromKeychain)
+        XCTAssertEqual(leakyProv.measuredFallbackFileModeOctal, 0o644)
+        XCTAssertEqual(leakyProv.measuredBackupExcluded, false)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyFile.path)
+        var resValues = URLResourceValues()
+        resValues.isExcludedFromBackup = true
+        try keyFile.setResourceValues(resValues)
+        let hardenedProv = SelfwareKeychainVaultKey.inspectFallbackFileProvenance(at: keyFile)
+        XCTAssertEqual(hardenedProv.measuredFallbackFileModeOctal, 0o600)
+        XCTAssertEqual(hardenedProv.measuredBackupExcluded, true)
+    }
+
+    @MainActor
+    func testModelManagerEmptyExpectedSha256FailsClosed() throws {
+        let sampleDigest = "906f29fc5343b33a8d7d5ccd7433a82d8d3cefe61893825ca0e504c402add759"
+        XCTAssertFalse(
+            LocalModelInstaller.isExpectedSha256Matched(
+                expectedSha256: "",
+                actualSha256Hex: sampleDigest
+            )
+        )
+        XCTAssertFalse(
+            LocalModelInstaller.isExpectedSha256Matched(
+                expectedSha256: "   \n ",
+                actualSha256Hex: sampleDigest
+            )
+        )
+        XCTAssertFalse(
+            LocalModelInstaller.isExpectedSha256Matched(
+                expectedSha256: sampleDigest,
+                actualSha256Hex: ""
+            )
+        )
+        XCTAssertTrue(
+            LocalModelInstaller.isExpectedSha256Matched(
+                expectedSha256: "  \(sampleDigest)  ",
+                actualSha256Hex: sampleDigest.uppercased()
+            )
+        )
+        XCTAssertFalse(
+            LocalModelInstaller.isInstalledStateVerified(
+                expectedSha256: "",
+                sha256Hex: sampleDigest,
+                matchesExpected: true
+            )
+        )
+        XCTAssertFalse(
+            LocalModelInstaller.isInstalledStateVerified(
+                expectedSha256: "   ",
+                sha256Hex: sampleDigest,
+                matchesExpected: true
+            )
+        )
+        XCTAssertTrue(
+            LocalModelInstaller.isInstalledStateVerified(
+                expectedSha256: sampleDigest,
+                sha256Hex: sampleDigest,
+                matchesExpected: true
+            )
+        )
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sw-ios-sha-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let modelsDir = tmpDir.appendingPathComponent("models", isDirectory: true)
+        let partURL = tmpDir.appendingPathComponent("unpinned.gguf.part")
+        try Data("fake-gguf-payload".utf8).write(to: partURL)
+
+        let installer = LocalModelInstaller(modelsDirectory: modelsDir)
+        let unpinnedItem = MobileModelCatalogItem(
+            id: "unpinned-test",
+            displayName: "Unpinned Test",
+            filename: "unpinned.gguf",
+            role: "Test",
+            quantization: "Q4_0",
+            approximateBytes: 17,
+            minRamGiB: 4,
+            expectedSha256: "   ",
+            downloadURL: URL(string: "https://example.invalid/unpinned.gguf")!
+        )
+
+        let outcome = installer.verifyAndInstallDownloadedFile(for: unpinnedItem, tempLocation: partURL)
+        if case .failed(let reason) = outcome {
+            XCTAssertTrue(reason.contains("Missing pinned expected SHA-256"))
+        } else {
+            XCTFail("Expected fail-closed .failed state for unpinned expectedSha256, got \(outcome)")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partURL.path))
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: modelsDir.appendingPathComponent("unpinned.gguf").path
+            )
+        )
+    }
+
+    @MainActor
+    func testModelManagerAtomicReplacementAndPartStagingPreserveExistingFilesOnFailure() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory
+            .appendingPathComponent("sw-ios-atomic-install-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        // 1. `.part` staging: failed copyItem must preserve a previously staged `.gguf.part`.
+        let partTargetURL = tmpDir.appendingPathComponent("atomic.gguf.part")
+        let previousPartBytes = Data("existing-resumable-part-bytes".utf8)
+        try previousPartBytes.write(to: partTargetURL)
+        let missingIncomingURL = tmpDir.appendingPathComponent("nonexistent-urlsession.tmp")
+        XCTAssertThrowsError(
+            try LocalModelInstaller.stageIncomingDownload(from: missingIncomingURL, to: partTargetURL)
+        )
+        XCTAssertEqual(try Data(contentsOf: partTargetURL), previousPartBytes)
+
+        let freshIncomingURL = tmpDir.appendingPathComponent("fresh-urlsession.tmp")
+        let newModelBytes = Data("verified-replacement-gguf-v2".utf8)
+        try newModelBytes.write(to: freshIncomingURL)
+        try LocalModelInstaller.stageIncomingDownload(from: freshIncomingURL, to: partTargetURL)
+        XCTAssertEqual(try Data(contentsOf: partTargetURL), newModelBytes)
+
+        // 2. `verifyAndInstallDownloadedFile`: existing installed GGUF survives promotion failure and is atomically replaced on success.
+        let modelsDir = tmpDir.appendingPathComponent("models", isDirectory: true)
+        try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        let existingModelURL = modelsDir.appendingPathComponent("atomic.gguf")
+        let existingModelBytes = Data("previously-installed-gguf-v1".utf8)
+        try existingModelBytes.write(to: existingModelURL)
+
+        let newSha = try XCTUnwrap(LocalModelInstaller.computeSha256Hex(forFileAt: partTargetURL))
+        let catalogItem = MobileModelCatalogItem(
+            id: "atomic-test",
+            displayName: "Atomic Test GGUF",
+            filename: "atomic.gguf",
+            role: "Test",
+            quantization: "Q4_0",
+            approximateBytes: UInt64(newModelBytes.count),
+            minRamGiB: 4,
+            expectedSha256: newSha,
+            downloadURL: URL(string: "https://example.invalid/atomic.gguf")!
+        )
+        let installer = LocalModelInstaller(modelsDirectory: modelsDir)
+
+        let failTempURL = tmpDir.appendingPathComponent("atomic-fail.gguf.part")
+        try newModelBytes.write(to: failTempURL)
+        let failedInstall = installer.verifyAndInstallDownloadedFile(
+            for: catalogItem,
+            tempLocation: failTempURL,
+            promoteStagedItem: { _, _ in
+                throw NSError(
+                    domain: NSCocoaErrorDomain,
+                    code: NSFileWriteNoPermissionError,
+                    userInfo: [NSLocalizedDescriptionKey: "simulated replace failure"]
+                )
+            }
+        )
+        if case .failed = failedInstall {
+            // expected
+        } else {
+            XCTFail("Expected .failed when promotion throws, got \(failedInstall)")
+        }
+        XCTAssertEqual(try Data(contentsOf: existingModelURL), existingModelBytes)
+        let leftoverAfterFailure = try fm.contentsOfDirectory(atPath: modelsDir.path)
+            .filter { $0.contains(".verified.") || $0.hasSuffix(".bak") }
+        XCTAssertTrue(leftoverAfterFailure.isEmpty, "Staged .verified.* and .bak siblings must be cleaned up on failure")
+
+        // If promotion overwrites/corrupts destination before post-promotion verification checks it,
+        // the durable F_FULLFSYNC `.bak` copy must restore the previous installed GGUF before unlinking `.bak`.
+        let corruptTempURL = tmpDir.appendingPathComponent("atomic-corrupt.gguf.part")
+        try newModelBytes.write(to: corruptTempURL)
+        let corruptInstall = installer.verifyAndInstallDownloadedFile(
+            for: catalogItem,
+            tempLocation: corruptTempURL,
+            promoteStagedItem: { staged, dest in
+                Self.deleteForTest(at: staged)
+                try Data("truncated".utf8).write(to: dest)
+            }
+        )
+        if case .failed = corruptInstall {
+            // expected
+        } else {
+            XCTFail("Expected .failed when post-promotion verification detects corrupted destination, got \(corruptInstall)")
+        }
+        XCTAssertEqual(try Data(contentsOf: existingModelURL), existingModelBytes)
+        let leftoverAfterCorrupt = try fm.contentsOfDirectory(atPath: modelsDir.path)
+            .filter { $0.contains(".verified.") || $0.hasSuffix(".bak") }
+        XCTAssertTrue(leftoverAfterCorrupt.isEmpty)
+
+        let okOutcome = installer.verifyAndInstallDownloadedFile(
+            for: catalogItem,
+            tempLocation: partTargetURL
+        )
+        XCTAssertEqual(okOutcome, .installed(sha256Hex: newSha, matchesExpected: true))
+        XCTAssertEqual(try Data(contentsOf: existingModelURL), newModelBytes)
+        let leftoverAfterSuccess = try fm.contentsOfDirectory(atPath: modelsDir.path)
+            .filter { $0.contains(".verified.") }
+        XCTAssertTrue(leftoverAfterSuccess.isEmpty)
+
+        // 3. Durable fsync ordering (`fsyncStagedFile` BEFORE atomic rename while existing v1 is still live,
+        // followed by `fsyncModelsDirectory` AFTER atomic rename) and symlink refusal on modelsDir, partURL, and destURL.
+        try existingModelBytes.write(to: existingModelURL)
+        let orderedPartURL = tmpDir.appendingPathComponent("atomic-ordered.gguf.part")
+        try newModelBytes.write(to: orderedPartURL)
+        var callSequence: [String] = []
+        let orderedOutcome = installer.verifyAndInstallDownloadedFile(
+            for: catalogItem,
+            tempLocation: orderedPartURL,
+            fsyncStagedFile: { staged in
+                XCTAssertTrue(staged.lastPathComponent.contains(".verified."))
+                XCTAssertEqual(try Data(contentsOf: existingModelURL), existingModelBytes)
+                try LocalModelInstaller.fsyncRegularFile(at: staged)
+                callSequence.append("fsync_staged")
+            },
+            promoteStagedItem: { staged, dest in
+                callSequence.append("atomic_rename")
+                _ = try fm.replaceItemAt(dest, withItemAt: staged)
+            },
+            fsyncModelsDirectory: { dir in
+                XCTAssertEqual(dir.standardizedFileURL, modelsDir.standardizedFileURL)
+                try LocalModelInstaller.fsyncDirectory(at: dir)
+                callSequence.append("fsync_models_dir")
+            }
+        )
+        XCTAssertEqual(orderedOutcome, .installed(sha256Hex: newSha, matchesExpected: true))
+        XCTAssertEqual(callSequence, ["fsync_staged", "atomic_rename", "fsync_models_dir"])
+        XCTAssertEqual(try Data(contentsOf: existingModelURL), newModelBytes)
+
+        // Symlink refusal: victim target and symlinks must never be followed, overwritten, or unlinked.
+        let victimFile = tmpDir.appendingPathComponent("victim_secret.txt")
+        let victimBytes = Data("DO-NOT-TOUCH".utf8)
+        try victimBytes.write(to: victimFile)
+
+        let symDestURL = modelsDir.appendingPathComponent("symlink_dest.gguf")
+        try fm.createSymbolicLink(at: symDestURL, withDestinationURL: victimFile)
+        XCTAssertTrue(LocalModelInstaller.isSymbolicLink(at: symDestURL))
+        XCTAssertThrowsError(try LocalModelInstaller.fsyncRegularFile(at: symDestURL))
+        let partForSymDest = tmpDir.appendingPathComponent("for_sym_dest.gguf.part")
+        try newModelBytes.write(to: partForSymDest)
+        let symDestItem = MobileModelCatalogItem(
+            id: "sym-dest-test",
+            displayName: "Symlink Dest Test",
+            filename: "symlink_dest.gguf",
+            role: "Test",
+            quantization: "Q4_0",
+            approximateBytes: UInt64(newModelBytes.count),
+            minRamGiB: 4,
+            expectedSha256: newSha,
+            downloadURL: URL(string: "https://example.invalid/symlink_dest.gguf")!
+        )
+        if case .failed = installer.verifyAndInstallDownloadedFile(for: symDestItem, tempLocation: partForSymDest) {
+            // expected
+        } else {
+            XCTFail("Expected symlink destination refusal")
+        }
+        XCTAssertTrue(LocalModelInstaller.isSymbolicLink(at: symDestURL))
+        XCTAssertEqual(try Data(contentsOf: victimFile), victimBytes)
+        try? fm.removeItem(at: partForSymDest)
+
+        let symPartURL = tmpDir.appendingPathComponent("symlink_part.gguf.part")
+        try fm.createSymbolicLink(at: symPartURL, withDestinationURL: victimFile)
+        if case .failed = installer.verifyAndInstallDownloadedFile(for: catalogItem, tempLocation: symPartURL) {
+            // expected
+        } else {
+            XCTFail("Expected symlink partURL refusal")
+        }
+        XCTAssertTrue(LocalModelInstaller.isSymbolicLink(at: symPartURL))
+        XCTAssertEqual(try Data(contentsOf: victimFile), victimBytes)
+
+        let realOtherDir = tmpDir.appendingPathComponent("other_dir", isDirectory: true)
+        try fm.createDirectory(at: realOtherDir, withIntermediateDirectories: true)
+        let symModelsDir = tmpDir.appendingPathComponent("symlink_models_dir")
+        try fm.createSymbolicLink(at: symModelsDir, withDestinationURL: realOtherDir)
+        XCTAssertThrowsError(try LocalModelInstaller.fsyncDirectory(at: symModelsDir))
+        let symDirInstaller = LocalModelInstaller(modelsDirectory: symModelsDir)
+        let partForSymDir = tmpDir.appendingPathComponent("for_sym_dir.gguf.part")
+        try newModelBytes.write(to: partForSymDir)
+        if case .failed = symDirInstaller.verifyAndInstallDownloadedFile(for: catalogItem, tempLocation: partForSymDir) {
+            // expected
+        } else {
+            XCTFail("Expected symlink modelsDirectory refusal")
+        }
+        XCTAssertTrue(LocalModelInstaller.isSymbolicLink(at: symModelsDir))
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: realOtherDir.path).isEmpty)
+    }
+
+    func testMarkdownSanitizationStripsAllLinkAttributes() {
+        let maliciousSources = [
+            "Tap [Shortcut](shortcuts://run-shortcut?name=Exfil) or [Call](tel:+15551234) or [Mail](mailto:evil@example.com) and **keep bold**.",
+            "Visit [Example](https://evil.example/exfil) or <https://autolink.invalid/ping>.",
+            "Try [SMS](sms:+15550000) or [File](file:///etc/passwd)."
+        ]
+        for source in maliciousSources {
+            let sanitized = UiNodeView.sanitizedMarkdownAttributedString(source)
+            let hasAnyLink = sanitized.runs.contains { $0.link != nil }
+            XCTAssertFalse(hasAnyLink, "Sanitized Markdown must strip all .link attributes for: \(source)")
+        }
+        let boldCheck = UiNodeView.sanitizedMarkdownAttributedString("Keep **bold** and [link](https://evil.example)")
+        XCTAssertEqual(String(boldCheck.characters), "Keep bold and link")
+    }
+
+    private nonisolated static func deleteForTest(at url: URL) {
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    func testJepaBadgeAirlockSeekerAndMeshPayloadDecoding() throws {
+        let jepaReport = JepaPredictionReport(
+            suggestions: [
+                JepaNextStepSuggestion(
+                    id: "add_trend_line_chart",
+                    chipLabel: "7-day trend chart",
+                    voicePrompt: "Add a 7-day trend line chart",
+                    rationale: "Visualize trajectories",
+                    confidence: 0.91,
+                    energyScore: 0.09
+                )
+            ],
+            encoderLatencyUs: 42,
+            generatedTokens: 0
+        )
+        XCTAssertEqual(JepaNextStepChipsBar.formatLatencyBadge(jepaReport), "JEPA · 42µs · 0 tok")
+
+        let decoder = JSONDecoder()
+        let airlockJson = #"""
+        {
+          "ok": true,
+          "sanitized_text": "Clean note https://example.com/item",
+          "blocked": false,
+          "modified": true,
+          "secrets_redacted": 0,
+          "pii_redacted": 1,
+          "url_trackers_stripped": 2,
+          "exif_tags_stripped": 1,
+          "gps_tags_remaining": 0,
+          "findings": [{"code": "url_trackers_stripped", "count": 2, "summary": "Stripped 2 trackers"}],
+          "sanitized_attachment_base64": "AQID"
+        }
+        """#
+        let airlock = try decoder.decode(AirlockShareReport.self, from: Data(airlockJson.utf8))
+        XCTAssertFalse(airlock.blocked)
+        XCTAssertTrue(airlock.modified)
+        XCTAssertEqual(airlock.urlTrackersStripped, 2)
+        XCTAssertEqual(airlock.sanitizedAttachmentBase64, "AQID")
+
+        let seekerJson = #"""
+        {
+          "ok": true,
+          "risk_level": "block",
+          "verdict": "block",
+          "requires_explicit_block": true,
+          "findings": [{"code": "authority_hijack", "severity": "block", "summary": "Blocked SetAuthority"}],
+          "explanation": "Blocked ownership hijack",
+          "haptic_trigger": {"pattern": "warning_double", "intensity": 0.95, "duration_ms": 120},
+          "decoded_instruction_count": 1
+        }
+        """#
+        let seeker = try decoder.decode(SeekerTxPreflightReport.self, from: Data(seekerJson.utf8))
+        XCTAssertEqual(seeker.verdict, "block")
+        XCTAssertTrue(seeker.requiresExplicitBlock)
+        XCTAssertEqual(seeker.hapticTrigger?.pattern, "warning_double")
+
+        let meshUriJson = #"""
+        {
+          "ok": true,
+          "version": 1,
+          "endpoint": "http://192.168.1.42:7777",
+          "desktop_public_key_hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+          "fingerprint": "abcdef0123456789",
+          "fingerprint_verified": true,
+          "privacy_tier": "private_lan_compute",
+          "totp_code": "819424",
+          "timestamp_ms": 1234567890000
+        }
+        """#
+        let meshUri = try decoder.decode(MeshParsedPairingUri.self, from: Data(meshUriJson.utf8))
+        XCTAssertTrue(meshUri.fingerprintVerified)
+        XCTAssertEqual(meshUri.totpCode, "819424")
     }
 }

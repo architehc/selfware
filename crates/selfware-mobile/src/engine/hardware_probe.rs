@@ -29,14 +29,67 @@ pub enum MobileThermalLevel {
     Critical,
 }
 
-/// Lean hardware memory & CPU profile queried by the pure-Rust GGUF engines.
+/// GPU hardware vendor discovered by [`probe_hardware`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum GpuVendor {
+    /// Apple Silicon / iOS unified Metal GPU.
+    Apple,
+    /// NVIDIA GPU.
+    Nvidia,
+    /// AMD GPU.
+    Amd,
+    /// Intel GPU.
+    Intel,
+    /// Qualcomm Adreno mobile GPU.
+    Qualcomm,
+    /// ARM Mali / Immortalis mobile GPU.
+    Arm,
+    /// Unrecognized vendor.
+    #[default]
+    Unknown,
+}
+
+/// Measured GPU device descriptor discovered by [`probe_hardware`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuDevice {
+    /// Hardware vendor.
+    #[serde(default)]
+    pub vendor: GpuVendor,
+    /// Device marketing or driver string.
+    #[serde(default)]
+    pub name: String,
+    /// Total addressable GPU memory in MiB (`0` if unmeasured).
+    #[serde(default)]
+    pub vram_total_mb: u64,
+    /// Measured free GPU memory in MiB (`0` when `vram_free_measured == false`).
+    #[serde(default)]
+    pub vram_free_mb: u64,
+    /// True ONLY when free GPU memory was read from `iogpu.wired_limit_mb` + free RAM, Jetsam, or driver telemetry.
+    #[serde(default)]
+    pub vram_free_measured: bool,
+    /// True for unified-memory architectures (Apple Silicon, mobile SoCs).
+    #[serde(default)]
+    pub unified_memory: bool,
+    /// Optional architecture slug.
+    #[serde(default)]
+    pub arch_tag: Option<String>,
+    /// True when verified Apple Metal compute device + pipelines are available.
+    #[serde(default)]
+    pub supports_metal: bool,
+    /// True when verified hardware Vulkan compute device is available.
+    #[serde(default)]
+    pub supports_vulkan: bool,
+}
+
+/// Lean hardware memory, GPU & CPU profile queried by the pure-Rust GGUF engines.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HardwareProfile {
-    /// Total physical RAM in MiB.
+    /// Total physical RAM in MiB (`0` when unmeasured).
     #[serde(default)]
     pub ram_total_mb: u64,
-    /// Available RAM headroom in MiB (iOS Jetsam, Android/Linux `/proc/meminfo`,
-    /// macOS Mach `host_statistics64(HOST_VM_INFO64)`, or Windows `GlobalMemoryStatusEx`).
+    /// Available RAM headroom in MiB (`0` when `ram_available_measured == false`;
+    /// measured from iOS Jetsam, Android/Linux `/proc/meminfo`, macOS Mach `HOST_VM_INFO64`,
+    /// or Windows `GlobalMemoryStatusEx`).
     #[serde(default)]
     pub ram_available_mb: u64,
     /// Whether `ram_available_mb` was measured directly from the OS (`true` on
@@ -73,6 +126,18 @@ pub struct HardwareProfile {
     /// Provenance tag identifying how `ram_available_mb` was obtained (`AGENTS.md` Rule 3 & 4).
     #[serde(default)]
     pub ram_measurement_source: String,
+    /// Whether `thermal_level` was read from an actual OS thermal sensor bridge.
+    #[serde(default)]
+    pub thermal_measured: bool,
+    /// Whether OS low-power / battery-saver mode was read from an OS power bridge.
+    #[serde(default)]
+    pub low_power_measured: bool,
+    /// Discovered hardware GPUs (Metal / Vulkan compute devices).
+    #[serde(default)]
+    pub gpus: Vec<GpuDevice>,
+    /// Measured Apple Metal wired limit or iOS Jetsam cap in MiB (`None` when unread).
+    #[serde(default)]
+    pub metal_working_set_mb: Option<u64>,
 }
 
 impl HardwareProfile {
@@ -112,7 +177,7 @@ pub fn ios_available_memory_mb() -> Option<u64> {
 pub fn probe_hardware() -> HardwareProfile {
     let cpu_cores = std::thread::available_parallelism()
         .map(usize::from)
-        .unwrap_or(4)
+        .unwrap_or(1)
         .max(1);
     let perf_cpu_cores =
         super::quant_kernels::detect_mobile_pcore_threads(MobileThermalLevel::Nominal)
@@ -121,35 +186,84 @@ pub fn probe_hardware() -> HardwareProfile {
     let sme_svl_bytes = super::quant_kernels::arm64_sme_svl_bytes();
     let page_size_bytes = detect_page_size_bytes();
     let (gpu_backend, gpu_name, gpu_unified_memory) = detect_gpu_capability();
-    let ram_total_mb = detect_total_ram_mb().unwrap_or(8_192);
-
-    if let Some(ios_avail) = ios_available_memory_mb() {
-        return HardwareProfile {
-            ram_total_mb,
-            ram_available_mb: ios_avail,
-            ram_available_measured: true,
-            cpu_cores,
-            thermal_level: MobileThermalLevel::Nominal,
-            perf_cpu_cores,
-            cpu_isa,
-            sme_svl_bytes,
-            page_size_bytes,
-            gpu_backend,
-            gpu_name,
-            gpu_unified_memory,
-            ram_measurement_source: "ios_jetsam_os_proc_available_memory".to_string(),
-        };
-    }
+    let ram_total_mb = detect_total_ram_mb().unwrap_or(0);
 
     let (ram_available_mb, ram_available_measured, ram_measurement_source) =
-        match detect_available_ram_mb() {
-            Some((avail_mb, source)) => (avail_mb.min(ram_total_mb), true, source.to_string()),
-            None => (
-                (ram_total_mb * 55) / 100,
-                false,
-                "fallback_55pct_estimate".to_string(),
-            ),
+        if let Some(ios_avail) = ios_available_memory_mb() {
+            (
+                if ram_total_mb > 0 {
+                    ios_avail.min(ram_total_mb)
+                } else {
+                    ios_avail
+                },
+                true,
+                "ios_jetsam_os_proc_available_memory".to_string(),
+            )
+        } else if let Some((avail_mb, source)) = detect_available_ram_mb() {
+            (
+                if ram_total_mb > 0 {
+                    avail_mb.min(ram_total_mb)
+                } else {
+                    avail_mb
+                },
+                true,
+                source.to_string(),
+            )
+        } else {
+            (0, false, "unmeasured".to_string())
         };
+
+    let mut gpus = Vec::new();
+    let mut metal_working_set_mb = None;
+    if super::gpu_metal::MetalComputeBackend::is_available() {
+        let apple_brand = gpu_name.as_deref().unwrap_or(std::env::consts::ARCH);
+        probe_apple_silicon(
+            &mut gpus,
+            &mut metal_working_set_mb,
+            apple_brand,
+            ram_total_mb,
+            ram_available_mb,
+            ram_available_measured,
+        );
+    }
+
+    if let super::gpu_vulkan::VulkanProbeStatus::Available(devs) =
+        super::gpu_vulkan::VulkanComputeBackend::probe()
+    {
+        for vk_dev in devs {
+            if !vk_dev.supports_selfware_compute(false) {
+                continue;
+            }
+            let vk_vram_mb = vk_dev.device_local_memory_bytes / (1024 * 1024);
+            let vendor = match vk_dev.vendor_id {
+                0x10DE => GpuVendor::Nvidia,
+                0x1002 => GpuVendor::Amd,
+                0x8086 => GpuVendor::Intel,
+                0x106B => GpuVendor::Apple,
+                0x5143 => GpuVendor::Qualcomm,
+                0x13B5 => GpuVendor::Arm,
+                _ => GpuVendor::Unknown,
+            };
+            if let Some(existing) = gpus.iter_mut().find(|g| g.vendor == vendor) {
+                existing.supports_vulkan = true;
+                if existing.vram_total_mb == 0 && vk_vram_mb > 0 {
+                    existing.vram_total_mb = vk_vram_mb;
+                }
+            } else {
+                gpus.push(GpuDevice {
+                    vendor,
+                    name: vk_dev.name,
+                    vram_total_mb: vk_vram_mb,
+                    vram_free_mb: 0,
+                    vram_free_measured: false,
+                    unified_memory: vk_dev.device_type == 1 && vk_dev.unified_memory,
+                    arch_tag: None,
+                    supports_metal: false,
+                    supports_vulkan: true,
+                });
+            }
+        }
+    }
 
     HardwareProfile {
         ram_total_mb,
@@ -165,6 +279,10 @@ pub fn probe_hardware() -> HardwareProfile {
         gpu_name,
         gpu_unified_memory,
         ram_measurement_source,
+        thermal_measured: false,
+        low_power_measured: false,
+        gpus,
+        metal_working_set_mb,
     }
 }
 
@@ -212,6 +330,141 @@ fn detect_gpu_capability() -> (String, Option<String>, bool) {
         }
     }
     ("cpu-simd".to_string(), None, false)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn query_macos_iogpu_wired_limit_mb() -> Option<u64> {
+    let sysctl_override = (|| -> Option<u64> {
+        let mut raw = [0u8; 8];
+        let mut size = raw.len();
+        // SAFETY: NUL-terminated static sysctl name and valid 8-byte output buffer + length pointer.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"iogpu.wired_limit_mb".as_ptr(),
+                raw.as_mut_ptr().cast::<libc::c_void>(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let val = match size {
+            4 => u64::from(u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]])),
+            8 => u64::from_ne_bytes(raw),
+            _ => return None,
+        };
+        (val > 0).then_some(val)
+    })();
+    let metal_ws = super::gpu_metal::MetalComputeBackend::probe_recommended_working_set_mb();
+    match (sysctl_override, metal_ws) {
+        (Some(s), Some(m)) => Some(s.min(m)),
+        (Some(s), None) | (None, Some(s)) => Some(s),
+        (None, None) => None,
+    }
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn query_macos_iogpu_wired_limit_mb() -> Option<u64> {
+    None
+}
+
+fn probe_apple_silicon_with_limits(
+    os: &str,
+    arch: &str,
+    gpus: &mut Vec<GpuDevice>,
+    metal_working_set_mb: &mut Option<u64>,
+    cpu_brand: &str,
+    ram_total_mb: u64,
+    ram_available_mb: u64,
+    ram_available_measured: bool,
+    macos_wired_limit_mb: Option<u64>,
+    ios_jetsam_limit_mb: Option<u64>,
+) {
+    if os == "macos" && arch == "aarch64" {
+        let wired_limit = macos_wired_limit_mb.filter(|&m| m > 0).map(|m| {
+            if ram_total_mb > 0 {
+                m.min(ram_total_mb)
+            } else {
+                m
+            }
+        });
+        *metal_working_set_mb = wired_limit;
+        let (free_mb, free_measured) = match wired_limit {
+            Some(limit_mb) if ram_available_measured => (limit_mb.min(ram_available_mb), true),
+            _ => (0, false),
+        };
+        let tag = cpu_brand.to_ascii_lowercase().replace(' ', "-");
+        gpus.push(GpuDevice {
+            vendor: GpuVendor::Apple,
+            name: format!("{cpu_brand} (Apple Metal)"),
+            vram_total_mb: ram_total_mb,
+            vram_free_mb: free_mb,
+            vram_free_measured: free_measured,
+            unified_memory: true,
+            arch_tag: Some(tag),
+            supports_metal: true,
+            supports_vulkan: false,
+        });
+    } else if os == "ios" && arch == "aarch64" {
+        let jetsam_limit = ios_jetsam_limit_mb.filter(|&m| m > 0).map(|m| {
+            if ram_total_mb > 0 {
+                m.min(ram_total_mb)
+            } else {
+                m
+            }
+        });
+        *metal_working_set_mb = jetsam_limit;
+        let (free_mb, free_measured) = match jetsam_limit {
+            Some(limit_mb) if ram_available_measured => (limit_mb.min(ram_available_mb), true),
+            _ => (0, false),
+        };
+        let tag = cpu_brand.to_ascii_lowercase().replace(' ', "-");
+        gpus.push(GpuDevice {
+            vendor: GpuVendor::Apple,
+            name: format!("{cpu_brand} (Apple Metal iOS)"),
+            vram_total_mb: ram_total_mb,
+            vram_free_mb: free_mb,
+            vram_free_measured: free_measured,
+            unified_memory: true,
+            arch_tag: Some(tag),
+            supports_metal: true,
+            supports_vulkan: false,
+        });
+    }
+}
+
+fn probe_apple_silicon(
+    gpus: &mut Vec<GpuDevice>,
+    metal_working_set_mb: &mut Option<u64>,
+    cpu_brand: &str,
+    ram_total_mb: u64,
+    ram_available_mb: u64,
+    ram_available_measured: bool,
+) {
+    let macos_wired = if std::env::consts::OS == "macos" && std::env::consts::ARCH == "aarch64" {
+        query_macos_iogpu_wired_limit_mb()
+    } else {
+        None
+    };
+    let ios_jetsam = if std::env::consts::OS == "ios" && std::env::consts::ARCH == "aarch64" {
+        ios_available_memory_mb()
+    } else {
+        None
+    };
+    probe_apple_silicon_with_limits(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        gpus,
+        metal_working_set_mb,
+        cpu_brand,
+        ram_total_mb,
+        ram_available_mb,
+        ram_available_measured,
+        macos_wired,
+        ios_jetsam,
+    );
 }
 
 /// Maximum physical device RAM (MiB) at or below which MedGemma 2 4B (E4B)
@@ -647,6 +900,10 @@ mod tests {
             gpu_name: None,
             gpu_unified_memory: false,
             ram_measurement_source: "test_fixture".to_string(),
+            thermal_measured: true,
+            low_power_measured: false,
+            gpus: Vec::new(),
+            metal_working_set_mb: None,
         }
     }
 
@@ -801,5 +1058,78 @@ mod tests {
             MobileThermalLevel::Nominal,
         );
         assert_eq!(kv_router, KvPrecision::Q8_0);
+    }
+
+    #[test]
+    fn mobile_apple_silicon_and_ios_missing_wired_or_jetsam_keep_vram_free_unmeasured() {
+        let mut gpus = Vec::new();
+        let mut working_set = Some(123);
+        probe_apple_silicon_with_limits(
+            "macos",
+            "aarch64",
+            &mut gpus,
+            &mut working_set,
+            "Apple M2",
+            16_384,
+            10_000,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(working_set, None);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].vram_free_mb, 0);
+        assert!(!gpus[0].vram_free_measured);
+
+        gpus.clear();
+        probe_apple_silicon_with_limits(
+            "macos",
+            "aarch64",
+            &mut gpus,
+            &mut working_set,
+            "Apple M2",
+            16_384,
+            10_000,
+            false,
+            Some(12_288),
+            None,
+        );
+        assert_eq!(working_set, Some(12_288));
+        assert_eq!(gpus[0].vram_free_mb, 0);
+        assert!(!gpus[0].vram_free_measured);
+
+        gpus.clear();
+        probe_apple_silicon_with_limits(
+            "ios",
+            "aarch64",
+            &mut gpus,
+            &mut working_set,
+            "Apple A17 Pro",
+            8_192,
+            4_000,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(working_set, None);
+        assert_eq!(gpus[0].vram_free_mb, 0);
+        assert!(!gpus[0].vram_free_measured);
+
+        gpus.clear();
+        probe_apple_silicon_with_limits(
+            "ios",
+            "aarch64",
+            &mut gpus,
+            &mut working_set,
+            "Apple A17 Pro",
+            8_192,
+            5_000,
+            true,
+            None,
+            Some(3_400),
+        );
+        assert_eq!(working_set, Some(3_400));
+        assert_eq!(gpus[0].vram_free_mb, 3_400);
+        assert!(gpus[0].vram_free_measured);
     }
 }

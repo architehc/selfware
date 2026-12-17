@@ -60,7 +60,9 @@ use super::kv_cache::{
     KvPrefixCheckpoint, DEFAULT_KV_PAGE_TOKENS,
 };
 use super::native_server::{
-    format_chat_prompt_for_arch, NativeCausalModel, NativeChatMessage, NativeStreamResult,
+    format_chat_prompt_for_arch, tokenizer_has_functiongemma_special_tokens,
+    FunctionGemmaCallGrammarMask, FunctionGemmaGrammarVocab, NativeCausalModel, NativeChatMessage,
+    NativeStreamResult,
 };
 #[allow(unused_imports)]
 use super::quant_kernels::{
@@ -69,6 +71,8 @@ use super::quant_kernels::{
     MobilePerfHintSession,
 };
 use super::EngineKind;
+
+type GemmaLogitMaskFn<'a> = &'a mut dyn FnMut(&mut [f32], Option<u32>);
 
 /// Architectural hyperparameters parsed from a Gemma 3 GGUF header.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,7 +96,7 @@ pub struct Gemma3Config {
     pub query_pre_attn_scalar: f32,
     pub attn_logit_softcapping: f32,
     pub final_logit_softcapping: f32,
-    pub context_length_train: usize,
+    pub context_length_train: Option<usize>,
     pub max_context: usize,
     pub vocab_size: usize,
 }
@@ -214,9 +218,11 @@ impl Gemma3Config {
         let context_length_train = gguf
             .kv_u32("gemma3.context_length")
             .map(|v| v as usize)
-            .unwrap_or(32_768)
-            .max(1);
-        let max_context = requested_max_context.min(context_length_train);
+            .filter(|&v| v > 0);
+        let max_context = match context_length_train {
+            Some(train) => requested_max_context.min(train),
+            None => requested_max_context,
+        };
 
         let embd_info = gguf
             .tensor_info("token_embd.weight")
@@ -2478,43 +2484,8 @@ fn gpu_matvec_qkv_batch(
     k_b: &mut [f32],
     v_b: &mut [f32],
 ) -> Result<()> {
-    if let Some((backend, weights)) = gpu.as_metal() {
-        if let Some(ms) = metal_scratch {
-            return ms
-                .matvec_qkv_batch(backend, weights, batch_size, normed_b, layer, q_b, k_b, v_b);
-        }
-        let x_used = &normed_b[..batch_size * layer.attn_q.in_cols];
-        backend.matvec_quant_multi_token(
-            layer.attn_q.qtype,
-            weights,
-            layer.attn_q.range.start,
-            layer.attn_q.out_rows,
-            layer.attn_q.in_cols,
-            batch_size,
-            x_used,
-            &mut q_b[..batch_size * layer.attn_q.out_rows],
-        )?;
-        backend.matvec_quant_multi_token(
-            layer.attn_k.qtype,
-            weights,
-            layer.attn_k.range.start,
-            layer.attn_k.out_rows,
-            layer.attn_k.in_cols,
-            batch_size,
-            x_used,
-            &mut k_b[..batch_size * layer.attn_k.out_rows],
-        )?;
-        backend.matvec_quant_multi_token(
-            layer.attn_v.qtype,
-            weights,
-            layer.attn_v.range.start,
-            layer.attn_v.out_rows,
-            layer.attn_v.in_cols,
-            batch_size,
-            x_used,
-            &mut v_b[..batch_size * layer.attn_v.out_rows],
-        )?;
-        return Ok(());
+    if let (Some((backend, weights)), Some(ms)) = (gpu.as_metal(), metal_scratch) {
+        return ms.matvec_qkv_batch(backend, weights, batch_size, normed_b, layer, q_b, k_b, v_b);
     }
     let n_embd = layer.attn_q.in_cols;
     let q_dim = layer.attn_q.out_rows;
@@ -2551,36 +2522,34 @@ fn gpu_matvec_qkv_batch(
             &mut jobs,
         );
     }
-    for t in 0..batch_size {
-        let x_t = &normed_b[t * n_embd..(t + 1) * n_embd];
-        let mut jobs = [
-            GpuMatvecJob {
-                qtype: layer.attn_q.qtype,
-                byte_offset: layer.attn_q.range.start,
-                out_rows: q_dim,
-                in_cols: n_embd,
-                x: x_t,
-                out: &mut q_b[t * q_dim..(t + 1) * q_dim],
-            },
-            GpuMatvecJob {
-                qtype: layer.attn_k.qtype,
-                byte_offset: layer.attn_k.range.start,
-                out_rows: k_dim,
-                in_cols: n_embd,
-                x: x_t,
-                out: &mut k_b[t * k_dim..(t + 1) * k_dim],
-            },
-            GpuMatvecJob {
-                qtype: layer.attn_v.qtype,
-                byte_offset: layer.attn_v.range.start,
-                out_rows: v_dim,
-                in_cols: n_embd,
-                x: x_t,
-                out: &mut v_b[t * v_dim..(t + 1) * v_dim],
-            },
-        ];
-        gpu.matvec_quant_batch(&mut jobs)?;
-    }
+    let x_used = &normed_b[..batch_size * layer.attn_q.in_cols];
+    gpu.matvec_quant_multi_token(
+        layer.attn_q.qtype,
+        layer.attn_q.range.start,
+        layer.attn_q.out_rows,
+        layer.attn_q.in_cols,
+        batch_size,
+        x_used,
+        &mut q_b[..batch_size * layer.attn_q.out_rows],
+    )?;
+    gpu.matvec_quant_multi_token(
+        layer.attn_k.qtype,
+        layer.attn_k.range.start,
+        layer.attn_k.out_rows,
+        layer.attn_k.in_cols,
+        batch_size,
+        x_used,
+        &mut k_b[..batch_size * layer.attn_k.out_rows],
+    )?;
+    gpu.matvec_quant_multi_token(
+        layer.attn_v.qtype,
+        layer.attn_v.range.start,
+        layer.attn_v.out_rows,
+        layer.attn_v.in_cols,
+        batch_size,
+        x_used,
+        &mut v_b[..batch_size * layer.attn_v.out_rows],
+    )?;
     Ok(())
 }
 
@@ -2593,46 +2562,19 @@ fn gpu_matvec_attn_output_batch(
     layer: &Gemma3LayerWeights,
     proj_b: &mut [f32],
 ) -> Result<()> {
-    if let Some((backend, weights)) = gpu.as_metal() {
-        if let Some(ms) = metal_scratch {
-            return ms
-                .matvec_attn_output_batch(backend, weights, batch_size, attn_ctx_b, layer, proj_b);
-        }
-        return backend.matvec_quant_multi_token(
-            layer.attn_output.qtype,
-            weights,
-            layer.attn_output.range.start,
-            layer.attn_output.out_rows,
-            layer.attn_output.in_cols,
-            batch_size,
-            &attn_ctx_b[..batch_size * layer.attn_output.in_cols],
-            &mut proj_b[..batch_size * layer.attn_output.out_rows],
-        );
+    if let (Some((backend, weights)), Some(ms)) = (gpu.as_metal(), metal_scratch) {
+        return ms
+            .matvec_attn_output_batch(backend, weights, batch_size, attn_ctx_b, layer, proj_b);
     }
-    let o_in = layer.attn_output.in_cols;
-    let n_embd = layer.attn_output.out_rows;
-    if gpu.as_vulkan().is_some() {
-        return gpu.matvec_quant_multi_token(
-            layer.attn_output.qtype,
-            layer.attn_output.range.start,
-            n_embd,
-            o_in,
-            batch_size,
-            &attn_ctx_b[..batch_size * o_in],
-            &mut proj_b[..batch_size * n_embd],
-        );
-    }
-    for t in 0..batch_size {
-        gpu.matvec_quant(
-            layer.attn_output.qtype,
-            layer.attn_output.range.start,
-            n_embd,
-            o_in,
-            &attn_ctx_b[t * o_in..(t + 1) * o_in],
-            &mut proj_b[t * n_embd..(t + 1) * n_embd],
-        )?;
-    }
-    Ok(())
+    gpu.matvec_quant_multi_token(
+        layer.attn_output.qtype,
+        layer.attn_output.range.start,
+        layer.attn_output.out_rows,
+        layer.attn_output.in_cols,
+        batch_size,
+        &attn_ctx_b[..batch_size * layer.attn_output.in_cols],
+        &mut proj_b[..batch_size * layer.attn_output.out_rows],
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2648,47 +2590,12 @@ fn gpu_geglu_ffn_batch(
 ) -> Result<()> {
     let n_embd = layer.ffn_gate.in_cols;
     let n_ff = layer.ffn_gate.out_rows;
-    if let Some((backend, weights)) = gpu.as_metal() {
-        if let Some(ms) = metal_scratch {
-            return ms.fused_geglu_ffn_batch(backend, weights, batch_size, normed_b, layer, proj_b);
-        }
-        let x_used = &normed_b[..batch_size * n_embd];
-        let ffn_elems = batch_size * n_ff;
-        backend.matvec_quant_multi_token(
-            layer.ffn_gate.qtype,
-            weights,
-            layer.ffn_gate.range.start,
-            n_ff,
-            n_embd,
-            batch_size,
-            x_used,
-            &mut gate_b[..ffn_elems],
-        )?;
-        backend.matvec_quant_multi_token(
-            layer.ffn_up.qtype,
-            weights,
-            layer.ffn_up.range.start,
-            n_ff,
-            n_embd,
-            batch_size,
-            x_used,
-            &mut up_b[..ffn_elems],
-        )?;
-        geglu_tanh_mul_inplace(&mut gate_b[..ffn_elems], &up_b[..ffn_elems]);
-        return backend.matvec_quant_multi_token(
-            layer.ffn_down.qtype,
-            weights,
-            layer.ffn_down.range.start,
-            n_embd,
-            n_ff,
-            batch_size,
-            &gate_b[..ffn_elems],
-            &mut proj_b[..batch_size * n_embd],
-        );
+    if let (Some((backend, weights)), Some(ms)) = (gpu.as_metal(), metal_scratch) {
+        return ms.fused_geglu_ffn_batch(backend, weights, batch_size, normed_b, layer, proj_b);
     }
+    let x_used = &normed_b[..batch_size * n_embd];
+    let ffn_elems = batch_size * n_ff;
     if let Some((vk, vk_weights)) = gpu.as_vulkan() {
-        let x_used = &normed_b[..batch_size * n_embd];
-        let ffn_elems = batch_size * n_ff;
         let mut jobs = [
             super::gpu_vulkan::VulkanMultiTokenJob {
                 qtype: layer.ffn_gate.qtype,
@@ -2718,40 +2625,34 @@ fn gpu_geglu_ffn_batch(
             &mut proj_b[..batch_size * n_embd],
         );
     }
-    for t in 0..batch_size {
-        let x_t = &normed_b[t * n_embd..(t + 1) * n_embd];
-        let g_t = &mut gate_b[t * n_ff..(t + 1) * n_ff];
-        let u_t = &mut up_b[t * n_ff..(t + 1) * n_ff];
-        let mut jobs = [
-            GpuMatvecJob {
-                qtype: layer.ffn_gate.qtype,
-                byte_offset: layer.ffn_gate.range.start,
-                out_rows: n_ff,
-                in_cols: n_embd,
-                x: x_t,
-                out: g_t,
-            },
-            GpuMatvecJob {
-                qtype: layer.ffn_up.qtype,
-                byte_offset: layer.ffn_up.range.start,
-                out_rows: n_ff,
-                in_cols: n_embd,
-                x: x_t,
-                out: u_t,
-            },
-        ];
-        gpu.matvec_quant_batch(&mut jobs)?;
-        geglu_tanh_mul_inplace(g_t, u_t);
-        gpu.matvec_quant(
-            layer.ffn_down.qtype,
-            layer.ffn_down.range.start,
-            n_embd,
-            n_ff,
-            g_t,
-            &mut proj_b[t * n_embd..(t + 1) * n_embd],
-        )?;
-    }
-    Ok(())
+    gpu.matvec_quant_multi_token(
+        layer.ffn_gate.qtype,
+        layer.ffn_gate.range.start,
+        n_ff,
+        n_embd,
+        batch_size,
+        x_used,
+        &mut gate_b[..ffn_elems],
+    )?;
+    gpu.matvec_quant_multi_token(
+        layer.ffn_up.qtype,
+        layer.ffn_up.range.start,
+        n_ff,
+        n_embd,
+        batch_size,
+        x_used,
+        &mut up_b[..ffn_elems],
+    )?;
+    geglu_tanh_mul_inplace(&mut gate_b[..ffn_elems], &up_b[..ffn_elems]);
+    gpu.matvec_quant_multi_token(
+        layer.ffn_down.qtype,
+        layer.ffn_down.range.start,
+        n_embd,
+        n_ff,
+        batch_size,
+        &gate_b[..ffn_elems],
+        &mut proj_b[..batch_size * n_embd],
+    )
 }
 
 /// Exact causal (full or SWA) GQA attention for one token at `pos`, backed by
@@ -4627,7 +4528,7 @@ pub struct NativeGemma3Engine {
     layers: Vec<Gemma3LayerWeights>,
     kv_cache: KvCache,
     cached_prompt_tokens: Vec<u32>,
-    cached_prefix_checkpoint: Option<Gemma3PrefixCheckpoint>,
+    cached_prefix_checkpoints: Vec<Gemma3PrefixCheckpoint>,
     pinned_prefix_checkpoint: Option<Gemma3PrefixCheckpoint>,
     token_cache: IncrementalTokenState,
     inv_freq_global: Vec<f64>,
@@ -4781,19 +4682,19 @@ impl NativeGemma3Engine {
             bail!("gemma3 requested max_context must be > 0 (got 0)");
         }
         let mut config = Gemma3Config::from_gguf(&gguf, max_context)?;
-        if max_context > config.context_length_train {
-            if context_explicit {
-                bail!(
-                    "Explicitly configured context_length ({max_context}) exceeds model GGUF training context ({}) — pass `--ctx-size <= {}` or remove the explicit override",
-                    config.context_length_train,
-                    config.context_length_train,
+        if let Some(train) = config.context_length_train {
+            if max_context > train {
+                if context_explicit {
+                    bail!(
+                        "Explicitly configured context_length ({max_context}) exceeds model GGUF training context ({train}) — pass `--ctx-size <= {train}` or remove the explicit override",
+                    );
+                }
+                tracing::warn!(
+                    requested_context = max_context,
+                    effective_context = train,
+                    "Clamping unpinned context window to model GGUF training context"
                 );
             }
-            tracing::warn!(
-                requested_context = max_context,
-                effective_context = config.context_length_train,
-                "Clamping unpinned context window to model GGUF training context"
-            );
         }
         ensure!(
             config.head_dim_k == config.head_dim_v,
@@ -5201,7 +5102,7 @@ impl NativeGemma3Engine {
             layers,
             kv_cache,
             cached_prompt_tokens: Vec::new(),
-            cached_prefix_checkpoint: None,
+            cached_prefix_checkpoints: Vec::new(),
             pinned_prefix_checkpoint: None,
             token_cache: IncrementalTokenState::default(),
             inv_freq_global,
@@ -5528,7 +5429,7 @@ impl NativeGemma3Engine {
             cl.clear_seq();
         }
         self.cached_prompt_tokens.clear();
-        self.cached_prefix_checkpoint = None;
+        self.cached_prefix_checkpoints.clear();
         self.pinned_prefix_checkpoint = None;
         self.token_cache.clear();
     }
@@ -5562,7 +5463,7 @@ impl NativeGemma3Engine {
             return Ok(prefix_ids.len());
         }
         self.reset_kv();
-        if let Err(err) = self.prefill_tokens_with_logits_copy(&prefix_ids, 0, false, false) {
+        if let Err(err) = self.prefill_tokens_with_logits_copy(&prefix_ids, 0, false, false, None) {
             self.reset_kv();
             return Err(err);
         }
@@ -5651,11 +5552,64 @@ impl NativeGemma3Engine {
         }
     }
 
+    fn record_prefix_checkpoint(&mut self, ckpt: Gemma3PrefixCheckpoint) {
+        const MAX_GEMMA3_PREFIX_CHECKPOINTS: usize = 4;
+        let seq_len = ckpt.seq_len();
+        if let Some(existing) = self
+            .cached_prefix_checkpoints
+            .iter_mut()
+            .find(|c| c.seq_len() == seq_len)
+        {
+            *existing = ckpt;
+            return;
+        }
+        if self.cached_prefix_checkpoints.len() >= MAX_GEMMA3_PREFIX_CHECKPOINTS {
+            if self.cached_prefix_checkpoints.len() > 1 {
+                // Keep index 0 (earliest shared developer/system+tools boundary)
+                // and evict the oldest intermediate turn boundary.
+                self.cached_prefix_checkpoints.remove(1);
+            } else {
+                self.cached_prefix_checkpoints.remove(0);
+            }
+        }
+        self.cached_prefix_checkpoints.push(ckpt);
+    }
+
+    fn find_gemma3_system_prefix_boundary(
+        &self,
+        prompt: &str,
+        prompt_ids: &[u32],
+    ) -> Option<usize> {
+        let dev_tag = "<start_of_turn>developer\n";
+        let end_tag = "<end_of_turn>";
+        let dev_start = prompt.find(dev_tag)?;
+        let search_from = dev_start + dev_tag.len();
+        let rel_end = prompt[search_from..].find(end_tag)?;
+        let after_end = search_from + rel_end + end_tag.len();
+        let boundary_byte = if prompt[after_end..].starts_with('\n') {
+            after_end + 1
+        } else {
+            after_end
+        };
+        if boundary_byte >= prompt.len() {
+            return None;
+        }
+        let sys_ids = self.tokenizer.encode(&prompt[..boundary_byte]);
+        if !sys_ids.is_empty()
+            && sys_ids.len() < prompt_ids.len()
+            && prompt_ids.starts_with(&sys_ids)
+        {
+            Some(sys_ids.len())
+        } else {
+            None
+        }
+    }
+
     /// Run one autoregressive forward step for `token_id` at sequence position
     /// `pos` and return the final vocabulary logits slice.
     pub fn forward_logits(&mut self, token_id: u32, pos: usize) -> Result<&[f32]> {
         self.cached_prompt_tokens.clear();
-        self.cached_prefix_checkpoint = None;
+        self.cached_prefix_checkpoints.clear();
         self.pinned_prefix_checkpoint = None;
         self.token_cache.clear();
         if pos == 0 {
@@ -5707,7 +5661,11 @@ impl NativeGemma3Engine {
                             &err,
                         );
                         self.gpu_dispatches_any = false;
-                        self.metal_decode = None;
+                        if self.metal_decode.take().is_some() {
+                            self.cached_prompt_tokens.clear();
+                            self.cached_prefix_checkpoints.clear();
+                            self.kv_cache.clear();
+                        }
                     }
                 }
             }
@@ -8895,7 +8853,7 @@ impl NativeGemma3Engine {
         start_pos: usize,
         compute_last_logits: bool,
     ) -> Result<()> {
-        self.prefill_tokens_with_logits_copy(token_ids, start_pos, compute_last_logits, true)
+        self.prefill_tokens_with_logits_copy(token_ids, start_pos, compute_last_logits, true, None)
     }
 
     fn prefill_tokens_with_logits_copy(
@@ -8904,6 +8862,7 @@ impl NativeGemma3Engine {
         start_pos: usize,
         compute_last_logits: bool,
         copy_metal_logits: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
         if token_ids.is_empty() {
             return Ok(());
@@ -8929,6 +8888,12 @@ impl NativeGemma3Engine {
 
         let mut offset = 0usize;
         while offset < token_ids.len() {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(super::native_server::NativeInferenceError::Cancelled(
+                    "request cancelled during prompt prefill".to_string(),
+                )
+                .into());
+            }
             let chunk_len = (token_ids.len() - offset).min(max_batch);
             let chunk = &token_ids[offset..offset + chunk_len];
             let chunk_pos = start_pos + offset;
@@ -8973,7 +8938,7 @@ impl NativeGemma3Engine {
     where
         F: FnMut(&str) -> bool,
     {
-        self.generate_streaming_inner(prompt, opts, on_token, false)
+        self.generate_streaming_inner(prompt, opts, on_token, false, None)
             .map(|(res, _, _)| res)
     }
 
@@ -8991,29 +8956,54 @@ impl NativeGemma3Engine {
     where
         F: FnMut(&str) -> bool,
     {
-        self.generate_streaming_inner(prompt, opts, on_token, true)
+        self.generate_streaming_inner(prompt, opts, on_token, true, None)
+            .map(|(res, _, reused)| (res, reused))
+    }
+
+    /// Encode `prompt` and generate up to `opts.max_tokens` with an optional
+    /// per-step logit mask callback `(logits, prev_token_id)` and optional
+    /// multi-turn KV prefix reuse.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_streaming_with_prefix_reuse_and_logit_mask<F, M>(
+        &mut self,
+        prompt: &str,
+        opts: &NativeGenOptions,
+        on_token: F,
+        reuse_prefix: bool,
+        mut logit_mask: M,
+    ) -> Result<(NativeGenResult, usize)>
+    where
+        F: FnMut(&str) -> bool,
+        M: FnMut(&mut [f32], Option<u32>),
+    {
+        self.generate_streaming_inner(prompt, opts, on_token, reuse_prefix, Some(&mut logit_mask))
             .map(|(res, _, reused)| (res, reused))
     }
 
     #[inline]
-    fn sample_active_logits(
+    fn sample_active_logits_with_mask(
         &mut self,
         opts: &NativeGenOptions,
         rng: &mut SplitMix64,
+        logit_mask: &mut Option<GemmaLogitMaskFn<'_>>,
+        prev_tok: Option<u32>,
     ) -> Result<u32> {
         if let Some(best_id) = self.last_greedy_argmax.take() {
             if opts.temperature <= 0.0 || !opts.temperature.is_finite() {
                 return Ok(best_id);
             }
         }
-        if let Some(md) = &self.metal_decode {
+        if let Some(md) = &mut self.metal_decode {
             if self
                 .gpu
                 .as_ref()
                 .and_then(GpuComputeExecutor::as_metal)
                 .is_some()
             {
-                let gpu_logits = &md.logits.as_slice::<f32>()?[..self.config.vocab_size];
+                let gpu_logits = &mut md.logits.as_mut_slice::<f32>()?[..self.config.vocab_size];
+                if let Some(mask) = logit_mask.as_deref_mut() {
+                    mask(gpu_logits, prev_tok);
+                }
                 return Ok(sample_logits_with_scratch(
                     gpu_logits,
                     opts.temperature,
@@ -9023,6 +9013,9 @@ impl NativeGemma3Engine {
                     &mut self.scratch.sampling,
                 ));
             }
+        }
+        if let Some(mask) = logit_mask.as_deref_mut() {
+            mask(&mut self.scratch.logits, prev_tok);
         }
         Ok(sample_logits_with_scratch(
             &self.scratch.logits,
@@ -9038,8 +9031,31 @@ impl NativeGemma3Engine {
         &mut self,
         prompt: &str,
         opts: &NativeGenOptions,
+        on_token: F,
+        reuse_prefix: bool,
+        logit_mask: Option<GemmaLogitMaskFn<'_>>,
+    ) -> Result<(NativeGenResult, &'static str, usize)>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.generate_streaming_inner_cancellable(
+            prompt,
+            opts,
+            on_token,
+            reuse_prefix,
+            logit_mask,
+            None,
+        )
+    }
+
+    fn generate_streaming_inner_cancellable<F>(
+        &mut self,
+        prompt: &str,
+        opts: &NativeGenOptions,
         mut on_token: F,
         reuse_prefix: bool,
+        mut logit_mask: Option<GemmaLogitMaskFn<'_>>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(NativeGenResult, &'static str, usize)>
     where
         F: FnMut(&str) -> bool,
@@ -9078,13 +9094,8 @@ impl NativeGemma3Engine {
             if max_reuse > 0 && self.can_truncate_prefix_losslessly(max_reuse) {
                 self.truncate_prefix(max_reuse);
                 self.cached_prompt_tokens.truncate(max_reuse);
-                if self
-                    .cached_prefix_checkpoint
-                    .as_ref()
-                    .is_some_and(|c| c.seq_len() > max_reuse)
-                {
-                    self.cached_prefix_checkpoint = None;
-                }
+                self.cached_prefix_checkpoints
+                    .retain(|c| c.seq_len() <= max_reuse);
                 if self
                     .pinned_prefix_checkpoint
                     .as_ref()
@@ -9094,26 +9105,26 @@ impl NativeGemma3Engine {
                 }
                 max_reuse
             } else if max_reuse > 0 {
-                let matching_ckpt = [
-                    self.cached_prefix_checkpoint.as_ref(),
-                    self.pinned_prefix_checkpoint.as_ref(),
-                ]
-                .into_iter()
-                .flatten()
-                .filter(|ckpt| {
-                    let c_len = ckpt.seq_len();
-                    c_len > 0
-                        && c_len <= max_reuse
-                        && ckpt.token_hash()
-                            == KvPrefixCheckpoint::hash_token_ids(&prompt_ids[..c_len])
-                })
-                .max_by_key(|ckpt| ckpt.seq_len())
-                .cloned();
+                let matching_ckpt = self
+                    .cached_prefix_checkpoints
+                    .iter()
+                    .chain(self.pinned_prefix_checkpoint.iter())
+                    .filter(|ckpt| {
+                        let c_len = ckpt.seq_len();
+                        c_len > 0
+                            && c_len <= max_reuse
+                            && ckpt.token_hash()
+                                == KvPrefixCheckpoint::hash_token_ids(&prompt_ids[..c_len])
+                    })
+                    .max_by_key(|ckpt| ckpt.seq_len())
+                    .cloned();
                 if let Some(ckpt) = matching_ckpt {
                     match self.restore_prefix_checkpoint(&ckpt) {
                         Ok(()) => {
                             let restored = ckpt.seq_len();
                             self.cached_prompt_tokens.truncate(restored);
+                            self.cached_prefix_checkpoints
+                                .retain(|c| c.seq_len() <= restored);
                             restored
                         }
                         Err(err) => {
@@ -9170,24 +9181,68 @@ impl NativeGemma3Engine {
         }
 
         // Prefill phase: only process tokens beyond `reuse_len` in micro-batches,
-        // skipping vocabulary logits until the final prompt token.
+        // skipping vocabulary logits until the final prompt token. When SWA is active,
+        // pause at any shared developer/system+tools boundary to capture a compact
+        // checkpoint so later queries with different user turns still reuse the prefix.
         let prefill_tokens_run = prompt_tokens - reuse_len;
         let prefill_start = Instant::now();
-        if let Err(err) =
-            self.prefill_tokens_with_logits_copy(&prompt_ids[reuse_len..], reuse_len, true, false)
-        {
-            self.greedy_argmax_only = false;
-            self.last_greedy_argmax = None;
-            self.reset_kv();
-            return Err(err);
+        let has_swa = reuse_prefix && self.kv_cache.min_swa_window().is_some();
+        let sys_stop = if has_swa {
+            self.find_gemma3_system_prefix_boundary(prompt, &prompt_ids)
+                .filter(|&stop| stop > reuse_len && stop < prompt_tokens)
+        } else {
+            None
+        };
+        if let Some(stop) = sys_stop {
+            if let Err(err) = self.prefill_tokens_with_logits_copy(
+                &prompt_ids[reuse_len..stop],
+                reuse_len,
+                false,
+                false,
+                cancel,
+            ) {
+                self.greedy_argmax_only = false;
+                self.last_greedy_argmax = None;
+                self.reset_kv();
+                return Err(err);
+            }
+            self.cached_prompt_tokens
+                .extend_from_slice(&prompt_ids[reuse_len..stop]);
+            let sys_hash = KvPrefixCheckpoint::hash_token_ids(&self.cached_prompt_tokens);
+            if let Some(ckpt) = self.capture_prefix_checkpoint(sys_hash) {
+                self.record_prefix_checkpoint(ckpt);
+            }
+            if let Err(err) =
+                self.prefill_tokens_with_logits_copy(&prompt_ids[stop..], stop, true, false, cancel)
+            {
+                self.greedy_argmax_only = false;
+                self.last_greedy_argmax = None;
+                self.reset_kv();
+                return Err(err);
+            }
+            self.cached_prompt_tokens
+                .extend_from_slice(&prompt_ids[stop..]);
+        } else {
+            if let Err(err) = self.prefill_tokens_with_logits_copy(
+                &prompt_ids[reuse_len..],
+                reuse_len,
+                true,
+                false,
+                cancel,
+            ) {
+                self.greedy_argmax_only = false;
+                self.last_greedy_argmax = None;
+                self.reset_kv();
+                return Err(err);
+            }
+            self.cached_prompt_tokens
+                .extend_from_slice(&prompt_ids[reuse_len..]);
         }
         // Park `BatchMatvecPool` prefill workers immediately so they don't spin on
         // Android P-cores while `MatvecPool` runs single-token decode.
         if prefill_tokens_run >= 2 && self.metal_decode.is_none() {
             hint_batch_pool_park();
         }
-        self.cached_prompt_tokens
-            .extend_from_slice(&prompt_ids[reuse_len..]);
         if let Some(state) = new_token_cache {
             self.token_cache = state;
         }
@@ -9197,9 +9252,11 @@ impl NativeGemma3Engine {
         // Capture a compact SWA-ring checkpoint right after prompt prefill so
         // subsequent turns branching from this prompt can restore SWA rings
         // bit-exact even after autoregressive decode wraps past `sliding_window`.
-        if reuse_prefix && self.kv_cache.min_swa_window().is_some() {
+        if has_swa {
             let hash = KvPrefixCheckpoint::hash_token_ids(&self.cached_prompt_tokens);
-            self.cached_prefix_checkpoint = self.capture_prefix_checkpoint(hash);
+            if let Some(ckpt) = self.capture_prefix_checkpoint(hash) {
+                self.record_prefix_checkpoint(ckpt);
+            }
         }
 
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
@@ -9236,7 +9293,8 @@ impl NativeGemma3Engine {
             tok.is_eog(id) || extra.contains(&id)
         };
 
-        let mut next_tok = self.sample_active_logits(opts, &mut rng)?;
+        let mut next_tok =
+            self.sample_active_logits_with_mask(opts, &mut rng, &mut logit_mask, None)?;
         let mut pos = prompt_tokens;
         let mut decoded_bytes: Vec<u8> = Vec::with_capacity(opts.max_tokens * 4);
         let mut emitted_bytes = 0usize;
@@ -9252,11 +9310,10 @@ impl NativeGemma3Engine {
                 break;
             }
             generated_ids.push(next_tok);
-            self.tokenizer.decode_token_bytes(
-                next_tok,
-                opts.include_special_tokens,
-                &mut decoded_bytes,
-            );
+            let include_special = opts.include_special_tokens
+                || (logit_mask.is_some() && is_fg_wire_special_token(&self.tokenizer, next_tok));
+            self.tokenizer
+                .decode_token_bytes(next_tok, include_special, &mut decoded_bytes);
             if !emit_utf8_chunks(&decoded_bytes, &mut emitted_bytes, false, &mut on_token) {
                 callback_stopped = true;
                 break;
@@ -9278,7 +9335,13 @@ impl NativeGemma3Engine {
             self.cached_prompt_tokens.push(next_tok);
             decode_steps += 1;
             pos += 1;
-            next_tok = self.sample_active_logits(opts, &mut rng)?;
+            let prev_tok = next_tok;
+            next_tok = self.sample_active_logits_with_mask(
+                opts,
+                &mut rng,
+                &mut logit_mask,
+                Some(prev_tok),
+            )?;
         }
         self.greedy_argmax_only = false;
         self.last_greedy_argmax = None;
@@ -9363,6 +9426,12 @@ impl NativeCausalModel for NativeGemma3Engine {
         self.max_context()
     }
 
+    fn measured_max_context(&self) -> Option<usize> {
+        self.config
+            .context_length_train
+            .map(|_| self.config.max_context)
+    }
+
     fn kv_stats(&self) -> KvCacheStats {
         self.kv_stats()
     }
@@ -9391,7 +9460,7 @@ impl NativeCausalModel for NativeGemma3Engine {
             stop_token_ids: Vec::new(),
         };
         let (res, finish_reason, _) =
-            self.generate_streaming_inner(prompt, &opts, on_piece, false)?;
+            self.generate_streaming_inner(prompt, &opts, on_piece, false, None)?;
         Ok(NativeStreamResult {
             text: res.text,
             token_ids: res.token_ids,
@@ -9433,7 +9502,7 @@ impl NativeCausalModel for NativeGemma3Engine {
             stop_token_ids: Vec::new(),
         };
         let (res, finish_reason, reused) =
-            self.generate_streaming_inner(prompt, &opts, on_piece, true)?;
+            self.generate_streaming_inner(prompt, &opts, on_piece, true, None)?;
         Ok((
             NativeStreamResult {
                 text: res.text,
@@ -9450,9 +9519,163 @@ impl NativeCausalModel for NativeGemma3Engine {
         ))
     }
 
+    fn functiongemma_grammar_vocab(&self) -> Option<Arc<FunctionGemmaGrammarVocab>> {
+        let tok = self.tokenizer();
+        (tokenizer_has_functiongemma_special_tokens(tok) && !tok.eog_ids().is_empty())
+            .then(|| Arc::new(FunctionGemmaGrammarVocab::from_tokenizer(tok)))
+    }
+
+    fn generate_streaming_with_grammar_mask(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        reuse_prefix: bool,
+        grammar_mask: &mut FunctionGemmaCallGrammarMask,
+        on_piece: &mut dyn FnMut(&str) -> bool,
+    ) -> Option<Result<(NativeStreamResult, usize)>> {
+        let opts = NativeGenOptions {
+            max_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            include_special_tokens: false,
+            stop_token_ids: Vec::new(),
+        };
+        let mut mask_fn = |logits: &mut [f32], prev: Option<u32>| {
+            grammar_mask.apply_logits(logits, prev);
+        };
+        Some(
+            self.generate_streaming_inner(
+                prompt,
+                &opts,
+                on_piece,
+                reuse_prefix,
+                Some(&mut mask_fn),
+            )
+            .map(|(res, finish_reason, reused)| {
+                (
+                    NativeStreamResult {
+                        text: res.text,
+                        token_ids: res.token_ids,
+                        prompt_tokens: res.prompt_tokens,
+                        prefill_ms: res.prefill_ms,
+                        decode_ms: res.decode_ms,
+                        prompt_tps: res.prompt_tps,
+                        decode_tps: res.decode_tps,
+                        finish_reason: finish_reason.to_string(),
+                        kv_stats: res.kv_stats,
+                    },
+                    reused,
+                )
+            }),
+        )
+    }
+
     fn reset_kv(&mut self) {
         self.reset_kv();
     }
+
+    fn supports_native_prefill_cancellation(&self) -> bool {
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_streaming_cancellable(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        reuse_prefix: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+        grammar_mask: Option<&mut FunctionGemmaCallGrammarMask>,
+        on_piece: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(NativeStreamResult, usize)> {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(super::native_server::NativeInferenceError::Cancelled(
+                "cancelled before prefill".to_string(),
+            )
+            .into());
+        }
+        let opts = NativeGenOptions {
+            max_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            include_special_tokens: false,
+            stop_token_ids: Vec::new(),
+        };
+        let mut wrapped_on_piece = |piece: &str| {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return false;
+            }
+            on_piece(piece)
+        };
+        let outcome = if let Some(mask) = grammar_mask {
+            let res = {
+                let mut mask_fn = |logits: &mut [f32], prev: Option<u32>| {
+                    mask.apply_logits(logits, prev);
+                };
+                self.generate_streaming_inner_cancellable(
+                    prompt,
+                    &opts,
+                    &mut wrapped_on_piece,
+                    reuse_prefix,
+                    Some(&mut mask_fn),
+                    Some(cancel),
+                )
+            };
+            if let Some(mask_err) = mask.mask_error() {
+                return Err(
+                    super::native_server::NativeInferenceError::GrammarMaskFailed(mask_err.clone())
+                        .into(),
+                );
+            }
+            res
+        } else {
+            self.generate_streaming_inner_cancellable(
+                prompt,
+                &opts,
+                &mut wrapped_on_piece,
+                reuse_prefix,
+                None,
+                Some(cancel),
+            )
+        };
+        let (res, finish_reason, reused) = outcome?;
+        Ok((
+            NativeStreamResult {
+                text: res.text,
+                token_ids: res.token_ids,
+                prompt_tokens: res.prompt_tokens,
+                prefill_ms: res.prefill_ms,
+                decode_ms: res.decode_ms,
+                prompt_tps: res.prompt_tps,
+                decode_tps: res.decode_tps,
+                finish_reason: finish_reason.to_string(),
+                kv_stats: res.kv_stats,
+            },
+            reused,
+        ))
+    }
+}
+
+#[inline]
+fn is_fg_wire_special_token(tok: &GgufTokenizer, id: u32) -> bool {
+    tok.tokens.get(id as usize).is_some_and(|s| {
+        matches!(
+            s.as_str(),
+            "<start_function_call>" | "<end_function_call>" | "<escape>"
+        )
+    })
 }
 
 fn emit_utf8_chunks<F>(
@@ -9527,10 +9750,7 @@ fn resolve_native_thread_count(cfg: &Gemma3Config) -> usize {
     }
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
     {
-        thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            .clamp(1, 12)
+        super::k_quants::detect_physical_pcore_threads().clamp(1, 12)
     }
 }
 
@@ -9589,7 +9809,7 @@ fn sample_logits(logits: &[f32], opts: &NativeGenOptions, rng: &mut SplitMix64) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::gguf_loader::{TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL};
     use super::super::gguf_preflight::GGUF_MAGIC;
     use super::super::gpu_amd_mlir::AmdMlirComputeBackend;
@@ -9683,6 +9903,236 @@ mod tests {
         let mut out = Vec::with_capacity(rows * (cols / 32) * 34);
         for blk in vals.as_chunks::<32>().0 {
             out.extend_from_slice(&quantize_q8_0_block(blk));
+        }
+        out
+    }
+
+    pub(in crate::engine) fn build_micro_functiongemma_bytes_for_test() -> Vec<u8> {
+        build_micro_functiongemma_bytes_with_ctx(Some(512))
+    }
+
+    fn build_micro_functiongemma_bytes_with_ctx(context_length: Option<u32>) -> Vec<u8> {
+        const ALIGN: usize = 32;
+        let n_layers = 2usize;
+        let n_embd = 64usize;
+        let n_ff = 128usize;
+        let n_head = 2usize;
+        let n_head_kv = 1usize;
+        let head_dim = 32usize;
+
+        let mut tokens = vec![
+            "<pad>".to_string(),
+            "<eos>".to_string(),
+            "<bos>".to_string(),
+            "<unk>".to_string(),
+            "<start_function_call>".to_string(),
+            "<end_function_call>".to_string(),
+            "<escape>".to_string(),
+            "<start_function_declaration>".to_string(),
+            "<end_function_declaration>".to_string(),
+            "<start_of_turn>".to_string(),
+            "<end_of_turn>".to_string(),
+        ];
+        let mut token_types = vec![TOKEN_TYPE_CONTROL; tokens.len()];
+        for extra in ["call:", "ping", "query", "\n", "\t"] {
+            tokens.push(extra.to_string());
+            token_types.push(TOKEN_TYPE_NORMAL);
+        }
+        for byte in 32u8..=126u8 {
+            tokens.push((byte as char).to_string());
+            token_types.push(TOKEN_TYPE_NORMAL);
+        }
+        while tokens.len() < 128 {
+            tokens.push(format!("extra_{}", tokens.len()));
+            token_types.push(TOKEN_TYPE_NORMAL);
+        }
+        let vocab_size = tokens.len();
+        let scores = vec![0.0f32; vocab_size];
+
+        let mut kv_buf = Vec::new();
+        let mut kv_count = 0u64;
+        push_kv_str(&mut kv_buf, "general.architecture", "gemma3");
+        kv_count += 1;
+        push_kv_str(&mut kv_buf, "general.name", "micro-functiongemma-test");
+        kv_count += 1;
+        push_kv_u32(&mut kv_buf, "gemma3.block_count", n_layers as u32);
+        kv_count += 1;
+        if let Some(ctx) = context_length {
+            push_kv_u32(&mut kv_buf, "gemma3.context_length", ctx);
+            kv_count += 1;
+        }
+        push_kv_u32(&mut kv_buf, "gemma3.embedding_length", n_embd as u32);
+        kv_count += 1;
+        push_kv_u32(&mut kv_buf, "gemma3.feed_forward_length", n_ff as u32);
+        kv_count += 1;
+        push_kv_u32(&mut kv_buf, "gemma3.attention.head_count", n_head as u32);
+        kv_count += 1;
+        push_kv_u32(
+            &mut kv_buf,
+            "gemma3.attention.head_count_kv",
+            n_head_kv as u32,
+        );
+        kv_count += 1;
+        push_kv_u32(&mut kv_buf, "gemma3.attention.key_length", head_dim as u32);
+        kv_count += 1;
+        push_kv_u32(
+            &mut kv_buf,
+            "gemma3.attention.value_length",
+            head_dim as u32,
+        );
+        kv_count += 1;
+        push_kv_u32(&mut kv_buf, "gemma3.attention.sliding_window", 8);
+        kv_count += 1;
+        push_kv_u32(&mut kv_buf, "gemma3.attention.sliding_window_pattern", 2);
+        kv_count += 1;
+        push_kv_f32(&mut kv_buf, "gemma3.rope.freq_base", 1_000_000.0);
+        kv_count += 1;
+        push_kv_f32(&mut kv_buf, "gemma3.rope.freq_base_swa", 10_000.0);
+        kv_count += 1;
+        push_kv_f32(&mut kv_buf, "gemma3.attention.layer_norm_rms_epsilon", 1e-6);
+        kv_count += 1;
+        push_kv_str(&mut kv_buf, "tokenizer.ggml.model", "llama");
+        kv_count += 1;
+        push_kv_str_arr(&mut kv_buf, "tokenizer.ggml.tokens", &tokens);
+        kv_count += 1;
+        push_kv_i32_arr(&mut kv_buf, "tokenizer.ggml.token_type", &token_types);
+        kv_count += 1;
+        push_kv_f32_arr(&mut kv_buf, "tokenizer.ggml.scores", &scores);
+        kv_count += 1;
+        push_kv_u32(&mut kv_buf, "tokenizer.ggml.bos_token_id", 2);
+        kv_count += 1;
+        push_kv_u32(&mut kv_buf, "tokenizer.ggml.eos_token_id", 1);
+        kv_count += 1;
+        push_kv_bool(&mut kv_buf, "tokenizer.ggml.add_bos_token", true);
+        kv_count += 1;
+
+        let mut tensors: Vec<(String, Vec<u64>, GgmlType, Vec<u8>)> = Vec::new();
+        tensors.push((
+            "token_embd.weight".to_string(),
+            vec![n_embd as u64, vocab_size as u64],
+            GgmlType::Q8_0,
+            encode_q8_0_matrix(vocab_size, n_embd, 1, 0.25),
+        ));
+        tensors.push((
+            "output_norm.weight".to_string(),
+            vec![n_embd as u64],
+            GgmlType::F32,
+            encode_f32(&vec![1.0f32; n_embd]),
+        ));
+
+        for l in 0..n_layers {
+            let s = (l + 1) * 19;
+            tensors.push((
+                format!("blk.{l}.attn_norm.weight"),
+                vec![n_embd as u64],
+                GgmlType::F32,
+                encode_f32(&vec![1.0f32; n_embd]),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_q.weight"),
+                vec![n_embd as u64, (n_head * head_dim) as u64],
+                GgmlType::Q8_0,
+                encode_q8_0_matrix(n_head * head_dim, n_embd, s + 1, 0.2),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_k.weight"),
+                vec![n_embd as u64, (n_head_kv * head_dim) as u64],
+                GgmlType::Q8_0,
+                encode_q8_0_matrix(n_head_kv * head_dim, n_embd, s + 2, 0.2),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_v.weight"),
+                vec![n_embd as u64, (n_head_kv * head_dim) as u64],
+                GgmlType::Q8_0,
+                encode_q8_0_matrix(n_head_kv * head_dim, n_embd, s + 3, 0.2),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_q_norm.weight"),
+                vec![head_dim as u64],
+                GgmlType::F32,
+                encode_f32(&vec![1.0f32; head_dim]),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_k_norm.weight"),
+                vec![head_dim as u64],
+                GgmlType::F32,
+                encode_f32(&vec![1.0f32; head_dim]),
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_output.weight"),
+                vec![(n_head * head_dim) as u64, n_embd as u64],
+                GgmlType::Q8_0,
+                encode_q8_0_matrix(n_embd, n_head * head_dim, s + 4, 0.2),
+            ));
+            tensors.push((
+                format!("blk.{l}.post_attention_norm.weight"),
+                vec![n_embd as u64],
+                GgmlType::F32,
+                encode_f32(&vec![0.95f32; n_embd]),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_norm.weight"),
+                vec![n_embd as u64],
+                GgmlType::F32,
+                encode_f32(&vec![1.0f32; n_embd]),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_gate.weight"),
+                vec![n_embd as u64, n_ff as u64],
+                GgmlType::Q8_0,
+                encode_q8_0_matrix(n_ff, n_embd, s + 5, 0.15),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_up.weight"),
+                vec![n_embd as u64, n_ff as u64],
+                GgmlType::Q8_0,
+                encode_q8_0_matrix(n_ff, n_embd, s + 6, 0.15),
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_down.weight"),
+                vec![n_ff as u64, n_embd as u64],
+                GgmlType::Q8_0,
+                encode_q8_0_matrix(n_embd, n_ff, s + 7, 0.15),
+            ));
+            tensors.push((
+                format!("blk.{l}.post_ffw_norm.weight"),
+                vec![n_embd as u64],
+                GgmlType::F32,
+                encode_f32(&vec![0.95f32; n_embd]),
+            ));
+        }
+
+        let mut offsets = Vec::with_capacity(tensors.len());
+        let mut cursor = 0usize;
+        for (_, _, _, data) in &tensors {
+            let aligned = cursor.div_ceil(ALIGN) * ALIGN;
+            offsets.push(aligned);
+            cursor = aligned + data.len();
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&GGUF_MAGIC);
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&kv_count.to_le_bytes());
+        out.extend_from_slice(&kv_buf);
+        for ((name, dims, qtype, _), &off) in tensors.iter().zip(offsets.iter()) {
+            write_gguf_str(&mut out, name);
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&qtype.id().to_le_bytes());
+            out.extend_from_slice(&(off as u64).to_le_bytes());
+        }
+        let data_start = out.len().div_ceil(ALIGN) * ALIGN;
+        out.resize(data_start, 0);
+        for ((_, _, _, data), &off) in tensors.iter().zip(offsets.iter()) {
+            let target = data_start + off;
+            if out.len() < target {
+                out.resize(target, 0);
+            }
+            out.extend_from_slice(data);
         }
         out
     }
@@ -10360,7 +10810,7 @@ mod tests {
             "SWA wrap-around must require KvPrefixCheckpoint restoration to rewind to 13"
         );
         assert!(
-            engine.cached_prefix_checkpoint.is_some(),
+            !engine.cached_prefix_checkpoints.is_empty(),
             "SWA model must retain a KvPrefixCheckpoint after Turn 1 prefill"
         );
 
@@ -10385,7 +10835,7 @@ mod tests {
         // Cold Turn 2 reference.
         engine.reset_kv();
         assert_eq!(NativeCausalModel::cached_prefix_len(&engine), 0);
-        assert!(engine.cached_prefix_checkpoint.is_none());
+        assert!(engine.cached_prefix_checkpoints.is_empty());
         let (cold_b, cold_reuse_b) = NativeCausalModel::generate_streaming_with_prefix_reuse(
             &mut engine,
             turn2_branch,
@@ -10457,7 +10907,7 @@ mod tests {
         engine.reset_kv();
         assert_eq!(engine.cached_prefix_len(), 0);
         assert!(engine.cached_prompt_tokens.is_empty());
-        assert!(engine.cached_prefix_checkpoint.is_none());
+        assert!(engine.cached_prefix_checkpoints.is_empty());
         assert!(engine.pinned_prefix_checkpoint.is_none());
 
         // Pin a shared static prefix (longer than SWA window) and verify two
@@ -11462,5 +11912,349 @@ mod tests {
                 "NativeGemma3Engine::from_gguf_with_kv must reject max_context == 0 (kv={kv:?})"
             );
         }
+    }
+
+    #[test]
+    fn gemma3_grammar_masked_streaming_retains_and_reuses_swa_kv_prefix_cache() {
+        let raw = build_micro_functiongemma_bytes_for_test();
+        let mut engine = NativeGemma3Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(raw.clone()).expect("open micro functiongemma"),
+            512,
+            Some(KvPrecision::F32),
+            ComputeDevicePreference::Cpu,
+            DEFAULT_METAL_MIN_BATCH_OPS,
+        )
+        .expect("init warm engine");
+        let mut cold = NativeGemma3Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(raw).expect("open cold functiongemma"),
+            512,
+            Some(KvPrecision::F32),
+            ComputeDevicePreference::Cpu,
+            DEFAULT_METAL_MIN_BATCH_OPS,
+        )
+        .expect("init cold engine");
+
+        let vocab = engine
+            .functiongemma_grammar_vocab()
+            .expect("FunctionGemma grammar vocab must resolve");
+        let tools = serde_json::json!([{
+            "type": "function",
+            "function": {
+                "name": "ping",
+                "description": "Ping endpoint",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"}
+                    },
+                    "required": ["query"]
+                }
+            }
+        }]);
+
+        let shared_prefix = "<bos><start_of_turn>developer\n<start_function_declaration>declaration:ping{description:<escape>Ping<escape>,parameters:{properties:{query:{type:<escape>STRING<escape>}},required:[<escape>query<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration><end_of_turn>\n";
+        let turn1 = format!(
+            "{shared_prefix}<start_of_turn>user\nalpha<end_of_turn>\n<start_of_turn>model\n"
+        );
+
+        let mut mask1 = FunctionGemmaCallGrammarMask::from_tools_json(
+            Arc::clone(&vocab),
+            Some(&tools),
+            crate::engine::native_server::NativeToolChoice::Required,
+        );
+        let mut streamed1 = String::new();
+        let (res1, reused1) = NativeCausalModel::generate_streaming_with_grammar_mask(
+            &mut engine,
+            &turn1,
+            24,
+            0.0,
+            1,
+            1.0,
+            7,
+            true,
+            &mut mask1,
+            &mut |piece| {
+                streamed1.push_str(piece);
+                true
+            },
+        )
+        .expect("grammar mask supported")
+        .expect("turn 1 succeeded");
+        assert_eq!(reused1, 0);
+        assert!(engine.cached_prefix_len() > shared_prefix.len() / 8);
+        assert!(
+            res1.text.contains("<start_function_call>") || res1.text.contains("call:ping"),
+            "expected FunctionGemma wire token emission in `{}`",
+            res1.text
+        );
+        assert_eq!(streamed1, res1.text);
+
+        // Turn 2 continues the multi-turn conversation after Turn 1 wrapped past SWA window (8),
+        // exercising SWA-checkpointed KV prefix restoration + grammar-masked streaming.
+        let turn2 = format!(
+            "{turn1}{}<end_of_turn>\n<start_of_turn>user\nbeta<end_of_turn>\n<start_of_turn>model\n",
+            res1.text
+        );
+        let mut mask2 = FunctionGemmaCallGrammarMask::from_tools_json(
+            Arc::clone(&vocab),
+            Some(&tools),
+            crate::engine::native_server::NativeToolChoice::Required,
+        );
+        let mut streamed2 = String::new();
+        let (warm2, reused2) = NativeCausalModel::generate_streaming_with_grammar_mask(
+            &mut engine,
+            &turn2,
+            24,
+            0.0,
+            1,
+            1.0,
+            7,
+            true,
+            &mut mask2,
+            &mut |piece| {
+                streamed2.push_str(piece);
+                true
+            },
+        )
+        .expect("grammar mask supported")
+        .expect("turn 2 succeeded");
+        assert!(
+            reused2 > 8,
+            "expected SWA-checkpointed prefix reuse > 8, got {reused2}"
+        );
+        assert_eq!(streamed2, warm2.text);
+
+        // Compare against cold turn 2 with identical grammar mask state.
+        let mut mask2_cold = FunctionGemmaCallGrammarMask::from_tools_json(
+            vocab,
+            Some(&tools),
+            crate::engine::native_server::NativeToolChoice::Required,
+        );
+        let (cold2, reused_cold) = NativeCausalModel::generate_streaming_with_grammar_mask(
+            &mut cold,
+            &turn2,
+            24,
+            0.0,
+            1,
+            1.0,
+            7,
+            false,
+            &mut mask2_cold,
+            &mut |_| true,
+        )
+        .expect("grammar mask supported")
+        .expect("cold turn 2 succeeded");
+        assert_eq!(reused_cold, 0);
+        assert_eq!(warm2.token_ids, cold2.token_ids);
+        assert_eq!(warm2.text, cold2.text);
+    }
+
+    #[test]
+    fn gemma3_missing_or_zero_context_length_stays_unmeasured() {
+        for ctx in [None, Some(0)] {
+            let bytes = build_micro_functiongemma_bytes_with_ctx(ctx);
+            let gguf = GgufModelFile::from_bytes(bytes).expect("open micro gemma3");
+            let cfg = Gemma3Config::from_gguf(&gguf, 64).expect("parse Gemma3Config");
+            assert_eq!(cfg.context_length_train, None);
+            assert_eq!(cfg.max_context, 64);
+
+            let engine =
+                NativeGemma3Engine::from_gguf_with_kv_opts(gguf, 64, Some(KvPrecision::Q8_0), true)
+                    .expect("explicit ctx allowed when GGUF context_length unmeasured");
+            assert_eq!(engine.config().context_length_train, None);
+            assert_eq!(engine.max_context(), 64);
+            assert_eq!(NativeCausalModel::measured_max_context(&engine), None);
+        }
+
+        let measured_gguf =
+            GgufModelFile::from_bytes(build_micro_functiongemma_bytes_with_ctx(Some(512)))
+                .expect("open measured micro gemma3");
+        let measured_engine =
+            NativeGemma3Engine::from_gguf_with_kv(measured_gguf, 64, Some(KvPrecision::Q8_0))
+                .expect("load measured micro gemma3");
+        assert_eq!(measured_engine.config().context_length_train, Some(512));
+        assert_eq!(
+            NativeCausalModel::measured_max_context(&measured_engine),
+            Some(64)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tier5_gap9_metal_swa_multi_checkpoint_eviction_and_grammar_streaming() {
+        let raw = build_micro_functiongemma_bytes_with_ctx(Some(2048));
+        let mut metal_eng = NativeGemma3Engine::from_gguf_with_kv_and_device_inner(
+            GgufModelFile::from_bytes(raw.clone()).expect("open metal micro functiongemma"),
+            1024,
+            Some(KvPrecision::F32),
+            ComputeDevicePreference::Metal,
+            0,
+            true,
+        )
+        .expect("init Metal FunctionGemma engine");
+        assert!(metal_eng.uses_metal_single_cb());
+
+        let mut cold_metal = NativeGemma3Engine::from_gguf_with_kv_and_device_inner(
+            GgufModelFile::from_bytes(raw).expect("open cold metal micro functiongemma"),
+            1024,
+            Some(KvPrecision::F32),
+            ComputeDevicePreference::Metal,
+            0,
+            true,
+        )
+        .expect("init cold Metal FunctionGemma engine");
+
+        let vocab = metal_eng
+            .functiongemma_grammar_vocab()
+            .expect("FunctionGemma grammar vocab");
+        let tools = serde_json::json!([{
+            "type": "function",
+            "function": {
+                "name": "ping",
+                "description": "Ping endpoint",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "query": {"type": "string"} },
+                    "required": ["query"]
+                }
+            }
+        }]);
+
+        let shared_prefix = "<bos><start_of_turn>developer\n<start_function_declaration>declaration:ping{description:<escape>Ping<escape>,parameters:{properties:{query:{type:<escape>STRING<escape>}},required:[<escape>query<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration><end_of_turn>\n";
+        let turn1 = format!(
+            "{shared_prefix}<start_of_turn>user\nalpha<end_of_turn>\n<start_of_turn>model\n"
+        );
+        let mut mask1 = FunctionGemmaCallGrammarMask::from_tools_json(
+            Arc::clone(&vocab),
+            Some(&tools),
+            crate::engine::native_server::NativeToolChoice::Required,
+        );
+        let mut streamed1 = String::new();
+        let (res1, reused1) = NativeCausalModel::generate_streaming_with_grammar_mask(
+            &mut metal_eng,
+            &turn1,
+            24,
+            0.0,
+            1,
+            1.0,
+            7,
+            true,
+            &mut mask1,
+            &mut |piece| {
+                streamed1.push_str(piece);
+                true
+            },
+        )
+        .expect("grammar mask supported")
+        .expect("Metal turn 1 succeeded");
+        assert_eq!(reused1, 0);
+        assert_eq!(streamed1, res1.text);
+        assert!(
+            metal_eng.cached_prefix_checkpoints.len() >= 2,
+            "expected system boundary + post-prefill checkpoint"
+        );
+        let idx0_len = metal_eng.cached_prefix_checkpoints[0].seq_len();
+
+        // Advance through 5 more sequential turns (6 total turns > MAX_GEMMA3_PREFIX_CHECKPOINTS = 4)
+        // to trigger eviction of intermediate checkpoints while retaining index 0.
+        let mut convo = format!("{turn1}{}<end_of_turn>\n", res1.text);
+        let mut last_reused = 0usize;
+        for step in ["beta", "gamma", "delta", "epsilon", "zeta"] {
+            convo.push_str(&format!(
+                "<start_of_turn>user\n{step}<end_of_turn>\n<start_of_turn>model\n"
+            ));
+            let mut mask = FunctionGemmaCallGrammarMask::from_tools_json(
+                Arc::clone(&vocab),
+                Some(&tools),
+                crate::engine::native_server::NativeToolChoice::Required,
+            );
+            let mut streamed = String::new();
+            let (res, reused) = NativeCausalModel::generate_streaming_with_grammar_mask(
+                &mut metal_eng,
+                &convo,
+                16,
+                0.0,
+                1,
+                1.0,
+                7,
+                true,
+                &mut mask,
+                &mut |piece| {
+                    streamed.push_str(piece);
+                    true
+                },
+            )
+            .expect("grammar mask supported")
+            .expect("Metal sequential turn succeeded");
+            assert_eq!(streamed, res.text);
+            last_reused = reused;
+            convo.push_str(&format!("{}<end_of_turn>\n", res.text));
+        }
+        assert!(
+            last_reused > 8,
+            "expected positive SWA reuse: {last_reused}"
+        );
+        assert_eq!(
+            metal_eng.cached_prefix_checkpoints.len(),
+            4,
+            "checkpoint ring must cap at MAX_GEMMA3_PREFIX_CHECKPOINTS (4)"
+        );
+        assert_eq!(
+            metal_eng.cached_prefix_checkpoints[0].seq_len(),
+            idx0_len,
+            "index-0 shared system+tools checkpoint must be retained across eviction"
+        );
+
+        // Now branch back to a fresh user turn sharing only the index-0 developer/system prefix
+        // and verify bit-exact parity against cold Metal execution.
+        let branched = format!(
+            "{shared_prefix}<start_of_turn>user\nfresh_branch<end_of_turn>\n<start_of_turn>model\n"
+        );
+        let mut branch_mask = FunctionGemmaCallGrammarMask::from_tools_json(
+            Arc::clone(&vocab),
+            Some(&tools),
+            crate::engine::native_server::NativeToolChoice::Required,
+        );
+        let (warm_branch, branch_reused) = NativeCausalModel::generate_streaming_with_grammar_mask(
+            &mut metal_eng,
+            &branched,
+            16,
+            0.0,
+            1,
+            1.0,
+            7,
+            true,
+            &mut branch_mask,
+            &mut |_| true,
+        )
+        .expect("grammar mask supported")
+        .expect("Metal branched turn succeeded");
+        assert_eq!(
+            branch_reused, idx0_len,
+            "branched turn must restore exact index-0 checkpoint len {idx0_len}"
+        );
+
+        let mut cold_mask = FunctionGemmaCallGrammarMask::from_tools_json(
+            vocab,
+            Some(&tools),
+            crate::engine::native_server::NativeToolChoice::Required,
+        );
+        let (cold_branch, cold_reused) = NativeCausalModel::generate_streaming_with_grammar_mask(
+            &mut cold_metal,
+            &branched,
+            16,
+            0.0,
+            1,
+            1.0,
+            7,
+            false,
+            &mut cold_mask,
+            &mut |_| true,
+        )
+        .expect("grammar mask supported")
+        .expect("Cold Metal branched turn succeeded");
+        assert_eq!(cold_reused, 0);
+        assert_eq!(warm_branch.token_ids, cold_branch.token_ids);
+        assert_eq!(warm_branch.text, cold_branch.text);
     }
 }

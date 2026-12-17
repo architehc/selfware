@@ -426,9 +426,6 @@ fn validate_patch_path(path: &str, safety: &crate::config::SafetyConfig) -> Resu
             path
         );
     }
-    crate::tools::file::validate_tool_path_for_write(path, safety)
-        .map_err(|e| anyhow!("patch_apply path validation failed for '{}': {}", path, e))?;
-
     let resolved = crate::tools::workspace_root::anchor(path);
     match std::fs::symlink_metadata(&resolved) {
         Ok(meta) => {
@@ -437,13 +434,38 @@ fn validate_patch_path(path: &str, safety: &crate::config::SafetyConfig) -> Resu
             }
             #[cfg(unix)]
             {
-                use std::os::unix::fs::MetadataExt;
+                use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
                 if meta.nlink() != 1 {
                     anyhow::bail!(
                         "patch_apply refuses regular file with multiple hard links (nlink={}): '{}'",
                         meta.nlink(),
                         path
                     );
+                }
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                    .open(&resolved)
+                {
+                    Ok(file) => {
+                        let fmeta = file.metadata().map_err(|e| {
+                            anyhow!("patch_apply could not inspect opened '{}': {}", path, e)
+                        })?;
+                        if !fmeta.is_file() {
+                            anyhow::bail!("patch_apply refuses non-regular target '{}'", path);
+                        }
+                        if fmeta.nlink() != 1 {
+                            anyhow::bail!(
+                                "patch_apply refuses regular file with multiple hard links (nlink={}): '{}'",
+                                fmeta.nlink(),
+                                path
+                            );
+                        }
+                    }
+                    Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                        anyhow::bail!("patch_apply refuses non-regular target '{}'", path);
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -452,6 +474,9 @@ fn validate_patch_path(path: &str, safety: &crate::config::SafetyConfig) -> Resu
             anyhow::bail!("patch_apply could not inspect '{}': {}", path, e);
         }
     }
+
+    crate::tools::file::validate_tool_path_for_write(path, safety)
+        .map_err(|e| anyhow!("patch_apply path validation failed for '{}': {}", path, e))?;
     Ok(())
 }
 

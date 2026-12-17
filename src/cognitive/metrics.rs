@@ -21,9 +21,12 @@ pub const PERFORMANCE_SNAPSHOT_SCHEMA: u32 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalOutcome {
-    /// Natural completion under a non-failure verdict (`REAL_EDIT` or
-    /// `NO_CHANGES`; the `failure_mode` tag says which).
+    /// Natural completion under a clean ✅ verdict (`FailureMode::is_clean_success`).
     Completed,
+    /// Natural completion (`Ok(())`) under a non-failure verdict whose banner
+    /// withheld ✅ due to a caveat (verification/audit not performed,
+    /// unverified citations, partial review coverage, etc.).
+    CompletedWithCaveat,
     /// Any failure verdict or error that is not one of the stops below.
     Failed,
     /// The wall-clock or per-call time budget stopped the run.
@@ -89,9 +92,9 @@ pub struct PerformanceSnapshot {
     pub failure_mode: Option<String>,
     /// Number of task runs this snapshot covers (1 for a single run).
     pub runs: u64,
-    /// Fraction of runs whose outcome is [`TerminalOutcome::Completed`]
-    /// (including completions the banner flagged with a caveat — see
-    /// `clean_success_rate`).
+    /// Fraction of runs that completed cleanly (`outcome == Completed` and
+    /// `clean_success == true`). Caveated exit-0 runs (`!clean_success` or
+    /// [`TerminalOutcome::CompletedWithCaveat`]) score `0.0`.
     pub task_success_rate: f64,
     /// Fraction of runs that ended with a clean ✅ verdict (the banner's own
     /// decision). `None` on legacy snapshots written before it was measured;
@@ -147,7 +150,8 @@ impl PerformanceSnapshot {
             outcome: Some(stats.outcome),
             failure_mode: stats.failure_mode.clone(),
             runs: 1,
-            task_success_rate: if stats.outcome == TerminalOutcome::Completed {
+            task_success_rate: if stats.outcome == TerminalOutcome::Completed && stats.clean_success
+            {
                 1.0
             } else {
                 0.0
@@ -437,3 +441,59 @@ impl Default for MetricsStore {
 #[cfg(test)]
 #[path = "../../tests/unit/cognitive/metrics/metrics_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod caveat_success_rate_tests {
+    use super::*;
+
+    #[test]
+    fn caveated_exit_zero_runs_have_zero_task_success_rate() {
+        let caveated_completed = PerformanceSnapshot::from_terminal_run(&TerminalRunStats {
+            outcome: TerminalOutcome::Completed,
+            failure_mode: Some("REAL_EDIT".to_string()),
+            loop_turns: 3,
+            tool_calls: 2,
+            errors_total: 0,
+            errors_recovered: 0,
+            first_verification_passed: None,
+            final_verification_passed: None,
+            llm_total_tokens: 100,
+            clean_success: false,
+        });
+        assert_eq!(caveated_completed.task_success_rate, 0.0);
+        assert_eq!(caveated_completed.clean_success_rate, Some(0.0));
+
+        let explicit_caveat_outcome = PerformanceSnapshot::from_terminal_run(&TerminalRunStats {
+            outcome: TerminalOutcome::CompletedWithCaveat,
+            failure_mode: Some("REAL_EDIT".to_string()),
+            loop_turns: 3,
+            tool_calls: 2,
+            errors_total: 0,
+            errors_recovered: 0,
+            first_verification_passed: None,
+            final_verification_passed: None,
+            llm_total_tokens: 100,
+            clean_success: false,
+        });
+        assert_eq!(explicit_caveat_outcome.task_success_rate, 0.0);
+        assert_eq!(
+            explicit_caveat_outcome.outcome,
+            Some(TerminalOutcome::CompletedWithCaveat)
+        );
+
+        let clean = PerformanceSnapshot::from_terminal_run(&TerminalRunStats {
+            outcome: TerminalOutcome::Completed,
+            failure_mode: Some("REAL_EDIT".to_string()),
+            loop_turns: 3,
+            tool_calls: 2,
+            errors_total: 0,
+            errors_recovered: 0,
+            first_verification_passed: Some(true),
+            final_verification_passed: Some(true),
+            llm_total_tokens: 100,
+            clean_success: true,
+        });
+        assert_eq!(clean.task_success_rate, 1.0);
+        assert_eq!(clean.clean_success_rate, Some(1.0));
+    }
+}

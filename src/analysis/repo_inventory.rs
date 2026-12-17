@@ -339,6 +339,22 @@ pub struct ReviewPlan {
     pub unreadable: Vec<String>,
 }
 
+impl ReviewPlan {
+    /// Discovery omissions (dropped symlinks, pruned private directories, walk
+    /// errors, refused private root, hard links, gitlinks, invalid UTF-8 paths,
+    /// git failures, and non-code discovery refusals) carried on this plan,
+    /// excluding display-only top-N list cuts (`largest_code_files_truncated`).
+    pub fn discovery_omissions(&self) -> &[String] {
+        &self.relevant.completeness.refused_files
+    }
+
+    /// True when repository discovery dropped or refused paths so coverage
+    /// over `self.plan` cannot represent complete repository coverage.
+    pub fn discovery_incomplete(&self) -> bool {
+        !self.discovery_omissions().is_empty()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Scan
 // ---------------------------------------------------------------------------
@@ -408,6 +424,51 @@ impl RepoInventory {
         &self.totals.completeness.refused_files
     }
 
+    /// Discovery-level omissions that prevent claiming complete repository
+    /// discovery (refused private root, directory walk errors, git command
+    /// failure, invalid UTF-8 paths, skipped symlinks, pruned private dirs,
+    /// hard links, gitlinks, and non-code file refusals not already tracked in
+    /// `plan_unreadable`), excluding display-only top-N list cuts
+    /// (`largest_code_files_truncated`, `most_central_truncated`).
+    pub fn discovery_omissions_for_plan(&self, plan_unreadable: &[String]) -> Vec<String> {
+        let mut omissions = Vec::new();
+        if self.private_root_refused() || matches!(self.gitignore, GitignoreStatus::NotProbed) {
+            omissions.push("private discovery root refused".to_string());
+        }
+        if self.walk_errors() > 0 {
+            omissions.push(format!("{} directory walk error(s)", self.walk_errors()));
+        }
+        if let GitignoreStatus::GitCommandFailed(reason) = &self.gitignore {
+            omissions.push(format!("git ls-files failed ({reason})"));
+        }
+        for bad in self.invalid_utf8_paths() {
+            omissions.push(format!("{bad} (invalid UTF-8 path)"));
+        }
+        let mut saw_symlink_refusal = false;
+        for item in self.refused_files() {
+            if item.ends_with(" (symlink refused)") {
+                saw_symlink_refusal = true;
+            }
+            let is_discovery_structural_refusal = item.ends_with(" (symlink refused)")
+                || item.ends_with(" (private discovery directory pruned)")
+                || item.ends_with(" (nested git repository / gitlink omitted)")
+                || item.ends_with(" (hard link refused)")
+                || item.ends_with(" (hard link refused))");
+            if is_discovery_structural_refusal || !plan_unreadable.contains(item) {
+                omissions.push(item.clone());
+            }
+        }
+        if self.skipped_symlinks() > 0 && !saw_symlink_refusal {
+            omissions.push(format!("{} symlink(s) skipped", self.skipped_symlinks()));
+        }
+        omissions
+    }
+
+    /// Repository-wide discovery omissions (see [`Self::discovery_omissions_for_plan`]).
+    pub fn discovery_omissions(&self) -> Vec<String> {
+        self.discovery_omissions_for_plan(&self.unreadable)
+    }
+
     /// True when a top-N ranked list was cut or any walk/root/path/file/git
     /// failure made the inventory incomplete.
     pub fn truncated(&self) -> bool {
@@ -437,42 +498,86 @@ impl RepoInventory {
         let walk_errors = census.walk_errors;
         let mut skipped_symlinks = census.skipped_symlinks;
         let mut symlink_paths = census.symlink_paths;
+        let mut unsafe_private_paths = census.unsafe_private_paths;
+        let pruned_private_dirs = census.pruned_private_dirs;
+        let mut omitted_nested_trees: std::collections::BTreeSet<String> =
+            census.omitted_nested_git_roots.into_iter().collect();
         let mut paths = census.paths;
         let mut invalid_utf8_paths_set = std::collections::BTreeSet::new();
 
+        let mut gitignored_refusals: Vec<String> = Vec::new();
         let gitignore = if private_root_refused {
             paths.clear();
             symlink_paths.clear();
+            unsafe_private_paths.clear();
+            omitted_nested_trees.clear();
             skipped_symlinks = 0;
             GitignoreStatus::NotProbed
         } else {
-            match probe_git_visible_files(&root) {
-                GitVisibleProbe::Visible {
+            match probe_git_visible_files_detailed(&root) {
+                GitVisibleDetailedProbe::Visible {
                     files: visible,
                     invalid_utf8_paths: git_invalid,
+                    omitted_nested_roots,
                 } => {
                     for bad in git_invalid {
                         invalid_utf8_paths_set.insert(bad);
                     }
+                    omitted_nested_trees.extend(omitted_nested_roots);
                     paths.retain(|p| match p.strip_prefix(&root) {
                         Ok(rel) => match strict_slash_path(rel) {
-                            Ok(slashed) => visible.contains(&slashed),
-                            Err(_) => false,
-                        },
-                        Err(_) => false,
-                    });
-                    symlink_paths.retain(|p| match p.strip_prefix(&root) {
-                        Ok(rel) => match strict_slash_path(rel) {
-                            Ok(slashed) => visible.contains(&slashed),
-                            Err(escaped) => invalid_utf8_paths_set.contains(&escaped),
+                            Ok(slashed) => {
+                                if visible.contains(&slashed) {
+                                    true
+                                } else {
+                                    if let Err(error) =
+                                        crate::safety::source_context::open_broad_discovery_regular(
+                                            p,
+                                        )
+                                    {
+                                        let msg = error.to_string();
+                                        #[cfg(unix)]
+                                        let multi_link = {
+                                            use std::os::unix::fs::MetadataExt;
+                                            std::fs::symlink_metadata(p)
+                                                .is_ok_and(|m| m.is_file() && m.nlink() != 1)
+                                        };
+                                        #[cfg(not(unix))]
+                                        let multi_link = false;
+                                        if msg.contains("multiple hard links")
+                                            || multi_link
+                                            || (error.kind()
+                                                == std::io::ErrorKind::PermissionDenied
+                                                && error.raw_os_error().is_none())
+                                        {
+                                            let why = if msg.contains("multiple hard links")
+                                                || multi_link
+                                            {
+                                                format!(
+                                                    "read failed: {} (hard link refused)",
+                                                    error.kind()
+                                                )
+                                            } else {
+                                                format!("read failed: {}", error.kind())
+                                            };
+                                            gitignored_refusals.push(format!("{slashed} ({why})"));
+                                        }
+                                    }
+                                    false
+                                }
+                            }
+                            Err(escaped) => {
+                                invalid_utf8_paths_set.insert(escaped);
+                                false
+                            }
                         },
                         Err(_) => false,
                     });
                     skipped_symlinks = symlink_paths.len();
                     GitignoreStatus::Applied
                 }
-                GitVisibleProbe::NotAGitRepository => GitignoreStatus::NotAGitRepository,
-                GitVisibleProbe::GitCommandFailed(reason) => {
+                GitVisibleDetailedProbe::NotAGitRepository => GitignoreStatus::NotAGitRepository,
+                GitVisibleDetailedProbe::GitCommandFailed(reason) => {
                     GitignoreStatus::GitCommandFailed(reason)
                 }
             }
@@ -482,7 +587,60 @@ impl RepoInventory {
         let mut valid_paths: Vec<std::path::PathBuf> = Vec::with_capacity(paths.len());
         let mut contents: Vec<Option<String>> = Vec::with_capacity(paths.len());
         let mut files: Vec<InventoryFile> = Vec::with_capacity(paths.len());
-        let mut refused_files: Vec<String> = Vec::new();
+        let mut refused_files: Vec<String> = gitignored_refusals;
+        if !private_root_refused {
+            for pruned_rel in &pruned_private_dirs {
+                refused_files.push(format!("{pruned_rel} (private discovery directory pruned)"));
+            }
+            for nested_rel in &omitted_nested_trees {
+                refused_files.push(format!(
+                    "{nested_rel} (nested git repository / gitlink omitted)"
+                ));
+            }
+            for priv_path in &unsafe_private_paths {
+                match strict_slash_path(priv_path.strip_prefix(&root).unwrap_or(priv_path)) {
+                    Ok(rel) => {
+                        let in_omitted_nested = omitted_nested_trees.iter().any(|prefix| {
+                            rel == *prefix
+                                || rel
+                                    .strip_prefix(prefix.as_str())
+                                    .is_some_and(|rest| rest.starts_with('/'))
+                        });
+                        if in_omitted_nested {
+                            continue;
+                        }
+                        #[cfg(unix)]
+                        let multi_link = {
+                            use std::os::unix::fs::MetadataExt;
+                            std::fs::symlink_metadata(priv_path)
+                                .is_ok_and(|m| m.is_file() && m.nlink() != 1)
+                        };
+                        #[cfg(not(unix))]
+                        let multi_link = false;
+                        let why = match crate::safety::source_context::open_broad_discovery_regular(
+                            priv_path,
+                        ) {
+                            Err(error) => {
+                                let msg = error.to_string();
+                                if msg.contains("multiple hard links") || multi_link {
+                                    format!("read failed: {} (hard link refused)", error.kind())
+                                } else {
+                                    format!("read failed: {}", error.kind())
+                                }
+                            }
+                            Ok(_) if multi_link => {
+                                "read failed: permission denied (hard link refused)".to_string()
+                            }
+                            Ok(_) => "read failed: permission denied".to_string(),
+                        };
+                        refused_files.push(format!("{rel} ({why})"));
+                    }
+                    Err(escaped) => {
+                        invalid_utf8_paths_set.insert(escaped);
+                    }
+                }
+            }
+        }
         for sym_path in &symlink_paths {
             match strict_slash_path(sym_path.strip_prefix(&root).unwrap_or(sym_path)) {
                 Ok(rel) => refused_files.push(format!("{rel} (symlink refused)")),
@@ -517,7 +675,13 @@ impl RepoInventory {
                 .unwrap_or(0);
             let (text, binary) = match opened {
                 Err(error) => {
-                    unreadable = Some(format!("read failed: {}", error.kind()));
+                    let msg = error.to_string();
+                    let why = if msg.contains("multiple hard links") {
+                        format!("read failed: {} (hard link refused)", error.kind())
+                    } else {
+                        format!("read failed: {}", error.kind())
+                    };
+                    unreadable = Some(why);
                     (None, false)
                 }
                 Ok(mut file) => {
@@ -763,7 +927,7 @@ impl RepoInventory {
                 plan.push(entry(f, PlanReason::Remaining));
             }
         }
-        let unreadable = self
+        let unreadable: Vec<String> = self
             .files
             .iter()
             .filter(|f| scope.covers(f))
@@ -773,6 +937,14 @@ impl RepoInventory {
                     .map(|why| format!("{} ({why})", f.path))
             })
             .collect();
+        let discovery_omissions = self.discovery_omissions_for_plan(&unreadable);
+        totals.completeness = InventoryCompleteness {
+            walk_errors: self.walk_errors(),
+            skipped_symlinks: self.skipped_symlinks(),
+            private_root_refused: self.private_root_refused(),
+            invalid_utf8_paths: self.invalid_utf8_paths().to_vec(),
+            refused_files: discovery_omissions,
+        };
         ReviewPlan {
             scope,
             relevant: totals,
@@ -1413,6 +1585,7 @@ pub(crate) fn strict_slash_path(path: &Path) -> std::result::Result<String, Stri
 }
 
 /// Outcome of probing `git ls-files` for `.gitignore` filtering.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GitVisibleProbe {
     /// `git ls-files` succeeded in a work tree: valid UTF-8 paths plus any
@@ -1428,8 +1601,28 @@ pub(crate) enum GitVisibleProbe {
     GitCommandFailed(String),
 }
 
+/// Detailed git visibility probe that also surfaces mode-`160000` submodule
+/// gitlinks and embedded git directory placeholders (`nested/`) omitted from
+/// `files`, so callers keep `.gitignore` filtering active while marking the
+/// parent corpus/inventory incomplete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GitVisibleDetailedProbe {
+    Visible {
+        files: HashSet<String>,
+        invalid_utf8_paths: Vec<String>,
+        omitted_nested_roots: Vec<String>,
+    },
+    NotAGitRepository,
+    GitCommandFailed(String),
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn probe_git_visible_files(root: &Path) -> GitVisibleProbe {
     probe_git_visible_files_with_program(root, "git")
+}
+
+pub(crate) fn probe_git_visible_files_detailed(root: &Path) -> GitVisibleDetailedProbe {
+    probe_git_visible_files_detailed_with_program(root, "git")
 }
 
 pub(crate) fn decode_git_ls_files_nul_stdout(stdout: &[u8]) -> (HashSet<String>, Vec<String>) {
@@ -1450,7 +1643,47 @@ pub(crate) fn decode_git_ls_files_nul_stdout(stdout: &[u8]) -> (HashSet<String>,
     (files, invalid_utf8_paths)
 }
 
+fn rel_path_has_non_private_excluded_dir(rel_slash: &str) -> bool {
+    Path::new(rel_slash).components().any(|c| match c {
+        Component::Normal(name) => {
+            !crate::safety::source_context::is_private_discovery_dir_name(name)
+                && crate::evolve::graph::is_excluded_repository_directory(name)
+        }
+        _ => false,
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn probe_git_visible_files_with_program(root: &Path, git_program: &str) -> GitVisibleProbe {
+    match probe_git_visible_files_detailed_with_program(root, git_program) {
+        GitVisibleDetailedProbe::Visible {
+            files,
+            invalid_utf8_paths,
+            omitted_nested_roots,
+        } => {
+            if omitted_nested_roots.is_empty() {
+                GitVisibleProbe::Visible {
+                    files,
+                    invalid_utf8_paths,
+                }
+            } else {
+                GitVisibleProbe::GitCommandFailed(format!(
+                    "omitted nested git tree(s): {}",
+                    omitted_nested_roots.join(", ")
+                ))
+            }
+        }
+        GitVisibleDetailedProbe::NotAGitRepository => GitVisibleProbe::NotAGitRepository,
+        GitVisibleDetailedProbe::GitCommandFailed(reason) => {
+            GitVisibleProbe::GitCommandFailed(reason)
+        }
+    }
+}
+
+fn probe_git_visible_files_detailed_with_program(
+    root: &Path,
+    git_program: &str,
+) -> GitVisibleDetailedProbe {
     let output = match std::process::Command::new(git_program)
         .sanitized_git(root, GitScope::Internal)
         .env("LC_ALL", "C")
@@ -1469,7 +1702,7 @@ fn probe_git_visible_files_with_program(root: &Path, git_program: &str) -> GitVi
     {
         Ok(output) => output,
         Err(err) => {
-            return GitVisibleProbe::GitCommandFailed(format!(
+            return GitVisibleDetailedProbe::GitCommandFailed(format!(
                 "failed to spawn {git_program}: {err}"
             ));
         }
@@ -1487,7 +1720,7 @@ fn probe_git_visible_files_with_program(root: &Path, git_program: &str) -> GitVi
                     || lower.contains(": .git\n")))
                 || lower.contains("must be run in a work tree"));
         if is_plain_non_repo {
-            return GitVisibleProbe::NotAGitRepository;
+            return GitVisibleDetailedProbe::NotAGitRepository;
         }
         let summary = stderr
             .lines()
@@ -1495,13 +1728,99 @@ fn probe_git_visible_files_with_program(root: &Path, git_program: &str) -> GitVi
             .find(|line| !line.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("git ls-files exited with {}", output.status));
-        return GitVisibleProbe::GitCommandFailed(summary);
+        return GitVisibleDetailedProbe::GitCommandFailed(summary);
     }
 
-    let (files, invalid_utf8_paths) = decode_git_ls_files_nul_stdout(&output.stdout);
-    GitVisibleProbe::Visible {
+    let (raw_files, mut invalid_utf8_paths) = decode_git_ls_files_nul_stdout(&output.stdout);
+    let mut gitlink_paths = HashSet::new();
+    if !raw_files.is_empty() || !invalid_utf8_paths.is_empty() {
+        let stage_out = match std::process::Command::new(git_program)
+            .sanitized_git(root, GitScope::Internal)
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .args(["-c", "core.quotepath=off", "ls-files", "-z", "-s"])
+            .current_dir(root)
+            .output()
+        {
+            Ok(out) if out.status.success() => out,
+            Ok(out) => {
+                return GitVisibleDetailedProbe::GitCommandFailed(format!(
+                    "git ls-files -s exited with {}",
+                    out.status
+                ));
+            }
+            Err(err) => {
+                return GitVisibleDetailedProbe::GitCommandFailed(format!(
+                    "failed to spawn {git_program} ls-files -s: {err}"
+                ));
+            }
+        };
+        for rec in stage_out
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|r| r.starts_with(b"160000 "))
+        {
+            if let Some(tab_idx) = rec.iter().position(|&b| b == b'\t') {
+                match std::str::from_utf8(&rec[tab_idx + 1..]) {
+                    Ok(valid) => {
+                        gitlink_paths.insert(valid.trim_end_matches('/').to_string());
+                    }
+                    Err(_) => {
+                        invalid_utf8_paths.push(escape_non_utf8_bytes(&rec[tab_idx + 1..]));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut files = HashSet::with_capacity(raw_files.len());
+    let mut omitted_nested_roots: Vec<String> = gitlink_paths
+        .iter()
+        .filter(|gl| !gl.is_empty() && !rel_path_has_non_private_excluded_dir(gl))
+        .cloned()
+        .collect();
+
+    for entry in raw_files {
+        let had_trailing_slash = entry.ends_with('/');
+        let trimmed = entry.trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if gitlink_paths.contains(trimmed) || had_trailing_slash {
+            if !rel_path_has_non_private_excluded_dir(trimmed) {
+                omitted_nested_roots.push(trimmed.to_string());
+            }
+        } else if std::fs::symlink_metadata(root.join(trimmed))
+            .is_ok_and(|m| m.file_type().is_dir())
+        {
+            if !rel_path_has_non_private_excluded_dir(trimmed)
+                && std::fs::symlink_metadata(root.join(trimmed).join(".git")).is_ok()
+            {
+                omitted_nested_roots.push(trimmed.to_string());
+            }
+        } else {
+            files.insert(entry);
+        }
+    }
+
+    invalid_utf8_paths.sort();
+    invalid_utf8_paths.dedup();
+    omitted_nested_roots.sort();
+    omitted_nested_roots.dedup();
+    if !omitted_nested_roots.is_empty() {
+        files.retain(|p| {
+            !omitted_nested_roots.iter().any(|prefix| {
+                p == prefix
+                    || p.strip_prefix(prefix.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+        });
+    }
+
+    GitVisibleDetailedProbe::Visible {
         files,
         invalid_utf8_paths,
+        omitted_nested_roots,
     }
 }
 
@@ -3443,16 +3762,45 @@ mod tests {
             "{rendered_compact}"
         );
 
-        // Normal child `.git`, `.selfware`, and `.claude` directories are pruned
-        // without marking the parent repository truncated.
-        let clean = tempfile::tempdir().unwrap();
-        write(clean.path(), "src/lib.rs", "pub fn clean_entry() {}\n");
-        write(clean.path(), ".selfware/state.json", "{}\n");
-        write(clean.path(), ".claude/notes.rs", "pub fn note() {}\n");
-        let clean_inv = RepoInventory::scan(clean.path()).unwrap();
-        assert!(!clean_inv.private_root_refused());
-        assert_eq!(clean_inv.walk_errors(), 0);
-        assert!(!clean_inv.truncated());
+        // Child `.selfware` and `.claude` private discovery directories stay unread,
+        // and their omission is disclosed in `refused_files` with `truncated == true`
+        // (Rule 2 signed off), while a truly clean tree without pruned private children
+        // stays `!truncated()`.
+        let with_private_children = tempfile::tempdir().unwrap();
+        write(
+            with_private_children.path(),
+            "src/lib.rs",
+            "pub fn clean_entry() {}\n",
+        );
+        write(with_private_children.path(), ".selfware/state.json", "{}\n");
+        write(
+            with_private_children.path(),
+            ".claude/notes.rs",
+            "pub fn note() {}\n",
+        );
+        let pruned_inv = RepoInventory::scan(with_private_children.path()).unwrap();
+        assert!(!pruned_inv.private_root_refused());
+        assert_eq!(pruned_inv.walk_errors(), 0);
+        assert!(pruned_inv.truncated());
+        assert!(pruned_inv
+            .refused_files()
+            .iter()
+            .any(|r| r == ".selfware (private discovery directory pruned)"));
+        assert!(pruned_inv
+            .refused_files()
+            .iter()
+            .any(|r| r == ".claude (private discovery directory pruned)"));
+
+        let truly_clean = tempfile::tempdir().unwrap();
+        write(
+            truly_clean.path(),
+            "src/lib.rs",
+            "pub fn clean_entry() {}\n",
+        );
+        let truly_clean_inv = RepoInventory::scan(truly_clean.path()).unwrap();
+        assert!(!truly_clean_inv.private_root_refused());
+        assert_eq!(truly_clean_inv.walk_errors(), 0);
+        assert!(!truly_clean_inv.truncated());
     }
 
     #[cfg(unix)]
@@ -3613,5 +3961,168 @@ mod tests {
         let json_val = serde_json::to_value(&inv).unwrap();
         assert_eq!(json_val["truncated"], true);
         assert_eq!(json_val["skipped_symlinks"], 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gitignored_symlinks_and_hardlinks_remain_refused_and_mark_inventory_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        let git_ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(r)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !git_ok {
+            return;
+        }
+        write(
+            r,
+            ".gitignore",
+            "ignored_sym.rs\nsrc/ignored_hard.rs\nignored_sub/\n",
+        );
+        write(r, "src/lib.rs", "pub fn clean_entry() {}\n");
+
+        let outside = tempfile::tempdir().unwrap();
+        let ext_sym_target = outside.path().join("target.rs");
+        std::fs::write(&ext_sym_target, "pub fn external_sym() {}\n").unwrap();
+        let ext_hard_target = outside.path().join("hard.rs");
+        std::fs::write(&ext_hard_target, "pub fn external_hard() {}\n").unwrap();
+
+        std::os::unix::fs::symlink(&ext_sym_target, r.join("ignored_sym.rs")).unwrap();
+        std::fs::hard_link(&ext_hard_target, r.join("src/ignored_hard.rs")).unwrap();
+        std::fs::create_dir_all(r.join("ignored_sub")).unwrap();
+        std::os::unix::fs::symlink(&ext_sym_target, r.join("ignored_sub/nested_sym.txt")).unwrap();
+
+        let inv = RepoInventory::scan(r).unwrap();
+        assert_eq!(inv.gitignore, GitignoreStatus::Applied);
+        assert!(inv.truncated(), "{inv:?}");
+        assert_eq!(inv.skipped_symlinks(), 2, "{inv:?}");
+        assert!(
+            inv.files
+                .iter()
+                .all(|f| f.path == "src/lib.rs" || f.path == ".gitignore"),
+            "gitignored entries must not be counted in inventory files: {:?}",
+            inv.files
+        );
+        for expected in [
+            "ignored_sym.rs (symlink refused)",
+            "ignored_sub/nested_sym.txt (symlink refused)",
+            "src/ignored_hard.rs (read failed: permission denied (hard link refused))",
+        ] {
+            assert!(
+                inv.refused_files().iter().any(|item| item == expected),
+                "missing '{expected}' in refused_files: {:?}",
+                inv.refused_files()
+            );
+        }
+
+        let plan = inv.review_plan(ReviewScope::whole_repository());
+        assert!(
+            plan.discovery_incomplete(),
+            "ReviewPlan must report discovery_incomplete for gitignored symlinks/hardlinks: {plan:?}"
+        );
+        for expected in [
+            "ignored_sym.rs (symlink refused)",
+            "ignored_sub/nested_sym.txt (symlink refused)",
+            "src/ignored_hard.rs (read failed: permission denied (hard link refused))",
+        ] {
+            assert!(
+                plan.discovery_omissions()
+                    .iter()
+                    .any(|item| item == expected),
+                "missing '{expected}' in discovery_omissions: {:?}",
+                plan.discovery_omissions()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gitignored_private_named_hardlinks_mark_inventory_and_review_plan_incomplete() {
+        // Normal single-link `.env` / `secrets.json` / `selfware.toml` remain excluded without truncation.
+        let clean_dir = tempfile::tempdir().unwrap();
+        let cr = clean_dir.path();
+        if !std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(cr)
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        write(cr, ".gitignore", ".env\nsecrets.json\nselfware.toml\n");
+        write(cr, "src/lib.rs", "pub fn clean_entry() {}\n");
+        write(cr, ".env", "API_KEY=plain\n");
+        write(cr, "secrets.json", "{\"k\":\"v\"}\n");
+        write(cr, "selfware.toml", "endpoint = \"x\"\n");
+
+        let clean_inv = RepoInventory::scan(cr).unwrap();
+        assert!(!clean_inv.truncated(), "{clean_inv:?}");
+        assert!(clean_inv.refused_files().is_empty(), "{clean_inv:?}");
+        let clean_plan = clean_inv.review_plan(ReviewScope::whole_repository());
+        assert!(!clean_plan.discovery_incomplete(), "{clean_plan:?}");
+
+        // Hard-linked gitignored `.env`, `secrets.json`, and `selfware.toml` must be recorded in
+        // `refused_files`, mark `inv.truncated()`, and set `plan.discovery_incomplete()`.
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(r)
+            .status()
+            .unwrap()
+            .success());
+        write(r, ".gitignore", ".env\nsecrets.json\nselfware.toml\n");
+        write(r, "src/lib.rs", "pub fn clean_entry() {}\n");
+
+        let outside = tempfile::tempdir().unwrap();
+        let ext_env = outside.path().join("ext.env");
+        let ext_sec = outside.path().join("ext_secrets.json");
+        let ext_toml = outside.path().join("ext_selfware.toml");
+        std::fs::write(&ext_env, "SECRET=1\n").unwrap();
+        std::fs::write(&ext_sec, "{\"secret\":1}\n").unwrap();
+        std::fs::write(&ext_toml, "api_key = \"secret\"\n").unwrap();
+
+        std::fs::hard_link(&ext_env, r.join(".env")).unwrap();
+        std::fs::hard_link(&ext_sec, r.join("secrets.json")).unwrap();
+        std::fs::hard_link(&ext_toml, r.join("selfware.toml")).unwrap();
+
+        let inv = RepoInventory::scan(r).unwrap();
+        assert_eq!(inv.gitignore, GitignoreStatus::Applied);
+        assert!(inv.truncated(), "{inv:?}");
+        assert!(
+            inv.files
+                .iter()
+                .all(|f| f.path == "src/lib.rs" || f.path == ".gitignore"),
+            "private hard links must never enter inventory files: {:?}",
+            inv.files
+        );
+        for expected in [
+            ".env (read failed: permission denied (hard link refused))",
+            "secrets.json (read failed: permission denied (hard link refused))",
+            "selfware.toml (read failed: permission denied (hard link refused))",
+        ] {
+            assert!(
+                inv.refused_files().iter().any(|item| item == expected),
+                "missing '{expected}' in refused_files: {:?}",
+                inv.refused_files()
+            );
+        }
+        let plan = inv.review_plan(ReviewScope::whole_repository());
+        assert!(plan.discovery_incomplete(), "{plan:?}");
+        for expected in [
+            ".env (read failed: permission denied (hard link refused))",
+            "secrets.json (read failed: permission denied (hard link refused))",
+            "selfware.toml (read failed: permission denied (hard link refused))",
+        ] {
+            assert!(
+                plan.discovery_omissions()
+                    .iter()
+                    .any(|item| item == expected),
+                "missing '{expected}' in discovery_omissions: {:?}",
+                plan.discovery_omissions()
+            );
+        }
     }
 }

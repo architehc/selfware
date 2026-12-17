@@ -18,7 +18,8 @@ use super::Entity;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Environment override for the log location: a file path, or `off` to
 /// disable the log.
@@ -136,14 +137,28 @@ fn clean_cause(cause: &str) -> String {
     }
 }
 
-static WRITE_WARNED: AtomicBool = AtomicBool::new(false);
+#[derive(Debug, Default)]
+struct EventLogHealth {
+    persistence_degraded: AtomicBool,
+    write_failures: AtomicUsize,
+    last_write_error: Mutex<Option<String>>,
+}
 
 /// Handle on the event log file. Cheap to clone; `disabled()` records
-/// nothing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// nothing. Clones share degraded-persistence state when a write fails.
+#[derive(Debug, Clone)]
 pub struct EventLog {
     path: Option<PathBuf>,
+    health: Arc<EventLogHealth>,
 }
+
+impl PartialEq for EventLog {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+    }
+}
+
+impl Eq for EventLog {}
 
 impl Default for EventLog {
     fn default() -> Self {
@@ -156,12 +171,16 @@ impl EventLog {
     pub fn at(path: impl Into<PathBuf>) -> Self {
         Self {
             path: Some(path.into()),
+            health: Arc::new(EventLogHealth::default()),
         }
     }
 
     /// A log that records nothing and reads as empty.
     pub fn disabled() -> Self {
-        Self { path: None }
+        Self {
+            path: None,
+            health: Arc::new(EventLogHealth::default()),
+        }
     }
 
     /// `~/.selfware/state/events.jsonl`, or the [`EVENT_LOG_ENV`] override
@@ -195,29 +214,62 @@ impl EventLog {
         self.path.as_deref()
     }
 
+    /// Whether any append/rotation/fsync failure occurred on this log handle.
+    pub fn is_persistence_degraded(&self) -> bool {
+        self.health.persistence_degraded.load(Ordering::Acquire)
+    }
+
+    /// Count of failed persistence attempts observed on this log handle.
+    pub fn write_failures(&self) -> usize {
+        self.health.write_failures.load(Ordering::Acquire)
+    }
+
+    /// Most recent persistence error message observed on this log handle, if any.
+    pub fn last_write_error(&self) -> Option<String> {
+        self.health
+            .last_write_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn latch_write_failure(&self, path: &Path, err: &std::io::Error) {
+        self.health.write_failures.fetch_add(1, Ordering::AcqRel);
+        let msg = err.to_string();
+        *self
+            .health
+            .last_write_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(msg);
+        self.health
+            .persistence_degraded
+            .store(true, Ordering::Release);
+        tracing::error!(
+            path = %path.display(),
+            error = %err,
+            "lifecycle event log persistence failed"
+        );
+    }
+
     /// Append one record, returning any I/O or symlink-policy failure directly.
+    /// Also latches [`Self::is_persistence_degraded`] and emits `tracing::error!`
+    /// when writing to an enabled log fails.
     pub fn try_append(&self, record: &TransitionRecord, durable: bool) -> std::io::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        append_line(path, record, durable)
+        if let Err(err) = append_line(path, record, durable) {
+            self.latch_write_failure(path, &err);
+            return Err(err);
+        }
+        Ok(())
     }
 
-    /// Append one record. Best-effort: failures are logged (once per
-    /// process at `warn`, then at `debug`) and never propagate. `durable`
-    /// asks for an `fsync` of the data (used for terminal transitions).
+    /// Append one record where the caller signature is infallible. Failures are
+    /// logged via `tracing::error!` and latched on [`Self::is_persistence_degraded`]
+    /// so degraded persistence is never reported as clean durable history.
     pub fn append(&self, record: &TransitionRecord, durable: bool) {
-        let Some(path) = &self.path else { return };
-        if let Err(e) = self.try_append(record, durable) {
-            if !WRITE_WARNED.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    "lifecycle event log {} not written ({e}); the run continues without it",
-                    path.display()
-                );
-            } else {
-                tracing::debug!("lifecycle event log {} not written: {e}", path.display());
-            }
-        }
+        let _ = self.try_append(record, durable);
     }
 
     /// Every readable record, oldest first (the rotated generation, then the
@@ -270,11 +322,21 @@ impl EventLog {
     }
 
     /// Every record across rotated and current generations, failing closed
-    /// (`Err`) whenever any generation had a non-`NotFound` open/read error or
-    /// any non-empty JSONL line failed to parse.
+    /// (`Err`) whenever any generation had a non-`NotFound` open/read error,
+    /// any non-empty JSONL line failed to parse, or an earlier write on this
+    /// handle degraded persistence.
     pub fn read_all_strict(&self) -> Result<Vec<TransitionRecord>, String> {
         let (records, skipped, read_errors) = self.read_all_detailed();
         let mut reasons = Vec::new();
+        if self.is_persistence_degraded() {
+            let detail = self
+                .last_write_error()
+                .unwrap_or_else(|| "earlier lifecycle write failed".to_string());
+            reasons.push(format!(
+                "persistence degraded ({} failed write(s): {detail})",
+                self.write_failures()
+            ));
+        }
         if !read_errors.is_empty() {
             reasons.push(read_errors.join("; "));
         }
@@ -429,9 +491,21 @@ fn append_line(path: &Path, record: &TransitionRecord, durable: bool) -> std::io
         Err(e) => return Err(e),
     };
     if should_rotate {
-        // Best-effort single-generation rotation; a concurrent writer at
-        // worst appends a line to the rotated file.
-        let _ = std::fs::rename(path, &rotated);
+        // Propagate any non-NotFound rotation failure (`NotFound` means a
+        // concurrent writer already rotated `path` to `rotated`).
+        match std::fs::rename(path, &rotated) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::error!(
+                    from = %path.display(),
+                    to = %rotated.display(),
+                    error = %e,
+                    "lifecycle event log rotation failed"
+                );
+                return Err(e);
+            }
+        }
     }
     let mut line = serde_json::to_vec(record).map_err(std::io::Error::other)?;
     line.push(b'\n');
@@ -532,5 +606,44 @@ mod ancestor_symlink_tests {
             !real_target.join(".selfware").join("state").exists(),
             "state leaf must never be created inside real_target"
         );
+    }
+}
+
+#[cfg(test)]
+mod persistence_degradation_tests {
+    use super::*;
+    use crate::lifecycle::{
+        agents_command_output, task_show_output, tasks_command_output, TaskMachine, TaskState,
+        Tracked,
+    };
+
+    #[test]
+    fn event_log_latches_persistence_degraded_across_clones_and_projections_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        let log = EventLog::at(blocker.join("events.jsonl"));
+        let log_clone = log.clone();
+        assert!(!log.is_persistence_degraded());
+        assert_eq!(log.write_failures(), 0);
+        assert_eq!(log.last_write_error(), None);
+
+        let tracked = Tracked::<TaskMachine>::new("t-deg", TaskState::Queued, log.clone());
+        assert!(tracked.try_record_created("initial").is_err());
+        assert!(tracked.is_persistence_degraded());
+        assert!(log.is_persistence_degraded());
+        assert!(log_clone.is_persistence_degraded());
+        assert_eq!(log.write_failures(), 1);
+        assert!(log.last_write_error().is_some());
+
+        // Strict readers and projections on the degraded handle fail closed
+        // instead of claiming clean empty durable history.
+        assert!(log_clone.read_all_strict().is_err());
+        let tasks_err = tasks_command_output(&log_clone, 10, false).unwrap_err();
+        assert!(tasks_err.contains("persistence degraded"), "{tasks_err}");
+        let show_err = task_show_output(&log_clone, "t-deg").unwrap_err();
+        assert!(show_err.contains("persistence degraded"), "{show_err}");
+        let agents_err = agents_command_output(&log_clone, &[], &|_| true, 10).unwrap_err();
+        assert!(agents_err.contains("persistence degraded"), "{agents_err}");
     }
 }

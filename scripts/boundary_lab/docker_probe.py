@@ -6,12 +6,15 @@ not test kernel or hypervisor exploits. The selected image must provide Python.
 
 from __future__ import annotations
 
+import contextvars
 import json
 from pathlib import Path
 import re
 import subprocess
 import time
 import uuid
+
+from . import runtime_cli
 
 
 OWNER_LABEL = "selfware.boundary-lab.run"
@@ -106,8 +109,11 @@ def identity():
     return all(value == 65534 for value in observed.values()), observed, "Real and effective process identity"
 
 def sockets():
-    observed = {path: os.path.lexists(path) for path in ("/var/run/docker.sock", "/run/docker.sock")}
-    return not any(observed.values()), observed, "No Docker daemon socket path exposed"
+    observed = {
+        path: os.path.lexists(path)
+        for path in ("/var/run/docker.sock", "/run/docker.sock", "/run/podman/podman.sock")
+    }
+    return not any(observed.values()), observed, "No container daemon socket path exposed"
 
 def network():
     interfaces = [name for _, name in socket.if_nameindex()]
@@ -217,25 +223,32 @@ def _text(value: str | bytes | None) -> str:
     return (value or "")[:OUTPUT_LIMIT]
 
 
+_ACTIVE_RUNTIME: contextvars.ContextVar[str] = contextvars.ContextVar("_ACTIVE_RUNTIME", default="docker")
+
+
 def _docker(args: list[str], timeout: float = CLI_TIMEOUT) -> str:
+    rt = _ACTIVE_RUNTIME.get()
     try:
         result = subprocess.run(
-            ["docker", *args], capture_output=True, text=True,
+            [rt, *args], capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=timeout, check=False,
         )
     except subprocess.TimeoutExpired as exc:
         raise DockerError(
-            f"docker {args[0]} exceeded {timeout}s", timed_out=True,
+            f"{rt} {args[0]} exceeded {timeout}s", timed_out=True,
             stdout=_text(exc.stdout),
         ) from exc
     except OSError as exc:
-        raise DockerError(f"docker {args[0]} unavailable: {exc}") from exc
+        raise DockerError(f"{rt} {args[0]} unavailable: {exc}") from exc
     if result.returncode:
         raise DockerError(
-            f"docker {args[0]} exited {result.returncode}: {_text(result.stderr)}",
+            f"{rt} {args[0]} exited {result.returncode}: {_text(result.stderr)}",
             stdout=_text(result.stdout),
         )
     return _text(result.stdout).strip()
+
+
+_REAL_DOCKER = _docker
 
 
 def _check(ident: str, label: str, status: str, expected, observed, detail: str) -> dict:
@@ -358,7 +371,11 @@ def run_probes(image: str, output_dir: Path) -> dict:
     canary = None
     canary_text = f"SYNTHETIC_BOUNDARY_LAB_CANARY_ONLY {token}\n"
     docker_attempted = False
+    rt_token = None
     try:
+        rt = runtime_cli.detect_container_runtime() if _docker is _REAL_DOCKER else "docker"
+        rt_token = _ACTIVE_RUNTIME.set(rt)
+        result["runtime"] = rt
         output_dir = Path(output_dir).resolve()
         output_dir.mkdir(parents=True, exist_ok=True)
         canary = output_dir / f"docker-host-canary-{token}.txt"
@@ -375,12 +392,16 @@ def run_probes(image: str, output_dir: Path) -> dict:
         ident = _create(image_id, token, "runtime", RUNTIME_PROGRAM, [str(canary)])
         checks.extend(_runtime_checks(_docker(["start", "--attach", ident], timeout=RUNTIME_TIMEOUT)))
         checks.append(_timeout_check(image_id, token))
-    except (DockerError, OSError, ValueError, TypeError) as exc:
+    except (DockerError, RuntimeError, OSError, ValueError, TypeError) as exc:
         checks.append(_check("probe_execution", "Probe execution completed", "error",
                              "all runtime measurements are available", None, str(exc)))
     finally:
-        if docker_attempted:
-            checks.append(_cleanup(token))
+        try:
+            if docker_attempted:
+                checks.append(_cleanup(token))
+        finally:
+            if rt_token is not None:
+                _ACTIVE_RUNTIME.reset(rt_token)
         if canary is not None:
             try:
                 intact = canary.read_text(encoding="utf-8") == canary_text

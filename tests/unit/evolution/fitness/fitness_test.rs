@@ -86,6 +86,7 @@ fn test_rating_thresholds() {
             _ => GenerationRating::Frost,
         },
         binary_sha256: "test".to_string(),
+        pinned_binary_bytes: None,
         model: None,
         endpoint: None,
         run_id: "test".to_string(),
@@ -115,6 +116,10 @@ fn test_fitness_delta_positive_improvement() {
         tests_passed: 5200,
         tests_total: 5200,
         visual_score: 0.0,
+        compile_verified: None,
+        test_verified: None,
+        clippy_verified: None,
+        rustfmt_verified: None,
     };
     let better = FitnessMetrics {
         sab_score: 95.0,
@@ -169,6 +174,10 @@ fn test_fitness_delta_negative() {
         tests_passed: 5200,
         tests_total: 5200,
         visual_score: 0.0,
+        compile_verified: None,
+        test_verified: None,
+        clippy_verified: None,
+        rustfmt_verified: None,
     };
     let worse = FitnessMetrics {
         sab_score: 60.0,
@@ -199,6 +208,10 @@ fn test_fitness_delta_equal() {
         tests_passed: 5200,
         tests_total: 5200,
         visual_score: 0.0,
+        compile_verified: None,
+        test_verified: None,
+        clippy_verified: None,
+        rustfmt_verified: None,
     };
     let delta = fitness_delta(&metrics, &metrics, &weights);
     assert!(
@@ -216,6 +229,7 @@ fn test_build_fitness_metrics_missing_binary() {
         wall_clock: Duration::from_secs(600),
         rating: GenerationRating::Grow,
         binary_sha256: "test".to_string(),
+        pinned_binary_bytes: None,
         model: None,
         endpoint: None,
         run_id: "test".to_string(),
@@ -448,6 +462,10 @@ fn unobserved_tokens_stay_unknown_and_do_not_score_as_perfect_efficiency() {
         tests_passed: 8,
         tests_total: 10,
         visual_score: 0.0,
+        compile_verified: None,
+        test_verified: None,
+        clippy_verified: None,
+        rustfmt_verified: None,
     };
     let spent_everything = FitnessMetrics {
         tokens_used: Some(500_000),
@@ -484,6 +502,7 @@ fn test_darwinx_non_regression_passes_when_all_baseline_passed_scenarios_pass() 
         wall_clock: Duration::from_secs(2),
         rating: GenerationRating::Wilt,
         binary_sha256: "hash".to_string(),
+        pinned_binary_bytes: None,
         model: Some("qwen".to_string()),
         endpoint: Some("http://localhost:11434".to_string()),
         run_id: "r1".to_string(),
@@ -498,6 +517,7 @@ fn test_darwinx_non_regression_passes_when_all_baseline_passed_scenarios_pass() 
         wall_clock: Duration::from_secs(2),
         rating: GenerationRating::Bloom,
         binary_sha256: "hash".to_string(),
+        pinned_binary_bytes: None,
         model: Some("qwen".to_string()),
         endpoint: Some("http://localhost:11434".to_string()),
         run_id: "r2".to_string(),
@@ -529,6 +549,7 @@ fn test_darwinx_non_regression_rejects_candidate_when_previously_passing_scenari
         wall_clock: Duration::from_secs(2),
         rating: GenerationRating::Wilt,
         binary_sha256: "hash".to_string(),
+        pinned_binary_bytes: None,
         model: Some("qwen".to_string()),
         endpoint: Some("http://localhost:11434".to_string()),
         run_id: "r1".to_string(),
@@ -543,6 +564,7 @@ fn test_darwinx_non_regression_rejects_candidate_when_previously_passing_scenari
         wall_clock: Duration::from_secs(2),
         rating: GenerationRating::Wilt,
         binary_sha256: "hash".to_string(),
+        pinned_binary_bytes: None,
         model: Some("qwen".to_string()),
         endpoint: Some("http://localhost:11434".to_string()),
         run_id: "r2".to_string(),
@@ -581,6 +603,7 @@ fn test_darwinx_non_regression_rejects_candidate_when_baseline_passed_scenario_m
         wall_clock: Duration::from_secs(2),
         rating: GenerationRating::Bloom,
         binary_sha256: "hash".to_string(),
+        pinned_binary_bytes: None,
         model: Some("qwen".to_string()),
         endpoint: Some("http://localhost:11434".to_string()),
         run_id: "r1".to_string(),
@@ -595,6 +618,7 @@ fn test_darwinx_non_regression_rejects_candidate_when_baseline_passed_scenario_m
         wall_clock: Duration::from_secs(1),
         rating: GenerationRating::Bloom,
         binary_sha256: "hash".to_string(),
+        pinned_binary_bytes: None,
         model: Some("qwen".to_string()),
         endpoint: Some("http://localhost:11434".to_string()),
         run_id: "r2".to_string(),
@@ -633,6 +657,7 @@ fn test_darwinx_non_regression_rejects_model_or_endpoint_mismatch() {
         wall_clock: Duration::from_secs(1),
         rating: GenerationRating::Bloom,
         binary_sha256: "hash".to_string(),
+        pinned_binary_bytes: None,
         model: Some("qwen-2.5-coder-32b".to_string()),
         endpoint: Some("http://localhost:11434/v1".to_string()),
         run_id: "r1".to_string(),
@@ -692,6 +717,7 @@ fn test_darwinx_non_regression_rejects_missing_or_empty_identity() {
         wall_clock: Duration::from_secs(1),
         rating: GenerationRating::Bloom,
         binary_sha256: "hash".to_string(),
+        pinned_binary_bytes: None,
         model: Some("qwen-2.5-coder-32b".to_string()),
         endpoint: Some("http://localhost:11434/v1".to_string()),
         run_id: "r1".to_string(),
@@ -1480,4 +1506,293 @@ fn run_sab_sanitizes_runner_env() {
         "the deliberate OUT_DIR runner var must survive the clear; saw:\n{child_env}"
     );
     assert_eq!(result.aggregate_score, 50.0);
+}
+
+#[test]
+fn test_darwinx_non_regression_rejects_unclean_exit_even_when_tests_passed() {
+    let mk_scenario = |name: &str, passed: bool, clean_exit: bool| ScenarioScore {
+        name: name.to_string(),
+        difficulty: Difficulty::Medium,
+        score: if passed { 95.0 } else { 0.0 },
+        tests_passed: passed,
+        broken_tests_fixed: passed,
+        clean_exit,
+        tokens_used: Some(1000),
+        duration: Duration::from_secs(1),
+    };
+
+    let baseline = SabResult {
+        aggregate_score: 95.0,
+        scenario_scores: vec![
+            mk_scenario("sc1", true, true),
+            mk_scenario("sc2", false, true),
+        ],
+        total_tokens_used: Some(2000),
+        wall_clock: Duration::from_secs(2),
+        rating: GenerationRating::Bloom,
+        binary_sha256: "a".repeat(64),
+        pinned_binary_bytes: None,
+        model: Some("qwen".to_string()),
+        endpoint: Some("http://localhost:11434".to_string()),
+        run_id: "r-base".to_string(),
+        report_path: PathBuf::from("reports/sab-base/sab_report.json"),
+    };
+
+    // Candidate keeps sc1 tests_passed=true and even solves sc2 tests_passed=true,
+    // but sc2 did not exit cleanly (clean_exit=false).
+    let candidate_unclean = SabResult {
+        aggregate_score: 95.0,
+        scenario_scores: vec![
+            mk_scenario("sc1", true, true),
+            mk_scenario("sc2", true, false),
+        ],
+        ..baseline.clone()
+    };
+
+    let err = baseline
+        .check_darwinx_non_regression(&candidate_unclean)
+        .expect_err("clean_exit=false on any paired scenario must fail DarwinX gate");
+    assert_eq!(
+        err,
+        DarwinXViolation::UncleanExit {
+            unclean_scenarios: vec!["sc2".to_string()]
+        }
+    );
+}
+
+#[test]
+fn build_fitness_metrics_uses_pinned_binary_bytes_and_never_stats_caller_path() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    // Caller's mutable path on disk is 2 MiB (simulating a concurrent rebuild).
+    let caller_binary = temp.path().join("mutable-selfware-bin");
+    std::fs::write(&caller_binary, vec![0xAB_u8; 2 * 1024 * 1024]).unwrap();
+
+    // 1. When `pinned_binary_bytes` is `None`, `binary_size_mb` must stay 0.0 (unmeasured)
+    //    even though `caller_binary` exists on disk with 2 MiB!
+    let unmeasured_sab = SabResult {
+        aggregate_score: 80.0,
+        scenario_scores: vec![],
+        total_tokens_used: Some(10_000),
+        wall_clock: Duration::from_secs(5),
+        rating: GenerationRating::Grow,
+        binary_sha256: "a".repeat(64),
+        pinned_binary_bytes: None,
+        model: Some("qwen".to_string()),
+        endpoint: Some("http://localhost:11434".to_string()),
+        run_id: "r-unmeasured".to_string(),
+        report_path: PathBuf::new(),
+    };
+    let m_unmeasured = build_fitness_metrics(
+        &unmeasured_sab,
+        500_000,
+        3600.0,
+        &caller_binary,
+        10,
+        10,
+        50.0,
+    );
+    assert_eq!(
+        m_unmeasured.binary_size_mb, 0.0,
+        "build_fitness_metrics must not stat caller_binary when pinned_binary_bytes is None"
+    );
+    assert!(!m_unmeasured.has_measured_binary_size());
+
+    // 2. When `pinned_binary_bytes` is `Some(4 MiB)`, `binary_size_mb` must be 4.0 MiB,
+    //    not the 2 MiB currently sitting at `caller_binary`.
+    let mut pinned_sab = unmeasured_sab;
+    pinned_sab.pinned_binary_bytes = Some(4 * 1024 * 1024);
+    let m_pinned =
+        build_fitness_metrics(&pinned_sab, 500_000, 3600.0, &caller_binary, 10, 10, 50.0);
+    assert!(
+        (m_pinned.binary_size_mb - 4.0).abs() < 1e-9,
+        "got {}",
+        m_pinned.binary_size_mb
+    );
+
+    // 3. End-to-end `run_sab`: stub runner overwrites the caller's original binary
+    //    mid-run with a much larger payload; `result.pinned_binary_bytes` and
+    //    `build_fitness_metrics` must reflect the pinned binary that was actually scored.
+    let orig_binary = temp.path().join("selfware-orig");
+    let orig_payload = b"#!/bin/sh\necho pinned-candidate-v1\n";
+    std::fs::write(&orig_binary, orig_payload).unwrap();
+    let orig_sha = sha256_hex(orig_payload);
+    let orig_len = orig_payload.len() as u64;
+
+    let report = serde_json::json!({
+        "schema": "sab-report/1",
+        "run_id": "pin-size-run",
+        "binary_sha256": orig_sha,
+        "scenarios_expected": 1,
+        "scenarios": [{
+            "name": "pin_size_scenario",
+            "difficulty": "easy",
+            "score": 88.0,
+            "tests_passed": true,
+            "broken_tests_fixed": false,
+            "clean_exit": true,
+            "duration_secs": 1,
+        }],
+    });
+
+    let runner = temp.path().join("overwrite_orig_runner.sh");
+    std::fs::write(
+        &runner,
+        format!(
+            "#!/bin/bash\nset -e\n\
+             head -c 1048576 /dev/zero > '{}'\n\
+             cat > \"$OUT_DIR/report.json\" <<'REPORT'\n{report}\nREPORT\n\
+             echo \"SAB_REPORT_JSON=$OUT_DIR/report.json\"\n",
+            orig_binary.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let config = SabConfig {
+        runner_script: runner,
+        max_parallel: 1,
+        scenario_timeout: Duration::from_secs(60),
+        ..Default::default()
+    };
+
+    let result = run_sab(&orig_binary, &config).expect("run_sab must succeed against pinned copy");
+    assert_eq!(result.pinned_binary_bytes, Some(orig_len));
+    assert_eq!(std::fs::metadata(&orig_binary).unwrap().len(), 1_048_576);
+    let metrics = build_fitness_metrics(&result, 500_000, 3600.0, &orig_binary, 1, 1, 50.0);
+    let expected_mb = orig_len as f64 / (1024.0 * 1024.0);
+    assert!(
+        (metrics.binary_size_mb - expected_mb).abs() < 1e-12,
+        "expected pinned size {expected_mb} MB, got {} MB",
+        metrics.binary_size_mb
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn lease_guard_drop_preserves_contended_or_replaced_lease_inode_and_unlinks_uncontended() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Arc, Barrier};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Uncontended drop cleanly removes both `.lease_pid` and `.lease`.
+    let dir_clean = temp.path().join("sab-clean");
+    std::fs::create_dir_all(&dir_clean).unwrap();
+    let lease_clean_path = dir_clean.join(".lease");
+    let lease_clean_file = std::fs::File::create(&lease_clean_path).unwrap();
+    unsafe {
+        assert_eq!(
+            nix::libc::flock(
+                lease_clean_file.as_raw_fd(),
+                nix::libc::LOCK_EX | nix::libc::LOCK_NB
+            ),
+            0
+        );
+    }
+    std::fs::write(dir_clean.join(".lease_pid"), "12345").unwrap();
+    let guard_clean = LeaseGuard::new(dir_clean.clone(), lease_clean_file);
+    drop(guard_clean);
+    assert!(!dir_clean.join(".lease_pid").exists());
+    assert!(!lease_clean_path.exists());
+
+    // 2. Concurrent lock contention in the window immediately after `LOCK_UN`:
+    //    a contender thread acquires `LOCK_EX` on `.lease` before `LeaseGuard::drop`
+    //    attempts cleanup. `.lease` MUST remain linked on disk with the exact same
+    //    `(dev, ino)` while the contender holds its flock!
+    let dir_contended = temp.path().join("sab-contended");
+    std::fs::create_dir_all(&dir_contended).unwrap();
+    let lease_contended_path = dir_contended.join(".lease");
+    let lease_contended_file = std::fs::File::create(&lease_contended_path).unwrap();
+    unsafe {
+        assert_eq!(
+            nix::libc::flock(
+                lease_contended_file.as_raw_fd(),
+                nix::libc::LOCK_EX | nix::libc::LOCK_NB
+            ),
+            0
+        );
+    }
+    let orig_meta = lease_contended_file.metadata().unwrap();
+    let orig_dev_ino = (orig_meta.dev(), orig_meta.ino());
+    let guard_contended = LeaseGuard::new(dir_contended.clone(), lease_contended_file);
+
+    let unlocked_barrier = Arc::new(Barrier::new(2));
+    let locked_barrier = Arc::new(Barrier::new(2));
+    let release_barrier = Arc::new(Barrier::new(2));
+
+    let contender_path = lease_contended_path.clone();
+    let b_unlocked = Arc::clone(&unlocked_barrier);
+    let b_locked = Arc::clone(&locked_barrier);
+    let b_release = Arc::clone(&release_barrier);
+
+    let contender = std::thread::spawn(move || {
+        let f = std::fs::File::open(&contender_path).unwrap();
+        b_unlocked.wait();
+        let rc =
+            unsafe { nix::libc::flock(f.as_raw_fd(), nix::libc::LOCK_EX | nix::libc::LOCK_NB) };
+        assert_eq!(rc, 0, "contender must acquire LOCK_EX right after unlock");
+        b_locked.wait();
+        b_release.wait();
+        unsafe {
+            nix::libc::flock(f.as_raw_fd(), nix::libc::LOCK_UN);
+        }
+    });
+
+    LEASE_DROP_AFTER_UNLOCK_HOOK.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move |_path| {
+            unlocked_barrier.wait();
+            locked_barrier.wait();
+        }));
+    });
+
+    drop(guard_contended);
+
+    let post_drop_meta = std::fs::symlink_metadata(&lease_contended_path)
+        .expect(".lease must remain linked on disk while contender holds LOCK_EX");
+    assert_eq!(
+        (post_drop_meta.dev(), post_drop_meta.ino()),
+        orig_dev_ino,
+        "contended .lease inode must not be unlinked or replaced by LeaseGuard::drop"
+    );
+    release_barrier.wait();
+    contender.join().unwrap();
+
+    // 3. Inode replacement in the window after `LOCK_UN`: `LeaseGuard::drop` must not
+    //    unlink a newly created `.lease` with a different inode.
+    let dir_replaced = temp.path().join("sab-replaced");
+    std::fs::create_dir_all(&dir_replaced).unwrap();
+    let lease_replaced_path = dir_replaced.join(".lease");
+    let lease_replaced_file = std::fs::File::create(&lease_replaced_path).unwrap();
+    unsafe {
+        assert_eq!(
+            nix::libc::flock(
+                lease_replaced_file.as_raw_fd(),
+                nix::libc::LOCK_EX | nix::libc::LOCK_NB
+            ),
+            0
+        );
+    }
+    let guard_replaced = LeaseGuard::new(dir_replaced.clone(), lease_replaced_file);
+    let replaced_ino_holder = Arc::new(std::sync::Mutex::new(None));
+    let holder_clone = Arc::clone(&replaced_ino_holder);
+
+    LEASE_DROP_AFTER_UNLOCK_HOOK.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move |path| {
+            std::fs::remove_file(path).unwrap();
+            let replacement = std::fs::File::create(path).unwrap();
+            let m = replacement.metadata().unwrap();
+            *holder_clone.lock().unwrap() = Some((m.dev(), m.ino()));
+        }));
+    });
+
+    drop(guard_replaced);
+    let expected_replacement = replaced_ino_holder.lock().unwrap().unwrap();
+    let final_meta = std::fs::symlink_metadata(&lease_replaced_path)
+        .expect("replacement .lease must not be unlinked by stale LeaseGuard::drop");
+    assert_eq!((final_meta.dev(), final_meta.ino()), expected_replacement);
 }

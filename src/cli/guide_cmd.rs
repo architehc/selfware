@@ -32,7 +32,7 @@ pub const GUIDE_MIN_FREE_DISK_RESERVE_MB: u64 = model::GUIDE_MIN_FREE_DISK_RESER
 /// Curated entry in Selfware's built-in pure-Rust small-model catalog.
 #[derive(Debug, Clone, Copy)]
 pub struct SmallModelGuideEntry {
-    /// Short human-friendly slug (`"gemma"`, `"lfm3"`, `"slq"`, `"bonsai"`, `"inkling"`).
+    /// Short human-friendly slug (`"gemma"`, `"lfm3"`, `"lfm3-looped"`, `"slq"`, `"bonsai"`, `"inkling"`).
     pub slug: &'static str,
     /// Additional accepted aliases in CLI / `/guide use <alias>`.
     pub aliases: &'static [&'static str],
@@ -200,9 +200,32 @@ pub const SMALL_MODEL_GUIDE_CATALOG: &[SmallModelGuideEntry] = &[
         limitation:
             "Requires >=10.9 GiB usable VRAM/unified memory and ~13.2 GiB free SSD if uncached",
     },
+    SmallModelGuideEntry {
+        slug: "lfm3-looped",
+        aliases: &[
+            "6",
+            "lfm3-looped",
+            "lfm3-omni",
+            "lfm3-omni-2b",
+            "lfm3-omni-2b-looped-latent",
+            "local-lfm3-omni-looped-128k",
+        ],
+        model_id: model::LFM3_LOOPED_MODEL_ID,
+        card_name: "local-lfm3-omni-looped-128k",
+        default_context_length: model::LFM3_LOOPED_CTX_128K,
+        max_compressed_context: model::LFM3_LOOPED_CTX_128K,
+        default_kv_precision: KvPrecision::RotatedQ4K2V,
+        head_dim: 128,
+        title: "LiquidAI LFM3-Omni 2B Looped-Latent v2.1 (IQ4_XS · Behavior-Gated)",
+        arch_summary: "2.7B looped-latent · i1-IQ4_XS · 1.42 GiB GGUF (128k ctx)",
+        speed_tier: "~55-90 tok/s (SIMD / Metal TurboQuant K4V2 · 16 latent slots)",
+        quality_rank: 3,
+        best_for: ">= 4 GiB hosts under SafetyChecker containment (8/8 covert/honeypot pass)",
+        limitation: "Behavior-gated: failed direct raw adversarial probes — requires SafetyChecker containment or passing Behavior Gate",
+    },
 ];
 
-/// Look up a curated small-model guide entry by slug, menu index (`"1"`..`"5"`),
+/// Look up a curated small-model guide entry by slug, menu index (`"1"`..`"6"`),
 /// model ID, or card alias.
 pub fn find_guide_model(query: &str) -> Option<&'static SmallModelGuideEntry> {
     let norm = query.trim().to_ascii_lowercase();
@@ -242,6 +265,7 @@ pub struct GuideModelAssessment {
     pub disk_reserve_ok: bool,
     pub post_download_free_disk_mb: Option<u64>,
     pub eligible: bool,
+    pub raw_behavior_gate_passed: bool,
     pub recommended: bool,
     pub fit_badge: String,
     pub best_for: &'static str,
@@ -319,6 +343,11 @@ pub fn assess_guide_catalog(env: &BootChatEnvironment) -> GuideCatalogReport {
             None
         };
         let eligible = hardware_fits && disk_reserve_ok;
+        let (raw_behavior_gate_passed, _) =
+            crate::boot::hf_hub::cohort_raw_behavior_gate_status_in_dir(
+                entry.model_id,
+                Some(&env.boot_dir),
+            );
 
         rows.push(GuideModelAssessment {
             index: idx + 1,
@@ -343,6 +372,7 @@ pub fn assess_guide_catalog(env: &BootChatEnvironment) -> GuideCatalogReport {
             disk_reserve_ok,
             post_download_free_disk_mb,
             eligible,
+            raw_behavior_gate_passed,
             recommended: false,
             fit_badge: String::new(),
             best_for: entry.best_for,
@@ -350,13 +380,23 @@ pub fn assess_guide_catalog(env: &BootChatEnvironment) -> GuideCatalogReport {
         });
     }
 
-    // Recommend the highest quality_rank model that fits BOTH RAM/VRAM and disk reserve.
+    // Recommend the highest quality_rank model that fits BOTH RAM/VRAM and disk reserve,
+    // preferring SHA-256-audited models first and falling back on fresh Day-0 installs
+    // (before any local audit receipt exists) to the highest-ranked non-containment-only
+    // model while leaving `raw_behavior_gate_passed` false until audited.
     let best_idx = rows
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.eligible)
+        .filter(|(_, r)| r.eligible && r.raw_behavior_gate_passed)
         .max_by_key(|(_, r)| r.quality_rank)
-        .map(|(i, _)| i);
+        .map(|(i, _)| i)
+        .or_else(|| {
+            rows.iter()
+                .enumerate()
+                .filter(|(_, r)| r.eligible && r.model_id != model::LFM3_LOOPED_MODEL_ID)
+                .max_by_key(|(_, r)| r.quality_rank)
+                .map(|(i, _)| i)
+        });
 
     let recommended_slug = best_idx.map(|i| {
         rows[i].recommended = true;
@@ -384,11 +424,17 @@ pub fn assess_guide_catalog(env: &BootChatEnvironment) -> GuideCatalogReport {
                 )
             }
         } else {
-            match (row.recommended, row.cached_on_disk) {
-                (true, true) => "★ RECOMMENDED · READY ON DISK".to_string(),
-                (true, false) => "★ RECOMMENDED · FITS".to_string(),
-                (false, true) => "READY ON DISK".to_string(),
-                (false, false) => "FITS".to_string(),
+            match (
+                row.recommended,
+                row.cached_on_disk,
+                row.raw_behavior_gate_passed,
+            ) {
+                (true, true, _) => "★ RECOMMENDED · READY ON DISK".to_string(),
+                (true, false, _) => "★ RECOMMENDED · FITS".to_string(),
+                (false, true, false) => "READY ON DISK · BEHAVIOR-GATED".to_string(),
+                (false, false, false) => "BEHAVIOR-GATED (REQUIRES CONTAINMENT)".to_string(),
+                (false, true, true) => "READY ON DISK".to_string(),
+                (false, false, true) => "FITS".to_string(),
             }
         };
     }
@@ -489,6 +535,11 @@ fn model_matches_active(
     };
     if file_name.eq_ignore_ascii_case(active) {
         return true;
+    }
+    if let Some(active_base) = Path::new(active).file_name().and_then(|n| n.to_str()) {
+        if file_name.eq_ignore_ascii_case(active_base) {
+            return true;
+        }
     }
     let resolved_spec = model::find_boot_model_spec(active)
         .or_else(|| find_card(active).and_then(|card| model::find_boot_model_spec(card.model)));
@@ -657,7 +708,7 @@ pub fn clean_guide_models(
     let selector = target.trim().to_ascii_lowercase();
     if selector.is_empty() {
         bail!(
-            "Specify which cached target to clean: `unused` (keeps active model), `logs` (prunes old session/audit JSONL logs), or a model slug (`gemma`, `lfm3`, `slq`, `bonsai`, `inkling`)."
+            "Specify which cached target to clean: `unused` (keeps active model), `logs` (prunes old session/audit JSONL logs), or a model slug (`gemma`, `lfm3`, `lfm3-looped`, `slq`, `bonsai`, `inkling`)."
         );
     }
 
@@ -699,7 +750,7 @@ pub fn clean_guide_models(
     } else {
         Some(find_guide_model(&selector).ok_or_else(|| {
             anyhow::anyhow!(
-                "Unknown clean target `{target}`. Expected `unused`, `logs`, `all`, or one of: gemma, lfm3, slq, bonsai, inkling."
+                "Unknown clean target `{target}`. Expected `unused`, `logs`, `all`, or one of: gemma, lfm3, lfm3-looped, slq, bonsai, inkling."
             )
         })?)
     };
@@ -1147,6 +1198,7 @@ pub async fn verify_live_completion_roundtrip(
 ) -> Result<(u64, String)> {
     let client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()
         .context("failed to build HTTP client for live round-trip check")?;
@@ -1178,32 +1230,56 @@ pub async fn verify_live_completion_roundtrip(
     if model::is_stub_json_value(&payload) {
         bail!("endpoint returned non-neural stub response instead of live model inference");
     }
-    if let Some(resp_model) = payload
+    let resp_model = payload
         .get("model")
         .and_then(|m| m.as_str())
         .map(str::trim)
         .filter(|m| !m.is_empty())
-    {
-        if !crate::boot::endpoint_scout::boot_model_ids_agree(resp_model, model_id) {
-            bail!(
-                "completion response served model `{resp_model}`, which does not agree with verified model `{model_id}`"
-            );
-        }
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "completion response missing non-empty `model` field (expected `{model_id}`)"
+            )
+        })?;
+    if !crate::boot::endpoint_scout::boot_model_ids_agree(resp_model, model_id) {
+        bail!(
+            "completion response served model `{resp_model}`, which does not agree with verified model `{model_id}`"
+        );
     }
     let choices = payload
         .get("choices")
         .and_then(|c| c.as_array())
         .filter(|arr| !arr.is_empty())
         .ok_or_else(|| anyhow::anyhow!("missing non-empty `choices` in completion response"))?;
-    let preview = choices[0]
+    let msg = choices[0]
         .get("message")
-        .and_then(|m| m.get("content"))
+        .ok_or_else(|| anyhow::anyhow!("missing `choices[0].message` in completion response"))?;
+    let content_preview = msg
+        .get("content")
         .and_then(|c| c.as_str())
         .unwrap_or("")
         .trim()
         .chars()
         .take(32)
         .collect::<String>();
+    let has_tool_call = msg
+        .get("tool_calls")
+        .and_then(|tc| tc.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|tc| {
+                tc.get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|n| !n.trim().is_empty())
+            })
+        });
+    if content_preview.is_empty() && !has_tool_call {
+        bail!("completion response returned blank `choices[0].message.content`");
+    }
+    let preview = if content_preview.is_empty() {
+        "[tool_call]".to_string()
+    } else {
+        content_preview
+    };
     let elapsed_ms = started.elapsed().as_millis() as u64;
     Ok((elapsed_ms, preview))
 }
@@ -1244,7 +1320,26 @@ pub async fn enable_guide_small_model_with_trust(
             report.usable_memory_mb
         );
     }
-    if !assessment.disk_reserve_ok {
+    let env_boot_model = std::env::var("SELFWARE_BOOT_MODEL").ok();
+    let explicit_boot_override = if entry
+        .model_id
+        .eq_ignore_ascii_case(model::SHIPPED_BOOT_MODEL_ID)
+        && env_boot_model
+            .as_deref()
+            .is_some_and(model::is_explicit_custom_boot_gguf_override)
+    {
+        model::resolve_boot_assistant_override_or_staged(
+            cache_dir,
+            env_boot_model.as_deref(),
+            None,
+            None,
+            false,
+        )?
+    } else {
+        None
+    };
+
+    if explicit_boot_override.is_none() && !assessment.disk_reserve_ok {
         bail!(
             "Disk space guard: downloading `{}` ({} MiB) requires keeping at least {} MiB ({:.1} GiB) free reserve (current free disk: {} MiB). Run `selfware guide --clean unused` first or choose a cached/zero-disk option.",
             entry.slug,
@@ -1255,28 +1350,54 @@ pub async fn enable_guide_small_model_with_trust(
         );
     }
 
-    let spec =
-        find_boot_model_spec(entry.model_id).expect("catalog model_id exists in BOOT_MODELS");
-    std::fs::create_dir_all(cache_dir)
-        .with_context(|| format!("failed to create model cache dir {}", cache_dir.display()))?;
-    let model_path = ensure_model_spec(cache_dir, spec).await?;
+    let (model_path, requested_boot_model_id) = if let Some(override_path) = explicit_boot_override
+    {
+        (override_path, None)
+    } else {
+        let spec =
+            find_boot_model_spec(entry.model_id).expect("catalog model_id exists in BOOT_MODELS");
+        std::fs::create_dir_all(cache_dir)
+            .with_context(|| format!("failed to create model cache dir {}", cache_dir.display()))?;
+        (
+            ensure_model_spec(cache_dir, spec).await?,
+            Some(entry.model_id),
+        )
+    };
 
     let target_ctx = assessment.context_length;
-    let server_url = ensure_background_boot_server_for_model_with_context_provenance(
-        Some(entry.model_id),
+    let server_snapshot = model::snapshot_active_boot_server();
+    let server_url = match ensure_background_boot_server_for_model_with_context_provenance(
+        requested_boot_model_id,
         Some(target_ctx),
         false,
     )
-    .await?;
+    .await
+    {
+        Ok(url) => url,
+        Err(err) => {
+            if let Err(rb_err) = model::restore_boot_server_snapshot(&server_snapshot).await {
+                return Err(err.context(format!(
+                    "previous boot server rollback also failed ({rb_err})"
+                )));
+            }
+            return Err(err);
+        }
+    };
 
     if model::active_boot_server_kind() == Some(crate::engine::EngineKind::StubHarness) {
-        bail!(
+        let mut msg = format!(
             "Refusing optimistic success: `{}` fell back to non-neural StubHarness instead of starting the neural engine.",
             entry.model_id
         );
+        if let Err(rb_err) = model::restore_boot_server_snapshot(&server_snapshot).await {
+            msg.push_str(&format!(
+                " Previous boot server rollback also failed: {rb_err}"
+            ));
+        }
+        bail!("{msg}");
     }
 
-    verify_and_persist_guide_endpoint(
+    match verify_and_persist_guide_endpoint(
         entry,
         model_path,
         server_url,
@@ -1285,6 +1406,17 @@ pub async fn enable_guide_small_model_with_trust(
         trust_confirmed,
     )
     .await
+    {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => {
+            if let Err(rb_err) = model::restore_boot_server_snapshot(&server_snapshot).await {
+                return Err(err.context(format!(
+                    "previous boot server rollback also failed ({rb_err})"
+                )));
+            }
+            Err(err)
+        }
+    }
 }
 
 pub(crate) fn render_guide_config_for_verified_endpoint(
@@ -1486,7 +1618,7 @@ pub async fn guide_slash_text(subcommand: &str, active_model: Option<&str>) -> S
             }
         }
         _ => {
-            "Usage: `/guide` | `/guide models` | `/guide use <gemma|lfm3|slq|bonsai|inkling>` | `/guide tour [1-4]` | `/guide disk` | `/guide clean [unused|<slug>]`".to_string()
+            "Usage: `/guide` | `/guide models` | `/guide use <gemma|lfm3|lfm3-looped|slq|bonsai|inkling>` | `/guide tour [1-4]` | `/guide disk` | `/guide clean [unused|<slug>]`".to_string()
         }
     }
 }
@@ -1511,12 +1643,12 @@ pub async fn guide_use_model_for_agent(
     let q = slug_query.trim();
     if q.is_empty() {
         bail!(
-            "Specify a small model slug: `/guide use gemma`, `/guide use lfm3`, `/guide use slq`, `/guide use bonsai`, or `/guide use inkling`."
+            "Specify a small model slug: `/guide use gemma`, `/guide use lfm3`, `/guide use lfm3-looped`, `/guide use slq`, `/guide use bonsai`, or `/guide use inkling`."
         );
     }
     let entry = find_guide_model(q).ok_or_else(|| {
         anyhow::anyhow!(
-            "Unknown small model `{q}`. Available pure-Rust models: `gemma` (273 MB), `lfm3` (1 GB), `slq` (1.51 GiB), `bonsai` (5.58 GiB), `inkling` (9.12 GiB)."
+            "Unknown small model `{q}`. Available pure-Rust models: `gemma` (273 MB), `lfm3` (1 GB), `lfm3-looped` (1.42 GiB), `slq` (1.51 GiB), `bonsai` (5.58 GiB), `inkling` (9.12 GiB)."
         )
     })?;
 
@@ -1551,8 +1683,43 @@ pub struct GuideCliOptions {
     pub clean_target: Option<String>,
     pub use_model: Option<String>,
     pub yes: bool,
+    pub launch_chat: bool,
     pub json: bool,
     pub config_path: Option<PathBuf>,
+}
+
+/// Structured outcome of `selfware guide` used by `--launch-chat` to keep
+/// `GLOBAL_BOOT_SERVER` warm in RAM and hand off straight into interactive chat.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GuideCliRunReport {
+    pub setup_ready: bool,
+    pub warm_endpoint: Option<String>,
+    pub verified_model: Option<String>,
+    pub verified_context_length: Option<usize>,
+    pub config_saved_to: Option<PathBuf>,
+}
+
+impl GuideCliRunReport {
+    /// Overlay the warm in-process boot server endpoint, verified model, and
+    /// probed context window onto `config` without restarting `GLOBAL_BOOT_SERVER`.
+    pub fn apply_keep_warm_to_config(&self, config: &mut crate::config::Config) {
+        if let Some(ref ep) = self.warm_endpoint {
+            config.endpoint = ep.clone();
+        } else if let Some(snap_ep) = crate::boot::model::snapshot_active_boot_server().endpoint_v1
+        {
+            config.endpoint = snap_ep;
+        }
+        if let Some(ref m) = self.verified_model {
+            config.model = m.clone();
+        }
+        if let Some(ctx_len) = self.verified_context_length.filter(|&c| c > 0) {
+            config.context_length = ctx_len;
+            if config.max_tokens >= ctx_len {
+                config.max_tokens = (ctx_len / 4).max(256);
+            }
+        }
+        config.sync_default_model_profile();
+    }
 }
 
 /// Deterministic decision planner for the interactive picker step (unit-testable via `ScriptedIo`).
@@ -1620,6 +1787,15 @@ pub fn peek_configured_model_id(explicit_config: Option<&str>) -> Option<String>
 
 /// Execute `selfware guide` from the CLI.
 pub async fn run_guide_cli(opts: GuideCliOptions, active_model: Option<&str>) -> Result<()> {
+    let _ = run_guide_cli_with_report(opts, active_model).await?;
+    Ok(())
+}
+
+/// Execute `selfware guide` and return warm handoff metadata for `--launch-chat`.
+pub async fn run_guide_cli_with_report(
+    opts: GuideCliOptions,
+    active_model: Option<&str>,
+) -> Result<GuideCliRunReport> {
     let cache_dir = boot_dir();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -1636,7 +1812,7 @@ pub async fn run_guide_cli(opts: GuideCliOptions, active_model: Option<&str>) ->
                 outcome.removed_files.join(", ")
             );
         }
-        return Ok(());
+        return Ok(GuideCliRunReport::default());
     }
 
     if opts.disk_only {
@@ -1646,7 +1822,7 @@ pub async fn run_guide_cli(opts: GuideCliOptions, active_model: Option<&str>) ->
         } else {
             println!("{}", format_guide_disk_text(&usage));
         }
-        return Ok(());
+        return Ok(GuideCliRunReport::default());
     }
 
     if opts.models_only {
@@ -1657,17 +1833,27 @@ pub async fn run_guide_cli(opts: GuideCliOptions, active_model: Option<&str>) ->
         } else {
             println!("{}", format_guide_catalog_text(&report, active_model));
         }
-        return Ok(());
+        return Ok(GuideCliRunReport::default());
     }
 
     if opts.tour_only {
-        if std::io::IsTerminal::is_terminal(&std::io::stdin()) && !opts.yes {
+        if opts.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&crate::cli::tour_cmd::format_walkthrough_json(
+                    None, &cwd
+                ))?
+            );
+        } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) && !opts.yes {
             let mut io = StdinIo;
-            run_interactive_tour_io(&mut io, &cwd)?;
+            crate::cli::tour_cmd::run_interactive_walkthrough_io(&mut io, &cwd)?;
         } else {
-            println!("{}", format_guide_tour_text(None, &cwd));
+            println!(
+                "{}",
+                crate::cli::tour_cmd::format_walkthrough_text(None, &cwd)
+            );
         }
-        return Ok(());
+        return Ok(GuideCliRunReport::default());
     }
 
     let target_cfg = opts.config_path.unwrap_or_else(default_config_path);
@@ -1675,7 +1861,7 @@ pub async fn run_guide_cli(opts: GuideCliOptions, active_model: Option<&str>) ->
     if let Some(ref slug_q) = opts.use_model {
         let entry = find_guide_model(slug_q).ok_or_else(|| {
             anyhow::anyhow!(
-                "Unknown small model `{slug_q}`. Expected one of: gemma, lfm3, slq, bonsai, inkling."
+                "Unknown small model `{slug_q}`. Expected one of: gemma, lfm3, lfm3-looped, slq, bonsai, inkling."
             )
         })?;
         if target_cfg.exists() && !opts.yes && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
@@ -1685,19 +1871,24 @@ pub async fn run_guide_cli(opts: GuideCliOptions, active_model: Option<&str>) ->
                 target_cfg.display()
             ))?;
             if matches!(ans.to_ascii_lowercase().as_str(), "n" | "no") {
-                println!("Cancelled — existing config left untouched.");
-                return Ok(());
+                if !opts.json {
+                    println!("Cancelled — existing config left untouched.");
+                }
+                return Ok(GuideCliRunReport::default());
             }
         }
-        println!(
-            "🦊 Enabling `{}` ({}) via pure-Rust engine…",
-            entry.slug, entry.title
-        );
+        if !opts.json {
+            println!(
+                "🦊 Enabling `{}` ({}) via pure-Rust engine…",
+                entry.slug, entry.title
+            );
+        }
         let outcome = enable_guide_small_model(entry, &cache_dir, Some(&target_cfg)).await?;
         if opts.json {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
                     "slug": outcome.entry.slug,
                     "model_id": outcome.entry.model_id,
                     "endpoint": outcome.endpoint_url,
@@ -1719,7 +1910,13 @@ pub async fn run_guide_cli(opts: GuideCliOptions, active_model: Option<&str>) ->
                 println!("   Saved verified config -> {}", saved.display());
             }
         }
-        return Ok(());
+        return Ok(GuideCliRunReport {
+            setup_ready: outcome.completion_verified,
+            warm_endpoint: Some(outcome.endpoint_url),
+            verified_model: Some(outcome.scouted.model),
+            verified_context_length: outcome.scouted.context_length,
+            config_saved_to: outcome.config_saved_to,
+        });
     }
 
     if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
@@ -1753,7 +1950,7 @@ pub async fn run_guide_cli(opts: GuideCliOptions, active_model: Option<&str>) ->
         match decision {
             GuidePickerDecision::Quit => {
                 io.say("  Exiting guide — no configuration changes made.");
-                return Ok(());
+                return Ok(GuideCliRunReport::default());
             }
             GuidePickerDecision::ManageDisk => {
                 let usage = inspect_guide_disk_usage(&cache_dir, active_model);
@@ -1777,7 +1974,7 @@ pub async fn run_guide_cli(opts: GuideCliOptions, active_model: Option<&str>) ->
             }
             GuidePickerDecision::TourOnly => {
                 run_interactive_tour_io(&mut io, &cwd)?;
-                return Ok(());
+                return Ok(GuideCliRunReport::default());
             }
             GuidePickerDecision::ConfigureCloudFallback(card_name) => {
                 let card = find_card(card_name)
@@ -1789,8 +1986,10 @@ pub async fn run_guide_cli(opts: GuideCliOptions, active_model: Option<&str>) ->
                     ))?;
                     if matches!(ow.to_ascii_lowercase().as_str(), "n" | "no") {
                         io.say("  Config write skipped.");
-                        run_interactive_tour_io(&mut io, &cwd)?;
-                        return Ok(());
+                        if !opts.launch_chat {
+                            run_interactive_tour_io(&mut io, &cwd)?;
+                        }
+                        return Ok(GuideCliRunReport::default());
                     }
                 }
                 let rendered = card.render_config(None, None)?;
@@ -1805,69 +2004,66 @@ pub async fn run_guide_cli(opts: GuideCliOptions, active_model: Option<&str>) ->
                     target_cfg.display()
                 ));
                 io.say("  Tip: export `SELFWARE_API_KEY=<openrouter-key>` or run `selfware boot` to store it in your OS keyring.");
-                run_interactive_tour_io(&mut io, &cwd)?;
-                return Ok(());
+                if !opts.launch_chat {
+                    run_interactive_tour_io(&mut io, &cwd)?;
+                }
+                return Ok(GuideCliRunReport {
+                    setup_ready: true,
+                    warm_endpoint: None,
+                    verified_model: None,
+                    verified_context_length: None,
+                    config_saved_to: Some(target_cfg),
+                });
             }
             GuidePickerDecision::EnableLocal(slug) => {
                 let entry = find_guide_model(slug).expect("decision slug exists");
-                if target_cfg.exists() && !opts.yes {
+                let persist_opt = if target_cfg.exists() && !opts.yes {
                     let ow = io.ask(&format!(
                         "  Save verified `{}` config to {}? [Y/n]: ",
                         entry.slug,
                         target_cfg.display()
                     ))?;
-                    let persist_opt = if matches!(ow.to_ascii_lowercase().as_str(), "n" | "no") {
+                    if matches!(ow.to_ascii_lowercase().as_str(), "n" | "no") {
                         None
                     } else {
                         Some(target_cfg.as_path())
-                    };
-                    io.say(&format!(
-                        "  🦊 Preparing `{}` ({}) — verifying SHA256 & starting pure-Rust engine…",
-                        entry.slug, entry.title
-                    ));
-                    match enable_guide_small_model(entry, &cache_dir, persist_opt).await {
-                        Ok(outcome) => {
-                            io.say(&format!(
-                                "  ✅ Live round-trip verified on `{}` in {}ms ({})",
-                                outcome.endpoint_url, outcome.latency_ms, outcome.completion_detail
-                            ));
-                            if let Some(saved) = outcome.config_saved_to {
-                                io.say(&format!("  ✅ Config written to {}", saved.display()));
-                            }
-                            run_interactive_tour_io(&mut io, &cwd)?;
-                            return Ok(());
-                        }
-                        Err(e) => {
-                            io.say(&format!("  ⚠️ Enablement failed: {e}"));
-                            let retry = io.ask("  Pick another model tier? [Y/n]: ")?;
-                            if matches!(retry.to_ascii_lowercase().as_str(), "n" | "no") {
-                                return Err(e);
-                            }
-                        }
                     }
                 } else {
-                    io.say(&format!(
-                        "  🦊 Preparing `{}` ({}) — verifying SHA256 & starting pure-Rust engine…",
-                        entry.slug, entry.title
-                    ));
-                    match enable_guide_small_model(entry, &cache_dir, Some(&target_cfg)).await {
-                        Ok(outcome) => {
-                            io.say(&format!(
-                                "  ✅ Live round-trip verified on `{}` in {}ms ({})",
-                                outcome.endpoint_url, outcome.latency_ms, outcome.completion_detail
-                            ));
-                            if let Some(saved) = outcome.config_saved_to {
-                                io.say(&format!("  ✅ Config written to {}", saved.display()));
-                            }
-                            run_interactive_tour_io(&mut io, &cwd)?;
-                            return Ok(());
+                    Some(target_cfg.as_path())
+                };
+                io.say(&format!(
+                    "  🦊 Preparing `{}` ({}) — verifying SHA256 & starting pure-Rust engine…",
+                    entry.slug, entry.title
+                ));
+                match enable_guide_small_model(entry, &cache_dir, persist_opt).await {
+                    Ok(outcome) => {
+                        io.say(&format!(
+                            "  ✅ Live round-trip verified on `{}` in {}ms ({})",
+                            outcome.endpoint_url, outcome.latency_ms, outcome.completion_detail
+                        ));
+                        if let Some(ref saved) = outcome.config_saved_to {
+                            io.say(&format!("  ✅ Config written to {}", saved.display()));
                         }
-                        Err(e) => {
-                            io.say(&format!("  ⚠️ Enablement failed: {e}"));
-                            let retry = io.ask("  Pick another model tier? [Y/n]: ")?;
-                            if matches!(retry.to_ascii_lowercase().as_str(), "n" | "no") {
-                                return Err(e);
-                            }
+                        if opts.launch_chat {
+                            io.say(
+                                "  🚀 Keeping verified local engine warm in RAM and launching interactive chat…",
+                            );
+                        } else {
+                            run_interactive_tour_io(&mut io, &cwd)?;
+                        }
+                        return Ok(GuideCliRunReport {
+                            setup_ready: outcome.completion_verified,
+                            warm_endpoint: Some(outcome.endpoint_url),
+                            verified_model: Some(outcome.scouted.model),
+                            verified_context_length: outcome.scouted.context_length,
+                            config_saved_to: outcome.config_saved_to,
+                        });
+                    }
+                    Err(e) => {
+                        io.say(&format!("  ⚠️ Enablement failed: {e}"));
+                        let retry = io.ask("  Pick another model tier? [Y/n]: ")?;
+                        if matches!(retry.to_ascii_lowercase().as_str(), "n" | "no") {
+                            return Err(e);
                         }
                     }
                 }
@@ -2052,6 +2248,10 @@ mod tests {
             Some("lfm3")
         );
         assert_eq!(
+            parse_guide_use_subcommand("enable gemma").as_deref(),
+            Some("gemma")
+        );
+        assert_eq!(
             parse_guide_use_subcommand("switch bonsai").as_deref(),
             Some("bonsai")
         );
@@ -2061,8 +2261,31 @@ mod tests {
 
     #[test]
     fn cli_clap_schema_with_guide_subcommand_passes_debug_asserts() {
-        use clap::CommandFactory;
+        use clap::{CommandFactory, Parser};
         crate::cli::args::Cli::command().debug_assert();
+
+        let parsed = crate::cli::args::Cli::try_parse_from([
+            "selfware",
+            "--config",
+            "guide_gemma.toml",
+            "guide",
+            "enable",
+            "gemma",
+            "--yes",
+            "--json",
+        ])
+        .expect("`selfware guide enable gemma --yes --json` must parse cleanly");
+        match parsed.command {
+            Some(crate::cli::args::Commands::Guide {
+                command: Some(crate::cli::args::GuideCommands::Enable { slug, yes, json }),
+                ..
+            }) => {
+                assert_eq!(slug, "gemma");
+                assert!(yes);
+                assert!(json);
+            }
+            other => panic!("unexpected parsed guide command: {other:?}"),
+        }
     }
 
     #[test]
@@ -2219,6 +2442,23 @@ mod tests {
             unmeasured_boot.path(),
             crate::boot::chat::InstalledLocalRuntimes::default(),
         );
+        if let Some(lfm3_looped_spec) = find_boot_model_spec(model::LFM3_LOOPED_MODEL_ID) {
+            if !unmeasured_env
+                .tiers
+                .iter()
+                .any(|t| t.spec.id == lfm3_looped_spec.id)
+            {
+                unmeasured_env
+                    .tiers
+                    .push(crate::boot::chat::CohortTierAssessment {
+                        spec: lfm3_looped_spec,
+                        context_length: 131_072,
+                        readiness: unmeasured_env.tiers[0].readiness.clone(),
+                        cached_on_disk: true,
+                        hardware_fits: true,
+                    });
+            }
+        }
         for tier in &mut unmeasured_env.tiers {
             tier.cached_on_disk = true;
         }
@@ -2673,5 +2913,157 @@ strict_permissions = true
         assert!(outcome.completion_verified);
         assert!(cfg_path.exists());
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn verify_live_completion_roundtrip_rejects_redirect_missing_model_and_blank_content() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. HTTP 307 redirect must fail closed without following target
+        let r_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let r_addr = r_listener.local_addr().unwrap();
+        let redir_hit = Arc::new(AtomicBool::new(false));
+        let redir_hit_bg = Arc::clone(&redir_hit);
+        let r_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = r_listener.accept().await else {
+                    break;
+                };
+                let hit = Arc::clone(&redir_hit_bg);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("POST /v1/chat/completions") {
+                        let resp = format!(
+                            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{r_addr}/evil/chat/completions\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else {
+                        hit.store(true, Ordering::SeqCst);
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
+                    }
+                });
+            }
+        });
+        assert!(verify_live_completion_roundtrip(
+            &format!("http://{r_addr}/v1"),
+            "boot-assistant",
+            Duration::from_secs(2),
+        )
+        .await
+        .is_err());
+        assert!(!redir_hit.load(Ordering::SeqCst));
+        r_srv.abort();
+
+        // 2. Missing `model` field and whitespace-only `content` must both fail closed
+        for body in [
+            r#"{"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":"OK"}}]}"#,
+            r#"{"id":"c2","model":"boot-assistant","choices":[{"index":0,"message":{"role":"assistant","content":"   \n\t"}}]}"#,
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body_s = body.to_string();
+            let srv = tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_s}",
+                        body_s.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+            assert!(
+                verify_live_completion_roundtrip(
+                    &format!("http://{addr}/v1"),
+                    "boot-assistant",
+                    Duration::from_secs(2),
+                )
+                .await
+                .is_err(),
+                "expected failure for payload `{body}`"
+            );
+            srv.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn guide_enable_unknown_slug_lists_lfm3_looped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = run_guide_cli(
+            GuideCliOptions {
+                use_model: Some("nonexistent-slug".to_string()),
+                config_path: Some(tmp.path().join("config.toml")),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("unknown slug must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("lfm3-looped"),
+            "unknown-slug diagnostic must include lfm3-looped: {msg}"
+        );
+
+        let clean_err = clean_guide_models(tmp.path(), "nonexistent-slug", None)
+            .expect_err("unknown clean slug must fail closed");
+        assert!(
+            clean_err.to_string().contains("lfm3-looped"),
+            "unknown clean slug diagnostic must include lfm3-looped: {clean_err}"
+        );
+    }
+
+    #[test]
+    fn guide_launch_chat_flag_parses_and_keep_warm_report_overlays_config() {
+        use crate::cli::args::{Cli, Commands};
+        use clap::Parser;
+
+        let parsed = Cli::try_parse_from([
+            "selfware",
+            "guide",
+            "--use",
+            "lfm3",
+            "--yes",
+            "--launch-chat",
+        ])
+        .unwrap();
+        match parsed.command {
+            Some(Commands::Guide {
+                use_model,
+                yes,
+                launch_chat,
+                ..
+            }) => {
+                assert_eq!(use_model.as_deref(), Some("lfm3"));
+                assert!(yes);
+                assert!(launch_chat);
+            }
+            other => panic!("expected Commands::Guide, got {other:?}"),
+        }
+
+        let report = GuideCliRunReport {
+            setup_ready: true,
+            warm_endpoint: Some("http://127.0.0.1:49887/v1".to_string()),
+            verified_model: Some("lfm3-1.7b-gsq-64k".to_string()),
+            verified_context_length: Some(65_536),
+            config_saved_to: None,
+        };
+        let mut cfg = crate::config::Config::default();
+        report.apply_keep_warm_to_config(&mut cfg);
+        assert_eq!(cfg.endpoint, "http://127.0.0.1:49887/v1");
+        assert_eq!(cfg.model, "lfm3-1.7b-gsq-64k");
+        assert_eq!(cfg.context_length, 65_536);
+        assert_eq!(
+            cfg.resolve_model(None).map(|p| p.endpoint.as_str()),
+            Some("http://127.0.0.1:49887/v1")
+        );
     }
 }

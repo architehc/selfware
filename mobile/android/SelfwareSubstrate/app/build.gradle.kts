@@ -13,8 +13,8 @@ android {
         // API 29+ (Android 10+); on-device SpeechRecognizer is guarded at API 31+ with 16 kHz local PCM fallback on API 29-30.
         minSdk = 29
         targetSdk = 35
-        versionCode = 917
-        versionName = "0.9.17"
+        versionCode = 920
+        versionName = "0.9.20"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -81,7 +81,7 @@ android {
     }
 
     // CI pre-builds `libselfware_mobile_jni.so` with `aarch64-linux-android29-clang` and verifies
-    // all 13 JNI symbols before invoking Gradle. Skip CMake when the prebuilt `.so` is already
+    // all 110 JNI symbols before invoking Gradle. Skip CMake when the prebuilt `.so` is already
     // staged in `jniLibs/arm64-v8a/` (or when `-PskipCmakeJni=true` is passed) so AGP never hits a
     // duplicate `lib/arm64-v8a/libselfware_mobile_jni.so` merge conflict, while local Android Studio
     // builds without the prebuilt `.so` still compile `selfware_jni.c` automatically via CMake.
@@ -135,6 +135,8 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    implementation("androidx.fragment:fragment-ktx:1.8.5")
+    implementation("androidx.biometric:biometric:1.1.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
@@ -144,6 +146,7 @@ dependencies {
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
     androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.7.0")
+    androidTestImplementation("androidx.test.uiautomator:uiautomator:2.3.0")
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
 
     constraints {

@@ -67,9 +67,9 @@ fn t1_guide_models_and_disk_json_report_honest_reserve_and_measurements() {
     let models = models_json["models"]
         .as_array()
         .expect("models array in guide --models --json");
-    assert_eq!(models.len(), 5, "expected 5 curated guide models");
+    assert_eq!(models.len(), 6, "expected 6 curated guide models");
     let slugs: Vec<&str> = models.iter().filter_map(|m| m["slug"].as_str()).collect();
-    for expected in ["gemma", "lfm3", "slq", "bonsai", "inkling"] {
+    for expected in ["gemma", "lfm3", "slq", "bonsai", "inkling", "lfm3-looped"] {
         assert!(
             slugs.contains(&expected),
             "guide --models missing slug `{expected}`: {slugs:?}"
@@ -554,7 +554,10 @@ fn t1_boot_bench_model_path_and_kv_precision_contracts() {
         .args(["boot", "--bench", "--json"])
         .output()
         .expect("run boot --bench with SELFWARE_BOOT_MODEL wrong arch");
-    assert!(wrong_out.status.success());
+    assert!(
+        !wrong_out.status.success(),
+        "boot --bench must exit non-zero when live Axes 3 & 4 are skipped"
+    );
     let wrong_bench: serde_json::Value =
         serde_json::from_slice(&wrong_out.stdout).expect("parse wrong-arch bench json");
     assert_eq!(

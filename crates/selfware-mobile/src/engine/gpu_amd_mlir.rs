@@ -58,12 +58,17 @@ pub struct AmdDeviceInfo {
 }
 
 impl AmdDeviceInfo {
-    /// Return usable VRAM bytes.
+    /// Honest usable VRAM in bytes: returns `min(free_mem_bytes, total_mem_bytes)`
+    /// when free VRAM was measured directly, else `0` (`AGENTS.md` Rule 4).
     pub const fn usable_vram_bytes(&self) -> u64 {
         if self.free_mem_measured {
-            self.free_mem_bytes
+            if self.free_mem_bytes < self.total_mem_bytes {
+                self.free_mem_bytes
+            } else {
+                self.total_mem_bytes
+            }
         } else {
-            self.total_mem_bytes
+            0
         }
     }
 }
@@ -107,8 +112,8 @@ impl AmdDeviceBuffer {
     }
 
     /// Device pointer address.
-    pub const fn device_ptr(&self) -> u64 {
-        0
+    pub const fn device_ptr(&self) -> *mut std::ffi::c_void {
+        std::ptr::null_mut()
     }
 }
 
@@ -123,9 +128,29 @@ impl AmdUmaMapping {
     }
 
     /// Device pointer address.
-    pub const fn device_ptr(&self) -> u64 {
-        0
+    pub const fn device_ptr(&self) -> *mut std::ffi::c_void {
+        std::ptr::null_mut()
     }
+}
+
+/// Batched quantized matvec job descriptor stub matching desktop `gpu_amd_mlir::AmdMatvecJob`.
+pub struct AmdMatvecJob<'a> {
+    /// Quantization format of the slice.
+    pub qtype: GgmlType,
+    /// Base device pointer for the resident weights buffer/UMA mapping.
+    pub weights_dev_ptr: *const std::ffi::c_void,
+    /// Total size in bytes of the weights buffer/mapping.
+    pub weights_total_bytes: usize,
+    /// Byte offset into `weights_dev_ptr` where this matrix starts.
+    pub byte_offset: usize,
+    /// Output rows.
+    pub out_rows: usize,
+    /// Input columns.
+    pub in_cols: usize,
+    /// Input vector slice.
+    pub x: &'a [f32],
+    /// Mutable output vector slice.
+    pub out: &'a mut [f32],
 }
 
 /// Unreachable AMD MLIR / HIP backend handle stub on mobile.
@@ -191,5 +216,82 @@ impl AmdMlirComputeBackend {
         _in_cols: usize,
     ) -> Result<Vec<f32>> {
         bail!("AMD ROCm/HIP is unavailable in selfware-mobile")
+    }
+
+    /// Fail closed on discrete multi-token matvec dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_quant_multi_token_at_offset(
+        &self,
+        _qtype: GgmlType,
+        _buf: &AmdDeviceBuffer,
+        _byte_offset: usize,
+        _out_rows: usize,
+        _in_cols: usize,
+        _batch_size: usize,
+        _x: &[f32],
+        _out: &mut [f32],
+    ) -> Result<()> {
+        bail!("AMD ROCm/HIP is unavailable in selfware-mobile")
+    }
+
+    /// Fail closed on UMA multi-token matvec dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_quant_multi_token_uma_at_offset(
+        &self,
+        _qtype: GgmlType,
+        _uma: &AmdUmaMapping,
+        _byte_offset: usize,
+        _out_rows: usize,
+        _in_cols: usize,
+        _batch_size: usize,
+        _x: &[f32],
+        _out: &mut [f32],
+    ) -> Result<()> {
+        bail!("AMD ROCm/HIP is unavailable in selfware-mobile")
+    }
+
+    /// Fail closed on batched device-pointer matvec dispatch.
+    ///
+    /// # Safety
+    /// Unreachable on mobile; always returns an error without dereferencing pointers.
+    pub unsafe fn matvec_quant_batch_device_ptrs(
+        &self,
+        _jobs: &mut [AmdMatvecJob<'_>],
+    ) -> Result<()> {
+        bail!("AMD ROCm/HIP is unavailable in selfware-mobile")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_amd_info(total: u64, free: u64, measured: bool) -> AmdDeviceInfo {
+        AmdDeviceInfo {
+            name: "Stub AMD GPU".to_string(),
+            arch: AmdGpuArch,
+            gcn_arch_name: "unavailable".to_string(),
+            compute_units: 16,
+            wavefront_size: 64,
+            total_mem_bytes: total,
+            free_mem_bytes: free,
+            free_mem_measured: measured,
+            can_map_host_memory: false,
+        }
+    }
+
+    #[test]
+    fn unmeasured_free_vram_reports_zero_usable_bytes() {
+        let info = sample_amd_info(24 * 1024 * 1024 * 1024, 18 * 1024 * 1024 * 1024, false);
+        assert_eq!(info.usable_vram_bytes(), 0);
+    }
+
+    #[test]
+    fn measured_free_vram_clamps_to_total_bytes() {
+        let measured = sample_amd_info(24 * 1024 * 1024 * 1024, 14 * 1024 * 1024 * 1024, true);
+        assert_eq!(measured.usable_vram_bytes(), 14 * 1024 * 1024 * 1024);
+
+        let over_reported = sample_amd_info(8 * 1024 * 1024 * 1024, 12 * 1024 * 1024 * 1024, true);
+        assert_eq!(over_reported.usable_vram_bytes(), 8 * 1024 * 1024 * 1024);
     }
 }

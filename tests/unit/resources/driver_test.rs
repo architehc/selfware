@@ -142,4 +142,44 @@ mod unix {
         );
         child.kill().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn system_driver_compose_cmd_prefers_podman_compose_subcommand_then_falls_back() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let env = crate::test_support::EnvGuard::capture(&["PATH"]);
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let bin_dir = tempfile::tempdir().unwrap();
+
+        for dead_cmd in ["docker", "docker-compose", "podman-compose"] {
+            let p = bin_dir.path().join(dead_cmd);
+            std::fs::write(&p, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // 1. Podman with native `podman compose`
+        let podman = bin_dir.path().join("podman");
+        std::fs::write(
+            &podman,
+            "#!/bin/sh\nif [ \"$1\" = \"compose\" ] && [ \"$2\" = \"version\" ]; then exit 0; fi\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755)).unwrap();
+        env.set("PATH", format!("{}:{orig_path}", bin_dir.path().display()));
+
+        let (prog, args) =
+            SystemDriver::compose_cmd("podman", Some("compose.yaml"), &["down"]).await;
+        assert_eq!(prog, "podman");
+        assert_eq!(args, vec!["compose", "-f", "compose.yaml", "down"]);
+
+        // 2. Podman without `podman compose`, falling back to `podman-compose`
+        std::fs::write(&podman, "#!/bin/sh\nexit 1\n").unwrap();
+        let podman_compose = bin_dir.path().join("podman-compose");
+        std::fs::write(&podman_compose, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&podman_compose, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (prog2, args2) = SystemDriver::compose_cmd("podman", None, &["ps", "-q"]).await;
+        assert_eq!(prog2, "podman-compose");
+        assert_eq!(args2, vec!["ps", "-q"]);
+    }
 }

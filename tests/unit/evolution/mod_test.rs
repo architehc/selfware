@@ -147,6 +147,10 @@ fn test_composite_score_perfect() {
         tests_passed: 5200,
         tests_total: 5200,
         visual_score: 0.0,
+        compile_verified: None,
+        test_verified: None,
+        clippy_verified: None,
+        rustfmt_verified: None,
     };
     let score = w.composite(&metrics);
     assert!(
@@ -171,6 +175,10 @@ fn test_composite_score_ordering() {
         tests_passed: 5200,
         tests_total: 5200,
         visual_score: 0.0,
+        compile_verified: None,
+        test_verified: None,
+        clippy_verified: None,
+        rustfmt_verified: None,
     };
     let bad = FitnessMetrics {
         sab_score: 60.0,
@@ -185,6 +193,10 @@ fn test_composite_score_ordering() {
         tests_passed: 4000,
         tests_total: 5200,
         visual_score: 0.0,
+        compile_verified: None,
+        test_verified: None,
+        clippy_verified: None,
+        rustfmt_verified: None,
     };
     assert!(w.composite(&good) > w.composite(&bad));
 }
@@ -211,6 +223,10 @@ fn test_composite_score_zero_budget() {
         tests_passed: 100,
         tests_total: 100,
         visual_score: 0.0,
+        compile_verified: None,
+        test_verified: None,
+        clippy_verified: None,
+        rustfmt_verified: None,
     };
     let score = w.composite(&metrics);
     // token ratio clamps to 1.0, so normalized_tokens = 0.0
@@ -241,6 +257,10 @@ fn test_composite_score_custom_weights() {
         tests_passed: 0,
         tests_total: 100,
         visual_score: 0.0,
+        compile_verified: None,
+        test_verified: None,
+        clippy_verified: None,
+        rustfmt_verified: None,
     };
     // Only sab_score matters: 1.0 * (75/100) = 0.75
     let score = w.composite(&metrics);
@@ -307,6 +327,10 @@ fn test_composite_score_worst_case() {
         tests_passed: 0,
         tests_total: 5000,
         visual_score: 0.0,
+        compile_verified: None,
+        test_verified: None,
+        clippy_verified: None,
+        rustfmt_verified: None,
     };
     let score = w.composite(&metrics);
     assert!(
@@ -333,6 +357,10 @@ fn test_is_candidate_better_noise_aware() {
         tests_passed: 80,
         tests_total: 100,
         visual_score: 0.0,
+        compile_verified: None,
+        test_verified: None,
+        clippy_verified: None,
+        rustfmt_verified: None,
     };
 
     // 1. Candidate with SAB improvement beyond noise margin beats base even with lower composite

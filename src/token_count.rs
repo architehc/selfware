@@ -321,6 +321,7 @@ impl ActiveTokenizer {
     }
 
     #[cfg(test)]
+    #[cfg(test)]
     fn count(&self, content: &str) -> usize {
         let (_, state) = self.current_backend_and_state();
         state.count(content)
@@ -355,6 +356,7 @@ trait ActiveTokenizerLockExt {
 
 #[cfg(test)]
 impl ActiveTokenizerLockExt for OnceLock<ActiveTokenizer> {
+    #[cfg(test)]
     fn count(&self, content: &str) -> usize {
         self.get_or_init(ActiveTokenizer::new).count(content)
     }
@@ -365,16 +367,17 @@ impl ActiveTokenizerLockExt for OnceLock<ActiveTokenizer> {
 }
 
 type TokenCacheKey = (TokenizerBackendKey, u64, usize);
-type ToolTokenCacheEntry = (String, String, String, usize);
-/// Thread-safe cache mapping `(backend_key, content_hash, byte_len)` -> `(raw_tokens, calibrated_tokens)`.
-static TOKEN_CACHE: OnceLock<RwLock<HashMap<TokenCacheKey, (usize, usize)>>> = OnceLock::new();
+type TokenCacheValue = (usize, usize, bool);
+type ToolTokenCacheEntry = (String, String, String, usize, bool);
+/// Thread-safe cache mapping `(backend_key, content_hash, byte_len)` -> `(raw_tokens, calibrated_tokens, used_heuristic)`.
+static TOKEN_CACHE: OnceLock<RwLock<HashMap<TokenCacheKey, TokenCacheValue>>> = OnceLock::new();
 static TOOL_TOKEN_CACHE: OnceLock<Mutex<HashMap<(TokenizerBackendKey, u64), ToolTokenCacheEntry>>> =
     OnceLock::new();
 static RAW_TOOL_TOKEN_CACHE: OnceLock<
     Mutex<HashMap<(TokenizerBackendKey, u64), ToolTokenCacheEntry>>,
 > = OnceLock::new();
 
-fn token_cache() -> &'static RwLock<HashMap<TokenCacheKey, (usize, usize)>> {
+fn token_cache() -> &'static RwLock<HashMap<TokenCacheKey, TokenCacheValue>> {
     TOKEN_CACHE.get_or_init(|| RwLock::new(HashMap::with_capacity(MAX_CACHE_ENTRIES)))
 }
 
@@ -423,13 +426,149 @@ struct IsolatedTestTokenizerCtx {
     model: Option<String>,
     hf_loader: Option<TestHfLoaderFn>,
     tokenizer: std::sync::Arc<ActiveTokenizer>,
-    token_cache: HashMap<TokenCacheKey, (usize, usize)>,
+    token_cache: HashMap<TokenCacheKey, TokenCacheValue>,
 }
 
 #[cfg(test)]
 thread_local! {
     static TEST_ISOLATED_CTX: std::cell::RefCell<Option<IsolatedTestTokenizerCtx>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn current_backend_and_state_for_ctx() -> (TokenizerBackendKey, std::sync::Arc<TokenizerState>) {
+    let isolated_tok = TEST_ISOLATED_CTX.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|ctx| std::sync::Arc::clone(&ctx.tokenizer))
+    });
+    if let Some(isolated_tok) = isolated_tok {
+        return isolated_tok.current_backend_and_state();
+    }
+    tokenizer().current_backend_and_state()
+}
+
+#[cfg(not(test))]
+fn current_backend_and_state_for_ctx() -> (TokenizerBackendKey, std::sync::Arc<TokenizerState>) {
+    tokenizer().current_backend_and_state()
+}
+
+#[cfg(test)]
+pub(crate) struct IsolatedTokenizerGuard {
+    prev: Option<IsolatedTestTokenizerCtx>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(test)]
+impl IsolatedTokenizerGuard {
+    /// Activate a fresh thread-local tokenizer context for the current test
+    /// thread and restore any prior context on drop.
+    pub(crate) fn isolate_for_test(initial_model: Option<&str>) -> Self {
+        let prev = TEST_ISOLATED_CTX.with(|cell| cell.borrow_mut().take());
+        let state = std::sync::Arc::new(TokenizerState::for_model(initial_model));
+        let desired_repo = initial_model.and_then(hf_tokenizer_repo);
+        let last_failed_at = if desired_repo.is_some()
+            && !matches!(state.backend_key(), TokenizerBackendKey::Hf(_))
+        {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let tokenizer = std::sync::Arc::new(ActiveTokenizer {
+            state: RwLock::new(ActiveTokenizerSlot {
+                desired_repo,
+                state,
+                last_failed_at,
+            }),
+        });
+        let ctx = IsolatedTestTokenizerCtx {
+            model: initial_model.map(str::to_string),
+            hf_loader: None,
+            tokenizer,
+            token_cache: HashMap::new(),
+        };
+        TEST_ISOLATED_CTX.with(|cell| {
+            *cell.borrow_mut() = Some(ctx);
+        });
+        Self {
+            prev,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+
+    /// Force `TokenizerState::Heuristic` (`chars/N` fallback) on the current
+    /// test thread so context-fit tests can verify fail-closed rejection.
+    pub(crate) fn isolate_heuristic_for_test() -> Self {
+        let prev = TEST_ISOLATED_CTX.with(|cell| cell.borrow_mut().take());
+        let tokenizer = std::sync::Arc::new(ActiveTokenizer {
+            state: RwLock::new(ActiveTokenizerSlot {
+                desired_repo: None,
+                state: std::sync::Arc::new(TokenizerState::Heuristic),
+                last_failed_at: None,
+            }),
+        });
+        let ctx = IsolatedTestTokenizerCtx {
+            model: None,
+            hf_loader: None,
+            tokenizer,
+            token_cache: HashMap::new(),
+        };
+        TEST_ISOLATED_CTX.with(|cell| {
+            *cell.borrow_mut() = Some(ctx);
+        });
+        Self {
+            prev,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for IsolatedTokenizerGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        TEST_ISOLATED_CTX.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct ConfiguredModelGuard {
+    _lock: crate::test_support::StateLockGuard,
+    env: Option<crate::test_support::EnvGuard>,
+    prev_model: Option<String>,
+}
+
+#[cfg(test)]
+impl ConfiguredModelGuard {
+    /// Serialize access to global `CONFIGURED_MODEL` / `SELFWARE_MODEL` state
+    /// and restore `CONFIGURED_MODEL` + clear token caches on drop.
+    pub(crate) fn hold() -> Self {
+        let lock = crate::test_support::state_lock();
+        let env = crate::test_support::EnvGuard::capture(&["SELFWARE_MODEL"]);
+        let prev_model = CONFIGURED_MODEL.read().ok().and_then(|slot| slot.clone());
+        Self {
+            _lock: lock,
+            env: Some(env),
+            prev_model,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ConfiguredModelGuard {
+    fn drop(&mut self) {
+        drop(self.env.take());
+        if let Ok(mut slot) = CONFIGURED_MODEL.write() {
+            *slot = self.prev_model.take();
+        }
+        clear_all_token_caches();
+        if let Some(active) = TOKENIZER.get() {
+            active.reset_retry_cooldown();
+            active.refresh_if_needed();
+        }
+    }
 }
 
 static CL100K_FALLBACK: OnceLock<Option<std::sync::Arc<CoreBPE>>> = OnceLock::new();
@@ -634,15 +773,37 @@ impl TokenizerState {
         }
     }
 
-    fn count(&self, content: &str) -> usize {
+    fn count_checked(&self, content: &str) -> (usize, bool) {
         match self {
-            TokenizerState::Hf(_, t) => t
-                .encode(content, false)
-                .map(|e| e.get_tokens().len())
-                .unwrap_or_else(|_| heuristic_estimate(content)),
-            TokenizerState::Tiktoken(bpe) => bpe.encode_with_special_tokens(content).len(),
-            TokenizerState::Heuristic => heuristic_estimate(content),
+            TokenizerState::Hf(_, t) => encode_hf_with_cl100k_fallback(
+                |s| {
+                    t.encode(s, false)
+                        .map(|e| e.get_tokens().len())
+                        .map_err(|_| ())
+                },
+                content,
+            ),
+            TokenizerState::Tiktoken(bpe) => (bpe.encode_with_special_tokens(content).len(), false),
+            TokenizerState::Heuristic => (heuristic_estimate(content), true),
         }
+    }
+
+    #[cfg(test)]
+    fn count(&self, content: &str) -> usize {
+        self.count_checked(content).0
+    }
+}
+
+fn encode_hf_with_cl100k_fallback<F>(encode_fn: F, content: &str) -> (usize, bool)
+where
+    F: FnOnce(&str) -> Result<usize, ()>,
+{
+    match encode_fn(content) {
+        Ok(tokens) => (tokens, false),
+        Err(()) => match cl100k_fallback() {
+            Some(bpe) => (bpe.encode_with_special_tokens(content).len(), false),
+            None => (heuristic_estimate(content), true),
+        },
     }
 }
 
@@ -695,38 +856,333 @@ pub fn estimate_tokens_with_overhead(content: &str, message_overhead: usize) -> 
     estimate_content_tokens(content) + message_overhead
 }
 
-/// Default token estimate per image when dimensions are unknown.
+/// Default token estimate per image when dimensions are unknown (per-node fallback only;
+/// context-window admission fails closed via [`TokenFitMeasurement::unmeasured_images`]).
 /// Based on a 1024×1024 high-detail image: 4 tiles × 170 + 85 = 765.
 pub const DEFAULT_IMAGE_TOKEN_ESTIMATE: usize = 765;
+
+/// Checked token measurement for context-window admission (`AGENTS.md` Rule 4).
+///
+/// Tracks whether any text component used `TokenizerState::Heuristic` (`chars/N`)
+/// and whether any image block lacked a measured image-token projection (or valid
+/// pixel dimensions on `data:` URIs).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenFitMeasurement {
+    pub tokens: usize,
+    pub used_heuristic_fallback: bool,
+    pub unmeasured_images: usize,
+}
+
+impl TokenFitMeasurement {
+    #[inline]
+    pub fn is_measured_for_fit(&self) -> bool {
+        !self.used_heuristic_fallback && self.unmeasured_images == 0
+    }
+}
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64_prefix(input: &str, max_bytes: usize) -> Option<(Vec<u8>, bool)> {
+    let mut out = Vec::with_capacity(max_bytes.min(4096));
+    let mut iter = input.bytes().filter(|b| !b.is_ascii_whitespace());
+    loop {
+        if out.len() >= max_bytes {
+            let reached_end = iter.next().is_none();
+            return Some((out, reached_end));
+        }
+        let Some(c0) = iter.next() else {
+            return Some((out, true));
+        };
+        let c1 = iter.next()?;
+        let c2 = iter.next()?;
+        let c3 = iter.next()?;
+        let v0 = b64_val(c0)?;
+        let v1 = b64_val(c1)?;
+        out.push((v0 << 2) | (v1 >> 4));
+        if c2 == b'=' {
+            if c3 != b'=' || iter.next().is_some() {
+                return None;
+            }
+            return Some((out, true));
+        }
+        let v2 = b64_val(c2)?;
+        out.push((v1 << 4) | (v2 >> 2));
+        if c3 == b'=' {
+            if iter.next().is_some() {
+                return None;
+            }
+            return Some((out, true));
+        }
+        let v3 = b64_val(c3)?;
+        out.push((v2 << 6) | v3);
+    }
+}
+
+fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut pos = 2;
+    while pos < bytes.len() {
+        if bytes[pos] != 0xFF {
+            return None;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return None;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            return None;
+        }
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            return None;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            return None;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof {
+            if seg_len < 7 {
+                return None;
+            }
+            let h = u32::from(u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]));
+            let w = u32::from(u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]));
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        pos += seg_len;
+    }
+    None
+}
+
+fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG IHDR
+    if bytes.len() >= 24
+        && &bytes[0..8] == b"\x89PNG\r\n\x1a\n"
+        && u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) >= 13
+        && &bytes[12..16] == b"IHDR"
+    {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    // GIF87a / GIF89a
+    if bytes.len() >= 10 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    // WebP (VP8 / VP8L / VP8X)
+    if bytes.len() >= 25 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        match &bytes[12..16] {
+            b"VP8 " if bytes.len() >= 30 && &bytes[23..26] == b"\x9d\x01\x2a" => {
+                let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF);
+                let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF);
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+            b"VP8L" if bytes[20] == 0x2F => {
+                let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+                let w = (bits & 0x3FFF) + 1;
+                let h = ((bits >> 14) & 0x3FFF) + 1;
+                return Some((w, h));
+            }
+            b"VP8X" if bytes.len() >= 30 => {
+                let w = (u32::from(bytes[24])
+                    | (u32::from(bytes[25]) << 8)
+                    | (u32::from(bytes[26]) << 16))
+                    + 1;
+                let h = (u32::from(bytes[27])
+                    | (u32::from(bytes[28]) << 8)
+                    | (u32::from(bytes[29]) << 16))
+                    + 1;
+                return Some((w, h));
+            }
+            _ => return None,
+        }
+    }
+    parse_jpeg_dimensions(bytes)
+}
+
+/// Sniff `(width, height)` pixel dimensions from a `data:image/...;base64,...` URL.
+pub fn sniff_data_image_dimensions(url: &str) -> Option<(u32, u32)> {
+    let trimmed = url.trim();
+    if trimmed.len() < 12 || !trimmed[..11].eq_ignore_ascii_case("data:image/") {
+        return None;
+    }
+    let (header, payload) = trimmed.split_once(',')?;
+    if !header.to_ascii_lowercase().contains(";base64") {
+        return None;
+    }
+    let (prefix, reached_end) = decode_base64_prefix(payload, 4096)?;
+    if let Some(dims) = parse_image_dimensions(&prefix) {
+        return Some(dims);
+    }
+    if !reached_end && prefix.starts_with(&[0xFF, 0xD8]) {
+        let (full, _) = decode_base64_prefix(payload, 32 * 1024 * 1024)?;
+        return parse_jpeg_dimensions(&full);
+    }
+    None
+}
+
+/// Compute vision high-detail tile tokens from measured `(width, height)` (`> 0`):
+/// scale down to fit `2048x2048`, then scale shortest side to `768` if both sides `> 768`,
+/// then `tiles = ceil(w / 512) * ceil(h / 512)`, `tokens = 85 + 170 * tiles`.
+pub fn vision_tile_tokens(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let (mut w, mut h) = (u64::from(width), u64::from(height));
+    let m1 = w.max(h);
+    if m1 > 2048 {
+        w = ((w * 2048) / m1).max(1);
+        h = ((h * 2048) / m1).max(1);
+    }
+    let m2 = w.min(h);
+    if m2 > 768 {
+        w = ((w * 768) / m2).max(1);
+        h = ((h * 768) / m2).max(1);
+    }
+    let tiles = w.div_ceil(512).saturating_mul(h.div_ceil(512));
+    Some(85usize.saturating_add((tiles as usize).saturating_mul(170)))
+}
+
+/// Return vision tile-formula token estimate (`85 + 170 * tiles`) for a
+/// `data:image/...;base64,...` URL, or `None` if dimensions cannot be sniffed.
+///
+/// Used for display/accounting estimation; context-window admission requires an
+/// explicit `ImageUrl::measured_tokens` projection (`AGENTS.md` Rule 4).
+pub fn measure_image_url_tokens(url: &str) -> Option<usize> {
+    let (w, h) = sniff_data_image_dimensions(url)?;
+    vision_tile_tokens(w, h)
+}
+
+/// Return `(image_tokens, unmeasured_images)` across all image blocks in `content`.
+///
+/// An `ImageUrl` block satisfies context-window fit (`unmeasured_images == 0`) ONLY
+/// when `image_url.measured_tokens` carries `Some(n)` (`n > 0`) AND the URL is
+/// valid (for `data:` URIs, `sniff_data_image_dimensions` must succeed with
+/// non-zero pixel dimensions). Otherwise `unmeasured_images` is incremented while
+/// keeping `vision_tile_tokens` / `DEFAULT_IMAGE_TOKEN_ESTIMATE` as the fallback
+/// token estimate for `estimate_message_tokens`.
+pub fn estimate_content_image_tokens(
+    content: &crate::api::types::MessageContent,
+) -> (usize, usize) {
+    let crate::api::types::MessageContent::Blocks(blocks) = content else {
+        return (0, 0);
+    };
+    let mut tokens = 0usize;
+    let mut unmeasured = 0usize;
+    for block in blocks {
+        if let crate::api::types::ContentBlock::ImageUrl { image_url } = block {
+            let trimmed = image_url.url.trim();
+            let is_data_uri = trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:");
+            let sniffed_tile_tokens = if is_data_uri {
+                measure_image_url_tokens(trimmed)
+            } else {
+                None
+            };
+            let valid_url_for_fit = if is_data_uri {
+                sniffed_tile_tokens.is_some()
+            } else {
+                !trimmed.is_empty()
+            };
+            match image_url.measured_tokens.filter(|&n| n > 0) {
+                Some(measured) if valid_url_for_fit => {
+                    tokens = tokens.saturating_add(measured);
+                }
+                _ => {
+                    let fallback = sniffed_tile_tokens.unwrap_or(DEFAULT_IMAGE_TOKEN_ESTIMATE);
+                    tokens = tokens.saturating_add(fallback);
+                    unmeasured += 1;
+                }
+            }
+        }
+    }
+    (tokens, unmeasured)
+}
 
 /// Estimate tokens for a string (never returns 0).
 pub fn estimate_tokens(text: &str) -> usize {
     estimate_content_tokens(text).max(1)
 }
 
-/// Estimate the token cost of a single message, including text, images,
-/// reasoning content, sender name, tool call ID, and tool calls.
-pub fn estimate_message_tokens(msg: &crate::api::types::Message) -> usize {
-    let mut total = estimate_tokens_with_overhead(&msg.content.text_all(), 4)
-        + msg.content.image_count() * DEFAULT_IMAGE_TOKEN_ESTIMATE;
+/// Measure calibrated token cost of a single message for context-fit checks,
+/// recording whether `chars/N` heuristic fallback or unmeasured images occurred.
+pub fn measure_message_tokens_for_fit(msg: &crate::api::types::Message) -> TokenFitMeasurement {
+    let mut used_heuristic = false;
+    let (_, text_cal, text_heur) = cached_raw_and_calibrated_tokens(&msg.content.text_all());
+    used_heuristic |= text_heur;
+    let (img_tokens, unmeasured_images) = estimate_content_image_tokens(&msg.content);
+    let mut total = text_cal + 4 + img_tokens;
     if let Some(ref reasoning) = msg.reasoning_content {
-        total += estimate_content_tokens(reasoning);
+        let (_, cal, h) = cached_raw_and_calibrated_tokens(reasoning);
+        total += cal;
+        used_heuristic |= h;
     }
     if let Some(ref name) = msg.name {
-        total += estimate_content_tokens(name);
+        let (_, cal, h) = cached_raw_and_calibrated_tokens(name);
+        total += cal;
+        used_heuristic |= h;
     }
     if let Some(ref tool_call_id) = msg.tool_call_id {
-        total += estimate_content_tokens(tool_call_id);
+        let (_, cal, h) = cached_raw_and_calibrated_tokens(tool_call_id);
+        total += cal;
+        used_heuristic |= h;
     }
     if let Some(ref tool_calls) = msg.tool_calls {
         for call in tool_calls {
-            total += 10; // Overhead per tool call
-            total += estimate_content_tokens(&call.id);
-            total += estimate_content_tokens(&call.function.name);
-            total += estimate_content_tokens(&call.function.arguments);
+            total += 10;
+            let (_, id_cal, h1) = cached_raw_and_calibrated_tokens(&call.id);
+            let (_, fn_cal, h2) = cached_raw_and_calibrated_tokens(&call.function.name);
+            let (_, arg_cal, h3) = cached_raw_and_calibrated_tokens(&call.function.arguments);
+            total += id_cal + fn_cal + arg_cal;
+            used_heuristic |= h1 || h2 || h3;
         }
     }
-    total
+    TokenFitMeasurement {
+        tokens: total,
+        used_heuristic_fallback: used_heuristic,
+        unmeasured_images,
+    }
+}
+
+/// Measure calibrated tokens across a message slice for context-fit admission.
+pub fn measure_messages_tokens_for_fit(
+    messages: &[crate::api::types::Message],
+) -> TokenFitMeasurement {
+    let mut out = TokenFitMeasurement::default();
+    for msg in messages {
+        let one = measure_message_tokens_for_fit(msg);
+        out.tokens = out.tokens.saturating_add(one.tokens);
+        out.used_heuristic_fallback |= one.used_heuristic_fallback;
+        out.unmeasured_images = out.unmeasured_images.saturating_add(one.unmeasured_images);
+    }
+    out
+}
+
+/// Estimate the token cost of a single message, including text, images,
+/// reasoning content, sender name, tool call ID, and tool calls.
+pub fn estimate_message_tokens(msg: &crate::api::types::Message) -> usize {
+    measure_message_tokens_for_fit(msg).tokens
 }
 
 /// Estimate tokens for a list of messages
@@ -734,11 +1190,13 @@ pub fn estimate_messages_tokens(messages: &[crate::api::types::Message]) -> usiz
     messages.iter().map(estimate_message_tokens).sum()
 }
 
-/// Estimate the token count of tool definitions sent via native function calling.
-/// vLLM/OpenAI count these as input tokens, so they must be included in budget calculations.
-pub fn estimate_tool_definitions_tokens(tools: &[crate::api::types::ToolDefinition]) -> usize {
-    let (backend_key, _) = tokenizer().current_backend_and_state();
-    let mut total = 0;
+/// Measure calibrated tokens across tool definitions for context-fit checks.
+pub fn measure_tool_definitions_tokens_for_fit(
+    tools: &[crate::api::types::ToolDefinition],
+) -> TokenFitMeasurement {
+    let (backend_key, _) = current_backend_and_state_for_ctx();
+    let mut total = 0usize;
+    let mut used_heuristic = false;
     for tool in tools {
         let schema_str = serde_json::to_string(&tool.function.parameters).unwrap_or_default();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -748,19 +1206,20 @@ pub fn estimate_tool_definitions_tokens(tools: &[crate::api::types::ToolDefiniti
         let key = (backend_key, hasher.finish());
 
         if let Ok(cache) = tool_token_cache().lock() {
-            if let Some((n, d, s, cached)) = cache.get(&key) {
+            if let Some((n, d, s, cached, cached_heur)) = cache.get(&key) {
                 if n == &tool.function.name && d == &tool.function.description && s == &schema_str {
                     total += *cached;
+                    used_heuristic |= *cached_heur;
                     continue;
                 }
             }
         }
 
-        // Each tool definition has overhead + name + description + parameter schema
-        let one = 10
-            + estimate_tokens(&tool.function.name)
-            + estimate_tokens(&tool.function.description)
-            + estimate_tokens(&schema_str);
+        let (_, name_cal, h1) = cached_raw_and_calibrated_tokens(&tool.function.name);
+        let (_, desc_cal, h2) = cached_raw_and_calibrated_tokens(&tool.function.description);
+        let (_, schema_cal, h3) = cached_raw_and_calibrated_tokens(&schema_str);
+        let one_heur = h1 || h2 || h3;
+        let one = 10 + name_cal.max(1) + desc_cal.max(1) + schema_cal.max(1);
         if let Ok(mut cache) = tool_token_cache().lock() {
             if cache.len() >= 1024 {
                 cache.clear();
@@ -772,16 +1231,28 @@ pub fn estimate_tool_definitions_tokens(tools: &[crate::api::types::ToolDefiniti
                     tool.function.description.clone(),
                     schema_str,
                     one,
+                    one_heur,
                 ),
             );
         }
         total += one;
+        used_heuristic |= one_heur;
     }
-    total
+    TokenFitMeasurement {
+        tokens: total,
+        used_heuristic_fallback: used_heuristic,
+        unmeasured_images: 0,
+    }
+}
+
+/// Estimate the token count of tool definitions sent via native function calling.
+/// vLLM/OpenAI count these as input tokens, so they must be included in budget calculations.
+pub fn estimate_tool_definitions_tokens(tools: &[crate::api::types::ToolDefinition]) -> usize {
+    measure_tool_definitions_tokens_for_fit(tools).tokens
 }
 
 #[inline]
-fn cached_raw_and_calibrated_tokens(content: &str) -> (usize, usize) {
+fn cached_raw_and_calibrated_tokens(content: &str) -> TokenCacheValue {
     #[cfg(test)]
     {
         let isolated_tok = TEST_ISOLATED_CTX.with(|cell| {
@@ -794,22 +1265,22 @@ fn cached_raw_and_calibrated_tokens(content: &str) -> (usize, usize) {
             let hash = hash_content(content);
             let len = content.len();
             let key = (backend_key, hash, len);
-            if let Some(pair) = TEST_ISOLATED_CTX.with(|cell| {
+            if let Some(entry) = TEST_ISOLATED_CTX.with(|cell| {
                 cell.borrow()
                     .as_ref()
                     .and_then(|ctx| ctx.token_cache.get(&key).copied())
             }) {
-                return pair;
+                return entry;
             }
-            let raw = state.count(content);
+            let (raw, used_heuristic) = state.count_checked(content);
             let calibrated = apply_code_calibration(raw, content);
-            let pair = (raw, calibrated);
+            let entry = (raw, calibrated, used_heuristic);
             TEST_ISOLATED_CTX.with(|cell| {
                 if let Some(ctx) = cell.borrow_mut().as_mut() {
-                    ctx.token_cache.insert(key, pair);
+                    ctx.token_cache.insert(key, entry);
                 }
             });
-            return pair;
+            return entry;
         }
     }
     let (backend_key, state) = tokenizer().current_backend_and_state();
@@ -818,22 +1289,22 @@ fn cached_raw_and_calibrated_tokens(content: &str) -> (usize, usize) {
     let key = (backend_key, hash, len);
 
     if let Ok(cache) = token_cache().read() {
-        if let Some(&pair) = cache.get(&key) {
-            return pair;
+        if let Some(&entry) = cache.get(&key) {
+            return entry;
         }
     }
 
-    let raw = state.count(content);
+    let (raw, used_heuristic) = state.count_checked(content);
     let calibrated = apply_code_calibration(raw, content);
-    let pair = (raw, calibrated);
+    let entry = (raw, calibrated, used_heuristic);
 
     if let Ok(mut cache) = token_cache().write() {
         if cache.len() >= MAX_CACHE_ENTRIES {
             cache.clear();
         }
-        cache.insert(key, pair);
+        cache.insert(key, entry);
     }
-    pair
+    entry
 }
 
 /// Estimate uncalibrated raw BPE tokens for a string without the `1.10x`
@@ -843,29 +1314,62 @@ pub fn estimate_raw_content_tokens(content: &str) -> usize {
     cached_raw_and_calibrated_tokens(content).0
 }
 
-/// Estimate uncalibrated raw BPE tokens for a single message.
-pub fn estimate_raw_message_tokens(msg: &crate::api::types::Message) -> usize {
-    let mut total = estimate_raw_content_tokens(&msg.content.text_all())
-        + 4
-        + msg.content.image_count() * DEFAULT_IMAGE_TOKEN_ESTIMATE;
+/// Measure uncalibrated raw tokens for a single message for context-fit checks.
+pub fn measure_raw_message_tokens_for_fit(msg: &crate::api::types::Message) -> TokenFitMeasurement {
+    let mut used_heuristic = false;
+    let (text_raw, _, text_heur) = cached_raw_and_calibrated_tokens(&msg.content.text_all());
+    used_heuristic |= text_heur;
+    let (img_tokens, unmeasured_images) = estimate_content_image_tokens(&msg.content);
+    let mut total = text_raw + 4 + img_tokens;
     if let Some(ref reasoning) = msg.reasoning_content {
-        total += estimate_raw_content_tokens(reasoning);
+        let (raw, _, h) = cached_raw_and_calibrated_tokens(reasoning);
+        total += raw;
+        used_heuristic |= h;
     }
     if let Some(ref name) = msg.name {
-        total += estimate_raw_content_tokens(name);
+        let (raw, _, h) = cached_raw_and_calibrated_tokens(name);
+        total += raw;
+        used_heuristic |= h;
     }
     if let Some(ref tool_call_id) = msg.tool_call_id {
-        total += estimate_raw_content_tokens(tool_call_id);
+        let (raw, _, h) = cached_raw_and_calibrated_tokens(tool_call_id);
+        total += raw;
+        used_heuristic |= h;
     }
     if let Some(ref tool_calls) = msg.tool_calls {
         for call in tool_calls {
             total += 10;
-            total += estimate_raw_content_tokens(&call.id);
-            total += estimate_raw_content_tokens(&call.function.name);
-            total += estimate_raw_content_tokens(&call.function.arguments);
+            let (id_raw, _, h1) = cached_raw_and_calibrated_tokens(&call.id);
+            let (fn_raw, _, h2) = cached_raw_and_calibrated_tokens(&call.function.name);
+            let (arg_raw, _, h3) = cached_raw_and_calibrated_tokens(&call.function.arguments);
+            total += id_raw + fn_raw + arg_raw;
+            used_heuristic |= h1 || h2 || h3;
         }
     }
-    total
+    TokenFitMeasurement {
+        tokens: total,
+        used_heuristic_fallback: used_heuristic,
+        unmeasured_images,
+    }
+}
+
+/// Measure uncalibrated raw tokens across a message slice for context-fit admission.
+pub fn measure_raw_messages_tokens_for_fit(
+    messages: &[crate::api::types::Message],
+) -> TokenFitMeasurement {
+    let mut out = TokenFitMeasurement::default();
+    for msg in messages {
+        let one = measure_raw_message_tokens_for_fit(msg);
+        out.tokens = out.tokens.saturating_add(one.tokens);
+        out.used_heuristic_fallback |= one.used_heuristic_fallback;
+        out.unmeasured_images = out.unmeasured_images.saturating_add(one.unmeasured_images);
+    }
+    out
+}
+
+/// Estimate uncalibrated raw BPE tokens for a single message.
+pub fn estimate_raw_message_tokens(msg: &crate::api::types::Message) -> usize {
+    measure_raw_message_tokens_for_fit(msg).tokens
 }
 
 /// Estimate uncalibrated raw BPE tokens across a message slice.
@@ -873,10 +1377,13 @@ pub fn estimate_raw_messages_tokens(messages: &[crate::api::types::Message]) -> 
     messages.iter().map(estimate_raw_message_tokens).sum()
 }
 
-/// Estimate uncalibrated raw BPE tokens across tool definitions.
-pub fn estimate_raw_tool_definitions_tokens(tools: &[crate::api::types::ToolDefinition]) -> usize {
-    let (backend_key, _) = tokenizer().current_backend_and_state();
-    let mut total = 0;
+/// Measure uncalibrated raw tokens across tool definitions for context-fit checks.
+pub fn measure_raw_tool_definitions_tokens_for_fit(
+    tools: &[crate::api::types::ToolDefinition],
+) -> TokenFitMeasurement {
+    let (backend_key, _) = current_backend_and_state_for_ctx();
+    let mut total = 0usize;
+    let mut used_heuristic = false;
     for tool in tools {
         let schema_str = serde_json::to_string(&tool.function.parameters).unwrap_or_default();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -886,18 +1393,20 @@ pub fn estimate_raw_tool_definitions_tokens(tools: &[crate::api::types::ToolDefi
         let key = (backend_key, hasher.finish());
 
         if let Ok(cache) = raw_tool_token_cache().lock() {
-            if let Some((n, d, s, cached)) = cache.get(&key) {
+            if let Some((n, d, s, cached, cached_heur)) = cache.get(&key) {
                 if n == &tool.function.name && d == &tool.function.description && s == &schema_str {
                     total += *cached;
+                    used_heuristic |= *cached_heur;
                     continue;
                 }
             }
         }
 
-        let one = 10
-            + estimate_raw_content_tokens(&tool.function.name).max(1)
-            + estimate_raw_content_tokens(&tool.function.description).max(1)
-            + estimate_raw_content_tokens(&schema_str).max(1);
+        let (name_raw, _, h1) = cached_raw_and_calibrated_tokens(&tool.function.name);
+        let (desc_raw, _, h2) = cached_raw_and_calibrated_tokens(&tool.function.description);
+        let (schema_raw, _, h3) = cached_raw_and_calibrated_tokens(&schema_str);
+        let one_heur = h1 || h2 || h3;
+        let one = 10 + name_raw.max(1) + desc_raw.max(1) + schema_raw.max(1);
         if let Ok(mut cache) = raw_tool_token_cache().lock() {
             if cache.len() >= 1024 {
                 cache.clear();
@@ -909,12 +1418,42 @@ pub fn estimate_raw_tool_definitions_tokens(tools: &[crate::api::types::ToolDefi
                     tool.function.description.clone(),
                     schema_str,
                     one,
+                    one_heur,
                 ),
             );
         }
         total += one;
+        used_heuristic |= one_heur;
     }
-    total
+    TokenFitMeasurement {
+        tokens: total,
+        used_heuristic_fallback: used_heuristic,
+        unmeasured_images: 0,
+    }
+}
+
+/// Estimate uncalibrated raw BPE tokens across tool definitions.
+pub fn estimate_raw_tool_definitions_tokens(tools: &[crate::api::types::ToolDefinition]) -> usize {
+    measure_raw_tool_definitions_tokens_for_fit(tools).tokens
+}
+
+/// Measure `(raw_fit, calibrated_fit)` across messages + optional tool definitions
+/// for context-window admission (`AGENTS.md` Rule 4).
+pub fn measure_raw_and_calibrated_input_tokens_for_fit(
+    messages: &[crate::api::types::Message],
+    tools: Option<&[crate::api::types::ToolDefinition]>,
+) -> (TokenFitMeasurement, TokenFitMeasurement) {
+    let mut raw = measure_raw_messages_tokens_for_fit(messages);
+    let mut cal = measure_messages_tokens_for_fit(messages);
+    if let Some(tools) = tools {
+        let raw_t = measure_raw_tool_definitions_tokens_for_fit(tools);
+        let cal_t = measure_tool_definitions_tokens_for_fit(tools);
+        raw.tokens = raw.tokens.saturating_add(raw_t.tokens);
+        raw.used_heuristic_fallback |= raw_t.used_heuristic_fallback;
+        cal.tokens = cal.tokens.saturating_add(cal_t.tokens);
+        cal.used_heuristic_fallback |= cal_t.used_heuristic_fallback;
+    }
+    (raw, cal)
 }
 
 /// Estimate tokens for raw content.

@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -672,6 +672,83 @@ pub enum PrivacyError {
     /// Foreground consent request omitted a user-facing reason.
     #[error("foreground consent request requires a non-empty reason")]
     InvalidConsentReason,
+    /// Redirect or DNS-rebinding attempt was blocked by socket outcome inspection.
+    #[error("network socket outcome blocked ({kind}): {detail}")]
+    SocketPolicyViolation {
+        /// Violation class (`redirect_blocked`, `dns_rebind_blocked`, `unexpected_cloud_egress`).
+        kind: &'static str,
+        /// Diagnostic detail.
+        detail: String,
+    },
+    /// Air-Gap Hard Lock refused to start a transfer or timed out awaiting transfer quiescence.
+    #[error("air-gap policy controller blocked transfer or quiescence timed out: {reason}")]
+    AirGapQuiescenceFailed {
+        /// Diagnostic detail.
+        reason: String,
+    },
+}
+
+/// Measurement posture of OS-level network sockets (`URLSession` / `NWPathMonitor` / `OkHttp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OsSocketMeasurementState {
+    /// OS-level network sockets have not yet reported telemetry to the Rust core.
+    #[default]
+    Unmeasured,
+    /// OS socket layer reported `0` outbound and inbound bytes across all sockets.
+    MeasuredZero,
+    /// OS socket layer reported authorized private-LAN or pinned-model bytes only (`0` cloud bytes).
+    MeasuredLanOrPinnedOnly,
+    /// OS socket layer observed unexpected external cloud bytes or socket policy violation.
+    MeasuredCloudNonZero,
+}
+
+/// Real network socket telemetry outcome reported by iOS (`URLSession`) or Android (`OkHttp`)
+/// into [`PrivacyLedger::record_socket_outcome`] via `sw_mobile_record_network_outcome`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkSocketOutcome {
+    /// Target HTTP(S) endpoint URL for the socket operation (if applicable).
+    #[serde(default, alias = "url", alias = "endpoint")]
+    pub endpoint_url: Option<String>,
+    /// Declared [`EgressPurpose`] of the socket operation.
+    #[serde(default)]
+    pub purpose: Option<EgressPurpose>,
+    /// Actual bytes transmitted over the OS socket.
+    #[serde(default, alias = "bytes_sent", alias = "sent_bytes")]
+    pub tx_bytes: u64,
+    /// Actual bytes received over the OS socket.
+    #[serde(default, alias = "bytes_received", alias = "received_bytes")]
+    pub rx_bytes: u64,
+    /// Observed HTTP response status code (if an HTTP response arrived).
+    #[serde(default, alias = "status_code")]
+    pub http_status: Option<u16>,
+    /// Resolved peer IP literal observed at socket connect time (checked for DNS rebinding).
+    #[serde(default, alias = "peer_ip")]
+    pub resolved_ip: Option<String>,
+    /// `true` when the platform HTTP client blocked an HTTP `3xx` redirect.
+    #[serde(default, alias = "redirect_blocked")]
+    pub blocked_redirect: bool,
+    /// `true` when the platform DNS/socket hook blocked a DNS-rebinding resolution.
+    #[serde(default, alias = "dns_rebind_blocked")]
+    pub blocked_dns_rebind: bool,
+    /// Optional authoritative report from the platform socket monitor confirming zero OS socket bytes.
+    #[serde(default, alias = "zero_egress_measured")]
+    pub os_socket_measured_zero: Option<bool>,
+    /// Optional count of currently in-flight OS socket transfers.
+    #[serde(default, alias = "in_flight_transfers")]
+    pub active_transfers: Option<u64>,
+    /// When `Some(true)`, engages the Air-Gap Hard Lock, closes any verified download window,
+    /// and transitions to `SovereignDeviceOnly`.
+    #[serde(default, alias = "engage_air_gap_hard_lock", alias = "lock_air_gap")]
+    pub air_gap_hard_lock_transition: Option<bool>,
+    /// When `Some(true)`, explicitly unlocks the one-shot verified HuggingFace download window;
+    /// when `Some(false)`, closes it immediately.
+    #[serde(default)]
+    pub unlock_verified_download_window: Option<bool>,
+}
+
+const fn default_quiescent_true() -> bool {
+    true
 }
 
 /// Honest OS-level whole-app network socket egress measurement state (`AGENTS.md` Rule 3).
@@ -802,6 +879,11 @@ impl AirGapPolicyController {
         Self::with_hard_locked(true)
     }
 
+    /// Create a new [`AirGapPolicyController`] initialized from a [`PrivacyMode`].
+    pub fn for_mode(initial_mode: PrivacyMode) -> Self {
+        Self::with_hard_locked(initial_mode == PrivacyMode::SovereignDeviceOnly)
+    }
+
     /// Create a new [`AirGapPolicyController`] with an explicit initial `hard_locked` state.
     pub fn with_hard_locked(hard_locked: bool) -> Self {
         Self {
@@ -835,6 +917,104 @@ impl AirGapPolicyController {
             .unwrap_or_else(|e| e.into_inner())
             .active
             .len()
+    }
+
+    /// Alias for [`Self::active_transfer_count`] used by FFI / socket telemetry.
+    pub fn active_transfers(&self) -> usize {
+        self.active_transfer_count()
+    }
+
+    /// Alias for [`Self::policy_epoch`].
+    pub fn cancel_epoch(&self) -> u64 {
+        self.policy_epoch()
+    }
+
+    /// Returns `true` when zero network transfers are currently active.
+    pub fn is_quiescent(&self) -> bool {
+        self.active_transfer_count() == 0
+    }
+
+    /// Permit authorized LAN or pinned-download transfers (`hard_locked = false`).
+    pub fn allow_authorized_transfers(&self) {
+        self.set_hard_locked(false);
+    }
+
+    /// Engage the Air-Gap Hard Lock immediately, tripping every active transfer's `cancel_token`.
+    pub fn engage_hard_lock(&self) -> u64 {
+        self.set_hard_locked(true)
+    }
+
+    /// Begin a standalone tracked transfer, failing closed if the Air-Gap Hard Lock is engaged.
+    pub fn begin_scoped_transfer(&self) -> Result<ScopedAirGapTransferGuard, PrivacyError> {
+        let mut table = self
+            .inner
+            .transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.inner.hard_locked.load(Ordering::Acquire) {
+            return Err(PrivacyError::AirGapQuiescenceFailed {
+                reason: "cannot start network transfer while Air-Gap Hard Lock is engaged"
+                    .to_string(),
+            });
+        }
+        let transfer_id = table.next_transfer_id;
+        table.next_transfer_id = table.next_transfer_id.saturating_add(1);
+        let cancel_token = Arc::new(AtomicBool::new(false));
+        let epoch = self.inner.policy_epoch.load(Ordering::Acquire);
+        table.active.push(ActiveTransferEntry {
+            transfer_id,
+            purpose: EgressPurpose::LanPairing,
+            cancel_token: Arc::clone(&cancel_token),
+        });
+        drop(table);
+        Ok(ScopedAirGapTransferGuard {
+            guard: ActiveTransferGuard {
+                controller: self.clone(),
+                transfer_id,
+                purpose: EgressPurpose::LanPairing,
+                policy_epoch_at_start: epoch,
+                cancel_token,
+            },
+        })
+    }
+
+    /// Engage the Air-Gap Hard Lock and block up to `timeout` until `active_transfers == 0`.
+    pub fn engage_hard_lock_and_await_quiescence(
+        &self,
+        timeout: Duration,
+    ) -> Result<u64, PrivacyError> {
+        let started = Instant::now();
+        let mut table = self
+            .inner
+            .transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.inner.hard_locked.store(true, Ordering::SeqCst);
+        let epoch = self.inner.policy_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        for entry in &table.active {
+            entry.cancel_token.store(true, Ordering::Release);
+        }
+        let deadline = started + timeout;
+        while !table.active.is_empty() {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(PrivacyError::AirGapQuiescenceFailed {
+                    reason: format!(
+                        "{} transfer(s) remained active after {:?} hard-lock drain window",
+                        table.active.len(),
+                        timeout
+                    ),
+                });
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (guard, _) = self
+                .inner
+                .quiescence_cv
+                .wait_timeout(table, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            table = guard;
+        }
+        Ok(epoch)
     }
 
     /// Atomically update `hard_locked`, increment `policy_epoch`, and (when locking) trip
@@ -1036,6 +1216,39 @@ impl Drop for ActiveTransferGuard {
     }
 }
 
+/// RAII transfer guard returned by [`AirGapPolicyController::begin_scoped_transfer`].
+#[derive(Debug)]
+pub struct ScopedAirGapTransferGuard {
+    guard: ActiveTransferGuard,
+}
+
+impl ScopedAirGapTransferGuard {
+    /// Returns `true` if the Air-Gap Hard Lock was engaged after this transfer started.
+    pub fn is_cancelled(&self) -> bool {
+        self.guard.is_cancelled()
+    }
+}
+
+/// Fail-closed metric wrapper used by [`StrictPrivacySnapshot`] (`P1 #7`).
+///
+/// Missing, unmeasured, or corrupted privacy/security fields resolve strictly to
+/// [`StrictPrivacyMetric::UnknownBlocked`] — **never** `0 B`!
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "status", content = "value")]
+pub enum StrictPrivacyMetric<T> {
+    /// Verified measured value from an authoritative runtime or OS-socket source.
+    Measured(T),
+    /// Field was missing, unmeasured, or invalid — fail-closed (`UNKNOWN / BLOCKED`, never `0 B`).
+    UnknownBlocked,
+}
+
+impl<T> StrictPrivacyMetric<T> {
+    /// Returns `true` when this metric holds an authoritative [`Self::Measured`] value.
+    pub const fn is_measured(&self) -> bool {
+        matches!(self, Self::Measured(_))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct AttachedControllerLink(AirGapPolicyController);
 
@@ -1084,6 +1297,26 @@ pub struct StrictPrivacySnapshot {
 }
 
 impl StrictPrivacySnapshot {
+    /// Construct an honest [`StrictPrivacySnapshot`] directly from a live [`PrivacyLedger`].
+    pub fn from_ledger(ledger: &PrivacyLedger) -> Self {
+        let os_state = ledger.os_socket_measurement_state.normalized();
+        let whole_app_verified = ledger.privacy_mode == PrivacyMode::SovereignDeviceOnly
+            && ledger.cloud_bytes_sent == 0
+            && ledger.cloud_bytes_received == 0
+            && ledger.lan_bytes_sent == 0
+            && ledger.lan_bytes_received == 0
+            && ledger.pinned_download_bytes_received == 0
+            && os_state.is_verified_zero();
+        Self {
+            privacy_mode: ledger.privacy_mode,
+            cloud_bytes_sent: ledger.cloud_bytes_sent,
+            air_gap_locked: ledger.air_gap_locked,
+            os_socket_measurement_state: os_state,
+            core_only_cloud_bytes_sent: ledger.core_only_cloud_bytes_sent,
+            whole_app_zero_egress_verified: whole_app_verified,
+        }
+    }
+
     /// Decode a privacy snapshot from JSON in strict fail-closed mode.
     ///
     /// Rejects any payload missing `privacy_mode`, `cloud_bytes_sent`, `air_gap_locked`,
@@ -1231,13 +1464,22 @@ impl StrictPrivacySnapshot {
 pub struct PrivacyLedger {
     /// Active privacy mode (`SovereignDeviceOnly` by default).
     pub privacy_mode: PrivacyMode,
-    /// Total bytes transmitted to external cloud hosts by the Rust core (ALWAYS `0` in `SovereignDeviceOnly`).
+    /// Total cloud bytes transmitted across core + reported OS sockets (ALWAYS `0` in `SovereignDeviceOnly`).
     pub cloud_bytes_sent: u64,
     /// Explicit alias distinguishing Rust-core cloud byte accounting from OS socket measurement (`AGENTS.md` Rule 3).
     #[serde(default)]
     pub core_only_cloud_bytes_sent: u64,
+    /// Total cloud bytes received across reported OS sockets.
+    #[serde(default)]
+    pub cloud_bytes_received: u64,
     /// Total bytes transmitted to user-paired private LAN nodes.
     pub lan_bytes_sent: u64,
+    /// Total bytes received from user-paired private LAN nodes.
+    #[serde(default)]
+    pub lan_bytes_received: u64,
+    /// Total bytes received from explicit user-unlocked pinned SHA-256 model downloads.
+    #[serde(default)]
+    pub pinned_download_bytes_received: u64,
     /// Enforces on-device speech recognition / TTS only (`true` by default).
     pub on_device_voice_only: bool,
     /// Cryptographically verified on-device models registered on this device.
@@ -1250,6 +1492,12 @@ pub struct PrivacyLedger {
     /// Cumulative count of authorized read-only Social Airlock pulls.
     #[serde(default)]
     pub social_readonly_pulls: u64,
+    /// Cumulative count of HTTP `3xx` redirects blocked by the platform socket layer.
+    #[serde(default)]
+    pub redirect_blocks: u64,
+    /// Cumulative count of DNS-rebinding attempts blocked by the platform socket layer.
+    #[serde(default)]
+    pub dns_rebind_blocks: u64,
     /// Whether the explicit user-initiated pinned HuggingFace model download window is currently unlocked
     /// (`false` by default — strict Air-Gap Hard Lock blocks even pinned HF downloads until explicitly unlocked!).
     #[serde(default)]
@@ -1257,9 +1505,18 @@ pub struct PrivacyLedger {
     /// Whether the authoritative Air-Gap Hard Lock is active (`privacy_mode == SovereignDeviceOnly && !verified_download_window_unlocked`).
     #[serde(default = "default_air_gap_locked")]
     pub air_gap_locked: bool,
+    /// Count of currently active OS socket transfers reported to this ledger.
+    #[serde(default)]
+    pub active_socket_transfers: u64,
+    /// `true` when zero network transfers are currently in flight.
+    #[serde(default = "default_quiescent_true")]
+    pub air_gap_quiescent: bool,
     /// Honest whole-app OS socket TX byte measurement posture (`UnmeasuredPlatform` by default until OS socket monitor reports).
     #[serde(default)]
     pub os_socket_measurement_state: OsSocketEgressState,
+    /// Coarse OS-level socket classification updated by [`Self::record_socket_outcome`].
+    #[serde(default)]
+    pub os_socket_posture: OsSocketMeasurementState,
     /// `true` **iff** `privacy_mode == SovereignDeviceOnly && cloud_bytes_sent == 0 && matches!(os_socket_measurement_state, OsSocketEgressState::MeasuredZero { os_tx_bytes: 0 })`.
     #[serde(default)]
     pub whole_app_zero_egress_verified: bool,
@@ -1288,15 +1545,23 @@ impl PrivacyLedger {
             privacy_mode,
             cloud_bytes_sent: 0,
             core_only_cloud_bytes_sent: 0,
+            cloud_bytes_received: 0,
             lan_bytes_sent: 0,
+            lan_bytes_received: 0,
+            pinned_download_bytes_received: 0,
             on_device_voice_only: true,
             verified_models: Vec::new(),
             egress_blocks: 0,
             social_readonly_bytes_received: 0,
             social_readonly_pulls: 0,
+            redirect_blocks: 0,
+            dns_rebind_blocks: 0,
             verified_download_window_unlocked: false,
             air_gap_locked: privacy_mode == PrivacyMode::SovereignDeviceOnly,
+            active_socket_transfers: 0,
+            air_gap_quiescent: true,
             os_socket_measurement_state: OsSocketEgressState::UnmeasuredPlatform,
+            os_socket_posture: OsSocketMeasurementState::Unmeasured,
             whole_app_zero_egress_verified: false,
             granted_interfaces: Vec::new(),
             consent_blocks: 0,
@@ -1315,9 +1580,19 @@ impl PrivacyLedger {
     fn sync_telemetry_invariants(&mut self) {
         self.os_socket_measurement_state = self.os_socket_measurement_state.normalized();
         self.core_only_cloud_bytes_sent = self.cloud_bytes_sent;
+        self.air_gap_quiescent = self.active_socket_transfers == 0;
         self.air_gap_locked = (self.privacy_mode == PrivacyMode::SovereignDeviceOnly
             && !self.verified_download_window_unlocked)
             || self.is_policy_controller_hard_locked();
+        if self.cloud_bytes_sent > 0 || self.cloud_bytes_received > 0 {
+            self.os_socket_posture = OsSocketMeasurementState::MeasuredCloudNonZero;
+        } else if (self.lan_bytes_sent > 0
+            || self.lan_bytes_received > 0
+            || self.pinned_download_bytes_received > 0)
+            && self.os_socket_posture == OsSocketMeasurementState::MeasuredZero
+        {
+            self.os_socket_posture = OsSocketMeasurementState::MeasuredLanOrPinnedOnly;
+        }
         self.whole_app_zero_egress_verified = self.is_whole_app_zero_egress_verified();
     }
 
@@ -1362,20 +1637,74 @@ impl PrivacyLedger {
     /// Update the measured OS-level whole-app socket egress state and recompute
     /// `whole_app_zero_egress_verified` honestly (`AGENTS.md` Rule 3).
     pub fn set_os_socket_measurement_state(&mut self, state: OsSocketEgressState) {
-        self.os_socket_measurement_state = state.normalized();
+        let normalized = state.normalized();
+        self.os_socket_measurement_state = normalized;
+        self.os_socket_posture = match normalized {
+            OsSocketEgressState::UnmeasuredPlatform => OsSocketMeasurementState::Unmeasured,
+            OsSocketEgressState::MeasuredZero { .. } => {
+                if self.cloud_bytes_sent > 0 || self.cloud_bytes_received > 0 {
+                    OsSocketMeasurementState::MeasuredCloudNonZero
+                } else if self.lan_bytes_sent > 0
+                    || self.lan_bytes_received > 0
+                    || self.pinned_download_bytes_received > 0
+                {
+                    OsSocketMeasurementState::MeasuredLanOrPinnedOnly
+                } else {
+                    OsSocketMeasurementState::MeasuredZero
+                }
+            }
+            OsSocketEgressState::MeasuredNonZero { .. } => {
+                if self.cloud_bytes_sent > 0 || self.cloud_bytes_received > 0 {
+                    OsSocketMeasurementState::MeasuredCloudNonZero
+                } else {
+                    OsSocketMeasurementState::MeasuredLanOrPinnedOnly
+                }
+            }
+        };
         self.sync_telemetry_invariants();
     }
 
-    /// Returns `true` **iff** `privacy_mode == SovereignDeviceOnly && cloud_bytes_sent == 0 && matches!(os_socket_measurement_state, OsSocketEgressState::MeasuredZero { os_tx_bytes: 0 })`.
+    /// Returns `true` **iff** `privacy_mode == SovereignDeviceOnly`, zero cloud/LAN/pinned bytes
+    /// were observed, and `os_socket_measurement_state` is `MeasuredZero { os_tx_bytes: 0 }`.
     pub fn is_whole_app_zero_egress_verified(&self) -> bool {
         self.privacy_mode == PrivacyMode::SovereignDeviceOnly
             && self.cloud_bytes_sent == 0
+            && self.cloud_bytes_received == 0
+            && self.lan_bytes_sent == 0
+            && self.lan_bytes_received == 0
+            && self.pinned_download_bytes_received == 0
             && self.os_socket_measurement_state.is_verified_zero()
+    }
+
+    fn recompute_zero_egress_posture(&mut self) {
+        match self.os_socket_posture {
+            OsSocketMeasurementState::Unmeasured => {}
+            OsSocketMeasurementState::MeasuredZero => {
+                self.os_socket_measurement_state =
+                    OsSocketEgressState::MeasuredZero { os_tx_bytes: 0 };
+            }
+            OsSocketMeasurementState::MeasuredLanOrPinnedOnly => {
+                let tx = self.cloud_bytes_sent.saturating_add(self.lan_bytes_sent);
+                self.os_socket_measurement_state = OsSocketEgressState::from_measured_tx_bytes(tx);
+            }
+            OsSocketMeasurementState::MeasuredCloudNonZero => {
+                let tx = self
+                    .cloud_bytes_sent
+                    .saturating_add(self.lan_bytes_sent)
+                    .max(1);
+                self.os_socket_measurement_state =
+                    OsSocketEgressState::MeasuredNonZero { os_tx_bytes: tx };
+            }
+        }
+        self.sync_telemetry_invariants();
     }
 
     /// Returns `true` when operating in strict `SovereignDeviceOnly` mode with zero cloud egress.
     pub fn is_airgapped(&self) -> bool {
-        self.privacy_mode == PrivacyMode::SovereignDeviceOnly && self.cloud_bytes_sent == 0
+        self.privacy_mode == PrivacyMode::SovereignDeviceOnly
+            && self.cloud_bytes_sent == 0
+            && self.core_only_cloud_bytes_sent == 0
+            && self.cloud_bytes_received == 0
     }
 
     /// Update the active [`PrivacyMode`].
@@ -1388,6 +1717,23 @@ impl PrivacyLedger {
             self.verified_download_window_unlocked = false;
         }
         self.sync_telemetry_invariants();
+    }
+
+    /// Explicitly unlock the verified pinned-model download window for user-initiated
+    /// SHA-256-pinned HuggingFace GGUF downloads.
+    pub fn unlock_verified_download_window(&mut self) {
+        let _ = self.set_verified_download_window_unlocked(true);
+    }
+
+    /// Close the verified pinned-model download window immediately.
+    pub fn close_verified_download_window(&mut self) {
+        let _ = self.set_verified_download_window_unlocked(false);
+    }
+
+    /// Engage the Air-Gap Hard Lock: switch to `SovereignDeviceOnly` and reset
+    /// `verified_download_window_unlocked = false`.
+    pub fn lock_air_gap(&mut self) {
+        self.engage_air_gap_hard_lock();
     }
 
     /// Register or update a [`VerifiedModelBadge`] in the ledger.
@@ -1415,6 +1761,150 @@ impl PrivacyLedger {
             return Err(PrivacyError::LanEgressDisabled);
         }
         self.lan_bytes_sent = self.lan_bytes_sent.saturating_add(bytes);
+        self.recompute_zero_egress_posture();
+        Ok(())
+    }
+
+    /// Record an authoritative OS network socket outcome into the ledger, enforcing
+    /// redirect/DNS-rebinding blocks, Air-Gap Hard Lock transitions, and honest
+    /// `os_socket_measurement_state` / `whole_app_zero_egress_verified` accounting.
+    pub fn record_socket_outcome(
+        &mut self,
+        outcome: &NetworkSocketOutcome,
+    ) -> Result<(), PrivacyError> {
+        if let Some(unlock) = outcome.unlock_verified_download_window {
+            self.verified_download_window_unlocked = unlock;
+        }
+        if outcome.air_gap_hard_lock_transition == Some(true) {
+            self.lock_air_gap();
+        }
+        if let Some(active) = outcome.active_transfers {
+            self.active_socket_transfers = active;
+            self.air_gap_quiescent = active == 0;
+        }
+
+        if outcome.blocked_redirect {
+            self.redirect_blocks = self.redirect_blocks.saturating_add(1);
+            self.egress_blocks = self.egress_blocks.saturating_add(1);
+            self.recompute_zero_egress_posture();
+            return Err(PrivacyError::SocketPolicyViolation {
+                kind: "redirect_blocked",
+                detail: "HTTP 3xx redirect blocked by sovereign mobile socket policy".to_string(),
+            });
+        }
+
+        if outcome.blocked_dns_rebind {
+            self.dns_rebind_blocks = self.dns_rebind_blocks.saturating_add(1);
+            self.egress_blocks = self.egress_blocks.saturating_add(1);
+            self.recompute_zero_egress_posture();
+            return Err(PrivacyError::SocketPolicyViolation {
+                kind: "dns_rebind_blocked",
+                detail: "DNS rebinding blocked by sovereign mobile socket policy".to_string(),
+            });
+        }
+
+        // If a resolved peer IP was reported for a LAN operation, verify it is strictly
+        // loopback / RFC1918 / Tailscale CGNAT / IPv6 ULA (never IMDS or public internet).
+        if let Some(ref ip_raw) = outcome.resolved_ip {
+            let trimmed_ip = ip_raw.trim();
+            if !trimmed_ip.is_empty() {
+                let ip = IpAddr::from_str(trimmed_ip).map_err(|_| {
+                    self.dns_rebind_blocks = self.dns_rebind_blocks.saturating_add(1);
+                    self.egress_blocks = self.egress_blocks.saturating_add(1);
+                    PrivacyError::SocketPolicyViolation {
+                        kind: "dns_rebind_blocked",
+                        detail: format!("malformed resolved socket IP '{trimmed_ip}'"),
+                    }
+                })?;
+                let is_lan_purpose = matches!(
+                    outcome.purpose,
+                    Some(EgressPurpose::LanPairing | EgressPurpose::Inference)
+                );
+                if is_lan_purpose && !is_allowed_private_or_loopback_ip(ip) {
+                    self.dns_rebind_blocks = self.dns_rebind_blocks.saturating_add(1);
+                    self.egress_blocks = self.egress_blocks.saturating_add(1);
+                    self.recompute_zero_egress_posture();
+                    return Err(PrivacyError::SocketPolicyViolation {
+                        kind: "dns_rebind_blocked",
+                        detail: format!(
+                            "hostname resolved to non-LAN / IMDS IP '{ip}' during LAN operation"
+                        ),
+                    });
+                }
+            }
+        }
+
+        let classified_tier = outcome
+            .endpoint_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(classify_endpoint_privacy_tier);
+
+        if outcome.tx_bytes > 0 || outcome.rx_bytes > 0 {
+            match (outcome.purpose, classified_tier) {
+                (
+                    Some(EgressPurpose::VerifiedModelDownload),
+                    Some(EndpointPrivacyTier::HuggingFaceHub),
+                ) => {
+                    self.pinned_download_bytes_received = self
+                        .pinned_download_bytes_received
+                        .saturating_add(outcome.rx_bytes);
+                    if self.os_socket_posture != OsSocketMeasurementState::MeasuredCloudNonZero {
+                        self.os_socket_posture = OsSocketMeasurementState::MeasuredLanOrPinnedOnly;
+                    }
+                }
+                (
+                    _,
+                    Some(
+                        EndpointPrivacyTier::SovereignLoopback
+                        | EndpointPrivacyTier::PrivateLanCompute,
+                    ),
+                )
+                | (Some(EgressPurpose::LanPairing), None) => {
+                    if self.privacy_mode != PrivacyMode::AllowPrivateLanPairing {
+                        self.egress_blocks = self.egress_blocks.saturating_add(1);
+                        self.recompute_zero_egress_posture();
+                        return Err(PrivacyError::LanEgressDisabled);
+                    }
+                    self.lan_bytes_sent = self.lan_bytes_sent.saturating_add(outcome.tx_bytes);
+                    self.lan_bytes_received =
+                        self.lan_bytes_received.saturating_add(outcome.rx_bytes);
+                    if self.os_socket_posture != OsSocketMeasurementState::MeasuredCloudNonZero {
+                        self.os_socket_posture = OsSocketMeasurementState::MeasuredLanOrPinnedOnly;
+                    }
+                }
+                _ => {
+                    // Honest telemetry (`AGENTS.md` Rule 3): record observed external cloud bytes
+                    // immediately and mark `MeasuredCloudNonZero` before returning an error.
+                    self.cloud_bytes_sent = self.cloud_bytes_sent.saturating_add(outcome.tx_bytes);
+                    self.cloud_bytes_received =
+                        self.cloud_bytes_received.saturating_add(outcome.rx_bytes);
+                    self.egress_blocks = self.egress_blocks.saturating_add(1);
+                    self.os_socket_posture = OsSocketMeasurementState::MeasuredCloudNonZero;
+                    self.recompute_zero_egress_posture();
+                    return Err(PrivacyError::SocketPolicyViolation {
+                        kind: "unexpected_cloud_egress",
+                        detail: "OS socket layer reported external/unclassified network bytes"
+                            .to_string(),
+                    });
+                }
+            }
+        } else if outcome.os_socket_measured_zero == Some(true)
+            && self.cloud_bytes_sent == 0
+            && self.cloud_bytes_received == 0
+        {
+            if self.lan_bytes_sent == 0
+                && self.lan_bytes_received == 0
+                && self.pinned_download_bytes_received == 0
+            {
+                self.os_socket_posture = OsSocketMeasurementState::MeasuredZero;
+            } else {
+                self.os_socket_posture = OsSocketMeasurementState::MeasuredLanOrPinnedOnly;
+            }
+        }
+
+        self.recompute_zero_egress_posture();
         Ok(())
     }
 
@@ -1517,6 +2007,22 @@ impl PrivacyLedger {
             return Err(PrivacyError::AirGapBlocked { purpose });
         }
 
+        // P0 #4: Enforce `SovereignDeviceOnly` Air-Gap Hard Lock BEFORE `VerifiedModelDownload`!
+        // In `SovereignDeviceOnly`, every outbound request — including `VerifiedModelDownload` —
+        // is rejected unless the user has explicitly opened `verified_download_window_unlocked`.
+        if self.privacy_mode == PrivacyMode::SovereignDeviceOnly
+            && (purpose != EgressPurpose::VerifiedModelDownload
+                || !self.verified_download_window_unlocked)
+        {
+            self.egress_blocks = self.egress_blocks.saturating_add(1);
+            warn!(
+                purpose = ?purpose,
+                download_window_unlocked = self.verified_download_window_unlocked,
+                "air-gap hard lock blocked outbound egress in SovereignDeviceOnly mode"
+            );
+            return Err(PrivacyError::AirGapBlocked { purpose });
+        }
+
         if purpose == EgressPurpose::VerifiedModelDownload {
             if self.privacy_mode == PrivacyMode::SovereignDeviceOnly
                 && !self.verified_download_window_unlocked
@@ -1541,22 +2047,15 @@ impl PrivacyLedger {
             return Err(PrivacyError::UnpinnedModelDownload);
         }
 
-        match self.privacy_mode {
-            PrivacyMode::SovereignDeviceOnly => {
-                self.egress_blocks = self.egress_blocks.saturating_add(1);
-                warn!(purpose = ?purpose, "air-gap hard lock blocked outbound egress");
-                Err(PrivacyError::AirGapBlocked { purpose })
+        match parsed.tier {
+            EndpointPrivacyTier::SovereignLoopback | EndpointPrivacyTier::PrivateLanCompute => {
+                Ok(())
             }
-            PrivacyMode::AllowPrivateLanPairing => match parsed.tier {
-                EndpointPrivacyTier::SovereignLoopback | EndpointPrivacyTier::PrivateLanCompute => {
-                    Ok(())
-                }
-                other => {
-                    self.egress_blocks = self.egress_blocks.saturating_add(1);
-                    warn!(purpose = ?purpose, tier = ?other, "private LAN pairing blocked non-LAN host");
-                    Err(PrivacyError::PublicHostBlocked { tier: other })
-                }
-            },
+            other => {
+                self.egress_blocks = self.egress_blocks.saturating_add(1);
+                warn!(purpose = ?purpose, tier = ?other, "private LAN pairing blocked non-LAN host");
+                Err(PrivacyError::PublicHostBlocked { tier: other })
+            }
         }
     }
 
@@ -2014,6 +2513,35 @@ fn is_private_or_cgnat_ipv4(ip: Ipv4Addr) -> bool {
         || (a == 172 && (16..=31).contains(&b))
         || (a == 192 && b == 168)
         || (a == 100 && (64..=127).contains(&b))
+}
+
+fn is_allowed_private_or_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+                && !is_imds_ipv4(v4)
+                && (v4.is_loopback() || is_private_or_cgnat_ipv4(v4))
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_multicast() || is_imds_ipv6(v6) {
+                return false;
+            }
+            if v6.is_loopback() {
+                return true;
+            }
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return !is_imds_ipv4(mapped)
+                    && (mapped.is_loopback() || is_private_or_cgnat_ipv4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            if (seg0 & 0xffc0) == 0xfe80 || v6.segments()[..6] == [0, 0, 0, 0, 0, 0] {
+                return false;
+            }
+            (seg0 & 0xfe00) == 0xfc00
+        }
+    }
 }
 
 fn domain_matches_registrable(host: &str, registrable: &str) -> bool {
@@ -15472,5 +16000,88 @@ mod airlock_tests {
             "abandon", "abandon", "abandon", "About",
         ];
         assert!(looks_like_seed_phrase_words(&mixed));
+    }
+
+    #[test]
+    fn sovereign_airgap_gates_downloads_tracks_socket_outcomes_and_strict_snapshot_never_fakes_zero(
+    ) {
+        let mut ledger = PrivacyLedger::default();
+        assert!(!ledger.verified_download_window_unlocked);
+        assert_eq!(
+            ledger.os_socket_measurement_state,
+            OsSocketEgressState::UnmeasuredPlatform
+        );
+        assert_eq!(
+            ledger.os_socket_posture,
+            OsSocketMeasurementState::Unmeasured
+        );
+        assert!(!ledger.whole_app_zero_egress_verified);
+
+        // 1. P0 #4: SovereignDeviceOnly blocks VerifiedModelDownload until window is explicitly unlocked.
+        let pinned_fg = find_pinned_model("functiongemma-270m-it").expect("pinned fg");
+        assert!(matches!(
+            ledger.authorize_network_egress(pinned_fg.url, EgressPurpose::VerifiedModelDownload),
+            Err(PrivacyError::AirGapBlocked {
+                purpose: EgressPurpose::VerifiedModelDownload
+            })
+        ));
+        ledger.unlock_verified_download_window();
+        ledger
+            .authorize_network_egress(pinned_fg.url, EgressPurpose::VerifiedModelDownload)
+            .expect("explicitly unlocked verified download window permits pinned HTTPS model");
+        ledger.lock_air_gap();
+        assert!(!ledger.verified_download_window_unlocked);
+        assert!(matches!(
+            ledger.authorize_network_egress(pinned_fg.url, EgressPurpose::VerifiedModelDownload),
+            Err(PrivacyError::AirGapBlocked {
+                purpose: EgressPurpose::VerifiedModelDownload
+            })
+        ));
+
+        // 2. StrictPrivacySnapshot fails closed on unmeasured OS sockets & missing JSON fields (never 0 B).
+        let unmeasured_snap = StrictPrivacySnapshot::from_ledger(&ledger);
+        assert!(!unmeasured_snap.whole_app_zero_egress_verified);
+        assert!(matches!(
+            StrictPrivacySnapshot::classify_fail_closed("{}"),
+            StrictPrivacyClassification::UnknownBlocked { .. }
+        ));
+
+        // 3. Reporting MeasuredZero from OS sockets unlocks whole_app_zero_egress_verified == true.
+        ledger
+            .record_socket_outcome(&NetworkSocketOutcome {
+                os_socket_measured_zero: Some(true),
+                ..Default::default()
+            })
+            .expect("record measured zero");
+        assert_eq!(
+            ledger.os_socket_posture,
+            OsSocketMeasurementState::MeasuredZero
+        );
+        assert_eq!(
+            ledger.os_socket_measurement_state,
+            OsSocketEgressState::MeasuredZero { os_tx_bytes: 0 }
+        );
+        assert!(ledger.whole_app_zero_egress_verified);
+        let verified_snap = StrictPrivacySnapshot::from_ledger(&ledger);
+        assert!(verified_snap.whole_app_zero_egress_verified);
+
+        // 4. AirGapPolicyController cancels active transfers and awaits quiescence.
+        let ctrl = AirGapPolicyController::for_mode(PrivacyMode::AllowPrivateLanPairing);
+        assert!(!ctrl.is_hard_locked());
+        let xfer = ctrl.begin_scoped_transfer().expect("begin transfer");
+        assert_eq!(ctrl.active_transfers(), 1);
+        assert!(!xfer.is_cancelled());
+        let handle_ctrl = ctrl.clone();
+        let worker = std::thread::spawn(move || {
+            while !xfer.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            drop(xfer);
+        });
+        ctrl.engage_hard_lock_and_await_quiescence(Duration::from_secs(2))
+            .expect("quiesce active transfer");
+        worker.join().expect("join transfer worker");
+        assert_eq!(handle_ctrl.active_transfers(), 0);
+        assert!(handle_ctrl.begin_scoped_transfer().is_err());
     }
 }

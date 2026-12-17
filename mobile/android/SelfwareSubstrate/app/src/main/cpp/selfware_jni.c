@@ -3,10 +3,17 @@
  *
  * Maps `design.selfware.substrate.bridge.SelfwareCoreJni` external methods 1:1
  * onto the crash-safe C99 ABI in `crates/selfware-mobile/include/selfware_mobile.h`.
+ *
+ * All JNI string conversions use explicit UTF-16 (`GetStringChars` / `GetStringLength` /
+ * `NewString`) <-> standard RFC 3629 4-byte UTF-8 (surrogate pairs `U+10000..U+10FFFF`,
+ * `U+FFFD` replacement for lone surrogates and interior `U+0000`) rather than JNI
+ * Modified UTF-8.
  */
 
 #include <jni.h>
+#include <limits.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +28,8 @@
 
 #include "selfware_mobile.h"
 
+#define UTF16_STACK_FASTPATH_UNITS 512u
+
 typedef struct {
     JNIEnv *env;
     jobject callback_obj;
@@ -30,189 +39,267 @@ typedef struct {
     bool jni_exception_occurred;
 } JniTokenContext;
 
-static size_t decode_utf8_step(const unsigned char *p, uint32_t *out_cp) {
-    unsigned char b0 = p[0];
-    if (b0 < 0x80u) {
-        *out_cp = (uint32_t)b0;
-        return 1u;
+static void throw_oom(JNIEnv *env, const char *msg_ascii) {
+    if (env == NULL || (*env)->ExceptionCheck(env)) {
+        return;
     }
-    if ((b0 & 0xE0u) == 0xC0u) {
-        unsigned char b1 = p[1];
-        if (b0 >= 0xC2u && (b1 & 0xC0u) == 0x80u) {
-            *out_cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
-            return 2u;
-        }
-        *out_cp = 0xFFFDu;
-        return 1u;
-    }
-    if ((b0 & 0xF0u) == 0xE0u) {
-        unsigned char b1 = p[1];
-        if ((b1 & 0xC0u) == 0x80u) {
-            unsigned char b2 = p[2];
-            if ((b2 & 0xC0u) == 0x80u) {
-                uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12)
-                    | ((uint32_t)(b1 & 0x3Fu) << 6)
-                    | (uint32_t)(b2 & 0x3Fu);
-                if (cp >= 0x800u && (cp < 0xD800u || cp > 0xDFFFu)) {
-                    *out_cp = cp;
-                    return 3u;
-                }
+    jclass oom_cls = (*env)->FindClass(env, "java/lang/OutOfMemoryError");
+    if (oom_cls != NULL) {
+        /* ASCII literal message only; convert to UTF-16 explicitly for NewString. */
+        jchar buf[128];
+        jsize n = 0;
+        if (msg_ascii != NULL) {
+            while (msg_ascii[n] != '\0' && n < (jsize)(sizeof(buf) / sizeof(buf[0]))) {
+                buf[n] = (jchar)(unsigned char)msg_ascii[n];
+                ++n;
             }
         }
-        *out_cp = 0xFFFDu;
-        return 1u;
-    }
-    if ((b0 & 0xF8u) == 0xF0u && b0 <= 0xF4u) {
-        unsigned char b1 = p[1];
-        if ((b1 & 0xC0u) == 0x80u) {
-            unsigned char b2 = p[2];
-            if ((b2 & 0xC0u) == 0x80u) {
-                unsigned char b3 = p[3];
-                if ((b3 & 0xC0u) == 0x80u) {
-                    uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18)
-                        | ((uint32_t)(b1 & 0x3Fu) << 12)
-                        | ((uint32_t)(b2 & 0x3Fu) << 6)
-                        | (uint32_t)(b3 & 0x3Fu);
-                    if (cp >= 0x10000u && cp <= 0x10FFFFu) {
-                        *out_cp = cp;
-                        return 4u;
-                    }
+        jstring jmsg = (*env)->NewString(env, buf, n);
+        if (jmsg != NULL) {
+            jmethodID ctor = (*env)->GetMethodID(env, oom_cls, "<init>", "(Ljava/lang/String;)V");
+            if (ctor != NULL) {
+                jthrowable err_obj = (jthrowable)(*env)->NewObject(env, oom_cls, ctor, jmsg);
+                if (err_obj != NULL) {
+                    (*env)->Throw(env, err_obj);
+                    (*env)->DeleteLocalRef(env, err_obj);
                 }
             }
+            (*env)->DeleteLocalRef(env, jmsg);
         }
-        *out_cp = 0xFFFDu;
-        return 1u;
+        (*env)->DeleteLocalRef(env, oom_cls);
     }
-    *out_cp = 0xFFFDu;
-    return 1u;
 }
 
 /*
- * Convert standard UTF-8 (including 4-byte supplementary emojis) to a JNI jstring
- * strictly via UTF-16 NewString so Android ART CheckJNI never encounters Modified-UTF-8
- * incompatibilities or rejects 4-byte UTF-8 sequences.
+ * Decode one RFC 3629 UTF-8 codepoint from `src[0..rem)`, advancing `*consumed`
+ * and returning the decoded Unicode scalar value (or `0xFFFDu` on invalid sequences).
+ */
+static uint32_t decode_next_utf8_scalar(const uint8_t *src, size_t rem, size_t *consumed) {
+    uint8_t b0 = src[0];
+    if (b0 <= 0x7Fu) {
+        *consumed = 1u;
+        return (uint32_t)b0;
+    }
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+        if (rem >= 2u && (src[1] & 0xC0u) == 0x80u) {
+            *consumed = 2u;
+            return (((uint32_t)b0 & 0x1Fu) << 6) | ((uint32_t)src[1] & 0x3Fu);
+        }
+        *consumed = 1u;
+        return 0xFFFDu;
+    }
+    if (b0 >= 0xE0u && b0 <= 0xEFu) {
+        if (rem >= 2u) {
+            uint8_t b1 = src[1];
+            int valid_b1 = ((b1 & 0xC0u) == 0x80u)
+                && !(b0 == 0xE0u && b1 < 0xA0u)
+                && !(b0 == 0xEDu && b1 >= 0xA0u);
+            if (!valid_b1) {
+                *consumed = 1u;
+                return 0xFFFDu;
+            }
+            if (rem >= 3u && (src[2] & 0xC0u) == 0x80u) {
+                *consumed = 3u;
+                return (((uint32_t)b0 & 0x0Fu) << 12)
+                    | (((uint32_t)b1 & 0x3Fu) << 6)
+                    | ((uint32_t)src[2] & 0x3Fu);
+            }
+            *consumed = 2u;
+            return 0xFFFDu;
+        }
+        *consumed = 1u;
+        return 0xFFFDu;
+    }
+    if (b0 >= 0xF0u && b0 <= 0xF4u) {
+        if (rem >= 2u) {
+            uint8_t b1 = src[1];
+            int valid_b1 = ((b1 & 0xC0u) == 0x80u)
+                && !(b0 == 0xF0u && b1 < 0x90u)
+                && !(b0 == 0xF4u && b1 > 0x8Fu);
+            if (!valid_b1) {
+                *consumed = 1u;
+                return 0xFFFDu;
+            }
+            if (rem >= 3u) {
+                uint8_t b2 = src[2];
+                if ((b2 & 0xC0u) != 0x80u) {
+                    *consumed = 2u;
+                    return 0xFFFDu;
+                }
+                if (rem >= 4u && (src[3] & 0xC0u) == 0x80u) {
+                    *consumed = 4u;
+                    return (((uint32_t)b0 & 0x07u) << 18)
+                        | (((uint32_t)b1 & 0x3Fu) << 12)
+                        | (((uint32_t)b2 & 0x3Fu) << 6)
+                        | ((uint32_t)src[3] & 0x3Fu);
+                }
+                *consumed = 3u;
+                return 0xFFFDu;
+            }
+            *consumed = 2u;
+            return 0xFFFDu;
+        }
+        *consumed = 1u;
+        return 0xFFFDu;
+    }
+    *consumed = 1u;
+    return 0xFFFDu;
+}
+
+/*
+ * Convert a NUL-terminated standard RFC 3629 UTF-8 C string into a Java UTF-16 `jstring`
+ * using `(*env)->NewString`, encoding `U+10000..U+10FFFF` as UTF-16 surrogate pairs and
+ * replacing any malformed UTF-8 bytes with `U+FFFD`.
  */
 static jstring new_jstring_from_utf8(JNIEnv *env, const char *utf8) {
-    if (utf8 == NULL) {
+    if (env == NULL || utf8 == NULL) {
         return NULL;
     }
-
-    const unsigned char *p = (const unsigned char *)utf8;
-    size_t utf16_len = 0u;
-
-    while (*p != '\0') {
-        if (*p < 0x80u) {
-            ++utf16_len;
-            ++p;
-        } else {
-            uint32_t cp = 0u;
-            p += decode_utf8_step(p, &cp);
-            utf16_len += (cp >= 0x10000u) ? 2u : 1u;
-        }
+    size_t byte_len = strlen(utf8);
+    if (byte_len == 0u) {
+        jchar empty = 0u;
+        return (*env)->NewString(env, &empty, 0);
     }
 
-    if (utf16_len > (size_t)INT32_MAX) {
-        return NULL;
-    }
-
-    jchar stack_buf[512];
-    jchar *u16 = stack_buf;
-    int heap_alloc = 0;
-    if (utf16_len > (sizeof(stack_buf) / sizeof(stack_buf[0]))) {
-        u16 = (jchar *)malloc(utf16_len * sizeof(jchar));
-        if (u16 == NULL) {
+    const uint8_t *bytes = (const uint8_t *)utf8;
+    size_t utf16_units = 0u;
+    size_t idx = 0u;
+    while (idx < byte_len) {
+        size_t step = 1u;
+        uint32_t cp = decode_next_utf8_scalar(bytes + idx, byte_len - idx, &step);
+        size_t units = (cp > 0xFFFFu) ? 2u : 1u;
+        if (utf16_units > ((size_t)INT32_MAX) - units) {
+            throw_oom(env, "UTF-16 jstring length exceeds jsize maximum");
             return NULL;
         }
-        heap_alloc = 1;
+        utf16_units += units;
+        idx += step;
     }
 
-    p = (const unsigned char *)utf8;
-    size_t idx = 0u;
-    while (*p != '\0') {
-        uint32_t cp = 0u;
-        p += decode_utf8_step(p, &cp);
-        if (cp >= 0x10000u) {
-            uint32_t v = cp - 0x10000u;
-            u16[idx++] = (jchar)(0xD800u + (v >> 10));
-            u16[idx++] = (jchar)(0xDC00u + (v & 0x3FFu));
-        } else {
-            u16[idx++] = (jchar)cp;
+    jchar stack_buf[UTF16_STACK_FASTPATH_UNITS];
+    jchar *buf = stack_buf;
+    if (utf16_units > UTF16_STACK_FASTPATH_UNITS) {
+        if (utf16_units > SIZE_MAX / sizeof(jchar)) {
+            throw_oom(env, "UTF-16 allocation size overflow");
+            return NULL;
+        }
+        buf = (jchar *)malloc(utf16_units * sizeof(jchar));
+        if (buf == NULL) {
+            throw_oom(env, "Out of memory allocating UTF-16 jstring buffer");
+            return NULL;
         }
     }
 
-    jstring result = (*env)->NewString(env, u16, (jsize)idx);
-    if (heap_alloc) {
-        free(u16);
+    size_t out_pos = 0u;
+    idx = 0u;
+    while (idx < byte_len) {
+        size_t step = 1u;
+        uint32_t cp = decode_next_utf8_scalar(bytes + idx, byte_len - idx, &step);
+        if (cp > 0xFFFFu) {
+            uint32_t adj = cp - 0x10000u;
+            buf[out_pos++] = (jchar)(0xD800u + (adj >> 10));
+            buf[out_pos++] = (jchar)(0xDC00u + (adj & 0x3FFu));
+        } else {
+            buf[out_pos++] = (jchar)cp;
+        }
+        idx += step;
+    }
+
+    jstring result = (*env)->NewString(env, buf, (jsize)out_pos);
+    if (buf != stack_buf) {
+        free(buf);
     }
     return result;
 }
 
 /*
- * Decode a Java jstring (UTF-16 via GetStringChars + GetStringLength) to a heap-allocated
- * NUL-terminated standard UTF-8 string:
- * - Surrogate pairs (0xD800..0xDBFF + 0xDC00..0xDFFF) -> 4-byte UTF-8 (U+10000..U+10FFFF).
- * - Lone surrogates -> U+FFFD (0xEF 0xBF 0xBD), never invalid UTF-8.
- * - Embedded U+0000 -> 0x20 (' ') without Modified-UTF-8 0xC0 0x80 corruption or early NUL cut.
+ * Convert a non-null Java UTF-16 `jstring` into a newly `malloc`-allocated,
+ * NUL-terminated standard RFC 3629 UTF-8 C string:
+ * - Supplementary planes (`U+10000..U+10FFFF`) encode as standard 4-byte UTF-8.
+ * - Unpaired high/low surrogates (`U+D800..U+DFFF`) map to `U+FFFD` (`EF BF BD`).
+ * - Interior `U+0000` code units map to `U+FFFD` (`EF BF BD`) so NUL-terminated C ABI
+ *   consumers never see overlong `C0 80` or silent mid-string NUL truncation.
  */
 static char *jstring_to_utf8_alloc(JNIEnv *env, jstring jstr) {
-    if (jstr == NULL) {
+    if (env == NULL || jstr == NULL) {
         return NULL;
     }
-    jsize len = (*env)->GetStringLength(env, jstr);
-    if (len < 0) {
+    jsize utf16_len = (*env)->GetStringLength(env, jstr);
+    if ((*env)->ExceptionCheck(env) || utf16_len < 0) {
         return NULL;
     }
-    const jchar *u16 = (*env)->GetStringChars(env, jstr, NULL);
-    if (u16 == NULL) {
+    if (utf16_len == 0) {
+        char *empty = (char *)malloc(1u);
+        if (empty == NULL) {
+            throw_oom(env, "Out of memory allocating empty UTF-8 buffer");
+            return NULL;
+        }
+        empty[0] = '\0';
+        return empty;
+    }
+
+    const jchar *chars = (*env)->GetStringChars(env, jstr, NULL);
+    if (chars == NULL) {
         return NULL;
     }
 
     size_t utf8_len = 0u;
-    for (jsize i = 0; i < len; ++i) {
-        uint32_t c = (uint32_t)u16[i];
-        if (c == 0u || c < 0x80u) {
-            utf8_len += 1u;
-        } else if (c < 0x800u) {
-            utf8_len += 2u;
-        } else if (c >= 0xD800u && c <= 0xDBFFu && (i + 1) < len) {
-            uint32_t c2 = (uint32_t)u16[i + 1];
-            if (c2 >= 0xDC00u && c2 <= 0xDFFFu) {
-                utf8_len += 4u;
-                ++i;
+    for (jsize i = 0; i < utf16_len; ++i) {
+        uint32_t u = (uint32_t)chars[i];
+        size_t add = 0u;
+        if (u == 0x0000u) {
+            add = 3u; /* U+FFFD */
+        } else if (u <= 0x007Fu) {
+            add = 1u;
+        } else if (u <= 0x07FFu) {
+            add = 2u;
+        } else if (u >= 0xD800u && u <= 0xDBFFu) {
+            if (i + 1 < utf16_len) {
+                uint32_t low = (uint32_t)chars[i + 1];
+                if (low >= 0xDC00u && low <= 0xDFFFu) {
+                    add = 4u;
+                    ++i;
+                } else {
+                    add = 3u;
+                }
             } else {
-                utf8_len += 3u;
+                add = 3u;
             }
         } else {
-            utf8_len += 3u;
+            add = 3u;
         }
-    }
-
-    if (utf8_len > (SIZE_MAX - 1u)) {
-        (*env)->ReleaseStringChars(env, jstr, u16);
-        return NULL;
+        if (utf8_len > (SIZE_MAX - 1u) - add) {
+            (*env)->ReleaseStringChars(env, jstr, chars);
+            throw_oom(env, "UTF-8 buffer size overflow");
+            return NULL;
+        }
+        utf8_len += add;
     }
 
     char *out = (char *)malloc(utf8_len + 1u);
     if (out == NULL) {
-        (*env)->ReleaseStringChars(env, jstr, u16);
+        (*env)->ReleaseStringChars(env, jstr, chars);
+        throw_oom(env, "Out of memory allocating UTF-8 string");
         return NULL;
     }
 
     size_t pos = 0u;
-    for (jsize i = 0; i < len; ++i) {
-        uint32_t c = (uint32_t)u16[i];
-        if (c == 0u) {
-            out[pos++] = ' ';
-        } else if (c < 0x80u) {
-            out[pos++] = (char)c;
-        } else if (c < 0x800u) {
-            out[pos++] = (char)(0xC0u | (c >> 6));
-            out[pos++] = (char)(0x80u | (c & 0x3Fu));
-        } else if (c >= 0xD800u && c <= 0xDBFFu) {
-            if ((i + 1) < len) {
-                uint32_t c2 = (uint32_t)u16[i + 1];
-                if (c2 >= 0xDC00u && c2 <= 0xDFFFu) {
-                    uint32_t cp = 0x10000u + (((c - 0xD800u) << 10) | (c2 - 0xDC00u));
+    for (jsize i = 0; i < utf16_len; ++i) {
+        uint32_t u = (uint32_t)chars[i];
+        if (u == 0x0000u) {
+            out[pos++] = (char)0xEFu;
+            out[pos++] = (char)0xBFu;
+            out[pos++] = (char)0xBDu;
+        } else if (u <= 0x007Fu) {
+            out[pos++] = (char)u;
+        } else if (u <= 0x07FFu) {
+            out[pos++] = (char)(0xC0u | (u >> 6));
+            out[pos++] = (char)(0x80u | (u & 0x3Fu));
+        } else if (u >= 0xD800u && u <= 0xDBFFu) {
+            if (i + 1 < utf16_len) {
+                uint32_t low = (uint32_t)chars[i + 1];
+                if (low >= 0xDC00u && low <= 0xDFFFu) {
+                    uint32_t cp = 0x10000u + (((u - 0xD800u) << 10) | (low - 0xDC00u));
                     out[pos++] = (char)(0xF0u | (cp >> 18));
                     out[pos++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
                     out[pos++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
@@ -224,19 +311,19 @@ static char *jstring_to_utf8_alloc(JNIEnv *env, jstring jstr) {
             out[pos++] = (char)0xEFu;
             out[pos++] = (char)0xBFu;
             out[pos++] = (char)0xBDu;
-        } else if (c >= 0xDC00u && c <= 0xDFFFu) {
+        } else if (u >= 0xDC00u && u <= 0xDFFFu) {
             out[pos++] = (char)0xEFu;
             out[pos++] = (char)0xBFu;
             out[pos++] = (char)0xBDu;
         } else {
-            out[pos++] = (char)(0xE0u | (c >> 12));
-            out[pos++] = (char)(0x80u | ((c >> 6) & 0x3Fu));
-            out[pos++] = (char)(0x80u | (c & 0x3Fu));
+            out[pos++] = (char)(0xE0u | (u >> 12));
+            out[pos++] = (char)(0x80u | ((u >> 6) & 0x3Fu));
+            out[pos++] = (char)(0x80u | (u & 0x3Fu));
         }
     }
     out[pos] = '\0';
 
-    (*env)->ReleaseStringChars(env, jstr, u16);
+    (*env)->ReleaseStringChars(env, jstr, chars);
     return out;
 }
 
@@ -255,51 +342,62 @@ static void zeroize_and_free_cstr(char *buf) {
     free(buf);
 }
 
-static bool jni_token_trampoline_v2(const char *token_utf8, void *user_data) {
+static int32_t jni_token_trampoline_v2_i32(const char *token_utf8, void *user_data) {
     if (user_data == NULL) {
-        return false;
+        return 0;
     }
     JniTokenContext *ctx = (JniTokenContext *)user_data;
-    if (ctx->cancelled_by_callback || ctx->jni_exception_occurred) {
-        return false;
+    if (ctx->jni_exception_occurred || ctx->pending_exception != NULL) {
+        return -1;
+    }
+    if (ctx->cancelled_by_callback) {
+        return 0;
     }
     if (token_utf8 == NULL || ctx->env == NULL || ctx->callback_obj == NULL || ctx->on_token_method == NULL) {
-        return true;
+        return 1;
     }
-    if ((*ctx->env)->ExceptionCheck(ctx->env)) {
+    JNIEnv *env = ctx->env;
+    if ((*env)->ExceptionCheck(env)) {
         ctx->jni_exception_occurred = true;
-        ctx->pending_exception = (*ctx->env)->ExceptionOccurred(ctx->env);
-        (*ctx->env)->ExceptionClear(ctx->env);
-        return false;
+        ctx->pending_exception = (*env)->ExceptionOccurred(env);
+        (*env)->ExceptionClear(env);
+        return -1;
     }
-    jstring jtoken = new_jstring_from_utf8(ctx->env, token_utf8);
-    if (jtoken == NULL) {
-        if ((*ctx->env)->ExceptionCheck(ctx->env)) {
-            ctx->jni_exception_occurred = true;
-            ctx->pending_exception = (*ctx->env)->ExceptionOccurred(ctx->env);
-            (*ctx->env)->ExceptionClear(ctx->env);
+    jstring jtoken = new_jstring_from_utf8(env, token_utf8);
+    if (jtoken == NULL || (*env)->ExceptionCheck(env)) {
+        ctx->jni_exception_occurred = true;
+        if ((*env)->ExceptionCheck(env)) {
+            ctx->pending_exception = (*env)->ExceptionOccurred(env);
+            (*env)->ExceptionClear(env);
         }
-        return false;
+        if (jtoken != NULL) {
+            (*env)->DeleteLocalRef(env, jtoken);
+        }
+        return -1;
     }
-    jboolean keep_going = (*ctx->env)->CallBooleanMethod(
-        ctx->env,
+    jboolean keep_going = (*env)->CallBooleanMethod(
+        env,
         ctx->callback_obj,
         ctx->on_token_method,
         jtoken
     );
-    if ((*ctx->env)->ExceptionCheck(ctx->env)) {
+    if ((*env)->ExceptionCheck(env)) {
         ctx->jni_exception_occurred = true;
-        ctx->pending_exception = (*ctx->env)->ExceptionOccurred(ctx->env);
-        (*ctx->env)->ExceptionClear(ctx->env);
-        (*ctx->env)->DeleteLocalRef(ctx->env, jtoken);
-        return false;
+        ctx->pending_exception = (*env)->ExceptionOccurred(env);
+        (*env)->ExceptionClear(env);
+        (*env)->DeleteLocalRef(env, jtoken);
+        return -1;
     }
-    (*ctx->env)->DeleteLocalRef(ctx->env, jtoken);
+    (*env)->DeleteLocalRef(env, jtoken);
     if (keep_going == JNI_FALSE) {
         ctx->cancelled_by_callback = true;
-        return false;
+        return 0;
     }
-    return true;
+    return 1;
+}
+
+static bool jni_token_trampoline_v2_bool(const char *token_utf8, void *user_data) {
+    return jni_token_trampoline_v2_i32(token_utf8, user_data) > 0;
 }
 
 static void init_token_context_v2(
@@ -309,6 +407,8 @@ static void init_token_context_v2(
     SwMobileTokenCallbackV2 *out_fn,
     void **out_user_data
 ) {
+    (void)jni_token_trampoline_v2_i32;
+    (void)jni_token_trampoline_v2_bool;
     ctx->env = NULL;
     ctx->callback_obj = NULL;
     ctx->on_token_method = NULL;
@@ -322,19 +422,22 @@ static void init_token_context_v2(
         return;
     }
     jclass cb_cls = (*env)->GetObjectClass(env, callback);
-    if (cb_cls == NULL) {
+    if (cb_cls == NULL || (*env)->ExceptionCheck(env)) {
+        ctx->jni_exception_occurred = true;
         if ((*env)->ExceptionCheck(env)) {
-            ctx->jni_exception_occurred = true;
             ctx->pending_exception = (*env)->ExceptionOccurred(env);
             (*env)->ExceptionClear(env);
+        }
+        if (cb_cls != NULL) {
+            (*env)->DeleteLocalRef(env, cb_cls);
         }
         return;
     }
     jmethodID mid = (*env)->GetMethodID(env, cb_cls, "onToken", "(Ljava/lang/String;)Z");
     (*env)->DeleteLocalRef(env, cb_cls);
-    if (mid == NULL) {
+    if (mid == NULL || (*env)->ExceptionCheck(env)) {
+        ctx->jni_exception_occurred = true;
         if ((*env)->ExceptionCheck(env)) {
-            ctx->jni_exception_occurred = true;
             ctx->pending_exception = (*env)->ExceptionOccurred(env);
             (*env)->ExceptionClear(env);
         }
@@ -343,7 +446,11 @@ static void init_token_context_v2(
     ctx->env = env;
     ctx->callback_obj = callback;
     ctx->on_token_method = mid;
-    *out_fn = jni_token_trampoline_v2;
+    *out_fn = __builtin_choose_expr(
+        __builtin_types_compatible_p(SwMobileTokenCallbackV2, int32_t (*)(const char *, void *)),
+        jni_token_trampoline_v2_i32,
+        jni_token_trampoline_v2_bool
+    );
     *out_user_data = ctx;
 }
 
@@ -408,6 +515,10 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeInit(
     jbyte key_buf[SW_MOBILE_KEY_LEN];
     (*env)->GetByteArrayRegion(env, device_key_32, 0, SW_MOBILE_KEY_LEN, key_buf);
     if ((*env)->ExceptionCheck(env)) {
+        volatile uint8_t *wipe_err = (volatile uint8_t *)key_buf;
+        for (size_t i = 0u; i < SW_MOBILE_KEY_LEN; ++i) {
+            wipe_err[i] = 0u;
+        }
         zeroize_and_free_cstr(vault_utf8);
         return 0;
     }
@@ -614,24 +725,24 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeOnLifecycleEvent(
 JNIEXPORT jboolean JNICALL
 Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeCancelActive(
     JNIEnv *env,
-    jobject thiz,
+    jclass clazz,
     jlong handle
 ) {
     (void)env;
-    (void)thiz;
+    (void)clazz;
     return sw_mobile_cancel_active(handle_from_jlong(handle)) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL
 Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeNotifyLifecycleUrgent(
     JNIEnv *env,
-    jobject thiz,
+    jclass clazz,
     jlong handle,
     jint lifecycle_code,
     jint thermal_code
 ) {
     (void)env;
-    (void)thiz;
+    (void)clazz;
     if (lifecycle_code < 0 || thermal_code < 0) {
         return JNI_FALSE;
     }
@@ -3127,4 +3238,219 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeRuntimeLibrarie
     jstring res = new_jstring_from_utf8(env, out);
     free(out);
     return res;
+}
+
+/* Wave v0.9.20 + DeviceMeshHub additive JNI exports */
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeBuildOrEditMicroAppV2(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring prompt_utf8,
+    jstring target_app_id_utf8,
+    jstring neural_bundle_json_utf8,
+    jobject callback
+) {
+    return Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeBuildOrEditMicroApp(
+        env,
+        clazz,
+        handle,
+        prompt_utf8,
+        target_app_id_utf8,
+        neural_bundle_json_utf8,
+        callback
+    );
+}
+
+JNIEXPORT jint JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeCancelOperation(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jlong operation_id
+) {
+    (void)env;
+    (void)clazz;
+    if (operation_id < 0) {
+        return -1;
+    }
+    return (jint)sw_mobile_cancel_operation(handle_from_jlong(handle), (uint64_t)operation_id);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeVoiceCommandV2(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring transcript_utf8,
+    jstring active_app_id_utf8,
+    jobject callback
+) {
+    return Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeVoiceCommand(
+        env,
+        clazz,
+        handle,
+        transcript_utf8,
+        active_app_id_utf8,
+        callback
+    );
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeBuildWidgetActionJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    if (request_json_utf8 == NULL) {
+        return NULL;
+    }
+    char *req_c = jstring_dup_utf8(env, request_json_utf8);
+    if (req_c == NULL) {
+        return NULL;
+    }
+    char *raw = sw_mobile_build_widget_action_json(req_c);
+    zeroize_and_free_cstr(req_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeAirlockSanitizeOutboundShare(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    if (request_json_utf8 == NULL) {
+        return NULL;
+    }
+    char *req_c = jstring_dup_utf8(env, request_json_utf8);
+    if (req_c == NULL) {
+        return NULL;
+    }
+    char *raw = sw_mobile_airlock_sanitize_outbound_share(req_c);
+    zeroize_and_free_cstr(req_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSeekerTxPreflight(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    if (request_json_utf8 == NULL) {
+        return NULL;
+    }
+    char *req_c = jstring_dup_utf8(env, request_json_utf8);
+    if (req_c == NULL) {
+        return NULL;
+    }
+    char *raw = sw_mobile_seeker_tx_preflight(req_c);
+    zeroize_and_free_cstr(req_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeMeshParsePairingUri(
+    JNIEnv *env,
+    jclass clazz,
+    jstring uri_utf8,
+    jlong unix_ms
+) {
+    (void)clazz;
+    if (uri_utf8 == NULL) {
+        return NULL;
+    }
+    char *uri_c = jstring_dup_utf8(env, uri_utf8);
+    if (uri_c == NULL) {
+        return NULL;
+    }
+    uint64_t ts = unix_ms <= 0 ? 0u : (uint64_t)unix_ms;
+    char *raw = sw_mobile_mesh_parse_pairing_uri(uri_c, ts);
+    zeroize_and_free_cstr(uri_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePairLanNode(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring pairing_request_json_utf8
+) {
+    (void)clazz;
+    if (pairing_request_json_utf8 == NULL) {
+        return NULL;
+    }
+    char *req_c = jstring_dup_utf8(env, pairing_request_json_utf8);
+    if (req_c == NULL) {
+        return NULL;
+    }
+    char *raw = sw_mobile_pair_lan_node(handle_from_jlong(handle), req_c);
+    zeroize_and_free_cstr(req_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSignMeshPollHeaders(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring poll_request_json_utf8
+) {
+    (void)clazz;
+    if (poll_request_json_utf8 == NULL) {
+        return NULL;
+    }
+    char *req_c = jstring_dup_utf8(env, poll_request_json_utf8);
+    if (req_c == NULL) {
+        return NULL;
+    }
+    char *raw = sw_mobile_sign_mesh_poll_headers(handle_from_jlong(handle), req_c);
+    zeroize_and_free_cstr(req_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDecideRemoteApproval(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring decision_request_json_utf8
+) {
+    (void)clazz;
+    if (decision_request_json_utf8 == NULL) {
+        return NULL;
+    }
+    char *req_c = jstring_dup_utf8(env, decision_request_json_utf8);
+    if (req_c == NULL) {
+        return NULL;
+    }
+    char *raw = sw_mobile_decide_remote_approval(handle_from_jlong(handle), req_c);
+    zeroize_and_free_cstr(req_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRecordNetworkOutcome(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring outcome_json_utf8
+) {
+    (void)clazz;
+    if (outcome_json_utf8 == NULL) {
+        return NULL;
+    }
+    char *outcome_c = jstring_dup_utf8(env, outcome_json_utf8);
+    if (outcome_c == NULL) {
+        return NULL;
+    }
+    char *raw = sw_mobile_record_network_outcome(handle_from_jlong(handle), outcome_c);
+    zeroize_and_free_cstr(outcome_c);
+    return take_rust_json_to_jstring(env, raw);
 }

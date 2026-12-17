@@ -3570,12 +3570,15 @@ fn build_mobile_device_profile(
         platform: mobile_platform,
         total_ram_mb: hw.ram_total_mb,
         available_ram_mb,
+        ram_measured: available_ram_mb > 0,
         performance_cores: perf_cores,
         efficiency_cores: eff_cores,
         has_metal,
         has_vulkan,
         thermal_state,
+        thermal_measured: hw.thermal_measured || thermal_level > 0,
         low_power_mode: false,
+        low_power_measured: hw.low_power_measured,
         privacy_mode: PrivacyMode::SovereignDeviceOnly,
     }
 }
@@ -3838,12 +3841,15 @@ mod tests {
             platform: MobilePlatform::Ios,
             total_ram_mb: 3_072,
             available_ram_mb: 1_350,
+            ram_measured: true,
             performance_cores: 2,
             efficiency_cores: 4,
             has_metal: true,
             has_vulkan: false,
             thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
             low_power_mode: false,
+            low_power_measured: true,
             privacy_mode: PrivacyMode::SovereignDeviceOnly,
         };
         let dg_floor = classify_device_group_id_with_hints(
@@ -3866,12 +3872,15 @@ mod tests {
             platform: MobilePlatform::Android,
             total_ram_mb: 12_288,
             available_ram_mb: 5_200,
+            ram_measured: true,
             performance_cores: 4,
             efficiency_cores: 4,
             has_metal: false,
             has_vulkan: true,
             thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
             low_power_mode: false,
+            low_power_measured: true,
             privacy_mode: PrivacyMode::SovereignDeviceOnly,
         };
         let mat_rich = evaluate_model_residency_matrix(

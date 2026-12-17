@@ -25,28 +25,105 @@ use crate::analysis::vector_store::{
 };
 use crate::token_count::estimate_content_tokens;
 
-/// Enumerate the regular files that the RAG index is allowed to ingest.
-///
-/// Full builds and incremental scans must share one traversal policy. In
-/// particular, repository-local AI/tool state is private implementation data,
-/// and symlinks must not make a repository scan escape its selected root.
-fn indexable_files(watcher: &FileWatcher) -> Vec<PathBuf> {
+#[derive(Debug, Default)]
+struct IndexableFileScan {
+    files: Vec<PathBuf>,
+    walk_errors: Vec<String>,
+    omitted_files: usize,
+}
+
+fn scan_indexable_files(watcher: &FileWatcher) -> IndexableFileScan {
+    let mut scan = IndexableFileScan::default();
     if crate::safety::source_context::discovery_root_is_private(&watcher.root) {
-        return Vec::new();
+        scan.omitted_files = 1;
+        return scan;
     }
 
-    WalkDir::new(&watcher.root)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| !entry.file_type().is_symlink() && !watcher.is_excluded(entry.path()))
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| {
-            entry.file_type().is_file()
-                && watcher.is_included(entry.path())
-                && crate::safety::source_context::broad_discovery_file_is_safe(entry.path())
-        })
-        .map(|entry| entry.into_path())
-        .collect()
+    let mut it = WalkDir::new(&watcher.root).follow_links(false).into_iter();
+    while let Some(entry_res) = it.next() {
+        let entry = match entry_res {
+            Ok(entry) => entry,
+            Err(err) => {
+                scan.walk_errors.push(err.to_string());
+                continue;
+            }
+        };
+        if entry.path_is_symlink() || entry.file_type().is_symlink() {
+            scan.omitted_files = scan.omitted_files.saturating_add(1);
+            if entry.file_type().is_dir() {
+                it.skip_current_dir();
+            }
+            continue;
+        }
+        if entry.file_type().is_dir() {
+            if entry.depth() > 0
+                && (crate::safety::source_context::is_private_discovery_dir_name(entry.file_name())
+                    || crate::evolve::graph::is_dot_directory_name(entry.file_name()))
+            {
+                let is_active_worktree_git =
+                    entry.depth() == 1 && entry.file_type().is_dir() && entry.file_name() == ".git";
+                if !is_active_worktree_git {
+                    scan.omitted_files = scan.omitted_files.saturating_add(1);
+                }
+                it.skip_current_dir();
+                continue;
+            }
+            if is_excluded_path_entry(entry.path(), true, &watcher.config)
+                || (entry.depth() > 0 && entry.path().join("pyvenv.cfg").is_file())
+            {
+                it.skip_current_dir();
+                continue;
+            }
+            if entry.depth() > 0 && std::fs::symlink_metadata(entry.path().join(".git")).is_ok() {
+                scan.omitted_files = scan.omitted_files.saturating_add(1);
+                it.skip_current_dir();
+            }
+            continue;
+        }
+        if crate::safety::source_context::path_contains_private_discovery_state(entry.path()) {
+            scan.omitted_files = scan.omitted_files.saturating_add(1);
+            continue;
+        }
+        if !entry.file_type().is_file() {
+            scan.omitted_files = scan.omitted_files.saturating_add(1);
+            continue;
+        }
+        if is_excluded_path_entry(entry.path(), false, &watcher.config)
+            || !watcher.is_included(entry.path())
+        {
+            if !crate::safety::source_context::broad_discovery_file_is_safe(entry.path()) {
+                scan.omitted_files = scan.omitted_files.saturating_add(1);
+            }
+            continue;
+        }
+        match crate::safety::source_context::open_broad_discovery_regular(entry.path()) {
+            Ok(_) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    && e.raw_os_error().is_some_and(|code| {
+                        #[cfg(unix)]
+                        {
+                            code != libc::ELOOP
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let _ = code;
+                            true
+                        }
+                    }) =>
+            {
+                scan.walk_errors
+                    .push(format!("{}: {e}", entry.path().display()));
+                continue;
+            }
+            Err(_) => {
+                scan.omitted_files = scan.omitted_files.saturating_add(1);
+                continue;
+            }
+        }
+        scan.files.push(entry.into_path());
+    }
+    scan
 }
 
 fn read_indexable_text(path: &Path) -> std::io::Result<String> {
@@ -55,17 +132,21 @@ fn read_indexable_text(path: &Path) -> std::io::Result<String> {
         .map_err(std::io::Error::other)
 }
 
-fn is_excluded_path(path: &Path, config: &RagConfig) -> bool {
+fn is_excluded_path_entry(path: &Path, is_dir: bool, config: &RagConfig) -> bool {
     let path_str = path.to_string_lossy();
     for pattern in &config.exclude_patterns {
         if pattern.ends_with('/') {
-            // Directory pattern: match a whole path component, not a
-            // substring ("target/" must not exclude target_info.rs).
+            // Directory pattern: match a whole directory component, not a
+            // substring ("target/" must not exclude target_info.rs) and never
+            // a regular file, gitfile, symlink, or hard link whose leaf name
+            // happens to match the directory pattern.
             let dir = std::ffi::OsStr::new(pattern.trim_end_matches('/'));
-            if path
-                .components()
-                .any(|component| component.as_os_str() == dir)
-            {
+            let dir_scope = if is_dir { Some(path) } else { path.parent() };
+            if dir_scope.is_some_and(|scope| {
+                scope
+                    .components()
+                    .any(|component| component.as_os_str() == dir)
+            }) {
                 return true;
             }
         } else if pattern.starts_with('*') {
@@ -254,6 +335,13 @@ pub struct RagStats {
     pub build_time_ms: u64,
     /// Files by language
     pub files_by_language: HashMap<String, usize>,
+    /// Whether private discovery directories, symlinks, hard links, or unsafe
+    /// entries were omitted during the full index scan
+    #[serde(default)]
+    pub incomplete: bool,
+    /// Number of files or directories omitted by discovery safety policy
+    #[serde(default)]
+    pub omitted_files: usize,
 }
 
 /// Retrieved context for a query
@@ -271,6 +359,10 @@ pub struct RetrievedContext {
     pub retrieval_time_ms: u64,
     /// Number of candidate chunks omitted to fit the token budget
     pub omitted_chunks: usize,
+    /// Whether the underlying RAG index omitted files or directories during discovery
+    pub incomplete: bool,
+    /// Number of files or directories omitted from the underlying RAG index
+    pub omitted_files: usize,
 }
 
 /// A source used in context
@@ -317,14 +409,21 @@ impl FileWatcher {
         }
     }
 
-    /// Discover changes without advancing the watcher snapshot. Callers that
-    /// perform fallible work can acknowledge each change only after it has
-    /// been applied successfully.
-    fn pending_changes(&self) -> Vec<FileChange> {
+    /// Discover changes without advancing the watcher snapshot, failing closed
+    /// on directory-walk errors so an unreadable subtree is never mistaken for
+    /// deleted files.
+    fn pending_changes_checked(&self) -> Result<(Vec<FileChange>, HashSet<PathBuf>, usize)> {
+        let scan = scan_indexable_files(self);
+        if let Some(first_err) = scan.walk_errors.first() {
+            anyhow::bail!(
+                "RAG incremental scan failed during directory walk ({first_err}); previous index retained"
+            );
+        }
+
         let mut changes = Vec::new();
         let mut current_files: HashSet<PathBuf> = HashSet::new();
 
-        for path in indexable_files(self) {
+        for path in scan.files {
             current_files.insert(path.clone());
 
             // Get modification time
@@ -349,7 +448,19 @@ impl FileWatcher {
 
         changes.extend(deleted.into_iter().map(FileChange::Deleted));
 
-        changes
+        Ok((changes, current_files, scan.omitted_files))
+    }
+
+    /// Discover changes without advancing the watcher snapshot, failing closed
+    /// on directory-walk errors and returning omission counts honestly.
+    #[cfg(test)]
+    fn pending_changes(&self) -> Result<ScanChangesReport> {
+        let (changes, _, omitted_files) = self.pending_changes_checked()?;
+        Ok(ScanChangesReport {
+            changes,
+            omitted_files,
+            incomplete: omitted_files > 0,
+        })
     }
 
     fn acknowledge_observed(&mut self, change: &FileChange, modified: Option<u128>) {
@@ -366,10 +477,9 @@ impl FileWatcher {
     }
 
     /// Scan for changes and advance the watcher snapshot immediately.
-    /// Retained for callers that only need change detection; indexing uses
-    /// `pending_changes` plus per-change acknowledgement.
-    pub fn scan_changes(&mut self) -> Vec<FileChange> {
-        let changes = self.pending_changes();
+    /// Fails closed on directory-walk errors and reports omitted discovery entries.
+    pub fn scan_changes(&mut self) -> Result<ScanChangesReport> {
+        let (changes, _, omitted_files) = self.pending_changes_checked()?;
         for change in &changes {
             let observed = match change {
                 FileChange::Added(path) | FileChange::Modified(path) => file_modified_nanos(path),
@@ -377,15 +487,23 @@ impl FileWatcher {
             };
             self.acknowledge_observed(change, observed);
         }
-        changes
+        Ok(ScanChangesReport {
+            changes,
+            omitted_files,
+            incomplete: omitted_files > 0,
+        })
     }
 
     /// Check if path is excluded
+    #[cfg(test)]
     fn is_excluded(&self, path: &Path) -> bool {
         if crate::safety::source_context::path_contains_private_discovery_state(path) {
             return true;
         }
-        is_excluded_path(path, &self.config)
+        let is_dir = std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or_else(|_| path.as_os_str().to_string_lossy().ends_with('/'));
+        is_excluded_path_entry(path, is_dir, &self.config)
     }
 
     /// Check if path should be included
@@ -417,6 +535,43 @@ pub enum FileChange {
     Deleted(PathBuf),
 }
 
+/// Result of scanning tracked workspace files for incremental changes.
+#[derive(Debug, Clone, Default)]
+pub struct ScanChangesReport {
+    /// Added, modified, and deleted indexable files since the last snapshot.
+    pub changes: Vec<FileChange>,
+    /// Number of files or directories omitted by discovery safety or dot-directory policy.
+    pub omitted_files: usize,
+    /// True when any entry was omitted during discovery (`omitted_files > 0`).
+    pub incomplete: bool,
+}
+
+impl ScanChangesReport {
+    pub fn len(&self) -> usize {
+        self.changes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.changes.is_empty()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, FileChange> {
+        self.changes.iter()
+    }
+
+    pub fn as_slice(&self) -> &[FileChange] {
+        self.changes.as_slice()
+    }
+}
+
+impl std::ops::Index<usize> for ScanChangesReport {
+    type Output = FileChange;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.changes[index]
+    }
+}
+
 /// Local RAG Engine
 pub struct RagEngine {
     /// Vector store for semantic search
@@ -431,6 +586,8 @@ pub struct RagEngine {
     indexed_files: HashMap<PathBuf, IndexedFile>,
     /// Collection name
     collection_name: String,
+    /// Optional persistence directory mirroring `store`
+    storage_path: Option<PathBuf>,
 }
 
 impl RagEngine {
@@ -458,12 +615,15 @@ impl RagEngine {
             stats: RagStats::default(),
             indexed_files: HashMap::new(),
             collection_name,
+            storage_path: None,
         }
     }
 
     /// Set storage path for persistence
     pub fn with_storage(mut self, path: impl Into<PathBuf>) -> Self {
-        self.store = self.store.with_storage(path);
+        let path = path.into();
+        self.store = self.store.with_storage(path.clone());
+        self.storage_path = Some(path);
         self
     }
 
@@ -485,7 +645,14 @@ impl RagEngine {
         let mut indexed_files = HashMap::new();
         let mut tracked_files = HashMap::new();
 
-        for path in indexable_files(&self.watcher) {
+        let scan = scan_indexable_files(&self.watcher);
+        if let Some(first_err) = scan.walk_errors.first() {
+            anyhow::bail!(
+                "RAG full index rebuild failed during directory walk ({first_err}); previous index retained"
+            );
+        }
+
+        for path in scan.files {
             // Record the version we are about to read. If the file changes
             // during embedding, acknowledging this older stamp guarantees the
             // next incremental scan retries it instead of suppressing the
@@ -566,6 +733,8 @@ impl RagEngine {
             last_update: Some(now),
             build_time_ms: build_time,
             files_by_language: files_by_lang,
+            incomplete: scan.omitted_files > 0,
+            omitted_files: scan.omitted_files,
         };
 
         self.store
@@ -580,11 +749,12 @@ impl RagEngine {
         Ok(self.stats.clone())
     }
 
-    /// Update index incrementally
-    pub async fn update_index(&mut self) -> Result<Vec<FileChange>> {
+    /// Update index incrementally, returning both the applied file changes and
+    /// any discovery-omission metadata (`omitted_files` / `incomplete`).
+    pub async fn update_index(&mut self) -> Result<ScanChangesReport> {
+        let (mut changes, current_files, omitted_files) = self.watcher.pending_changes_checked()?;
         self.store
             .collection(&self.collection_name, CollectionScope::Project);
-        let changes = self.watcher.pending_changes();
 
         for change in &changes {
             let observed_modified = match change {
@@ -637,6 +807,22 @@ impl RagEngine {
             self.watcher.acknowledge_observed(change, observed_modified);
         }
 
+        // Remove any cache-loaded files that vanished after `load()` (where
+        // `watcher.tracked_files` was intentionally left empty).
+        let stale_loaded: Vec<PathBuf> = self
+            .indexed_files
+            .keys()
+            .filter(|path| !current_files.contains(*path))
+            .cloned()
+            .collect();
+        for path in stale_loaded {
+            self.store
+                .remove_file(&self.collection_name, &path)
+                .with_context(|| format!("Failed to remove {} from RAG index", path.display()))?;
+            self.indexed_files.remove(&path);
+            changes.push(FileChange::Deleted(path));
+        }
+
         if !changes.is_empty() {
             self.stats.last_update = Some(
                 SystemTime::now()
@@ -665,8 +851,14 @@ impl RagEngine {
                     .or_insert(0) += 1;
             }
         }
+        self.stats.omitted_files = omitted_files;
+        self.stats.incomplete = omitted_files > 0;
 
-        Ok(changes)
+        Ok(ScanChangesReport {
+            changes,
+            omitted_files,
+            incomplete: omitted_files > 0,
+        })
     }
 
     /// Index a single file
@@ -718,6 +910,8 @@ impl RagEngine {
             query: query.to_string(),
             retrieval_time_ms: start.elapsed().as_millis() as u64,
             omitted_chunks,
+            incomplete: self.stats.incomplete || self.stats.omitted_files > 0,
+            omitted_files: self.stats.omitted_files,
         })
     }
 
@@ -919,7 +1113,19 @@ impl RagEngine {
 
     /// Load index from disk
     pub fn load(&mut self) -> Result<()> {
-        self.store.load()?;
+        let Some(storage_path) = self.storage_path.clone() else {
+            return self.store.load();
+        };
+
+        let scan = scan_indexable_files(&self.watcher);
+        if let Some(first_err) = scan.walk_errors.first() {
+            anyhow::bail!(
+                "RAG cache load failed during directory walk ({first_err}); persisted index retained"
+            );
+        }
+
+        let mut staged_store = self.store.staging_store().with_storage(storage_path);
+        staged_store.load()?;
 
         // Persisted collections predate the traversal hardening above.  Do
         // not let chunks for files which the current scan would refuse reach
@@ -928,46 +1134,62 @@ impl RagEngine {
         // Comparing against the walk result also applies the current root
         // policy to legacy cache entries: explicit private discovery roots,
         // canonical aliases to them, and nested private state are all denied.
-        let allowed_paths: HashSet<PathBuf> = indexable_files(&self.watcher).into_iter().collect();
-        let disallowed_paths: HashSet<PathBuf> = self
-            .store
+        let allowed_paths: HashSet<PathBuf> = scan.files.into_iter().collect();
+        let persisted_paths: HashSet<PathBuf> = staged_store
             .get_collection(&self.collection_name)
             .into_iter()
             .flat_map(|collection| collection.chunks())
-            .filter_map(|chunk| {
-                let path = chunk.metadata.file_path.as_ref();
-                (!allowed_paths.contains(path)
-                    || !self
-                        .store
-                        .file_chunks_match_current(&self.collection_name, path)
-                        .unwrap_or(false))
-                .then(|| path.to_path_buf())
-            })
+            .map(|chunk| chunk.metadata.file_path.to_path_buf())
             .collect();
+
+        let mut disallowed_paths: HashSet<PathBuf> = HashSet::new();
+        let mut stale_unindexed_files = 0usize;
+        let mut allowed_persisted_count = 0usize;
+        for path in persisted_paths {
+            if !allowed_paths.contains(&path) {
+                disallowed_paths.insert(path);
+                continue;
+            }
+            allowed_persisted_count = allowed_persisted_count.saturating_add(1);
+            let matches_current = staged_store
+                .file_chunks_match_current(&self.collection_name, &path)
+                .with_context(|| {
+                    format!(
+                        "RAG cache load failed while verifying persisted chunks against {}; persisted index retained",
+                        path.display()
+                    )
+                })?;
+            if !matches_current {
+                stale_unindexed_files = stale_unindexed_files.saturating_add(1);
+                disallowed_paths.insert(path);
+            }
+        }
 
         let mut removal_failed = false;
         for path in &disallowed_paths {
-            if self.store.remove_file(&self.collection_name, path).is_err() {
+            if staged_store
+                .remove_file(&self.collection_name, path)
+                .is_err()
+            {
                 removal_failed = true;
                 break;
             }
         }
-        let still_contains_disallowed = self
-            .store
+        let still_contains_disallowed = staged_store
             .get_collection(&self.collection_name)
             .is_some_and(|collection| {
-                collection
-                    .chunks()
-                    .iter()
-                    .any(|chunk| !allowed_paths.contains(chunk.metadata.file_path.as_ref()))
+                collection.chunks().iter().any(|chunk| {
+                    let path = chunk.metadata.file_path.as_ref();
+                    !allowed_paths.contains(path) || disallowed_paths.contains(path)
+                })
             });
         if removal_failed || still_contains_disallowed {
             // A malformed or incomplete persisted index may make selective
             // removal impossible.  In that case discard the cache rather
             // than risk serving a private chunk.
-            self.store.delete_collection(&self.collection_name);
-            self.store
-                .collection(&self.collection_name, CollectionScope::Project);
+            staged_store.delete_collection(&self.collection_name);
+            staged_store.collection(&self.collection_name, CollectionScope::Project);
+            stale_unindexed_files = allowed_persisted_count;
         } else if !disallowed_paths.is_empty() {
             tracing::warn!(
                 collection = %self.collection_name,
@@ -976,13 +1198,68 @@ impl RagEngine {
             );
         }
 
-        // Loading cache data is not proof that any current file is indexed.
-        // Leave the watcher empty so the next update replaces every allowed
-        // file from disk and cannot mistake persisted content for a current
-        // snapshot.
+        let mut chunk_counts_by_file: HashMap<PathBuf, usize> = HashMap::new();
+        let mut total_chunks = 0usize;
+        if let Some(collection) = staged_store.get_collection(&self.collection_name) {
+            total_chunks = collection.chunks().len();
+            for chunk in collection.chunks() {
+                *chunk_counts_by_file
+                    .entry(chunk.metadata.file_path.to_path_buf())
+                    .or_insert(0) += 1;
+            }
+        }
+
+        let mut loaded_indexed_files: HashMap<PathBuf, IndexedFile> = HashMap::new();
+        let mut files_by_language: HashMap<String, usize> = HashMap::new();
+        let mut total_tokens = 0usize;
+        for (path, chunk_count) in chunk_counts_by_file {
+            let lang = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            *files_by_language.entry(lang.clone()).or_insert(0) += 1;
+            if let Ok(content) = read_indexable_text(&path) {
+                total_tokens = total_tokens.saturating_add(estimate_content_tokens(&content));
+            }
+            let metadata = path.metadata().ok();
+            let modified_at = metadata
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let size = metadata.map(|m| m.len()).unwrap_or(0);
+            loaded_indexed_files.insert(
+                path.clone(),
+                IndexedFile {
+                    path,
+                    modified_at,
+                    chunk_count,
+                    size,
+                    language: lang,
+                },
+            );
+        }
+
+        // Loading cache data is not proof that every current file on disk is
+        // indexed. Leave the watcher empty so the next update checks every
+        // allowed file from disk and cannot mistake persisted content for a
+        // current snapshot.
+        let omitted_files = scan.omitted_files.saturating_add(stale_unindexed_files);
+        self.store = staged_store;
         self.watcher.tracked_files.clear();
-        self.indexed_files.clear();
-        self.stats = RagStats::default();
+        self.stats = RagStats {
+            total_files: loaded_indexed_files.len(),
+            total_chunks,
+            total_tokens,
+            last_full_index: None,
+            last_update: None,
+            build_time_ms: 0,
+            files_by_language,
+            incomplete: omitted_files > 0,
+            omitted_files,
+        };
+        self.indexed_files = loaded_indexed_files;
         Ok(())
     }
 
@@ -1051,6 +1328,8 @@ impl RagEngine {
             query: query.to_string(),
             retrieval_time_ms: start.elapsed().as_millis() as u64,
             omitted_chunks,
+            incomplete: self.stats.incomplete || self.stats.omitted_files > 0,
+            omitted_files: self.stats.omitted_files,
         })
     }
 }
@@ -1113,10 +1392,17 @@ impl ContextBuilder {
 
         // Retrieved context
         if let Some(context) = self.context {
-            parts.push(format!(
+            let mut section = format!(
                 "## Relevant Code Context\n\nThe following code snippets are relevant to your query:\n\n{}",
                 context.context
-            ));
+            );
+            if context.incomplete {
+                section.push_str(&format!(
+                    "\n\n// [RAG index incomplete: {} file(s)/director(ies) omitted during discovery; absence is not confirmed]",
+                    context.omitted_files
+                ));
+            }
+            parts.push(section);
         }
 
         // Instructions

@@ -75,6 +75,15 @@ impl GuardedSwlRuntime {
         }
     }
 
+    /// Attach a custom execution context (e.g. persistent or schema-validated).
+    pub fn with_execution_context(self, context: super::ExecutionContext) -> Self {
+        Self {
+            base: self.base.with_execution_context(context),
+            enforcer: self.enforcer,
+            current_workflow: self.current_workflow,
+        }
+    }
+
     /// Register guardrails from an SWL document (including step-level tool/workflow guards)
     pub async fn register_guardrails(&self, doc: &SwlDocument) {
         let mut enforcer = self.enforcer.lock().await;
@@ -227,37 +236,76 @@ impl GuardedSwlRuntime {
             }
             _ => serde_json::json!(elapsed.as_secs_f64()),
         };
-        let record_duration_ms = doc
+        let doc_allows_duration_ms = doc
             .state
             .as_ref()
             .is_none_or(|s| s.has_field("duration_ms"));
         self.base
             .last_workflow_duration_ms
             .store(duration_ms, Ordering::Relaxed);
+        self.base.budget_tokens_used.fetch_add(
+            run.base.budget_tokens_used.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        if run.base.budget_unmetered_tokens.load(Ordering::Relaxed) {
+            self.base
+                .budget_unmetered_tokens
+                .store(true, Ordering::Relaxed);
+        }
         {
             let mut ctx = self.base.context.lock().await;
-            ctx.set_json("duration".to_string(), duration_json);
-            if record_duration_ms {
+            let schema_allows_duration = ctx.state_schema().is_none_or(|s| s.has_field("duration"));
+            let schema_allows_duration_ms = doc_allows_duration_ms
+                && ctx
+                    .state_schema()
+                    .is_none_or(|s| s.has_field("duration_ms"));
+            if schema_allows_duration {
+                ctx.set_json("duration".to_string(), duration_json.clone());
+            }
+            if schema_allows_duration_ms {
                 ctx.set_json("duration_ms".to_string(), serde_json::json!(duration_ms));
             }
         }
 
-        // Propagate step/agent errors without masking them behind post-workflow checks.
+        let result = match result {
+            Ok(res) => run.base.check_token_budget_after_work().map(|()| res),
+            Err(err) => Err(err),
+        };
+
+        let persist_result = self.base.persist_state().await;
+
+        // Propagate step/agent/budget errors without masking them behind post-workflow checks.
         let exec_result = match result {
             Ok(res) => res,
             Err(err) => {
+                if let Err(ref persist_err) = persist_result {
+                    warn!(
+                        "Failed to persist guarded workflow state after execution failure: {}",
+                        persist_err
+                    );
+                }
                 record_state_transition("executing_workflow", "failed");
                 record_failure("workflow execution failed");
                 return Err(err);
             }
         };
 
+        if let Err(persist_err) = persist_result {
+            record_state_transition("executing_workflow", "failed");
+            record_failure("failed to persist workflow state");
+            return Err(persist_err);
+        }
+
         // Fail closed if any blocking standalone pre_tool / post_tool step guard was
         // activated during this workflow but never evaluated (zero tool calls).
         run.base.verify_activated_workflow_tool_guards().await?;
 
         // Post-workflow guardrail check (document-level + active-workflow step guards).
-        let post_context = run.build_guardrail_context(None, None, None).await;
+        let mut post_context = run.build_guardrail_context(None, None, None).await;
+        post_context
+            .state
+            .entry("duration".to_string())
+            .or_insert(duration_json);
         if let Some(violations) = run
             .check_guardrails(GuardrailType::PostWorkflow, &post_context)
             .await?
@@ -560,9 +608,52 @@ impl GuardedSwlRuntime {
                         .await?;
                     }
                     ParallelStage::Wave(wave_steps) => {
+                        if !self.base.dry_run
+                            && self.base.wave_could_exceed_token_budget(wave_steps).await
+                        {
+                            self.base.set_parallel_count(1).await;
+                            let mut wave_outputs = Vec::new();
+                            for step in wave_steps {
+                                match step {
+                                    ResolvedStep::Agent {
+                                        name,
+                                        agent,
+                                        guard,
+                                        action,
+                                        input,
+                                    } => {
+                                        self.base.check_budget_before_step()?;
+                                        let output = self
+                                            .execute_resolved_agent(
+                                                name,
+                                                agent,
+                                                guard.as_ref(),
+                                                action.as_deref(),
+                                                input.as_ref(),
+                                            )
+                                            .await?;
+                                        wave_outputs.push((name.clone(), output));
+                                        self.base.check_token_budget_after_work()?;
+                                    }
+                                    ResolvedStep::Parallel(branches) => {
+                                        self.base.check_budget_before_step()?;
+                                        let branch_outs =
+                                            self.execute_resolved_steps_parallel(branches).await?;
+                                        wave_outputs.extend(branch_outs);
+                                        self.base.check_token_budget_after_work()?;
+                                    }
+                                    ResolvedStep::Guard(_) => {}
+                                }
+                            }
+                            all_outputs.extend(wave_outputs.iter().cloned());
+                            last_wave_outputs = wave_outputs;
+                            continue;
+                        }
+
                         self.base
                             .set_parallel_count(wave_branch_width(wave_steps))
                             .await;
+                        self.base.check_budget_before_step()?;
 
                         // Pre-agent document guardrail check for direct agents in this wave before spawning
                         for step in wave_steps {
@@ -630,6 +721,7 @@ impl GuardedSwlRuntime {
                         }
 
                         let wave_outputs = collect_wave_outputs_ordered(handles).await?;
+                        self.base.check_token_budget_after_work()?;
                         all_outputs.extend(wave_outputs.iter().cloned());
                         last_wave_outputs = wave_outputs;
                     }
@@ -734,25 +826,26 @@ impl GuardedSwlRuntime {
         let workflow_start = std::time::Instant::now();
 
         let steps = resolve_workflow_steps(doc, workflow)?;
+        let prepared_merge = match &workflow.merge {
+            Some(merge) => Some(SwlRuntime::prepare_aggregate_stage(merge, doc).ok_or_else(
+                || {
+                    SelfwareError::Internal(format!(
+                        "merge stage references unknown agent '{}'",
+                        merge.agent
+                    ))
+                },
+            )?),
+            None => None,
+        };
         let ordered_outputs = self.execute_resolved_steps_parallel(&steps).await?;
         let mut outputs: HashMap<String, String> = ordered_outputs.into_iter().collect();
 
-        if let Some(merge) = &workflow.merge {
-            if let Some((merge_name, merge_agent, merge_input)) =
-                SwlRuntime::prepare_aggregate_stage(merge, doc)
-            {
-                self.base.set_parallel_count(1).await;
-                let merge_out = self
-                    .execute_resolved_agent(
-                        &merge_name,
-                        &merge_agent,
-                        None,
-                        None,
-                        merge_input.as_ref(),
-                    )
-                    .await?;
-                outputs.insert(merge_name, merge_out);
-            }
+        if let Some((merge_name, merge_agent, merge_input)) = prepared_merge {
+            self.base.set_parallel_count(1).await;
+            let merge_out = self
+                .execute_resolved_agent(&merge_name, &merge_agent, None, None, merge_input.as_ref())
+                .await?;
+            outputs.insert(merge_name, merge_out);
         }
 
         let duration_ms = workflow_start.elapsed().as_millis() as u64;
@@ -776,6 +869,23 @@ impl GuardedSwlRuntime {
 
         // Map phase: execute declared map targets/branches in parallel
         let map_steps = resolve_workflow_steps(doc, workflow)?;
+        let prepared_reduce = match &workflow.reduce {
+            Some(ReduceStage::Aggregate(agg)) => Some(
+                SwlRuntime::prepare_aggregate_stage(agg, doc).ok_or_else(|| {
+                    SelfwareError::Internal(format!(
+                        "reduce stage references unknown agent '{}'",
+                        agg.agent
+                    ))
+                })?,
+            ),
+            Some(ReduceStage::Code(_)) => {
+                return Err(SelfwareError::Internal(
+                    "ReduceStage::Code is not supported by GuardedSwlRuntime; use an aggregate reduce agent instead"
+                        .to_string(),
+                ));
+            }
+            None => None,
+        };
         let mut outputs: HashMap<String, String> = self
             .execute_resolved_steps_parallel(&map_steps)
             .await?
@@ -783,31 +893,18 @@ impl GuardedSwlRuntime {
             .collect();
 
         // Reduce phase: honor the reduce stage (`instruction` + `inputs`) declared on the workflow.
-        match &workflow.reduce {
-            Some(ReduceStage::Aggregate(agg)) => {
-                if let Some((reduce_name, reduce_agent, reduce_input)) =
-                    SwlRuntime::prepare_aggregate_stage(agg, doc)
-                {
-                    self.base.set_parallel_count(1).await;
-                    let reduce_output = self
-                        .execute_resolved_agent(
-                            &reduce_name,
-                            &reduce_agent,
-                            None,
-                            None,
-                            reduce_input.as_ref(),
-                        )
-                        .await?;
-                    outputs.insert(reduce_name, reduce_output);
-                }
-            }
-            Some(ReduceStage::Code(_)) => {
-                return Err(SelfwareError::Internal(
-                    "ReduceStage::Code is not supported by GuardedSwlRuntime; use an aggregate reduce agent instead"
-                        .to_string(),
-                ));
-            }
-            None => {}
+        if let Some((reduce_name, reduce_agent, reduce_input)) = prepared_reduce {
+            self.base.set_parallel_count(1).await;
+            let reduce_output = self
+                .execute_resolved_agent(
+                    &reduce_name,
+                    &reduce_agent,
+                    None,
+                    None,
+                    reduce_input.as_ref(),
+                )
+                .await?;
+            outputs.insert(reduce_name, reduce_output);
         }
 
         let duration_ms = workflow_start.elapsed().as_millis() as u64;
@@ -854,8 +951,7 @@ impl GuardedSwlRuntime {
         }
 
         if idx < steps.len() {
-            let mut condition_key: Option<String> = None;
-            let condition_result = match &steps[idx] {
+            let (condition_key, condition_result) = match &steps[idx] {
                 ResolvedStep::Agent {
                     name,
                     agent,
@@ -864,33 +960,45 @@ impl GuardedSwlRuntime {
                     input,
                 } => {
                     self.base.set_parallel_count(1).await;
-                    condition_key = Some(name.clone());
-                    self.execute_resolved_agent(
-                        name,
-                        agent,
-                        guard.as_ref(),
-                        action.as_deref(),
-                        input.as_ref(),
-                    )
-                    .await?
+                    let text = self
+                        .execute_resolved_agent(
+                            name,
+                            agent,
+                            guard.as_ref(),
+                            action.as_deref(),
+                            input.as_ref(),
+                        )
+                        .await?;
+                    if text.trim().is_empty() {
+                        return Err(SelfwareError::Internal(format!(
+                            "Conditional step '{name}' produced empty condition output"
+                        )));
+                    }
+                    (name.clone(), text)
                 }
                 ResolvedStep::Parallel(branches) => {
                     let branch_outs = self.execute_resolved_steps_parallel(branches).await?;
-                    if let Some((k, _)) = branch_outs.first() {
-                        condition_key = Some(k.clone());
+                    let (k, text) = branch_outs.first().ok_or_else(|| {
+                        SelfwareError::Internal(
+                            "Conditional parallel step produced no condition output".to_string(),
+                        )
+                    })?;
+                    if text.trim().is_empty() {
+                        return Err(SelfwareError::Internal(format!(
+                            "Conditional step '{k}' produced empty condition output"
+                        )));
                     }
-                    branch_outs
-                        .first()
-                        .map(|(_, v)| v.clone())
-                        .unwrap_or_default()
+                    (k.clone(), text.clone())
                 }
-                ResolvedStep::Guard(_) => String::new(),
+                ResolvedStep::Guard(_) => {
+                    return Err(SelfwareError::Internal(
+                        "Conditional workflow missing condition evaluator step".to_string(),
+                    ));
+                }
             };
 
             let mut outputs = HashMap::new();
-            if let Some(key) = condition_key {
-                outputs.insert(key, condition_result.clone());
-            }
+            outputs.insert(condition_key, condition_result.clone());
 
             if condition_result_is_true(&condition_result) {
                 self.execute_resolved_steps_sequential(&steps[idx + 1..], &mut outputs)
@@ -904,13 +1012,9 @@ impl GuardedSwlRuntime {
             });
         }
 
-        let duration_ms = workflow_start.elapsed().as_millis() as u64;
-
-        Ok(ExecutionResult {
-            status: ExecutionStatus::Completed,
-            outputs: HashMap::new(),
-            duration_ms,
-        })
+        Err(SelfwareError::Internal(
+            "Conditional workflow has no condition step to evaluate".to_string(),
+        ))
     }
 
     /// Execute a single agent with guardrails.
@@ -1033,6 +1137,23 @@ pub(crate) fn resolve_workflow_steps(
     doc: &SwlDocument,
     workflow: &WorkflowDefinition,
 ) -> crate::errors::Result<Vec<ResolvedStep>> {
+    if let Some(merge) = &workflow.merge {
+        if merge.agent.trim().is_empty() || !doc.agents.contains_key(&merge.agent) {
+            return Err(SelfwareError::Internal(format!(
+                "merge stage references unknown agent '{}'",
+                merge.agent
+            )));
+        }
+    }
+    if let Some(ReduceStage::Aggregate(agg)) = &workflow.reduce {
+        if agg.agent.trim().is_empty() || !doc.agents.contains_key(&agg.agent) {
+            return Err(SelfwareError::Internal(format!(
+                "reduce stage references unknown agent '{}'",
+                agg.agent
+            )));
+        }
+    }
+
     if !workflow.steps.is_empty() {
         return resolve_step_slice(doc, &workflow.steps);
     }
@@ -1537,3 +1658,414 @@ impl Default for GuardedRuntimeBuilder {
 #[cfg(test)]
 #[path = "../../../tests/unit/swl/runtime/guarded/guarded_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod budget_honesty_regression_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn guarded_runtime_enforces_post_body_budget_zero_total_and_parallel_waves() {
+        let swl = r#"
+version: "1.0"
+name: guarded_budget_test
+agents:
+  worker:
+    model: mock-model
+    role: helper
+    instruction: answer briefly
+workflows:
+  single_capped:
+    type: sequential
+    max_tokens: 100
+    steps:
+      - name: s1
+        agent: worker
+        action: "run"
+  parallel_capped:
+    type: parallel
+    max_tokens: 100
+    steps:
+      - name: p1
+        agent: worker
+        action: "run"
+      - name: p2
+        agent: worker
+        action: "run"
+      - name: p3
+        agent: worker
+        action: "run"
+      - name: p4
+        agent: worker
+        action: "run"
+"#;
+        let doc = crate::swl::parse_document(swl).unwrap();
+
+        // 1. Single-step workflow exceeding max_tokens returns Err instead of Completed.
+        let over_srv = crate::testing::mock_api::MockLlmServer::builder()
+            .with_usage(80, 40, 120)
+            .build()
+            .await;
+        let mut cfg = crate::config::Config {
+            endpoint: format!("{}/v1", over_srv.url()),
+            model: "mock-model".to_string(),
+            max_tokens: 256,
+            ..Default::default()
+        };
+        cfg.retry.max_retries = 0;
+        let over_rt = GuardedSwlRuntime::new(Arc::new(ApiClient::new(&cfg).unwrap()));
+        let over_err = over_rt
+            .execute_workflow(&doc, "single_capped", HashMap::new())
+            .await
+            .expect_err("GuardedSwlRuntime must fail 1-step workflow exceeding max_tokens");
+        assert!(
+            over_err
+                .to_string()
+                .contains("exceeded max_tokens budget (120 >= 100)"),
+            "unexpected error: {over_err}"
+        );
+        over_srv.stop().await;
+
+        // 2. Explicit total_tokens=0 with nonzero components fails closed under max_tokens.
+        let zero_srv = crate::testing::mock_api::MockLlmServer::builder()
+            .with_usage(30, 20, 0)
+            .build()
+            .await;
+        cfg.endpoint = format!("{}/v1", zero_srv.url());
+        let zero_rt = GuardedSwlRuntime::new(Arc::new(ApiClient::new(&cfg).unwrap()));
+        let zero_err = zero_rt
+            .execute_workflow(&doc, "single_capped", HashMap::new())
+            .await
+            .expect_err("GuardedSwlRuntime must fail explicit total_tokens=0 under max_tokens");
+        assert!(
+            zero_err
+                .to_string()
+                .contains("halted under max_tokens budget (100)"),
+            "unexpected error: {zero_err}"
+        );
+        zero_srv.stop().await;
+
+        // 3. Parallel 4-branch wave (60 tokens each, max_tokens=100) stops after 2 calls.
+        let wave_srv = crate::testing::mock_api::MockLlmServer::builder()
+            .with_usage(40, 20, 60)
+            .build()
+            .await;
+        cfg.endpoint = format!("{}/v1", wave_srv.url());
+        let wave_rt = GuardedSwlRuntime::new(Arc::new(ApiClient::new(&cfg).unwrap()));
+        let wave_err = wave_rt
+            .execute_workflow(&doc, "parallel_capped", HashMap::new())
+            .await
+            .expect_err("GuardedSwlRuntime parallel wave exceeding max_tokens must fail");
+        assert!(
+            wave_err
+                .to_string()
+                .contains("exceeded max_tokens budget (120 >= 100)"),
+            "unexpected error: {wave_err}"
+        );
+        assert_eq!(wave_srv.captured_request_bodies().await.len(), 2);
+        wave_srv.stop().await;
+
+        // 4. GuardedSwlRuntime preserves exact 20/0/20 provider usage even with long assistant text,
+        // and rejects 0/20/20 (prompt_tokens == 0) as unmetered under max_tokens.
+        let zero_comp_srv = crate::testing::mock_api::MockLlmServer::builder()
+            .with_response("long guarded response ".repeat(40))
+            .with_usage(20, 0, 20)
+            .build()
+            .await;
+        cfg.endpoint = format!("{}/v1", zero_comp_srv.url());
+        let zero_comp_rt = GuardedSwlRuntime::new(Arc::new(ApiClient::new(&cfg).unwrap()));
+        let zero_comp_res = zero_comp_rt
+            .execute_workflow(&doc, "single_capped", HashMap::new())
+            .await
+            .expect("GuardedSwlRuntime must book exact 20/0/20 without local completion estimate");
+        assert_eq!(zero_comp_res.status, ExecutionStatus::Completed);
+        assert_eq!(zero_comp_rt.get_telemetry_summary().await.total_tokens, 20);
+        zero_comp_srv.stop().await;
+
+        let zero_prompt_srv = crate::testing::mock_api::MockLlmServer::builder()
+            .with_usage(0, 20, 20)
+            .build()
+            .await;
+        cfg.endpoint = format!("{}/v1", zero_prompt_srv.url());
+        let zero_prompt_rt = GuardedSwlRuntime::new(Arc::new(ApiClient::new(&cfg).unwrap()));
+        let zero_prompt_err = zero_prompt_rt
+            .execute_workflow(&doc, "single_capped", HashMap::new())
+            .await
+            .expect_err("GuardedSwlRuntime must reject prompt_tokens=0 under max_tokens");
+        assert!(
+            zero_prompt_err
+                .to_string()
+                .contains("halted under max_tokens budget (100)"),
+            "unexpected error: {zero_prompt_err}"
+        );
+        zero_prompt_srv.stop().await;
+
+        // 5. Uncapped workflow with total_tokens=0 completes but marks telemetry incomplete
+        // and keeps fallback tokens out of total_tokens.
+        let uncapped_swl = r#"
+version: "1.0"
+name: guarded_uncapped_unmetered_test
+agents:
+  worker:
+    model: mock-model
+    role: helper
+    instruction: answer briefly
+workflows:
+  single_uncapped:
+    type: sequential
+    steps:
+      - name: s1
+        agent: worker
+        action: "run"
+"#;
+        let uncapped_doc = crate::swl::parse_document(uncapped_swl).unwrap();
+        let uncapped_srv = crate::testing::mock_api::MockLlmServer::builder()
+            .with_usage(30, 20, 0)
+            .build()
+            .await;
+        cfg.endpoint = format!("{}/v1", uncapped_srv.url());
+        let uncapped_rt = GuardedSwlRuntime::new(Arc::new(ApiClient::new(&cfg).unwrap()));
+        let uncapped_res = uncapped_rt
+            .execute_workflow(&uncapped_doc, "single_uncapped", HashMap::new())
+            .await
+            .expect("uncapped guarded workflow should complete");
+        assert_eq!(uncapped_res.status, ExecutionStatus::Completed);
+        let summary = uncapped_rt.get_telemetry_summary().await;
+        assert!(!summary.token_accounting_complete);
+        assert_eq!(summary.unmetered_llm_calls, 1);
+        assert_eq!(summary.total_tokens, 0);
+        assert_eq!(summary.estimated_fallback_tokens, 50);
+        let exported: serde_json::Value =
+            serde_json::from_str(&uncapped_rt.export_telemetry_json().await.unwrap()).unwrap();
+        assert_eq!(
+            exported["token_accounting_complete"],
+            serde_json::json!(false)
+        );
+        assert_eq!(exported["unmetered_llm_calls"], serde_json::json!(1));
+        assert_eq!(exported["total_tokens"], serde_json::json!(0));
+        assert_eq!(exported["estimated_fallback_tokens"], serde_json::json!(50));
+        uncapped_srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn guarded_swl_runtime_rejects_empty_content_and_reasoning_across_all_workflow_types() {
+        let empty_srv = crate::testing::mock_api::MockLlmServer::builder()
+            .with_default_response(crate::testing::mock_api::MockResponse::Finished {
+                content: "   ".to_string(),
+                reasoning: Some("\n\t".to_string()),
+                finish_reason: "stop".to_string(),
+            })
+            .build()
+            .await;
+
+        let mut cfg = crate::config::Config {
+            endpoint: format!("{}/v1", empty_srv.url()),
+            model: "mock-model".to_string(),
+            max_tokens: 256,
+            ..Default::default()
+        };
+        cfg.retry.max_retries = 0;
+
+        let swl = r#"
+version: "1.0"
+name: guarded_empty_reply_rejection_test
+agents:
+  worker_a:
+    model: mock-model
+    role: helper
+    instruction: answer briefly
+  worker_b:
+    model: mock-model
+    role: helper
+    instruction: answer briefly
+  empty_echo:
+    model: mock-model
+    role: helper
+    instruction: "   "
+workflows:
+  seq_flow:
+    type: sequential
+    steps:
+      - name: s1
+        agent: worker_a
+        action: "run"
+  par_flow:
+    type: parallel
+    steps:
+      - name: p1
+        agent: worker_a
+        action: "run"
+      - name: p2
+        agent: worker_b
+        action: "run"
+  mr_flow:
+    type: map_reduce
+    map:
+      targets: [worker_a]
+    reduce:
+      agent: worker_b
+  cond_flow:
+    type: conditional
+    steps:
+      - name: cond_check
+        agent: worker_a
+        action: "run"
+      - name: cond_then
+        agent: worker_b
+        action: "run"
+  cond_empty_echo:
+    type: conditional
+    steps:
+      - name: cond_echo
+        agent: empty_echo
+        action: "echo"
+      - name: cond_then
+        agent: worker_b
+        action: "run"
+"#;
+        let doc = crate::swl::parse_document(swl).unwrap();
+        let client = Arc::new(ApiClient::new(&cfg).unwrap());
+
+        for wf in ["seq_flow", "par_flow", "mr_flow", "cond_flow"] {
+            let rt = GuardedSwlRuntime::new(Arc::clone(&client));
+            let err = rt
+                .execute_workflow(&doc, wf, HashMap::new())
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("Model returned empty content and reasoning"),
+                "guarded workflow {wf} must fail on empty content+reasoning, got: {err}"
+            );
+        }
+
+        let echo_rt = GuardedSwlRuntime::new(Arc::clone(&client));
+        let echo_err = echo_rt
+            .execute_workflow(&doc, "cond_empty_echo", HashMap::new())
+            .await
+            .unwrap_err();
+        assert!(
+            echo_err
+                .to_string()
+                .contains("produced empty condition output"),
+            "guarded conditional empty echo must fail: {echo_err}"
+        );
+
+        empty_srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn guarded_swl_runtime_fails_closed_when_reduce_or_merge_agent_is_missing() {
+        use crate::api::ApiClient;
+        use crate::config::Config;
+        use crate::swl::parser::ast::{AggregateStage, MapStage, ModelSpec};
+        use crate::testing::mock_api::MockLlmServer;
+        use std::collections::BTreeMap;
+
+        let mut agents = BTreeMap::new();
+        agents.insert(
+            "worker_a".to_string(),
+            AgentDefinition {
+                model: ModelSpec::Simple("mock-model".to_string()),
+                role: Some("worker".to_string()),
+                instruction: Some("do work".to_string()),
+                tools: Vec::new(),
+                output_key: None,
+                sub_agents: Vec::new(),
+            },
+        );
+
+        let mut workflows = BTreeMap::new();
+        workflows.insert(
+            "missing_reduce_wf".to_string(),
+            WorkflowDefinition {
+                workflow_type: WorkflowType::MapReduce,
+                description: None,
+                steps: Vec::new(),
+                map: Some(MapStage {
+                    targets: vec!["worker_a".to_string()],
+                    input: None,
+                    parallel: None,
+                }),
+                reduce: Some(ReduceStage::Aggregate(AggregateStage {
+                    agent: "nonexistent_reducer".to_string(),
+                    instruction: Some("summarize".to_string()),
+                    inputs: vec!["worker_a".to_string()],
+                })),
+                merge: None,
+                budget: crate::workflows::WorkflowBudget::default(),
+            },
+        );
+        workflows.insert(
+            "missing_merge_wf".to_string(),
+            WorkflowDefinition {
+                workflow_type: WorkflowType::Parallel,
+                description: None,
+                steps: vec![WorkflowStep {
+                    name: Some("s1".to_string()),
+                    delegate: None,
+                    agent: Some("worker_a".to_string()),
+                    action: Some("run".to_string()),
+                    input: None,
+                    parallel: None,
+                    guard: None,
+                }],
+                map: None,
+                reduce: None,
+                merge: Some(AggregateStage {
+                    agent: "nonexistent_merger".to_string(),
+                    instruction: Some("combine".to_string()),
+                    inputs: vec!["worker_a".to_string()],
+                }),
+                budget: crate::workflows::WorkflowBudget::default(),
+            },
+        );
+
+        let doc = SwlDocument {
+            version: "1.0".to_string(),
+            name: "guarded_bypass_validation_doc".to_string(),
+            description: None,
+            metadata: None,
+            agents,
+            workflows,
+            guardrails: Vec::new(),
+            telemetry: None,
+            dashboard: None,
+            state: None,
+        };
+
+        let srv = MockLlmServer::builder()
+            .with_response("map output")
+            .build()
+            .await;
+        let mut cfg = Config {
+            endpoint: format!("{}/v1", srv.url()),
+            model: "mock-model".to_string(),
+            ..Default::default()
+        };
+        cfg.retry.max_retries = 0;
+        let client = Arc::new(ApiClient::new(&cfg).unwrap());
+
+        let rt = GuardedSwlRuntime::new(Arc::clone(&client));
+        let reduce_err = rt
+            .execute_workflow(&doc, "missing_reduce_wf", HashMap::new())
+            .await
+            .expect_err("guarded missing reduce agent must fail closed");
+        assert!(
+            matches!(reduce_err, SelfwareError::Internal(_))
+                && reduce_err.to_string().contains("nonexistent_reducer"),
+            "expected Internal error naming nonexistent_reducer, got: {reduce_err:?}"
+        );
+
+        let merge_err = rt
+            .execute_workflow(&doc, "missing_merge_wf", HashMap::new())
+            .await
+            .expect_err("guarded missing merge agent must fail closed");
+        assert!(
+            matches!(merge_err, SelfwareError::Internal(_))
+                && merge_err.to_string().contains("nonexistent_merger"),
+            "expected Internal error naming nonexistent_merger, got: {merge_err:?}"
+        );
+
+        srv.stop().await;
+    }
+}

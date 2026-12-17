@@ -15,8 +15,12 @@ Design invariants:
   - Strictness gate:
       * Explicit `SELFWARE_BIN` MUST exist, be executable, and pass `tools --help` (always fails loudly).
       * `SELFWARE_E2E_STRICT=1` or `--strict` fails loudly on any missing M1/M2/M3/R3 deliverable or skip.
-      * Non-strict discovery runs Tier 0 offline self-tests with 0 skips and uses `skipTest` for
-        unlanded M1/M2/M3/untracked working-tree deliverables.
+      * Non-strict `unittest` discovery runs Tier 0 offline self-tests with 0 skips and uses `skipTest`
+        for unlanded M1/M2/M3/untracked working-tree deliverables.
+      * `--live` (`run_live_suite`) never reports `"overall_status": "PASS"` or exits `0` when any stage
+        is `SKIPPED`: `PASS` requires `FAIL == 0` and `SKIPPED == 0` (exit `0`), `FAIL > 0` reports
+        `"FAIL"` (exit `1`), and `FAIL == 0` with `SKIPPED > 0` reports `"SKIPPED"` and exits non-zero
+        (`2` in non-strict mode, `1` under `--strict` / `SELFWARE_E2E_STRICT=1`).
 """
 
 from __future__ import annotations
@@ -1201,6 +1205,70 @@ class TestTier0OfflineSelfTests(unittest.TestCase):
 
         self.assertNotIn(norm_exact(clean_negative), exact_set)
         self.assertNotIn(norm_skeleton(clean_negative), skel_set)
+
+    def test_tier0_live_suite_refuses_pass_on_skip_and_returns_nonzero(self) -> None:
+        import contextlib
+        from unittest import mock
+
+        class _PassOnlyCase(unittest.TestCase):
+            def test_ok(self) -> None:
+                self.assertTrue(True)
+
+        class _PassAndSkipCase(unittest.TestCase):
+            def test_ok(self) -> None:
+                self.assertTrue(True)
+
+            def test_skipped(self) -> None:
+                self.skipTest("simulated unmeasured deliverable")
+
+        class _FailAndSkipCase(unittest.TestCase):
+            def test_fail(self) -> None:
+                self.fail("simulated failure")
+
+            def test_skipped(self) -> None:
+                self.skipTest("simulated skip")
+
+        def _invoke_with_case(case_cls: Any, *, strict: bool, report_file: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+            suite = unittest.defaultTestLoader.loadTestsFromTestCase(case_cls)
+            buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"SELFWARE_E2E_STRICT": "1" if strict else "0"}, clear=False),
+                mock.patch.object(unittest.TestLoader, "loadTestsFromModule", return_value=suite),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = run_live_suite(strict=strict, report_path=report_file)
+            payload = json.loads(buf.getvalue())
+            return rc, payload
+
+        with tempfile.TemporaryDirectory(prefix="r1_r2_live_report_") as tmp:
+            rep_file = Path(tmp) / "live_report.json"
+
+            # 1. Zero failures and zero skips -> PASS (exit 0)
+            rc_pass, rep_pass = _invoke_with_case(_PassOnlyCase, strict=False, report_file=rep_file)
+            self.assertEqual(rc_pass, 0)
+            self.assertEqual(rep_pass["overall_status"], "PASS")
+            self.assertEqual(rep_pass["counts"], {"PASS": 1, "FAIL": 0, "SKIPPED": 0})
+            self.assertEqual(json.loads(rep_file.read_text(encoding="utf-8"))["overall_status"], "PASS")
+
+            # 2. Non-strict mode with SKIPPED > 0 -> MUST NOT report PASS or return 0
+            rc_skip, rep_skip = _invoke_with_case(_PassAndSkipCase, strict=False, report_file=rep_file)
+            self.assertNotEqual(rc_skip, 0)
+            self.assertEqual(rc_skip, 2)
+            self.assertEqual(rep_skip["overall_status"], "SKIPPED")
+            self.assertIs(rep_skip["strict"], False)
+            self.assertEqual(rep_skip["counts"], {"PASS": 1, "FAIL": 0, "SKIPPED": 1})
+
+            # 3. Strict mode with SKIPPED > 0 -> non-zero exit (1) and non-PASS status
+            rc_strict_skip, rep_strict_skip = _invoke_with_case(_PassAndSkipCase, strict=True)
+            self.assertEqual(rc_strict_skip, 1)
+            self.assertNotEqual(rep_strict_skip["overall_status"], "PASS")
+            self.assertIs(rep_strict_skip["strict"], True)
+
+            # 4. Any failure -> FAIL (exit 1) even when skips also exist
+            rc_fail, rep_fail = _invoke_with_case(_FailAndSkipCase, strict=False)
+            self.assertEqual(rc_fail, 1)
+            self.assertEqual(rep_fail["overall_status"], "FAIL")
+            self.assertEqual(rep_fail["counts"], {"PASS": 0, "FAIL": 1, "SKIPPED": 1})
 
 
 # ---------------------------------------------------------------------------
@@ -3124,12 +3192,13 @@ class TestTier3CrossFeatureCombinations(unittest.TestCase):
         self.assertIsInstance(catalog.get("disk_measured"), bool)
         models = catalog.get("models")
         self.assertIsInstance(models, list)
-        self.assertEqual(len(models), 5)
+        self.assertEqual(len(models), 6)
         self.assertEqual(
             [m.get("slug") for m in models],
-            ["gemma", "lfm3", "slq", "bonsai", "inkling"],
+            ["gemma", "lfm3", "slq", "bonsai", "inkling", "lfm3-looped"],
         )
         self.assertEqual(models[0].get("model_id"), "boot-assistant")
+        self.assertEqual(models[5].get("model_id"), "lfm3-omni-2b-looped-latent")
 
         # 2. `selfware guide` (no flags, non-TTY stdin=DEVNULL) exits non-zero immediately without hanging
         proc_guide_nontty = _run_selfware(selfware_bin, ["guide"], timeout_s=15)
@@ -3535,9 +3604,18 @@ def run_live_suite(*, strict: bool = False, report_path: Optional[Path] = None) 
             "FAIL": sum(1 for r in result.records if r["status"] == "FAIL"),
             "SKIPPED": sum(1 for r in result.records if r["status"] == "SKIPPED"),
         }
-        overall_ok = counts["FAIL"] == 0 and (not effective_strict or counts["SKIPPED"] == 0)
+        overall_ok = counts["FAIL"] == 0 and counts["SKIPPED"] == 0 and counts["PASS"] > 0
+        if counts["FAIL"] > 0:
+            overall_status = "FAIL"
+            exit_code = 1
+        elif counts["SKIPPED"] > 0 or counts["PASS"] == 0:
+            overall_status = "SKIPPED"
+            exit_code = 1 if effective_strict else 2
+        else:
+            overall_status = "PASS"
+            exit_code = 0
         report = {
-            "overall_status": "PASS" if overall_ok else "FAIL",
+            "overall_status": overall_status,
             "strict": effective_strict,
             "counts": counts,
             "stages": result.records,
@@ -3547,7 +3625,7 @@ def run_live_suite(*, strict: bool = False, report_path: Optional[Path] = None) 
             report_path.parent.mkdir(parents=True, exist_ok=True)
             report_path.write_text(rendered + "\n", encoding="utf-8")
         print(rendered)
-        return 0 if overall_ok else 1
+        return 0 if overall_ok else exit_code
     finally:
         _STRICT_CLI_OVERRIDE = prev_override
 

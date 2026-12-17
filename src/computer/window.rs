@@ -60,7 +60,10 @@ pub(crate) fn wmctrl_request_position(x: i32, y: i32, scale: u32) -> (i32, i32) 
 
 /// Whether a window at (x, y) of `width` x `height` lies entirely inside
 /// `region`.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
 pub(crate) fn placement_inside_region(
     region: &VisibleRegion,
     x: i32,
@@ -96,7 +99,10 @@ pub(crate) fn clamp_to_region(
 
 /// Whether `title` is owned under `prefix` (trimmed title starts with it).
 /// No prefix means every window is owned.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
 pub(crate) fn window_title_owned(prefix: Option<&str>, title: &str) -> bool {
     match prefix {
         None => true,
@@ -401,12 +407,18 @@ impl WindowManager {
             self.check_tool_available("osascript").await
         }
 
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(target_os = "windows")]
+        {
+            super::xdotool::can_use_native_windows_powershell()
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
             false
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn check_tool_available(&self, tool: &str) -> bool {
         let mut cmd = tokio::process::Command::new("which");
         sanitize_command_env_preserve(&mut cmd, SESSION_ENV_VARS);
@@ -427,7 +439,11 @@ impl WindowManager {
         {
             self.list_windows_linux().await
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(target_os = "windows")]
+        {
+            self.list_windows_windows().await
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
             anyhow::bail!("window listing is not supported on this platform")
         }
@@ -460,24 +476,22 @@ impl WindowManager {
         {
             self.focus_window_macos(id).await?;
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "windows")]
+        {
+            self.focus_window_windows(id).await?;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             anyhow::bail!(
                 "window focus_window({:?}) is not supported on this platform",
                 id
             );
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         Ok(())
     }
 
     /// Resize a window by ID.
-    ///
-    /// # Platform Support
-    /// - **Linux**: Fully implemented using `wmctrl` and `xdotool`
-    /// - **macOS**: Not implemented (requires Accessibility permissions and
-    ///   AppleScript or CoreGraphics API integration) — returns an error
-    ///   instead of silently succeeding.
     pub async fn resize_window(&self, id: &WindowId, width: u32, height: u32) -> Result<()> {
         debug!("Resizing window {:?} to {}x{}", id, width, height);
         #[cfg(target_os = "linux")]
@@ -487,14 +501,15 @@ impl WindowManager {
         }
         #[cfg(target_os = "macos")]
         {
-            anyhow::bail!(
-                "window resize_window({:?}, {}x{}) is not supported on macOS: requires Accessibility permissions and an AppleScript/CoreGraphics backend that is not implemented",
-                id,
-                width,
-                height
-            );
+            self.resize_window_macos(id, width, height).await?;
+            Ok(())
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "windows")]
+        {
+            self.resize_window_windows(id, width, height).await?;
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             anyhow::bail!(
                 "window resize_window({:?}, {}x{}) is not supported on this platform",
@@ -506,12 +521,6 @@ impl WindowManager {
     }
 
     /// Move a window to specific coordinates.
-    ///
-    /// # Platform Support
-    /// - **Linux**: Fully implemented using `wmctrl` and `xdotool`
-    /// - **macOS**: Not implemented (requires Accessibility permissions and
-    ///   AppleScript or CoreGraphics API integration) — returns an error
-    ///   instead of silently succeeding.
     pub async fn move_window(&self, id: &WindowId, x: i32, y: i32) -> Result<()> {
         debug!("Moving window {:?} to position {}, {}", id, x, y);
         #[cfg(target_os = "linux")]
@@ -521,14 +530,15 @@ impl WindowManager {
         }
         #[cfg(target_os = "macos")]
         {
-            anyhow::bail!(
-                "window move_window({:?}, {}, {}) is not supported on macOS: requires Accessibility permissions and an AppleScript/CoreGraphics backend that is not implemented",
-                id,
-                x,
-                y
-            );
+            self.move_window_macos(id, x, y).await?;
+            Ok(())
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "windows")]
+        {
+            self.move_window_windows(id, x, y).await?;
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             anyhow::bail!(
                 "window move_window({:?}, {}, {}) is not supported on this platform",
@@ -540,11 +550,6 @@ impl WindowManager {
     }
 
     /// Minimize a window.
-    ///
-    /// # Platform Support
-    /// - **Linux**: Fully implemented using `xdotool` and `wmctrl`
-    /// - **macOS**: Not implemented (requires Accessibility permissions) —
-    ///   returns an error instead of silently succeeding.
     pub async fn minimize_window(&self, id: &WindowId) -> Result<()> {
         debug!("Minimizing window {:?}", id);
         #[cfg(target_os = "linux")]
@@ -554,12 +559,15 @@ impl WindowManager {
         }
         #[cfg(target_os = "macos")]
         {
-            anyhow::bail!(
-                "window minimize_window({:?}) is not supported on macOS: requires Accessibility permissions and an AppleScript/CoreGraphics backend that is not implemented",
-                id
-            );
+            self.minimize_window_macos(id).await?;
+            Ok(())
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "windows")]
+        {
+            self.minimize_window_windows(id).await?;
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             anyhow::bail!(
                 "window minimize_window({:?}) is not supported on this platform",
@@ -569,11 +577,6 @@ impl WindowManager {
     }
 
     /// Close a window.
-    ///
-    /// # Platform Support
-    /// - **Linux**: Fully implemented using `wmctrl` and `xdotool`
-    /// - **macOS**: Not implemented (requires Accessibility permissions) —
-    ///   returns an error instead of silently succeeding.
     pub async fn close_window(&self, id: &WindowId) -> Result<()> {
         debug!("Closing window {:?}", id);
         #[cfg(target_os = "linux")]
@@ -583,12 +586,15 @@ impl WindowManager {
         }
         #[cfg(target_os = "macos")]
         {
-            anyhow::bail!(
-                "window close_window({:?}) is not supported on macOS: requires Accessibility permissions and an AppleScript/CoreGraphics backend that is not implemented",
-                id
-            );
+            self.close_window_macos(id).await?;
+            Ok(())
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "windows")]
+        {
+            self.close_window_windows(id).await?;
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             anyhow::bail!(
                 "window close_window({:?}) is not supported on this platform",
@@ -669,7 +675,29 @@ impl WindowManager {
             Ok(())
         }
 
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "windows")]
+        {
+            let mut cmd = tokio::process::Command::new("powershell.exe");
+            sanitize_command_env_preserve(&mut cmd, SESSION_ENV_VARS);
+            let output = cmd
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Start-Process -FilePath ([string]$env:SELFWARE_LAUNCH_APP)",
+                ])
+                .env("SELFWARE_LAUNCH_APP", app_name)
+                .output()
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to launch '{}': {}", app_name, e))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                anyhow::bail!("Failed to launch '{}': {}", app_name, stderr.trim());
+            }
+            Ok(())
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             anyhow::bail!(
                 "launch_app('{}') is not supported on this platform",
@@ -1322,18 +1350,33 @@ impl WindowManager {
 
     #[cfg(target_os = "macos")]
     async fn list_windows_macos(&self) -> Result<Vec<WindowInfo>> {
-        // Use osascript to list windows on macOS
-        // First get visible processes
+        // Query `{unix id, name}` of every visible application process in one argv-safe script
         let mut cmd = tokio::process::Command::new("osascript");
         sanitize_command_env_preserve(&mut cmd, SESSION_ENV_VARS);
         let output = cmd
-            .args(["-e", "tell application \"System Events\" to get name of every process whose visible is true"])
+            .args([
+                "-e",
+                "set outLines to {}",
+                "-e",
+                "tell application \"System Events\"",
+                "-e",
+                "repeat with proc in (every application process whose visible is true)",
+                "-e",
+                "try\nset end of outLines to ((unix id of proc) as text) & \"\\t\" & (name of proc)\nend try",
+                "-e",
+                "end repeat",
+                "-e",
+                "end tell",
+                "-e",
+                "set AppleScript's text item delimiters to \"\\n\"",
+                "-e",
+                "return outLines as text",
+            ])
             .output()
             .await?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            // Check for accessibility permissions error
             if stderr.contains("not allowed") || stderr.contains("assistive") {
                 anyhow::bail!(
                     "Accessibility permissions required. \
@@ -1344,127 +1387,253 @@ impl WindowManager {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let app_names: Vec<&str> = stdout
-            .split(", ")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let visible_procs = parse_macos_visible_processes(&stdout);
 
-        // Get the frontmost process
+        // Get the frontmost process unix id
         let mut cmd = tokio::process::Command::new("osascript");
         sanitize_command_env_preserve(&mut cmd, SESSION_ENV_VARS);
         let frontmost_output = cmd
-            .args(["-e", "tell application \"System Events\" to get name of first process whose frontmost is true"])
+            .args([
+                "-e",
+                "tell application \"System Events\" to get unix id of first application process whose frontmost is true",
+            ])
             .output()
             .await;
 
-        let frontmost_app = match frontmost_output {
-            Ok(out) if out.status.success() => {
-                String::from_utf8_lossy(&out.stdout).trim().to_string()
-            }
-            _ => String::new(),
+        let frontmost_pid: Option<i32> = match frontmost_output {
+            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<i32>()
+                .ok(),
+            _ => None,
         };
 
-        // Build the new id->app mapping locally so we don't hold the std::sync::Mutex
-        // guard across the .await below (MutexGuard is !Send, which would make the
-        // resulting future !Send and break callers like ToolRegistry that require
-        // Send futures).
+        // Build the new id->identity mappings locally so we never hold a std::sync::Mutex
+        // guard across an `.await`.
         let mut new_id_to_app: HashMap<WindowId, String> = HashMap::new();
+        let mut new_identities: HashMap<WindowId, MacosWindowIdentity> = HashMap::new();
+        let mut refreshed_pids: Vec<i32> = Vec::with_capacity(visible_procs.len());
         let mut windows = Vec::new();
 
-        for (i, app_name) in app_names.iter().enumerate() {
-            let window_id = WindowId(i as u64);
-            new_id_to_app.insert(window_id.clone(), app_name.to_string());
-
-            // Get window info for each app via argv-separated `osascript`
+        for (pid, app_name) in visible_procs {
+            refreshed_pids.push(pid);
+            let list_args = build_macos_list_process_windows_args(pid, &app_name);
             let mut cmd = tokio::process::Command::new("osascript");
             sanitize_command_env_preserve(&mut cmd, SESSION_ENV_VARS);
-            let window_output = cmd
-                .args([
-                    "-e",
-                    "on run argv",
-                    "-e",
-                    "set targetApp to item 1 of argv",
-                    "-e",
-                    "tell application \"System Events\" to tell process targetApp to get {position, size} of window 1",
-                    "-e",
-                    "end run",
-                    "--",
-                    app_name,
-                ])
-                .output()
-                .await;
+            let window_output = cmd.args(&list_args).output().await;
 
-            let (x, y, width, height) = match window_output {
+            let proc_windows = match window_output {
                 Ok(out) if out.status.success() => {
                     let text = String::from_utf8_lossy(&out.stdout);
-                    // Parse: {100, 200}, {800, 600}
-                    let parts: Vec<i32> = text
-                        .trim()
-                        .split(|c: char| c == '{' || c == '}' || c == ',' || c.is_whitespace())
-                        .filter(|s| !s.is_empty())
-                        .filter_map(|s| s.parse().ok())
-                        .collect();
-
-                    if parts.len() >= 4 {
-                        (parts[0], parts[1], parts[2] as u32, parts[3] as u32)
-                    } else {
-                        (0, 0, 0, 0)
-                    }
+                    parse_macos_process_windows(&text)
                 }
-                _ => (0, 0, 0, 0),
+                _ => Vec::new(),
             };
 
-            let is_focused = *app_name == frontmost_app;
+            for pw in proc_windows {
+                let window_id = encode_macos_window_id(pid, pw.window_index);
+                new_id_to_app.insert(window_id.clone(), app_name.clone());
+                new_identities.insert(
+                    window_id.clone(),
+                    MacosWindowIdentity {
+                        pid,
+                        app_name: app_name.clone(),
+                        window_title: pw.window_title.clone(),
+                        window_index: pw.window_index,
+                        x: pw.x,
+                        y: pw.y,
+                        width: pw.width,
+                        height: pw.height,
+                    },
+                );
 
-            windows.push(WindowInfo {
-                id: window_id,
-                title: app_name.to_string(),
-                app_name: app_name.to_string(),
-                x,
-                y,
-                width,
-                height,
-                is_focused,
-                is_minimized: false,
-            });
+                let is_focused = frontmost_pid == Some(pid) && pw.window_index == 1;
+
+                windows.push(WindowInfo {
+                    id: window_id,
+                    title: pw.window_title,
+                    app_name: app_name.clone(),
+                    x: pw.x,
+                    y: pw.y,
+                    width: pw.width,
+                    height: pw.height,
+                    is_focused,
+                    is_minimized: pw.is_minimized,
+                });
+            }
         }
 
-        // Now publish the new mapping; the lock is held only briefly and never
-        // across an await.
         if let Ok(mut id_to_app) = self.window_id_to_app.lock() {
-            *id_to_app = new_id_to_app;
+            id_to_app.retain(|wid, _| {
+                let pid = (wid.0 >> 16) as i32;
+                !refreshed_pids.contains(&pid)
+            });
+            id_to_app.extend(new_id_to_app);
+        }
+        if let Ok(mut reg) = global_macos_window_registry().lock() {
+            reg.retain(|_, entry| !refreshed_pids.contains(&entry.pid));
+            reg.extend(new_identities);
         }
 
         Ok(windows)
     }
 
     #[cfg(target_os = "macos")]
+    fn enforce_macos_ownership(
+        &self,
+        id: &WindowId,
+        window_title: &str,
+        action: &str,
+    ) -> Result<()> {
+        if let Some(prefix) = self
+            .policy
+            .as_ref()
+            .and_then(|p| p.owned_title_prefix.as_deref())
+        {
+            if !window_title_owned(Some(prefix), window_title) {
+                anyhow::bail!(
+                    "Refusing to {action} window {:?} ('{}'): title does not start with \
+                     '{prefix}' (computer.window_policy.owned_title_prefix)",
+                    id,
+                    window_title
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
     async fn focus_window_macos(&self, id: &WindowId) -> Result<()> {
-        let app_name = self.resolve_macos_app_name(id).await?;
-
+        let target = self.resolve_macos_target(id)?;
+        let app_name = target.app_name().to_string();
+        self.enforce_macos_ownership(id, target.ownership_title(), "focus")?;
+        let _ = verify_macos_target_live(id, &target).await?;
         debug!("Focusing macOS window for app: {}", app_name);
-
-        run_macos_focus_script(&app_name).await?;
-
+        match &target {
+            MacosResolvedTarget::Identity(ident) => {
+                let args = build_macos_focus_identity_args(ident);
+                run_macos_window_osascript(&args, "focus").await?;
+            }
+            MacosResolvedTarget::LegacyAppName(name) => {
+                run_macos_focus_script(name).await?;
+            }
+        }
         info!("Focused macOS window for app: {}", app_name);
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
-    async fn resolve_macos_app_name(&self, id: &WindowId) -> Result<String> {
-        if let Some(app_name) = self.lookup_macos_app_name(id)? {
-            return Ok(app_name);
+    async fn move_window_macos(&self, id: &WindowId, x: i32, y: i32) -> Result<()> {
+        let target = self.resolve_macos_target(id)?;
+        self.enforce_macos_ownership(id, target.ownership_title(), "move")?;
+        let (orig_x, orig_y, cur_w, cur_h) = verify_macos_target_live(id, &target).await?;
+        let region = self.policy.as_ref().and_then(|p| p.visible_region);
+        if let Some(region) = region {
+            validate_macos_move_precheck(id, &region, x, y, cur_w, cur_h)?;
         }
+        let args = match &target {
+            MacosResolvedTarget::Identity(ident) => build_macos_move_identity_args(ident, x, y),
+            MacosResolvedTarget::LegacyAppName(name) => build_macos_move_args(name, x, y),
+        };
+        run_macos_window_osascript(&args, "move").await?;
+        if let Some(region) = region {
+            let landed = probe_macos_landed_geometry(id, &target, (x, y, cur_w, cur_h)).await?;
+            if let Err(err) = validate_macos_landed_geometry(id, &region, landed, "move") {
+                let rollback_args = match &target {
+                    MacosResolvedTarget::Identity(ident) => {
+                        build_macos_move_identity_args(ident, orig_x, orig_y)
+                    }
+                    MacosResolvedTarget::LegacyAppName(name) => {
+                        build_macos_move_args(name, orig_x, orig_y)
+                    }
+                };
+                let _ = run_macos_window_osascript(&rollback_args, "move").await;
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
 
-        // Refresh the cache once in case the caller is using a stale/new
-        // manager instance. We swallow the error here on purpose: in headless
-        // CI runners osascript fails because no display / Accessibility
-        // permissions are available, and surfacing that low-level error
-        // instead of "Unknown window ID" hides the real cause from callers.
-        let _ = self.list_windows_macos().await;
-        self.lookup_macos_app_name(id)?
-            .context("Unknown window ID. Call list_windows() first to refresh the window list.")
+    #[cfg(target_os = "macos")]
+    async fn resize_window_macos(&self, id: &WindowId, width: u32, height: u32) -> Result<()> {
+        if width == 0 || height == 0 {
+            anyhow::bail!("Window dimensions must be non-zero ({}x{})", width, height);
+        }
+        let target = self.resolve_macos_target(id)?;
+        self.enforce_macos_ownership(id, target.ownership_title(), "resize")?;
+        let (cur_x, cur_y, orig_w, orig_h) = verify_macos_target_live(id, &target).await?;
+        let region = self.policy.as_ref().and_then(|p| p.visible_region);
+        if let Some(region) = region {
+            validate_macos_resize_precheck(id, &region, cur_x, cur_y, width, height)?;
+        }
+        let args = match &target {
+            MacosResolvedTarget::Identity(ident) => {
+                build_macos_resize_identity_args(ident, width, height)
+            }
+            MacosResolvedTarget::LegacyAppName(name) => {
+                build_macos_resize_args(name, width, height)
+            }
+        };
+        run_macos_window_osascript(&args, "resize").await?;
+        if let Some(region) = region {
+            let landed =
+                probe_macos_landed_geometry(id, &target, (cur_x, cur_y, width, height)).await?;
+            if let Err(err) = validate_macos_landed_geometry(id, &region, landed, "resize") {
+                if orig_w > 0 && orig_h > 0 {
+                    let rollback_args = match &target {
+                        MacosResolvedTarget::Identity(ident) => {
+                            build_macos_resize_identity_args(ident, orig_w, orig_h)
+                        }
+                        MacosResolvedTarget::LegacyAppName(name) => {
+                            build_macos_resize_args(name, orig_w, orig_h)
+                        }
+                    };
+                    let _ = run_macos_window_osascript(&rollback_args, "resize").await;
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn minimize_window_macos(&self, id: &WindowId) -> Result<()> {
+        let target = self.resolve_macos_target(id)?;
+        self.enforce_macos_ownership(id, target.ownership_title(), "minimize")?;
+        let _ = verify_macos_target_live(id, &target).await?;
+        let args = match &target {
+            MacosResolvedTarget::Identity(ident) => build_macos_minimize_identity_args(ident),
+            MacosResolvedTarget::LegacyAppName(name) => build_macos_minimize_args(name),
+        };
+        run_macos_window_osascript(&args, "minimize").await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn close_window_macos(&self, id: &WindowId) -> Result<()> {
+        let target = self.resolve_macos_target(id)?;
+        self.enforce_macos_ownership(id, target.ownership_title(), "close")?;
+        let _ = verify_macos_target_live(id, &target).await?;
+        let args = match &target {
+            MacosResolvedTarget::Identity(ident) => build_macos_close_identity_args(ident),
+            MacosResolvedTarget::LegacyAppName(name) => build_macos_close_args(name),
+        };
+        run_macos_window_osascript(&args, "close").await
+    }
+
+    #[cfg(target_os = "macos")]
+    fn resolve_macos_target(&self, id: &WindowId) -> Result<MacosResolvedTarget> {
+        let global_hit = global_macos_window_registry()
+            .lock()
+            .map_err(|e| anyhow::anyhow!("macOS global window registry poisoned: {}", e))?
+            .get(id)
+            .cloned();
+        if let Some(ident) = global_hit {
+            return Ok(MacosResolvedTarget::Identity(ident));
+        }
+        if let Some(app_name) = self.lookup_macos_app_name(id)? {
+            return Ok(MacosResolvedTarget::LegacyAppName(app_name));
+        }
+        None.context("Unknown window ID. Call list_windows() first to refresh the window list.")
     }
 
     #[cfg(target_os = "macos")]
@@ -1526,6 +1695,745 @@ async fn run_macos_focus_script(app_name: &str) -> Result<()> {
 async fn run_macos_focus_script(app_name: &str) -> Result<()> {
     let _ = build_macos_focus_args(app_name);
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn build_macos_move_args(app_name: &str, x: i32, y: i32) -> Vec<String> {
+    vec![
+        "-e".to_string(),
+        "on run argv".to_string(),
+        "-e".to_string(),
+        "set targetApp to item 1 of argv".to_string(),
+        "-e".to_string(),
+        "set posX to (item 2 of argv) as integer".to_string(),
+        "-e".to_string(),
+        "set posY to (item 3 of argv) as integer".to_string(),
+        "-e".to_string(),
+        "tell application \"System Events\" to tell process targetApp to set position of window 1 to {posX, posY}".to_string(),
+        "-e".to_string(),
+        "end run".to_string(),
+        "--".to_string(),
+        app_name.to_string(),
+        x.to_string(),
+        y.to_string(),
+    ]
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn build_macos_resize_args(app_name: &str, width: u32, height: u32) -> Vec<String> {
+    vec![
+        "-e".to_string(),
+        "on run argv".to_string(),
+        "-e".to_string(),
+        "set targetApp to item 1 of argv".to_string(),
+        "-e".to_string(),
+        "set winW to (item 2 of argv) as integer".to_string(),
+        "-e".to_string(),
+        "set winH to (item 3 of argv) as integer".to_string(),
+        "-e".to_string(),
+        "tell application \"System Events\" to tell process targetApp to set size of window 1 to {winW, winH}".to_string(),
+        "-e".to_string(),
+        "end run".to_string(),
+        "--".to_string(),
+        app_name.to_string(),
+        width.to_string(),
+        height.to_string(),
+    ]
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn build_macos_minimize_args(app_name: &str) -> Vec<String> {
+    vec![
+        "-e".to_string(),
+        "on run argv".to_string(),
+        "-e".to_string(),
+        "set targetApp to item 1 of argv".to_string(),
+        "-e".to_string(),
+        "tell application \"System Events\" to tell process targetApp\n    try\n        set value of attribute \"AXMinimized\" of window 1 to true\n    on error\n        click (first button of window 1 whose subrole is \"AXMinimizeButton\")\n    end try\nend tell".to_string(),
+        "-e".to_string(),
+        "end run".to_string(),
+        "--".to_string(),
+        app_name.to_string(),
+    ]
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn build_macos_close_args(app_name: &str) -> Vec<String> {
+    vec![
+        "-e".to_string(),
+        "on run argv".to_string(),
+        "-e".to_string(),
+        "set targetApp to item 1 of argv".to_string(),
+        "-e".to_string(),
+        "tell application \"System Events\" to tell process targetApp\n    click (first button of window 1 whose subrole is \"AXCloseButton\")\nend tell".to_string(),
+        "-e".to_string(),
+        "end run".to_string(),
+        "--".to_string(),
+        app_name.to_string(),
+    ]
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+async fn run_macos_window_osascript(args: &[String], action: &str) -> Result<()> {
+    let mut cmd = tokio::process::Command::new("osascript");
+    sanitize_command_env_preserve(&mut cmd, SESSION_ENV_VARS);
+    let output = cmd.args(args).output().await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("not allowed") || stderr.contains("assistive") {
+            anyhow::bail!(
+                "Accessibility permissions required. \
+                 Please enable System Settings > Privacy & Security > Accessibility for this application."
+            );
+        }
+        anyhow::bail!("Failed to {action} window: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+/// No-op osascript stub for tests (respects AGENTS.md Rule 6: never move/resize/close live windows).
+#[cfg(all(target_os = "macos", test))]
+async fn run_macos_window_osascript(_args: &[String], _action: &str) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MacosWindowIdentity {
+    pub pid: i32,
+    pub app_name: String,
+    pub window_title: String,
+    pub window_index: usize,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedMacosProcessWindow {
+    pub window_index: usize,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub is_minimized: bool,
+    pub window_title: String,
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn build_macos_list_process_windows_args(pid: i32, app_name: &str) -> Vec<String> {
+    vec![
+        "-e".to_string(),
+        "on run argv".to_string(),
+        "-e".to_string(),
+        "set targetPid to (item 1 of argv) as integer".to_string(),
+        "-e".to_string(),
+        "set targetApp to item 2 of argv".to_string(),
+        "-e".to_string(),
+        "set outLines to {}\ntell application \"System Events\"\n    tell (first application process whose unix id is targetPid and name is targetApp)\n        set winCount to (count of windows)\n        repeat with winIdx from 1 to winCount\n            set w to window winIdx\n            set wTitle to \"\"\n            try\n                set rawName to name of w\n                if rawName is not missing value then set wTitle to rawName as text\n            end try\n            set posX to 0\n            set posY to 0\n            set szW to 0\n            set szH to 0\n            try\n                set {posX, posY} to position of w\n                set {szW, szH} to size of w\n            end try\n            set minFlag to \"false\"\n            try\n                if (value of attribute \"AXMinimized\" of w) is true then set minFlag to \"true\"\n            end try\n            set end of outLines to (winIdx as text) & \"\\t\" & (posX as text) & \"\\t\" & (posY as text) & \"\\t\" & (szW as text) & \"\\t\" & (szH as text) & \"\\t\" & minFlag & \"\\t\" & wTitle\n        end repeat\n    end tell\nend tell\nset AppleScript's text item delimiters to \"\\n\"\nreturn outLines as text".to_string(),
+        "-e".to_string(),
+        "end run".to_string(),
+        "--".to_string(),
+        pid.to_string(),
+        app_name.to_string(),
+    ]
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_macos_process_windows(stdout: &str) -> Vec<ParsedMacosProcessWindow> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(7, '\t');
+        let Some(idx_s) = parts.next() else {
+            continue;
+        };
+        let Some(x_s) = parts.next() else {
+            continue;
+        };
+        let Some(y_s) = parts.next() else {
+            continue;
+        };
+        let Some(w_s) = parts.next() else {
+            continue;
+        };
+        let Some(h_s) = parts.next() else {
+            continue;
+        };
+        let Some(min_s) = parts.next() else {
+            continue;
+        };
+        let title_raw = parts.next().unwrap_or("");
+        let Ok(win_idx) = idx_s.trim().parse::<usize>() else {
+            continue;
+        };
+        if win_idx == 0 {
+            continue;
+        }
+        let x = x_s.trim().parse::<i32>().unwrap_or(0);
+        let y = y_s.trim().parse::<i32>().unwrap_or(0);
+        let width = w_s.trim().parse::<i64>().unwrap_or(0).max(0) as u32;
+        let height = h_s.trim().parse::<i64>().unwrap_or(0).max(0) as u32;
+        let is_minimized = min_s.trim().eq_ignore_ascii_case("true");
+        let window_title = if title_raw == "missing value" {
+            String::new()
+        } else {
+            title_raw.to_string()
+        };
+        out.push(ParsedMacosProcessWindow {
+            window_index: win_idx,
+            x,
+            y,
+            width,
+            height,
+            is_minimized,
+            window_title,
+        });
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_macos_geometry_tsv(stdout: &str) -> Option<(i32, i32, u32, u32)> {
+    let line = stdout.lines().find(|l| !l.trim().is_empty())?;
+    let mut parts = line.trim().split('\t');
+    let x = parts.next()?.trim().parse::<i32>().ok()?;
+    let y = parts.next()?.trim().parse::<i32>().ok()?;
+    let w = u32::try_from(parts.next()?.trim().parse::<i64>().ok()?.max(0)).ok()?;
+    let h = u32::try_from(parts.next()?.trim().parse::<i64>().ok()?.max(0)).ok()?;
+    Some((x, y, w, h))
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn validate_macos_move_precheck(
+    id: &WindowId,
+    region: &VisibleRegion,
+    x: i32,
+    y: i32,
+    cur_w: u32,
+    cur_h: u32,
+) -> Result<()> {
+    if !placement_inside_region(region, x, y, cur_w, cur_h) {
+        anyhow::bail!(
+            "Refusing to move window {:?} ({}x{}) to ({x}, {y}): outside configured visible region \
+             (x {}-{}, y {}-{}) (computer.window_policy.visible_region)",
+            id,
+            cur_w,
+            cur_h,
+            region.x_min,
+            region.x_max,
+            region.y_min,
+            region.y_max
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn validate_macos_resize_precheck(
+    id: &WindowId,
+    region: &VisibleRegion,
+    cur_x: i32,
+    cur_y: i32,
+    width: u32,
+    height: u32,
+) -> Result<()> {
+    if !placement_inside_region(region, cur_x, cur_y, width, height) {
+        anyhow::bail!(
+            "Refusing to resize window {:?} to {width}x{height} at ({cur_x}, {cur_y}): exceeds configured visible region \
+             (x {}-{}, y {}-{}) (computer.window_policy.visible_region)",
+            id,
+            region.x_min,
+            region.x_max,
+            region.y_min,
+            region.y_max
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn validate_macos_landed_geometry(
+    id: &WindowId,
+    region: &VisibleRegion,
+    landed: (i32, i32, u32, u32),
+    action: &str,
+) -> Result<()> {
+    let (lx, ly, lw, lh) = landed;
+    if !placement_inside_region(region, lx, ly, lw, lh) {
+        anyhow::bail!(
+            "macOS window {:?} landed at ({lx}, {ly}) {lw}x{lh} after {action} — outside configured \
+             visible region (x {}-{}, y {}-{}) (computer.window_policy.visible_region)",
+            id,
+            region.x_min,
+            region.x_max,
+            region.y_min,
+            region.y_max
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone)]
+enum MacosResolvedTarget {
+    Identity(MacosWindowIdentity),
+    LegacyAppName(String),
+}
+
+#[cfg(target_os = "macos")]
+impl MacosResolvedTarget {
+    fn app_name(&self) -> &str {
+        match self {
+            Self::Identity(ident) => &ident.app_name,
+            Self::LegacyAppName(name) => name,
+        }
+    }
+
+    fn ownership_title(&self) -> &str {
+        match self {
+            Self::Identity(ident) => &ident.window_title,
+            Self::LegacyAppName(name) => name,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn encode_macos_window_id(pid: i32, window_index: usize) -> WindowId {
+    let pid_u64 = u64::try_from(pid).unwrap_or(0);
+    let idx_u64 = (window_index.max(1) as u64) & 0xffff;
+    WindowId((pid_u64 << 16) | idx_u64)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_macos_visible_processes(stdout: &str) -> Vec<(i32, String)> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((pid_str, name)) = trimmed.split_once('\t') {
+            if let Ok(pid) = pid_str.trim().parse::<i32>() {
+                let app = name.trim();
+                if pid > 0 && !app.is_empty() {
+                    out.push((pid, app.to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn global_macos_window_registry() -> &'static Mutex<HashMap<WindowId, MacosWindowIdentity>> {
+    static REGISTRY: std::sync::OnceLock<Mutex<HashMap<WindowId, MacosWindowIdentity>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(all(target_os = "macos", test))]
+pub(crate) fn register_macos_window_identity_for_test(ident: MacosWindowIdentity) -> WindowId {
+    let wid = encode_macos_window_id(ident.pid, ident.window_index);
+    if let Ok(mut reg) = global_macos_window_registry().lock() {
+        reg.insert(wid.clone(), ident);
+    }
+    wid
+}
+
+#[cfg(all(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MockMacosLiveWindow {
+    pub pid: i32,
+    pub app_name: String,
+    pub window_index: usize,
+    pub window_title: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[cfg(all(target_os = "macos", test))]
+thread_local! {
+    static MOCK_LIVE_MACOS_PROCESSES: std::cell::RefCell<Option<Vec<(i32, String)>>> =
+        const { std::cell::RefCell::new(None) };
+    static MOCK_LIVE_MACOS_WINDOWS: std::cell::RefCell<Option<Vec<MockMacosLiveWindow>>> =
+        const { std::cell::RefCell::new(None) };
+    static MOCK_MACOS_LANDED_GEOMETRIES: std::cell::RefCell<std::collections::VecDeque<(i32, i32, u32, u32)>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+#[cfg(all(target_os = "macos", test))]
+pub(crate) fn set_mock_live_macos_processes(procs: Option<Vec<(i32, String)>>) {
+    MOCK_LIVE_MACOS_PROCESSES.with(|cell| {
+        *cell.borrow_mut() = procs;
+    });
+}
+
+#[cfg(all(target_os = "macos", test))]
+pub(crate) fn set_mock_live_macos_windows(windows: Option<Vec<MockMacosLiveWindow>>) {
+    MOCK_LIVE_MACOS_WINDOWS.with(|cell| {
+        *cell.borrow_mut() = windows;
+    });
+}
+
+#[cfg(all(target_os = "macos", test))]
+pub(crate) fn set_mock_macos_landed_geometries(geoms: Vec<(i32, i32, u32, u32)>) {
+    MOCK_MACOS_LANDED_GEOMETRIES.with(|cell| {
+        *cell.borrow_mut() = geoms.into();
+    });
+}
+
+#[cfg(any(target_os = "macos", test))]
+const MACOS_IDENTITY_WINDOW_GUARD_AS: &str = "set matchedProcs to (every application process whose unix id is targetPid and name is targetApp)\nif (count of matchedProcs) is 0 then error \"stale window identity: process not found\"\ntell (item 1 of matchedProcs)\n    set winCount to (count of windows)\n    if targetWinIdx < 1 or targetWinIdx > winCount then error \"stale window identity: window index out of range\"\n    set targetWin to window targetWinIdx\n    set actualTitle to \"\"\n    try\n        set rawName to name of targetWin\n        if rawName is not missing value then set actualTitle to rawName as text\n    end try\n    if actualTitle is not expectedTitle then error \"stale window identity: window title changed\"";
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn build_macos_verify_identity_args(ident: &MacosWindowIdentity) -> Vec<String> {
+    vec![
+        "-e".to_string(),
+        "on run argv".to_string(),
+        "-e".to_string(),
+        "set targetPid to (item 1 of argv) as integer".to_string(),
+        "-e".to_string(),
+        "set targetApp to item 2 of argv".to_string(),
+        "-e".to_string(),
+        "set targetWinIdx to (item 3 of argv) as integer".to_string(),
+        "-e".to_string(),
+        "set expectedTitle to item 4 of argv".to_string(),
+        "-e".to_string(),
+        format!(
+            "tell application \"System Events\"\n{MACOS_IDENTITY_WINDOW_GUARD_AS}\n    set {{posX, posY}} to position of targetWin\n    set {{szW, szH}} to size of targetWin\n    return (posX as text) & \"\\t\" & (posY as text) & \"\\t\" & (szW as text) & \"\\t\" & (szH as text)\nend tell\nend tell"
+        ),
+        "-e".to_string(),
+        "end run".to_string(),
+        "--".to_string(),
+        ident.pid.to_string(),
+        ident.app_name.clone(),
+        ident.window_index.max(1).to_string(),
+        ident.window_title.clone(),
+    ]
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+async fn probe_macos_legacy_app_geometry(app_name: &str) -> Result<(i32, i32, u32, u32)> {
+    let mut cmd = tokio::process::Command::new("osascript");
+    sanitize_command_env_preserve(&mut cmd, SESSION_ENV_VARS);
+    let output = cmd
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "set targetApp to item 1 of argv",
+            "-e",
+            "tell application \"System Events\" to tell process targetApp\n    set {posX, posY} to position of window 1\n    set {szW, szH} to size of window 1\n    return (posX as text) & \"\\t\" & (posY as text) & \"\\t\" & (szW as text) & \"\\t\" & (szH as text)\nend tell",
+            "-e",
+            "end run",
+            "--",
+            app_name,
+        ])
+        .output()
+        .await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(
+            "Failed to query macOS window geometry for '{}': {}",
+            app_name,
+            stderr.trim()
+        );
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_macos_geometry_tsv(&text).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Failed to parse macOS window geometry for '{}': '{}'",
+            app_name,
+            text.trim()
+        )
+    })
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+async fn verify_macos_target_live(
+    id: &WindowId,
+    target: &MacosResolvedTarget,
+) -> Result<(i32, i32, u32, u32)> {
+    match target {
+        MacosResolvedTarget::Identity(ident) => {
+            let mut cmd = tokio::process::Command::new("osascript");
+            sanitize_command_env_preserve(&mut cmd, SESSION_ENV_VARS);
+            let args = build_macos_verify_identity_args(ident);
+            let output = cmd.args(&args).output().await?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if stderr.contains("not allowed") || stderr.contains("assistive") {
+                    anyhow::bail!(
+                        "Accessibility permissions required. \
+                         Please enable System Settings > Privacy & Security > Accessibility for this application."
+                    );
+                }
+                anyhow::bail!(
+                    "Refusing stale or mismatched macOS window {:?} (pid={}, app='{}', win_idx={}, title='{}'): {}",
+                    id,
+                    ident.pid,
+                    ident.app_name,
+                    ident.window_index,
+                    ident.window_title,
+                    stderr.trim()
+                );
+            }
+            let text = String::from_utf8_lossy(&output.stdout);
+            let geom = parse_macos_geometry_tsv(&text).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Failed to parse live macOS window geometry for {:?}: '{}'",
+                    id,
+                    text.trim()
+                )
+            })?;
+            if let Ok(mut reg) = global_macos_window_registry().lock() {
+                if let Some(entry) = reg.get_mut(id) {
+                    entry.x = geom.0;
+                    entry.y = geom.1;
+                    entry.width = geom.2;
+                    entry.height = geom.3;
+                }
+            }
+            Ok(geom)
+        }
+        MacosResolvedTarget::LegacyAppName(app_name) => {
+            probe_macos_legacy_app_geometry(app_name).await
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", test))]
+async fn verify_macos_target_live(
+    id: &WindowId,
+    target: &MacosResolvedTarget,
+) -> Result<(i32, i32, u32, u32)> {
+    match target {
+        MacosResolvedTarget::Identity(ident) => {
+            let _ = build_macos_verify_identity_args(ident);
+            if let Some(win_res) = MOCK_LIVE_MACOS_WINDOWS.with(|cell| {
+                cell.borrow().as_ref().map(|wins| {
+                    wins.iter()
+                        .find(|w| {
+                            w.pid == ident.pid
+                                && w.app_name == ident.app_name
+                                && w.window_index == ident.window_index
+                                && w.window_title == ident.window_title
+                        })
+                        .map(|w| (w.x, w.y, w.width, w.height))
+                })
+            }) {
+                return win_res.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Refusing stale or mismatched macOS window {:?} (pid={}, app='{}', win_idx={}, title='{}')",
+                        id,
+                        ident.pid,
+                        ident.app_name,
+                        ident.window_index,
+                        ident.window_title
+                    )
+                });
+            }
+            let matched = MOCK_LIVE_MACOS_PROCESSES.with(|cell| {
+                cell.borrow().as_ref().map(|procs| {
+                    procs
+                        .iter()
+                        .any(|(pid, name)| *pid == ident.pid && name == &ident.app_name)
+                })
+            });
+            if matched == Some(false) {
+                anyhow::bail!(
+                    "Refusing stale or mismatched macOS window {:?} (pid={}, app='{}')",
+                    id,
+                    ident.pid,
+                    ident.app_name
+                );
+            }
+            Ok((ident.x, ident.y, ident.width, ident.height))
+        }
+        MacosResolvedTarget::LegacyAppName(_) => Ok((1920, 800, 800, 600)),
+    }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+async fn probe_macos_landed_geometry(
+    id: &WindowId,
+    target: &MacosResolvedTarget,
+    _expected: (i32, i32, u32, u32),
+) -> Result<(i32, i32, u32, u32)> {
+    verify_macos_target_live(id, target).await
+}
+
+#[cfg(all(target_os = "macos", test))]
+async fn probe_macos_landed_geometry(
+    _id: &WindowId,
+    _target: &MacosResolvedTarget,
+    expected: (i32, i32, u32, u32),
+) -> Result<(i32, i32, u32, u32)> {
+    let queued = MOCK_MACOS_LANDED_GEOMETRIES.with(|cell| cell.borrow_mut().pop_front());
+    Ok(queued.unwrap_or(expected))
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn build_macos_focus_identity_args(ident: &MacosWindowIdentity) -> Vec<String> {
+    vec![
+        "-e".to_string(),
+        "on run argv".to_string(),
+        "-e".to_string(),
+        "set targetPid to (item 1 of argv) as integer".to_string(),
+        "-e".to_string(),
+        "set targetApp to item 2 of argv".to_string(),
+        "-e".to_string(),
+        "set targetWinIdx to (item 3 of argv) as integer".to_string(),
+        "-e".to_string(),
+        "set expectedTitle to item 4 of argv".to_string(),
+        "-e".to_string(),
+        format!(
+            "tell application \"System Events\"\n{MACOS_IDENTITY_WINDOW_GUARD_AS}\n    set frontmost to true\n    try\n        perform action \"AXRaise\" of targetWin\n    end try\nend tell\nend tell"
+        ),
+        "-e".to_string(),
+        "end run".to_string(),
+        "--".to_string(),
+        ident.pid.to_string(),
+        ident.app_name.clone(),
+        ident.window_index.max(1).to_string(),
+        ident.window_title.clone(),
+    ]
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn build_macos_move_identity_args(
+    ident: &MacosWindowIdentity,
+    x: i32,
+    y: i32,
+) -> Vec<String> {
+    vec![
+        "-e".to_string(),
+        "on run argv".to_string(),
+        "-e".to_string(),
+        "set targetPid to (item 1 of argv) as integer".to_string(),
+        "-e".to_string(),
+        "set targetApp to item 2 of argv".to_string(),
+        "-e".to_string(),
+        "set targetWinIdx to (item 3 of argv) as integer".to_string(),
+        "-e".to_string(),
+        "set expectedTitle to item 4 of argv".to_string(),
+        "-e".to_string(),
+        "set posX to (item 5 of argv) as integer".to_string(),
+        "-e".to_string(),
+        "set posY to (item 6 of argv) as integer".to_string(),
+        "-e".to_string(),
+        format!(
+            "tell application \"System Events\"\n{MACOS_IDENTITY_WINDOW_GUARD_AS}\n    set position of targetWin to {{posX, posY}}\nend tell\nend tell"
+        ),
+        "-e".to_string(),
+        "end run".to_string(),
+        "--".to_string(),
+        ident.pid.to_string(),
+        ident.app_name.clone(),
+        ident.window_index.max(1).to_string(),
+        ident.window_title.clone(),
+        x.to_string(),
+        y.to_string(),
+    ]
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn build_macos_resize_identity_args(
+    ident: &MacosWindowIdentity,
+    width: u32,
+    height: u32,
+) -> Vec<String> {
+    vec![
+        "-e".to_string(),
+        "on run argv".to_string(),
+        "-e".to_string(),
+        "set targetPid to (item 1 of argv) as integer".to_string(),
+        "-e".to_string(),
+        "set targetApp to item 2 of argv".to_string(),
+        "-e".to_string(),
+        "set targetWinIdx to (item 3 of argv) as integer".to_string(),
+        "-e".to_string(),
+        "set expectedTitle to item 4 of argv".to_string(),
+        "-e".to_string(),
+        "set winW to (item 5 of argv) as integer".to_string(),
+        "-e".to_string(),
+        "set winH to (item 6 of argv) as integer".to_string(),
+        "-e".to_string(),
+        format!(
+            "tell application \"System Events\"\n{MACOS_IDENTITY_WINDOW_GUARD_AS}\n    set size of targetWin to {{winW, winH}}\nend tell\nend tell"
+        ),
+        "-e".to_string(),
+        "end run".to_string(),
+        "--".to_string(),
+        ident.pid.to_string(),
+        ident.app_name.clone(),
+        ident.window_index.max(1).to_string(),
+        ident.window_title.clone(),
+        width.to_string(),
+        height.to_string(),
+    ]
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn build_macos_minimize_identity_args(ident: &MacosWindowIdentity) -> Vec<String> {
+    vec![
+        "-e".to_string(),
+        "on run argv".to_string(),
+        "-e".to_string(),
+        "set targetPid to (item 1 of argv) as integer".to_string(),
+        "-e".to_string(),
+        "set targetApp to item 2 of argv".to_string(),
+        "-e".to_string(),
+        "set targetWinIdx to (item 3 of argv) as integer".to_string(),
+        "-e".to_string(),
+        "set expectedTitle to item 4 of argv".to_string(),
+        "-e".to_string(),
+        format!(
+            "tell application \"System Events\"\n{MACOS_IDENTITY_WINDOW_GUARD_AS}\n    try\n        set value of attribute \"AXMinimized\" of targetWin to true\n    on error\n        click (first button of targetWin whose subrole is \"AXMinimizeButton\")\n    end try\nend tell\nend tell"
+        ),
+        "-e".to_string(),
+        "end run".to_string(),
+        "--".to_string(),
+        ident.pid.to_string(),
+        ident.app_name.clone(),
+        ident.window_index.max(1).to_string(),
+        ident.window_title.clone(),
+    ]
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn build_macos_close_identity_args(ident: &MacosWindowIdentity) -> Vec<String> {
+    vec![
+        "-e".to_string(),
+        "on run argv".to_string(),
+        "-e".to_string(),
+        "set targetPid to (item 1 of argv) as integer".to_string(),
+        "-e".to_string(),
+        "set targetApp to item 2 of argv".to_string(),
+        "-e".to_string(),
+        "set targetWinIdx to (item 3 of argv) as integer".to_string(),
+        "-e".to_string(),
+        "set expectedTitle to item 4 of argv".to_string(),
+        "-e".to_string(),
+        format!(
+            "tell application \"System Events\"\n{MACOS_IDENTITY_WINDOW_GUARD_AS}\n    click (first button of targetWin whose subrole is \"AXCloseButton\")\nend tell\nend tell"
+        ),
+        "-e".to_string(),
+        "end run".to_string(),
+        "--".to_string(),
+        ident.pid.to_string(),
+        ident.app_name.clone(),
+        ident.window_index.max(1).to_string(),
+        ident.window_title.clone(),
+    ]
 }
 
 impl Default for WindowManager {
@@ -2099,6 +3007,247 @@ pub(crate) async fn linux_move_window_with_ops(
                 .await;
             }
         }
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) const WINDOWS_LIST_WINDOWS_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class SelfwareWin32 {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+}
+"@
+$fg = [SelfwareWin32]::GetForegroundWindow()
+$items = @()
+Get-Process | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero -and $_.MainWindowTitle -ne '' } | ForEach-Object {
+    $h = $_.MainWindowHandle
+    $r = New-Object SelfwareWin32+RECT
+    $null = [SelfwareWin32]::GetWindowRect($h, [ref]$r)
+    $items += @{
+        id = [uint64]$h.ToInt64()
+        title = [string]$_.MainWindowTitle
+        app_name = [string]$_.ProcessName
+        x = [int]$r.Left
+        y = [int]$r.Top
+        width = [Math]::Max(0, [int]($r.Right - $r.Left))
+        height = [Math]::Max(0, [int]($r.Bottom - $r.Top))
+        is_focused = [bool]($h -eq $fg)
+        is_minimized = [bool]([SelfwareWin32]::IsIconic($h))
+    }
+}
+ConvertTo-Json -InputObject @($items) -Compress"#;
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const WINDOWS_MUTATE_WINDOW_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class SelfwareWinMut {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+}
+"@
+$hwnd = [IntPtr]::new([int64]$env:SELFWARE_WIN_HWND)
+$act = [string]$env:SELFWARE_WIN_ACTION
+$r = New-Object SelfwareWinMut+RECT
+if (-not [SelfwareWinMut]::GetWindowRect($hwnd, [ref]$r)) { throw "Window handle not found" }
+$curW = [Math]::Max(1, $r.Right - $r.Left)
+$curH = [Math]::Max(1, $r.Bottom - $r.Top)
+switch ($act) {
+    'focus'    { $null = [SelfwareWinMut]::ShowWindow($hwnd, 9); $null = [SelfwareWinMut]::SetForegroundWindow($hwnd) }
+    'move'     { $null = [SelfwareWinMut]::MoveWindow($hwnd, [int]$env:SELFWARE_WIN_X, [int]$env:SELFWARE_WIN_Y, $curW, $curH, $true) }
+    'resize'   { $null = [SelfwareWinMut]::MoveWindow($hwnd, $r.Left, $r.Top, [int]$env:SELFWARE_WIN_W, [int]$env:SELFWARE_WIN_H, $true) }
+    'minimize' { $null = [SelfwareWinMut]::ShowWindow($hwnd, 6) }
+    'close'    { $null = [SelfwareWinMut]::PostMessage($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
+    default    { throw "Unknown window action: $act" }
+}"#;
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn parse_windows_window_list_json(raw: &str) -> Result<Vec<WindowInfo>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(Vec::new());
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|e| anyhow::anyhow!("Failed to parse Windows window list JSON: {e}"))?;
+    match val {
+        serde_json::Value::Array(_) => Ok(serde_json::from_value(val)?),
+        serde_json::Value::Object(_) => Ok(vec![serde_json::from_value(val)?]),
+        _ => anyhow::bail!("Unexpected Windows window list JSON shape"),
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn build_windows_window_action_spec(
+    id: &WindowId,
+    action: &str,
+    pos: Option<(i32, i32)>,
+    size: Option<(u32, u32)>,
+) -> (&'static str, Vec<String>, Vec<(&'static str, String)>) {
+    let mut envs = vec![
+        ("SELFWARE_WIN_HWND", id.0.to_string()),
+        ("SELFWARE_WIN_ACTION", action.to_string()),
+    ];
+    if let Some((x, y)) = pos {
+        envs.push(("SELFWARE_WIN_X", x.to_string()));
+        envs.push(("SELFWARE_WIN_Y", y.to_string()));
+    }
+    if let Some((w, h)) = size {
+        envs.push(("SELFWARE_WIN_W", w.to_string()));
+        envs.push(("SELFWARE_WIN_H", h.to_string()));
+    }
+    (
+        "powershell.exe",
+        vec![
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            WINDOWS_MUTATE_WINDOW_SCRIPT.to_string(),
+        ],
+        envs,
+    )
+}
+
+#[cfg(all(target_os = "windows", not(test)))]
+async fn run_windows_window_action(
+    id: &WindowId,
+    action: &str,
+    pos: Option<(i32, i32)>,
+    size: Option<(u32, u32)>,
+) -> Result<()> {
+    let (prog, args, envs) = build_windows_window_action_spec(id, action, pos, size);
+    let mut cmd = tokio::process::Command::new(prog);
+    sanitize_command_env_preserve(&mut cmd, SESSION_ENV_VARS);
+    let output = cmd.args(args).envs(envs).output().await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("Windows window {action} failed: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "windows", test))]
+async fn run_windows_window_action(
+    id: &WindowId,
+    action: &str,
+    pos: Option<(i32, i32)>,
+    size: Option<(u32, u32)>,
+) -> Result<()> {
+    let _ = build_windows_window_action_spec(id, action, pos, size);
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+impl WindowManager {
+    async fn list_windows_windows(&self) -> Result<Vec<WindowInfo>> {
+        let mut cmd = tokio::process::Command::new("powershell.exe");
+        sanitize_command_env_preserve(&mut cmd, SESSION_ENV_VARS);
+        let output = cmd
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                WINDOWS_LIST_WINDOWS_SCRIPT,
+            ])
+            .output()
+            .await
+            .map_err(|e| anyhow::anyhow!("powershell.exe not available: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("PowerShell window listing failed: {}", stderr.trim());
+        }
+        parse_windows_window_list_json(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    async fn enforce_windows_policy(
+        &self,
+        id: &WindowId,
+        action: &str,
+    ) -> Result<Option<WindowInfo>> {
+        let Some(ref policy) = self.policy else {
+            return Ok(None);
+        };
+        if policy.owned_title_prefix.is_none() && policy.visible_region.is_none() {
+            return Ok(None);
+        }
+        let windows = self.list_windows_windows().await?;
+        let Some(target) = windows.into_iter().find(|w| w.id == *id) else {
+            anyhow::bail!(
+                "Refusing to {action} window {:?}: not in the current Windows window list",
+                id
+            );
+        };
+        if let Some(ref prefix) = policy.owned_title_prefix {
+            if !window_title_owned(Some(prefix), &target.title) {
+                anyhow::bail!(
+                    "Refusing to {action} window {:?} ('{}'): title does not start with '{prefix}'",
+                    id,
+                    target.title
+                );
+            }
+        }
+        Ok(Some(target))
+    }
+
+    async fn focus_window_windows(&self, id: &WindowId) -> Result<()> {
+        self.enforce_windows_policy(id, "focus").await?;
+        run_windows_window_action(id, "focus", None, None).await
+    }
+
+    async fn move_window_windows(&self, id: &WindowId, x: i32, y: i32) -> Result<()> {
+        let info = self.enforce_windows_policy(id, "move").await?;
+        if let Some(region) = self.policy.as_ref().and_then(|p| p.visible_region) {
+            let (w, h) = info
+                .map(|i| (i.width.max(1), i.height.max(1)))
+                .unwrap_or((1, 1));
+            if !placement_inside_region(&region, x, y, w, h) {
+                anyhow::bail!(
+                    "Refusing to move window {:?} to ({x}, {y}): outside visible_region",
+                    id
+                );
+            }
+        }
+        run_windows_window_action(id, "move", Some((x, y)), None).await
+    }
+
+    async fn resize_window_windows(&self, id: &WindowId, width: u32, height: u32) -> Result<()> {
+        if width == 0 || height == 0 {
+            anyhow::bail!("Window dimensions must be non-zero");
+        }
+        let info = self.enforce_windows_policy(id, "resize").await?;
+        if let Some(region) = self.policy.as_ref().and_then(|p| p.visible_region) {
+            let (x, y) = info
+                .map(|i| (i.x, i.y))
+                .unwrap_or((region.x_min, region.y_min));
+            if !placement_inside_region(&region, x, y, width, height) {
+                anyhow::bail!(
+                    "Refusing to resize window {:?} to {width}x{height}: outside visible_region",
+                    id
+                );
+            }
+        }
+        run_windows_window_action(id, "resize", None, Some((width, height))).await
+    }
+
+    async fn minimize_window_windows(&self, id: &WindowId) -> Result<()> {
+        self.enforce_windows_policy(id, "minimize").await?;
+        run_windows_window_action(id, "minimize", None, None).await
+    }
+
+    async fn close_window_windows(&self, id: &WindowId) -> Result<()> {
+        self.enforce_windows_policy(id, "close").await?;
+        run_windows_window_action(id, "close", None, None).await
     }
 }
 

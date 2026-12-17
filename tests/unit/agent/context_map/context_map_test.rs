@@ -1309,3 +1309,45 @@ async fn test_estimate_and_recommend_remeasure_modified_disk_file_over_stale_non
         "recommend_context must report fresh disk token estimate rather than stale costs.l3"
     );
 }
+
+#[test]
+fn test_can_load_rejects_heuristic_tokenizer_fallback_across_all_levels() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current-thread runtime");
+    rt.block_on(async {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("lib.rs");
+        std::fs::write(&file, "pub fn measured_only(x: usize) -> usize { x + 1 }\n")
+            .expect("write lib.rs");
+
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(tmp.path());
+        let mut map =
+            crate::tools::workspace_root::scope(root.clone(), async {
+                ContextMap::new(100_000, 0.75, 0.20, 0.05)
+            })
+            .await;
+        let rel = Path::new("lib.rs");
+        map.register_tree_entry(rel.to_path_buf(), 52);
+
+        // Under measured BPE tokenizer, `can_load` succeeds with `used_fallback = false`.
+        let measured =
+            crate::tools::workspace_root::scope(root.clone(), map.can_load(rel, ContextMode::Lite))
+                .await;
+        assert!(!measured.used_fallback && measured.fits, "{measured:?}");
+
+        // Under `TokenizerState::Heuristic`, `can_load` threads `used_heuristic_fallback`
+        // into `LoadEstimate.used_fallback` and forces `fits = false` for Map, Lite, and Full.
+        let _heur = crate::token_count::IsolatedTokenizerGuard::isolate_heuristic_for_test();
+        for level in [ContextMode::Map, ContextMode::Lite, ContextMode::Full] {
+            let est =
+                crate::tools::workspace_root::scope(root.clone(), map.can_load(rel, level.clone()))
+                    .await;
+            assert!(
+                est.used_fallback && !est.fits,
+                "level {level:?} must report used_fallback=true and fits=false under heuristic tokenizer: {est:?}"
+            );
+        }
+    });
+}

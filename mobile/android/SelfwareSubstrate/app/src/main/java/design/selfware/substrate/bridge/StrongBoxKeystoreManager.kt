@@ -7,21 +7,34 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.File
 import java.io.FileOutputStream
-import java.io.RandomAccessFile
+import java.math.BigInteger
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.security.GeneralSecurityException
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.ProviderException
 import java.security.PublicKey
 import java.security.SecureRandom
 import java.security.Signature
+import java.security.cert.X509Certificate
+import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 import java.security.spec.X509EncodedKeySpec
 import java.util.Base64
@@ -33,6 +46,7 @@ import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import kotlin.concurrent.withLock
+import kotlin.coroutines.resume
 
 /**
  * Hardware-backed cryptographic assertion required for live remote tool approvals (`P0 #3`).
@@ -53,35 +67,23 @@ data class HardwareApprovalAssertion(
 }
 
 /**
- * Hardware-backed 32-byte AES-256 vault key & ECDSA approval signing manager for Android.
+ * Hardware-backed 32-byte AES-256 vault key manager and dedicated StrongBox/TEE EC P-256
+ * (`secp256r1`) hardware biometric key manager for Android.
  *
- * Strategy (`P1 #7` + `P0 #3`):
- * 1. Serializes all check-then-generate, unwrap, and key-shred operations across threads and
- *    handles using a static JVM [ReentrantLock] paired with an exclusive [java.nio.channels.FileChannel.lock]
- *    on `<context.noBackupFilesDir>/.strongbox_key_provision.lock`.
- * 2. Creates a non-exportable AES-256-GCM wrapping key in `AndroidKeyStore`,
- *    requesting hardware StrongBox (`setIsStrongBoxBacked(true)`) whenever the device
- *    advertises `FEATURE_STRONGBOX_KEYSTORE`, falling back cleanly to hardware TEE
- *    if `StrongBoxUnavailableException` / KeyMint `UNIMPLEMENTED` is raised.
- * 3. Records explicit [KeyProvenance] (`HARDWARE_STRONGBOX`, `HARDWARE_TEE`, `LEGACY_MIGRATED`,
- *    `SOFTWARE_FALLBACK`) via `KeyInfo.securityLevel` / `KeyInfo.isInsideSecureHardware`.
- * 4. Generates a cryptographically random 32-byte raw master key for the Rust vault
- *    (`SelfwareMobileConfig.vault_key_32`) and commits only its AES-256-GCM wrapped
- *    ciphertext (`iv || ciphertext || tag`) atomically in `noBackupFilesDir`.
+ * Concurrency & Provenance Guarantees (`P1 #6` / `P1 #7` / `P0 #3`):
+ * 1. Serializes all key provisioning across threads and processes using a static in-process
+ *    [ReentrantLock] combined with an exclusive `FileChannel.lock()` on
+ *    `<noBackupFilesDir>/.keystore_provision.lock` (refusing symlinks via `NOFOLLOW_LINKS`).
+ * 2. Classifies every key's hardware provenance via Android `KeyInfo` + X.509 attestation chain
+ *    into explicit [KeyProvenance] (`HARDWARE_STRONGBOX`, `HARDWARE_TEE`, `LEGACY_UNATTESTED`,
+ *    `LEGACY_MIGRATED`, `SOFTWARE_FALLBACK`).
+ * 3. Strictly refuses unattested/legacy/software keys for remote mesh approval release.
  */
 class StrongBoxKeystoreManager(
     private val context: Context,
     private val keyAlias: String = KEY_ALIAS,
     private val wrappedKeyFilename: String = WRAPPED_KEY_FILENAME
 ) {
-
-    /** Explicit hardware vs migrated vs software key provenance (`P1 #7` & `P0 #3`). */
-    enum class KeyProvenance(val wireName: String, val isHardwareBacked: Boolean) {
-        HARDWARE_STRONGBOX("hardware_strongbox", true),
-        HARDWARE_TEE("hardware_tee", true),
-        LEGACY_MIGRATED("legacy_migrated", false),
-        SOFTWARE_FALLBACK("software_fallback", false)
-    }
 
     /** Exact measured Android Keystore backing level (Pass A/C & Privacy Ledger). */
     enum class KeystoreSecurityLevel {
@@ -90,6 +92,27 @@ class StrongBoxKeystoreManager(
         SECURE_HARDWARE_UNCLASSIFIED,
         SOFTWARE,
         UNMEASURED
+    }
+
+    /** Explicit hardware vs migrated vs software key provenance (`P1 #6` / `P1 #7` / `P0 #3`). */
+    enum class KeyProvenance(
+        val wireValue: String,
+        val isHardwareBackedForApproval: Boolean
+    ) {
+        HARDWARE_STRONGBOX("strongbox", true),
+        HARDWARE_TEE("hardware_tee", true),
+        LEGACY_UNATTESTED("legacy_unattested", false),
+        LEGACY_MIGRATED("legacy_migrated", false),
+        SOFTWARE_FALLBACK("software_fallback", false);
+
+        val wireName: String
+            get() = wireValue
+
+        val isHardwareBacked: Boolean
+            get() = isHardwareBackedForApproval
+
+        val allowedForRemoteApprovalRelease: Boolean
+            get() = isHardwareBackedForApproval
     }
 
     data class KeyProvisionResult(
@@ -104,12 +127,57 @@ class StrongBoxKeystoreManager(
             KeyProvenance.HARDWARE_STRONGBOX -> KeystoreSecurityLevel.STRONGBOX
             KeyProvenance.HARDWARE_TEE -> KeystoreSecurityLevel.TRUSTED_ENVIRONMENT
             KeyProvenance.LEGACY_MIGRATED -> KeystoreSecurityLevel.SECURE_HARDWARE_UNCLASSIFIED
+            KeyProvenance.LEGACY_UNATTESTED -> KeystoreSecurityLevel.UNMEASURED
             KeyProvenance.SOFTWARE_FALLBACK -> KeystoreSecurityLevel.SOFTWARE
         }
     ) {
+        constructor(
+            key32: ByteArray,
+            securityLevel: KeystoreSecurityLevel,
+            provenance: KeyProvenance = classifyVaultKeyProvenance(securityLevel)
+        ) : this(
+            key32 = key32,
+            strongBoxBacked = (securityLevel == KeystoreSecurityLevel.STRONGBOX),
+            provenance = provenance,
+            securityLevel = securityLevel
+        )
+
         fun zeroize() {
             key32.fill(0)
         }
+    }
+
+    data class MeshBiometricKeyMaterial(
+        val alias: String,
+        val publicKeyUncompressedHex: String,
+        val publicKeySpkiDerBase64: String,
+        val attestationChallengeSha256Hex: String,
+        val attestationChainDerBase64: List<String>,
+        val attestationRootPubkeyHex: String?,
+        val securityLevel: KeystoreSecurityLevel,
+        val provenance: KeyProvenance,
+        val userAuthEnforcedByHardware: Boolean,
+        val publicKeySpkiDerHex: String = runCatching {
+            bytesToLowerHex(Base64.getDecoder().decode(publicKeySpkiDerBase64))
+        }.getOrDefault(""),
+        val attestationCertSignatureHex: String? = null
+    ) {
+        val publicKeySec1UncompressedHex: String
+            get() = publicKeyUncompressedHex
+
+        val isHardwareAttested: Boolean
+            get() = provenance.isHardwareBackedForApproval &&
+                userAuthEnforcedByHardware &&
+                attestationChainDerBase64.size >= 2
+
+        val biometricModality: String
+            get() = when (provenance) {
+                KeyProvenance.HARDWARE_STRONGBOX -> "fingerprint_strongbox"
+                KeyProvenance.HARDWARE_TEE -> "biometric_strong"
+                KeyProvenance.LEGACY_UNATTESTED,
+                KeyProvenance.LEGACY_MIGRATED,
+                KeyProvenance.SOFTWARE_FALLBACK -> "unverified_software"
+            }
     }
 
     private val lockDir: File
@@ -140,6 +208,23 @@ class StrongBoxKeystoreManager(
             insideSecureHardware = insideSecure
         )
     }.getOrDefault(KeystoreSecurityLevel.UNMEASURED)
+
+    fun probePrivateKeyInfo(privateKey: PrivateKey): Pair<KeystoreSecurityLevel, Boolean> = runCatching {
+        val factory = KeyFactory.getInstance(privateKey.algorithm, ANDROID_KEYSTORE)
+        val keyInfo = factory.getKeySpec(privateKey, KeyInfo::class.java)
+        val sdkInt = Build.VERSION.SDK_INT
+        val level = if (sdkInt >= Build.VERSION_CODES.S) keyInfo.securityLevel else null
+        @Suppress("DEPRECATION")
+        val insideSecure = keyInfo.isInsideSecureHardware
+        val classified = classifyKeystoreSecurityLevel(
+            sdkInt = sdkInt,
+            securityLevel = level,
+            insideSecureHardware = insideSecure
+        )
+        val hwEnforced = keyInfo.isUserAuthenticationRequired &&
+            keyInfo.isUserAuthenticationRequirementEnforcedBySecureHardware
+        classified to hwEnforced
+    }.getOrDefault(KeystoreSecurityLevel.UNMEASURED to false)
 
     /**
      * Probes explicit [KeyProvenance] for a `SecretKey` via `KeyInfo.securityLevel` and
@@ -182,19 +267,19 @@ class StrongBoxKeystoreManager(
     }.getOrDefault(KeyProvenance.SOFTWARE_FALLBACK)
 
     fun probeExistingVaultKeySecurityLevel(): KeystoreSecurityLevel = runCatching {
-        withSerializedProvisionLock(lockDir) {
+        withProvisioningLock(lockDir) {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
             val existing = keyStore.getKey(keyAlias, null) as? SecretKey
-                ?: return@withSerializedProvisionLock KeystoreSecurityLevel.UNMEASURED
+                ?: return@withProvisioningLock KeystoreSecurityLevel.UNMEASURED
             probeKeySecurityLevel(existing)
         }
     }.getOrDefault(KeystoreSecurityLevel.UNMEASURED)
 
     fun probeExistingVaultKeyProvenance(): KeyProvenance? = runCatching {
-        withSerializedProvisionLock(lockDir) {
+        withProvisioningLock(lockDir) {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
             val existing = keyStore.getKey(keyAlias, null) as? SecretKey
-                ?: return@withSerializedProvisionLock null
+                ?: return@withProvisioningLock null
             val isLegacy = wrappedKeyFile.exists() && !provenanceMarkerFile.exists()
             probeSecretKeyProvenance(existing, isLegacyMigrated = isLegacy)
         }
@@ -202,18 +287,22 @@ class StrongBoxKeystoreManager(
 
     /**
      * Loads the unwrapped 32-byte vault key or provisions a fresh one atomically under
-     * static [ReentrantLock] + cross-handle [java.nio.channels.FileChannel.lock] (`P1 #7`).
+     * the thread + cross-process `.keystore_provision.lock`.
      * Caller MUST invoke `result.zeroize()` after handing the bytes to `sw_mobile_init`.
      */
-    fun loadOrCreateVaultKey32(): KeyProvisionResult = withSerializedProvisionLock(lockDir) {
+    fun loadOrCreateVaultKey32(): KeyProvisionResult = withProvisioningLock(lockDir) {
         val file = wrappedKeyFile
+        val filePath = file.toPath()
+        check(!Files.isSymbolicLink(filePath)) {
+            "Refusing symbolic link at wrapped vault key path: ${file.name}"
+        }
         val marker = provenanceMarkerFile
 
-        if (file.exists()) {
+        if (Files.isRegularFile(filePath, LinkOption.NOFOLLOW_LINKS)) {
             val isLegacyPreProvenanceBlob = !marker.exists()
             val (wrappingKey, strongBoxBacked, measuredLevel, measuredProvenance) =
                 getOrCreateWrappingKeyLocked(isLegacyExistingBlob = isLegacyPreProvenanceBlob)
-            val payload = file.readBytes()
+            val payload = Files.readAllBytes(filePath)
             require(payload.size > GCM_IV_BYTES) { "Corrupted wrapped vault key blob." }
             val iv = payload.copyOfRange(0, GCM_IV_BYTES)
             val ciphertext = payload.copyOfRange(GCM_IV_BYTES, payload.size)
@@ -227,7 +316,7 @@ class StrongBoxKeystoreManager(
             if (isLegacyPreProvenanceBlob) {
                 writeProvenanceMarkerBestEffort(marker, measuredProvenance)
             }
-            return@withSerializedProvisionLock KeyProvisionResult(
+            return@withProvisioningLock KeyProvisionResult(
                 key32 = plaintext,
                 strongBoxBacked = strongBoxBacked,
                 provenance = measuredProvenance,
@@ -237,15 +326,33 @@ class StrongBoxKeystoreManager(
 
         val rawKey = ByteArray(VAULT_KEY_BYTES)
         SecureRandom().nextBytes(rawKey)
+        if (rawKey.all { it.toInt() == 0 }) {
+            rawKey[0] = 0x5A
+        }
 
         val (iv, ciphertext, strongBoxBacked, measuredLevel, measuredProvenance) =
             encryptNewVaultKeyWithTeeFallbackLocked(rawKey)
+        val blob = iv + ciphertext
 
-        file.parentFile?.mkdirs()
-        val tmpFile = File(file.parentFile, "$wrappedKeyFilename.tmp")
-        FileOutputStream(tmpFile, false).use { fos ->
-            fos.write(iv + ciphertext)
-            fos.fd.sync()
+        val parentDir = file.parentFile ?: context.noBackupFilesDir
+        parentDir.mkdirs()
+        check(!Files.isSymbolicLink(parentDir.toPath())) {
+            "Refusing symbolic link vault key directory."
+        }
+        val tmpFile = File(parentDir, "$wrappedKeyFilename.tmp")
+        val tmpPath = tmpFile.toPath()
+        check(!Files.isSymbolicLink(tmpPath)) {
+            "Refusing symbolic link temporary wrapped key path."
+        }
+        FileChannel.open(
+            tmpPath,
+            StandardOpenOption.CREATE,
+            StandardOpenOption.WRITE,
+            StandardOpenOption.TRUNCATE_EXISTING,
+            LinkOption.NOFOLLOW_LINKS
+        ).use { ch ->
+            ch.write(ByteBuffer.wrap(blob))
+            ch.force(true)
         }
         atomicReplaceFile(tmpFile, file)
         writeProvenanceMarkerBestEffort(marker, measuredProvenance)
@@ -259,20 +366,172 @@ class StrongBoxKeystoreManager(
     }
 
     /**
+     * Loads or provisions a dedicated non-exportable hardware-backed EC P-256 (`secp256r1`)
+     * biometric signing key (`setUserAuthenticationRequired(true)`, Class 3 Strong Biometric)
+     * with an Android Key Attestation X.509 certificate chain (`setAttestationChallenge`).
+     *
+     * Refuses `LEGACY_UNATTESTED` / software keys when [requireHardwareProvenance] is `true`.
+     */
+    fun loadOrCreateMeshBiometricKey(
+        challengeContext: String,
+        forceRotate: Boolean = false,
+        requireHardwareProvenance: Boolean = true
+    ): MeshBiometricKeyMaterial = withProvisioningLock(lockDir) {
+        val challengeDigest = MessageDigest.getInstance("SHA-256")
+            .digest(challengeContext.toByteArray(StandardCharsets.UTF_8))
+        val challengeHex = bytesToLowerHex(challengeDigest)
+
+        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        if (forceRotate && keyStore.containsAlias(MESH_BIOMETRIC_KEY_ALIAS)) {
+            keyStore.deleteEntry(MESH_BIOMETRIC_KEY_ALIAS)
+        }
+
+        val existingMaterial = inspectExistingMeshBiometricKeyLocked(keyStore, challengeHex)
+        if (existingMaterial != null) {
+            if (requireHardwareProvenance) {
+                requireHardwareApprovalProvenance(
+                    provenance = existingMaterial.provenance,
+                    userAuthEnforcedByHardware = existingMaterial.userAuthEnforcedByHardware,
+                    attestationChainSize = existingMaterial.attestationChainDerBase64.size
+                )
+            }
+            return@withProvisioningLock existingMaterial
+        }
+
+        if (isStrongBoxSupportedByDevice) {
+            try {
+                generateMeshBiometricEcKeyLocked(challengeDigest, useStrongBox = true)
+            } catch (_: StrongBoxUnavailableException) {
+                deleteKeyAliasQuietly(MESH_BIOMETRIC_KEY_ALIAS)
+                generateMeshBiometricEcKeyLocked(challengeDigest, useStrongBox = false)
+            } catch (_: ProviderException) {
+                deleteKeyAliasQuietly(MESH_BIOMETRIC_KEY_ALIAS)
+                generateMeshBiometricEcKeyLocked(challengeDigest, useStrongBox = false)
+            } catch (_: GeneralSecurityException) {
+                deleteKeyAliasQuietly(MESH_BIOMETRIC_KEY_ALIAS)
+                generateMeshBiometricEcKeyLocked(challengeDigest, useStrongBox = false)
+            }
+        } else {
+            generateMeshBiometricEcKeyLocked(challengeDigest, useStrongBox = false)
+        }
+
+        val reloaded = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        val provisioned = inspectExistingMeshBiometricKeyLocked(reloaded, challengeHex)
+            ?: throw SecurityException("Failed to inspect provisioned AndroidKeyStore EC P-256 biometric key.")
+
+        if (requireHardwareProvenance) {
+            if (!provisioned.isHardwareAttested) {
+                runCatching { reloaded.deleteEntry(MESH_BIOMETRIC_KEY_ALIAS) }
+            }
+            requireHardwareApprovalProvenance(
+                provenance = provisioned.provenance,
+                userAuthEnforcedByHardware = provisioned.userAuthEnforcedByHardware,
+                attestationChainSize = provisioned.attestationChainDerBase64.size
+            )
+        }
+        provisioned
+    }
+
+    /**
+     * Prepares a fresh `SHA256withECDSA` [Signature] bound to the hardware-backed EC P-256
+     * biometric key, refusing unattested/legacy software keys before `BiometricPrompt` unlock.
+     */
+    fun prepareBiometricApprovalSignature(): Pair<Signature, MeshBiometricKeyMaterial> =
+        withProvisioningLock(lockDir) {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val material = inspectExistingMeshBiometricKeyLocked(keyStore, challengeHexFallback = "")
+                ?: throw SecurityException(
+                    "No enrolled hardware-backed mesh biometric key; complete POST /api/mesh/pair first."
+                )
+            requireHardwareApprovalProvenance(
+                provenance = material.provenance,
+                userAuthEnforcedByHardware = material.userAuthEnforcedByHardware,
+                attestationChainSize = material.attestationChainDerBase64.size
+            )
+            val privateKey = keyStore.getKey(MESH_BIOMETRIC_KEY_ALIAS, null) as? PrivateKey
+                ?: throw SecurityException("Enrolled mesh biometric private key handle unavailable.")
+            val signature = Signature.getInstance(ECDSA_SHA256_ALGORITHM).apply {
+                initSign(privateKey)
+            }
+            signature to material
+        }
+
+    /**
+     * Prompts the user with a Class 3 Strong Biometric `BiometricPrompt.CryptoObject(Signature)`
+     * and signs [assertionTranscript] inside StrongBox / Hardware TEE.
+     */
+    suspend fun authenticateAndSignBiometricAssertion(
+        activity: FragmentActivity,
+        approvalSummary: String,
+        assertionTranscript: String
+    ): Pair<String, MeshBiometricKeyMaterial> {
+        if (DeviceConditionBridge.isAndroidEmulatorBuild()) {
+            throw SecurityException("Simulated emulator biometrics cannot sign hardware-backed remote approvals.")
+        }
+        val status = BiometricManager.from(context)
+            .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+        if (status != BiometricManager.BIOMETRIC_SUCCESS) {
+            throw SecurityException("Class 3 BIOMETRIC_STRONG hardware authenticator unavailable (code=$status).")
+        }
+
+        val (pendingSignature, material) = prepareBiometricApprovalSignature()
+        val unlockedSignature: Signature = suspendCancellableCoroutine { cont ->
+            val executor = ContextCompat.getMainExecutor(activity)
+            val prompt = BiometricPrompt(
+                activity,
+                executor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        val unlocked = result.cryptoObject?.signature
+                        if (cont.isActive) {
+                            cont.resume(unlocked ?: throw SecurityException("BiometricPrompt returned null CryptoObject signature"))
+                        }
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        if (cont.isActive) {
+                            cont.cancel(SecurityException("Biometric authentication cancelled/failed ($errorCode): $errString"))
+                        }
+                    }
+
+                    override fun onAuthenticationFailed() {
+                        // BiometricPrompt stays open for retry until user cancels or lockout fires onAuthenticationError.
+                    }
+                }
+            )
+            val promptInfo = BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Approve Desktop Tool Execution")
+                .setSubtitle(approvalSummary.take(120))
+                .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                .setConfirmationRequired(true)
+                .setNegativeButtonText("Keep Pending")
+                .build()
+
+            ContextCompat.getMainExecutor(activity).execute {
+                try {
+                    prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(pendingSignature))
+                } catch (err: Throwable) {
+                    if (cont.isActive) {
+                        cont.cancel(SecurityException("Failed to launch BiometricPrompt: ${err.message}", err))
+                    }
+                }
+            }
+        }
+
+        val sigHex = signWithUnlockedEcdsaSignature(unlockedSignature, assertionTranscript)
+        return sigHex to material
+    }
+
+    /**
      * Signs a live remote control-plane approval decision (`once` | `deny` | `modify`) with a
      * non-exportable hardware-backed Android Keystore ECDSA P-256 key (`P0 #3`).
-     *
-     * Rejects fail-closed (`SecurityException`) if:
-     * - `nonce` is shorter than 16 characters,
-     * - `payloadSha256` is not a valid 64-hex SHA-256 digest, or
-     * - the underlying Keystore key resolves to `SOFTWARE_FALLBACK` or `LEGACY_MIGRATED`.
      */
     fun signRemoteApprovalAssertion(
         approvalId: String,
         decision: String,
         nonce: String,
         payloadSha256: String
-    ): HardwareApprovalAssertion = withSerializedProvisionLock(lockDir) {
+    ): HardwareApprovalAssertion = withProvisioningLock(lockDir) {
         val cleanNonce = nonce.trim()
         require(cleanNonce.length >= MIN_APPROVAL_NONCE_LEN && cleanNonce.none { it.isWhitespace() }) {
             "Approval nonce must be at least $MIN_APPROVAL_NONCE_LEN non-whitespace characters."
@@ -319,7 +578,7 @@ class StrongBoxKeystoreManager(
                 retrySigner.initSign(teePriv)
                 retrySigner.update(challenge)
                 val retrySig = retrySigner.sign()
-                return@withSerializedProvisionLock HardwareApprovalAssertion(
+                return@withProvisioningLock HardwareApprovalAssertion(
                     signatureBase64 = Base64.getEncoder().encodeToString(retrySig),
                     publicKeyBase64 = Base64.getEncoder().encodeToString(teePub.encoded),
                     nonce = cleanNonce,
@@ -367,9 +626,6 @@ class StrongBoxKeystoreManager(
             if (!shouldFallbackFromStrongBoxError(err, initial.strongBoxBacked)) {
                 throw err
             }
-            // Some Android 16 KeyMint StrongBox HALs (e.g. Solana Seeker) allow key generation
-            // but throw InvalidKeyException / KeyMint Error::Km(UNIMPLEMENTED) on Cipher.init().
-            // Delete the unusable StrongBox alias and fall back cleanly to hardware TEE.
             deleteWrappingKeyAlias()
             val teeKey = generateWrappingKey(useStrongBox = false)
             val actualStrongBox = isKeyStrongBoxBacked(teeKey, fallbackIfUnknown = false)
@@ -414,7 +670,7 @@ class StrongBoxKeystoreManager(
      * (zero-overwrite + sync + unlink) and deletes the hardware-backed `AndroidKeyStore`
      * wrapping key alias (`keyAlias`) under serialized provisioning lock.
      */
-    fun deleteVaultKey(): Boolean = withSerializedProvisionLock(lockDir) {
+    fun deleteVaultKey(): Boolean = withProvisioningLock(lockDir) {
         val file = wrappedKeyFile
         val tmpFile = File(file.parentFile ?: context.noBackupFilesDir, "$wrappedKeyFilename.tmp")
         val marker = provenanceMarkerFile
@@ -442,10 +698,11 @@ class StrongBoxKeystoreManager(
 
     /**
      * 1-tap Account Shred / Delete All Hardware Keys: wipes the vault wrapping key, Social Airlock
-     * BYO key, remote approval signing key, and any Post-Quantum identity key aliases
-     * (`design.selfware.substrate.*`) along with all wrapped `.gcm` blobs in `noBackupFilesDir`.
+     * BYO key, remote approval signing keys (`APPROVAL_SIGN_KEY_ALIAS` + `MESH_BIOMETRIC_KEY_ALIAS`),
+     * and any Post-Quantum identity key aliases (`design.selfware.substrate.*`) along with all
+     * wrapped `.gcm` blobs in `noBackupFilesDir`.
      */
-    fun deleteAllHardwareKeys(): Boolean = withSerializedProvisionLock(lockDir) {
+    fun deleteAllHardwareKeys(): Boolean = withProvisioningLock(lockDir) {
         val vaultDeleted = deleteVaultKey()
         val socialDeleted = deleteSocialByoToken()
         val pqFilesDeleted = listOf(
@@ -462,6 +719,7 @@ class StrongBoxKeystoreManager(
                 PQ_DSA_KEY_ALIAS,
                 PQ_ATTESTATION_KEY_ALIAS,
                 APPROVAL_SIGN_KEY_ALIAS,
+                MESH_BIOMETRIC_KEY_ALIAS,
                 SocialByoTokenKeystoreStore.SOCIAL_BYO_KEY_ALIAS
             )
             for (alias in extraAliases) {
@@ -479,13 +737,14 @@ class StrongBoxKeystoreManager(
      * Reports the exact Android Keystore hardware security level (`STRONGBOX`, `TRUSTED_ENVIRONMENT`,
      * `SOFTWARE`, or `UNKNOWN`) for the active wrapping key without falling back to guesswork.
      */
-    fun wrappingKeySecurityLevelName(): String = withSerializedProvisionLock(lockDir) {
+    fun wrappingKeySecurityLevelName(): String = withProvisioningLock(lockDir) {
         val quad = getOrCreateWrappingKeyLocked(isLegacyExistingBlob = false)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-            return@withSerializedProvisionLock when (quad.provenance) {
+            return@withProvisioningLock when (quad.provenance) {
                 KeyProvenance.HARDWARE_STRONGBOX -> "STRONGBOX_DECLARED"
                 KeyProvenance.HARDWARE_TEE -> "TRUSTED_ENVIRONMENT"
                 KeyProvenance.LEGACY_MIGRATED -> "LEGACY_MIGRATED"
+                KeyProvenance.LEGACY_UNATTESTED -> "LEGACY_UNATTESTED"
                 KeyProvenance.SOFTWARE_FALLBACK -> "SOFTWARE"
             }
         }
@@ -504,7 +763,7 @@ class StrongBoxKeystoreManager(
     /**
      * Verifies the hardware wrapping key is non-exportable (`key.encoded == null`).
      */
-    fun isWrappingKeyNonExportable(): Boolean = withSerializedProvisionLock(lockDir) {
+    fun isWrappingKeyNonExportable(): Boolean = withProvisioningLock(lockDir) {
         val quad = getOrCreateWrappingKeyLocked(isLegacyExistingBlob = false)
         quad.key.encoded == null
     }
@@ -512,28 +771,98 @@ class StrongBoxKeystoreManager(
     private fun overwriteAndDelete(target: File): Boolean {
         if (!target.exists()) return true
         return runCatching {
-            if (target.isFile) {
+            if (target.isFile && !Files.isSymbolicLink(target.toPath())) {
                 val len = target.length().coerceAtLeast(64L).toInt()
                 FileOutputStream(target, false).use { fos ->
                     fos.write(ByteArray(len))
                     fos.fd.sync()
                 }
             }
-            target.delete()
+            Files.deleteIfExists(target.toPath())
             !target.exists()
         }.getOrDefault(false)
     }
 
     private fun writeProvenanceMarkerBestEffort(markerFile: File, provenance: KeyProvenance) {
         runCatching {
-            markerFile.parentFile?.mkdirs()
-            val tmp = File(markerFile.parentFile, "${markerFile.name}.tmp")
+            val parent = markerFile.parentFile ?: return@runCatching
+            parent.mkdirs()
+            if (Files.isSymbolicLink(parent.toPath()) || Files.isSymbolicLink(markerFile.toPath())) {
+                return@runCatching
+            }
+            val tmp = File(parent, "${markerFile.name}.tmp")
+            if (Files.isSymbolicLink(tmp.toPath())) return@runCatching
             FileOutputStream(tmp, false).use { fos ->
                 fos.write(provenance.wireName.toByteArray(StandardCharsets.UTF_8))
                 fos.fd.sync()
             }
             atomicReplaceFile(tmp, markerFile)
         }
+    }
+
+    private fun inspectExistingMeshBiometricKeyLocked(
+        keyStore: KeyStore,
+        challengeHexFallback: String
+    ): MeshBiometricKeyMaterial? {
+        if (!keyStore.containsAlias(MESH_BIOMETRIC_KEY_ALIAS)) return null
+        val privateKey = keyStore.getKey(MESH_BIOMETRIC_KEY_ALIAS, null) as? PrivateKey ?: return null
+        val certChain = keyStore.getCertificateChain(MESH_BIOMETRIC_KEY_ALIAS)?.toList().orEmpty()
+        val leafPub = (certChain.firstOrNull()?.publicKey ?: keyStore.getCertificate(MESH_BIOMETRIC_KEY_ALIAS)?.publicKey)
+            as? ECPublicKey ?: return null
+
+        val uncompressedHex = encodeEcPublicKeyUncompressedHex(leafPub)
+        val spkiB64 = Base64.getEncoder().encodeToString(leafPub.encoded)
+        val spkiHex = bytesToLowerHex(leafPub.encoded)
+        val chainDerB64 = certChain.map { cert -> Base64.getEncoder().encodeToString(cert.encoded) }
+        val leafCertSigHex = (certChain.firstOrNull() as? X509Certificate)
+            ?.signature
+            ?.let { runCatching { canonicalizeP256DerSignatureHex(it) }.getOrElse { _ -> bytesToLowerHex(it) } }
+        val rootEcPubHex = certChain.lastOrNull()
+            ?.takeIf { certChain.size >= 2 }
+            ?.publicKey
+            ?.let { it as? ECPublicKey }
+            ?.let { runCatching { encodeEcPublicKeyUncompressedHex(it) }.getOrNull() }
+
+        val (securityLevel, hwUserAuth) = probePrivateKeyInfo(privateKey)
+        val provenance = classifyBiometricKeyProvenance(
+            securityLevel = securityLevel,
+            userAuthEnforcedByHardware = hwUserAuth,
+            attestationChainSize = chainDerB64.size
+        )
+
+        return MeshBiometricKeyMaterial(
+            alias = MESH_BIOMETRIC_KEY_ALIAS,
+            publicKeyUncompressedHex = uncompressedHex,
+            publicKeySpkiDerBase64 = spkiB64,
+            attestationChallengeSha256Hex = challengeHexFallback,
+            attestationChainDerBase64 = chainDerB64,
+            attestationRootPubkeyHex = rootEcPubHex,
+            securityLevel = securityLevel,
+            provenance = provenance,
+            userAuthEnforcedByHardware = hwUserAuth,
+            publicKeySpkiDerHex = spkiHex,
+            attestationCertSignatureHex = leafCertSigHex
+        )
+    }
+
+    private fun generateMeshBiometricEcKeyLocked(challengeBytes: ByteArray, useStrongBox: Boolean) {
+        val kpg = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
+        val builder = KeyGenParameterSpec.Builder(
+            MESH_BIOMETRIC_KEY_ALIAS,
+            KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY
+        )
+            .setAlgorithmParameterSpec(ECGenParameterSpec(SECP256R1_CURVE))
+            .setDigests(KeyProperties.DIGEST_SHA256)
+            .setUserAuthenticationRequired(true)
+            .setInvalidatedByBiometricEnrollment(true)
+            .setAttestationChallenge(challengeBytes)
+            .setIsStrongBoxBacked(useStrongBox)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            builder.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+        }
+        kpg.initialize(builder.build())
+        kpg.generateKeyPair()
     }
 
     private fun getOrCreateWrappingKeyLocked(isLegacyExistingBlob: Boolean): WrappingKeyQuad {
@@ -607,7 +936,7 @@ class StrongBoxKeystoreManager(
             APPROVAL_SIGN_KEY_ALIAS,
             KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY
         )
-            .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+            .setAlgorithmParameterSpec(ECGenParameterSpec(SECP256R1_CURVE))
             .setDigests(KeyProperties.DIGEST_SHA256)
             .setIsStrongBoxBacked(useStrongBox)
             .build()
@@ -647,12 +976,14 @@ class StrongBoxKeystoreManager(
     companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "design.selfware.substrate.vault.wrap.v1"
+        const val MESH_BIOMETRIC_KEY_ALIAS = "design.selfware.substrate.mesh.biometric.p256.v1"
         const val APPROVAL_SIGN_KEY_ALIAS = "design.selfware.substrate.control.approval.ec.v1"
         const val PQ_KEM_KEY_ALIAS = "design.selfware.substrate.pq.kem.v2"
         const val PQ_DSA_KEY_ALIAS = "design.selfware.substrate.pq.dsa.v2"
         const val PQ_ATTESTATION_KEY_ALIAS = "design.selfware.substrate.pq.attest.v2"
+        private const val SECP256R1_CURVE = "secp256r1"
         private const val WRAPPED_KEY_FILENAME = "selfware_vault_key_v1.gcm"
-        const val PROVISION_LOCK_FILENAME = ".strongbox_key_provision.lock"
+        const val PROVISION_LOCK_FILENAME = ".keystore_provision.lock"
         private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
         const val ECDSA_SHA256_ALGORITHM = "SHA256withECDSA"
         private const val GCM_IV_BYTES = 12
@@ -661,27 +992,47 @@ class StrongBoxKeystoreManager(
         const val MIN_APPROVAL_NONCE_LEN = 16
         private val VALID_APPROVAL_DECISIONS = setOf("once", "deny", "modify", "approve", "reject")
 
-        /** Process-wide ReentrantLock serializing intra-process concurrent provisioning (`P1 #7`). */
-        private val PROVISION_JVM_LOCK = ReentrantLock()
+        /** Process-wide ReentrantLock serializing intra-process concurrent provisioning (`P1 #6` / `P1 #7`). */
+        private val PROCESS_PROVISION_LOCK = ReentrantLock()
 
         /**
-         * Serializes key generation, migration, and unwrapping across threads (`PROVISION_JVM_LOCK`)
-         * AND across handles/descriptors via `FileChannel.lock()` on `<lockDir>/.strongbox_key_provision.lock` (`P1 #7`).
+         * Serializes key provisioning across both in-process threads (via static [PROCESS_PROVISION_LOCK],
+         * preventing `OverlappingFileLockException`) and OS processes (via `FileChannel.lock()` on
+         * `<lockDir>/.keystore_provision.lock` opened with `NOFOLLOW_LINKS`).
          */
-        fun <T> withSerializedProvisionLock(lockDir: File, action: () -> T): T {
-            return PROVISION_JVM_LOCK.withLock {
-                lockDir.mkdirs()
-                val lockFile = File(lockDir, PROVISION_LOCK_FILENAME)
-                RandomAccessFile(lockFile, "rw").use { raf ->
-                    val fileLock = raf.channel.lock()
-                    try {
+        internal fun <T> withProvisioningLock(lockDir: File, action: () -> T): T {
+            return PROCESS_PROVISION_LOCK.withLock {
+                val dirPath = lockDir.toPath()
+                check(!Files.isSymbolicLink(dirPath)) {
+                    "Refusing symbolic link keystore lock directory: $lockDir"
+                }
+                if (!Files.exists(dirPath, LinkOption.NOFOLLOW_LINKS)) {
+                    Files.createDirectories(dirPath)
+                }
+                check(!Files.isSymbolicLink(dirPath) && Files.isDirectory(dirPath, LinkOption.NOFOLLOW_LINKS)) {
+                    "Keystore lock parent path is not a regular directory: $lockDir"
+                }
+                val lockPath = dirPath.resolve(PROVISION_LOCK_FILENAME)
+                check(!Files.isSymbolicLink(lockPath)) {
+                    "Refusing symbolic link keystore provision lock file: ${lockPath.fileName}"
+                }
+                FileChannel.open(
+                    lockPath,
+                    StandardOpenOption.CREATE,
+                    StandardOpenOption.READ,
+                    StandardOpenOption.WRITE,
+                    LinkOption.NOFOLLOW_LINKS
+                ).use { channel ->
+                    channel.lock().use {
                         action()
-                    } finally {
-                        runCatching { fileLock.release() }
                     }
                 }
             }
         }
+
+        /** Public alias matching `withSerializedProvisionLock(lockDir) { ... }` (`P1 #7`). */
+        fun <T> withSerializedProvisionLock(lockDir: File, action: () -> T): T =
+            withProvisioningLock(lockDir, action)
 
         /**
          * Testable serialized check-then-generate provisioning coordinator operating on `lockDir`
@@ -692,15 +1043,21 @@ class StrongBoxKeystoreManager(
             blobFilename: String = WRAPPED_KEY_FILENAME,
             unwrapExisting: (ByteArray) -> KeyProvisionResult,
             wrapFresh: (ByteArray) -> Pair<ByteArray, KeyProvenance>
-        ): KeyProvisionResult = withSerializedProvisionLock(lockDir) {
+        ): KeyProvisionResult = withProvisioningLock(lockDir) {
             val target = File(lockDir, blobFilename)
+            check(!Files.isSymbolicLink(target.toPath())) {
+                "Refusing symbolic link key blob: ${target.name}"
+            }
             if (target.exists() && target.length() > 0L) {
-                return@withSerializedProvisionLock unwrapExisting(target.readBytes())
+                return@withProvisioningLock unwrapExisting(target.readBytes())
             }
             val rawKey = ByteArray(VAULT_KEY_BYTES)
             SecureRandom().nextBytes(rawKey)
             val (wrappedBytes, provenance) = wrapFresh(rawKey)
             val tmp = File(lockDir, "$blobFilename.tmp")
+            check(!Files.isSymbolicLink(tmp.toPath())) {
+                "Refusing symbolic link temporary key blob: ${tmp.name}"
+            }
             FileOutputStream(tmp, false).use { fos ->
                 fos.write(wrappedBytes)
                 fos.fd.sync()
@@ -720,6 +1077,12 @@ class StrongBoxKeystoreManager(
                     destFile.toPath(),
                     StandardCopyOption.REPLACE_EXISTING,
                     StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    tmpFile.toPath(),
+                    destFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
                 )
             } catch (_: Exception) {
                 Files.move(
@@ -752,7 +1115,7 @@ class StrongBoxKeystoreManager(
 
         /**
          * Cryptographically verifies a [HardwareApprovalAssertion] fail-closed (`P0 #3`):
-         * 1. Provenance MUST be `HARDWARE_STRONGBOX` or `HARDWARE_TEE` (rejects `SOFTWARE_FALLBACK` & `LEGACY_MIGRATED`).
+         * 1. Provenance MUST be `HARDWARE_STRONGBOX` or `HARDWARE_TEE`.
          * 2. Nonce (`>= 16` chars) and `payloadSha256` MUST match the live pending approval.
          * 3. `signatureBase64` MUST verify under `SHA256withECDSA` against `publicKeyBase64` (X.509 SPKI).
          */
@@ -847,6 +1210,151 @@ class StrongBoxKeystoreManager(
             }
         }
 
+        fun classifyVaultKeyProvenance(securityLevel: KeystoreSecurityLevel): KeyProvenance =
+            when (securityLevel) {
+                KeystoreSecurityLevel.STRONGBOX -> KeyProvenance.HARDWARE_STRONGBOX
+                KeystoreSecurityLevel.TRUSTED_ENVIRONMENT -> KeyProvenance.HARDWARE_TEE
+                KeystoreSecurityLevel.SECURE_HARDWARE_UNCLASSIFIED,
+                KeystoreSecurityLevel.SOFTWARE,
+                KeystoreSecurityLevel.UNMEASURED -> KeyProvenance.LEGACY_UNATTESTED
+            }
+
+        fun classifyBiometricKeyProvenance(
+            securityLevel: KeystoreSecurityLevel,
+            userAuthEnforcedByHardware: Boolean,
+            attestationChainSize: Int
+        ): KeyProvenance {
+            if (!userAuthEnforcedByHardware || attestationChainSize < 2) {
+                return KeyProvenance.LEGACY_UNATTESTED
+            }
+            return when (securityLevel) {
+                KeystoreSecurityLevel.STRONGBOX -> KeyProvenance.HARDWARE_STRONGBOX
+                KeystoreSecurityLevel.TRUSTED_ENVIRONMENT -> KeyProvenance.HARDWARE_TEE
+                KeystoreSecurityLevel.SECURE_HARDWARE_UNCLASSIFIED,
+                KeystoreSecurityLevel.SOFTWARE,
+                KeystoreSecurityLevel.UNMEASURED -> KeyProvenance.LEGACY_UNATTESTED
+            }
+        }
+
+        fun requireHardwareApprovalProvenance(
+            provenance: KeyProvenance,
+            userAuthEnforcedByHardware: Boolean = true,
+            attestationChainSize: Int = 2
+        ) {
+            if (!provenance.isHardwareBackedForApproval ||
+                !userAuthEnforcedByHardware ||
+                attestationChainSize < 2
+            ) {
+                throw SecurityException(
+                    "Refusing unattested or software keystore key ($provenance, hwAuth=$userAuthEnforcedByHardware, certs=$attestationChainSize) for remote approval release."
+                )
+            }
+        }
+
+        fun signWithUnlockedEcdsaSignature(
+            unlockedSignature: Signature?,
+            transcriptUtf8: String
+        ): String {
+            if (unlockedSignature == null) {
+                throw SecurityException("Missing unlocked hardware biometric Signature.")
+            }
+            require(transcriptUtf8.isNotBlank()) { "Biometric assertion transcript must not be blank." }
+            unlockedSignature.update(transcriptUtf8.toByteArray(StandardCharsets.UTF_8))
+            val rawDer = unlockedSignature.sign()
+                ?: throw SecurityException("Hardware biometric Signature returned null bytes.")
+            return canonicalizeP256DerSignatureHex(rawDer)
+        }
+
+        /**
+         * Encodes a NIST P-256 [ECPublicKey] into 65-byte uncompressed SEC 1 (`04 || X || Y`) lowercase hex.
+         */
+        fun encodeEcPublicKeyUncompressedHex(publicKey: ECPublicKey): String {
+            val xBytes = bigIntToFixed32Bytes(publicKey.w.affineX)
+            val yBytes = bigIntToFixed32Bytes(publicKey.w.affineY)
+            val out = ByteArray(65)
+            out[0] = 0x04
+            System.arraycopy(xBytes, 0, out, 1, 32)
+            System.arraycopy(yBytes, 0, out, 33, 32)
+            return bytesToLowerHex(out)
+        }
+
+        /**
+         * Validates and canonicalizes an ASN.1 DER `ECDSA-SHA256` signature (`SEQUENCE { INTEGER r, INTEGER s }`)
+         * into minimal positive DER hex accepted by `p256_verify_sha256`.
+         */
+        fun canonicalizeP256DerSignatureHex(derBytes: ByteArray): String {
+            require(derBytes.size in 8..74 && derBytes[0] == 0x30.toByte()) {
+                "Malformed ECDSA DER signature header"
+            }
+            var idx = 1
+            val seqLen = if ((derBytes[idx].toInt() and 0x80) != 0) {
+                val lenBytes = derBytes[idx].toInt() and 0x7F
+                require(lenBytes == 1 && idx + 1 < derBytes.size) { "Invalid DER sequence length encoding" }
+                idx += 1
+                val l = derBytes[idx].toInt() and 0xFF
+                idx += 1
+                l
+            } else {
+                val l = derBytes[idx].toInt() and 0xFF
+                idx += 1
+                l
+            }
+            require(idx + seqLen == derBytes.size) { "Trailing or truncated bytes in ECDSA DER signature" }
+
+            fun readPositiveInt(): BigInteger {
+                require(idx + 2 <= derBytes.size && derBytes[idx] == 0x02.toByte()) {
+                    "Expected ASN.1 INTEGER tag in ECDSA signature"
+                }
+                val intLen = derBytes[idx + 1].toInt() and 0xFF
+                idx += 2
+                require(intLen in 1..33 && idx + intLen <= derBytes.size) {
+                    "Invalid ECDSA INTEGER length: $intLen"
+                }
+                val slice = derBytes.copyOfRange(idx, idx + intLen)
+                idx += intLen
+                val bi = BigInteger(1, slice)
+                require(bi > BigInteger.ZERO) { "ECDSA signature scalar must be non-zero" }
+                return bi
+            }
+
+            val r = readPositiveInt()
+            val s = readPositiveInt()
+            require(idx == derBytes.size) { "Unexpected trailing fields inside ECDSA DER SEQUENCE" }
+
+            fun encodeDerPositiveInt(v: BigInteger): ByteArray {
+                val raw = v.toByteArray()
+                val out = ByteArray(2 + raw.size)
+                out[0] = 0x02
+                out[1] = raw.size.toByte()
+                System.arraycopy(raw, 0, out, 2, raw.size)
+                return out
+            }
+
+            val rDer = encodeDerPositiveInt(r)
+            val sDer = encodeDerPositiveInt(s)
+            val total = rDer.size + sDer.size
+            val canonical = ByteArray(2 + total)
+            canonical[0] = 0x30
+            canonical[1] = total.toByte()
+            System.arraycopy(rDer, 0, canonical, 2, rDer.size)
+            System.arraycopy(sDer, 0, canonical, 2 + rDer.size, sDer.size)
+            return bytesToLowerHex(canonical)
+        }
+
+        private fun bigIntToFixed32Bytes(v: BigInteger): ByteArray {
+            require(v >= BigInteger.ZERO) { "EC coordinate must be non-negative" }
+            val raw = v.toByteArray()
+            val stripped = if (raw.size > 1 && raw[0].toInt() == 0) {
+                raw.copyOfRange(1, raw.size)
+            } else {
+                raw
+            }
+            require(stripped.size <= 32) { "EC P-256 coordinate exceeds 32 bytes (${stripped.size})" }
+            val out = ByteArray(32)
+            System.arraycopy(stripped, 0, out, 32 - stripped.size, stripped.size)
+            return out
+        }
+
         internal fun shouldFallbackFromStrongBoxError(
             err: Throwable,
             initialStrongBox: Boolean
@@ -856,5 +1364,8 @@ class StrongBoxKeystoreManager(
                 err is ProviderException ||
                 err is GeneralSecurityException
         }
+
+        internal fun bytesToLowerHex(bytes: ByteArray): String =
+            bytes.joinToString("") { b -> String.format(Locale.US, "%02x", b.toInt() and 0xFF) }
     }
 }

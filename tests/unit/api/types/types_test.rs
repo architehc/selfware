@@ -401,6 +401,7 @@ fn test_message_content_helpers() {
         image_url: ImageUrl {
             url: "data:image/png;base64,abc".to_string(),
             detail: None,
+            measured_tokens: None,
         },
     }]);
     assert!(!image_only.is_empty());
@@ -414,6 +415,7 @@ fn test_message_content_helpers() {
             image_url: ImageUrl {
                 url: "data:image/png;base64,abc".to_string(),
                 detail: None,
+                measured_tokens: None,
             },
         },
         ContentBlock::Text {

@@ -32,6 +32,77 @@ use crate::lifecycle::TaskControl;
 /// Maximum number of log entries retained per supervised run.
 pub const MAX_SUBAGENT_LOGS: usize = 256;
 
+/// Loopback port range dedicated to the co-resident `FunctionGemma 270M` reflex tier (`ML-03`),
+/// disjoint from the primary local boot server port range (`8787..=8797`).
+pub const REFLEX_PORT_RANGE: std::ops::RangeInclusive<u16> = 8798..=8808;
+
+/// 3-tier neural cascade routing target for supervised subagents (`ML-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CascadeTier {
+    /// Co-resident lightweight reflex model (`FunctionGemma 270M` on `:8798..=8808`
+    /// or active local boot server / `[models.reflex]`).
+    Reflex,
+    /// Fast local or configured worker model (`[models.fast]` or active fast config).
+    Fast,
+    /// Full configured deep reasoning model (`[models.deep]` or active reasoning config).
+    Deep,
+}
+
+impl CascadeTier {
+    /// Parse `"reflex"`, `"fast"`, or `"deep"` (case-insensitive, trimmed).
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "reflex" => Some(Self::Reflex),
+            "fast" => Some(Self::Fast),
+            "deep" => Some(Self::Deep),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase tier identifier (`"reflex"`, `"fast"`, `"deep"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reflex => "reflex",
+            Self::Fast => "fast",
+            Self::Deep => "deep",
+        }
+    }
+}
+
+impl std::fmt::Display for CascadeTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+tokio::task_local! {
+    static ACTIVE_SUBAGENT_TAINT: Arc<SyncRwLock<crate::safety::taint_airlock::SessionTaintState>>;
+}
+
+/// Return `true` when executing inside a supervised subagent task scope.
+pub fn is_in_supervised_subagent_scope() -> bool {
+    ACTIVE_SUBAGENT_TAINT.try_with(|_| ()).is_ok()
+}
+
+/// Snapshot any inherited `SessionTaintState` active in the current supervised subagent task scope.
+pub fn current_inherited_subagent_taint() -> Option<crate::safety::taint_airlock::SessionTaintState>
+{
+    ACTIVE_SUBAGENT_TAINT
+        .try_with(|cell| cell.read().unwrap_or_else(|e| e.into_inner()).clone())
+        .ok()
+}
+
+/// Monotonically merge newly ingested `taint` into the current supervised subagent task scope, if any.
+pub fn record_current_subagent_taint(taint: &crate::safety::taint_airlock::SessionTaintState) {
+    if !taint.is_tainted() {
+        return;
+    }
+    let _ = ACTIVE_SUBAGENT_TAINT.try_with(|cell| {
+        cell.write().unwrap_or_else(|e| e.into_inner()).merge(taint);
+    });
+}
+
 /// Lifecycle status of a single run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RunStatus {
@@ -39,8 +110,10 @@ pub enum RunStatus {
     Running,
     /// The run is paused via [`RunSupervisor::pause`].
     Paused,
-    /// The run completed successfully (`Ok(())`).
+    /// The run completed cleanly (`Ok(())` with verified clean completion).
     Completed,
+    /// The run finished (`Ok(())`) with a caveat or without verified clean completion.
+    CompletedWithCaveat,
     /// The run failed (`Err(_)`).
     Failed,
     /// The run was aborted via [`RunSupervisor::abort`].
@@ -48,11 +121,26 @@ pub enum RunStatus {
 }
 
 impl RunStatus {
+    /// Stable lowercase label for structured status displays.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunStatus::Running => "running",
+            RunStatus::Paused => "paused",
+            RunStatus::Completed => "completed",
+            RunStatus::CompletedWithCaveat => "completed_with_caveat",
+            RunStatus::Failed => "failed",
+            RunStatus::Aborted => "aborted",
+        }
+    }
+
     /// Whether the run has settled and will not progress further.
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            RunStatus::Completed | RunStatus::Failed | RunStatus::Aborted
+            RunStatus::Completed
+                | RunStatus::CompletedWithCaveat
+                | RunStatus::Failed
+                | RunStatus::Aborted
         )
     }
 
@@ -65,6 +153,10 @@ impl RunStatus {
             RunStatus::Completed => AgentEvent::Completed {
                 message: "run completed".to_string(),
             },
+            RunStatus::CompletedWithCaveat => AgentEvent::CompletedWithCaveat {
+                message: "run completed with caveat".to_string(),
+                caveat: "outcome not verified clean".to_string(),
+            },
             RunStatus::Failed => AgentEvent::Error {
                 message: "run failed".to_string(),
             },
@@ -72,6 +164,12 @@ impl RunStatus {
                 message: format!("run status: {other:?}"),
             },
         }
+    }
+}
+
+impl std::fmt::Display for RunStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -111,6 +209,10 @@ pub struct SubagentLogsSnapshot {
     pub truncated: bool,
 }
 
+fn default_token_accounting_complete() -> bool {
+    true
+}
+
 /// Detailed snapshot of a supervised run or subagent.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SubagentSnapshot {
@@ -125,9 +227,19 @@ pub struct SubagentSnapshot {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    #[serde(default = "default_token_accounting_complete")]
+    pub token_accounting_complete: bool,
+    #[serde(default)]
+    pub estimated_or_partial_tokens: u64,
     pub mutating_tool_calls: usize,
     pub final_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caveat: Option<String>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<CascadeTier>,
+    #[serde(default)]
+    pub session_taint: crate::safety::taint_airlock::SessionTaintState,
 }
 
 /// Terminal outcome returned by [`RunSupervisor::wait_result`] and [`RunSupervisor::wait_all`].
@@ -142,9 +254,19 @@ pub struct SubagentOutcome {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    #[serde(default = "default_token_accounting_complete")]
+    pub token_accounting_complete: bool,
+    #[serde(default)]
+    pub estimated_or_partial_tokens: u64,
     pub mutating_tool_calls: usize,
     pub final_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caveat: Option<String>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<CascadeTier>,
+    #[serde(default)]
+    pub session_taint: crate::safety::taint_airlock::SessionTaintState,
 }
 
 /// Outcome of [`RunSupervisor::steer`].
@@ -174,10 +296,15 @@ pub struct SubagentStartSpec {
     pub parent_id: Option<RunId>,
     pub timeout: Option<Duration>,
     pub workspace_root: Option<crate::tools::workspace_root::WorkspaceRoot>,
+    pub tier: Option<CascadeTier>,
+    pub model_profile: Option<String>,
+    pub session_taint: crate::safety::taint_airlock::SessionTaintState,
+    pub parent_taint_sink: Option<Arc<SyncRwLock<crate::safety::taint_airlock::SessionTaintState>>>,
 }
 
 impl SubagentStartSpec {
-    /// Create a new subagent start spec inheriting `config` at depth `1`.
+    /// Create a new subagent start spec inheriting `config` at depth `1`
+    /// (and any active task-scoped subagent taint).
     pub fn new(task: impl Into<String>, config: crate::config::Config) -> Self {
         let max_subagent_depth = config.agent.max_subagent_depth;
         Self {
@@ -192,6 +319,10 @@ impl SubagentStartSpec {
             parent_id: None,
             timeout: None,
             workspace_root: None,
+            tier: None,
+            model_profile: None,
+            session_taint: current_inherited_subagent_taint().unwrap_or_default(),
+            parent_taint_sink: None,
         }
     }
 
@@ -236,6 +367,46 @@ impl SubagentStartSpec {
         root: crate::tools::workspace_root::WorkspaceRoot,
     ) -> Self {
         self.workspace_root = Some(root);
+        self
+    }
+
+    pub fn with_tier(mut self, tier: CascadeTier) -> Self {
+        self.tier = Some(tier);
+        self
+    }
+
+    pub fn with_tier_opt(mut self, tier: Option<CascadeTier>) -> Self {
+        self.tier = tier;
+        self
+    }
+
+    pub fn with_model_profile(mut self, model_profile: impl Into<String>) -> Self {
+        let trimmed = model_profile.into().trim().to_string();
+        if !trimmed.is_empty() {
+            self.model_profile = Some(trimmed);
+        }
+        self
+    }
+
+    /// Monotonically merge `taint` into this subagent start specification.
+    pub fn with_session_taint(
+        mut self,
+        taint: crate::safety::taint_airlock::SessionTaintState,
+    ) -> Self {
+        self.session_taint.merge(&taint);
+        self
+    }
+
+    /// Attach a live parent taint sink so any taint accumulated during the subagent run
+    /// propagates monotonically back into the parent session upon settlement.
+    pub fn with_parent_taint_sink(
+        mut self,
+        sink: Arc<SyncRwLock<crate::safety::taint_airlock::SessionTaintState>>,
+    ) -> Self {
+        if let Ok(parent_now) = sink.read() {
+            self.session_taint.merge(&parent_now);
+        }
+        self.parent_taint_sink = Some(sink);
         self
     }
 }
@@ -331,6 +502,9 @@ struct FollowUpSpec {
     read_only: bool,
     max_subagent_depth: usize,
     workspace_root: Option<crate::tools::workspace_root::WorkspaceRoot>,
+    tier: Option<CascadeTier>,
+    model_profile: Option<String>,
+    parent_taint_sink: Option<Arc<SyncRwLock<crate::safety::taint_airlock::SessionTaintState>>>,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -352,13 +526,20 @@ struct RunTelemetry {
     role: Option<String>,
     depth: usize,
     parent_id: Option<RunId>,
+    tier: Option<CascadeTier>,
+    session_taint: Arc<SyncRwLock<crate::safety::taint_airlock::SessionTaintState>>,
+    parent_taint_sink: Option<Arc<SyncRwLock<crate::safety::taint_airlock::SessionTaintState>>>,
     started_at: Instant,
     finished_at: SyncMutex<Option<Instant>>,
     tool_calls: AtomicUsize,
     mutating_tool_calls: AtomicUsize,
     prompt_tokens: AtomicU64,
     completion_tokens: AtomicU64,
+    measured_total_tokens: AtomicU64,
+    token_accounting_complete: AtomicBool,
+    incomplete_or_estimated_tokens: AtomicU64,
     final_output: SyncMutex<Option<String>>,
+    caveat: SyncMutex<Option<String>>,
     error: SyncMutex<Option<String>>,
     logs: SyncMutex<VecDeque<SubagentLogEntry>>,
     total_logs_emitted: AtomicU64,
@@ -374,17 +555,44 @@ impl RunTelemetry {
         parent_id: Option<RunId>,
         follow_up: Option<FollowUpSpec>,
     ) -> Self {
+        Self::new_with_cascade_and_taint(
+            role,
+            depth,
+            parent_id,
+            follow_up,
+            None,
+            crate::safety::taint_airlock::SessionTaintState::default(),
+            None,
+        )
+    }
+
+    fn new_with_cascade_and_taint(
+        role: Option<String>,
+        depth: usize,
+        parent_id: Option<RunId>,
+        follow_up: Option<FollowUpSpec>,
+        tier: Option<CascadeTier>,
+        initial_taint: crate::safety::taint_airlock::SessionTaintState,
+        parent_taint_sink: Option<Arc<SyncRwLock<crate::safety::taint_airlock::SessionTaintState>>>,
+    ) -> Self {
         Self {
             role,
             depth,
             parent_id,
+            tier,
+            session_taint: Arc::new(SyncRwLock::new(initial_taint)),
+            parent_taint_sink,
             started_at: Instant::now(),
             finished_at: SyncMutex::new(None),
             tool_calls: AtomicUsize::new(0),
             mutating_tool_calls: AtomicUsize::new(0),
             prompt_tokens: AtomicU64::new(0),
             completion_tokens: AtomicU64::new(0),
+            measured_total_tokens: AtomicU64::new(0),
+            token_accounting_complete: AtomicBool::new(true),
+            incomplete_or_estimated_tokens: AtomicU64::new(0),
             final_output: SyncMutex::new(None),
+            caveat: SyncMutex::new(None),
             error: SyncMutex::new(None),
             logs: SyncMutex::new(VecDeque::with_capacity(32)),
             total_logs_emitted: AtomicU64::new(0),
@@ -398,6 +606,19 @@ impl RunTelemetry {
         let mut finished = self.finished_at.lock().unwrap_or_else(|e| e.into_inner());
         if finished.is_none() {
             *finished = Some(Instant::now());
+        }
+        if let Some(ref parent_sink) = self.parent_taint_sink {
+            let child_taint = self
+                .session_taint
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if child_taint.is_tainted() {
+                parent_sink
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .merge(&child_taint);
+            }
         }
     }
 
@@ -436,6 +657,20 @@ impl RunTelemetry {
                     }
                 }
             }
+            AgentEvent::CompletedWithCaveat { message, caveat } => {
+                if !message.trim().is_empty() {
+                    let mut out = self.final_output.lock().unwrap_or_else(|e| e.into_inner());
+                    if out.as_ref().is_none_or(|s| s.trim().is_empty()) {
+                        *out = Some(message.trim().to_string());
+                    }
+                }
+                if !caveat.trim().is_empty() {
+                    let mut cav = self.caveat.lock().unwrap_or_else(|e| e.into_inner());
+                    if cav.is_none() {
+                        *cav = Some(caveat.trim().to_string());
+                    }
+                }
+            }
             AgentEvent::Error { message } if !message.trim().is_empty() => {
                 let mut err = self.error.lock().unwrap_or_else(|e| e.into_inner());
                 if err.is_none() {
@@ -460,12 +695,33 @@ impl RunTelemetry {
                 };
                 self.push_log("completed", msg);
             }
+            AgentEvent::CompletedWithCaveat { message, caveat } => {
+                self.record_terminal_payload(event);
+                let msg = if message.trim().is_empty() {
+                    format!("Run completed with caveat ({caveat})")
+                } else {
+                    format!("({caveat}) {}", message.trim())
+                };
+                self.push_log("completed_with_caveat", msg);
+            }
             AgentEvent::Error { message } => {
                 self.record_terminal_payload(event);
                 self.push_log("error", message.clone());
             }
             AgentEvent::Status { message } => {
                 self.push_log("status", message.clone());
+            }
+            AgentEvent::TokenUsageWithTotal {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+            } => {
+                self.prompt_tokens
+                    .fetch_add(*prompt_tokens, Ordering::Relaxed);
+                self.completion_tokens
+                    .fetch_add(*completion_tokens, Ordering::Relaxed);
+                self.measured_total_tokens
+                    .fetch_add(*total_tokens, Ordering::Relaxed);
             }
             AgentEvent::TokenUsage {
                 prompt_tokens,
@@ -475,6 +731,23 @@ impl RunTelemetry {
                     .fetch_add(*prompt_tokens, Ordering::Relaxed);
                 self.completion_tokens
                     .fetch_add(*completion_tokens, Ordering::Relaxed);
+                self.token_accounting_complete
+                    .store(false, Ordering::Release);
+                self.incomplete_or_estimated_tokens.fetch_add(
+                    prompt_tokens.saturating_add(*completion_tokens),
+                    Ordering::Relaxed,
+                );
+            }
+            AgentEvent::TokenUsageIncomplete {
+                prompt_tokens,
+                completion_tokens,
+            } => {
+                self.token_accounting_complete
+                    .store(false, Ordering::Release);
+                self.incomplete_or_estimated_tokens.fetch_add(
+                    prompt_tokens.saturating_add(*completion_tokens),
+                    Ordering::Relaxed,
+                );
             }
             AgentEvent::ToolStarted { name } => {
                 self.push_log("tool_started", name.clone());
@@ -516,6 +789,10 @@ impl RunTelemetry {
     fn snapshot(&self, id: RunId, task: &str, status: RunStatus) -> SubagentSnapshot {
         let prompt_tokens = self.prompt_tokens.load(Ordering::Acquire);
         let completion_tokens = self.completion_tokens.load(Ordering::Acquire);
+        let measured_total_tokens = self.measured_total_tokens.load(Ordering::Acquire);
+        let token_accounting_complete = self.token_accounting_complete.load(Ordering::Acquire);
+        let estimated_or_partial_tokens =
+            self.incomplete_or_estimated_tokens.load(Ordering::Acquire);
         SubagentSnapshot {
             id,
             role: self.role.clone(),
@@ -527,20 +804,37 @@ impl RunTelemetry {
             tool_calls: self.tool_calls.load(Ordering::Acquire),
             prompt_tokens,
             completion_tokens,
-            total_tokens: prompt_tokens.saturating_add(completion_tokens),
+            total_tokens: measured_total_tokens,
+            token_accounting_complete,
+            estimated_or_partial_tokens,
             mutating_tool_calls: self.mutating_tool_calls.load(Ordering::Acquire),
             final_output: self
                 .final_output
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+            caveat: self
+                .caveat
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             error: self.error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            tier: self.tier,
+            session_taint: self
+                .session_taint
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         }
     }
 
     fn outcome(&self, id: RunId, status: RunStatus) -> SubagentOutcome {
         let prompt_tokens = self.prompt_tokens.load(Ordering::Acquire);
         let completion_tokens = self.completion_tokens.load(Ordering::Acquire);
+        let measured_total_tokens = self.measured_total_tokens.load(Ordering::Acquire);
+        let token_accounting_complete = self.token_accounting_complete.load(Ordering::Acquire);
+        let estimated_or_partial_tokens =
+            self.incomplete_or_estimated_tokens.load(Ordering::Acquire);
         SubagentOutcome {
             id,
             role: self.role.clone(),
@@ -550,14 +844,27 @@ impl RunTelemetry {
             tool_calls: self.tool_calls.load(Ordering::Acquire),
             prompt_tokens,
             completion_tokens,
-            total_tokens: prompt_tokens.saturating_add(completion_tokens),
+            total_tokens: measured_total_tokens,
+            token_accounting_complete,
+            estimated_or_partial_tokens,
             mutating_tool_calls: self.mutating_tool_calls.load(Ordering::Acquire),
             final_output: self
                 .final_output
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+            caveat: self
+                .caveat
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             error: self.error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            tier: self.tier,
+            session_taint: self
+                .session_taint
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         }
     }
 }
@@ -687,6 +994,9 @@ struct SupervisorState {
     runs: RwLock<HashMap<RunId, RunHandle>>,
     next_id: AtomicU64,
     max_concurrent: Option<Arc<Semaphore>>,
+    taint_cells: SyncMutex<
+        Vec<std::sync::Weak<SyncRwLock<crate::safety::taint_airlock::SessionTaintState>>>,
+    >,
 }
 
 /// Supervisor owning N concurrent agent runs.
@@ -714,6 +1024,7 @@ impl RunSupervisor {
                 runs: RwLock::new(HashMap::new()),
                 next_id: AtomicU64::new(1),
                 max_concurrent: None,
+                taint_cells: SyncMutex::new(Vec::new()),
             }),
         }
     }
@@ -727,6 +1038,7 @@ impl RunSupervisor {
                 runs: RwLock::new(HashMap::new()),
                 next_id: AtomicU64::new(1),
                 max_concurrent: Some(Arc::new(Semaphore::new(max_concurrent.max(1)))),
+                taint_cells: SyncMutex::new(Vec::new()),
             }),
         }
     }
@@ -802,6 +1114,7 @@ impl RunSupervisor {
             Arc::new(SyncMutex::new(None)),
             steering_queue,
             None,
+            false,
             run,
         )
         .await
@@ -831,9 +1144,20 @@ impl RunSupervisor {
             Arc::new(SyncMutex::new(None)),
             Arc::new(SyncMutex::new(VecDeque::new())),
             cooperative_abort_grace,
+            false,
             run,
         )
         .await
+    }
+
+    #[inline(never)]
+    fn box_supervised_run_future<F>(
+        run: F,
+    ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>
+    where
+        F: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        Box::pin(run)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -849,6 +1173,7 @@ impl RunSupervisor {
         task_control: Arc<SyncMutex<Option<TaskControl>>>,
         steering_queue: Arc<SyncMutex<VecDeque<String>>>,
         cooperative_abort_grace: Option<Duration>,
+        require_clean_terminal_event: bool,
         run: F,
     ) -> RunId
     where
@@ -866,6 +1191,7 @@ impl RunSupervisor {
         let event_tx = emitter.tx.clone();
         let emitter_for_handle = Arc::clone(&emitter);
         let telemetry_for_task = Arc::clone(&telemetry);
+        let boxed_run = Self::box_supervised_run_future(run);
 
         let join = crate::tools::workspace_root::spawn(async move {
             let mut guard = SettlementGuard {
@@ -898,36 +1224,88 @@ impl RunSupervisor {
                 None
             };
 
-            let result = Box::pin(run).await;
+            let result = boxed_run.await;
             let mut status = status_clone.write().unwrap_or_else(|e| e.into_inner());
-            // If the cancel flag was flipped (abort), treat the outcome as
-            // Aborted regardless of what the future returned.
-            let final_status = if cancel_clone.load(Ordering::Acquire) {
-                RunStatus::Aborted
-            } else {
-                match &result {
-                    Ok(()) => RunStatus::Completed,
-                    Err(_) => RunStatus::Failed,
-                }
-            };
-            // Status first, THEN the terminal event (P0-3): any waiter woken
-            // by the event must already observe the final status.
             if !status.is_terminal() {
+                let captured_terminal = emitter.take_terminal();
+                let recorded_caveat = telemetry_for_task
+                    .caveat
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                // If the cancel flag was flipped (abort), treat the outcome as
+                // Aborted regardless of what the future returned.
+                let (final_status, terminal) = if cancel_clone.load(Ordering::Acquire) {
+                    (RunStatus::Aborted, RunStatus::Aborted.terminal_event())
+                } else {
+                    match &result {
+                        Ok(()) => match captured_terminal {
+                            Some(event @ AgentEvent::Completed { .. })
+                                if recorded_caveat.is_none() =>
+                            {
+                                (RunStatus::Completed, event)
+                            }
+                            Some(AgentEvent::Completed { message }) => {
+                                let caveat = recorded_caveat
+                                    .unwrap_or_else(|| "outcome not verified clean".to_string());
+                                (
+                                    RunStatus::CompletedWithCaveat,
+                                    AgentEvent::CompletedWithCaveat { message, caveat },
+                                )
+                            }
+                            Some(event @ AgentEvent::CompletedWithCaveat { .. }) => {
+                                (RunStatus::CompletedWithCaveat, event)
+                            }
+                            _ if recorded_caveat.is_some() || require_clean_terminal_event => {
+                                let caveat = recorded_caveat
+                                    .unwrap_or_else(|| "outcome not verified clean".to_string());
+                                let message = telemetry_for_task
+                                    .final_output
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone()
+                                    .unwrap_or_else(|| "run completed with caveat".to_string());
+                                (
+                                    RunStatus::CompletedWithCaveat,
+                                    AgentEvent::CompletedWithCaveat { message, caveat },
+                                )
+                            }
+                            _ => (RunStatus::Completed, RunStatus::Completed.terminal_event()),
+                        },
+                        Err(err) => {
+                            let event = match captured_terminal {
+                                Some(event @ AgentEvent::Error { .. }) => event,
+                                _ => AgentEvent::Error {
+                                    message: err.to_string(),
+                                },
+                            };
+                            (RunStatus::Failed, event)
+                        }
+                    }
+                };
+                // Status first, THEN the terminal event (P0-3): any waiter woken
+                // by the event must already observe the final status.
                 *status = final_status;
                 telemetry_for_task.set_finished_now();
-                let terminal = match (final_status, emitter.take_terminal()) {
-                    (RunStatus::Completed, Some(event @ AgentEvent::Completed { .. }))
-                    | (RunStatus::Failed, Some(event @ AgentEvent::Error { .. })) => event,
-                    (RunStatus::Failed, _) => AgentEvent::Error {
-                        message: result.expect_err("failed result").to_string(),
-                    },
-                    _ => final_status.terminal_event(),
-                };
+                telemetry_for_task.record_terminal_payload(&terminal);
                 emitter.emit(terminal);
                 terminal_notify_clone.notify_waiters();
             }
             guard.armed = false;
         });
+
+        {
+            let mut cells = self
+                .state
+                .taint_cells
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cells.retain(|w| w.strong_count() > 0);
+            cells.push(Arc::downgrade(&telemetry.session_taint));
+            if let Some(ref sink) = telemetry.parent_taint_sink {
+                cells.push(Arc::downgrade(sink));
+            }
+        }
 
         let handle = RunHandle {
             status,
@@ -971,6 +1349,9 @@ impl RunSupervisor {
             read_only: config.plan_mode,
             max_subagent_depth: max_depth,
             workspace_root: None,
+            tier: None,
+            model_profile: None,
+            parent_taint_sink: None,
         };
         let telemetry = Arc::new(RunTelemetry::new(None, 0, None, Some(follow_up)));
         let emitter = Arc::new(SupervisedEmitter::new_with_telemetry(Arc::clone(
@@ -1012,6 +1393,7 @@ impl RunSupervisor {
             task_control_slot,
             steering_queue,
             Some(abort_grace),
+            true,
             async move {
                 // A supervised run is unattended, so a backend that is not
                 // listening must be named here rather than surfacing later as
@@ -1111,6 +1493,18 @@ impl RunSupervisor {
     /// `TaskControl`, applies optional role prompts / tool allowlists / read-only policy,
     /// and scopes execution to the target [`crate::tools::workspace_root::WorkspaceRoot`].
     pub async fn start_subagent(&self, spec: SubagentStartSpec) -> anyhow::Result<RunId> {
+        self.start_subagent_boxed(spec).await
+    }
+
+    #[inline(never)]
+    fn start_subagent_boxed(
+        &self,
+        spec: SubagentStartSpec,
+    ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<RunId>> + Send + '_>> {
+        Box::pin(self.start_subagent_inner(spec))
+    }
+
+    async fn start_subagent_inner(&self, spec: SubagentStartSpec) -> anyhow::Result<RunId> {
         if spec.task.trim().is_empty() {
             anyhow::bail!("Subagent task cannot be empty");
         }
@@ -1144,6 +1538,11 @@ impl RunSupervisor {
         if spec.read_only {
             subagent_config.plan_mode = true;
         }
+        Self::apply_subagent_cascade_target(
+            &mut subagent_config,
+            spec.tier,
+            spec.model_profile.as_deref(),
+        )?;
         let effective_root = spec
             .workspace_root
             .clone()
@@ -1156,14 +1555,21 @@ impl RunSupervisor {
             read_only: spec.read_only,
             max_subagent_depth: spec.max_subagent_depth,
             workspace_root: Some(effective_root.clone()),
+            tier: spec.tier,
+            model_profile: spec.model_profile.clone(),
+            parent_taint_sink: spec.parent_taint_sink.clone(),
         };
 
-        let telemetry = Arc::new(RunTelemetry::new(
+        let telemetry = Arc::new(RunTelemetry::new_with_cascade_and_taint(
             spec.role.clone(),
             spec.depth,
             spec.parent_id,
             Some(follow_up),
+            spec.tier,
+            spec.session_taint.clone(),
+            spec.parent_taint_sink,
         ));
+        let child_taint_scope = Arc::clone(&telemetry.session_taint);
         let emitter = Arc::new(SupervisedEmitter::new_with_telemetry(Arc::clone(
             &telemetry,
         )));
@@ -1211,7 +1617,10 @@ impl RunSupervisor {
                 task_control_slot,
                 steering_queue,
                 Some(abort_grace),
-                crate::tools::workspace_root::scope(effective_root, async move {
+                true,
+                crate::tools::workspace_root::scope(
+                    effective_root,
+                    ACTIVE_SUBAGENT_TAINT.scope(child_taint_scope, async move {
                     let mut agent = tokio::select! {
                         res = async {
                             let preflight =
@@ -1251,21 +1660,24 @@ impl RunSupervisor {
                     let mut forced_cancel = false;
                     let mut timed_out = false;
                     let run_future = async {
-                        let task_fut = Box::pin(agent.run_task(&task));
                         if let Some(limit) = timeout {
-                            match tokio::time::timeout(limit, task_fut).await {
-                                Ok(res) => res,
-                                Err(_) => {
-                                    timed_out = true;
-                                    child_cancel_for_task.store(true, Ordering::Release);
-                                    Err(anyhow::anyhow!(
-                                        "subagent timed out after {}s",
-                                        limit.as_secs()
-                                    ))
-                                }
+                            let res = agent
+                                .run_task_bounded(
+                                    &task,
+                                    limit,
+                                    format!("subagent timed out after {}s", limit.as_secs()),
+                                    false,
+                                )
+                                .await;
+                            if res.as_ref().is_err_and(|e| {
+                                e.chain()
+                                    .any(|c| c.is::<crate::api::client::WallClockBudgetExceeded>())
+                            }) {
+                                timed_out = true;
                             }
+                            res
                         } else {
-                            task_fut.await
+                            Box::pin(agent.run_task(&task)).await
                         }
                     };
 
@@ -1321,7 +1733,8 @@ impl RunSupervisor {
                         return Err(error);
                     }
                     result
-                }),
+                    }),
+                ),
             )
             .await;
         Ok(id)
@@ -1571,7 +1984,7 @@ impl RunSupervisor {
                     });
                     Action::Live { queue_len }
                 }
-                RunStatus::Completed => {
+                RunStatus::Completed | RunStatus::CompletedWithCaveat => {
                     let follow_up_spec = handle
                         .telemetry
                         .follow_up
@@ -1579,8 +1992,13 @@ impl RunSupervisor {
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
                     let Some(follow_up) = follow_up_spec else {
+                        let status_desc = if status == RunStatus::CompletedWithCaveat {
+                            "caveated"
+                        } else {
+                            "completed"
+                        };
                         anyhow::bail!(
-                            "cannot steer completed run {id}: no agent configuration recorded for follow-up"
+                            "cannot steer {status_desc} run {id}: no agent configuration recorded for follow-up"
                         );
                     };
                     let prev_output = handle
@@ -1589,10 +2007,31 @@ impl RunSupervisor {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
+                    let prev_caveat = handle
+                        .telemetry
+                        .caveat
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let prev_desc = if status == RunStatus::CompletedWithCaveat {
+                        "previous task finished with caveat"
+                    } else {
+                        "previous completed task"
+                    };
+                    let caveat_section = match prev_caveat {
+                        Some(ref cav)
+                            if status == RunStatus::CompletedWithCaveat
+                                && !cav.trim().is_empty() =>
+                        {
+                            format!("Previous caveat:\n{}\n\n", cav.trim())
+                        }
+                        _ => String::new(),
+                    };
                     let follow_up_task = match prev_output {
                         Some(out) if !out.trim().is_empty() => format!(
-                            "Follow-up guidance for your previous completed task.\n\n\
+                            "Follow-up guidance for your {prev_desc}.\n\n\
                              Previous task:\n{}\n\n\
+                             {caveat_section}\
                              Your previous output:\n{}\n\n\
                              New guidance:\n{}",
                             handle.task,
@@ -1600,12 +2039,19 @@ impl RunSupervisor {
                             trimmed
                         ),
                         _ => format!(
-                            "Follow-up guidance for your previous completed task.\n\n\
+                            "Follow-up guidance for your {prev_desc}.\n\n\
                              Previous task:\n{}\n\n\
+                             {caveat_section}\
                              New guidance:\n{}",
                             handle.task, trimmed
                         ),
                     };
+                    let inherited_taint = handle
+                        .telemetry
+                        .session_taint
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     Action::FollowUp(Box::new(SubagentStartSpec {
                         task: follow_up_task,
                         config: follow_up.config,
@@ -1618,6 +2064,10 @@ impl RunSupervisor {
                         parent_id: Some(*id),
                         timeout: None,
                         workspace_root: follow_up.workspace_root,
+                        tier: follow_up.tier,
+                        model_profile: follow_up.model_profile,
+                        session_taint: inherited_taint,
+                        parent_taint_sink: follow_up.parent_taint_sink,
                     }))
                 }
                 RunStatus::Failed | RunStatus::Aborted => {
@@ -1916,6 +2366,398 @@ impl RunSupervisor {
             }
             None => false,
         }
+    }
+
+    /// Read the monotonic `SessionTaintState` currently associated with `id`.
+    pub async fn run_session_taint(
+        &self,
+        id: &RunId,
+    ) -> Option<crate::safety::taint_airlock::SessionTaintState> {
+        let runs = self.state.runs.read().await;
+        runs.get(id).map(|h| {
+            h.telemetry
+                .session_taint
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        })
+    }
+
+    /// Monotonically merge `taint` into run `id` (and propagate to its `parent_taint_sink` if already settled).
+    pub async fn record_run_taint(
+        &self,
+        id: &RunId,
+        taint: &crate::safety::taint_airlock::SessionTaintState,
+    ) -> bool {
+        let runs = self.state.runs.read().await;
+        let Some(handle) = runs.get(id) else {
+            return false;
+        };
+        handle
+            .telemetry
+            .session_taint
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .merge(taint);
+        if handle
+            .status
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_terminal()
+        {
+            if let Some(ref parent_sink) = handle.telemetry.parent_taint_sink {
+                parent_sink
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .merge(taint);
+            }
+        }
+        true
+    }
+
+    /// Synchronously snapshot the monotonic union of all live/retained subagent taint cells
+    /// tracked by this supervisor.
+    pub fn recorded_session_taint(&self) -> crate::safety::taint_airlock::SessionTaintState {
+        let mut combined = crate::safety::taint_airlock::SessionTaintState::default();
+        let mut cells = self
+            .state
+            .taint_cells
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cells.retain(|weak| {
+            if let Some(cell) = weak.upgrade() {
+                let guard = cell.read().unwrap_or_else(|e| e.into_inner());
+                combined.merge(&guard);
+                true
+            } else {
+                false
+            }
+        });
+        if let Ok(runs) = self.state.runs.try_read() {
+            for handle in runs.values() {
+                let guard = handle
+                    .telemetry
+                    .session_taint
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                combined.merge(&guard);
+            }
+        }
+        combined
+    }
+
+    /// Atomically clear inherited/recorded supervised-subagent taint across all tracked
+    /// runs and parent sinks on this supervisor upon an explicit foreground interactive
+    /// `/taint clear`. Strictly no-ops if invoked from inside a supervised subagent scope.
+    pub fn declassify_session_taint_by_interactive_user(&self) -> usize {
+        if is_in_supervised_subagent_scope() {
+            return 0;
+        }
+        let mut cleared = 0usize;
+        {
+            let mut cells = self
+                .state
+                .taint_cells
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cells.retain(|weak| {
+                if let Some(cell) = weak.upgrade() {
+                    let mut guard = cell.write().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_tainted() || !guard.provenance.is_empty() {
+                        guard.declassify_by_interactive_user();
+                        cleared += 1;
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        if let Ok(runs) = self.state.runs.try_read() {
+            for handle in runs.values() {
+                let mut guard = handle
+                    .telemetry
+                    .session_taint
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard.is_tainted() || !guard.provenance.is_empty() {
+                    guard.declassify_by_interactive_user();
+                    cleared += 1;
+                }
+                if let Some(ref sink) = handle.telemetry.parent_taint_sink {
+                    let mut sink_guard = sink.write().unwrap_or_else(|e| e.into_inner());
+                    if sink_guard.is_tainted() || !sink_guard.provenance.is_empty() {
+                        sink_guard.declassify_by_interactive_user();
+                        cleared += 1;
+                    }
+                }
+            }
+        }
+        cleared
+    }
+
+    /// Route `config` according to an optional 3-tier neural cascade target (`Reflex`,
+    /// `Fast`, `Deep`) and/or an explicit `[models.<name>]` profile (`ML-03`).
+    pub fn apply_subagent_cascade_target(
+        config: &mut crate::config::Config,
+        tier: Option<CascadeTier>,
+        model_profile: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let explicit_profile = model_profile.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(profile_name) = explicit_profile {
+            let profile = find_model_profile_case_insensitive(config, profile_name)
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Unknown subagent model_profile '{profile_name}'")
+                })?;
+            apply_model_profile_to_config(config, &profile);
+            return Ok(());
+        }
+
+        let Some(cascade_tier) = tier else {
+            return Ok(());
+        };
+
+        match cascade_tier {
+            CascadeTier::Reflex => {
+                if let Some(profile) =
+                    find_model_profile_case_insensitive(config, "reflex").cloned()
+                {
+                    apply_model_profile_to_config(config, &profile);
+                } else if let Some(reflex_endpoint) = probe_coresident_reflex_endpoint() {
+                    config.endpoint = reflex_endpoint;
+                    config.model = crate::boot::model::SERVER_ALIAS.to_string();
+                    config.context_length = crate::boot::model::FUNCTIONGEMMA_CTX_32K;
+                    config.max_tokens = config.max_tokens.min(4_096);
+                } else {
+                    let boot_snap = crate::boot::model::snapshot_active_boot_server();
+                    if let Some(ep) = boot_snap.endpoint_v1 {
+                        config.endpoint = ep;
+                        config.model = boot_snap
+                            .model_id
+                            .unwrap_or_else(|| crate::boot::model::SERVER_ALIAS.to_string());
+                        config.context_length = boot_snap
+                            .ctx_size
+                            .unwrap_or(crate::boot::model::FUNCTIONGEMMA_CTX_32K);
+                    }
+                    config.max_tokens = config.max_tokens.min(4_096);
+                }
+            }
+            CascadeTier::Fast => {
+                if let Some(profile) = find_model_profile_case_insensitive(config, "fast").cloned()
+                {
+                    apply_model_profile_to_config(config, &profile);
+                } else {
+                    config.max_tokens = config.max_tokens.min(16_384);
+                }
+            }
+            CascadeTier::Deep => {
+                if let Some(profile) = find_model_profile_case_insensitive(config, "deep")
+                    .or_else(|| find_model_profile_case_insensitive(config, "reasoning"))
+                    .cloned()
+                {
+                    apply_model_profile_to_config(config, &profile);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn find_model_profile_case_insensitive<'a>(
+    config: &'a crate::config::Config,
+    name: &str,
+) -> Option<&'a crate::config::ModelProfile> {
+    config.models.get(name).or_else(|| {
+        config
+            .models
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v)
+    })
+}
+
+fn apply_model_profile_to_config(
+    config: &mut crate::config::Config,
+    profile: &crate::config::ModelProfile,
+) {
+    config.endpoint = profile.endpoint.clone();
+    config.model = profile.model.clone();
+    config.api_key = profile.api_key.clone();
+    config.max_tokens = profile.max_tokens;
+    config.temperature = profile.temperature;
+    config.context_length = profile.context_length;
+    config.extra_body = profile.extra_body.clone();
+    if let Some(nfc) = profile.native_function_calling {
+        config.agent.native_function_calling = nfc;
+    }
+    if let Some(mr) = profile.max_retries {
+        config.retry.max_retries = mr;
+    }
+}
+
+/// Probe a single loopback port for an OpenAI-compatible co-resident reflex server.
+pub fn probe_coresident_reflex_port(port: u16) -> Option<String> {
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(15)).ok()?;
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(30)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(40)));
+    stream
+        .write_all(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .ok()?;
+    let mut buf = [0u8; 1024];
+    let n = stream.read(&mut buf).ok()?;
+    if n == 0 {
+        return None;
+    }
+    let resp = String::from_utf8_lossy(&buf[..n]);
+    let lower = resp.to_ascii_lowercase();
+    let is_http_200 = resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200");
+    let is_models_payload = lower.contains("\"data\"")
+        || lower.contains("boot-assistant")
+        || lower.contains("functiongemma")
+        || lower.contains("\"object\":\"list\"")
+        || lower.contains("\"object\": \"list\"");
+    if is_http_200 && is_models_payload {
+        Some(format!("http://127.0.0.1:{port}/v1"))
+    } else {
+        None
+    }
+}
+
+/// Scan [`REFLEX_PORT_RANGE`] (`8798..=8808`) on `127.0.0.1` for an active co-resident reflex server.
+pub fn probe_coresident_reflex_endpoint() -> Option<String> {
+    for port in REFLEX_PORT_RANGE {
+        if let Some(endpoint) = probe_coresident_reflex_port(port) {
+            return Some(endpoint);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod cascade_and_taint_tests {
+    use super::*;
+    use crate::config::{Config, ModelProfile};
+    use crate::safety::taint_airlock::{SessionTaintState, TaintKind};
+
+    #[test]
+    fn cascade_tier_parsing_and_profile_routing() {
+        assert_eq!(
+            CascadeTier::from_str_opt("reflex"),
+            Some(CascadeTier::Reflex)
+        );
+        assert_eq!(CascadeTier::from_str_opt(" FAST "), Some(CascadeTier::Fast));
+        assert_eq!(CascadeTier::from_str_opt("Deep"), Some(CascadeTier::Deep));
+        assert_eq!(CascadeTier::from_str_opt("unknown"), None);
+
+        let mut base = Config::default();
+        base.models.insert(
+            "reflex".to_string(),
+            ModelProfile {
+                endpoint: "http://127.0.0.1:8798/v1".to_string(),
+                model: "boot-assistant".to_string(),
+                context_length: 32_768,
+                max_tokens: 2_048,
+                ..Default::default()
+            },
+        );
+        base.models.insert(
+            "deep".to_string(),
+            ModelProfile {
+                endpoint: "http://127.0.0.1:8000/v1".to_string(),
+                model: "inkling-2-mini-gsq-rco-q2k-xl".to_string(),
+                context_length: 65_536,
+                max_tokens: 32_768,
+                ..Default::default()
+            },
+        );
+
+        let mut reflex_cfg = base.clone();
+        RunSupervisor::apply_subagent_cascade_target(
+            &mut reflex_cfg,
+            Some(CascadeTier::Reflex),
+            None,
+        )
+        .unwrap();
+        assert_eq!(reflex_cfg.endpoint, "http://127.0.0.1:8798/v1");
+        assert_eq!(reflex_cfg.model, "boot-assistant");
+        assert_eq!(reflex_cfg.max_tokens, 2_048);
+
+        let mut deep_cfg = base.clone();
+        RunSupervisor::apply_subagent_cascade_target(&mut deep_cfg, Some(CascadeTier::Deep), None)
+            .unwrap();
+        assert_eq!(deep_cfg.model, "inkling-2-mini-gsq-rco-q2k-xl");
+
+        assert!(RunSupervisor::apply_subagent_cascade_target(
+            &mut base,
+            None,
+            Some("missing-profile"),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn probe_coresident_reflex_port_detects_local_openai_models_endpoint() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut req = [0u8; 256];
+                let _ = sock.read(&mut req);
+                let body = r#"{"object":"list","data":[{"id":"boot-assistant"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+
+        assert_eq!(
+            probe_coresident_reflex_port(port),
+            Some(format!("http://127.0.0.1:{port}/v1"))
+        );
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn subagent_taint_inheritance_and_parent_sink_merge_are_monotonic() {
+        let parent_sink = Arc::new(SyncRwLock::new(SessionTaintState::default()));
+        parent_sink.write().unwrap().mark(
+            TaintKind::PersonalOutsideWorkspaceIngested,
+            "file_read(/tmp/outside.txt)",
+        );
+
+        let spec = SubagentStartSpec::new("inspect", Config::default())
+            .with_tier(CascadeTier::Fast)
+            .with_parent_taint_sink(Arc::clone(&parent_sink));
+        assert!(spec.session_taint.personal_outside_workspace_ingested);
+
+        let telemetry = RunTelemetry::new_with_cascade_and_taint(
+            spec.role,
+            spec.depth,
+            spec.parent_id,
+            None,
+            spec.tier,
+            spec.session_taint,
+            spec.parent_taint_sink,
+        );
+        telemetry.session_taint.write().unwrap().mark(
+            TaintKind::UntrustedExternalIngested,
+            "http_request(https://example.org)",
+        );
+        telemetry.set_finished_now();
+
+        let merged_parent = parent_sink.read().unwrap().clone();
+        assert!(merged_parent.has_combined_external_and_personal_taint());
     }
 }
 

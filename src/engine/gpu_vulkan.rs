@@ -1,12 +1,13 @@
-//! Zero-dependency pure-Rust Vulkan 1.1+ Compute GPU backend & binary SPIR-V 1.3
-//! shader emitter for Android (Qualcomm Adreno, ARM Immortalis/Mali, Samsung
-//! Xclipse RDNA, Google Tensor PowerVR) and Linux GPUs.
+//! Pure-Rust Vulkan 1.1+ Compute GPU backend & binary SPIR-V 1.3 shader
+//! emitter for Android (Qualcomm Adreno, ARM Immortalis/Mali, Samsung
+//! Xclipse RDNA, Google Tensor PowerVR), Linux, and Windows GPUs.
 //!
 //! # Architecture
-//! - **Zero external Cargo crates:** dynamically loads `libvulkan.so` (Android)
-//!   or `libvulkan.so.1` (Linux) via `libc::dlopen` + `vkGetInstanceProcAddr` —
+//! - **Dynamic runtime loading:** dynamically loads `libvulkan.so` (Android),
+//!   `libvulkan.so.1` (Linux), `libMoltenVK.dylib` (macOS), or `vulkan-1.dll`
+//!   (Windows) via `libc::dlopen` / `libloading::Library` + `vkGetInstanceProcAddr` —
 //!   avoiding Android SELinux OpenCL linker restrictions and keeping `Cargo.toml`
-//!   completely dependency-free.
+//!   completely free of static Vulkan SDK build dependencies.
 //! - **Pure-Rust SPIR-V 1.3 binary assembler ([`spirv`]):** emits spec-valid
 //!   Vulkan 1.1 core SPIR-V compute shaders (`LocalSize = (64, 1, 1)`) using only
 //!   mandatory 32-bit `uint`/`float` storage buffers, `GLSL.std.450 UnpackHalf2x16`,
@@ -133,7 +134,8 @@ pub struct VulkanDeviceInfo {
 }
 
 impl VulkanDeviceInfo {
-    /// Returns `true` when this device is a software/CPU Vulkan emulator (SwiftShader, llvmpipe).
+    /// Returns `true` when this device is a software/CPU Vulkan emulator
+    /// (SwiftShader, llvmpipe, lavapipe, Microsoft Basic Render Driver / WARP).
     pub fn is_software_rasterizer(&self) -> bool {
         if self.device_type == 4 {
             return true;
@@ -143,6 +145,8 @@ impl VulkanDeviceInfo {
             || lower.contains("llvmpipe")
             || lower.contains("lavapipe")
             || lower.contains("software")
+            || lower.contains("basic render")
+            || lower.contains("warp")
     }
 
     /// Returns `true` when this Vulkan device meets minimum requirements for Selfware compute kernels.
@@ -448,6 +452,224 @@ impl VulkanKernelKind {
             Self::ArgmaxF32Part2 => spirv::emit_argmax_f32_part2_spirv(),
         }
     }
+
+    /// Quantization block geometry `(elements_per_block, bytes_per_block)` for
+    /// matrix-vector / dot-product kernels, or `None` for elementwise vector kernels.
+    pub const fn block_geometry(self) -> Option<(usize, usize)> {
+        match self {
+            Self::MatvecF32 => Some((1, 4)),
+            Self::MatvecQ8_0 => Some((32, 34)),
+            Self::MatvecQ4_0 => Some((32, 18)),
+            Self::MatvecQ4K => Some((256, 144)),
+            Self::MatvecQ5K => Some((256, 176)),
+            Self::MatvecQ6K => Some((256, 210)),
+            Self::MatvecIq4Xs => Some((256, 136)),
+            Self::MatvecIq3S => Some((256, 110)),
+            Self::MatvecMxfp4 => Some((32, 17)),
+            Self::KvDotQ2_0Lloyd => Some((64, 18)),
+            _ => None,
+        }
+    }
+}
+
+/// Validate a storage-buffer byte length against 4-byte SSBO padding,
+/// `nonCoherentAtomSize` rounding, `u64` overflow, and `limits.maxStorageBufferRange`.
+pub(crate) fn validate_storage_buffer_bytes(
+    byte_len: usize,
+    max_storage_buffer_range: u32,
+    non_coherent_atom: u64,
+    label: &str,
+) -> Result<u64> {
+    ensure!(
+        byte_len > 0,
+        "{label}: storage buffer byte size must be > 0"
+    );
+    let raw = u64::try_from(byte_len)
+        .map_err(|_| anyhow::anyhow!("{label}: byte size {byte_len} overflows u64"))?;
+    let padded = raw
+        .max(4)
+        .checked_add(3)
+        .map(|v| v & !3)
+        .ok_or_else(|| anyhow::anyhow!("{label}: 4-byte padded buffer size overflows u64"))?;
+    let atom = non_coherent_atom.max(1);
+    let _atom_rounded = padded
+        .checked_add(atom - 1)
+        .and_then(|v| (v / atom).checked_mul(atom))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{label}: nonCoherentAtomSize ({atom}) aligned allocation overflows u64"
+            )
+        })?;
+    if max_storage_buffer_range > 0 {
+        let limit = u64::from(max_storage_buffer_range);
+        ensure!(
+            raw <= limit && padded <= limit,
+            "{label}: storage buffer size ({raw} B, padded {padded} B) exceeds device maxStorageBufferRange ({limit} B)"
+        );
+    }
+    Ok(padded)
+}
+
+/// Validate elementwise 3-buffer `f32` tensor geometry before touching GPU memory.
+pub(crate) fn validate_elementwise_f32_geometry(
+    op: &str,
+    a_len: usize,
+    b_len: usize,
+    out_len: usize,
+    max_storage_buffer_range: u32,
+    non_coherent_atom: u64,
+) -> Result<(u32, u32)> {
+    ensure!(
+        a_len > 0 && b_len > 0 && out_len > 0,
+        "{op}: tensor slice lengths must be > 0 (got a={a_len}, b={b_len}, out={out_len})"
+    );
+    ensure!(
+        a_len == b_len && a_len == out_len,
+        "{op}: slice length mismatch (a={a_len}, b={b_len}, out={out_len})"
+    );
+    let n_u32 = u32::try_from(a_len)
+        .map_err(|_| anyhow::anyhow!("{op}: element count {a_len} overflows u32"))?;
+    let byte_len = a_len
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| anyhow::anyhow!("{op}: f32 byte size overflows usize"))?;
+    validate_storage_buffer_bytes(byte_len, max_storage_buffer_range, non_coherent_atom, op)?;
+    let groups_x = n_u32.div_ceil(spirv::LOCAL_SIZE_X);
+    ensure!(groups_x > 0, "{op}: workgroup count must be > 0");
+    Ok((n_u32, groups_x))
+}
+
+/// Validate `rmsnorm_f32` tensor geometry and `eps` finite/non-negative domain before GPU touch.
+pub(crate) fn validate_rmsnorm_f32_geometry(
+    x_len: usize,
+    weight_len: usize,
+    eps: f32,
+    out_len: usize,
+    max_storage_buffer_range: u32,
+    non_coherent_atom: u64,
+) -> Result<u32> {
+    ensure!(
+        eps.is_finite() && eps >= 0.0,
+        "rmsnorm_f32: eps must be finite and >= 0.0 (got {eps})"
+    );
+    let (n_u32, _) = validate_elementwise_f32_geometry(
+        "rmsnorm_f32",
+        x_len,
+        weight_len,
+        out_len,
+        max_storage_buffer_range,
+        non_coherent_atom,
+    )?;
+    Ok(n_u32)
+}
+
+/// Validate matrix-vector / quantized block tensor geometry (`rows > 0`, `cols > 0`,
+/// block alignment, `checked_mul`/`checked_add`, exact byte-slice match, 32-bit SPIR-V
+/// index bounds, and `maxStorageBufferRange`) before allocating or copying GPU buffers.
+pub(crate) fn validate_matvec_geometry(
+    kind: VulkanKernelKind,
+    weights_byte_len: usize,
+    in_cols: usize,
+    out_rows: usize,
+    weight_byte_offset: usize,
+    max_storage_buffer_range: u32,
+    non_coherent_atom: u64,
+) -> Result<(u32, u32, u32)> {
+    let (block_elems, block_bytes) = kind
+        .block_geometry()
+        .ok_or_else(|| anyhow::anyhow!("validate_matvec_geometry invalid for {kind:?}"))?;
+    ensure!(
+        out_rows > 0 && in_cols > 0,
+        "matvec ({kind:?}): dimensions must be > 0 (got out_rows={out_rows}, in_cols={in_cols})"
+    );
+    let out_rows_u32 = u32::try_from(out_rows)
+        .map_err(|_| anyhow::anyhow!("matvec ({kind:?}): out_rows {out_rows} overflows u32"))?;
+    let in_cols_u32 = u32::try_from(in_cols)
+        .map_err(|_| anyhow::anyhow!("matvec ({kind:?}): in_cols {in_cols} overflows u32"))?;
+    ensure!(
+        in_cols.is_multiple_of(block_elems),
+        "matvec ({kind:?}): in_cols ({in_cols}) must be a multiple of block size ({block_elems})"
+    );
+    let blocks_per_row = in_cols / block_elems;
+    let row_bytes = blocks_per_row
+        .checked_mul(block_bytes)
+        .ok_or_else(|| anyhow::anyhow!("matvec ({kind:?}): row byte stride overflows usize"))?;
+    let matrix_bytes = out_rows
+        .checked_mul(row_bytes)
+        .ok_or_else(|| anyhow::anyhow!("matvec ({kind:?}): matrix byte size overflows usize"))?;
+    let required_weight_bytes = weight_byte_offset
+        .checked_add(matrix_bytes)
+        .ok_or_else(|| {
+            anyhow::anyhow!("matvec ({kind:?}): weight offset + size overflows usize")
+        })?;
+    ensure!(
+        weights_byte_len == required_weight_bytes,
+        "matvec ({kind:?}): weight slice byte length mismatch (got {weights_byte_len} B, expected exact {required_weight_bytes} B for [{out_rows}, {in_cols}] + offset {weight_byte_offset})"
+    );
+
+    let push_offset = if kind == VulkanKernelKind::MatvecF32 {
+        ensure!(
+            weight_byte_offset.is_multiple_of(std::mem::size_of::<f32>()),
+            "matvec (MatvecF32): weight_byte_offset ({weight_byte_offset}) must be 4-byte aligned"
+        );
+        let word_offset = weight_byte_offset / std::mem::size_of::<f32>();
+        let matrix_elems = out_rows
+            .checked_mul(in_cols)
+            .ok_or_else(|| anyhow::anyhow!("matvec (MatvecF32): element count overflows usize"))?;
+        let total_words = word_offset
+            .checked_add(matrix_elems)
+            .ok_or_else(|| anyhow::anyhow!("matvec (MatvecF32): word span overflows usize"))?;
+        let _ = u32::try_from(total_words).map_err(|_| {
+            anyhow::anyhow!(
+                "matvec (MatvecF32): 32-bit SPIR-V word index overflows u32 ({total_words} words)"
+            )
+        })?;
+        u32::try_from(word_offset).map_err(|_| {
+            anyhow::anyhow!("matvec (MatvecF32): word_offset {word_offset} overflows u32")
+        })?
+    } else {
+        let _ = u32::try_from(required_weight_bytes).map_err(|_| {
+            anyhow::anyhow!(
+                "matvec ({kind:?}): 32-bit SPIR-V weight byte offset overflows u32 ({required_weight_bytes} B)"
+            )
+        })?;
+        u32::try_from(weight_byte_offset).map_err(|_| {
+            anyhow::anyhow!(
+                "matvec ({kind:?}): weight_byte_offset {weight_byte_offset} overflows u32"
+            )
+        })?
+    };
+
+    let x_bytes = in_cols
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| {
+            anyhow::anyhow!("matvec ({kind:?}): input vector byte size overflows usize")
+        })?;
+    let out_bytes = out_rows
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| {
+            anyhow::anyhow!("matvec ({kind:?}): output vector byte size overflows usize")
+        })?;
+
+    validate_storage_buffer_bytes(
+        weights_byte_len,
+        max_storage_buffer_range,
+        non_coherent_atom,
+        "matvec weights",
+    )?;
+    validate_storage_buffer_bytes(
+        x_bytes,
+        max_storage_buffer_range,
+        non_coherent_atom,
+        "matvec input x",
+    )?;
+    validate_storage_buffer_bytes(
+        out_bytes,
+        max_storage_buffer_range,
+        non_coherent_atom,
+        "matvec output",
+    )?;
+
+    Ok((out_rows_u32, in_cols_u32, push_offset))
 }
 
 // ===========================================================================
@@ -8103,14 +8325,16 @@ pub mod spirv {
 }
 
 // ===========================================================================
-// Dynamic Vulkan 1.1+ C ABI Loader & Compute Runtime (Unix / Android)
+// Dynamic Vulkan 1.1+ C ABI Loader & Compute Runtime (Unix / Android / Windows)
 // ===========================================================================
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod vk_ffi {
     #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
-    use std::ffi::{c_char, c_void, CStr};
+    #[cfg(unix)]
+    use std::ffi::CStr;
+    use std::ffi::{c_char, c_void};
 
     pub type VkResult = i32;
     pub type VkFlags = u32;
@@ -8645,62 +8869,64 @@ mod vk_ffi {
     }
 
     pub type PfnGetInstanceProcAddr =
-        unsafe extern "C" fn(VkInstance, *const c_char) -> *const c_void;
-    pub type PfnGetDeviceProcAddr = unsafe extern "C" fn(VkDevice, *const c_char) -> *const c_void;
-    pub type PfnCreateInstance = unsafe extern "C" fn(
+        unsafe extern "system" fn(VkInstance, *const c_char) -> *const c_void;
+    pub type PfnGetDeviceProcAddr =
+        unsafe extern "system" fn(VkDevice, *const c_char) -> *const c_void;
+    pub type PfnCreateInstance = unsafe extern "system" fn(
         *const VkInstanceCreateInfo,
         *const c_void,
         *mut VkInstance,
     ) -> VkResult;
-    pub type PfnDestroyInstance = unsafe extern "C" fn(VkInstance, *const c_void);
+    pub type PfnDestroyInstance = unsafe extern "system" fn(VkInstance, *const c_void);
     pub type PfnEnumeratePhysicalDevices =
-        unsafe extern "C" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> VkResult;
+        unsafe extern "system" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> VkResult;
     pub type PfnGetPhysicalDeviceProperties =
-        unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties);
+        unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties);
     pub type PfnGetPhysicalDeviceProperties2 =
-        unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties2);
-    pub type PfnEnumerateDeviceExtensionProperties = unsafe extern "C" fn(
+        unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties2);
+    pub type PfnEnumerateDeviceExtensionProperties = unsafe extern "system" fn(
         VkPhysicalDevice,
         *const c_char,
         *mut u32,
         *mut VkExtensionProperties,
     ) -> VkResult;
     pub type PfnGetPhysicalDeviceMemoryProperties =
-        unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties);
+        unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties);
     pub type PfnGetPhysicalDeviceQueueFamilyProperties =
-        unsafe extern "C" fn(VkPhysicalDevice, *mut u32, *mut VkQueueFamilyProperties);
-    pub type PfnCreateDevice = unsafe extern "C" fn(
+        unsafe extern "system" fn(VkPhysicalDevice, *mut u32, *mut VkQueueFamilyProperties);
+    pub type PfnCreateDevice = unsafe extern "system" fn(
         VkPhysicalDevice,
         *const VkDeviceCreateInfo,
         *const c_void,
         *mut VkDevice,
     ) -> VkResult;
-    pub type PfnDestroyDevice = unsafe extern "C" fn(VkDevice, *const c_void);
-    pub type PfnGetDeviceQueue = unsafe extern "C" fn(VkDevice, u32, u32, *mut VkQueue);
-    pub type PfnCreateShaderModule = unsafe extern "C" fn(
+    pub type PfnDestroyDevice = unsafe extern "system" fn(VkDevice, *const c_void);
+    pub type PfnGetDeviceQueue = unsafe extern "system" fn(VkDevice, u32, u32, *mut VkQueue);
+    pub type PfnCreateShaderModule = unsafe extern "system" fn(
         VkDevice,
         *const VkShaderModuleCreateInfo,
         *const c_void,
         *mut VkShaderModule,
     ) -> VkResult;
-    pub type PfnDestroyShaderModule = unsafe extern "C" fn(VkDevice, VkShaderModule, *const c_void);
-    pub type PfnCreateDescriptorSetLayout = unsafe extern "C" fn(
+    pub type PfnDestroyShaderModule =
+        unsafe extern "system" fn(VkDevice, VkShaderModule, *const c_void);
+    pub type PfnCreateDescriptorSetLayout = unsafe extern "system" fn(
         VkDevice,
         *const VkDescriptorSetLayoutCreateInfo,
         *const c_void,
         *mut VkDescriptorSetLayout,
     ) -> VkResult;
     pub type PfnDestroyDescriptorSetLayout =
-        unsafe extern "C" fn(VkDevice, VkDescriptorSetLayout, *const c_void);
-    pub type PfnCreatePipelineLayout = unsafe extern "C" fn(
+        unsafe extern "system" fn(VkDevice, VkDescriptorSetLayout, *const c_void);
+    pub type PfnCreatePipelineLayout = unsafe extern "system" fn(
         VkDevice,
         *const VkPipelineLayoutCreateInfo,
         *const c_void,
         *mut VkPipelineLayout,
     ) -> VkResult;
     pub type PfnDestroyPipelineLayout =
-        unsafe extern "C" fn(VkDevice, VkPipelineLayout, *const c_void);
-    pub type PfnCreateComputePipelines = unsafe extern "C" fn(
+        unsafe extern "system" fn(VkDevice, VkPipelineLayout, *const c_void);
+    pub type PfnCreateComputePipelines = unsafe extern "system" fn(
         VkDevice,
         VkPipelineCache,
         u32,
@@ -8708,26 +8934,26 @@ mod vk_ffi {
         *const c_void,
         *mut VkPipeline,
     ) -> VkResult;
-    pub type PfnDestroyPipeline = unsafe extern "C" fn(VkDevice, VkPipeline, *const c_void);
-    pub type PfnCreateBuffer = unsafe extern "C" fn(
+    pub type PfnDestroyPipeline = unsafe extern "system" fn(VkDevice, VkPipeline, *const c_void);
+    pub type PfnCreateBuffer = unsafe extern "system" fn(
         VkDevice,
         *const VkBufferCreateInfo,
         *const c_void,
         *mut VkBuffer,
     ) -> VkResult;
-    pub type PfnDestroyBuffer = unsafe extern "C" fn(VkDevice, VkBuffer, *const c_void);
+    pub type PfnDestroyBuffer = unsafe extern "system" fn(VkDevice, VkBuffer, *const c_void);
     pub type PfnGetBufferMemoryRequirements =
-        unsafe extern "C" fn(VkDevice, VkBuffer, *mut VkMemoryRequirements);
-    pub type PfnAllocateMemory = unsafe extern "C" fn(
+        unsafe extern "system" fn(VkDevice, VkBuffer, *mut VkMemoryRequirements);
+    pub type PfnAllocateMemory = unsafe extern "system" fn(
         VkDevice,
         *const VkMemoryAllocateInfo,
         *const c_void,
         *mut VkDeviceMemory,
     ) -> VkResult;
-    pub type PfnFreeMemory = unsafe extern "C" fn(VkDevice, VkDeviceMemory, *const c_void);
+    pub type PfnFreeMemory = unsafe extern "system" fn(VkDevice, VkDeviceMemory, *const c_void);
     pub type PfnBindBufferMemory =
-        unsafe extern "C" fn(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) -> VkResult;
-    pub type PfnMapMemory = unsafe extern "C" fn(
+        unsafe extern "system" fn(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) -> VkResult;
+    pub type PfnMapMemory = unsafe extern "system" fn(
         VkDevice,
         VkDeviceMemory,
         VkDeviceSize,
@@ -8735,29 +8961,31 @@ mod vk_ffi {
         VkFlags,
         *mut *mut c_void,
     ) -> VkResult;
-    pub type PfnUnmapMemory = unsafe extern "C" fn(VkDevice, VkDeviceMemory);
+    pub type PfnUnmapMemory = unsafe extern "system" fn(VkDevice, VkDeviceMemory);
     pub type PfnFlushOrInvalidateMappedMemoryRanges =
-        unsafe extern "C" fn(VkDevice, u32, *const VkMappedMemoryRange) -> VkResult;
-    pub type PfnCreateCommandPool = unsafe extern "C" fn(
+        unsafe extern "system" fn(VkDevice, u32, *const VkMappedMemoryRange) -> VkResult;
+    pub type PfnCreateCommandPool = unsafe extern "system" fn(
         VkDevice,
         *const VkCommandPoolCreateInfo,
         *const c_void,
         *mut VkCommandPool,
     ) -> VkResult;
-    pub type PfnDestroyCommandPool = unsafe extern "C" fn(VkDevice, VkCommandPool, *const c_void);
-    pub type PfnAllocateCommandBuffers = unsafe extern "C" fn(
+    pub type PfnDestroyCommandPool =
+        unsafe extern "system" fn(VkDevice, VkCommandPool, *const c_void);
+    pub type PfnAllocateCommandBuffers = unsafe extern "system" fn(
         VkDevice,
         *const VkCommandBufferAllocateInfo,
         *mut VkCommandBuffer,
     ) -> VkResult;
     pub type PfnBeginCommandBuffer =
-        unsafe extern "C" fn(VkCommandBuffer, *const VkCommandBufferBeginInfo) -> VkResult;
-    pub type PfnEndCommandBuffer = unsafe extern "C" fn(VkCommandBuffer) -> VkResult;
-    pub type PfnResetCommandBuffer = unsafe extern "C" fn(VkCommandBuffer, VkFlags) -> VkResult;
-    pub type PfnCmdBindPipeline = unsafe extern "C" fn(VkCommandBuffer, i32, VkPipeline);
+        unsafe extern "system" fn(VkCommandBuffer, *const VkCommandBufferBeginInfo) -> VkResult;
+    pub type PfnEndCommandBuffer = unsafe extern "system" fn(VkCommandBuffer) -> VkResult;
+    pub type PfnResetCommandBuffer =
+        unsafe extern "system" fn(VkCommandBuffer, VkFlags) -> VkResult;
+    pub type PfnCmdBindPipeline = unsafe extern "system" fn(VkCommandBuffer, i32, VkPipeline);
     pub type PfnCmdCopyBuffer =
-        unsafe extern "C" fn(VkCommandBuffer, VkBuffer, VkBuffer, u32, *const VkBufferCopy);
-    pub type PfnCmdBindDescriptorSets = unsafe extern "C" fn(
+        unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkBuffer, u32, *const VkBufferCopy);
+    pub type PfnCmdBindDescriptorSets = unsafe extern "system" fn(
         VkCommandBuffer,
         i32,
         VkPipelineLayout,
@@ -8767,10 +8995,16 @@ mod vk_ffi {
         u32,
         *const u32,
     );
-    pub type PfnCmdPushConstants =
-        unsafe extern "C" fn(VkCommandBuffer, VkPipelineLayout, VkFlags, u32, u32, *const c_void);
-    pub type PfnCmdDispatch = unsafe extern "C" fn(VkCommandBuffer, u32, u32, u32);
-    pub type PfnCmdPipelineBarrier = unsafe extern "C" fn(
+    pub type PfnCmdPushConstants = unsafe extern "system" fn(
+        VkCommandBuffer,
+        VkPipelineLayout,
+        VkFlags,
+        u32,
+        u32,
+        *const c_void,
+    );
+    pub type PfnCmdDispatch = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32);
+    pub type PfnCmdPipelineBarrier = unsafe extern "system" fn(
         VkCommandBuffer,
         VkFlags,
         VkFlags,
@@ -8782,68 +9016,127 @@ mod vk_ffi {
         u32,
         *const c_void,
     );
-    pub type PfnCreateDescriptorPool = unsafe extern "C" fn(
+    pub type PfnCreateDescriptorPool = unsafe extern "system" fn(
         VkDevice,
         *const VkDescriptorPoolCreateInfo,
         *const c_void,
         *mut VkDescriptorPool,
     ) -> VkResult;
     pub type PfnDestroyDescriptorPool =
-        unsafe extern "C" fn(VkDevice, VkDescriptorPool, *const c_void);
-    pub type PfnAllocateDescriptorSets = unsafe extern "C" fn(
+        unsafe extern "system" fn(VkDevice, VkDescriptorPool, *const c_void);
+    pub type PfnAllocateDescriptorSets = unsafe extern "system" fn(
         VkDevice,
         *const VkDescriptorSetAllocateInfo,
         *mut VkDescriptorSet,
     ) -> VkResult;
     pub type PfnUpdateDescriptorSets =
-        unsafe extern "C" fn(VkDevice, u32, *const VkWriteDescriptorSet, u32, *const c_void);
-    pub type PfnCreateFence = unsafe extern "C" fn(
+        unsafe extern "system" fn(VkDevice, u32, *const VkWriteDescriptorSet, u32, *const c_void);
+    pub type PfnCreateFence = unsafe extern "system" fn(
         VkDevice,
         *const VkFenceCreateInfo,
         *const c_void,
         *mut VkFence,
     ) -> VkResult;
-    pub type PfnDestroyFence = unsafe extern "C" fn(VkDevice, VkFence, *const c_void);
+    pub type PfnDestroyFence = unsafe extern "system" fn(VkDevice, VkFence, *const c_void);
     pub type PfnWaitForFences =
-        unsafe extern "C" fn(VkDevice, u32, *const VkFence, VkBool32, u64) -> VkResult;
-    pub type PfnResetFences = unsafe extern "C" fn(VkDevice, u32, *const VkFence) -> VkResult;
+        unsafe extern "system" fn(VkDevice, u32, *const VkFence, VkBool32, u64) -> VkResult;
+    pub type PfnResetFences = unsafe extern "system" fn(VkDevice, u32, *const VkFence) -> VkResult;
     pub type PfnQueueSubmit =
-        unsafe extern "C" fn(VkQueue, u32, *const VkSubmitInfo, VkFence) -> VkResult;
-    pub type PfnDeviceWaitIdle = unsafe extern "C" fn(VkDevice) -> VkResult;
+        unsafe extern "system" fn(VkQueue, u32, *const VkSubmitInfo, VkFence) -> VkResult;
+    pub type PfnDeviceWaitIdle = unsafe extern "system" fn(VkDevice) -> VkResult;
 
-    pub unsafe fn open_vulkan_library() -> Option<(*mut c_void, PfnGetInstanceProcAddr)> {
-        let candidates: &[&CStr] = {
-            #[cfg(target_os = "android")]
-            {
-                &[c"libvulkan.so"]
-            }
-            #[cfg(target_os = "macos")]
-            {
-                &[
-                    c"libMoltenVK.dylib",
-                    c"libvulkan.1.dylib",
-                    c"libvulkan.dylib",
-                ]
-            }
-            #[cfg(all(unix, not(target_os = "android"), not(target_os = "macos")))]
-            {
-                &[c"libvulkan.so.1", c"libvulkan.so"]
-            }
-        };
+    pub enum VulkanLibHandle {
+        #[cfg(unix)]
+        Unix(*mut c_void),
+        #[cfg(windows)]
+        Windows(libloading::Library),
+        #[cfg(test)]
+        Mock,
+    }
 
-        for &name in candidates {
-            let handle = libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
-            if handle.is_null() {
-                continue;
+    unsafe impl Send for VulkanLibHandle {}
+    unsafe impl Sync for VulkanLibHandle {}
+
+    impl Drop for VulkanLibHandle {
+        fn drop(&mut self) {
+            match self {
+                #[cfg(unix)]
+                Self::Unix(handle) => {
+                    if !handle.is_null() {
+                        unsafe {
+                            libc::dlclose(*handle);
+                        }
+                    }
+                }
+                #[cfg(windows)]
+                Self::Windows(_) => {}
+                #[cfg(test)]
+                Self::Mock => {}
             }
-            let sym = libc::dlsym(handle, c"vkGetInstanceProcAddr".as_ptr());
-            if !sym.is_null() {
-                let get_proc: PfnGetInstanceProcAddr = std::mem::transmute(sym);
-                return Some((handle, get_proc));
-            }
-            libc::dlclose(handle);
         }
-        None
+    }
+
+    pub unsafe fn open_vulkan_library() -> Option<(VulkanLibHandle, PfnGetInstanceProcAddr)> {
+        #[cfg(unix)]
+        {
+            let candidates: &[&CStr] = {
+                #[cfg(target_os = "android")]
+                {
+                    &[c"libvulkan.so"]
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    &[
+                        c"libMoltenVK.dylib",
+                        c"libvulkan.1.dylib",
+                        c"libvulkan.dylib",
+                    ]
+                }
+                #[cfg(all(unix, not(target_os = "android"), not(target_os = "macos")))]
+                {
+                    &[c"libvulkan.so.1", c"libvulkan.so"]
+                }
+            };
+
+            for &name in candidates {
+                let handle = libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+                if handle.is_null() {
+                    continue;
+                }
+                let sym = libc::dlsym(handle, c"vkGetInstanceProcAddr".as_ptr());
+                if !sym.is_null() {
+                    let get_proc: PfnGetInstanceProcAddr = std::mem::transmute(sym);
+                    return Some((VulkanLibHandle::Unix(handle), get_proc));
+                }
+                libc::dlclose(handle);
+            }
+            None
+        }
+
+        #[cfg(windows)]
+        {
+            let mut candidates: Vec<std::path::PathBuf> =
+                vec![std::path::PathBuf::from("vulkan-1.dll")];
+            if let Some(root) =
+                std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR"))
+            {
+                candidates.push(
+                    std::path::Path::new(&root)
+                        .join("System32")
+                        .join("vulkan-1.dll"),
+                );
+            }
+            for candidate in candidates {
+                let Ok(lib) = libloading::Library::new(&candidate) else {
+                    continue;
+                };
+                if let Ok(sym) = lib.get::<PfnGetInstanceProcAddr>(b"vkGetInstanceProcAddr\0") {
+                    let get_proc: PfnGetInstanceProcAddr = *sym;
+                    return Some((VulkanLibHandle::Windows(lib), get_proc));
+                }
+            }
+            None
+        }
     }
 
     pub fn c_char_buf_to_string(buf: &[c_char]) -> String {
@@ -8854,7 +9147,7 @@ mod vk_ffi {
 }
 
 /// Host-visible Vulkan storage buffer (zero-copy UMA on Android mobile GPUs).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct VulkanStorageBuffer {
     buffer: vk_ffi::VkBuffer,
     memory: vk_ffi::VkDeviceMemory,
@@ -8869,27 +9162,27 @@ struct VulkanStorageBuffer {
 /// Drop order invariant: must be dropped **before** the [`VulkanComputeBackend`]
 /// that created it (enforced automatically by field order in `GpuComputeExecutor::Vulkan`).
 pub struct VulkanWeightRegion {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     chunks: Vec<VulkanStorageBuffer>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     device: vk_ffi::VkDevice,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     unmap_memory: vk_ffi::PfnUnmapMemory,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     destroy_buffer: vk_ffi::PfnDestroyBuffer,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     free_memory: vk_ffi::PfnFreeMemory,
     chunk_cap: usize,
     byte_len: usize,
     unified_memory: bool,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 unsafe impl Send for VulkanWeightRegion {}
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 unsafe impl Sync for VulkanWeightRegion {}
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for VulkanWeightRegion {
     fn drop(&mut self) {
         unsafe {
@@ -8912,11 +9205,11 @@ impl VulkanWeightRegion {
     /// Number of Vulkan storage buffer chunks backing this weight slab.
     #[inline]
     pub fn chunk_count(&self) -> usize {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.chunks.len()
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             0
         }
@@ -8935,14 +9228,14 @@ impl VulkanWeightRegion {
     }
 
     /// Raw Vulkan `VkBuffer` handle for `chunk_idx` (used for pre-baked Single-CB descriptor sets).
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[inline]
     pub fn chunk_buffer_handle(&self, chunk_idx: usize) -> Option<u64> {
         self.chunks.get(chunk_idx).map(|c| c.buffer)
     }
 
-    /// Raw Vulkan `VkBuffer` handle (unavailable on non-Unix stubs).
-    #[cfg(not(unix))]
+    /// Raw Vulkan `VkBuffer` handle (unavailable on unsupported stubs).
+    #[cfg(not(any(unix, windows)))]
     #[inline]
     pub fn chunk_buffer_handle(&self, _chunk_idx: usize) -> Option<u64> {
         None
@@ -9001,7 +9294,7 @@ impl VulkanWeightRegion {
         u32::try_from(local_end).is_ok()
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn resolve_chunk(
         &self,
         qtype: GgmlType,
@@ -9031,29 +9324,29 @@ impl VulkanWeightRegion {
 /// and RAII cleanup. Drop order invariant: must be dropped **before** the
 /// [`VulkanComputeBackend`] that allocated it.
 pub struct VulkanBuffer {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     raw: VulkanStorageBuffer,
     logical_bytes: usize,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     device: vk_ffi::VkDevice,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     unmap_memory: vk_ffi::PfnUnmapMemory,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     destroy_buffer: vk_ffi::PfnDestroyBuffer,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     free_memory: vk_ffi::PfnFreeMemory,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     flush_mem: vk_ffi::PfnFlushOrInvalidateMappedMemoryRanges,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     invalidate_mem: vk_ffi::PfnFlushOrInvalidateMappedMemoryRanges,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 unsafe impl Send for VulkanBuffer {}
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 unsafe impl Sync for VulkanBuffer {}
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for VulkanBuffer {
     fn drop(&mut self) {
         unsafe {
@@ -9074,11 +9367,11 @@ impl VulkanBuffer {
     /// Raw Vulkan `VkBuffer` handle (`0` on non-Unix stubs).
     #[inline]
     pub fn raw_handle(&self) -> u64 {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.raw.buffer
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             0
         }
@@ -9092,7 +9385,7 @@ impl VulkanBuffer {
             "VulkanBuffer::write_f32 overflow ({bytes} > {})",
             self.logical_bytes
         );
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         unsafe {
             std::ptr::copy_nonoverlapping(
                 src.as_ptr().cast::<u8>(),
@@ -9121,7 +9414,7 @@ impl VulkanBuffer {
             "VulkanBuffer::read_f32 overflow ({bytes} > {})",
             self.logical_bytes
         );
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         unsafe {
             if !self.raw.coherent {
                 let range = vk_ffi::VkMappedMemoryRange {
@@ -9150,7 +9443,7 @@ impl VulkanBuffer {
             "VulkanBuffer::read_u32 overflow ({bytes} > {})",
             self.logical_bytes
         );
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         unsafe {
             if !self.raw.coherent {
                 let range = vk_ffi::VkMappedMemoryRange {
@@ -9179,7 +9472,7 @@ impl VulkanBuffer {
             src.len(),
             self.logical_bytes
         );
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         unsafe {
             std::ptr::copy_nonoverlapping(src.as_ptr(), self.raw.mapped.cast::<u8>(), src.len());
             if !self.raw.coherent {
@@ -9204,7 +9497,7 @@ impl VulkanBuffer {
             dst.len(),
             self.logical_bytes
         );
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         unsafe {
             if !self.raw.coherent {
                 let range = vk_ffi::VkMappedMemoryRange {
@@ -9265,25 +9558,25 @@ pub enum VulkanSingleCbOp {
 /// zero-driver-overhead single-command-buffer decode. Drop order invariant: must be
 /// dropped **before** the [`VulkanComputeBackend`] that created it.
 pub struct VulkanSingleCbPool {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     device: vk_ffi::VkDevice,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pool: vk_ffi::VkDescriptorPool,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     sets: Vec<vk_ffi::VkDescriptorSet>,
     next_free: usize,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     destroy_desc_pool: vk_ffi::PfnDestroyDescriptorPool,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     update_desc_sets: vk_ffi::PfnUpdateDescriptorSets,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 unsafe impl Send for VulkanSingleCbPool {}
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 unsafe impl Sync for VulkanSingleCbPool {}
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for VulkanSingleCbPool {
     fn drop(&mut self) {
         unsafe {
@@ -9294,7 +9587,7 @@ impl Drop for VulkanSingleCbPool {
 
 impl VulkanSingleCbPool {
     /// Allocate and update one persistent 4-SSBO descriptor set binding `(b0, b1, b2, b3)`.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn bake_desc_set(&mut self, b0: u64, b1: u64, b2: u64, b3: u64) -> Result<u64> {
         use std::ptr;
         use vk_ffi::*;
@@ -9328,8 +9621,8 @@ impl VulkanSingleCbPool {
         Ok(ds)
     }
 
-    /// Stub on non-Unix targets.
-    #[cfg(not(unix))]
+    /// Stub on unsupported targets.
+    #[cfg(not(any(unix, windows)))]
     pub fn bake_desc_set(&mut self, _b0: u64, _b1: u64, _b2: u64, _b3: u64) -> Result<u64> {
         bail!("Vulkan compute backend is not enabled on this target")
     }
@@ -9366,50 +9659,194 @@ pub struct VulkanMultiTokenJob<'a> {
 }
 
 /// Maximum descriptor sets recorded in a single batched Vulkan command buffer.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const VULKAN_MAX_BATCH_SETS: usize = 16;
 
-/// Mutable command recording and persistent scratch buffer state serialized behind a `Mutex`.
-#[cfg(unix)]
+/// Mutable per-dispatch Vulkan execution state protected by [`std::sync::Mutex`].
+#[cfg(any(unix, windows))]
 struct VulkanDispatchState {
+    queue: vk_ffi::VkQueue,
+    desc_pool: vk_ffi::VkDescriptorPool,
     desc_sets: Vec<vk_ffi::VkDescriptorSet>,
     /// Cached `(binding0, binding1, binding2)` buffers per descriptor set slot so steady-state
     /// inference skips redundant `vkUpdateDescriptorSets` driver calls (99.9%+ cache hit rate).
     desc_cache:
         [Option<(vk_ffi::VkBuffer, vk_ffi::VkBuffer, vk_ffi::VkBuffer)>; VULKAN_MAX_BATCH_SETS],
+    cmd_pool: vk_ffi::VkCommandPool,
     cmd_buf: vk_ffi::VkCommandBuffer,
     fence: vk_ffi::VkFence,
+    faulted: bool,
     x_buf: Option<VulkanStorageBuffer>,
     out_buf: Option<VulkanStorageBuffer>,
     gate_buf: Option<VulkanStorageBuffer>,
     up_buf: Option<VulkanStorageBuffer>,
     act_buf: Option<VulkanStorageBuffer>,
-    aux0_buf: Option<VulkanStorageBuffer>,
-    aux1_buf: Option<VulkanStorageBuffer>,
 }
 
-/// Pure-Rust zero-dependency Vulkan 1.1+ GPU compute backend.
+/// Staged RAII guard that destroys partially initialized Vulkan handles in exact
+/// reverse Vulkan dependency order if initialization fails or unwinds mid-way.
+#[cfg(any(unix, windows))]
+struct VulkanInitGuard {
+    lib_handle: Option<vk_ffi::VulkanLibHandle>,
+    instance: vk_ffi::VkInstance,
+    destroy_instance: Option<vk_ffi::PfnDestroyInstance>,
+    device: vk_ffi::VkDevice,
+    destroy_device: Option<vk_ffi::PfnDestroyDevice>,
+    device_wait_idle: Option<vk_ffi::PfnDeviceWaitIdle>,
+    desc_set_layout: vk_ffi::VkDescriptorSetLayout,
+    destroy_desc_set_layout: Option<vk_ffi::PfnDestroyDescriptorSetLayout>,
+    pipeline_layout: vk_ffi::VkPipelineLayout,
+    destroy_pipeline_layout: Option<vk_ffi::PfnDestroyPipelineLayout>,
+    desc_pool: vk_ffi::VkDescriptorPool,
+    destroy_desc_pool: Option<vk_ffi::PfnDestroyDescriptorPool>,
+    cmd_pool: vk_ffi::VkCommandPool,
+    destroy_cmd_pool: Option<vk_ffi::PfnDestroyCommandPool>,
+    fence: vk_ffi::VkFence,
+    destroy_fence: Option<vk_ffi::PfnDestroyFence>,
+    active_shader_module: vk_ffi::VkShaderModule,
+    destroy_shader_module: Option<vk_ffi::PfnDestroyShaderModule>,
+    pipelines: Vec<(VulkanKernelKind, vk_ffi::VkPipeline)>,
+    destroy_pipeline: Option<vk_ffi::PfnDestroyPipeline>,
+    disarmed: bool,
+}
+
+#[cfg(any(unix, windows))]
+impl VulkanInitGuard {
+    fn new(lib_handle: vk_ffi::VulkanLibHandle) -> Self {
+        Self {
+            lib_handle: Some(lib_handle),
+            instance: std::ptr::null_mut(),
+            destroy_instance: None,
+            device: std::ptr::null_mut(),
+            destroy_device: None,
+            device_wait_idle: None,
+            desc_set_layout: 0,
+            destroy_desc_set_layout: None,
+            pipeline_layout: 0,
+            destroy_pipeline_layout: None,
+            desc_pool: 0,
+            destroy_desc_pool: None,
+            cmd_pool: 0,
+            destroy_cmd_pool: None,
+            fence: 0,
+            destroy_fence: None,
+            active_shader_module: 0,
+            destroy_shader_module: None,
+            pipelines: Vec::with_capacity(7),
+            destroy_pipeline: None,
+            disarmed: false,
+        }
+    }
+
+    /// Disarm the cleanup guard once full initialization succeeds, transferring
+    /// handle ownership into [`VulkanRuntimeInner`].
+    fn disarm(
+        &mut self,
+    ) -> (
+        vk_ffi::VulkanLibHandle,
+        std::collections::HashMap<VulkanKernelKind, vk_ffi::VkPipeline>,
+    ) {
+        self.disarmed = true;
+        let lib_handle = self
+            .lib_handle
+            .take()
+            .expect("VulkanInitGuard lib_handle must be present before disarm");
+        let pipelines = self.pipelines.drain(..).collect();
+        (lib_handle, pipelines)
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for VulkanInitGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        unsafe {
+            if !self.device.is_null() {
+                if let Some(wait_idle) = self.device_wait_idle {
+                    let _ = wait_idle(self.device);
+                }
+                if self.active_shader_module != 0 {
+                    if let Some(destroy_sm) = self.destroy_shader_module {
+                        destroy_sm(self.device, self.active_shader_module, std::ptr::null());
+                    }
+                    self.active_shader_module = 0;
+                }
+                if let Some(destroy_pipe) = self.destroy_pipeline {
+                    for (_, pipe) in self.pipelines.drain(..).rev() {
+                        if pipe != 0 {
+                            destroy_pipe(self.device, pipe, std::ptr::null());
+                        }
+                    }
+                }
+                if self.fence != 0 {
+                    if let Some(destroy_f) = self.destroy_fence {
+                        destroy_f(self.device, self.fence, std::ptr::null());
+                    }
+                    self.fence = 0;
+                }
+                if self.cmd_pool != 0 {
+                    if let Some(destroy_cp) = self.destroy_cmd_pool {
+                        destroy_cp(self.device, self.cmd_pool, std::ptr::null());
+                    }
+                    self.cmd_pool = 0;
+                }
+                if self.desc_pool != 0 {
+                    if let Some(destroy_dp) = self.destroy_desc_pool {
+                        destroy_dp(self.device, self.desc_pool, std::ptr::null());
+                    }
+                    self.desc_pool = 0;
+                }
+                if self.pipeline_layout != 0 {
+                    if let Some(destroy_pl) = self.destroy_pipeline_layout {
+                        destroy_pl(self.device, self.pipeline_layout, std::ptr::null());
+                    }
+                    self.pipeline_layout = 0;
+                }
+                if self.desc_set_layout != 0 {
+                    if let Some(destroy_dsl) = self.destroy_desc_set_layout {
+                        destroy_dsl(self.device, self.desc_set_layout, std::ptr::null());
+                    }
+                    self.desc_set_layout = 0;
+                }
+                if let Some(destroy_dev) = self.destroy_device {
+                    destroy_dev(self.device, std::ptr::null());
+                }
+                self.device = std::ptr::null_mut();
+            }
+            if !self.instance.is_null() {
+                if let Some(destroy_inst) = self.destroy_instance {
+                    destroy_inst(self.instance, std::ptr::null());
+                }
+                self.instance = std::ptr::null_mut();
+            }
+        }
+        // Drop the shared library handle strictly last so all Vulkan destruction
+        // entry points execute while the dynamic library remains mapped.
+        let _ = self.lib_handle.take();
+    }
+}
+
+/// Pure-Rust Vulkan 1.1+ GPU compute backend.
 pub struct VulkanComputeBackend {
     info: VulkanDeviceInfo,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     rt: VulkanRuntimeInner,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct VulkanRuntimeInner {
-    lib_handle: *mut std::ffi::c_void,
+    lib_handle: vk_ffi::VulkanLibHandle,
     instance: vk_ffi::VkInstance,
     device: vk_ffi::VkDevice,
-    queue: vk_ffi::VkQueue,
     mem_props: vk_ffi::VkPhysicalDeviceMemoryProperties,
     non_coherent_atom: u64,
     desc_set_layout: vk_ffi::VkDescriptorSetLayout,
     pipeline_layout: vk_ffi::VkPipelineLayout,
-    desc_pool: vk_ffi::VkDescriptorPool,
-    cmd_pool: vk_ffi::VkCommandPool,
-    iq3s_grid_buf: VulkanStorageBuffer,
-    dispatch: std::sync::Mutex<VulkanDispatchState>,
+    iq3s_grid_buf: Option<VulkanStorageBuffer>,
     pipelines: std::collections::HashMap<VulkanKernelKind, vk_ffi::VkPipeline>,
+    dispatch: std::sync::Mutex<VulkanDispatchState>,
     // Function pointers
     destroy_instance: vk_ffi::PfnDestroyInstance,
     destroy_device: vk_ffi::PfnDestroyDevice,
@@ -9447,89 +9884,123 @@ struct VulkanRuntimeInner {
     device_wait_idle: vk_ffi::PfnDeviceWaitIdle,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 unsafe impl Send for VulkanComputeBackend {}
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 unsafe impl Sync for VulkanComputeBackend {}
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for VulkanRuntimeInner {
     fn drop(&mut self) {
+        // Acquire and drain the per-dispatch execution mutex BEFORE waiting on
+        // the device and destroying handles (recovering cleanly if poisoned).
+        let mut dispatch_guard = match self.dispatch.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         unsafe {
-            let _ = (self.device_wait_idle)(self.device);
-            let free_buf = |buf: VulkanStorageBuffer| {
-                (self.unmap_memory)(self.device, buf.memory);
-                (self.destroy_buffer)(self.device, buf.buffer, std::ptr::null());
-                (self.free_memory)(self.device, buf.memory, std::ptr::null());
-            };
-            if let Ok(mut st) = self.dispatch.lock() {
-                if let Some(b) = st.x_buf.take() {
+            if !self.device.is_null() {
+                let _ = (self.device_wait_idle)(self.device);
+                let free_buf = |buf: VulkanStorageBuffer| {
+                    (self.unmap_memory)(self.device, buf.memory);
+                    (self.destroy_buffer)(self.device, buf.buffer, std::ptr::null());
+                    (self.free_memory)(self.device, buf.memory, std::ptr::null());
+                };
+                if let Some(b) = dispatch_guard.x_buf.take() {
                     free_buf(b);
                 }
-                if let Some(b) = st.out_buf.take() {
+                if let Some(b) = dispatch_guard.out_buf.take() {
                     free_buf(b);
                 }
-                if let Some(b) = st.gate_buf.take() {
+                if let Some(b) = dispatch_guard.gate_buf.take() {
                     free_buf(b);
                 }
-                if let Some(b) = st.up_buf.take() {
+                if let Some(b) = dispatch_guard.up_buf.take() {
                     free_buf(b);
                 }
-                if let Some(b) = st.act_buf.take() {
+                if let Some(b) = dispatch_guard.act_buf.take() {
                     free_buf(b);
                 }
-                if let Some(b) = st.aux0_buf.take() {
-                    free_buf(b);
+                if let Some(grid_buf) = self.iq3s_grid_buf.take() {
+                    free_buf(grid_buf);
                 }
-                if let Some(b) = st.aux1_buf.take() {
-                    free_buf(b);
+                for (_, pipe) in self.pipelines.drain() {
+                    if pipe != 0 {
+                        (self.destroy_pipeline)(self.device, pipe, std::ptr::null());
+                    }
                 }
-                (self.destroy_fence)(self.device, st.fence, std::ptr::null());
+                if dispatch_guard.fence != 0 {
+                    (self.destroy_fence)(self.device, dispatch_guard.fence, std::ptr::null());
+                    dispatch_guard.fence = 0;
+                }
+                if dispatch_guard.cmd_pool != 0 {
+                    (self.destroy_cmd_pool)(self.device, dispatch_guard.cmd_pool, std::ptr::null());
+                    dispatch_guard.cmd_pool = 0;
+                }
+                if dispatch_guard.desc_pool != 0 {
+                    (self.destroy_desc_pool)(
+                        self.device,
+                        dispatch_guard.desc_pool,
+                        std::ptr::null(),
+                    );
+                    dispatch_guard.desc_pool = 0;
+                }
+                drop(dispatch_guard);
+
+                if self.pipeline_layout != 0 {
+                    (self.destroy_pipeline_layout)(
+                        self.device,
+                        self.pipeline_layout,
+                        std::ptr::null(),
+                    );
+                }
+                if self.desc_set_layout != 0 {
+                    (self.destroy_desc_set_layout)(
+                        self.device,
+                        self.desc_set_layout,
+                        std::ptr::null(),
+                    );
+                }
+                (self.destroy_device)(self.device, std::ptr::null());
+            } else {
+                drop(dispatch_guard);
             }
-            (self.unmap_memory)(self.device, self.iq3s_grid_buf.memory);
-            (self.destroy_buffer)(self.device, self.iq3s_grid_buf.buffer, std::ptr::null());
-            (self.free_memory)(self.device, self.iq3s_grid_buf.memory, std::ptr::null());
-            for (_, pipe) in self.pipelines.drain() {
-                (self.destroy_pipeline)(self.device, pipe, std::ptr::null());
+            if !self.instance.is_null() {
+                (self.destroy_instance)(self.instance, std::ptr::null());
             }
-            (self.destroy_cmd_pool)(self.device, self.cmd_pool, std::ptr::null());
-            (self.destroy_desc_pool)(self.device, self.desc_pool, std::ptr::null());
-            (self.destroy_pipeline_layout)(self.device, self.pipeline_layout, std::ptr::null());
-            (self.destroy_desc_set_layout)(self.device, self.desc_set_layout, std::ptr::null());
-            (self.destroy_device)(self.device, std::ptr::null());
-            (self.destroy_instance)(self.instance, std::ptr::null());
-            libc::dlclose(self.lib_handle);
         }
+        // `self.lib_handle` drops after `Drop::drop` finishes, unloading the shared library.
+        let _ = &self.lib_handle;
     }
 }
 
 impl VulkanComputeBackend {
     /// Probe the host for usable Vulkan 1.1+ hardware compute GPUs without side effects.
     pub fn probe() -> VulkanProbeStatus {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             VulkanProbeStatus::Unavailable(
-                "Vulkan dynamic loader is currently enabled on Unix/Android targets".into(),
+                "Vulkan dynamic loader is currently enabled on Unix/Android/Windows targets".into(),
             )
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
-            Self::probe_unix()
+            Self::probe_native()
         }
     }
 
     /// Initialize the default (best-ranked) hardware Vulkan 1.1+ compute GPU on this host.
     pub fn try_new() -> Result<Self> {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             bail!("Vulkan compute backend is not enabled on this target")
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let allow_cpu = std::env::var("SELFWARE_VULKAN_ALLOW_CPU")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
-            let devs = match Self::probe_unix() {
+            let devs = match Self::probe_native() {
                 VulkanProbeStatus::Available(d) => d,
                 VulkanProbeStatus::Unavailable(msg) => bail!("{msg}"),
             };
@@ -9546,25 +10017,25 @@ impl VulkanComputeBackend {
     }
 
     /// Initialize a specific Vulkan physical device ordinal and pre-compile all SPIR-V compute pipelines.
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub fn new_on_device(_ordinal: usize) -> Result<Self> {
         bail!("Vulkan compute backend is not enabled on this target")
     }
 
     /// Initialize a specific Vulkan physical device ordinal with explicit subgroup control.
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub fn new_on_device_with_subgroups(_ordinal: usize, _allow_subgroups: bool) -> Result<Self> {
         bail!("Vulkan compute backend is not enabled on this target")
     }
 
     /// Initialize a specific Vulkan physical device ordinal and pre-compile all SPIR-V compute pipelines.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn new_on_device(ordinal: usize) -> Result<Self> {
         Self::new_on_device_with_subgroups(ordinal, true)
     }
 
     /// Initialize a specific Vulkan physical device ordinal with explicit subgroup control.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn new_on_device_with_subgroups(ordinal: usize, allow_subgroups: bool) -> Result<Self> {
         use std::ffi::{c_void, CStr};
         use std::ptr;
@@ -9572,13 +10043,13 @@ impl VulkanComputeBackend {
 
         unsafe {
             let (lib_handle, get_inst_proc) = open_vulkan_library()
-                .ok_or_else(|| anyhow::anyhow!("libvulkan not found via dlopen"))?;
+                .ok_or_else(|| anyhow::anyhow!("Vulkan loader library not found"))?;
+            let mut guard = VulkanInitGuard::new(lib_handle);
 
             macro_rules! load_inst {
                 ($inst:expr, $name:literal, $ty:ty) => {{
                     let p = get_inst_proc($inst, $name.as_ptr());
                     if p.is_null() {
-                        libc::dlclose(lib_handle);
                         bail!("missing Vulkan symbol {:?}", $name);
                     }
                     std::mem::transmute::<*const c_void, $ty>(p)
@@ -9609,12 +10080,13 @@ impl VulkanComputeBackend {
             let mut instance: VkInstance = ptr::null_mut();
             let res = create_inst(&inst_ci, ptr::null(), &mut instance);
             if res != VK_SUCCESS || instance.is_null() {
-                libc::dlclose(lib_handle);
                 bail!("vkCreateInstance failed with VkResult={res}");
             }
+            guard.instance = instance;
 
             let destroy_instance: PfnDestroyInstance =
                 load_inst!(instance, c"vkDestroyInstance", PfnDestroyInstance);
+            guard.destroy_instance = Some(destroy_instance);
             let enum_phys: PfnEnumeratePhysicalDevices = load_inst!(
                 instance,
                 c"vkEnumeratePhysicalDevices",
@@ -9647,15 +10119,11 @@ impl VulkanComputeBackend {
             let mut dev_count = 0u32;
             let _ = enum_phys(instance, &mut dev_count, ptr::null_mut());
             if dev_count == 0 || ordinal >= dev_count as usize {
-                destroy_instance(instance, ptr::null());
-                libc::dlclose(lib_handle);
                 bail!("Vulkan device ordinal {ordinal} out of range (found {dev_count})");
             }
             let mut phys_devs = vec![ptr::null_mut(); dev_count as usize];
             let res = enum_phys(instance, &mut dev_count, phys_devs.as_mut_ptr());
             if res != VK_SUCCESS {
-                destroy_instance(instance, ptr::null());
-                libc::dlclose(lib_handle);
                 bail!("vkEnumeratePhysicalDevices failed ({res})");
             }
             let phys = phys_devs[ordinal];
@@ -9670,8 +10138,6 @@ impl VulkanComputeBackend {
                 get_qf_props,
             )
             .ok_or_else(|| {
-                destroy_instance(instance, ptr::null());
-                libc::dlclose(lib_handle);
                 anyhow::anyhow!("Vulkan physical device {ordinal} has no compute queue")
             })?;
 
@@ -9699,10 +10165,9 @@ impl VulkanComputeBackend {
             let mut device: VkDevice = ptr::null_mut();
             let res = create_device(phys, &dci, ptr::null(), &mut device);
             if res != VK_SUCCESS || device.is_null() {
-                destroy_instance(instance, ptr::null());
-                libc::dlclose(lib_handle);
                 bail!("vkCreateDevice failed ({res})");
             }
+            guard.device = device;
 
             macro_rules! load_dev {
                 ($name:literal, $ty:ty) => {{
@@ -9715,25 +10180,38 @@ impl VulkanComputeBackend {
             }
 
             let destroy_device: PfnDestroyDevice = load_dev!(c"vkDestroyDevice", PfnDestroyDevice);
+            guard.destroy_device = Some(destroy_device);
+            let device_wait_idle: PfnDeviceWaitIdle =
+                load_dev!(c"vkDeviceWaitIdle", PfnDeviceWaitIdle);
+            guard.device_wait_idle = Some(device_wait_idle);
+
             let get_queue: PfnGetDeviceQueue = load_dev!(c"vkGetDeviceQueue", PfnGetDeviceQueue);
             let create_shader: PfnCreateShaderModule =
                 load_dev!(c"vkCreateShaderModule", PfnCreateShaderModule);
             let destroy_shader_module: PfnDestroyShaderModule =
                 load_dev!(c"vkDestroyShaderModule", PfnDestroyShaderModule);
+            guard.destroy_shader_module = Some(destroy_shader_module);
+
             let create_dsl: PfnCreateDescriptorSetLayout =
                 load_dev!(c"vkCreateDescriptorSetLayout", PfnCreateDescriptorSetLayout);
             let destroy_desc_set_layout: PfnDestroyDescriptorSetLayout = load_dev!(
                 c"vkDestroyDescriptorSetLayout",
                 PfnDestroyDescriptorSetLayout
             );
+            guard.destroy_desc_set_layout = Some(destroy_desc_set_layout);
+
             let create_pl: PfnCreatePipelineLayout =
                 load_dev!(c"vkCreatePipelineLayout", PfnCreatePipelineLayout);
             let destroy_pipeline_layout: PfnDestroyPipelineLayout =
                 load_dev!(c"vkDestroyPipelineLayout", PfnDestroyPipelineLayout);
+            guard.destroy_pipeline_layout = Some(destroy_pipeline_layout);
+
             let create_cp: PfnCreateComputePipelines =
                 load_dev!(c"vkCreateComputePipelines", PfnCreateComputePipelines);
             let destroy_pipeline: PfnDestroyPipeline =
                 load_dev!(c"vkDestroyPipeline", PfnDestroyPipeline);
+            guard.destroy_pipeline = Some(destroy_pipeline);
+
             let create_buffer: PfnCreateBuffer = load_dev!(c"vkCreateBuffer", PfnCreateBuffer);
             let destroy_buffer: PfnDestroyBuffer = load_dev!(c"vkDestroyBuffer", PfnDestroyBuffer);
             let get_buf_mem_reqs: PfnGetBufferMemoryRequirements = load_dev!(
@@ -9759,6 +10237,8 @@ impl VulkanComputeBackend {
                 load_dev!(c"vkCreateCommandPool", PfnCreateCommandPool);
             let destroy_cmd_pool: PfnDestroyCommandPool =
                 load_dev!(c"vkDestroyCommandPool", PfnDestroyCommandPool);
+            guard.destroy_cmd_pool = Some(destroy_cmd_pool);
+
             let alloc_cb: PfnAllocateCommandBuffers =
                 load_dev!(c"vkAllocateCommandBuffers", PfnAllocateCommandBuffers);
             let begin_cmd: PfnBeginCommandBuffer =
@@ -9781,20 +10261,23 @@ impl VulkanComputeBackend {
                 load_dev!(c"vkCreateDescriptorPool", PfnCreateDescriptorPool);
             let destroy_desc_pool: PfnDestroyDescriptorPool =
                 load_dev!(c"vkDestroyDescriptorPool", PfnDestroyDescriptorPool);
+            guard.destroy_desc_pool = Some(destroy_desc_pool);
+
             let alloc_ds: PfnAllocateDescriptorSets =
                 load_dev!(c"vkAllocateDescriptorSets", PfnAllocateDescriptorSets);
             let update_desc_sets: PfnUpdateDescriptorSets =
                 load_dev!(c"vkUpdateDescriptorSets", PfnUpdateDescriptorSets);
             let create_fence: PfnCreateFence = load_dev!(c"vkCreateFence", PfnCreateFence);
             let destroy_fence: PfnDestroyFence = load_dev!(c"vkDestroyFence", PfnDestroyFence);
+            guard.destroy_fence = Some(destroy_fence);
+
             let wait_fences: PfnWaitForFences = load_dev!(c"vkWaitForFences", PfnWaitForFences);
             let reset_fences: PfnResetFences = load_dev!(c"vkResetFences", PfnResetFences);
             let queue_submit: PfnQueueSubmit = load_dev!(c"vkQueueSubmit", PfnQueueSubmit);
-            let device_wait_idle: PfnDeviceWaitIdle =
-                load_dev!(c"vkDeviceWaitIdle", PfnDeviceWaitIdle);
 
             let mut queue: VkQueue = ptr::null_mut();
             get_queue(device, info.compute_queue_family, 0, &mut queue);
+            ensure!(!queue.is_null(), "vkGetDeviceQueue returned null VkQueue");
 
             // Common 4-SSBO descriptor set layout (bindings 0, 1, 2, 3) + 24-byte push constants.
             // Binding 3 hosts the persistent 2 KiB IQ3S_GRID codebook (ignored by non-IQ3_S shaders).
@@ -9814,9 +10297,11 @@ impl VulkanComputeBackend {
             };
             let mut desc_set_layout: VkDescriptorSetLayout = 0;
             ensure!(
-                create_dsl(device, &dsl_ci, ptr::null(), &mut desc_set_layout) == VK_SUCCESS,
+                create_dsl(device, &dsl_ci, ptr::null(), &mut desc_set_layout) == VK_SUCCESS
+                    && desc_set_layout != 0,
                 "vkCreateDescriptorSetLayout failed"
             );
+            guard.desc_set_layout = desc_set_layout;
 
             let pc_range = VkPushConstantRange {
                 stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
@@ -9834,9 +10319,11 @@ impl VulkanComputeBackend {
             };
             let mut pipeline_layout: VkPipelineLayout = 0;
             ensure!(
-                create_pl(device, &pl_ci, ptr::null(), &mut pipeline_layout) == VK_SUCCESS,
+                create_pl(device, &pl_ci, ptr::null(), &mut pipeline_layout) == VK_SUCCESS
+                    && pipeline_layout != 0,
                 "vkCreatePipelineLayout failed"
             );
+            guard.pipeline_layout = pipeline_layout;
 
             let pool_size = VkDescriptorPoolSize {
                 r#type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -9852,9 +10339,11 @@ impl VulkanComputeBackend {
             };
             let mut desc_pool: VkDescriptorPool = 0;
             ensure!(
-                create_dp(device, &dp_ci, ptr::null(), &mut desc_pool) == VK_SUCCESS,
+                create_dp(device, &dp_ci, ptr::null(), &mut desc_pool) == VK_SUCCESS
+                    && desc_pool != 0,
                 "vkCreateDescriptorPool failed"
             );
+            guard.desc_pool = desc_pool;
             let set_layouts = [desc_set_layout; VULKAN_MAX_BATCH_SETS];
             let ds_ai = VkDescriptorSetAllocateInfo {
                 sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -9877,9 +10366,12 @@ impl VulkanComputeBackend {
             };
             let mut cmd_pool: VkCommandPool = 0;
             ensure!(
-                create_cpool(device, &cp_ci, ptr::null(), &mut cmd_pool) == VK_SUCCESS,
+                create_cpool(device, &cp_ci, ptr::null(), &mut cmd_pool) == VK_SUCCESS
+                    && cmd_pool != 0,
                 "vkCreateCommandPool failed"
             );
+            guard.cmd_pool = cmd_pool;
+
             let cb_ai = VkCommandBufferAllocateInfo {
                 sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
                 pNext: ptr::null(),
@@ -9889,7 +10381,7 @@ impl VulkanComputeBackend {
             };
             let mut cmd_buf: VkCommandBuffer = ptr::null_mut();
             ensure!(
-                alloc_cb(device, &cb_ai, &mut cmd_buf) == VK_SUCCESS,
+                alloc_cb(device, &cb_ai, &mut cmd_buf) == VK_SUCCESS && !cmd_buf.is_null(),
                 "vkAllocateCommandBuffers failed"
             );
 
@@ -9900,11 +10392,13 @@ impl VulkanComputeBackend {
             };
             let mut fence: VkFence = 0;
             ensure!(
-                create_fence(device, &fence_ci, ptr::null(), &mut fence) == VK_SUCCESS,
+                create_fence(device, &fence_ci, ptr::null(), &mut fence) == VK_SUCCESS
+                    && fence != 0,
                 "vkCreateFence failed"
             );
+            guard.fence = fence;
 
-            // Compile all 19 pure-Rust SPIR-V 1.3 compute pipelines upfront.
+            // Compile all 32 pure-Rust SPIR-V 1.3 compute pipelines upfront.
             // Uses SPIR-V 1.3 `OpGroupNonUniformFAdd` subgroup reductions when the device
             // advertises arithmetic subgroup support with `subgroup_size in 4..=64` dividing 64,
             // falling back cleanly to static unrolled workgroup reductions if a driver rejects it.
@@ -9913,23 +10407,30 @@ impl VulkanComputeBackend {
                     .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                     .unwrap_or(false);
             let want_subgroups = !disable_sg && info.should_use_subgroups();
-            let mut pipelines = std::collections::HashMap::new();
             let entry_name: &CStr = c"main";
             for kind in VulkanKernelKind::ALL {
-                let compile_pipe = |use_sg: bool| -> Result<VkPipeline> {
+                let compile_pipe = |use_sg: bool,
+                                    guard: &mut VulkanInitGuard|
+                 -> Result<VkPipeline> {
                     let code = kind.emit_spirv_with_subgroups(use_sg);
+                    let code_bytes = code
+                        .len()
+                        .checked_mul(std::mem::size_of::<u32>())
+                        .ok_or_else(|| anyhow::anyhow!("SPIR-V codeSize overflow for {kind:?}"))?;
                     let sm_ci = VkShaderModuleCreateInfo {
                         sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
                         pNext: ptr::null(),
                         flags: 0,
-                        codeSize: code.len() * 4,
+                        codeSize: code_bytes,
                         pCode: code.as_ptr(),
                     };
                     let mut sm: VkShaderModule = 0;
                     ensure!(
-                        create_shader(device, &sm_ci, ptr::null(), &mut sm) == VK_SUCCESS,
+                        create_shader(device, &sm_ci, ptr::null(), &mut sm) == VK_SUCCESS
+                            && sm != 0,
                         "vkCreateShaderModule failed for {kind:?} (sg={use_sg})"
                     );
+                    guard.active_shader_module = sm;
                     let pipe_ci = VkComputePipelineCreateInfo {
                         sType: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                         pNext: ptr::null(),
@@ -9950,18 +10451,19 @@ impl VulkanComputeBackend {
                     let mut pipe: VkPipeline = 0;
                     let cres = create_cp(device, 0, 1, &pipe_ci, ptr::null(), &mut pipe);
                     destroy_shader_module(device, sm, ptr::null());
+                    guard.active_shader_module = 0;
                     ensure!(
-                        cres == VK_SUCCESS,
-                        "vkCreateComputePipelines failed for {kind:?} (sg={use_sg}, VkResult={cres})"
-                    );
+                            cres == VK_SUCCESS && pipe != 0,
+                            "vkCreateComputePipelines failed for {kind:?} (sg={use_sg}, VkResult={cres})"
+                        );
                     Ok(pipe)
                 };
                 let pipe = if want_subgroups {
-                    compile_pipe(true).or_else(|_| compile_pipe(false))?
+                    compile_pipe(true, &mut guard).or_else(|_| compile_pipe(false, &mut guard))?
                 } else {
-                    compile_pipe(false)?
+                    compile_pipe(false, &mut guard)?
                 };
-                pipelines.insert(kind, pipe);
+                guard.pipelines.push((kind, pipe));
             }
 
             // Upload persistent lookup tables on Binding 3:
@@ -9977,6 +10479,7 @@ impl VulkanComputeBackend {
                 device,
                 &mem_props,
                 non_coherent_atom,
+                info.max_storage_buffer_range,
                 create_buffer,
                 destroy_buffer,
                 get_buf_mem_reqs,
@@ -10002,34 +10505,35 @@ impl VulkanComputeBackend {
                 let _ = flush_mem(device, 1, &range);
             }
 
+            let (lib_handle, pipelines) = guard.disarm();
+
             Ok(Self {
                 info,
                 rt: VulkanRuntimeInner {
                     lib_handle,
                     instance,
                     device,
-                    queue,
                     mem_props,
                     non_coherent_atom,
                     desc_set_layout,
                     pipeline_layout,
-                    desc_pool,
-                    cmd_pool,
-                    iq3s_grid_buf,
+                    iq3s_grid_buf: Some(iq3s_grid_buf),
+                    pipelines,
                     dispatch: std::sync::Mutex::new(VulkanDispatchState {
+                        queue,
+                        desc_pool,
                         desc_sets,
                         desc_cache: [None; VULKAN_MAX_BATCH_SETS],
+                        cmd_pool,
                         cmd_buf,
                         fence,
+                        faulted: false,
                         x_buf: None,
                         out_buf: None,
                         gate_buf: None,
                         up_buf: None,
                         act_buf: None,
-                        aux0_buf: None,
-                        aux1_buf: None,
                     }),
-                    pipelines,
                     destroy_instance,
                     destroy_device,
                     destroy_desc_set_layout,
@@ -10078,11 +10582,11 @@ impl VulkanComputeBackend {
     /// in pre-baked Single-CB descriptor sets).
     #[inline]
     pub fn iq3s_grid_buffer_handle(&self) -> u64 {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
-            self.rt.iq3s_grid_buf.buffer
+            self.rt.iq3s_grid_buf.as_ref().map_or(0, |b| b.buffer)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             0
         }
@@ -10098,7 +10602,7 @@ impl VulkanComputeBackend {
         self.info.supports_qtype_without_quirk(qtype)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn ensure_qtype_allowed_on_device(&self, qtype: GgmlType) -> Result<()> {
         ensure!(
             self.supports_qtype_for_device(qtype),
@@ -10114,14 +10618,14 @@ impl VulkanComputeBackend {
 
     /// Upload a full GGUF weight slab into persistent Vulkan storage buffer chunk(s)
     /// (`<= maxStorageBufferRange`, `<= 2 GiB - 4 KiB` per chunk).
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub fn upload_weight_region(&self, _raw_bytes: &[u8]) -> Result<VulkanWeightRegion> {
         bail!("Vulkan compute backend is not enabled on this target")
     }
 
     /// Upload a full GGUF weight slab into persistent Vulkan storage buffer chunk(s)
     /// (`<= maxStorageBufferRange`, `<= 2 GiB - 4 KiB` per chunk).
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn upload_weight_region(&self, raw_bytes: &[u8]) -> Result<VulkanWeightRegion> {
         ensure!(
             !raw_bytes.is_empty(),
@@ -10170,7 +10674,7 @@ impl VulkanComputeBackend {
 
     /// Execute a single quantized matvec against a persistent [`VulkanWeightRegion`]
     /// using pre-allocated scratch buffers (zero per-call Vulkan buffer allocation).
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     #[allow(clippy::too_many_arguments)]
     pub fn matvec_quant_at_offset(
         &self,
@@ -10187,7 +10691,7 @@ impl VulkanComputeBackend {
 
     /// Execute a single quantized matvec against a persistent [`VulkanWeightRegion`]
     /// using pre-allocated scratch buffers (zero per-call Vulkan buffer allocation).
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[allow(clippy::too_many_arguments)]
     pub fn matvec_quant_at_offset(
         &self,
@@ -10204,7 +10708,7 @@ impl VulkanComputeBackend {
 
     /// Execute a multi-token (`batch_size >= 1`) quantized matvec in ONE Vulkan submit
     /// (`groups_x = out_rows, groups_y = batch_size`) against a persistent [`VulkanWeightRegion`].
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     #[allow(clippy::too_many_arguments)]
     pub fn matvec_quant_multi_token(
         &self,
@@ -10222,7 +10726,7 @@ impl VulkanComputeBackend {
 
     /// Execute a multi-token (`batch_size >= 1`) quantized matvec in ONE Vulkan submit
     /// (`groups_x = out_rows, groups_y = batch_size`) against a persistent [`VulkanWeightRegion`].
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[allow(clippy::too_many_arguments)]
     pub fn matvec_quant_multi_token(
         &self,
@@ -10349,7 +10853,7 @@ impl VulkanComputeBackend {
 
     /// Execute a batch of single-token matvecs (`Q+K+V+gate`, `gate+up`) in ONE Vulkan submit,
     /// deduplicating identical input activation slices and packing outputs into one persistent scratch buffer.
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub fn matvec_quant_batch(
         &self,
         _weights: &VulkanWeightRegion,
@@ -10360,7 +10864,7 @@ impl VulkanComputeBackend {
 
     /// Execute a batch of single-token matvecs (`Q+K+V+gate`, `gate+up`) in ONE Vulkan submit,
     /// deduplicating identical input activation slices and packing outputs into one persistent scratch buffer.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn matvec_quant_batch(
         &self,
         weights: &VulkanWeightRegion,
@@ -10387,7 +10891,7 @@ impl VulkanComputeBackend {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn matvec_quant_batch_chunk(
         &self,
         weights: &VulkanWeightRegion,
@@ -10566,7 +11070,7 @@ impl VulkanComputeBackend {
 
     /// Execute multiple multi-token projections sharing the same `[batch_size, in_cols]` input
     /// (e.g. `Q + K + V [+ gate]`) in ONE single Vulkan submit!
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub fn matvec_quant_multi_token_batch(
         &self,
         _weights: &VulkanWeightRegion,
@@ -10579,7 +11083,7 @@ impl VulkanComputeBackend {
 
     /// Execute multiple multi-token projections sharing the same `[batch_size, in_cols]` input
     /// (e.g. `Q + K + V [+ gate]`) in ONE single Vulkan submit!
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn matvec_quant_multi_token_batch(
         &self,
         weights: &VulkanWeightRegion,
@@ -10765,7 +11269,7 @@ impl VulkanComputeBackend {
     /// Execute the entire SwiGLU FFN (`gate + up -> barrier -> silu_mul -> barrier -> down`)
     /// for `batch_size >= 1` tokens in **ONE single Vulkan command buffer submit** with zero
     /// intermediate CPU-GPU copies!
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     #[allow(clippy::too_many_arguments)]
     pub fn fused_swiglu_ffn(
         &self,
@@ -10783,7 +11287,7 @@ impl VulkanComputeBackend {
     /// Execute the entire SwiGLU FFN (`gate + up -> barrier -> silu_mul -> barrier -> down`)
     /// for `batch_size >= 1` tokens in **ONE single Vulkan command buffer submit** with zero
     /// intermediate CPU-GPU copies!
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[allow(clippy::too_many_arguments)]
     pub fn fused_swiglu_ffn(
         &self,
@@ -11087,20 +11591,22 @@ impl VulkanComputeBackend {
     }
 
     /// Execute `out[i] = silu(gate[i]) * up[i]` on the Vulkan GPU.
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub fn silu_mul_f32(&self, _gate: &[f32], _up: &[f32], _out: &mut [f32]) -> Result<()> {
         bail!("Vulkan compute backend is not enabled on this target")
     }
 
     /// Execute `out[i] = silu(gate[i]) * up[i]` on the Vulkan GPU.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn silu_mul_f32(&self, gate: &[f32], up: &[f32], out: &mut [f32]) -> Result<()> {
-        ensure!(
-            gate.len() == up.len() && gate.len() == out.len() && !gate.is_empty(),
-            "silu_mul_f32 length mismatch"
-        );
-        let n = gate.len() as u32;
-        let groups_x = n.div_ceil(spirv::LOCAL_SIZE_X);
+        let (n, groups_x) = validate_elementwise_f32_geometry(
+            "silu_mul_f32",
+            gate.len(),
+            up.len(),
+            out.len(),
+            self.info.max_storage_buffer_range,
+            self.rt.non_coherent_atom,
+        )?;
         self.dispatch_3buf_f32_out(
             VulkanKernelKind::SiluMulF32,
             slice_as_bytes(gate),
@@ -11113,7 +11619,7 @@ impl VulkanComputeBackend {
     }
 
     /// Execute `out[i] = x[i] * rsqrt(mean(x^2) + eps) * weight[i]` on the Vulkan GPU.
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub fn rmsnorm_f32(
         &self,
         _x: &[f32],
@@ -11125,26 +11631,29 @@ impl VulkanComputeBackend {
     }
 
     /// Execute `out[i] = x[i] * rsqrt(mean(x^2) + eps) * weight[i]` on the Vulkan GPU.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn rmsnorm_f32(&self, x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) -> Result<()> {
-        ensure!(
-            x.len() == weight.len() && x.len() == out.len() && !x.is_empty(),
-            "rmsnorm_f32 length mismatch"
-        );
+        let n = validate_rmsnorm_f32_geometry(
+            x.len(),
+            weight.len(),
+            eps,
+            out.len(),
+            self.info.max_storage_buffer_range,
+            self.rt.non_coherent_atom,
+        )?;
         self.dispatch_3buf_f32_out(
             VulkanKernelKind::RmsNormF32,
             slice_as_bytes(x),
             slice_as_bytes(weight),
             out,
-            &[x.len() as u32, eps.to_bits(), 1, 0, 0, 0],
+            &[n, eps.to_bits(), 1, 0, 0, 0],
             1,
             1,
         )
     }
 
-    /// Execute a standalone quantized matrix-vector multiply `out[r] = dot(W[r], x)` on the Vulkan GPU
-    /// using persistent reusable scratch buffers.
-    #[cfg(not(unix))]
+    /// Execute a quantized matrix-vector multiply `out[r] = dot(W[r], x)` on the Vulkan GPU.
+    #[cfg(not(any(unix, windows)))]
     pub fn matvec(
         &self,
         _qtype: GgmlType,
@@ -11155,9 +11664,8 @@ impl VulkanComputeBackend {
         bail!("Vulkan compute backend is not enabled on this target")
     }
 
-    /// Execute a standalone quantized matrix-vector multiply `out[r] = dot(W[r], x)` on the Vulkan GPU
-    /// using persistent reusable scratch buffers.
-    #[cfg(unix)]
+    /// Execute a quantized matrix-vector multiply `out[r] = dot(W[r], x)` on the Vulkan GPU.
+    #[cfg(any(unix, windows))]
     pub fn matvec(
         &self,
         qtype: GgmlType,
@@ -11169,21 +11677,56 @@ impl VulkanComputeBackend {
         let kind = VulkanKernelKind::matvec_for_ggml(qtype).ok_or_else(|| {
             anyhow::anyhow!("Vulkan SPIR-V matvec unsupported for {}", qtype.name())
         })?;
-        let out_rows = out.len();
-        let in_cols = x.len();
-        ensure!(out_rows > 0 && in_cols > 0, "matvec dimensions must be > 0");
+        let (out_rows_u32, in_cols_u32, push_offset) = validate_matvec_geometry(
+            kind,
+            weights_bytes.len(),
+            x.len(),
+            out.len(),
+            0,
+            self.info.max_storage_buffer_range,
+            self.rt.non_coherent_atom,
+        )?;
         self.dispatch_3buf_f32_out(
             kind,
             weights_bytes,
             slice_as_bytes(x),
             out,
-            &[out_rows as u32, in_cols as u32, 0, 1, 0, 0],
-            out_rows as u32,
+            &[out_rows_u32, in_cols_u32, push_offset, 1, 0, 0],
+            out_rows_u32,
             1,
         )
     }
 
-    #[cfg(unix)]
+    /// Execute TurboQuant 2-bit Gaussian Lloyd-Max KV dot products `out[r] = dot(KV[r], q)` on the Vulkan GPU.
+    #[cfg(not(any(unix, windows)))]
+    pub fn kv_dot_q2_0_lloyd(&self, _kv_bytes: &[u8], _q: &[f32], _out: &mut [f32]) -> Result<()> {
+        bail!("Vulkan compute backend is not enabled on this target")
+    }
+
+    /// Execute TurboQuant 2-bit Gaussian Lloyd-Max KV dot products `out[r] = dot(KV[r], q)` on the Vulkan GPU.
+    #[cfg(any(unix, windows))]
+    pub fn kv_dot_q2_0_lloyd(&self, kv_bytes: &[u8], q: &[f32], out: &mut [f32]) -> Result<()> {
+        let (out_rows_u32, in_cols_u32, push_offset) = validate_matvec_geometry(
+            VulkanKernelKind::KvDotQ2_0Lloyd,
+            kv_bytes.len(),
+            q.len(),
+            out.len(),
+            0,
+            self.info.max_storage_buffer_range,
+            self.rt.non_coherent_atom,
+        )?;
+        self.dispatch_3buf_f32_out(
+            VulkanKernelKind::KvDotQ2_0Lloyd,
+            kv_bytes,
+            slice_as_bytes(q),
+            out,
+            &[out_rows_u32, in_cols_u32, push_offset, 1, 0, 0],
+            out_rows_u32,
+            1,
+        )
+    }
+
+    #[cfg(any(unix, windows))]
     #[allow(clippy::too_many_arguments)]
     fn dispatch_3buf_f32_out(
         &self,
@@ -11198,89 +11741,171 @@ impl VulkanComputeBackend {
         use std::ptr;
         use vk_ffi::*;
 
+        ensure!(
+            groups_x > 0,
+            "Vulkan compute dispatch requires groups_x > 0"
+        );
+        let out_byte_len = out
+            .len()
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| anyhow::anyhow!("Vulkan output slice byte size overflows usize"))?;
+        let b0_padded = validate_storage_buffer_bytes(
+            b0_bytes.len(),
+            self.info.max_storage_buffer_range,
+            self.rt.non_coherent_atom,
+            "dispatch binding 0",
+        )?;
+        let b1_padded = validate_storage_buffer_bytes(
+            b1_bytes.len(),
+            self.info.max_storage_buffer_range,
+            self.rt.non_coherent_atom,
+            "dispatch binding 1",
+        )?;
+        let b2_padded = validate_storage_buffer_bytes(
+            out_byte_len,
+            self.info.max_storage_buffer_range,
+            self.rt.non_coherent_atom,
+            "dispatch binding 2",
+        )?;
+
+        // Serialize the entire Vulkan buffer bind, descriptor update, command
+        // buffer reset/record, queue submit, fence wait, readback, and buffer
+        // teardown under a single mutex; fail closed if a prior panic poisoned it.
+        let mut state = self.rt.dispatch.lock().map_err(|_| {
+            anyhow::anyhow!("Vulkan dispatch state mutex poisoned after prior panic")
+        })?;
+        ensure!(
+            !state.faulted,
+            "Vulkan dispatch queue is faulted after an unrecoverable device error"
+        );
+
         let pipe = *self
             .rt
             .pipelines
             .get(&kind)
             .ok_or_else(|| anyhow::anyhow!("missing compiled Vulkan pipeline for {kind:?}"))?;
 
-        let mut st = self.rt.dispatch.lock().unwrap_or_else(|p| p.into_inner());
-        let b0_len = b0_bytes.len().max(4) as u64;
-        let b1_len = b1_bytes.len().max(4) as u64;
-        let out_len = std::mem::size_of_val(out).max(4) as u64;
-        let grew = self.ensure_scratch_buf(&mut st.aux0_buf, b0_len)?
-            | self.ensure_scratch_buf(&mut st.aux1_buf, b1_len)?
-            | self.ensure_scratch_buf(&mut st.out_buf, out_len)?;
-        if grew {
-            st.desc_cache = [None; VULKAN_MAX_BATCH_SETS];
-        }
+        let b0 = self.alloc_host_buffer(b0_padded)?;
+        let b1 = match self.alloc_host_buffer(b1_padded) {
+            Ok(buf) => buf,
+            Err(err) => {
+                self.free_host_buffer(b0);
+                return Err(err);
+            }
+        };
+        let b2 = match self.alloc_host_buffer(b2_padded) {
+            Ok(buf) => buf,
+            Err(err) => {
+                self.free_host_buffer(b1);
+                self.free_host_buffer(b0);
+                return Err(err);
+            }
+        };
 
-        let b0_h = st.aux0_buf.as_ref().expect("aux0_buf").buffer;
-        let b1_h = st.aux1_buf.as_ref().expect("aux1_buf").buffer;
-        let b2_h = st.out_buf.as_ref().expect("out_buf").buffer;
-
-        unsafe {
-            {
-                let b0 = st.aux0_buf.as_ref().expect("aux0_buf");
-                let b1 = st.aux1_buf.as_ref().expect("aux1_buf");
+        let mut submitted = false;
+        let run_res: Result<()> = (|| -> Result<()> {
+            unsafe {
                 ptr::copy_nonoverlapping(b0_bytes.as_ptr(), b0.mapped.cast::<u8>(), b0_bytes.len());
                 ptr::copy_nonoverlapping(b1_bytes.as_ptr(), b1.mapped.cast::<u8>(), b1_bytes.len());
-                self.flush_if_needed(b0);
-                self.flush_if_needed(b1);
+                self.flush_if_needed(&b0);
+                self.flush_if_needed(&b1);
+
+                state.desc_cache[8] = None;
+                let ds = state.desc_sets[8];
+                self.update_desc_set_4(ds, b0.buffer, b1.buffer, b2.buffer);
+
+                ensure!(
+                    (self.rt.reset_cmd)(state.cmd_buf, 0) == VK_SUCCESS,
+                    "vkResetCommandBuffer failed"
+                );
+                let bi = VkCommandBufferBeginInfo {
+                    sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    pNext: ptr::null(),
+                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                    pInheritanceInfo: ptr::null(),
+                };
+                ensure!(
+                    (self.rt.begin_cmd)(state.cmd_buf, &bi) == VK_SUCCESS,
+                    "vkBeginCommandBuffer failed"
+                );
+                (self.rt.cmd_bind_pipeline)(state.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+                (self.rt.cmd_bind_desc_sets)(
+                    state.cmd_buf,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    self.rt.pipeline_layout,
+                    0,
+                    1,
+                    &ds,
+                    0,
+                    ptr::null(),
+                );
+                (self.rt.cmd_push_constants)(
+                    state.cmd_buf,
+                    self.rt.pipeline_layout,
+                    VK_SHADER_STAGE_COMPUTE_BIT,
+                    0,
+                    24,
+                    push_constants.as_ptr().cast(),
+                );
+                (self.rt.cmd_dispatch)(state.cmd_buf, groups_x, groups_y, 1);
+                ensure!(
+                    (self.rt.end_cmd)(state.cmd_buf) == VK_SUCCESS,
+                    "vkEndCommandBuffer failed"
+                );
+
+                ensure!(
+                    (self.rt.reset_fences)(self.rt.device, 1, &state.fence) == VK_SUCCESS,
+                    "vkResetFences failed"
+                );
+                let submit = VkSubmitInfo {
+                    sType: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                    pNext: ptr::null(),
+                    waitSemaphoreCount: 0,
+                    pWaitSemaphores: ptr::null(),
+                    pWaitDstStageMask: ptr::null(),
+                    commandBufferCount: 1,
+                    pCommandBuffers: &state.cmd_buf,
+                    signalSemaphoreCount: 0,
+                    pSignalSemaphores: ptr::null(),
+                };
+                ensure!(
+                    (self.rt.queue_submit)(state.queue, 1, &submit, state.fence) == VK_SUCCESS,
+                    "vkQueueSubmit failed"
+                );
+                submitted = true;
+                ensure!(
+                    (self.rt.wait_fences)(self.rt.device, 1, &state.fence, 1, 10_000_000_000)
+                        == VK_SUCCESS,
+                    "vkWaitForFences timed out or failed"
+                );
+                self.invalidate_if_needed(&b2);
+                ptr::copy_nonoverlapping(
+                    b2.mapped.cast::<u8>(),
+                    out.as_mut_ptr().cast::<u8>(),
+                    out_byte_len,
+                );
+                Ok(())
             }
+        })();
 
-            let ds = self.ensure_desc_set_4(&mut st, 8, b0_h, b1_h, b2_h);
-
-            let _ = (self.rt.reset_cmd)(st.cmd_buf, 0);
-            let bi = VkCommandBufferBeginInfo {
-                sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                pNext: ptr::null(),
-                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-                pInheritanceInfo: ptr::null(),
-            };
-            ensure!(
-                (self.rt.begin_cmd)(st.cmd_buf, &bi) == VK_SUCCESS,
-                "vkBeginCommandBuffer failed"
-            );
-            (self.rt.cmd_bind_pipeline)(st.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-            (self.rt.cmd_bind_desc_sets)(
-                st.cmd_buf,
-                VK_PIPELINE_BIND_POINT_COMPUTE,
-                self.rt.pipeline_layout,
-                0,
-                1,
-                &ds,
-                0,
-                ptr::null(),
-            );
-            (self.rt.cmd_push_constants)(
-                st.cmd_buf,
-                self.rt.pipeline_layout,
-                VK_SHADER_STAGE_COMPUTE_BIT,
-                0,
-                24,
-                push_constants.as_ptr().cast(),
-            );
-            (self.rt.cmd_dispatch)(st.cmd_buf, groups_x, groups_y, 1);
-            ensure!(
-                (self.rt.end_cmd)(st.cmd_buf) == VK_SUCCESS,
-                "vkEndCommandBuffer failed"
-            );
-            self.submit_and_wait_locked(&st)?;
-            let b2 = st.out_buf.as_ref().expect("out_buf");
-            self.invalidate_if_needed(b2);
-            ptr::copy_nonoverlapping(
-                b2.mapped.cast::<u8>(),
-                out.as_mut_ptr().cast::<u8>(),
-                std::mem::size_of_val(out),
-            );
-            Ok(())
+        if run_res.is_err() && submitted {
+            // Never destroy/free buffers while an uncompleted queue submission may
+            // still be reading/writing them (`VUID-vkDestroyBuffer-buffer-00922`).
+            let idle_res = unsafe { (self.rt.device_wait_idle)(self.rt.device) };
+            if idle_res != VK_SUCCESS {
+                state.faulted = true;
+                return run_res;
+            }
         }
+        self.free_host_buffer(b2);
+        self.free_host_buffer(b1);
+        self.free_host_buffer(b0);
+        run_res
     }
 
     /// Ensure a persistent scratch storage buffer has at least `needed_bytes`, returning `true`
     /// if the underlying `VkBuffer` was freshly allocated or grown (caller invalidates `desc_cache`).
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn ensure_scratch_buf(
         &self,
         slot: &mut Option<VulkanStorageBuffer>,
@@ -11303,7 +11928,7 @@ impl VulkanComputeBackend {
 
     /// Bind `(b0, b1, b2, iq3s_grid_buf)` to descriptor set slot `ds_idx`, skipping the
     /// `vkUpdateDescriptorSets` driver call whenever the slot already holds the exact same buffers.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     unsafe fn ensure_desc_set_4(
         &self,
         st: &mut VulkanDispatchState,
@@ -11321,7 +11946,7 @@ impl VulkanComputeBackend {
         ds
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     unsafe fn update_desc_set_4(
         &self,
         dst_set: vk_ffi::VkDescriptorSet,
@@ -11332,6 +11957,7 @@ impl VulkanComputeBackend {
         use std::ptr;
         use vk_ffi::*;
 
+        let b3 = self.rt.iq3s_grid_buf.as_ref().map_or(b0, |g| g.buffer);
         let infos = [
             VkDescriptorBufferInfo {
                 buffer: b0,
@@ -11349,7 +11975,7 @@ impl VulkanComputeBackend {
                 range: VK_WHOLE_SIZE,
             },
             VkDescriptorBufferInfo {
-                buffer: self.rt.iq3s_grid_buf.buffer,
+                buffer: b3,
                 offset: 0,
                 range: VK_WHOLE_SIZE,
             },
@@ -11369,7 +11995,7 @@ impl VulkanComputeBackend {
         (self.rt.update_desc_sets)(self.rt.device, 4, writes.as_ptr(), 0, ptr::null());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     unsafe fn submit_and_wait_locked(&self, st: &VulkanDispatchState) -> Result<()> {
         use std::ptr;
         use vk_ffi::*;
@@ -11387,7 +12013,7 @@ impl VulkanComputeBackend {
             pSignalSemaphores: ptr::null(),
         };
         ensure!(
-            (self.rt.queue_submit)(self.rt.queue, 1, &submit, st.fence) == VK_SUCCESS,
+            (self.rt.queue_submit)(st.queue, 1, &submit, st.fence) == VK_SUCCESS,
             "vkQueueSubmit failed"
         );
         ensure!(
@@ -11397,13 +12023,14 @@ impl VulkanComputeBackend {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn alloc_host_buffer(&self, size_bytes: u64) -> Result<VulkanStorageBuffer> {
         unsafe {
             alloc_host_buffer_raw(
                 self.rt.device,
                 &self.rt.mem_props,
                 self.rt.non_coherent_atom,
+                self.info.max_storage_buffer_range,
                 self.rt.create_buffer,
                 self.rt.destroy_buffer,
                 self.rt.get_buf_mem_reqs,
@@ -11416,7 +12043,7 @@ impl VulkanComputeBackend {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     unsafe fn flush_if_needed(&self, buf: &VulkanStorageBuffer) {
         if !buf.coherent {
             let range = vk_ffi::VkMappedMemoryRange {
@@ -11430,7 +12057,7 @@ impl VulkanComputeBackend {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     unsafe fn invalidate_if_needed(&self, buf: &VulkanStorageBuffer) {
         if !buf.coherent {
             let range = vk_ffi::VkMappedMemoryRange {
@@ -11444,7 +12071,7 @@ impl VulkanComputeBackend {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn free_host_buffer(&self, buf: VulkanStorageBuffer) {
         unsafe {
             (self.rt.unmap_memory)(self.rt.device, buf.memory);
@@ -11455,7 +12082,7 @@ impl VulkanComputeBackend {
 
     /// Allocate a persistent host-visible/UMA GPU storage buffer holding `len` `f32` elements
     /// (zero-initialized). Drop order invariant: must be dropped before this backend.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn alloc_buffer_f32(&self, len: usize) -> Result<VulkanBuffer> {
         let byte_len = len.max(1) * std::mem::size_of::<f32>();
         let raw = self.alloc_host_buffer(byte_len as u64)?;
@@ -11477,7 +12104,7 @@ impl VulkanComputeBackend {
 
     /// Allocate a persistent host-visible/UMA GPU storage buffer holding `len` `u32` elements
     /// (zero-initialized). Drop order invariant: must be dropped before this backend.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn alloc_buffer_u32(&self, len: usize) -> Result<VulkanBuffer> {
         let byte_len = len.max(1) * std::mem::size_of::<u32>();
         let raw = self.alloc_host_buffer(byte_len as u64)?;
@@ -11497,21 +12124,21 @@ impl VulkanComputeBackend {
         })
     }
 
-    /// Stub on non-Unix targets.
-    #[cfg(not(unix))]
+    /// Stub on unsupported targets.
+    #[cfg(not(any(unix, windows)))]
     pub fn alloc_buffer_f32(&self, _len: usize) -> Result<VulkanBuffer> {
         bail!("Vulkan compute backend is not enabled on this target")
     }
 
-    /// Stub on non-Unix targets.
-    #[cfg(not(unix))]
+    /// Stub on unsupported targets.
+    #[cfg(not(any(unix, windows)))]
     pub fn alloc_buffer_u32(&self, _len: usize) -> Result<VulkanBuffer> {
         bail!("Vulkan compute backend is not enabled on this target")
     }
 
     /// Create a dedicated descriptor pool of `max_sets` pre-baked 4-SSBO descriptor sets
     /// for zero-overhead single-command-buffer decode execution.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn create_single_cb_pool(&self, max_sets: usize) -> Result<VulkanSingleCbPool> {
         use std::ptr;
         use vk_ffi::*;
@@ -11562,8 +12189,8 @@ impl VulkanComputeBackend {
         }
     }
 
-    /// Stub on non-Unix targets.
-    #[cfg(not(unix))]
+    /// Stub on unsupported targets.
+    #[cfg(not(any(unix, windows)))]
     pub fn create_single_cb_pool(&self, _max_sets: usize) -> Result<VulkanSingleCbPool> {
         bail!("Vulkan compute backend is not enabled on this target")
     }
@@ -11571,7 +12198,7 @@ impl VulkanComputeBackend {
     /// Record and submit an entire sequence of GPU compute dispatches + pipeline barriers
     /// inside **ONE** `VkCommandBuffer` with **ONE** `vkQueueSubmit + vkWaitForFences`.
     /// Zero descriptor updates, zero host staging copies, zero intermediate fences.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn execute_single_cb(&self, ops: &[VulkanSingleCbOp]) -> Result<()> {
         use std::ptr;
         use vk_ffi::*;
@@ -11719,14 +12346,14 @@ impl VulkanComputeBackend {
         Ok(())
     }
 
-    /// Stub on non-Unix targets.
-    #[cfg(not(unix))]
+    /// Stub on unsupported targets.
+    #[cfg(not(any(unix, windows)))]
     pub fn execute_single_cb(&self, _ops: &[VulkanSingleCbOp]) -> Result<()> {
         bail!("Vulkan compute backend is not enabled on this target")
     }
 
-    #[cfg(unix)]
-    fn probe_unix() -> VulkanProbeStatus {
+    #[cfg(any(unix, windows))]
+    fn probe_native() -> VulkanProbeStatus {
         use std::ffi::c_void;
         use std::ptr;
         use vk_ffi::*;
@@ -11734,17 +12361,26 @@ impl VulkanComputeBackend {
         unsafe {
             let Some((lib_handle, get_inst_proc)) = open_vulkan_library() else {
                 return VulkanProbeStatus::Unavailable(
-                    "Vulkan loader (libvulkan) not installed on host".into(),
+                    "Vulkan loader (libvulkan / vulkan-1.dll) not installed on host".into(),
                 );
             };
-            let create_inst_raw = get_inst_proc(ptr::null_mut(), c"vkCreateInstance".as_ptr());
-            if create_inst_raw.is_null() {
-                libc::dlclose(lib_handle);
-                return VulkanProbeStatus::Unavailable(
-                    "vkCreateInstance missing from libvulkan".into(),
-                );
+            let mut guard = VulkanInitGuard::new(lib_handle);
+
+            macro_rules! load_probe_sym {
+                ($inst:expr, $name:literal, $ty:ty) => {{
+                    let p = get_inst_proc($inst, $name.as_ptr());
+                    if p.is_null() {
+                        return VulkanProbeStatus::Unavailable(format!(
+                            "missing Vulkan symbol {:?}",
+                            $name
+                        ));
+                    }
+                    std::mem::transmute::<*const c_void, $ty>(p)
+                }};
             }
-            let create_inst: PfnCreateInstance = std::mem::transmute(create_inst_raw);
+
+            let create_inst: PfnCreateInstance =
+                load_probe_sym!(ptr::null_mut(), c"vkCreateInstance", PfnCreateInstance);
 
             let app_info = VkApplicationInfo {
                 sType: VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -11768,30 +12404,35 @@ impl VulkanComputeBackend {
             let mut instance: VkInstance = ptr::null_mut();
             let res = create_inst(&inst_ci, ptr::null(), &mut instance);
             if res != VK_SUCCESS || instance.is_null() {
-                libc::dlclose(lib_handle);
                 return VulkanProbeStatus::Unavailable(format!(
                     "vkCreateInstance failed (VkResult={res})"
                 ));
             }
+            guard.instance = instance;
 
             let destroy_inst: PfnDestroyInstance =
-                std::mem::transmute(get_inst_proc(instance, c"vkDestroyInstance".as_ptr()));
-            let enum_phys: PfnEnumeratePhysicalDevices = std::mem::transmute(get_inst_proc(
+                load_probe_sym!(instance, c"vkDestroyInstance", PfnDestroyInstance);
+            guard.destroy_instance = Some(destroy_inst);
+            let enum_phys: PfnEnumeratePhysicalDevices = load_probe_sym!(
                 instance,
-                c"vkEnumeratePhysicalDevices".as_ptr(),
-            ));
-            let get_props: PfnGetPhysicalDeviceProperties = std::mem::transmute(get_inst_proc(
-                instance,
-                c"vkGetPhysicalDeviceProperties".as_ptr(),
-            ));
-            let get_mem_props: PfnGetPhysicalDeviceMemoryProperties = std::mem::transmute(
-                get_inst_proc(instance, c"vkGetPhysicalDeviceMemoryProperties".as_ptr()),
+                c"vkEnumeratePhysicalDevices",
+                PfnEnumeratePhysicalDevices
             );
-            let get_qf_props: PfnGetPhysicalDeviceQueueFamilyProperties =
-                std::mem::transmute(get_inst_proc(
-                    instance,
-                    c"vkGetPhysicalDeviceQueueFamilyProperties".as_ptr(),
-                ));
+            let get_props: PfnGetPhysicalDeviceProperties = load_probe_sym!(
+                instance,
+                c"vkGetPhysicalDeviceProperties",
+                PfnGetPhysicalDeviceProperties
+            );
+            let get_mem_props: PfnGetPhysicalDeviceMemoryProperties = load_probe_sym!(
+                instance,
+                c"vkGetPhysicalDeviceMemoryProperties",
+                PfnGetPhysicalDeviceMemoryProperties
+            );
+            let get_qf_props: PfnGetPhysicalDeviceQueueFamilyProperties = load_probe_sym!(
+                instance,
+                c"vkGetPhysicalDeviceQueueFamilyProperties",
+                PfnGetPhysicalDeviceQueueFamilyProperties
+            );
             let get_props2_raw: *const c_void =
                 get_inst_proc(instance, c"vkGetPhysicalDeviceProperties2".as_ptr());
             let enum_dev_exts_raw: *const c_void =
@@ -11819,8 +12460,8 @@ impl VulkanComputeBackend {
                 }
             }
 
-            destroy_inst(instance, ptr::null());
-            libc::dlclose(lib_handle);
+            // `guard` drops here, invoking `vkDestroyInstance` before unloading `lib_handle`.
+            drop(guard);
 
             if devices.is_empty() {
                 VulkanProbeStatus::Unavailable(
@@ -11833,12 +12474,12 @@ impl VulkanComputeBackend {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn slice_as_bytes<T>(slice: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn select_host_visible_memory_type(
     mem_props: &vk_ffi::VkPhysicalDeviceMemoryProperties,
     type_bits: u32,
@@ -11872,7 +12513,7 @@ fn select_host_visible_memory_type(
     None
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[allow(clippy::too_many_arguments)]
 unsafe fn inspect_physical_device(
     ordinal: usize,
@@ -11994,12 +12635,13 @@ unsafe fn inspect_physical_device(
     Some((info, mem_props, props.limits.nonCoherentAtomSize))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[allow(clippy::too_many_arguments)]
 unsafe fn alloc_host_buffer_raw(
     device: vk_ffi::VkDevice,
     mem_props: &vk_ffi::VkPhysicalDeviceMemoryProperties,
     non_coherent_atom: u64,
+    max_storage_buffer_range: u32,
     create_buffer: vk_ffi::PfnCreateBuffer,
     destroy_buffer: vk_ffi::PfnDestroyBuffer,
     get_buf_mem_reqs: vk_ffi::PfnGetBufferMemoryRequirements,
@@ -12012,7 +12654,19 @@ unsafe fn alloc_host_buffer_raw(
     use std::ptr;
     use vk_ffi::*;
 
-    let padded = (size_bytes.max(4) + 3) & !3;
+    ensure!(size_bytes > 0, "alloc_host_buffer requires size_bytes > 0");
+    let padded = size_bytes
+        .max(4)
+        .checked_add(3)
+        .map(|v| v & !3)
+        .ok_or_else(|| anyhow::anyhow!("Vulkan storage buffer padded size overflows u64"))?;
+    if max_storage_buffer_range > 0 {
+        let max_range = u64::from(max_storage_buffer_range);
+        ensure!(
+            padded <= max_range,
+            "Vulkan storage buffer ({padded} B) exceeds device maxStorageBufferRange ({max_range} B)"
+        );
+    }
     let bci = VkBufferCreateInfo {
         sType: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         pNext: ptr::null(),
@@ -12043,7 +12697,17 @@ unsafe fn alloc_host_buffer_raw(
         reqs.size
     } else {
         let atom = non_coherent_atom.max(1);
-        reqs.size.div_ceil(atom) * atom
+        match reqs
+            .size
+            .checked_add(atom - 1)
+            .and_then(|v| (v / atom).checked_mul(atom))
+        {
+            Some(rounded) => rounded,
+            None => {
+                destroy_buffer(device, buffer, ptr::null());
+                bail!("Vulkan non-coherent allocation size overflows u64");
+            }
+        }
     };
     let mai = VkMemoryAllocateInfo {
         sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -12062,7 +12726,9 @@ unsafe fn alloc_host_buffer_raw(
         bail!("vkBindBufferMemory failed");
     }
     let mut mapped: *mut std::ffi::c_void = ptr::null_mut();
-    if map_memory(device, memory, 0, VK_WHOLE_SIZE, 0, &mut mapped) != VK_SUCCESS {
+    if map_memory(device, memory, 0, VK_WHOLE_SIZE, 0, &mut mapped) != VK_SUCCESS
+        || mapped.is_null()
+    {
         free_memory(device, memory, ptr::null());
         destroy_buffer(device, buffer, ptr::null());
         bail!("vkMapMemory failed");
@@ -12083,14 +12749,14 @@ unsafe fn alloc_host_buffer_raw(
 /// `RmsNormF32`, `F32`, `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `IQ3_S`,
 /// multi-token `B=4`, batched `matvec_quant_batch`, and `fused_swiglu_ffn`) and the
 /// exact CPU reference implementation.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn verify_vulkan_backend_cpu_parity(vk: &VulkanComputeBackend) -> Result<()> {
     verify_vulkan_backend_cpu_parity_detailed(vk).map(|_| ())
 }
 
 /// Detailed live numeric parity check returning the exact number of verified kernels and
 /// any driver-guarded quantized formats (AGENTS.md Rule 3: never count guarded formats green).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn verify_vulkan_backend_cpu_parity_detailed(
     vk: &VulkanComputeBackend,
 ) -> Result<VulkanParityReport> {
@@ -12664,9 +13330,21 @@ mod tests {
             assert!(d.supports_qtype_without_quirk(GgmlType::Q8_0));
             assert!(d.supports_qtype_without_quirk(GgmlType::Q4_0));
         }
+
+        let mut warp = swiftshader.clone();
+        warp.name = "Microsoft Basic Render Driver (WARP)".into();
+        warp.device_type = 0; // Even if a shim reports OTHER instead of CPU
+        assert!(warp.is_software_rasterizer());
+        assert!(!warp.supports_selfware_compute(false));
+
+        let mut warp_short = swiftshader;
+        warp_short.name = "Microsoft WARP Adapter".into();
+        warp_short.device_type = 0;
+        assert!(warp_short.is_software_rasterizer());
+        assert!(!warp_short.supports_selfware_compute(false));
     }
 
-    #[cfg(all(unix, target_pointer_width = "64"))]
+    #[cfg(all(any(unix, windows), target_pointer_width = "64"))]
     #[test]
     fn khronos_vulkan_struct_sizes_match_c_abi_spec() {
         assert_eq!(std::mem::size_of::<vk_ffi::VkPhysicalDeviceLimits>(), 504);
@@ -12684,5 +13362,951 @@ mod tests {
             verify_vulkan_backend_cpu_parity(&vk)
                 .expect("all 10 live Vulkan SPIR-V shaders must match CPU reference");
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    mod mock_vk {
+        use super::*;
+        use std::collections::HashMap;
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use vk_ffi::*;
+
+        pub struct MockVkInstanceState {
+            pub destroy_log: Arc<Mutex<Vec<(&'static str, u64)>>>,
+            pub tag: u64,
+        }
+
+        pub struct MockVkDeviceState {
+            pub destroy_log: Arc<Mutex<Vec<(&'static str, u64)>>>,
+            pub tag: u64,
+            pub gpu_touches: AtomicUsize,
+            pub next_handle: AtomicU64,
+            pub active_dispatch_threads: AtomicUsize,
+            pub max_concurrent_dispatches: AtomicUsize,
+            pub sleep_in_wait_ms: AtomicU64,
+            pub buffers: Mutex<HashMap<u64, Box<[u8]>>>,
+            pub mem_to_buf: Mutex<HashMap<u64, u64>>,
+            // Deliberately shared non-thread-local slots modeling a single shared
+            // VkDescriptorSet + VkCommandBuffer + VkQueue + VkFence.
+            pub shared_exec: Mutex<SharedExecSlot>,
+        }
+
+        #[derive(Default)]
+        pub struct SharedExecSlot {
+            pub desc_buffers: [u64; 4],
+            pub push_constants: [u32; 6],
+            pub recording: bool,
+            pub recorded_groups_x: u32,
+            pub fence_signaled: bool,
+        }
+
+        impl MockVkDeviceState {
+            pub fn new_boxed(
+                tag: u64,
+                destroy_log: Arc<Mutex<Vec<(&'static str, u64)>>>,
+            ) -> VkDevice {
+                let state = Box::new(Self {
+                    destroy_log,
+                    tag,
+                    gpu_touches: AtomicUsize::new(0),
+                    next_handle: AtomicU64::new(0x1000),
+                    active_dispatch_threads: AtomicUsize::new(0),
+                    max_concurrent_dispatches: AtomicUsize::new(0),
+                    sleep_in_wait_ms: AtomicU64::new(0),
+                    buffers: Mutex::new(HashMap::new()),
+                    mem_to_buf: Mutex::new(HashMap::new()),
+                    shared_exec: Mutex::new(SharedExecSlot::default()),
+                });
+                Box::into_raw(state).cast::<c_void>()
+            }
+
+            pub unsafe fn from_dev<'a>(dev: VkDevice) -> &'a Self {
+                &*(dev.cast::<Self>())
+            }
+        }
+
+        fn record_concurrency_enter(st: &MockVkDeviceState) {
+            let cur = st.active_dispatch_threads.fetch_add(1, Ordering::AcqRel) + 1;
+            let mut prev = st.max_concurrent_dispatches.load(Ordering::Acquire);
+            while cur > prev {
+                match st.max_concurrent_dispatches.compare_exchange_weak(
+                    prev,
+                    cur,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => prev = actual,
+                }
+            }
+        }
+
+        fn record_concurrency_exit(st: &MockVkDeviceState) {
+            st.active_dispatch_threads.fetch_sub(1, Ordering::AcqRel);
+        }
+
+        pub unsafe extern "system" fn mock_destroy_instance(
+            inst: VkInstance,
+            _alloc: *const c_void,
+        ) {
+            if !inst.is_null() {
+                let boxed = Box::from_raw(inst.cast::<MockVkInstanceState>());
+                boxed
+                    .destroy_log
+                    .lock()
+                    .unwrap()
+                    .push(("instance", boxed.tag));
+            }
+        }
+
+        pub unsafe extern "system" fn mock_destroy_device(dev: VkDevice, _alloc: *const c_void) {
+            if !dev.is_null() {
+                let boxed = Box::from_raw(dev.cast::<MockVkDeviceState>());
+                boxed
+                    .destroy_log
+                    .lock()
+                    .unwrap()
+                    .push(("device", boxed.tag));
+            }
+        }
+
+        pub unsafe extern "system" fn mock_device_wait_idle(dev: VkDevice) -> VkResult {
+            let st = MockVkDeviceState::from_dev(dev);
+            st.destroy_log
+                .lock()
+                .unwrap()
+                .push(("device_wait_idle", st.tag));
+            VK_SUCCESS
+        }
+
+        pub unsafe extern "system" fn mock_destroy_dsl(
+            dev: VkDevice,
+            h: VkDescriptorSetLayout,
+            _: *const c_void,
+        ) {
+            MockVkDeviceState::from_dev(dev)
+                .destroy_log
+                .lock()
+                .unwrap()
+                .push(("desc_set_layout", h));
+        }
+
+        pub unsafe extern "system" fn mock_destroy_pl(
+            dev: VkDevice,
+            h: VkPipelineLayout,
+            _: *const c_void,
+        ) {
+            MockVkDeviceState::from_dev(dev)
+                .destroy_log
+                .lock()
+                .unwrap()
+                .push(("pipeline_layout", h));
+        }
+
+        pub unsafe extern "system" fn mock_destroy_dp(
+            dev: VkDevice,
+            h: VkDescriptorPool,
+            _: *const c_void,
+        ) {
+            MockVkDeviceState::from_dev(dev)
+                .destroy_log
+                .lock()
+                .unwrap()
+                .push(("desc_pool", h));
+        }
+
+        pub unsafe extern "system" fn mock_destroy_cp(
+            dev: VkDevice,
+            h: VkCommandPool,
+            _: *const c_void,
+        ) {
+            MockVkDeviceState::from_dev(dev)
+                .destroy_log
+                .lock()
+                .unwrap()
+                .push(("cmd_pool", h));
+        }
+
+        pub unsafe extern "system" fn mock_destroy_fence(
+            dev: VkDevice,
+            h: VkFence,
+            _: *const c_void,
+        ) {
+            MockVkDeviceState::from_dev(dev)
+                .destroy_log
+                .lock()
+                .unwrap()
+                .push(("fence", h));
+        }
+
+        pub unsafe extern "system" fn mock_destroy_sm(
+            dev: VkDevice,
+            h: VkShaderModule,
+            _: *const c_void,
+        ) {
+            MockVkDeviceState::from_dev(dev)
+                .destroy_log
+                .lock()
+                .unwrap()
+                .push(("shader_module", h));
+        }
+
+        pub unsafe extern "system" fn mock_destroy_pipeline(
+            dev: VkDevice,
+            h: VkPipeline,
+            _: *const c_void,
+        ) {
+            MockVkDeviceState::from_dev(dev)
+                .destroy_log
+                .lock()
+                .unwrap()
+                .push(("pipeline", h));
+        }
+
+        pub unsafe extern "system" fn mock_create_buffer(
+            dev: VkDevice,
+            ci: *const VkBufferCreateInfo,
+            _: *const c_void,
+            out: *mut VkBuffer,
+        ) -> VkResult {
+            let st = MockVkDeviceState::from_dev(dev);
+            st.gpu_touches.fetch_add(1, Ordering::AcqRel);
+            let id = st.next_handle.fetch_add(1, Ordering::AcqRel);
+            let sz = (*ci).size as usize;
+            st.buffers
+                .lock()
+                .unwrap()
+                .insert(id, vec![0u8; sz].into_boxed_slice());
+            *out = id;
+            VK_SUCCESS
+        }
+
+        pub unsafe extern "system" fn mock_destroy_buffer(
+            dev: VkDevice,
+            buf: VkBuffer,
+            _: *const c_void,
+        ) {
+            let st = MockVkDeviceState::from_dev(dev);
+            st.buffers.lock().unwrap().remove(&buf);
+        }
+
+        pub unsafe extern "system" fn mock_get_buf_mem_reqs(
+            dev: VkDevice,
+            buf: VkBuffer,
+            reqs: *mut VkMemoryRequirements,
+        ) {
+            let st = MockVkDeviceState::from_dev(dev);
+            let sz = st
+                .buffers
+                .lock()
+                .unwrap()
+                .get(&buf)
+                .map(|b| b.len() as u64)
+                .unwrap_or(4);
+            *reqs = VkMemoryRequirements {
+                size: sz,
+                alignment: 16,
+                memoryTypeBits: 1,
+            };
+        }
+
+        pub unsafe extern "system" fn mock_alloc_mem(
+            dev: VkDevice,
+            _ai: *const VkMemoryAllocateInfo,
+            _: *const c_void,
+            out: *mut VkDeviceMemory,
+        ) -> VkResult {
+            let st = MockVkDeviceState::from_dev(dev);
+            st.gpu_touches.fetch_add(1, Ordering::AcqRel);
+            *out = st.next_handle.fetch_add(1, Ordering::AcqRel);
+            VK_SUCCESS
+        }
+
+        pub unsafe extern "system" fn mock_free_mem(
+            dev: VkDevice,
+            mem: VkDeviceMemory,
+            _: *const c_void,
+        ) {
+            let st = MockVkDeviceState::from_dev(dev);
+            st.mem_to_buf.lock().unwrap().remove(&mem);
+        }
+
+        pub unsafe extern "system" fn mock_bind_buf_mem(
+            dev: VkDevice,
+            buf: VkBuffer,
+            mem: VkDeviceMemory,
+            _off: VkDeviceSize,
+        ) -> VkResult {
+            let st = MockVkDeviceState::from_dev(dev);
+            st.mem_to_buf.lock().unwrap().insert(mem, buf);
+            VK_SUCCESS
+        }
+
+        pub unsafe extern "system" fn mock_map_mem(
+            dev: VkDevice,
+            mem: VkDeviceMemory,
+            _off: VkDeviceSize,
+            _sz: VkDeviceSize,
+            _flags: VkFlags,
+            pp: *mut *mut c_void,
+        ) -> VkResult {
+            let st = MockVkDeviceState::from_dev(dev);
+            let buf_id = *st.mem_to_buf.lock().unwrap().get(&mem).unwrap();
+            let mut bufs = st.buffers.lock().unwrap();
+            let slice = bufs.get_mut(&buf_id).unwrap();
+            *pp = slice.as_mut_ptr().cast::<c_void>();
+            VK_SUCCESS
+        }
+
+        pub unsafe extern "system" fn mock_unmap_mem(_dev: VkDevice, _mem: VkDeviceMemory) {}
+
+        pub unsafe extern "system" fn mock_flush_or_inv(
+            _dev: VkDevice,
+            _cnt: u32,
+            _ranges: *const VkMappedMemoryRange,
+        ) -> VkResult {
+            VK_SUCCESS
+        }
+
+        pub unsafe extern "system" fn mock_update_desc_sets(
+            dev: VkDevice,
+            count: u32,
+            writes: *const VkWriteDescriptorSet,
+            _: u32,
+            _: *const c_void,
+        ) {
+            let st = MockVkDeviceState::from_dev(dev);
+            st.gpu_touches.fetch_add(1, Ordering::AcqRel);
+            record_concurrency_enter(st);
+            let mut exec = st.shared_exec.lock().unwrap();
+            for i in 0..(count as usize) {
+                let w = &*writes.add(i);
+                let b = (*w.pBufferInfo).buffer;
+                exec.desc_buffers[w.dstBinding as usize] = b;
+            }
+        }
+
+        pub unsafe extern "system" fn mock_reset_cmd(cb: VkCommandBuffer, _: VkFlags) -> VkResult {
+            let st = MockVkDeviceState::from_dev(cb);
+            st.shared_exec.lock().unwrap().recording = false;
+            VK_SUCCESS
+        }
+
+        pub unsafe extern "system" fn mock_begin_cmd(
+            cb: VkCommandBuffer,
+            _: *const VkCommandBufferBeginInfo,
+        ) -> VkResult {
+            let st = MockVkDeviceState::from_dev(cb);
+            st.shared_exec.lock().unwrap().recording = true;
+            VK_SUCCESS
+        }
+
+        pub unsafe extern "system" fn mock_end_cmd(cb: VkCommandBuffer) -> VkResult {
+            let st = MockVkDeviceState::from_dev(cb);
+            let mut exec = st.shared_exec.lock().unwrap();
+            assert!(exec.recording, "vkEndCommandBuffer without begin");
+            exec.recording = false;
+            VK_SUCCESS
+        }
+
+        pub unsafe extern "system" fn mock_cmd_bind_pipeline(
+            _cb: VkCommandBuffer,
+            _bp: i32,
+            _pipe: VkPipeline,
+        ) {
+        }
+
+        pub unsafe extern "system" fn mock_cmd_bind_desc_sets(
+            _cb: VkCommandBuffer,
+            _bp: i32,
+            _pl: VkPipelineLayout,
+            _first: u32,
+            _cnt: u32,
+            _sets: *const VkDescriptorSet,
+            _dyn_cnt: u32,
+            _dyn_off: *const u32,
+        ) {
+        }
+
+        pub unsafe extern "system" fn mock_cmd_push_constants(
+            cb: VkCommandBuffer,
+            _pl: VkPipelineLayout,
+            _stage: VkFlags,
+            _off: u32,
+            sz: u32,
+            vals: *const c_void,
+        ) {
+            let st = MockVkDeviceState::from_dev(cb);
+            let n_words = ((sz as usize) / 4).min(6);
+            let words = std::slice::from_raw_parts(vals.cast::<u32>(), n_words);
+            st.shared_exec.lock().unwrap().push_constants[..n_words].copy_from_slice(words);
+        }
+
+        pub unsafe extern "system" fn mock_cmd_pipeline_barrier(
+            _cb: VkCommandBuffer,
+            _src_stage: VkFlags,
+            _dst_stage: VkFlags,
+            _dep_flags: VkFlags,
+            _mem_cnt: u32,
+            _mem_barriers: *const VkMemoryBarrier,
+            _buf_cnt: u32,
+            _buf_barriers: *const c_void,
+            _img_cnt: u32,
+            _img_barriers: *const c_void,
+        ) {
+        }
+
+        pub unsafe extern "system" fn mock_cmd_copy_buffer(
+            _cb: VkCommandBuffer,
+            _src: VkBuffer,
+            _dst: VkBuffer,
+            _region_cnt: u32,
+            _regions: *const VkBufferCopy,
+        ) {
+        }
+
+        pub unsafe extern "system" fn mock_create_dp(
+            dev: VkDevice,
+            _ci: *const VkDescriptorPoolCreateInfo,
+            _alloc: *const c_void,
+            out: *mut VkDescriptorPool,
+        ) -> VkResult {
+            let st = MockVkDeviceState::from_dev(dev);
+            *out = st.next_handle.fetch_add(1, Ordering::AcqRel);
+            VK_SUCCESS
+        }
+
+        pub unsafe extern "system" fn mock_alloc_ds(
+            dev: VkDevice,
+            ai: *const VkDescriptorSetAllocateInfo,
+            out: *mut VkDescriptorSet,
+        ) -> VkResult {
+            let st = MockVkDeviceState::from_dev(dev);
+            for i in 0..((*ai).descriptorSetCount as usize) {
+                *out.add(i) = st.next_handle.fetch_add(1, Ordering::AcqRel);
+            }
+            VK_SUCCESS
+        }
+
+        pub unsafe extern "system" fn mock_cmd_dispatch(
+            cb: VkCommandBuffer,
+            gx: u32,
+            _gy: u32,
+            _gz: u32,
+        ) {
+            let st = MockVkDeviceState::from_dev(cb);
+            st.shared_exec.lock().unwrap().recorded_groups_x = gx;
+        }
+
+        pub unsafe extern "system" fn mock_reset_fences(
+            dev: VkDevice,
+            _cnt: u32,
+            _fences: *const VkFence,
+        ) -> VkResult {
+            let st = MockVkDeviceState::from_dev(dev);
+            st.shared_exec.lock().unwrap().fence_signaled = false;
+            VK_SUCCESS
+        }
+
+        pub unsafe extern "system" fn mock_queue_submit(
+            queue: VkQueue,
+            _cnt: u32,
+            _submits: *const VkSubmitInfo,
+            _fence: VkFence,
+        ) -> VkResult {
+            let st = MockVkDeviceState::from_dev(queue);
+            let (b0_id, b1_id, b2_id, n) = {
+                let mut exec = st.shared_exec.lock().unwrap();
+                exec.fence_signaled = true;
+                (
+                    exec.desc_buffers[0],
+                    exec.desc_buffers[1],
+                    exec.desc_buffers[2],
+                    exec.push_constants[0] as usize,
+                )
+            };
+            let mut bufs = st.buffers.lock().unwrap();
+            let b0 = bufs.get(&b0_id).unwrap().to_vec();
+            let b1 = bufs.get(&b1_id).unwrap().to_vec();
+            let b2 = bufs.get_mut(&b2_id).unwrap();
+            for i in 0..n {
+                let off = i * 4;
+                if off + 4 <= b0.len() && off + 4 <= b1.len() && off + 4 <= b2.len() {
+                    let g = f32::from_le_bytes(b0[off..off + 4].try_into().unwrap());
+                    let u = f32::from_le_bytes(b1[off..off + 4].try_into().unwrap());
+                    let y = (g / (1.0 + (-g).exp())) * u;
+                    b2[off..off + 4].copy_from_slice(&y.to_le_bytes());
+                }
+            }
+            VK_SUCCESS
+        }
+
+        pub unsafe extern "system" fn mock_wait_fences(
+            dev: VkDevice,
+            _cnt: u32,
+            _fences: *const VkFence,
+            _wait_all: VkBool32,
+            _timeout: u64,
+        ) -> VkResult {
+            let st = MockVkDeviceState::from_dev(dev);
+            let ms = st.sleep_in_wait_ms.load(Ordering::Acquire);
+            if ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            assert!(
+                st.shared_exec.lock().unwrap().fence_signaled,
+                "fence must be signaled before wait_fences completes"
+            );
+            record_concurrency_exit(st);
+            VK_SUCCESS
+        }
+
+        pub fn build_mock_backend(
+            max_storage_buffer_range: u32,
+            destroy_log: Arc<Mutex<Vec<(&'static str, u64)>>>,
+        ) -> (VulkanComputeBackend, VkDevice) {
+            let inst_ptr = Box::into_raw(Box::new(MockVkInstanceState {
+                destroy_log: Arc::clone(&destroy_log),
+                tag: 0xAA,
+            }))
+            .cast::<c_void>();
+            let dev_ptr = MockVkDeviceState::new_boxed(0xBB, destroy_log);
+
+            let mut mem_props = unsafe { std::mem::zeroed::<VkPhysicalDeviceMemoryProperties>() };
+            mem_props.memoryTypeCount = 1;
+            mem_props.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+            let mut pipelines = HashMap::new();
+            for (idx, kind) in VulkanKernelKind::ALL.into_iter().enumerate() {
+                pipelines.insert(kind, 0x500 + idx as u64);
+            }
+
+            let info = VulkanDeviceInfo {
+                ordinal: 0,
+                name: "Mock Vulkan 1.3 Compute GPU".into(),
+                vendor_id: 0x5143,
+                device_id: 0x0840,
+                vendor_family: VulkanVendorFamily::QualcommAdreno,
+                api_version: (1, 3, 0),
+                device_type: 1,
+                unified_memory: true,
+                device_local_memory_bytes: 8 * 1024 * 1024 * 1024,
+                subgroup_size: 64,
+                supports_subgroup_arithmetic: true,
+                max_storage_buffer_range,
+                max_compute_workgroup_invocations: 1024,
+                max_compute_shared_memory_size: 32768,
+                compute_queue_family: 0,
+                supports_int8_dot_product: false,
+                supports_cooperative_matrix: false,
+            };
+
+            let backend = VulkanComputeBackend {
+                info,
+                rt: VulkanRuntimeInner {
+                    lib_handle: VulkanLibHandle::Mock,
+                    instance: inst_ptr,
+                    device: dev_ptr,
+                    mem_props,
+                    non_coherent_atom: 64,
+                    desc_set_layout: 0x101,
+                    pipeline_layout: 0x102,
+                    iq3s_grid_buf: None,
+                    pipelines,
+                    dispatch: Mutex::new(VulkanDispatchState {
+                        queue: dev_ptr,
+                        desc_pool: 0x103,
+                        desc_sets: vec![0x104; VULKAN_MAX_BATCH_SETS],
+                        desc_cache: [None; VULKAN_MAX_BATCH_SETS],
+                        cmd_pool: 0x105,
+                        cmd_buf: dev_ptr,
+                        fence: 0x106,
+                        faulted: false,
+                        x_buf: None,
+                        out_buf: None,
+                        gate_buf: None,
+                        up_buf: None,
+                        act_buf: None,
+                    }),
+                    destroy_instance: mock_destroy_instance,
+                    destroy_device: mock_destroy_device,
+                    destroy_desc_set_layout: mock_destroy_dsl,
+                    destroy_pipeline_layout: mock_destroy_pl,
+                    destroy_pipeline: mock_destroy_pipeline,
+                    create_buffer: mock_create_buffer,
+                    destroy_buffer: mock_destroy_buffer,
+                    get_buf_mem_reqs: mock_get_buf_mem_reqs,
+                    allocate_memory: mock_alloc_mem,
+                    free_memory: mock_free_mem,
+                    bind_buffer_memory: mock_bind_buf_mem,
+                    map_memory: mock_map_mem,
+                    unmap_memory: mock_unmap_mem,
+                    flush_mem: mock_flush_or_inv,
+                    invalidate_mem: mock_flush_or_inv,
+                    destroy_cmd_pool: mock_destroy_cp,
+                    begin_cmd: mock_begin_cmd,
+                    end_cmd: mock_end_cmd,
+                    reset_cmd: mock_reset_cmd,
+                    cmd_bind_pipeline: mock_cmd_bind_pipeline,
+                    cmd_bind_desc_sets: mock_cmd_bind_desc_sets,
+                    cmd_push_constants: mock_cmd_push_constants,
+                    cmd_dispatch: mock_cmd_dispatch,
+                    cmd_pipeline_barrier: mock_cmd_pipeline_barrier,
+                    cmd_copy_buffer: mock_cmd_copy_buffer,
+                    create_desc_pool: mock_create_dp,
+                    destroy_desc_pool: mock_destroy_dp,
+                    alloc_desc_sets: mock_alloc_ds,
+                    update_desc_sets: mock_update_desc_sets,
+                    destroy_fence: mock_destroy_fence,
+                    wait_fences: mock_wait_fences,
+                    reset_fences: mock_reset_fences,
+                    queue_submit: mock_queue_submit,
+                    device_wait_idle: mock_device_wait_idle,
+                },
+            };
+            (backend, dev_ptr)
+        }
+    }
+
+    #[test]
+    fn tensor_geometry_validation_rejects_invalid_overflowing_unaligned_and_oversized_inputs() {
+        // 1. Zero-sized slices rejected across all kernels.
+        assert!(validate_elementwise_f32_geometry("silu_mul_f32", 0, 0, 0, 1024, 64).is_err());
+        assert!(validate_rmsnorm_f32_geometry(0, 0, 1e-5, 0, 1024, 64).is_err());
+        assert!(
+            validate_matvec_geometry(VulkanKernelKind::MatvecF32, 0, 0, 4, 0, 1024, 64).is_err()
+        );
+        assert!(
+            validate_matvec_geometry(VulkanKernelKind::MatvecF32, 0, 4, 0, 0, 1024, 64).is_err()
+        );
+
+        // 2. Mismatched vector lengths and invalid eps rejected.
+        assert!(validate_elementwise_f32_geometry("silu_mul_f32", 4, 8, 4, 1024, 64).is_err());
+        assert!(validate_elementwise_f32_geometry("silu_mul_f32", 4, 4, 2, 1024, 64).is_err());
+        assert!(validate_rmsnorm_f32_geometry(4, 4, -1e-5, 4, 1024, 64).is_err());
+        assert!(validate_rmsnorm_f32_geometry(4, 4, f32::NAN, 4, 1024, 64).is_err());
+        assert!(validate_rmsnorm_f32_geometry(4, 4, f32::INFINITY, 4, 1024, 64).is_err());
+
+        // 3. Quantization block alignment and exact byte-length matching enforced.
+        // Q8_0 requires multiples of 32 cols and exact 34 B per block.
+        assert!(
+            validate_matvec_geometry(VulkanKernelKind::MatvecQ8_0, 34, 31, 1, 0, 4096, 64).is_err()
+        );
+        assert!(
+            validate_matvec_geometry(VulkanKernelKind::MatvecQ8_0, 33, 32, 1, 0, 4096, 64).is_err()
+        );
+        assert!(
+            validate_matvec_geometry(VulkanKernelKind::MatvecQ8_0, 35, 32, 1, 0, 4096, 64).is_err()
+        );
+        assert!(
+            validate_matvec_geometry(VulkanKernelKind::MatvecQ8_0, 68, 32, 2, 0, 4096, 64).is_ok()
+        );
+
+        // Q4_0 requires multiples of 32 cols and exact 18 B per block.
+        assert!(
+            validate_matvec_geometry(VulkanKernelKind::MatvecQ4_0, 18, 16, 1, 0, 4096, 64).is_err()
+        );
+        assert!(
+            validate_matvec_geometry(VulkanKernelKind::MatvecQ4_0, 36, 32, 2, 0, 4096, 64).is_ok()
+        );
+
+        // IQ4_XS requires multiples of 256 cols and exact 136 B per super-block.
+        assert!(
+            validate_matvec_geometry(VulkanKernelKind::MatvecIq4Xs, 136, 128, 1, 0, 4096, 64)
+                .is_err()
+        );
+        assert!(
+            validate_matvec_geometry(VulkanKernelKind::MatvecIq4Xs, 136, 256, 1, 0, 4096, 64)
+                .is_ok()
+        );
+
+        // KvDotQ2_0Lloyd requires multiples of 64 cols and exact 18 B per block.
+        assert!(
+            validate_matvec_geometry(VulkanKernelKind::KvDotQ2_0Lloyd, 18, 32, 1, 0, 4096, 64)
+                .is_err()
+        );
+        assert!(
+            validate_matvec_geometry(VulkanKernelKind::KvDotQ2_0Lloyd, 18, 64, 1, 0, 4096, 64)
+                .is_ok()
+        );
+
+        // 4. Arithmetic overflows (`usize`, `u32` SPIR-V index, and `u64` padding) rejected.
+        assert!(validate_elementwise_f32_geometry(
+            "silu_mul_f32",
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            0,
+            64
+        )
+        .is_err());
+        assert!(validate_matvec_geometry(
+            VulkanKernelKind::MatvecF32,
+            usize::MAX,
+            65_536,
+            65_536,
+            0,
+            0,
+            64
+        )
+        .is_err());
+        assert!(validate_storage_buffer_bytes(usize::MAX, 0, u64::MAX, "overflow_atom").is_err());
+
+        // 5. Device `maxStorageBufferRange` limit enforced (including 4-byte SSBO padding).
+        // 2x2 F32 weights = 16 B; with maxStorageBufferRange = 12 B -> rejected!
+        assert!(
+            validate_matvec_geometry(VulkanKernelKind::MatvecF32, 16, 2, 2, 0, 12, 64).is_err()
+        );
+        assert!(validate_matvec_geometry(VulkanKernelKind::MatvecF32, 16, 2, 2, 0, 16, 64).is_ok());
+
+        // 6. Verify live `VulkanComputeBackend` methods reject bad geometry BEFORE touching GPU!
+        #[cfg(any(unix, windows))]
+        {
+            use std::sync::atomic::Ordering;
+            use std::sync::{Arc, Mutex};
+
+            let destroy_log = Arc::new(Mutex::new(Vec::new()));
+            // Set max_storage_buffer_range = 64 bytes so oversized buffers also fail pre-GPU.
+            let (vk, dev_ptr) = mock_vk::build_mock_backend(64, Arc::clone(&destroy_log));
+            let mut out4 = [0.0f32; 4];
+            let mut out20 = [0.0f32; 20]; // 80 B > 64 B maxStorageBufferRange
+
+            assert!(vk.silu_mul_f32(&[], &[], &mut []).is_err());
+            assert!(vk.silu_mul_f32(&[1.0; 3], &[1.0; 4], &mut out4).is_err());
+            assert!(vk.silu_mul_f32(&[1.0; 20], &[1.0; 20], &mut out20).is_err());
+            assert!(vk
+                .rmsnorm_f32(&[1.0; 4], &[1.0; 4], -0.1, &mut out4)
+                .is_err());
+            assert!(vk
+                .matvec(GgmlType::Q8_0, &[0u8; 34], &[1.0; 31], &mut [0.0; 1])
+                .is_err());
+            assert!(vk
+                .matvec(GgmlType::Q8_0, &[0u8; 30], &[1.0; 32], &mut [0.0; 1])
+                .is_err());
+            assert!(vk
+                .matvec(GgmlType::F32, &[0u8; 80], &[1.0; 20], &mut [0.0; 1])
+                .is_err());
+            assert!(vk
+                .kv_dot_q2_0_lloyd(&[0u8; 18], &[1.0; 32], &mut [0.0; 1])
+                .is_err());
+
+            let touches = unsafe {
+                mock_vk::MockVkDeviceState::from_dev(dev_ptr)
+                    .gpu_touches
+                    .load(Ordering::Acquire)
+            };
+            assert_eq!(
+                touches, 0,
+                "invalid tensor geometries must be rejected before any Vulkan FFI buffer/dispatch touch"
+            );
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn vulkan_init_guard_destroys_partial_handles_in_reverse_dependency_order_and_disarms_cleanly()
+    {
+        use std::ffi::c_void;
+        use std::sync::{Arc, Mutex};
+
+        // Case 1: Partial failure after instance creation only (device still null).
+        let log_inst_only = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut guard = VulkanInitGuard::new(vk_ffi::VulkanLibHandle::Mock);
+            guard.instance = Box::into_raw(Box::new(mock_vk::MockVkInstanceState {
+                destroy_log: Arc::clone(&log_inst_only),
+                tag: 0x01,
+            }))
+            .cast::<c_void>();
+            guard.destroy_instance = Some(mock_vk::mock_destroy_instance);
+        }
+        assert_eq!(
+            *log_inst_only.lock().unwrap(),
+            vec![("instance", 0x01)],
+            "instance-only partial failure must destroy instance cleanly"
+        );
+
+        // Case 2: Mid-pipeline failure with 2 compiled pipelines + 1 live shader module.
+        let log_partial = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut guard = VulkanInitGuard::new(vk_ffi::VulkanLibHandle::Mock);
+            guard.instance = Box::into_raw(Box::new(mock_vk::MockVkInstanceState {
+                destroy_log: Arc::clone(&log_partial),
+                tag: 0x10,
+            }))
+            .cast::<c_void>();
+            guard.destroy_instance = Some(mock_vk::mock_destroy_instance);
+            guard.device = mock_vk::MockVkDeviceState::new_boxed(0x20, Arc::clone(&log_partial));
+            guard.destroy_device = Some(mock_vk::mock_destroy_device);
+            guard.device_wait_idle = Some(mock_vk::mock_device_wait_idle);
+            guard.desc_set_layout = 0x30;
+            guard.destroy_desc_set_layout = Some(mock_vk::mock_destroy_dsl);
+            guard.pipeline_layout = 0x40;
+            guard.destroy_pipeline_layout = Some(mock_vk::mock_destroy_pl);
+            guard.desc_pool = 0x50;
+            guard.destroy_desc_pool = Some(mock_vk::mock_destroy_dp);
+            guard.cmd_pool = 0x60;
+            guard.destroy_cmd_pool = Some(mock_vk::mock_destroy_cp);
+            guard.fence = 0x70;
+            guard.destroy_fence = Some(mock_vk::mock_destroy_fence);
+            guard.destroy_pipeline = Some(mock_vk::mock_destroy_pipeline);
+            guard.pipelines.push((VulkanKernelKind::SiluMulF32, 0x81));
+            guard.pipelines.push((VulkanKernelKind::RmsNormF32, 0x82));
+            guard.active_shader_module = 0x99;
+            guard.destroy_shader_module = Some(mock_vk::mock_destroy_sm);
+        }
+        assert_eq!(
+            *log_partial.lock().unwrap(),
+            vec![
+                ("device_wait_idle", 0x20),
+                ("shader_module", 0x99),
+                ("pipeline", 0x82),
+                ("pipeline", 0x81),
+                ("fence", 0x70),
+                ("cmd_pool", 0x60),
+                ("desc_pool", 0x50),
+                ("pipeline_layout", 0x40),
+                ("desc_set_layout", 0x30),
+                ("device", 0x20),
+                ("instance", 0x10),
+            ],
+            "partial init failure must destroy all non-null handles in reverse Vulkan dependency order"
+        );
+
+        // Case 3: Disarmed guard transfers ownership without destroying handles on drop.
+        let log_disarmed = Arc::new(Mutex::new(Vec::new()));
+        let inst_raw = Box::into_raw(Box::new(mock_vk::MockVkInstanceState {
+            destroy_log: Arc::clone(&log_disarmed),
+            tag: 0xAA,
+        }))
+        .cast::<c_void>();
+        let dev_raw = mock_vk::MockVkDeviceState::new_boxed(0xBB, Arc::clone(&log_disarmed));
+        {
+            let mut guard = VulkanInitGuard::new(vk_ffi::VulkanLibHandle::Mock);
+            guard.instance = inst_raw;
+            guard.destroy_instance = Some(mock_vk::mock_destroy_instance);
+            guard.device = dev_raw;
+            guard.destroy_device = Some(mock_vk::mock_destroy_device);
+            guard.pipelines.push((VulkanKernelKind::SiluMulF32, 0xCC));
+            guard.destroy_pipeline = Some(mock_vk::mock_destroy_pipeline);
+            let (_lib, pipes) = guard.disarm();
+            assert_eq!(pipes.get(&VulkanKernelKind::SiluMulF32), Some(&0xCC));
+        }
+        assert!(
+            log_disarmed.lock().unwrap().is_empty(),
+            "disarmed VulkanInitGuard must not destroy transferred handles"
+        );
+        // Manually clean up the mock heap allocations from Case 3.
+        unsafe {
+            mock_vk::mock_destroy_device(dev_raw, std::ptr::null());
+            mock_vk::mock_destroy_instance(inst_raw, std::ptr::null());
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn concurrent_multithreaded_vulkan_dispatches_are_serialized_and_poison_fails_closed() {
+        use std::sync::atomic::Ordering;
+        use std::sync::{Arc, Barrier, Mutex};
+
+        let destroy_log = Arc::new(Mutex::new(Vec::new()));
+        let (vk, dev_ptr) = mock_vk::build_mock_backend(16 * 1024 * 1024, Arc::clone(&destroy_log));
+        unsafe {
+            mock_vk::MockVkDeviceState::from_dev(dev_ptr)
+                .sleep_in_wait_ms
+                .store(1, Ordering::Release);
+        }
+        let vk = Arc::new(vk);
+
+        let num_threads = 8usize;
+        let iters_per_thread = 6usize;
+        let barrier = Arc::new(Barrier::new(num_threads));
+        let mut handles = Vec::with_capacity(num_threads);
+
+        for tid in 0..num_threads {
+            let vk_cl = Arc::clone(&vk);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                for iter in 0..iters_per_thread {
+                    let base = (tid * 10 + iter + 1) as f32 * 0.125;
+                    let gate = [base, -base, base * 0.5, 1.0];
+                    let up = [2.0f32, -1.5, 3.0, base + 0.5];
+                    let mut out = [0.0f32; 4];
+                    vk_cl
+                        .silu_mul_f32(&gate, &up, &mut out)
+                        .expect("concurrent serialized silu_mul_f32");
+                    for k in 0..4 {
+                        let expected = (gate[k] / (1.0 + (-gate[k]).exp())) * up[k];
+                        assert!(
+                            (out[k] - expected).abs() < 1e-5,
+                            "thread {tid} iter {iter} lane {k}: got {}, expected {expected}",
+                            out[k]
+                        );
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        unsafe {
+            let st = mock_vk::MockVkDeviceState::from_dev(dev_ptr);
+            assert_eq!(
+                st.max_concurrent_dispatches.load(Ordering::Acquire),
+                1,
+                "shared VkQueue / VkCommandBuffer / VkDescriptorSet / VkFence must never overlap across threads"
+            );
+            assert!(
+                st.buffers.lock().unwrap().is_empty(),
+                "all per-dispatch host buffers must be freed"
+            );
+        }
+
+        // Poison the dispatch mutex by holding a guard across a Rust thread panic,
+        // then verify subsequent callers fail closed cleanly (Err, zero UB) and
+        // `Drop for VulkanRuntimeInner` still drains and tears down cleanly.
+        let vk_poison = Arc::clone(&vk);
+        let poison_join = std::thread::spawn(move || {
+            let _guard = vk_poison
+                .rt
+                .dispatch
+                .lock()
+                .expect("acquire dispatch mutex before synthetic panic");
+            panic!("synthetic Rust panic while holding VulkanDispatchState mutex");
+        })
+        .join();
+        assert!(
+            poison_join.is_err(),
+            "expected synthetic panic to poison mutex"
+        );
+
+        let mut after_poison_out = [0.0f32; 4];
+        let err = vk
+            .silu_mul_f32(&[1.0; 4], &[1.0; 4], &mut after_poison_out)
+            .expect_err("poisoned dispatch mutex must fail closed");
+        assert!(
+            err.to_string().contains("poisoned"),
+            "unexpected error on poisoned dispatch state: {err}"
+        );
+
+        drop(vk);
+        let log = destroy_log.lock().unwrap().clone();
+        assert_eq!(
+            log.first().copied(),
+            Some(("device_wait_idle", 0xBB)),
+            "Drop for VulkanRuntimeInner must drain dispatch mutex and call vkDeviceWaitIdle first: {log:?}"
+        );
+        assert_eq!(
+            log.last().copied(),
+            Some(("instance", 0xAA)),
+            "Drop for VulkanRuntimeInner must destroy VkInstance last: {log:?}"
+        );
     }
 }

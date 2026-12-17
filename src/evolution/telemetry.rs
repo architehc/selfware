@@ -9,6 +9,54 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
+pub use crate::api::usage::{
+    redact_and_bound_preview, redact_command_args_for_log, redact_json_value_secrets,
+    scrub_endpoint_url,
+};
+
+/// Scrub credential-bearing URLs, CLI/model arguments, environment maps, headers,
+/// `access_set.value`, and error/config strings in evolution `run_start` / `start`
+/// and lifecycle telemetry JSON events before logging or persisting.
+pub fn sanitize_evolution_telemetry_event(event: &serde_json::Value) -> serde_json::Value {
+    use serde_json::{Map, Value};
+
+    let base = redact_json_value_secrets(event);
+    let Value::Object(map) = base else {
+        return base;
+    };
+    let mut out = Map::with_capacity(map.len());
+    for (k, v) in map {
+        let key_lower = k.to_ascii_lowercase();
+        let cleaned = match (key_lower.as_str(), v) {
+            (
+                "endpoint" | "url" | "uri" | "upstream_endpoint" | "primary_endpoint",
+                Value::String(s),
+            ) => Value::String(scrub_endpoint_url(&s)),
+            ("args" | "model_args" | "command_args", Value::Array(arr)) => {
+                let strings: Option<Vec<String>> = arr
+                    .iter()
+                    .map(|item| item.as_str().map(str::to_string))
+                    .collect();
+                match strings {
+                    Some(argv) => Value::Array(
+                        redact_command_args_for_log(&argv)
+                            .into_iter()
+                            .map(Value::String)
+                            .collect(),
+                    ),
+                    None => Value::Array(arr),
+                }
+            }
+            ("model" | "error" | "reason" | "detail" | "config" | "command", Value::String(s)) => {
+                Value::String(redact_and_bound_preview(&s, 512))
+            }
+            (_, other) => other,
+        };
+        out.insert(k, cleaned);
+    }
+    Value::Object(out)
+}
+
 #[derive(Debug, Clone)]
 pub struct TelemetrySnapshot {
     pub hotspots: Vec<CpuHotspot>,
@@ -30,9 +78,17 @@ pub struct CpuHotspot {
 #[derive(Debug, Clone)]
 pub struct AllocationHotspot {
     pub function: String,
+    /// Total allocations / blocks observed in the DHAT profile (retained for backwards
+    /// compatibility; DHAT `n` is a total block count, never a per-call rate).
     pub allocs_per_call: u64,
     pub total_bytes: u64,
     pub peak_live_bytes: u64,
+    /// Measured DHAT `n` (total allocation blocks), or `None` when `n` was absent.
+    pub blocks_measured: Option<u64>,
+    /// Measured DHAT `tb` (total allocated bytes), or `None` when `tb` was absent.
+    pub total_bytes_measured: Option<u64>,
+    /// Measured DHAT `pb` (bytes live at global heap peak), or `None` when `pb` was absent.
+    pub peak_bytes_measured: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -41,6 +97,7 @@ pub struct BenchmarkDelta {
     pub baseline_ms: f64,
     pub current_ms: f64,
     pub delta_percent: f64,
+    pub delta_percent_measured: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -79,15 +136,38 @@ pub fn to_agent_prompt(snapshot: &TelemetrySnapshot) -> String {
     if !snapshot.hotspots.is_empty() {
         prompt.push_str("### CPU Hotspots (top 10)\n");
         for (i, h) in snapshot.hotspots.iter().take(10).enumerate() {
+            let safe_fn = redact_and_bound_preview(&h.function, 240);
+            let safe_file = redact_and_bound_preview(h.file.trim(), 240);
+            let has_file = !safe_file.is_empty();
+            let has_line = h.line > 0;
+            let has_call_timing = h.avg_duration_us.is_finite() && h.avg_duration_us > 0.0;
+
+            let location_suffix = match (has_file, has_line) {
+                (true, true) => format!(" in `{}:{}`", safe_file, h.line),
+                (true, false) => format!(" in `{}`", safe_file),
+                (false, _) => String::new(),
+            };
+
+            let measurement_desc = if has_call_timing {
+                format!(
+                    "{:.1}% CPU, {} calls, {:.1}µs avg",
+                    h.cpu_percent, h.call_count, h.avg_duration_us
+                )
+            } else if h.call_count > 0 {
+                format!(
+                    "{:.1}% of stack samples ({} samples)",
+                    h.cpu_percent, h.call_count
+                )
+            } else {
+                format!("{:.1}% of stack samples", h.cpu_percent)
+            };
+
             prompt.push_str(&format!(
-                "{}. `{}` in `{}:{}` — {:.1}% CPU, {} calls, {:.1}µs avg\n",
+                "{}. `{}`{} — {}\n",
                 i + 1,
-                h.function,
-                h.file,
-                h.line,
-                h.cpu_percent,
-                h.call_count,
-                h.avg_duration_us
+                safe_fn,
+                location_suffix,
+                measurement_desc
             ));
         }
         prompt.push('\n');
@@ -97,13 +177,22 @@ pub fn to_agent_prompt(snapshot: &TelemetrySnapshot) -> String {
     if !snapshot.allocations.is_empty() {
         prompt.push_str("### Memory Allocation Hotspots\n");
         for a in snapshot.allocations.iter().take(5) {
-            prompt.push_str(&format!(
-                "- `{}`: {} allocs/call, {:.1} KB total, {:.1} KB peak live\n",
-                a.function,
-                a.allocs_per_call,
-                a.total_bytes as f64 / 1024.0,
-                a.peak_live_bytes as f64 / 1024.0,
-            ));
+            let mut parts = Vec::new();
+            if let Some(blocks) = a.blocks_measured {
+                parts.push(format!("{blocks} allocations"));
+            }
+            if let Some(tb) = a.total_bytes_measured {
+                parts.push(format!("{:.1} KB total", tb as f64 / 1024.0));
+            }
+            if let Some(pb) = a.peak_bytes_measured {
+                parts.push(format!("{:.1} KB peak live", pb as f64 / 1024.0));
+            }
+            let safe_fn = redact_and_bound_preview(&a.function, 240);
+            if parts.is_empty() {
+                prompt.push_str(&format!("- `{}`: allocation metrics unmeasured\n", safe_fn));
+            } else {
+                prompt.push_str(&format!("- `{}`: {}\n", safe_fn, parts.join(", ")));
+            }
         }
         prompt.push('\n');
     }
@@ -112,22 +201,31 @@ pub fn to_agent_prompt(snapshot: &TelemetrySnapshot) -> String {
     if !snapshot.benchmark_deltas.is_empty() {
         prompt.push_str("### Benchmark Changes vs Baseline\n");
         for d in &snapshot.benchmark_deltas {
-            let (icon, direction) = if d.delta_percent > 2.0 {
-                ("🔴", "SLOWER")
-            } else if d.delta_percent < -2.0 {
-                ("🟢", "FASTER")
+            let safe_name = redact_and_bound_preview(&d.name, 240);
+            if d.delta_percent_measured && d.baseline_ms.abs() > 1e-9 && d.delta_percent.is_finite()
+            {
+                let (icon, direction) = if d.delta_percent > 2.0 {
+                    ("🔴", "SLOWER")
+                } else if d.delta_percent < -2.0 {
+                    ("🟢", "FASTER")
+                } else {
+                    ("⚪", "STABLE")
+                };
+                prompt.push_str(&format!(
+                    "{} `{}`: {:.1}% {} ({:.2}ms → {:.2}ms)\n",
+                    icon,
+                    safe_name,
+                    d.delta_percent.abs(),
+                    direction,
+                    d.baseline_ms,
+                    d.current_ms
+                ));
             } else {
-                ("⚪", "STABLE")
-            };
-            prompt.push_str(&format!(
-                "{} `{}`: {:.1}% {} ({:.2}ms → {:.2}ms)\n",
-                icon,
-                d.name,
-                d.delta_percent.abs(),
-                direction,
-                d.baseline_ms,
-                d.current_ms
-            ));
+                prompt.push_str(&format!(
+                    "- `{}`: {:.2}ms → {:.2}ms (baseline ~0ms; % delta unmeasured)\n",
+                    safe_name, d.baseline_ms, d.current_ms
+                ));
+            }
         }
         prompt.push('\n');
     }
@@ -499,16 +597,22 @@ fn parse_dhat_json(content: &str) -> Option<Vec<AllocationHotspot>> {
         // DHAT groups entries; we look for lines containing allocation
         // function names and extract numeric fields heuristically.
         if let Some(func) = extract_json_string_field(trimmed, "desc") {
-            let allocs = extract_json_uint_field(trimmed, "n").unwrap_or(0);
-            let total_bytes = extract_json_uint_field(trimmed, "tb").unwrap_or(0);
-            let peak_bytes = extract_json_uint_field(trimmed, "pb").unwrap_or(0);
+            let blocks_measured = extract_json_uint_field(trimmed, "n");
+            let total_bytes_measured = extract_json_uint_field(trimmed, "tb");
+            let peak_bytes_measured = extract_json_uint_field(trimmed, "pb");
+            let allocs = blocks_measured.unwrap_or(0);
+            let total_bytes = total_bytes_measured.unwrap_or(0);
+            let peak_bytes = peak_bytes_measured.unwrap_or(0);
 
-            if allocs > 0 || total_bytes > 0 {
+            if allocs > 0 || total_bytes > 0 || peak_bytes > 0 {
                 hotspots.push(AllocationHotspot {
                     function: func,
                     allocs_per_call: allocs,
                     total_bytes,
                     peak_live_bytes: peak_bytes,
+                    blocks_measured,
+                    total_bytes_measured,
+                    peak_bytes_measured,
                 });
             }
         }
@@ -568,16 +672,19 @@ fn capture_benchmark_deltas(repo_root: &Path) -> Result<Vec<BenchmarkDelta>, Tel
                         parse_criterion_estimate(&estimates),
                         parse_criterion_estimate(&baseline),
                     ) {
-                        let delta_pct = if base_val.abs() > f64::EPSILON {
+                        let delta_measured =
+                            base_val.is_finite() && new_val.is_finite() && base_val.abs() > 1e-9;
+                        let delta_pct = if delta_measured {
                             ((new_val - base_val) / base_val) * 100.0
                         } else {
-                            0.0
+                            f64::NAN
                         };
                         deltas.push(BenchmarkDelta {
                             name: entry.file_name().to_string_lossy().to_string(),
                             baseline_ms: base_val,
                             current_ms: new_val,
                             delta_percent: delta_pct,
+                            delta_percent_measured: delta_measured,
                         });
                     }
                 }
@@ -586,10 +693,18 @@ fn capture_benchmark_deltas(repo_root: &Path) -> Result<Vec<BenchmarkDelta>, Tel
     }
 
     deltas.sort_by(|a, b| {
-        b.delta_percent
-            .abs()
-            .partial_cmp(&a.delta_percent.abs())
-            .unwrap_or(std::cmp::Ordering::Equal)
+        let a_measured = a.delta_percent_measured && a.delta_percent.is_finite();
+        let b_measured = b.delta_percent_measured && b.delta_percent.is_finite();
+        match (a_measured, b_measured) {
+            (true, true) => b
+                .delta_percent
+                .abs()
+                .partial_cmp(&a.delta_percent.abs())
+                .unwrap_or(std::cmp::Ordering::Equal),
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => a.name.cmp(&b.name),
+        }
     });
     Ok(deltas)
 }
@@ -624,7 +739,23 @@ fn capture_test_summary(repo_root: &Path) -> Result<Option<TestSummary>, Telemet
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!("{stdout}\n{stderr}");
 
-    Ok(parse_cargo_test_output(&combined, duration))
+    Ok(parse_cargo_test_command_output(
+        output.status.success(),
+        &combined,
+        duration,
+    ))
+}
+
+pub(crate) fn parse_cargo_test_command_output(
+    exit_success: bool,
+    output: &str,
+    duration: Duration,
+) -> Option<TestSummary> {
+    let summary = parse_cargo_test_output(output, duration)?;
+    if !exit_success && summary.failed == 0 {
+        return None;
+    }
+    Some(summary)
 }
 
 fn parse_strict_libtest_summary_line(rest: &str) -> Option<(usize, usize, usize)> {
@@ -695,17 +826,39 @@ pub(crate) fn parse_cargo_test_output(output: &str, duration: Duration) -> Optio
     }
 }
 
-#[derive(Debug)]
 pub enum TelemetryError {
     ToolFailed(String, String),
     ParseFailed(String),
 }
 
+impl std::fmt::Debug for TelemetryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ToolFailed(tool, msg) => f
+                .debug_tuple("ToolFailed")
+                .field(&redact_and_bound_preview(tool, 120))
+                .field(&redact_and_bound_preview(msg, 320))
+                .finish(),
+            Self::ParseFailed(msg) => f
+                .debug_tuple("ParseFailed")
+                .field(&redact_and_bound_preview(msg, 320))
+                .finish(),
+        }
+    }
+}
+
 impl std::fmt::Display for TelemetryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::ToolFailed(tool, msg) => write!(f, "{} failed: {}", tool, msg),
-            Self::ParseFailed(msg) => write!(f, "Parse failed: {}", msg),
+            Self::ToolFailed(tool, msg) => write!(
+                f,
+                "{} failed: {}",
+                redact_and_bound_preview(tool, 120),
+                redact_and_bound_preview(msg, 320)
+            ),
+            Self::ParseFailed(msg) => {
+                write!(f, "Parse failed: {}", redact_and_bound_preview(msg, 320))
+            }
         }
     }
 }
@@ -746,5 +899,286 @@ mod strict_summary_tests {
         )
         .expect("complete multi-binary libtest output");
         assert_eq!((ok.passed, ok.failed, ok.ignored, ok.total), (13, 2, 1, 16));
+    }
+
+    #[test]
+    fn nonzero_cargo_test_exit_with_zero_failed_summary_never_claims_all_passed() {
+        let mixed_compile_failure = concat!(
+            "running 12 tests\n",
+            "test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "error[E0425]: cannot find value `broken` in this scope\n",
+        );
+        assert!(parse_cargo_test_command_output(
+            false,
+            mixed_compile_failure,
+            Duration::from_millis(80),
+        )
+        .is_none());
+
+        let failing_run = "test result: FAILED. 10 passed; 2 failed; 0 ignored; 0 measured\n";
+        let kept = parse_cargo_test_command_output(false, failing_run, Duration::from_millis(100))
+            .expect("non-zero exit with explicit failed > 0 retains failure counts");
+        assert_eq!((kept.passed, kept.failed, kept.total), (10, 2, 12));
+    }
+
+    #[test]
+    fn to_agent_prompt_omits_unmeasured_file_line_calls_and_duration_for_folded_stacks() {
+        let temp = tempfile::tempdir().unwrap();
+        let folded_path = temp.path().join("profile.folded");
+        std::fs::write(&folded_path, "main;parse_frame 75\nmain;hash_block 25\n").unwrap();
+
+        let hotspots = parse_folded_stacks(&folded_path).unwrap();
+        let snapshot = TelemetrySnapshot {
+            hotspots,
+            allocations: vec![],
+            benchmark_deltas: vec![],
+            test_summary: None,
+        };
+        let prompt = to_agent_prompt(&snapshot);
+
+        assert!(
+            prompt.contains("1. `parse_frame` — 75.0% of stack samples (75 samples)"),
+            "expected honest folded-stack sample share without file:line/calls/avg_duration, got:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("2. `hash_block` — 25.0% of stack samples (25 samples)"),
+            "got:\n{prompt}"
+        );
+        assert!(
+            !prompt.contains(":0"),
+            "must never render fake :0 line: {prompt}"
+        );
+        assert!(
+            !prompt.contains(" calls"),
+            "must never present stack sample counts as call counts: {prompt}"
+        );
+        assert!(
+            !prompt.contains("0.0µs"),
+            "must never render unmeasured 0.0µs avg duration: {prompt}"
+        );
+        assert!(
+            !prompt.contains(" in `"),
+            "must omit empty DWARF file location when unmeasured: {prompt}"
+        );
+    }
+
+    #[test]
+    fn parse_dhat_json_and_to_agent_prompt_omit_missing_fields_and_never_render_allocs_per_call() {
+        let dhat = concat!(
+            "{ \"desc\": \"only_tb_fn\", \"tb\": 20480 }\n",
+            "{ \"desc\": \"blocks_and_peak_fn\", \"n\": 42, \"pb\": 4096 }\n",
+            "{ \"desc\": \"full_dhat_fn\", \"n\": 15, \"tb\": 10240, \"pb\": 2048 }\n",
+        );
+        let allocations = parse_dhat_json(dhat).expect("valid DHAT lines");
+        assert_eq!(allocations.len(), 3);
+        assert_eq!(allocations[0].function, "only_tb_fn");
+        assert_eq!(allocations[0].blocks_measured, None);
+        assert_eq!(allocations[0].total_bytes_measured, Some(20480));
+        assert_eq!(allocations[0].peak_bytes_measured, None);
+
+        let snapshot = TelemetrySnapshot {
+            hotspots: vec![],
+            allocations,
+            benchmark_deltas: vec![],
+            test_summary: None,
+        };
+        let prompt = to_agent_prompt(&snapshot);
+
+        assert!(
+            !prompt.contains("allocs/call"),
+            "DHAT block count must never be rendered as allocs/call: {prompt}"
+        );
+        assert!(
+            prompt.contains("- `only_tb_fn`: 20.0 KB total\n"),
+            "missing n and pb must be omitted instead of fake 0s: {prompt}"
+        );
+        assert!(
+            prompt.contains("- `blocks_and_peak_fn`: 42 allocations, 4.0 KB peak live\n"),
+            "missing tb must be omitted while n and pb render honestly: {prompt}"
+        );
+        assert!(
+            prompt.contains("- `full_dhat_fn`: 15 allocations, 10.0 KB total, 2.0 KB peak live\n"),
+            "got:\n{prompt}"
+        );
+    }
+
+    #[test]
+    fn capture_benchmark_deltas_marks_zero_baseline_unmeasured_instead_of_zero_percent_stable() {
+        let temp = tempfile::tempdir().unwrap();
+        let zero_bench_dir = temp.path().join("target/criterion/zero_base_bench");
+        std::fs::create_dir_all(zero_bench_dir.join("base")).unwrap();
+        std::fs::create_dir_all(zero_bench_dir.join("new")).unwrap();
+        std::fs::write(
+            zero_bench_dir.join("base/estimates.json"),
+            r#"{"mean":{"point_estimate":0.0}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            zero_bench_dir.join("new/estimates.json"),
+            r#"{"mean":{"point_estimate":1250000.0}}"#,
+        )
+        .unwrap();
+
+        let real_bench_dir = temp.path().join("target/criterion/real_base_bench");
+        std::fs::create_dir_all(real_bench_dir.join("base")).unwrap();
+        std::fs::create_dir_all(real_bench_dir.join("new")).unwrap();
+        std::fs::write(
+            real_bench_dir.join("base/estimates.json"),
+            r#"{"mean":{"point_estimate":1000000.0}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            real_bench_dir.join("new/estimates.json"),
+            r#"{"mean":{"point_estimate":1100000.0}}"#,
+        )
+        .unwrap();
+
+        let deltas = capture_benchmark_deltas(temp.path()).unwrap();
+        assert_eq!(deltas.len(), 2);
+
+        let zero_delta = deltas
+            .iter()
+            .find(|d| d.name == "zero_base_bench")
+            .expect("zero_base_bench present");
+        assert!(!zero_delta.delta_percent_measured);
+        assert!(
+            zero_delta.delta_percent.is_nan(),
+            "zero baseline must not invent delta_percent = 0.0: got {}",
+            zero_delta.delta_percent
+        );
+
+        let snapshot = TelemetrySnapshot {
+            hotspots: vec![],
+            allocations: vec![],
+            benchmark_deltas: deltas,
+            test_summary: None,
+        };
+        let prompt = to_agent_prompt(&snapshot);
+        assert!(
+            prompt.contains(
+                "- `zero_base_bench`: 0.00ms → 1.25ms (baseline ~0ms; % delta unmeasured)"
+            ),
+            "expected honest unmeasured zero-baseline delta line, got:\n{prompt}"
+        );
+        assert!(
+            !prompt.contains("0.0% STABLE"),
+            "zero baseline must never claim 0.0% STABLE: {prompt}"
+        );
+        assert!(
+            prompt.contains("🔴 `real_base_bench`: 10.0% SLOWER (1.00ms → 1.10ms)"),
+            "measured baseline must still render directional percentage: {prompt}"
+        );
+    }
+
+    #[test]
+    fn evolution_telemetry_scrubs_endpoint_urls_prompts_and_errors() {
+        let scrubbed = scrub_endpoint_url(
+            "https://user:secret@host.example:8443/v1?api_key=xyz&token=secret123&model=qwen",
+        );
+        assert!(!scrubbed.contains("user:secret"), "{scrubbed}");
+        assert!(!scrubbed.contains("secret@"), "{scrubbed}");
+        assert!(!scrubbed.contains("api_key=xyz"), "{scrubbed}");
+        assert!(!scrubbed.contains("secret123"), "{scrubbed}");
+        assert!(scrubbed.contains("host.example:8443/v1"), "{scrubbed}");
+        assert!(scrubbed.contains("model=qwen"), "{scrubbed}");
+        assert!(scrubbed.contains("[REDACTED]"), "{scrubbed}");
+
+        let snapshot = TelemetrySnapshot {
+            hotspots: vec![CpuHotspot {
+                function: "fetch https://user:secret@host/v1?api_key=xyz --token=secret123".into(),
+                file: "src/client.rs?key=topsecret".into(),
+                line: 12,
+                cpu_percent: 50.0,
+                call_count: 10,
+                avg_duration_us: 0.0,
+            }],
+            allocations: vec![AllocationHotspot {
+                function: "auth Bearer secret_bearer_tok sk-1234567890abcdef".into(),
+                allocs_per_call: 5,
+                total_bytes: 1024,
+                peak_live_bytes: 512,
+                blocks_measured: Some(5),
+                total_bytes_measured: Some(1024),
+                peak_bytes_measured: Some(512),
+            }],
+            benchmark_deltas: vec![BenchmarkDelta {
+                name: format!("bench_ghp_1234567890abcdef_{}", "🔥".repeat(300)),
+                baseline_ms: 1.0,
+                current_ms: 1.1,
+                delta_percent: 10.0,
+                delta_percent_measured: true,
+            }],
+            test_summary: None,
+        };
+        let prompt = to_agent_prompt(&snapshot);
+        for leaked in [
+            "user:secret",
+            "api_key=xyz",
+            "secret123",
+            "secret_bearer_tok",
+            "1234567890abcdef",
+        ] {
+            assert!(
+                !prompt.contains(leaked),
+                "prompt leaked `{leaked}`:\n{prompt}"
+            );
+        }
+        assert!(prompt.contains("[REDACTED]"), "{prompt}");
+        assert!(prompt.contains("…[truncated]"), "{prompt}");
+
+        let err = TelemetryError::ToolFailed(
+            "curl --token=secret123".into(),
+            "https://user:secret@host/v1?api_key=xyz Bearer tok_999".into(),
+        );
+        let err_str = err.to_string();
+        for leaked in ["secret123", "user:secret", "api_key=xyz", "tok_999"] {
+            assert!(
+                !err_str.contains(leaked),
+                "error leaked `{leaked}`: {err_str}"
+            );
+        }
+        assert!(err_str.contains("[REDACTED]"), "{err_str}");
+        let err_dbg = format!("{err:?}");
+        for leaked in ["secret123", "user:secret", "api_key=xyz", "tok_999"] {
+            assert!(
+                !err_dbg.contains(leaked),
+                "TelemetryError Debug leaked `{leaked}`: {err_dbg}"
+            );
+        }
+
+        let start_event = serde_json::json!({
+            "event": "run_start",
+            "run_id": "evo_001",
+            "endpoint": "https://admin:evo_pw_111@llm.example:8443/v1?api_key=evo_key_222&token=evo_tok_333",
+            "model": "qwen --api-key=evo_model_sec_444",
+            "model_args": ["--token", "evo_split_tok_555", "-H", "Authorization: Bearer evo_bearer_666"],
+            "env": {
+                "RUST_LOG": "info",
+                "SELFWARE_API_KEY": "sk-evo-1234567890abcdef",
+                "HF_TOKEN": "hf_AbCdEfGhIjKlMnOpQr777"
+            },
+            "config": "api_key=evo_cfg_secret_888999000111222333",
+            "error": "auth failed with Cookie: sid=evo_cookie_999"
+        });
+        let safe_event = sanitize_evolution_telemetry_event(&start_event);
+        assert_eq!(safe_event["env"]["RUST_LOG"], "info");
+        let safe_json = safe_event.to_string();
+        for leaked in [
+            "evo_pw_111",
+            "evo_key_222",
+            "evo_tok_333",
+            "evo_model_sec_444",
+            "evo_split_tok_555",
+            "evo_bearer_666",
+            "1234567890abcdef",
+            "hf_AbCdEfGhIjKlMnOpQr777",
+            "evo_cfg_secret_888999000111222333",
+            "evo_cookie_999",
+        ] {
+            assert!(
+                !safe_json.contains(leaked),
+                "evolution run_start event leaked `{leaked}`: {safe_json}"
+            );
+        }
     }
 }

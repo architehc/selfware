@@ -1418,8 +1418,9 @@ fn grok_c5f280f2_workdir_private_discovery_and_active_sandbox_non_downgrade() {
         );
     }
 
-    // 2. Active session sandbox (`is_container_sandbox_enabled() == true`) is NEVER downgraded
-    //    by `SELFWARE_SANDBOX=false` or `[yolo] sandbox = false` (unless `ctx.sandbox_override == Some(false)`).
+    // 2. Active or configured container sandbox is a NON-DOWNGRADABLE FLOOR (Grok 695bef47 #3,
+    //    Rule-2 human signed off): neither `SELFWARE_SANDBOX=false`, `[yolo] sandbox = false`,
+    //    nor `ctx.sandbox_override = Some(false)` may ever clear it.
     let prev_sandbox = crate::tools::shell_exec::is_container_sandbox_enabled();
     let _reset = ResetSandboxGuard(prev_sandbox);
     crate::tools::shell_exec::set_container_sandbox_enabled(true);
@@ -1428,12 +1429,12 @@ fn grok_c5f280f2_workdir_private_discovery_and_active_sandbox_non_downgrade() {
     std::fs::write(&cfg_path, "[yolo]\nsandbox = false\n").unwrap();
     let trust_file = dir.path().join("trusted_repos");
     crate::config::trust::add_trusted_config_to(&trust_file, &cfg_path).unwrap();
-    ctx.explicit_config = Some(cfg_path);
-    ctx.trust_file_override = Some(trust_file);
+    ctx.explicit_config = Some(cfg_path.clone());
+    ctx.trust_file_override = Some(trust_file.clone());
 
     let mut false_env = BTreeMap::new();
     false_env.insert("SELFWARE_SANDBOX".to_string(), "false".to_string());
-    ctx.env_override = Some(false_env);
+    ctx.env_override = Some(false_env.clone());
 
     let validated = validate_schedule_global_workdir(&ctx, &repo.to_string_lossy()).unwrap();
     assert!(
@@ -1441,11 +1442,543 @@ fn grok_c5f280f2_workdir_private_discovery_and_active_sandbox_non_downgrade() {
         "SELFWARE_SANDBOX=false and [yolo] sandbox=false must not downgrade active session sandbox"
     );
 
-    // Explicit schedule-level `sandbox_override = Some(false)` CAN turn it off
+    // Explicit `sandbox_override = Some(false)` MUST NOT clear an active session sandbox
     ctx.sandbox_override = Some(false);
     let overridden = validate_schedule_global_workdir(&ctx, &repo.to_string_lossy()).unwrap();
     assert!(
-        !overridden.sandbox_enabled,
-        "explicit schedule sandbox_override=Some(false) must still be honored"
+        overridden.sandbox_enabled,
+        "sandbox_override=Some(false) must never clear active session sandbox floor"
     );
+
+    // Configured sandbox (`SELFWARE_SANDBOX=1` or trusted `[yolo] sandbox = true`) is also
+    // non-downgradable by `sandbox_override = Some(false)` when session atomic is false.
+    crate::tools::shell_exec::set_container_sandbox_enabled(false);
+    let mut env_true = BTreeMap::new();
+    env_true.insert("SELFWARE_SANDBOX".to_string(), "1".to_string());
+    ctx.env_override = Some(env_true);
+    ctx.sandbox_override = Some(false);
+    let env_floor = validate_schedule_global_workdir(&ctx, &repo.to_string_lossy()).unwrap();
+    assert!(
+        env_floor.sandbox_enabled,
+        "sandbox_override=Some(false) must never clear SELFWARE_SANDBOX=1 floor"
+    );
+
+    std::fs::write(&cfg_path, "[yolo]\nsandbox = true\n").unwrap();
+    crate::config::trust::add_trusted_config_to(&trust_file, &cfg_path).unwrap();
+    ctx.env_override = Some(false_env.clone());
+    let cfg_floor = validate_schedule_global_workdir(&ctx, &repo.to_string_lossy()).unwrap();
+    assert!(
+        cfg_floor.sandbox_enabled,
+        "sandbox_override=Some(false) and SELFWARE_SANDBOX=false must never clear trusted [yolo] sandbox=true floor"
+    );
+
+    // When neither active session sandbox nor configured floor is enabled, Some(false) is false and Some(true) raises it.
+    std::fs::write(&cfg_path, "[yolo]\nsandbox = false\n").unwrap();
+    crate::config::trust::add_trusted_config_to(&trust_file, &cfg_path).unwrap();
+    ctx.env_override = Some(false_env);
+    ctx.sandbox_override = Some(false);
+    assert!(
+        !validate_schedule_global_workdir(&ctx, &repo.to_string_lossy())
+            .unwrap()
+            .sandbox_enabled
+    );
+    ctx.sandbox_override = Some(true);
+    assert!(
+        validate_schedule_global_workdir(&ctx, &repo.to_string_lossy())
+            .unwrap()
+            .sandbox_enabled
+    );
+}
+
+#[tokio::test]
+async fn ml06_event_triggers_serde_compat_validation_and_runner_gating() {
+    use std::collections::BTreeMap;
+
+    let _ks_guard = KILLSWITCH_TEST_LOCK.lock();
+    reset_in_process();
+
+    let dir = TempDir::new().unwrap();
+    let (mut ctx, repo, store_path) = test_ctx(&dir);
+    let wd = repo.to_string_lossy().into_owned();
+
+    // 0. Legacy schedules.json entry without `event_trigger`/`last_trigger_fingerprint`/`notify`
+    let legacy_json = r#"{"version":1,"jobs":[{"id":"legacy","name":"legacy","cron":"0 * * * *","command":"echo hi","workdir":"/tmp","enabled":true,"created_at":"2026-12-13T00:00:00Z","updated_at":"2026-12-13T00:00:00Z"}]}"#;
+    let parsed_legacy: ScheduleStoreFile = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed_legacy.jobs[0].event_trigger, None);
+    assert_eq!(parsed_legacy.jobs[0].last_trigger_fingerprint, None);
+    assert!(!parsed_legacy.jobs[0].notify);
+
+    // 1. Reject unsafe FileModified dir (`..` traversal and `.claude` private dir) & non-git GitHeadChanged
+    assert!(validate_event_trigger(
+        &ctx,
+        &repo,
+        &EventTrigger::FileModified {
+            dir: "../outside".into(),
+            glob: None,
+        }
+    )
+    .is_err());
+    std::fs::create_dir_all(repo.join(".claude")).unwrap();
+    assert!(validate_event_trigger(
+        &ctx,
+        &repo,
+        &EventTrigger::FileModified {
+            dir: ".claude".into(),
+            glob: None,
+        }
+    )
+    .is_err());
+    assert!(validate_event_trigger(&ctx, &repo, &EventTrigger::GitHeadChanged).is_err());
+
+    // 2. FileModified trigger lifecycle: seed baseline -> unchanged skips -> edit fires -> unchanged skips
+    let watched = repo.join("watched");
+    std::fs::create_dir_all(&watched).unwrap();
+    std::fs::write(watched.join("a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+
+    let added_fm = add_schedule_with_opts(
+        &ctx,
+        &ScheduleAddRequest {
+            name: "watch-rs".into(),
+            cron: "* * * * *".into(),
+            command: Some("echo file-changed".into()),
+            task: None,
+            workdir: Some(wd.clone()),
+            enabled: true,
+        },
+        Some(EventTrigger::FileModified {
+            dir: "watched".into(),
+            glob: Some("*.rs".into()),
+        }),
+        true,
+    );
+    assert!(added_fm.ok, "{added_fm:?}");
+    assert!(added_fm
+        .job
+        .as_ref()
+        .unwrap()
+        .last_trigger_fingerprint
+        .is_some());
+
+    let no_change = run_due_schedules(&ctx, false, Some("2026-12-15T10:00:00Z")).await;
+    assert!(no_change.ok && no_change.executed.is_empty());
+    assert_eq!(no_change.skipped[0].status, "trigger_not_met");
+
+    std::fs::write(watched.join("a.rs"), "pub fn a() -> i32 { 222 }\n").unwrap();
+    let changed = run_due_schedules(&ctx, false, Some("2026-12-15T10:01:00Z")).await;
+    assert!(changed.ok && changed.executed.len() == 1, "{changed:?}");
+    assert!(changed.executed[0].notify);
+
+    let after_change = run_due_schedules(&ctx, false, Some("2026-12-15T10:02:00Z")).await;
+    assert!(after_change.ok && after_change.executed.is_empty());
+
+    // 3. GitHeadChanged & PowerAcConnected triggers
+    let git_repo = git2::Repository::init(&repo).unwrap();
+    let base_git =
+        evaluate_event_trigger(&ctx, &repo, &EventTrigger::GitHeadChanged, None).unwrap();
+    assert!(!base_git.triggered);
+    let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+    let tree_id = git_repo.index().unwrap().write_tree().unwrap();
+    let tree = git_repo.find_tree(tree_id).unwrap();
+    git_repo
+        .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+        .unwrap();
+    let after_commit = evaluate_event_trigger(
+        &ctx,
+        &repo,
+        &EventTrigger::GitHeadChanged,
+        base_git.fingerprint.as_deref(),
+    )
+    .unwrap();
+    assert!(after_commit.triggered);
+
+    let _ = std::fs::remove_file(&store_path);
+    let mut pwr_env = BTreeMap::new();
+    pwr_env.insert("SELFWARE_POWER_AC_ONLINE".into(), "0".into());
+    ctx.env_override = Some(pwr_env.clone());
+    let off = evaluate_event_trigger(&ctx, &repo, &EventTrigger::PowerAcConnected, None).unwrap();
+    assert!(!off.triggered);
+    pwr_env.insert("SELFWARE_POWER_AC_ONLINE".into(), "1".into());
+    ctx.env_override = Some(pwr_env);
+    let on1 = evaluate_event_trigger(
+        &ctx,
+        &repo,
+        &EventTrigger::PowerAcConnected,
+        off.fingerprint.as_deref(),
+    )
+    .unwrap();
+    assert!(on1.triggered);
+    let on2 = evaluate_event_trigger(
+        &ctx,
+        &repo,
+        &EventTrigger::PowerAcConnected,
+        on1.fingerprint.as_deref(),
+    )
+    .unwrap();
+    assert!(!on2.triggered, "must not re-fire while AC remains online");
+}
+
+#[tokio::test]
+async fn ml06_task_executor_sandbox_preflight_and_schedule_daemon_notifications() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockTaskExec {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ScheduleTaskExecutor for MockTaskExec {
+        async fn execute_task(&self, req: &ScheduleTaskRequest) -> ScheduleTaskOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            ScheduleTaskOutcome {
+                ok: true,
+                summary: format!("ran task `{}` in {}", req.task, req.workdir.display()),
+                error: None,
+                timed_out: false,
+            }
+        }
+    }
+
+    let _ks_guard = KILLSWITCH_TEST_LOCK.lock();
+    reset_in_process();
+
+    let dir = TempDir::new().unwrap();
+    let (mut ctx, repo, _store_path) = test_ctx(&dir);
+    let wd = repo.to_string_lossy().into_owned();
+
+    let added = upsert_schedule_with_opts(
+        &ctx,
+        &ScheduleAddRequest {
+            name: "agent-digest".into(),
+            cron: "* * * * *".into(),
+            command: None,
+            task: Some("summarize workspace git status".into()),
+            workdir: Some(wd.clone()),
+            enabled: true,
+        },
+        None,
+        true,
+    );
+    assert!(added.ok, "{added:?}");
+
+    // 1. Without executor: honest `queued_for_agent` (Rule 3)
+    let queued =
+        run_due_schedules_with_executor(&ctx, false, Some("2026-12-15T11:00:00Z"), None).await;
+    assert!(!queued.ok);
+    assert_eq!(queued.due[0].status, "queued_for_agent");
+    assert!(!queued.due[0].executed);
+
+    // 2. With sandbox_enabled=true and no container runtime: fail-closed BEFORE calling executor
+    let exec = MockTaskExec {
+        calls: AtomicUsize::new(0),
+    };
+    let empty_bin = dir.path().join("empty_bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    let mut no_rt_env = BTreeMap::new();
+    no_rt_env.insert("SELFWARE_SANDBOX".into(), "1".into());
+    no_rt_env.insert("PATH".into(), empty_bin.to_string_lossy().into_owned());
+    ctx.env_override = Some(no_rt_env);
+    let sbx_blocked =
+        run_due_schedules_with_executor(&ctx, false, Some("2026-12-15T11:01:00Z"), Some(&exec))
+            .await;
+    assert!(!sbx_blocked.ok && sbx_blocked.is_safety_refusal());
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 0);
+    assert!(sbx_blocked
+        .guardrails_triggered
+        .contains(&"sandbox_runtime_unavailable".to_string()));
+
+    // 3. AgentScheduleTaskExecutor::build_task_config enforces unattended + sandbox floors
+    let mut permissive_cfg = crate::config::Config::default();
+    permissive_cfg.yolo.allow_git_push = true;
+    permissive_cfg.yolo.allow_destructive_shell = true;
+    let agent_exec = AgentScheduleTaskExecutor::new(permissive_cfg);
+    let hardened = agent_exec.build_task_config(&ScheduleTaskRequest {
+        job_id: "agent-digest".into(),
+        job_name: "agent-digest".into(),
+        task: "summarize".into(),
+        workdir: repo.clone(),
+        effective_allowed: vec!["./**".into()],
+        effective_denied: vec!["**/.env".into()],
+        sandbox_enabled: true,
+        sandbox_image: "alpine:3.20".into(),
+        timeout: std::time::Duration::from_secs(30),
+    });
+    assert_eq!(
+        hardened.execution_mode,
+        crate::config::ExecutionMode::Daemon
+    );
+    assert!(hardened.yolo.unattended && hardened.yolo.sandbox);
+    assert!(!hardened.yolo.allow_git_push && !hardened.yolo.allow_destructive_shell);
+    assert_eq!(hardened.yolo.sandbox_image.as_deref(), Some("alpine:3.20"));
+
+    // 4. Live `run_schedule_daemon` executes task via executor and dispatches OS notification
+    ctx.env_override = None;
+    let daemon_rep = run_schedule_daemon(
+        &ctx,
+        ScheduleDaemonOptions {
+            interval_secs: 1,
+            max_ticks: Some(1),
+            dry_run: false,
+        },
+        Some(&exec),
+    )
+    .await;
+    assert!(daemon_rep.ok, "{daemon_rep:?}");
+    assert_eq!(daemon_rep.ticks, 1);
+    assert_eq!(daemon_rep.total_executed, 1);
+    assert_eq!(daemon_rep.notifications_sent, 1);
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn schedule_daemon_reports_execution_failed_when_due_task_is_only_queued() {
+    let _ks_guard = KILLSWITCH_TEST_LOCK.lock();
+    reset_in_process();
+
+    let dir = TempDir::new().unwrap();
+    let (ctx, repo, _store_path) = test_ctx(&dir);
+    let wd = repo.to_string_lossy().into_owned();
+
+    let added = upsert_schedule_with_opts(
+        &ctx,
+        &ScheduleAddRequest {
+            name: "unexecuted-agent-task".into(),
+            cron: "* * * * *".into(),
+            command: None,
+            task: Some("audit pending PRs".into()),
+            workdir: Some(wd),
+            enabled: true,
+        },
+        None,
+        false,
+    );
+    assert!(added.ok, "{added:?}");
+
+    let daemon_rep = run_schedule_daemon(
+        &ctx,
+        ScheduleDaemonOptions {
+            interval_secs: 1,
+            max_ticks: Some(1),
+            dry_run: false,
+        },
+        None,
+    )
+    .await;
+    assert!(
+        !daemon_rep.ok,
+        "daemon must not report ok when due task remained queued_for_agent: {daemon_rep:?}"
+    );
+    assert_eq!(daemon_rep.status, ScheduleStatus::ExecutionFailed);
+    assert_eq!(daemon_rep.total_executed, 0);
+    let inner = daemon_rep.last_report.expect("last_report present");
+    assert_eq!(inner.unexecuted_task_count(), 1);
+    assert_eq!(inner.due[0].status, "queued_for_agent");
+}
+
+#[test]
+fn linux_power_supply_sysfs_parser_fails_closed_on_missing_empty_or_unreadable() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Missing directory -> Err
+    let missing = tmp.path().join("no_such_sysfs");
+    assert!(parse_linux_power_supply_dir(&missing).is_err());
+
+    // 2. Empty directory -> Err
+    let empty_dir = tmp.path().join("empty_sysfs");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    assert!(parse_linux_power_supply_dir(&empty_dir).is_err());
+
+    // 3. Unreadable or missing `type` file -> Err
+    let bad_type_dir = tmp.path().join("bad_type_sysfs");
+    std::fs::create_dir_all(bad_type_dir.join("AC0")).unwrap();
+    assert!(parse_linux_power_supply_dir(&bad_type_dir).is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked_dir = tmp.path().join("locked_type_sysfs");
+        let ac = locked_dir.join("AC0");
+        std::fs::create_dir_all(&ac).unwrap();
+        let tf = ac.join("type");
+        std::fs::write(&tf, "Mains\n").unwrap();
+        std::fs::set_permissions(&tf, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let res = parse_linux_power_supply_dir(&locked_dir);
+        std::fs::set_permissions(&tf, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let is_root = unsafe { libc::geteuid() == 0 };
+        if !is_root {
+            assert!(res.is_err(), "unreadable type file must fail closed");
+        }
+    }
+
+    // 4. Mains online=1 -> Ok(true); Mains online=0 -> Ok(false)
+    let mains_on = tmp.path().join("mains_on");
+    std::fs::create_dir_all(mains_on.join("ADP1")).unwrap();
+    std::fs::write(mains_on.join("ADP1/type"), "Mains\n").unwrap();
+    std::fs::write(mains_on.join("ADP1/online"), "1\n").unwrap();
+    assert!(parse_linux_power_supply_dir(&mains_on).unwrap());
+
+    let mains_off = tmp.path().join("mains_off");
+    std::fs::create_dir_all(mains_off.join("ADP1")).unwrap();
+    std::fs::write(mains_off.join("ADP1/type"), "Mains\n").unwrap();
+    std::fs::write(mains_off.join("ADP1/online"), "0\n").unwrap();
+    assert!(!parse_linux_power_supply_dir(&mains_off).unwrap());
+
+    // 5. Battery-only Discharging -> Ok(false); Mains online=1 + Battery Charging -> Ok(true)
+    let bat_only = tmp.path().join("bat_only");
+    std::fs::create_dir_all(bat_only.join("BAT0")).unwrap();
+    std::fs::write(bat_only.join("BAT0/type"), "Battery\n").unwrap();
+    std::fs::write(bat_only.join("BAT0/status"), "Discharging\n").unwrap();
+    assert!(!parse_linux_power_supply_dir(&bat_only).unwrap());
+
+    std::fs::create_dir_all(mains_on.join("BAT0")).unwrap();
+    std::fs::write(mains_on.join("BAT0/type"), "Battery\n").unwrap();
+    std::fs::write(mains_on.join("BAT0/status"), "Charging\n").unwrap();
+    assert!(parse_linux_power_supply_dir(&mains_on).unwrap());
+
+    // 6. USB peripheral/gadget supplies (`USB`, `USB_PD`, `USB_C`, `USB_DCP`) with `online=1`
+    // and non-discharging battery must NOT be counted as AC `Mains`.
+    let usb_peripheral = tmp.path().join("usb_peripheral");
+    for (name, kind) in [
+        ("usb0", "USB\n"),
+        ("usb_pd0", "USB_PD\n"),
+        ("ucsi-source-psy-USBC000:001", "USB_C\n"),
+        ("usb_dcp0", "USB_DCP\n"),
+    ] {
+        std::fs::create_dir_all(usb_peripheral.join(name)).unwrap();
+        std::fs::write(usb_peripheral.join(name).join("type"), kind).unwrap();
+        std::fs::write(usb_peripheral.join(name).join("online"), "1\n").unwrap();
+    }
+    std::fs::create_dir_all(usb_peripheral.join("BAT0")).unwrap();
+    std::fs::write(usb_peripheral.join("BAT0/type"), "Battery\n").unwrap();
+    std::fs::write(usb_peripheral.join("BAT0/status"), "Not charging\n").unwrap();
+    assert!(
+        !parse_linux_power_supply_dir(&usb_peripheral).unwrap(),
+        "USB peripheral online=1 supplies without Mains must not report AC connected"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn macos_pmset_probe_requires_zero_exit_status_before_reading_stdout() {
+    let failing_with_ac_stdout = std::process::Command::new("sh")
+        .args(["-c", "printf \"Now drawing from 'AC Power'\\n\"; exit 1"])
+        .output()
+        .unwrap();
+    assert!(
+        parse_pmset_ac_power_output(&failing_with_ac_stdout).is_err(),
+        "non-zero pmset exit must return Err even if stdout mentions AC Power"
+    );
+
+    let ok_ac = std::process::Command::new("sh")
+        .args(["-c", "printf \"Now drawing from 'AC Power'\\n\"; exit 0"])
+        .output()
+        .unwrap();
+    assert!(parse_pmset_ac_power_output(&ok_ac).unwrap());
+
+    let ok_batt = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "printf \"Now drawing from 'Battery Power'\\n\"; exit 0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!parse_pmset_ac_power_output(&ok_batt).unwrap());
+}
+
+#[tokio::test]
+async fn schedule_task_executor_gates_ok_on_clean_success_failure_mode() {
+    use crate::agent::failure_mode::{FailureKind, FailureMode, VERIFICATION_FAILED_NOTE};
+
+    // 1. Clean `FailureMode` (`is_clean_success() == true`) -> `ok: true`
+    let clean_fm = FailureMode {
+        kind: FailureKind::NoChange,
+        evidence: "0 mutating tool calls".to_string(),
+        advice: "none".to_string(),
+        restored_files: Vec::new(),
+    };
+    assert!(clean_fm.is_clean_success());
+    let clean_outcome =
+        runner::classify_agent_task_run_outcome("nightly-audit", Ok(Some(clean_fm)));
+    assert!(clean_outcome.ok);
+    assert!(clean_outcome.error.is_none());
+
+    // 2. Caveated `Ok(())` (`is_nonfailure() == true`, `is_clean_success() == false`) -> `ok: false`
+    let caveated_fm = FailureMode {
+        kind: FailureKind::NoChange,
+        evidence: format!("0 mutating tool calls; {VERIFICATION_FAILED_NOTE}"),
+        advice: "fix failing tests".to_string(),
+        restored_files: Vec::new(),
+    };
+    assert!(caveated_fm.kind.is_nonfailure());
+    assert!(!caveated_fm.is_clean_success());
+    let caveated_outcome =
+        runner::classify_agent_task_run_outcome("nightly-audit", Ok(Some(caveated_fm.clone())));
+    assert!(!caveated_outcome.ok);
+    assert!(caveated_outcome
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("did not achieve clean success")));
+
+    // 3. Unclassified `Ok(())` (`last_run_failure_mode() == None`) -> `ok: false`
+    let unclassified_outcome = runner::classify_agent_task_run_outcome("nightly-audit", Ok(None));
+    assert!(!unclassified_outcome.ok);
+    assert!(unclassified_outcome
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("outcome not classified")));
+
+    // 4. End-to-end runner settlement stores `last_status = "failed"` and non-zero `exit_code`
+    // for caveated and unclassified outcomes (never `"ok"` / `Some(0)`).
+    struct ReplayOutcomeExec {
+        mode: Option<FailureMode>,
+    }
+    #[async_trait::async_trait]
+    impl ScheduleTaskExecutor for ReplayOutcomeExec {
+        async fn execute_task(&self, req: &ScheduleTaskRequest) -> ScheduleTaskOutcome {
+            runner::classify_agent_task_run_outcome(&req.job_name, Ok(self.mode.clone()))
+        }
+    }
+
+    let _ks_guard = KILLSWITCH_TEST_LOCK.lock();
+    reset_in_process();
+
+    for (label, mode) in [("caveated", Some(caveated_fm)), ("unclassified", None)] {
+        let dir = TempDir::new().unwrap();
+        let (ctx, repo, _store_path) = test_ctx(&dir);
+        let added = upsert_schedule_with_opts(
+            &ctx,
+            &ScheduleAddRequest {
+                name: format!("job-{label}"),
+                cron: "* * * * *".into(),
+                command: None,
+                task: Some("run checks".into()),
+                workdir: Some(repo.to_string_lossy().into_owned()),
+                enabled: true,
+            },
+            None,
+            true,
+        );
+        assert!(added.ok, "{label}: {added:?}");
+
+        let exec = ReplayOutcomeExec { mode };
+        let rep =
+            run_due_schedules_with_executor(&ctx, false, Some("2026-12-15T12:00:00Z"), Some(&exec))
+                .await;
+        assert!(
+            !rep.ok,
+            "{label}: non-clean task outcome must fail schedule report: {rep:?}"
+        );
+        assert_eq!(rep.status, ScheduleStatus::ExecutionFailed, "{label}");
+        assert_eq!(rep.due.len(), 1, "{label}");
+        assert_eq!(rep.due[0].status, "failed", "{label}");
+        assert_eq!(rep.due[0].exit_code, Some(1), "{label}");
+
+        let listed = list_schedules(&ctx);
+        assert_eq!(
+            listed.jobs[0].last_status.as_deref(),
+            Some("failed"),
+            "{label}"
+        );
+        assert_eq!(listed.jobs[0].last_exit_code, Some(1), "{label}");
+    }
 }

@@ -286,8 +286,9 @@ async fn test_stream_collection_retains_reported_components_on_inconsistent_tota
     assert_eq!(chat_resp.usage.prompt_tokens, 100);
     assert_eq!(chat_resp.usage.completion_tokens, 20);
     assert_eq!(chat_resp.usage.reasoning_tokens(), Some(10));
-    // Derived total should reconcile to prompt + completion (120)
-    assert_eq!(chat_resp.usage.total_tokens, 120);
+    // Reported total_tokens=0 stays 0 on public ChatResponse.usage (unreconciled).
+    assert_eq!(chat_resp.usage.total_tokens, 0);
+    assert!(!chat_resp.usage.is_reconciled());
 }
 
 // ── Truncated streams must fail typed, never read as success ─────────────
@@ -702,4 +703,52 @@ fn tool_call_accumulator_interleaved_deltas_accumulate_by_index() {
     // Completing deltas emit StreamChunk::ToolCall directly rather than a
     // redundant ToolCallProgress chunk on the same SSE event.
     assert_eq!(acc.take_progress(), None);
+}
+
+#[tokio::test]
+async fn test_stream_without_usage_or_zero_usage_chunk_is_not_reconciled() {
+    use super::StreamingResponse;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for (label, sse_data) in [
+        (
+            "omitted_usage",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        ),
+        (
+            "explicit_zero_usage",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}\n\ndata: [DONE]\n\n",
+        ),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}",
+                sse_data
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://{}/stream", addr))
+            .send()
+            .await
+            .unwrap();
+        let streaming_resp = StreamingResponse::new(resp, std::time::Duration::from_secs(5), None);
+        let chat_resp = streaming_resp.collect().await.unwrap();
+        server.await.unwrap();
+
+        assert_eq!(chat_resp.usage.prompt_tokens, 0, "{label}");
+        assert_eq!(chat_resp.usage.completion_tokens, 0, "{label}");
+        assert_eq!(chat_resp.usage.total_tokens, 0, "{label}");
+        assert!(
+            !chat_resp.usage.is_reconciled(),
+            "{label}: 0/0/0 streamed ChatResponse.usage must never report is_reconciled()"
+        );
+    }
 }

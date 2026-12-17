@@ -706,7 +706,7 @@ final class E2ESubstrateSuiteTests: XCTestCase {
     func testT1F0901AndT2F0905Legacy24WidgetsAndWebViewFailClosed() throws {
         // T1-F09-01
         let legacyKinds = UiNodeKind.allCases.filter { $0 != .grid }
-        XCTAssertEqual(legacyKinds.count, 24)
+        XCTAssertEqual(legacyKinds.count, 27)
         for kind in legacyKinds {
             let minimalJson = #"{"id":"n_\#(kind.rawValue)","type":"\#(kind.rawValue)"}"#
             let node = try JSONDecoder().decode(UiNode.self, from: XCTUnwrap(minimalJson.data(using: .utf8)))

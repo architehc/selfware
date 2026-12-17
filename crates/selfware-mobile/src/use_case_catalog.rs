@@ -3213,12 +3213,15 @@ mod tests {
             platform: MobilePlatform::Ios,
             total_ram_mb: 3_072,
             available_ram_mb: 1_833,
+            ram_measured: true,
             performance_cores: 2,
             efficiency_cores: 4,
             has_metal: true,
             has_vulkan: false,
             thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
             low_power_mode: false,
+            low_power_measured: true,
             privacy_mode: PrivacyMode::SovereignDeviceOnly,
         };
         let inv = DevicePeripheralInventory {

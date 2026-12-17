@@ -5,7 +5,7 @@ metadata:
   namespace: selfware
   labels:
     app.kubernetes.io/name: selfware
-    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/version: "0.9.20"
     app.kubernetes.io/component: toolbox
 spec:
   replicas: 1
@@ -16,6 +16,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: selfware
+        app.kubernetes.io/version: "0.9.20"
         app.kubernetes.io/component: toolbox
     spec:
       securityContext:

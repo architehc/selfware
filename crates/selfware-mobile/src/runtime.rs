@@ -91,6 +91,12 @@ pub enum RuntimeError {
         /// Underlying reason text.
         reason: String,
     },
+    /// Action completion fence (`op_generation`, `app_id`, `expected_version`, or `expected_data_revision`) rejected a stale mutation (`P1 #7`).
+    #[error("stale or mismatched action completion fence rejected: {reason}")]
+    StaleActionFence {
+        /// Human-readable mismatch reason.
+        reason: String,
+    },
 }
 
 /// Action dispatch request sent from SwiftUI / Jetpack Compose / voice router.
@@ -107,6 +113,31 @@ pub struct ActionDispatchRequest {
     /// Optional active tab identifier for a [`UiNode::TabGroup`].
     #[serde(default)]
     pub active_tab: Option<String>,
+}
+
+/// Fenced action dispatch envelope pairing [`ActionDispatchRequest`] with `(op_generation, app_id, expected_version)`
+/// completion fencing so stale UI callbacks cannot mutate an upgraded, morphed, or rolled-back Micro-App (`P1 #7`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FencedActionDispatchRequest {
+    /// Underlying action dispatch payload (`action_id`, `inputs`, `search_query`, `active_tab`).
+    #[serde(flatten)]
+    pub request: ActionDispatchRequest,
+    /// Expected target `app_id` fence.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "expected_app_id"
+    )]
+    pub app_id: Option<String>,
+    /// Expected Micro-App bundle version (`>= 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<u64>,
+    /// Optional expected `data.enc` revision counter for optimistic concurrency control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_data_revision: Option<u64>,
+    /// Expected handle operation/topology generation (`>= 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_generation: Option<u64>,
 }
 
 /// Deterministic live state computed from `(MicroAppBundle, MicroAppDataStore, search_query, active_tab)`.
@@ -165,8 +196,8 @@ pub fn current_unix_ms() -> u64 {
 }
 
 /// Execute a declared [`SwlAction`] against the encrypted vault, enforce SWL
-/// guardrails before mutation, persist `data.enc` atomically, and return fresh
-/// [`RenderedAppState`].
+/// guardrails before mutation, persist `data.enc` atomically via monotonic revision CAS,
+/// and return fresh [`RenderedAppState`].
 pub fn execute_action(
     vault: &EncryptedVault,
     bundle: &MicroAppBundle,
@@ -194,7 +225,99 @@ pub fn execute_action_with_peripherals(
     is_foreground: bool,
     privacy_mode: PrivacyMode,
 ) -> Result<ActionDispatchResult, RuntimeError> {
+    let fenced = FencedActionDispatchRequest {
+        request: req.clone(),
+        app_id: None,
+        expected_version: None,
+        expected_data_revision: None,
+        op_generation: None,
+    };
+    execute_fenced_action_with_peripherals(
+        vault,
+        bundle,
+        &fenced,
+        None,
+        peripherals,
+        now_ms,
+        is_foreground,
+        privacy_mode,
+    )
+}
+
+/// Execute a fenced [`FencedActionDispatchRequest`] verifying `(op_generation, app_id, expected_version, expected_data_revision)`
+/// before applying any mutation and committing `data.enc` via `EncryptedVault::save_data_cas` (`P1 #6` & `P1 #7`).
+pub fn execute_fenced_action(
+    vault: &EncryptedVault,
+    bundle: &MicroAppBundle,
+    fenced: &FencedActionDispatchRequest,
+    current_op_generation: Option<u64>,
+) -> Result<ActionDispatchResult, RuntimeError> {
+    execute_fenced_action_with_peripherals(
+        vault,
+        bundle,
+        fenced,
+        current_op_generation,
+        None,
+        current_unix_ms(),
+        true,
+        PrivacyMode::SovereignDeviceOnly,
+    )
+}
+
+/// Execute a fenced [`FencedActionDispatchRequest`] with live [`PeripheralPolicyEngine`]
+/// enforcement, HAL Elder Scam Shield firewall validation, and CAS persistence.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_fenced_action_with_peripherals(
+    vault: &EncryptedVault,
+    bundle: &MicroAppBundle,
+    fenced: &FencedActionDispatchRequest,
+    current_op_generation: Option<u64>,
+    peripherals: Option<&mut PeripheralPolicyEngine>,
+    now_ms: u64,
+    is_foreground: bool,
+    privacy_mode: PrivacyMode,
+) -> Result<ActionDispatchResult, RuntimeError> {
     validate_app_id(&bundle.id)?;
+    if let Some(ref exp_app) = fenced.app_id {
+        let trimmed = exp_app.trim();
+        if trimmed != bundle.id {
+            return Err(RuntimeError::StaleActionFence {
+                reason: format!(
+                    "app_id fence mismatch: action targets '{trimmed}', active bundle is '{}'",
+                    bundle.id
+                ),
+            });
+        }
+    }
+    if let Some(exp_ver) = fenced.expected_version {
+        if exp_ver == 0 || exp_ver != bundle.version {
+            return Err(RuntimeError::StaleActionFence {
+                reason: format!(
+                    "expected_version fence mismatch for '{}': expected v{exp_ver}, active bundle is v{}",
+                    bundle.id, bundle.version
+                ),
+            });
+        }
+    }
+    if let Some(req_gen) = fenced.op_generation {
+        if req_gen == 0 {
+            return Err(RuntimeError::StaleActionFence {
+                reason: "op_generation must be >= 1 when specified".to_string(),
+            });
+        }
+        if let Some(cur_gen) = current_op_generation {
+            if req_gen != cur_gen {
+                return Err(RuntimeError::StaleActionFence {
+                    reason: format!(
+                        "op_generation fence mismatch for '{}': action carries generation {req_gen}, runtime is at generation {cur_gen}",
+                        bundle.id
+                    ),
+                });
+            }
+        }
+    }
+
+    let req = &fenced.request;
     if bundle.id == crate::medical_templates::MedicalTemplateId::ElderEobScamShield.as_str() {
         if let Err(crate::medical_templates::MedicalTemplateError::HalFirewallBlocked {
             target,
@@ -244,6 +367,17 @@ pub fn execute_action_with_peripherals(
     }
 
     let mut store = vault.load_data(&bundle.id)?;
+    let initial_revision = store.revision;
+    if let Some(exp_rev) = fenced.expected_data_revision {
+        if initial_revision != exp_rev {
+            return Err(RuntimeError::StaleActionFence {
+                reason: format!(
+                    "expected_data_revision fence mismatch for '{}': expected rev {exp_rev}, actual rev {initial_revision}",
+                    bundle.id
+                ),
+            });
+        }
+    }
     let mut mutated = false;
     let mut spoken_reply: Option<String> = None;
     let mut export_path: Option<String> = None;
@@ -649,7 +783,7 @@ pub fn execute_action_with_peripherals(
     }
 
     if mutated {
-        vault.save_data(&bundle.id, &store)?;
+        vault.save_data_cas(&bundle.id, Some(initial_revision), &store)?;
     }
 
     let rendered_state = render_app_state(

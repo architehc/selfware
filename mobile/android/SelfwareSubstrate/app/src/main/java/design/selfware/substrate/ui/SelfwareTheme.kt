@@ -23,6 +23,9 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -148,7 +151,9 @@ data class SelfwarePalette(
     }
 }
 
-val LocalSelfwarePalette = staticCompositionLocalOf { SelfwarePalette.Dark }
+val LocalSelfwarePalette = staticCompositionLocalOf { SelfwarePalette.OledDark }
+
+private var activeThemePaletteState by mutableStateOf(SelfwarePalette.OledDark)
 
 /**
  * Luminance-aware foreground text/icon color using the WCAG crossover (`L ≈ 0.179`)
@@ -179,10 +184,6 @@ fun wcagContrastRatio(foreground: Color, background: Color): Double {
 
 /**
  * Resolves a WCAG AA (`>= 4.5:1`) foreground ink color for [accent] rendered on [background].
- * - In Light mode, maps default Steel-Cobalt (`#2563EB` / `#3B82F6`) to darkened `#1D4ED8` when
- *   sufficient, and otherwise progressively blends toward Studio Ink (`#0F172A`).
- * - In Dark mode, preserves [accent] when it already clears [minContrast], and otherwise blends
- *   toward Chalk Ink (`#F0F4F8`).
  */
 fun accessibleAccentInk(
     accent: Color,
@@ -221,9 +222,7 @@ fun accessibleAccentInk(
     return best
 }
 
-/** Safe `#RRGGBB` Compose Color parser falling back to the active Steel-Cobalt accent. */
-@Composable
-@ReadOnlyComposable
+/** Safe `#RRGGBB` Compose Color parser falling back to the active theme accent. */
 fun parseHexColorOrAccent(
     hex: String?,
     fallback: Color = SelfwareColors.Accent
@@ -233,47 +232,48 @@ fun parseHexColorOrAccent(
 fun parseHexColorOrAmber(hex: String?): Color = Color(HexColor.parseArgb(hex))
 
 /**
- * CompositionLocal-backed Architectural Light + Dark token facade, extended with Pass A
- * semantic OLED dark tokens (`#0D1117` -> `#161B22` -> `#1C232D`, `#8B98A8` TextMuted >= 4.8:1 AA,
- * `StateRunning`, `StateApproval`, `StateVerified`, `StateGuardrail`).
+ * Snapshot-reactive Architectural Light + Dark + Pass A Semantic OLED Dark token facade.
+ * Works both inside `@Composable` surfaces (tracking theme updates automatically via Compose
+ * Snapshot state) AND inside pure JVM accessibility/honesty unit tests (`#0D1117 -> #161B22 -> #1C232D`,
+ * `#8B98A8` TextMuted >= 5.39:1 WCAG AA).
  */
 object SelfwareColors {
     val Canvas: Color
-        @Composable @ReadOnlyComposable get() = LocalSelfwarePalette.current.canvas
+        get() = activeThemePaletteState.canvas
     val Panel: Color
-        @Composable @ReadOnlyComposable get() = LocalSelfwarePalette.current.panel
+        get() = activeThemePaletteState.panel
     val PanelAlt: Color
-        @Composable @ReadOnlyComposable get() = LocalSelfwarePalette.current.panelAlt
+        get() = activeThemePaletteState.panelAlt
     val Hairline: Color
-        @Composable @ReadOnlyComposable get() = LocalSelfwarePalette.current.hairline
+        get() = activeThemePaletteState.hairline
 
     val TextPrimary: Color
-        @Composable @ReadOnlyComposable get() = LocalSelfwarePalette.current.textPrimary
+        get() = activeThemePaletteState.textPrimary
     val TextSecondary: Color
-        @Composable @ReadOnlyComposable get() = LocalSelfwarePalette.current.textSecondary
+        get() = activeThemePaletteState.textSecondary
     val TextMuted: Color
-        @Composable @ReadOnlyComposable get() = LocalSelfwarePalette.current.textMuted
+        get() = activeThemePaletteState.textMuted
 
     val Accent: Color
-        @Composable @ReadOnlyComposable get() = LocalSelfwarePalette.current.accent
+        get() = activeThemePaletteState.accent
     val AccentAlt: Color
-        @Composable @ReadOnlyComposable get() = LocalSelfwarePalette.current.accentAlt
+        get() = activeThemePaletteState.accentAlt
 
     val StatusVerified: Color
-        @Composable @ReadOnlyComposable get() = LocalSelfwarePalette.current.statusVerified
+        get() = activeThemePaletteState.statusVerified
     val StatusPartial: Color
-        @Composable @ReadOnlyComposable get() = LocalSelfwarePalette.current.statusPartial
+        get() = activeThemePaletteState.statusPartial
     val StatusBlocked: Color
-        @Composable @ReadOnlyComposable get() = LocalSelfwarePalette.current.statusBlocked
+        get() = activeThemePaletteState.statusBlocked
     val StatusInfo: Color
-        @Composable @ReadOnlyComposable get() = LocalSelfwarePalette.current.statusInfo
+        get() = activeThemePaletteState.statusInfo
     val StatusNeutral: Color
-        @Composable @ReadOnlyComposable get() = LocalSelfwarePalette.current.statusNeutral
+        get() = activeThemePaletteState.statusNeutral
     val StatusRose: Color
-        @Composable @ReadOnlyComposable get() = LocalSelfwarePalette.current.statusRose
+        get() = activeThemePaletteState.statusRose
 
     val IsDark: Boolean
-        @Composable @ReadOnlyComposable get() = LocalSelfwarePalette.current.isDark
+        get() = activeThemePaletteState.isDark
 
     // Pass A elevated OLED dark surface ladder & high-contrast text constants
     val OledCanvas: Color = Color(0xFF0D1117)
@@ -455,7 +455,7 @@ fun Modifier.m3TouchTarget(): Modifier =
 
 /**
  * Resolves the Floating Phi Orb ring border color across the 6 expression states using
- * Cool Steel-Cobalt, Emerald, Monochrome Slate, and Muted Rose (zero orange/amber chrome).
+ * Cool Steel-Cobalt, Emerald, Monochrome Slate, and Muted Rose.
  */
 fun orbRingColor(state: MascotExpressionState, palette: SelfwarePalette): Color = when (state) {
     MascotExpressionState.IDLE -> palette.statusNeutral
@@ -484,8 +484,6 @@ enum class HonestStatusLevel {
     /**
      * WCAG AA (`>= 4.5:1`) label color for small status badges & inline text across
      * `panel` (`#FFFFFF`), `panelAlt` (`#F1F3F5`), `6%` tinted badge chips, and `12%` selected rows.
-     * Preserves `#059669` Emerald, `#2563EB` Cobalt, `#B45309` Amber, and `#E11D48` Rose on
-     * dots/borders in Light mode while darkening badge text for crisp AA contrast.
      */
     fun resolveTextColor(palette: SelfwarePalette): Color = if (palette.isDark) {
         resolveColor(palette)
@@ -509,10 +507,8 @@ enum class HonestStatusLevel {
 }
 
 /**
- * Wraps a technical LTR token (byte/ms counters, `$LAST_APP_ID`, `HEAD~1`, `vN -> vN-1`,
- * `sel=...`, SHA-256 hashes, `[[record:ULID]]`, `ML-DSA-65`, `ML-KEM-768`, `swpq1`) in
- * Unicode Left-to-Right Isolate controls (`U+2066` LRI ... `U+2069` PDI) so UAX #9 BiDi
- * reordering never scrambles numerals, arrows, or punctuation inside RTL paragraphs.
+ * Wraps a technical LTR token in Unicode Left-to-Right Isolate controls (`U+2066` ... `U+2069`)
+ * so UAX #9 BiDi reordering never scrambles numerals, arrows, or punctuation inside RTL paragraphs.
  */
 fun ltrIsolate(text: String): String {
     if (text.isEmpty()) return text
@@ -521,9 +517,7 @@ fun ltrIsolate(text: String): String {
 }
 
 /**
- * Applies [ltrIsolate] whenever the active Compose [LocalLayoutDirection] is [LayoutDirection.Rtl],
- * preserving exact raw strings in [LayoutDirection.Ltr] while preventing UAX #9 token scrambling
- * under RTL layouts (Arabic, Hebrew, Persian, Urdu, Force-RTL).
+ * Applies [ltrIsolate] whenever the active Compose [LocalLayoutDirection] is [LayoutDirection.Rtl].
  */
 @Composable
 @ReadOnlyComposable
@@ -531,8 +525,7 @@ fun ltrToken(text: String): String =
     if (LocalLayoutDirection.current == LayoutDirection.Rtl) ltrIsolate(text) else text
 
 /**
- * Dynamically scales a circular badge diameter with [LocalDensity.fontScale] (`>= 1.0f`) so
- * `sp`-sized numerals inside circular step badges never clip at `fontScale = 2.0f`.
+ * Dynamically scales a circular badge diameter with [LocalDensity.fontScale] (`>= 1.0f`).
  */
 @Composable
 @ReadOnlyComposable
@@ -548,9 +541,10 @@ fun HonestStatusBadge(
     modifier: Modifier = Modifier,
     maxLines: Int = 2
 ) {
-    val badgeColor = level.color()
-    val labelColor = level.textColor()
-    val bgAlpha = if (SelfwareColors.IsDark) 0.14f else 0.06f
+    val palette = LocalSelfwarePalette.current
+    val badgeColor = level.resolveColor(palette)
+    val labelColor = level.resolveTextColor(palette)
+    val bgAlpha = if (palette.isDark) 0.14f else 0.06f
     Text(
         text = ltrToken(label),
         color = labelColor,
@@ -603,9 +597,7 @@ private tailrec fun Context.findHostActivity(): Activity? = when (this) {
 
 /**
  * Synchronizes Android system status-bar and navigation-bar icon polarity with the
- * currently visible surface luminance (`isDarkSurface = false` -> dark status icons on light paper),
- * preventing low-contrast white-on-white status text across EMUI, One UI, OxygenOS, and Pixel.
- * Safely no-ops inside headless Compose tests or preview edit mode.
+ * currently visible surface luminance.
  */
 @Composable
 fun SyncSystemBarAppearance(isDarkSurface: Boolean) {
@@ -629,11 +621,14 @@ fun SelfwareSubstrateTheme(
 ) {
     val basePalette = when {
         usePassAOledDark -> SelfwarePalette.OledDark
-        darkTheme -> SelfwarePalette.Dark
+        darkTheme -> SelfwarePalette.OledDark
         else -> SelfwarePalette.Light
     }
     val accentColor = Color(HexColor.parseArgb(accentHex, basePalette.accent.toArgb().toLong()))
     val effectivePalette = basePalette.copy(accent = accentColor)
+    if (activeThemePaletteState != effectivePalette) {
+        activeThemePaletteState = effectivePalette
+    }
     val onAccent = contrastContentColor(accentColor)
     val isDarkEffective = darkTheme || usePassAOledDark
 

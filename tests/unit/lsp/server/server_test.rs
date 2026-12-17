@@ -84,13 +84,39 @@ fn definition_and_hover_require_same_file_or_unique_global_symbol() {
     let caller_uri = Url::from_file_path(&caller).unwrap().to_string();
 
     // Ambiguous cross-file symbol `shared_name` (defined in both a.rs and b.rs,
-    // not in caller.rs) must return null rather than jumping to an arbitrary file.
+    // not in caller.rs) returns all trusted candidate locations for `definition`
+    // and a structured ambiguous/incomplete error for `hover` rather than `null`.
     let ambig_params = serde_json::json!({
         "textDocument": { "uri": caller_uri },
         "position": { "line": 1, "character": 6 }
     });
-    assert_eq!(server.definition(Some(&ambig_params)).unwrap(), Value::Null);
-    assert_eq!(server.hover(Some(&ambig_params)).unwrap(), Value::Null);
+    let ambig_def = server.definition(Some(&ambig_params)).unwrap();
+    let ambig_locs = ambig_def
+        .as_array()
+        .expect("ambiguous definition must return Location array");
+    assert_eq!(ambig_locs.len(), 2, "{ambig_def}");
+    assert!(
+        ambig_locs
+            .iter()
+            .any(|loc| loc["uri"].as_str().is_some_and(|u| u.ends_with("src/a.rs"))),
+        "{ambig_def}"
+    );
+    assert!(
+        ambig_locs
+            .iter()
+            .any(|loc| loc["uri"].as_str().is_some_and(|u| u.ends_with("src/b.rs"))),
+        "{ambig_def}"
+    );
+    let ambig_hov_err = server
+        .hover(Some(&ambig_params))
+        .expect_err("ambiguous hover must return structured error rather than null");
+    assert!(
+        ambig_hov_err.message.contains("ambiguous definitions"),
+        "{ambig_hov_err:?}"
+    );
+    assert_eq!(ambig_hov_err.data.as_ref().unwrap()["truncated"], true);
+    assert_eq!(ambig_hov_err.data.as_ref().unwrap()["ambiguous"], true);
+    assert_eq!(ambig_hov_err.data.as_ref().unwrap()["file_count"], 2);
 
     // Unique global symbol `unique_target` resolves cleanly to `src/a.rs`.
     let unique_params = serde_json::json!({
@@ -180,15 +206,12 @@ fn workspace_symbols_definition_and_hover_enforce_relative_denied_paths_and_hard
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::create_dir_all(root.join("src")).unwrap();
-    std::fs::create_dir_all(root.join(".claude")).unwrap();
 
     let public_rs = root.join("src/public.rs");
     let secret_rs = root.join("src/secret.rs");
-    let private_rs = root.join(".claude/private.rs");
     let caller_rs = root.join("src/caller.rs");
     std::fs::write(&public_rs, "pub fn public_sym() {}\n").unwrap();
     std::fs::write(&secret_rs, "pub fn secret_sym() {}\n").unwrap();
-    std::fs::write(&private_rs, "pub fn private_sym() {}\n").unwrap();
     std::fs::write(
         &caller_rs,
         "pub fn run() {\n    secret_sym();\n    private_sym();\n    public_sym();\n}\n",
@@ -207,33 +230,58 @@ fn workspace_symbols_definition_and_hover_enforce_relative_denied_paths_and_hard
         "relative denied_paths must block src/secret.rs"
     );
 
-    // `definition` and `hover` must not resolve unique symbols living in denied/private files
-    // (returning `Value::Null` when the workspace symbol index itself is complete).
+    // On a genuinely complete workspace (no pruned child private-discovery dirs),
+    // `definition` and `hover` must refuse symbols living in denied files AND
+    // return a trust-filtered incomplete error rather than a false `Value::Null`.
     let caller_uri = Url::from_file_path(&caller_rs).unwrap().to_string();
     let secret_call_params = serde_json::json!({
         "textDocument": { "uri": caller_uri },
         "position": { "line": 1, "character": 6 }
     });
-    assert_eq!(
-        server_clean.definition(Some(&secret_call_params)).unwrap(),
-        Value::Null
+    let secret_def_err = server_clean
+        .definition(Some(&secret_call_params))
+        .expect_err("trust-filtered definition must return incomplete error rather than null");
+    assert!(
+        secret_def_err.message.contains("trust-filtered"),
+        "{secret_def_err:?}"
     );
-    assert_eq!(
-        server_clean.hover(Some(&secret_call_params)).unwrap(),
-        Value::Null
+    assert_eq!(secret_def_err.data.as_ref().unwrap()["truncated"], true);
+    assert_eq!(secret_def_err.data.as_ref().unwrap()["filtered_out"], 1);
+    assert_eq!(secret_def_err.data.as_ref().unwrap()["raw_matches"], 1);
+    let secret_hov_err = server_clean
+        .hover(Some(&secret_call_params))
+        .expect_err("trust-filtered hover must return incomplete error rather than null");
+    assert!(
+        secret_hov_err.message.contains("trust-filtered"),
+        "{secret_hov_err:?}"
     );
+    assert_eq!(secret_hov_err.data.as_ref().unwrap()["truncated"], true);
+    assert_eq!(secret_hov_err.data.as_ref().unwrap()["filtered_out"], 1);
+    assert_eq!(secret_hov_err.data.as_ref().unwrap()["raw_matches"], 1);
 
+    // Once a child private-discovery directory (`.claude/private.rs`) exists and is pruned,
+    // the workspace symbol index is marked incomplete (Slice 5 Issue 5) so misses report
+    // incomplete-index errors rather than false confirmed `Value::Null` absence.
+    std::fs::create_dir_all(root.join(".claude")).unwrap();
+    let private_rs = root.join(".claude/private.rs");
+    std::fs::write(&private_rs, "pub fn private_sym() {}\n").unwrap();
+    let server_with_private =
+        SelfwareLspServer::with_root_and_safety_config(root.to_path_buf(), safety.clone());
     let private_call_params = serde_json::json!({
         "textDocument": { "uri": caller_uri },
         "position": { "line": 2, "character": 6 }
     });
-    assert_eq!(
-        server_clean.definition(Some(&private_call_params)).unwrap(),
-        Value::Null
+    assert!(
+        server_with_private
+            .definition(Some(&private_call_params))
+            .is_err(),
+        "pruned .claude child dir must mark workspace index incomplete on definition miss"
     );
-    assert_eq!(
-        server_clean.hover(Some(&private_call_params)).unwrap(),
-        Value::Null
+    assert!(
+        server_with_private
+            .hover(Some(&private_call_params))
+            .is_err(),
+        "pruned .claude child dir must mark workspace index incomplete on hover miss"
     );
 
     #[cfg(unix)]
@@ -479,4 +527,244 @@ fn workspace_symbols_marks_non_rust_and_polyglot_workspaces_incomplete_while_pur
     assert_eq!(poly_miss["truncated"], true, "{poly_miss}");
     assert_eq!(poly_miss["incomplete_index"], true, "{poly_miss}");
     assert_eq!(poly_miss["unsupported_symbol_files"], 1, "{poly_miss}");
+}
+
+#[test]
+fn definition_and_hover_check_completeness_on_no_token_and_attach_incomplete_index_on_hits() {
+    // 1. Clean complete workspace: blank-line no-token returns Null; hit omits incomplete_index.
+    let clean_dir = tempfile::tempdir().unwrap();
+    let clean_root = clean_dir.path();
+    std::fs::create_dir_all(clean_root.join(".git")).unwrap();
+    std::fs::write(clean_root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(clean_root.join(".gitignore"), "/target\n").unwrap();
+    std::fs::create_dir_all(clean_root.join("src")).unwrap();
+    let clean_rs = clean_root.join("src/lib.rs");
+    std::fs::write(
+        &clean_rs,
+        "pub fn clean_target() {}\n\npub fn caller() {\n    clean_target();\n}\n",
+    )
+    .unwrap();
+
+    let clean_server = SelfwareLspServer::with_root_and_safety_config(
+        clean_root.to_path_buf(),
+        crate::config::SafetyConfig::default(),
+    );
+    let clean_uri = Url::from_file_path(&clean_rs).unwrap().to_string();
+    let no_token_clean = serde_json::json!({
+        "textDocument": { "uri": clean_uri },
+        "position": { "line": 1, "character": 0 }
+    });
+    assert_eq!(
+        clean_server.definition(Some(&no_token_clean)).unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        clean_server.hover(Some(&no_token_clean)).unwrap(),
+        Value::Null
+    );
+
+    let hit_clean = serde_json::json!({
+        "textDocument": { "uri": clean_uri },
+        "position": { "line": 3, "character": 6 }
+    });
+    let clean_def = clean_server.definition(Some(&hit_clean)).unwrap();
+    assert!(clean_def.get("incomplete_index").is_none(), "{clean_def}");
+    assert!(clean_def.get("truncated").is_none(), "{clean_def}");
+    let clean_hov = clean_server.hover(Some(&hit_clean)).unwrap();
+    assert!(clean_hov.get("incomplete_index").is_none(), "{clean_hov}");
+    assert!(clean_hov.get("truncated").is_none(), "{clean_hov}");
+
+    // 2. Workspace with unlisted nested `.git` gitfile (`gitfile_sub/.git`):
+    //    - nested symbol is not indexed
+    //    - no-token lookup returns incomplete-index error (not Null)
+    //    - definition and hover hits attach `incomplete_index: true` and `truncated: true`
+    let gitfile_dir = tempfile::tempdir().unwrap();
+    let gitfile_root = gitfile_dir.path();
+    std::fs::create_dir_all(gitfile_root.join("src")).unwrap();
+    let main_rs = gitfile_root.join("src/lib.rs");
+    std::fs::write(
+        &main_rs,
+        "pub fn root_target() {}\n\npub fn caller() {\n    root_target();\n    nested_only_sym();\n}\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(gitfile_root.join("gitfile_sub")).unwrap();
+    std::fs::write(
+        gitfile_root.join("gitfile_sub/.git"),
+        "gitdir: ../.git/modules/gitfile_sub\n",
+    )
+    .unwrap();
+    std::fs::write(
+        gitfile_root.join("gitfile_sub/sub.rs"),
+        "pub fn nested_only_sym() {}\n",
+    )
+    .unwrap();
+
+    let gitfile_server = SelfwareLspServer::with_root_and_safety_config(
+        gitfile_root.to_path_buf(),
+        crate::config::SafetyConfig::default(),
+    );
+    let main_uri = Url::from_file_path(&main_rs).unwrap().to_string();
+
+    let no_token_inc = serde_json::json!({
+        "textDocument": { "uri": main_uri },
+        "position": { "line": 1, "character": 0 }
+    });
+    let def_no_tok_err = gitfile_server
+        .definition(Some(&no_token_inc))
+        .expect_err("no-token definition on incomplete index must return structured error");
+    assert_eq!(def_no_tok_err.data.as_ref().unwrap()["truncated"], true);
+    assert_eq!(
+        def_no_tok_err.data.as_ref().unwrap()["incomplete_index"],
+        true
+    );
+
+    let hov_no_tok_err = gitfile_server
+        .hover(Some(&no_token_inc))
+        .expect_err("no-token hover on incomplete index must return structured error");
+    assert_eq!(hov_no_tok_err.data.as_ref().unwrap()["truncated"], true);
+    assert_eq!(
+        hov_no_tok_err.data.as_ref().unwrap()["incomplete_index"],
+        true
+    );
+
+    let nested_miss = serde_json::json!({
+        "textDocument": { "uri": main_uri },
+        "position": { "line": 4, "character": 6 }
+    });
+    assert!(gitfile_server.definition(Some(&nested_miss)).is_err());
+    assert!(gitfile_server.hover(Some(&nested_miss)).is_err());
+
+    let hit_inc = serde_json::json!({
+        "textDocument": { "uri": main_uri },
+        "position": { "line": 3, "character": 6 }
+    });
+    let inc_def = gitfile_server.definition(Some(&hit_inc)).unwrap();
+    assert_eq!(inc_def["incomplete_index"], true, "{inc_def}");
+    assert_eq!(inc_def["truncated"], true, "{inc_def}");
+    assert_eq!(inc_def["data"]["incomplete_index"], true, "{inc_def}");
+
+    let inc_hov = gitfile_server.hover(Some(&hit_inc)).unwrap();
+    assert_eq!(inc_hov["incomplete_index"], true, "{inc_hov}");
+    assert_eq!(inc_hov["truncated"], true, "{inc_hov}");
+    assert_eq!(inc_hov["data"]["incomplete_index"], true, "{inc_hov}");
+}
+
+#[test]
+fn definition_and_hover_surface_trust_filtered_and_ambiguous_candidates_while_true_miss_returns_null(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+
+    let first_rs = root.join("src/first.rs");
+    let second_rs = root.join("src/second.rs");
+    let secret_rs = root.join("src/secret.rs");
+    let caller_rs = root.join("src/caller.rs");
+
+    std::fs::write(
+        &first_rs,
+        "pub fn ambig_two_files() {}\npub fn mixed_trust_sym() {}\n",
+    )
+    .unwrap();
+    std::fs::write(&second_rs, "pub fn ambig_two_files() {}\n").unwrap();
+    std::fs::write(
+        &secret_rs,
+        "pub fn secret_only_sym() {}\npub fn mixed_trust_sym() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &caller_rs,
+        "pub fn entry() {\n    secret_only_sym();\n    mixed_trust_sym();\n    ambig_two_files();\n    truly_absent_fn();\n}\n",
+    )
+    .unwrap();
+
+    let mut safety = crate::config::SafetyConfig::default();
+    safety.denied_paths.push("src/secret.rs".to_string());
+    let server = SelfwareLspServer::with_root_and_safety_config(root.to_path_buf(), safety);
+    let caller_uri = Url::from_file_path(&caller_rs).unwrap().to_string();
+
+    // 1. All matches rejected by `is_trusted_symbol_file` (`src/secret.rs`):
+    //    must return trust-filtered JSON-RPC error, never `Ok(Value::Null)`.
+    let secret_params = serde_json::json!({
+        "textDocument": { "uri": caller_uri },
+        "position": { "line": 1, "character": 6 }
+    });
+    let secret_def_err = server
+        .definition(Some(&secret_params))
+        .expect_err("all-untrusted definition must error, not return null");
+    assert!(secret_def_err.message.contains("trust-filtered"));
+    assert_eq!(secret_def_err.data.as_ref().unwrap()["truncated"], true);
+    assert_eq!(
+        secret_def_err.data.as_ref().unwrap()["trust_filtered"],
+        true
+    );
+    assert_eq!(secret_def_err.data.as_ref().unwrap()["raw_matches"], 1);
+    assert_eq!(secret_def_err.data.as_ref().unwrap()["filtered_out"], 1);
+
+    let secret_hov_err = server
+        .hover(Some(&secret_params))
+        .expect_err("all-untrusted hover must error, not return null");
+    assert!(secret_hov_err.message.contains("trust-filtered"));
+    assert_eq!(secret_hov_err.data.as_ref().unwrap()["truncated"], true);
+    assert_eq!(secret_hov_err.data.as_ref().unwrap()["filtered_out"], 1);
+
+    // 2. Mixed trusted (`src/first.rs`) + untrusted (`src/secret.rs`) candidates:
+    //    must return trust-filtered JSON-RPC error, NEVER a silent single unmarked hit!
+    let mixed_params = serde_json::json!({
+        "textDocument": { "uri": caller_uri },
+        "position": { "line": 2, "character": 6 }
+    });
+    let mixed_def_err = server
+        .definition(Some(&mixed_params))
+        .expect_err("partially trust-filtered definition must not return silent single hit");
+    assert!(mixed_def_err.message.contains("trust-filtered"));
+    assert_eq!(mixed_def_err.data.as_ref().unwrap()["truncated"], true);
+    assert_eq!(mixed_def_err.data.as_ref().unwrap()["raw_matches"], 2);
+    assert_eq!(mixed_def_err.data.as_ref().unwrap()["filtered_out"], 1);
+
+    let mixed_hov_err = server
+        .hover(Some(&mixed_params))
+        .expect_err("partially trust-filtered hover must not return silent single hit");
+    assert!(mixed_hov_err.message.contains("trust-filtered"));
+    assert_eq!(mixed_hov_err.data.as_ref().unwrap()["raw_matches"], 2);
+    assert_eq!(mixed_hov_err.data.as_ref().unwrap()["filtered_out"], 1);
+
+    // 3. Ambiguous 2-file trusted symbol (`src/first.rs` and `src/second.rs`):
+    //    `definition` returns JSON array of both trusted Location objects;
+    //    `hover` returns structured ambiguous error naming 2 files.
+    let ambig_params = serde_json::json!({
+        "textDocument": { "uri": caller_uri },
+        "position": { "line": 3, "character": 6 }
+    });
+    let ambig_def = server.definition(Some(&ambig_params)).unwrap();
+    let locs = ambig_def
+        .as_array()
+        .expect("ambiguous trusted definition must return array of Locations");
+    assert_eq!(locs.len(), 2, "{ambig_def}");
+    assert!(locs[0]["uri"]
+        .as_str()
+        .is_some_and(|u| u.ends_with("src/first.rs")));
+    assert!(locs[1]["uri"]
+        .as_str()
+        .is_some_and(|u| u.ends_with("src/second.rs")));
+
+    let ambig_hov_err = server
+        .hover(Some(&ambig_params))
+        .expect_err("ambiguous trusted hover must return structured error, not null");
+    assert!(
+        ambig_hov_err.message.contains("2 files"),
+        "{ambig_hov_err:?}"
+    );
+    assert_eq!(ambig_hov_err.data.as_ref().unwrap()["truncated"], true);
+    assert_eq!(ambig_hov_err.data.as_ref().unwrap()["ambiguous"], true);
+    assert_eq!(ambig_hov_err.data.as_ref().unwrap()["candidate_count"], 2);
+    assert_eq!(ambig_hov_err.data.as_ref().unwrap()["file_count"], 2);
+
+    // 4. Genuine miss (`raw_matches == 0` on complete index) still returns `Ok(Value::Null)`.
+    let miss_params = serde_json::json!({
+        "textDocument": { "uri": caller_uri },
+        "position": { "line": 4, "character": 6 }
+    });
+    assert_eq!(server.definition(Some(&miss_params)).unwrap(), Value::Null);
+    assert_eq!(server.hover(Some(&miss_params)).unwrap(), Value::Null);
 }

@@ -208,6 +208,8 @@ fn default_version() -> u32 {
 pub enum TaskStatus {
     InProgress,
     Completed,
+    #[serde(rename = "completed_with_caveat")]
+    CompletedWithCaveat,
     Failed,
     Paused,
 }
@@ -465,10 +467,17 @@ pub struct WorkspaceFingerprint {
 impl WorkspaceFingerprint {
     /// Digest recorded for a written path that no longer exists.
     pub const ABSENT: &'static str = "absent";
-    /// Digest recorded for a path that exists but could not be read. Never
-    /// equal to a real digest; an unreadable file on both sides still
-    /// compares equal, so the fingerprint then rests on the other entries.
+    /// Digest recorded for a path that is not a regular file (symlink,
+    /// directory, gitlink, special node) or could not be read. Never compares
+    /// equal to any digest (including itself) in [`Self::differences`], so
+    /// verification credit is always revoked when a path cannot be hashed.
     pub const UNREADABLE: &'static str = "unreadable";
+
+    /// Whether `digest` is a content-verifiable state (a regular-file digest
+    /// or [`Self::ABSENT`]), as opposed to [`Self::UNREADABLE`].
+    pub fn is_verifiable_digest(digest: &str) -> bool {
+        !digest.is_empty() && digest != Self::UNREADABLE && !digest.starts_with("unreadable:")
+    }
 
     /// Fingerprint `written` (paths as the tool log recorded them, relative
     /// ones resolved against `root`) and the HEAD of the repository at
@@ -486,7 +495,7 @@ impl WorkspaceFingerprint {
                 };
                 let digest = match fs::symlink_metadata(&path) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::ABSENT.to_string(),
-                    Ok(meta) if meta.is_file() => {
+                    Ok(meta) if meta.file_type().is_file() => {
                         #[cfg(unix)]
                         let open_res = {
                             use std::os::unix::fs::OpenOptionsExt;
@@ -499,7 +508,10 @@ impl WorkspaceFingerprint {
                         let open_res = fs::File::open(&path);
                         match open_res {
                             Ok(mut file)
-                                if file.metadata().map(|m| m.is_file()).unwrap_or(false) =>
+                                if file
+                                    .metadata()
+                                    .map(|m| m.file_type().is_file())
+                                    .unwrap_or(false) =>
                             {
                                 let mut hasher = Sha256::new();
                                 match std::io::copy(&mut file, &mut hasher) {
@@ -522,7 +534,8 @@ impl WorkspaceFingerprint {
     }
 
     /// Human-readable list of what differs between `self` (stored) and
-    /// `current`, for the resume note. Empty when they are equal.
+    /// `current`, for the resume note. Empty only when every entry is
+    /// verifiable and equal.
     pub fn differences(&self, current: &WorkspaceFingerprint) -> Vec<String> {
         let mut out = Vec::new();
         if self.head != current.head {
@@ -534,7 +547,18 @@ impl WorkspaceFingerprint {
         }
         for (path, digest) in &current.files {
             match self.files.iter().find(|(p, _)| p == path) {
-                Some((_, stored)) if stored == digest => {}
+                Some((_, stored))
+                    if Self::is_verifiable_digest(stored)
+                        && Self::is_verifiable_digest(digest)
+                        && stored == digest => {}
+                Some((_, stored))
+                    if !Self::is_verifiable_digest(stored)
+                        || !Self::is_verifiable_digest(digest) =>
+                {
+                    out.push(format!(
+                        "{path} cannot be content-verified (symlink, directory, gitlink, or unreadable)"
+                    ));
+                }
                 Some(_) => out.push(format!("{path} changed")),
                 None => out.push(format!("{path} was not covered by the fingerprint")),
             }
@@ -793,6 +817,10 @@ pub struct TaskCheckpoint {
     /// (and on checkpoints written before the field existed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_task_description: Option<String>,
+    /// Monotonic capability-dropping session taint state (`ML-04`), carried across
+    /// checkpoint saves and resumes until an interactive foreground prompt declassifies it.
+    #[serde(default)]
+    pub session_taint: crate::safety::taint_airlock::SessionTaintState,
 }
 
 /// The endpoint as a checkpoint may store it: scheme, host, port and path,
@@ -877,7 +905,10 @@ impl TaskCheckpoint {
         let max_cost_usd = (self.max_cost_usd != base.max_cost_usd)
             .then_some(self.max_cost_usd)
             .flatten();
-        if self.task_start_head != base.task_start_head
+        // Force a full checkpoint write whenever session taint transitions so
+        // resume always restores exact taint provenance.
+        if self.session_taint != base.session_taint
+            || self.task_start_head != base.task_start_head
             || self.task_start_tree != base.task_start_tree
             || self.run_endpoint != base.run_endpoint
             || self.run_model != base.run_model
@@ -1202,6 +1233,7 @@ impl TaskCheckpoint {
             run_endpoint: None,
             run_model: None,
             original_task_description: None,
+            session_taint: crate::safety::taint_airlock::SessionTaintState::default(),
         }
     }
 
@@ -3326,8 +3358,7 @@ impl CheckpointManager {
         Ok(())
     }
 
-    /// Check if a checkpoint exists (test helper)
-    #[cfg(test)]
+    /// Check if a checkpoint exists on disk.
     pub fn exists(&self, task_id: &str) -> bool {
         self.checkpoint_path(task_id)
             .map(|p| p.exists())
@@ -3572,5 +3603,103 @@ mod slice10_ancestor_symlink_tests {
             !outside.join("checkpoints").exists(),
             "outside/checkpoints must NOT be created through a symlinked ancestor"
         );
+    }
+}
+
+#[cfg(test)]
+mod session_taint_checkpoint_tests {
+    use super::*;
+    use crate::safety::taint_airlock::TaintKind;
+
+    #[test]
+    fn task_checkpoint_persists_session_taint_and_defaults_legacy_payloads() {
+        let mut cp = TaskCheckpoint::new("taint-task".to_string(), "test taint".to_string());
+        assert!(!cp.session_taint.is_tainted());
+
+        let base = cp.clone();
+        cp.session_taint.mark(
+            TaintKind::UntrustedExternalIngested,
+            "http_request(https://example.com)",
+        );
+        cp.set_step(1);
+
+        // Taint transition forces a full checkpoint write (`compute_delta` -> `None`)
+        // so taint provenance is never dropped across incremental delta saves.
+        assert!(cp.compute_delta(&base).is_none());
+
+        let encoded = serde_json::to_value(&cp).unwrap();
+        let decoded: TaskCheckpoint = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(decoded.session_taint, cp.session_taint);
+
+        let mut legacy = encoded;
+        legacy.as_object_mut().unwrap().remove("session_taint");
+        let legacy_decoded: TaskCheckpoint = serde_json::from_value(legacy).unwrap();
+        assert!(!legacy_decoded.session_taint.is_tainted());
+    }
+
+    #[test]
+    fn checkpoint_manager_persists_both_taint_axes_and_provenance_across_full_and_delta_saves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = CheckpointManager::new(dir.path().to_path_buf()).expect("manager");
+
+        // 1. Save clean initial checkpoint.
+        let mut cp = TaskCheckpoint::new(
+            "taint-disk-roundtrip".to_string(),
+            "verify taint persistence".to_string(),
+        );
+        cp.set_messages(vec![Message::user("start task")]);
+        manager.save(&cp).expect("initial save");
+
+        // 2. Latch external untrusted taint + save incrementally (forces full base rewrite).
+        cp.session_taint.mark(
+            TaintKind::UntrustedExternalIngested,
+            "http_request(https://untrusted.example/feed)",
+        );
+        cp.set_step(1);
+        manager.save(&cp).expect("external taint save");
+
+        // 3. Latch personal outside-workspace taint + save incrementally.
+        cp.session_taint.mark(
+            TaintKind::PersonalOutsideWorkspaceIngested,
+            "file_read(/Users/alice/private_notes.txt)",
+        );
+        cp.set_step(2);
+        manager.save(&cp).expect("combined taint save");
+
+        // 4. Advance step without changing taint so a `.delta.jsonl` append runs on top.
+        cp.set_messages(vec![
+            Message::user("start task"),
+            Message::assistant("continuing after taint"),
+        ]);
+        cp.set_step(3);
+        manager.save(&cp).expect("post-taint delta save");
+
+        // 5. Inspect raw JSON envelope on disk and reload through a fresh CheckpointManager.
+        let raw_disk = std::fs::read_to_string(dir.path().join("taint-disk-roundtrip.json"))
+            .expect("checkpoint file on disk");
+        let envelope: serde_json::Value = serde_json::from_str(&raw_disk).expect("envelope json");
+        let disk_taint = &envelope["payload"]["session_taint"];
+        assert_eq!(disk_taint["untrusted_external_ingested"], true);
+        assert_eq!(disk_taint["personal_outside_workspace_ingested"], true);
+        let disk_prov = disk_taint["provenance"]
+            .as_array()
+            .expect("provenance array");
+        assert_eq!(disk_prov.len(), 2);
+        assert!(disk_prov
+            .iter()
+            .any(|v| v.as_str() == Some("http_request(https://untrusted.example/feed)")));
+        assert!(disk_prov
+            .iter()
+            .any(|v| v.as_str() == Some("file_read(/Users/alice/private_notes.txt)")));
+
+        let fresh_manager = CheckpointManager::new(dir.path().to_path_buf()).expect("fresh mgr");
+        let loaded = fresh_manager
+            .load("taint-disk-roundtrip")
+            .expect("load checkpoint");
+        assert_eq!(loaded.current_step, 3);
+        assert!(loaded
+            .session_taint
+            .has_combined_external_and_personal_taint());
+        assert_eq!(loaded.session_taint.provenance, cp.session_taint.provenance);
     }
 }

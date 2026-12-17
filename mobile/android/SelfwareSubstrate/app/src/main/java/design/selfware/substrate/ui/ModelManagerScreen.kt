@@ -47,6 +47,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import design.selfware.substrate.bridge.AirGapNetworkController
 import design.selfware.substrate.bridge.AirGapTransferPolicyController
 import design.selfware.substrate.bridge.InferenceMode
 import design.selfware.substrate.bridge.LoadedModelsReport
@@ -500,6 +501,8 @@ internal fun verifyAndInstallDownloadedPartFile(
         }
 
         try {
+            // Stage full bytes onto a same-directory temporary sibling and fsync BEFORE touching finalPath,
+            // eliminating any cross-volume O_TRUNC truncation window on the installed GGUF.
             siblingCopier(stagedPath, siblingTmpPath)
             check(
                 !Files.isSymbolicLink(siblingTmpPath) &&
@@ -597,10 +600,12 @@ private fun fsyncDirectoryBestEffort(dirPath: Path) {
 
 /**
  * Android Model Manager combining:
- * - Pass C Endpoint & Hardware Pill (`models_endpoint_pill`), 4 Zero-Key Boot Recipe Cards (`models_recipe_*`),
- *   and `Pair Desktop LAN Node` sheet (`models_lan_pair_input`, `models_lan_pair_submit`),
+ * - Endpoint & Hardware Pill (`models_endpoint_pill`), 4 Zero-Key Boot Recipe Cards (`models_recipe_*`),
+ *   and `Pair Desktop LAN Node` sheet (`models_lan_pair_input`, `models_lan_pair_submit`) supporting
+ *   both StrongBox/TEE `DeviceMeshHubClient` (`POST /api/mesh/pair`) and `meshParsePairingUri`,
  * - Live Rust `sw_mobile_evaluate_model_compatibility_json` 10-model compatibility evaluations (`MedGemma 2 E4B` + extended catalog),
- * - Authoritative `AirGapTransferPolicyController` (`P0 #2`) so engaging `airGapHardLock` immediately aborts active transfers!
+ * - Unified `AirGapNetworkController` + `AirGapTransferPolicyController` (`P0 #2`) so engaging `airGapHardLock`
+ *   immediately cancels active transfers and awaits quiescence!
  */
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -608,7 +613,7 @@ fun ModelManagerScreen(
     modelsDir: File,
     airGapHardLock: Boolean,
     modelsReport: LoadedModelsReport? = null,
-    inferenceMode: InferenceMode = if (modelsReport?.isNeuralLiveReady == true) {
+    inferenceMode: InferenceMode = if (modelsReport?.isVerifiedNeuralLiveReady == true) {
         InferenceMode.NEURAL_LIVE
     } else {
         InferenceMode.OFFLINE_DETERMINISTIC
@@ -619,6 +624,8 @@ fun ModelManagerScreen(
     onEvaluateCompatibility: (() -> Unit)? = null,
     pairedEndpoint: String? = null,
     onPairDesktopUri: ((String) -> Result<String>)? = null,
+    onPairDesktopUriSuspend: (suspend (String) -> Result<String>)? = null,
+    networkController: AirGapNetworkController = AirGapNetworkController.shared,
     transferPolicyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global
 ) {
     val context = LocalContext.current
@@ -629,20 +636,25 @@ fun ModelManagerScreen(
     var showLanPairingSheet by remember { mutableStateOf(false) }
     var pairingUriInput by remember { mutableStateOf("") }
     var pairingStatusMessage by remember { mutableStateOf<String?>(null) }
+    var isPairingInFlight by remember { mutableStateOf(false) }
     var localPairedEndpoint by remember(pairedEndpoint) { mutableStateOf(pairedEndpoint) }
     var recipeHintMessage by remember { mutableStateOf<String?>(null) }
 
-    // P0 #2: Authoritatively synchronize AirGapTransferPolicyController whenever airGapHardLock changes.
+    // P0 #2: Authoritatively synchronize both AirGapNetworkController and AirGapTransferPolicyController.
     LaunchedEffect(airGapHardLock) {
         if (airGapHardLock) {
-            val receipt = withContext(Dispatchers.IO) {
-                transferPolicyController.engageHardLockAndAwaitQuiescence()
-            }
-            if (receipt.cancelledCount > 0) {
-                recipeHintMessage =
-                    "Air-Gap Hard Lock engaged: aborted ${receipt.cancelledCount} active transfer(s) (remaining=${receipt.activeRemaining})."
+            withContext(Dispatchers.IO) {
+                networkController.engageHardLock()
+                val receipt = transferPolicyController.engageHardLockAndAwaitQuiescence()
+                if (receipt.cancelledCount > 0) {
+                    withContext(Dispatchers.Main) {
+                        recipeHintMessage =
+                            "Air-Gap Hard Lock engaged: aborted ${receipt.cancelledCount} active transfer(s) (remaining=${receipt.activeRemaining})."
+                    }
+                }
             }
         } else {
+            networkController.unlockPrivateLanWindow()
             transferPolicyController.setAirGapMode(hardLock = false, allowDownloadsOrLan = true)
         }
     }
@@ -719,6 +731,23 @@ fun ModelManagerScreen(
     }
     val effectivePairedEndpoint = pairedEndpoint ?: localPairedEndpoint
 
+    fun launchControlledModelDownload(entry: AndroidModelCatalogEntry) {
+        scope.launch {
+            downloadResumableSha256(
+                entry = entry,
+                modelsDir = modelsDir,
+                networkController = networkController,
+                transferPolicyController = transferPolicyController
+            ) { next ->
+                states[entry.id] = next
+                if (next is ModelDownloadState.Installed && next.verified) {
+                    SelfwareHaptics.milestoneVerified(view)
+                    onModelsChanged()
+                }
+            }
+        }
+    }
+
     Column(
         modifier = modifier
             .imePadding()
@@ -766,7 +795,11 @@ fun ModelManagerScreen(
                     HonestStatusBadge(tierLabel, tierLevel, modifier = Modifier.align(Alignment.CenterVertically))
                 }
 
-                val runtimeMode = if (inferenceMode == InferenceMode.NEURAL_LIVE || modelsReport?.isNeuralLiveReady == true) {
+                val runtimeMode = if (inferenceMode == InferenceMode.NEURAL_LIVE &&
+                    modelsReport?.routerVerified != false
+                ) {
+                    InferenceMode.NEURAL_LIVE
+                } else if (modelsReport?.isVerifiedNeuralLiveReady == true) {
                     InferenceMode.NEURAL_LIVE
                 } else {
                     InferenceMode.OFFLINE_DETERMINISTIC
@@ -779,7 +812,7 @@ fun ModelManagerScreen(
                 ) {
                     HonestStatusBadge(
                         label = InferenceMode.formatComputeBadge(runtimeMode, modelsReport?.backend),
-                        level = if (runtimeMode == InferenceMode.NEURAL_LIVE) HonestStatusLevel.VERIFIED else HonestStatusLevel.NEUTRAL,
+                        level = if (runtimeMode == InferenceMode.NEURAL_LIVE) HonestStatusLevel.VERIFIED else HonestStatusLevel.PARTIAL,
                         modifier = Modifier.align(Alignment.CenterVertically)
                     )
                     Text(
@@ -792,7 +825,7 @@ fun ModelManagerScreen(
 
                 if (modelsReport != null) {
                     Text(
-                        text = "Residency · ${modelsReport.residency} · KV ${modelsReport.kvPrecision.name}",
+                        text = "Residency · ${modelsReport.residency} · KV ${modelsReport.kvPrecision?.name ?: "UNMEASURED"}",
                         style = SelfwareTypography.MonoCode,
                         color = SelfwareColors.TextMuted
                     )
@@ -835,7 +868,7 @@ fun ModelManagerScreen(
                 ),
                 border = BorderStroke(
                     width = if (isSelected) 1.5.dp else 1.dp,
-                    color = if (isSelected) SelfwareColors.Accent else SelfwareColors.Hairline
+                    color = if (isSelected) SelfwareColors.PhiAmber else SelfwareColors.Hairline
                 ),
                 shape = RoundedCornerShape(SelfwareMetrics.CardRadius),
                 modifier = Modifier
@@ -846,15 +879,16 @@ fun ModelManagerScreen(
                         SelfwareHaptics.selection(view)
                         selectedRecipeId = recipe.id
                         recipeHintMessage = null
+                        val effectiveLocked = airGapHardLock || transferPolicyController.isHardLocked || networkController.isHardLocked
                         if (recipe.isLanOffload) {
-                            if (airGapHardLock || transferPolicyController.isHardLocked) {
+                            if (airGapHardLock) {
                                 SelfwareHaptics.milestoneGuardrail(view)
                                 recipeHintMessage =
                                     "Air-Gap Hard Lock active — unlock in Privacy Ledger before pairing a Desktop LAN node."
                             } else {
                                 showLanPairingSheet = true
                             }
-                        } else if (airGapHardLock || transferPolicyController.isHardLocked) {
+                        } else if (effectiveLocked) {
                             SelfwareHaptics.milestoneGuardrail(view)
                             recipeHintMessage =
                                 "Selected ${recipe.title}. Air-Gap Hard Lock blocks network download — unlock in Privacy or sideload GGUF."
@@ -867,19 +901,7 @@ fun ModelManagerScreen(
                                     current is ModelDownloadState.NotInstalled &&
                                     compat?.status != ModelCompatibilityStatus.INCOMPATIBLE
                                 ) {
-                                    scope.launch {
-                                        downloadResumableSha256(
-                                            entry = catalogEntry,
-                                            modelsDir = modelsDir,
-                                            policyController = transferPolicyController
-                                        ) { next ->
-                                            states[catalogEntry.id] = next
-                                            if (next is ModelDownloadState.Installed && next.verified) {
-                                                SelfwareHaptics.milestoneVerified(view)
-                                                onModelsChanged()
-                                            }
-                                        }
-                                    }
+                                    launchControlledModelDownload(catalogEntry)
                                 }
                             }
                         }
@@ -909,7 +931,7 @@ fun ModelManagerScreen(
                                     modifier = Modifier
                                         .size(8.dp)
                                         .clip(CircleShape)
-                                        .background(SelfwareColors.Accent)
+                                        .background(SelfwareColors.PhiAmber)
                                 )
                             }
                         }
@@ -960,14 +982,12 @@ fun ModelManagerScreen(
         DefaultAndroidModelCohort.forEach { entry ->
             val state = states[entry.id] ?: ModelDownloadState.NotInstalled
             val compat = compatById[entry.id]
-            val effectiveLocked = airGapHardLock || transferPolicyController.isHardLocked
+            val effectiveLocked = airGapHardLock || transferPolicyController.isHardLocked || networkController.isHardLocked
             val downloadBlocked = effectiveLocked || compat?.status == ModelCompatibilityStatus.INCOMPATIBLE
             val (badgeLabel, badgeLevel) = when (compat?.status) {
                 ModelCompatibilityStatus.COMPATIBLE -> "COMPATIBLE" to HonestStatusLevel.VERIFIED
                 ModelCompatibilityStatus.TIGHT -> "TIGHT" to HonestStatusLevel.PARTIAL
                 ModelCompatibilityStatus.INCOMPATIBLE -> "INCOMPATIBLE" to HonestStatusLevel.BLOCKED
-                // AGENTS.md Rule 3: never render an optimistic green "FITS" badge before
-                // the live Rust hardware/RAM compatibility probe completes.
                 null -> "PROBING RAM…" to HonestStatusLevel.PARTIAL
             }
             Card(
@@ -1011,21 +1031,7 @@ fun ModelManagerScreen(
                         compat = compat,
                         downloadBlocked = downloadBlocked,
                         modelsDir = modelsDir,
-                        onLaunchDownload = {
-                            scope.launch {
-                                downloadResumableSha256(
-                                    entry = entry,
-                                    modelsDir = modelsDir,
-                                    policyController = transferPolicyController
-                                ) { next ->
-                                    states[entry.id] = next
-                                    if (next is ModelDownloadState.Installed && next.verified) {
-                                        SelfwareHaptics.milestoneVerified(view)
-                                        onModelsChanged()
-                                    }
-                                }
-                            }
-                        },
+                        onLaunchDownload = { launchControlledModelDownload(entry) },
                         onBlockedFailure = { reason ->
                             SelfwareHaptics.milestoneGuardrail(view)
                             states[entry.id] = ModelDownloadState.Failed(reason)
@@ -1105,7 +1111,7 @@ fun ModelManagerScreen(
         (MedGemmaPinnedModelCohort + ExtendedBenchmarkModelCohort).forEach { entry ->
             val state = states[entry.id] ?: ModelDownloadState.NotInstalled
             val compat = compatById[entry.id]
-            val effectiveLocked = airGapHardLock || transferPolicyController.isHardLocked
+            val effectiveLocked = airGapHardLock || transferPolicyController.isHardLocked || networkController.isHardLocked
             val downloadBlocked = effectiveLocked || compat?.status == ModelCompatibilityStatus.INCOMPATIBLE
             Card(
                 colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
@@ -1157,21 +1163,7 @@ fun ModelManagerScreen(
                             compat = compat,
                             downloadBlocked = downloadBlocked,
                             modelsDir = modelsDir,
-                            onLaunchDownload = {
-                                scope.launch {
-                                    downloadResumableSha256(
-                                        entry = entry,
-                                        modelsDir = modelsDir,
-                                        policyController = transferPolicyController
-                                    ) { next ->
-                                        states[entry.id] = next
-                                        if (next is ModelDownloadState.Installed && next.verified) {
-                                            SelfwareHaptics.milestoneVerified(view)
-                                            onModelsChanged()
-                                        }
-                                    }
-                                }
-                            },
+                            onLaunchDownload = { launchControlledModelDownload(entry) },
                             onBlockedFailure = { reason ->
                                 SelfwareHaptics.milestoneGuardrail(view)
                                 states[entry.id] = ModelDownloadState.Failed(reason)
@@ -1183,7 +1175,7 @@ fun ModelManagerScreen(
         }
     }
 
-    // Pass C: Pair Desktop LAN Node Sheet (governed by AirGapTransferPolicyController + P0 #4 validator)
+    // Pass C: Pair Desktop LAN Node Sheet (governed by AirGapNetworkController + AirGapTransferPolicyController + P0 #4 validator)
     if (showLanPairingSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
         ModalBottomSheet(
@@ -1234,52 +1226,81 @@ fun ModelManagerScreen(
                 Button(
                     onClick = {
                         SelfwareHaptics.tap(view)
-                        if (airGapHardLock || transferPolicyController.isHardLocked) {
+                        fun formatBlockedError(raw: String?): String {
+                            val msg = raw?.takeIf { it.isNotBlank() } ?: "Invalid LAN pairing URI."
+                            return if (msg.contains("Blocked", ignoreCase = false)) msg else "Blocked: $msg"
+                        }
+
+                        if (airGapHardLock || transferPolicyController.isHardLocked || networkController.isHardLocked) {
                             SelfwareHaptics.milestoneGuardrail(view)
                             pairingStatusMessage = "Blocked by Air-Gap Hard Lock (0 B egress)."
                         } else {
                             val trimmedInput = pairingUriInput.trim()
-                            val handler = onPairDesktopUri
-                            if (handler != null) {
-                                handler(trimmedInput)
-                                    .onSuccess { summary ->
-                                        SelfwareHaptics.milestoneVerified(view)
-                                        pairingStatusMessage = summary
-                                        showLanPairingSheet = false
+                            val asyncHandler = onPairDesktopUriSuspend
+                            val syncHandler = onPairDesktopUri
+                            when {
+                                asyncHandler != null -> {
+                                    isPairingInFlight = true
+                                    pairingStatusMessage = "Enrolling StrongBox/TEE P-256 key & posting /api/mesh/pair…"
+                                    scope.launch {
+                                        val result = runCatching { asyncHandler(trimmedInput) }
+                                            .getOrElse { Result.failure(it) }
+                                        isPairingInFlight = false
+                                        result.onSuccess { summary ->
+                                            SelfwareHaptics.milestoneVerified(view)
+                                            pairingStatusMessage = summary
+                                            showLanPairingSheet = false
+                                        }.onFailure { err ->
+                                            SelfwareHaptics.milestoneGuardrail(view)
+                                            pairingStatusMessage = formatBlockedError(err.message)
+                                        }
                                     }
-                                    .onFailure { err ->
-                                        SelfwareHaptics.milestoneGuardrail(view)
-                                        pairingStatusMessage = err.message ?: "Invalid LAN pairing URI."
-                                    }
-                            } else {
-                                scope.launch {
-                                    val parsedResult = withContext(Dispatchers.IO) {
-                                        runCatching { SelfwareCoreJni.meshParsePairingUri(trimmedInput) }
-                                    }
-                                    parsedResult.onSuccess { parsed ->
-                                        SelfwareHaptics.milestoneVerified(view)
-                                        localPairedEndpoint = parsed.endpoint
-                                        pairingStatusMessage = "Paired verified LAN peer ${parsed.endpoint} (fp:${parsed.fingerprint.take(12)})"
-                                        showLanPairingSheet = false
-                                    }.onFailure { err ->
-                                        SelfwareHaptics.milestoneGuardrail(view)
-                                        pairingStatusMessage = err.message ?: "Invalid LAN pairing URI."
+                                }
+                                syncHandler != null -> {
+                                    syncHandler(trimmedInput)
+                                        .onSuccess { summary ->
+                                            SelfwareHaptics.milestoneVerified(view)
+                                            pairingStatusMessage = summary
+                                            showLanPairingSheet = false
+                                        }
+                                        .onFailure { err ->
+                                            SelfwareHaptics.milestoneGuardrail(view)
+                                            pairingStatusMessage = formatBlockedError(err.message)
+                                        }
+                                }
+                                else -> {
+                                    scope.launch {
+                                        val parsedResult = withContext(Dispatchers.IO) {
+                                            runCatching { SelfwareCoreJni.meshParsePairingUri(trimmedInput) }
+                                        }
+                                        parsedResult.onSuccess { parsed ->
+                                            SelfwareHaptics.milestoneVerified(view)
+                                            localPairedEndpoint = parsed.endpoint
+                                            pairingStatusMessage = "Paired verified LAN peer ${parsed.endpoint} (fp:${parsed.fingerprint.take(12)})"
+                                            showLanPairingSheet = false
+                                        }.onFailure { err ->
+                                            SelfwareHaptics.milestoneGuardrail(view)
+                                            pairingStatusMessage = formatBlockedError(err.message)
+                                        }
                                     }
                                 }
                             }
                         }
                     },
-                    enabled = pairingUriInput.isNotBlank(),
+                    enabled = pairingUriInput.isNotBlank() && !isPairingInFlight,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = SelfwareColors.Accent,
-                        contentColor = contrastContentColor(SelfwareColors.Accent)
+                        containerColor = SelfwareColors.PhiAmber,
+                        contentColor = contrastContentColor(SelfwareColors.PhiAmber)
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
                         .m3TouchTarget()
                         .testTag("models_lan_pair_submit")
                 ) {
-                    Text("Verify & Sign LAN Handshake", style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        if (isPairingInFlight) "Pairing Over LAN…" else "Verify & Pair Desktop Node",
+                        style = MaterialTheme.typography.labelLarge
+                    )
                 }
             }
         }
@@ -1299,7 +1320,7 @@ private fun ModelDownloadActionArea(
 ) {
     when (state) {
         ModelDownloadState.NotInstalled -> {
-            val btnContainer = if (downloadBlocked) SelfwareColors.TextMuted else SelfwareColors.Accent
+            val btnContainer = if (downloadBlocked) SelfwareColors.TextMuted else SelfwareColors.PhiAmber
             Button(
                 onClick = {
                     if (effectiveLocked) {
@@ -1328,7 +1349,8 @@ private fun ModelDownloadActionArea(
                         effectiveLocked -> "Air-Gap Locked (Unlock to Download)"
                         compat?.status == ModelCompatibilityStatus.INCOMPATIBLE -> "Incompatible With This Device"
                         else -> "Download & Verify SHA-256"
-                    }
+                    },
+                    style = MaterialTheme.typography.labelLarge
                 )
             }
         }
@@ -1337,7 +1359,7 @@ private fun ModelDownloadActionArea(
             LinearProgressIndicator(
                 progress = { state.progress },
                 modifier = Modifier.fillMaxWidth(),
-                color = SelfwareColors.Accent
+                color = SelfwareColors.PhiAmber
             )
             Text(
                 text = String.format(Locale.US, "Downloading %.0f%% (HTTP Range Resumable)", state.progress * 100f),
@@ -1447,6 +1469,87 @@ private suspend fun emitDownloadState(
     }
 }
 
+/**
+ * Controlled model downloader integrated with unified [AirGapNetworkController] (supporting
+ * controlled HuggingFace CDN redirects + active task quiescence) and [AirGapTransferPolicyController].
+ */
+internal suspend fun downloadResumableSha256(
+    entry: AndroidModelCatalogEntry,
+    modelsDir: File,
+    networkController: AirGapNetworkController,
+    transferPolicyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global,
+    onState: (ModelDownloadState) -> Unit
+) = withContext(Dispatchers.IO) {
+    val activeJob = currentCoroutineContext()[Job]
+    val policyHandle = transferPolicyController.beginTransfer(
+        purpose = "gguf_download:${entry.id}",
+        url = entry.downloadUrl,
+        job = activeJob
+    )
+    if (policyHandle == null || networkController.isHardLocked) {
+        policyHandle?.close()
+        emitDownloadState(
+            ModelDownloadState.Failed("Blocked by Air-Gap Hard Lock policy controller (0 B egress)."),
+            onState
+        )
+        return@withContext
+    }
+
+    try {
+        policyHandle.executeTransfer { tx ->
+            if (entry.expectedSha256.trim().isEmpty()) {
+                emitDownloadState(ModelDownloadState.Failed("Missing pinned expected SHA-256."), onState)
+                return@executeTransfer
+            }
+            val modelsDirPath = modelsDir.toPath()
+            if (Files.isSymbolicLink(modelsDirPath)) {
+                emitDownloadState(ModelDownloadState.Failed("Refusing symbolic link models directory."), onState)
+                return@executeTransfer
+            }
+            modelsDir.mkdirs()
+            val partFile = File(modelsDir, "${entry.filename}.part")
+            val finalFile = File(modelsDir, entry.filename)
+            if (Files.isSymbolicLink(partFile.toPath()) || Files.isSymbolicLink(finalFile.toPath())) {
+                emitDownloadState(ModelDownloadState.Failed("Refusing symbolic link at ${entry.filename}."), onState)
+                return@executeTransfer
+            }
+
+            tx.ensurePermittedOrThrow()
+            networkController.downloadPinnedModelToFile(
+                modelId = entry.id,
+                downloadUrl = entry.downloadUrl,
+                partFile = partFile,
+                fallbackApproxBytes = entry.approxSizeBytes,
+                allowControlledHuggingFaceCdnRedirect = true
+            ) { written, totalExpected ->
+                tx.ensurePermittedOrThrow()
+                val ratio = (written.toFloat() / totalExpected.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+                onState(ModelDownloadState.Downloading(ratio))
+            }
+
+            tx.ensurePermittedOrThrow()
+            emitDownloadState(ModelDownloadState.VerifyingSha256, onState)
+            val outcome = verifyAndInstallDownloadedPartFile(entry, partFile, finalFile)
+            emitDownloadState(outcome, onState)
+        }
+    } catch (cancelled: CancellationException) {
+        emitDownloadState(ModelDownloadState.Failed("Aborted by Air-Gap Hard Lock."), onState)
+        throw cancelled
+    } catch (sec: SecurityException) {
+        emitDownloadState(ModelDownloadState.Failed(sec.message ?: "Aborted by Air-Gap Hard Lock."), onState)
+    } catch (e: Exception) {
+        val msg = if (policyHandle.isCancelled || transferPolicyController.isHardLocked || networkController.isHardLocked) {
+            "Aborted by Air-Gap Hard Lock."
+        } else {
+            e.message ?: "Download failed"
+        }
+        emitDownloadState(ModelDownloadState.Failed(msg), onState)
+    }
+}
+
+/**
+ * Custom-[connectionFactory] resumable SHA-256 downloader governed by [AirGapTransferPolicyController] (`P0 #2`).
+ */
 internal suspend fun downloadResumableSha256(
     entry: AndroidModelCatalogEntry,
     modelsDir: File,

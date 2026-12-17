@@ -14,12 +14,23 @@ use crate::errors::ApiError;
 /// Semaphore to limit concurrent streaming API tasks to prevent resource exhaustion.
 static STREAM_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(100));
 
+/// Hard default raw response byte ceiling (64 MiB) for SSE and non-streaming
+/// provider responses so a runaway or malicious server cannot flood unbounded memory.
+pub const DEFAULT_MAIN_STREAM_RESPONSE_BYTE_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Hard default raw byte ceiling (8 MiB) for a single newline-free SSE line so
+/// an unterminated line cannot grow unboundedly before hitting the stream cap.
+pub const DEFAULT_MAX_SSE_LINE_BYTES: usize = 8 * 1024 * 1024;
+
 fn observe_attempt(attempt: &Option<super::usage::AttemptGuard>, chunk: &StreamChunk) {
     if let Some(attempt) = attempt {
         match chunk {
             StreamChunk::Usage(usage, coverage) => {
-                let effective = if usage.is_complete_for_budget() {
-                    *coverage
+                let effective = if usage.has_any_tokens() {
+                    super::usage::UsageCoverage {
+                        total: coverage.total && usage.total_tokens > 0,
+                        ..*coverage
+                    }
                 } else {
                     super::usage::UsageCoverage::default()
                 };
@@ -139,9 +150,11 @@ pub struct StreamingResponse {
     /// stop only when THIS instant has passed.
     run_deadline: Option<Instant>,
     wall_limit_secs: Option<u64>,
-    /// Raw response byte ceiling, including SSE framing. `None` preserves the
-    /// ordinary streaming client's existing behavior.
-    response_byte_limit: Option<usize>,
+    /// Raw response byte ceiling, including SSE framing. Always bounded (defaults
+    /// to [`DEFAULT_MAIN_STREAM_RESPONSE_BYTE_LIMIT`]).
+    response_byte_limit: usize,
+    /// Maximum raw bytes buffered in a single newline-free SSE line.
+    max_sse_line_bytes: usize,
     /// Optional longer timeout for the VERY FIRST SSE chunk after HTTP headers
     /// arrive (when a reverse proxy flushed headers early while the backend is
     /// still prefilling a large prompt).
@@ -196,7 +209,8 @@ impl StreamingResponse {
             call_cap_secs: None,
             run_deadline: None,
             wall_limit_secs: None,
-            response_byte_limit: None,
+            response_byte_limit: DEFAULT_MAIN_STREAM_RESPONSE_BYTE_LIMIT,
+            max_sse_line_bytes: DEFAULT_MAX_SSE_LINE_BYTES,
             first_chunk_timeout: None,
             adaptive_token_budget: None,
             speed_tracker: None,
@@ -241,9 +255,20 @@ impl StreamingResponse {
         self
     }
 
-    pub(crate) fn with_response_byte_limit(mut self, limit: Option<usize>) -> Self {
-        self.response_byte_limit = limit;
+    pub(crate) fn with_response_byte_limit(mut self, limit: usize) -> Self {
+        self.response_byte_limit = limit.max(1);
         self
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_max_sse_line_bytes(mut self, limit: usize) -> Self {
+        self.max_sse_line_bytes = limit.max(1);
+        self
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn response_byte_limit(&self) -> usize {
+        self.response_byte_limit
     }
 
     pub(crate) fn with_first_chunk_timeout(mut self, timeout: Option<Duration>) -> Self {
@@ -325,10 +350,17 @@ impl StreamingResponse {
                 started,
             });
             let prior_usage = super::usage::aggregate_receipts(&self.prior_attempts);
+            let prior_missing_total = self
+                .prior_attempts
+                .iter()
+                .any(super::usage::UsageReceipt::has_unreported_total);
             let response_url = self.response.url().as_str().to_string();
             let mut stream = self.response.bytes_stream();
-            let mut buffer = String::new();
-            let mut pending_utf8 = Vec::new();
+            let response_byte_limit = self.response_byte_limit.max(1);
+            let max_sse_line_bytes = self.max_sse_line_bytes.max(1);
+            let mut sse_decoder =
+                IncrementalSseDecoder::new(max_sse_line_bytes, response_byte_limit);
+            let mut ready_events: Vec<String> = Vec::new();
             let mut accumulator = ToolCallAccumulator::new();
             let chunk_timeout = self.chunk_timeout;
             let first_chunk_timeout = self.first_chunk_timeout.unwrap_or(chunk_timeout);
@@ -336,7 +368,6 @@ impl StreamingResponse {
             let mut saw_terminal_event = false;
             let mut saw_first_chunk = false;
             let mut received_bytes = 0usize;
-            let response_byte_limit = self.response_byte_limit;
             let adaptive_token_budget = self.adaptive_token_budget;
             let speed_tracker = self.speed_tracker;
 
@@ -423,28 +454,23 @@ impl StreamingResponse {
                 match chunk_result {
                     Ok(bytes) => {
                         received_bytes = received_bytes.saturating_add(bytes.len());
-                        if let Some(limit) = response_byte_limit {
-                            if received_bytes > limit {
-                                let _ = tx
-                                    .send(Err(ApiError::Parse(format!(
-                                        "provider stream exceeded the {limit}-byte response limit"
-                                    ))
-                                    .into()))
-                                    .await;
-                                return;
-                            }
+                        if received_bytes > response_byte_limit {
+                            let _ = tx
+                                .send(Err(ApiError::Parse(format!(
+                                    "provider stream exceeded the {response_byte_limit}-byte response limit"
+                                ))
+                                .into()))
+                                .await;
+                            return;
                         }
-                        append_utf8_chunk(&mut buffer, &mut pending_utf8, &bytes);
+                        ready_events.clear();
+                        if let Err(err) = sse_decoder.push_bytes(&bytes, &mut ready_events) {
+                            let _ = tx.send(Err(err.into())).await;
+                            return;
+                        }
 
-                        // Normalize CRLF line endings so the delimiter scan only
-                        // needs to look for \n\n.
-                        buffer = buffer.replace("\r\n", "\n");
-
-                        // Process complete SSE events
-                        while let Some(pos) = buffer.find("\n\n") {
-                            let event = buffer[..pos].to_string();
-                            buffer = buffer[pos + 2..].to_string();
-
+                        // Process complete SSE events incrementally in O(N)
+                        for event in ready_events.drain(..) {
                             let parsed_chunks = parse_sse_event(&event, &mut accumulator);
                             let count_tokens = adaptive_token_budget.is_some();
                             let mut event_tokens = 0usize;
@@ -509,10 +535,18 @@ impl StreamingResponse {
                                 }
                                 observe_attempt(&attempt, &chunk);
                                 if let StreamChunk::Usage(usage, coverage) = &mut chunk {
-                                    if !usage.is_complete_for_budget() {
+                                    if !usage.has_any_tokens() {
                                         *coverage = super::usage::UsageCoverage::default();
+                                    } else if !coverage.total || usage.total_tokens == 0 {
+                                        coverage.total = false;
+                                        usage.total_tokens = 0;
                                     }
+                                    let chunk_has_total = coverage.total;
                                     super::usage::add_response_usage(usage, &prior_usage);
+                                    if !chunk_has_total || prior_missing_total {
+                                        coverage.total = false;
+                                        usage.total_tokens = 0;
+                                    }
                                 }
                                 if tx.send(Ok(chunk)).await.is_err() {
                                     warn!(
@@ -626,13 +660,15 @@ impl StreamingResponse {
                 }
             }
 
-            if !pending_utf8.is_empty() {
-                buffer.push_str(&String::from_utf8_lossy(&pending_utf8));
-            }
-
             // Flush trailing buffer (data without final \n\n)
-            let remaining = buffer.trim().to_string();
-            if !remaining.is_empty() {
+            let trailing_event = match sse_decoder.finish() {
+                Ok(ev) => ev,
+                Err(err) => {
+                    let _ = tx.send(Err(err.into())).await;
+                    return;
+                }
+            };
+            if let Some(remaining) = trailing_event {
                 for mut chunk in parse_sse_event(&remaining, &mut accumulator) {
                     if matches!(&chunk, StreamChunk::Done | StreamChunk::FinishReason(_)) {
                         saw_terminal_event = true;
@@ -647,10 +683,18 @@ impl StreamingResponse {
                     }
                     observe_attempt(&attempt, &chunk);
                     if let StreamChunk::Usage(usage, coverage) = &mut chunk {
-                        if !usage.is_complete_for_budget() {
+                        if !usage.has_any_tokens() {
                             *coverage = super::usage::UsageCoverage::default();
+                        } else if !coverage.total || usage.total_tokens == 0 {
+                            coverage.total = false;
+                            usage.total_tokens = 0;
                         }
+                        let chunk_has_total = coverage.total;
                         super::usage::add_response_usage(usage, &prior_usage);
+                        if !chunk_has_total || prior_missing_total {
+                            coverage.total = false;
+                            usage.total_tokens = 0;
+                        }
                     }
                     if tx.send(Ok(chunk)).await.is_err() {
                         warn!("Streaming receiver dropped while sending trailing buffered chunk");
@@ -757,10 +801,12 @@ impl StreamingResponse {
                 }
                 StreamChunk::Usage(u, raw_coverage) => {
                     saw_events = true;
-                    let has_prompt_or_zero_claim =
-                        raw_coverage.prompt || !u.is_complete_for_budget();
-                    let coverage = if u.is_complete_for_budget() {
-                        raw_coverage
+                    let has_prompt_or_zero_claim = raw_coverage.prompt || !u.has_any_tokens();
+                    let coverage = if u.has_any_tokens() {
+                        super::usage::UsageCoverage {
+                            total: raw_coverage.total && u.total_tokens > 0,
+                            ..raw_coverage
+                        }
                     } else {
                         super::usage::UsageCoverage::default()
                     };
@@ -871,11 +917,10 @@ impl StreamingResponse {
             .into());
         }
 
-        let component_total = usage.prompt_tokens.saturating_add(usage.completion_tokens);
         usage.total_tokens = if cumulative_coverage.total {
-            raw_reported_total.max(component_total)
+            raw_reported_total
         } else {
-            component_total
+            0
         };
 
         if cumulative_coverage.prompt && cumulative_coverage.completion && cumulative_coverage.total
@@ -903,7 +948,7 @@ impl StreamingResponse {
         if let Some((mut raw_prompt_usage, raw_prompt_covered)) = latest_raw_prompt_snapshot
             .or_else(|| {
                 latest_raw_usage
-                    .filter(|(u, cov)| cov.prompt || !u.is_complete_for_budget())
+                    .filter(|(u, cov)| cov.prompt || !u.has_any_tokens())
                     .map(|(u, cov)| (u, cov.prompt))
             })
         {
@@ -941,7 +986,13 @@ impl StreamingResponse {
         let mut final_coverage = cumulative_coverage;
         if !prior_attempts.is_empty() {
             let prior_usage = super::usage::aggregate_receipts(&prior_attempts);
+            let prior_missing_total = prior_attempts
+                .iter()
+                .any(super::usage::UsageReceipt::has_unreported_total);
             super::usage::add_response_usage(&mut final_usage, &prior_usage);
+            if !cumulative_coverage.total || prior_missing_total {
+                final_usage.total_tokens = 0;
+            }
             final_coverage =
                 final_coverage.intersect(super::usage::receipt_coverage(&prior_attempts));
         }
@@ -989,6 +1040,170 @@ impl StreamingResponse {
     }
 }
 
+/// Incremental `O(N)` Server-Sent Events (SSE) line & event decoder.
+///
+/// Scans each incoming byte slice once for `\n` (`0x0A`), stripping a trailing
+/// `\r` (`0x0D`) per line so `\r\n` split across arbitrary chunk boundaries is
+/// normalized without whole-buffer `.replace("\r\n", "\n")` or quadratic
+/// rescanning. Multi-byte UTF-8 codepoints split across chunk boundaries are
+/// reassembled inside `current_line` (since `\n` and `\r` are `< 0x80` and
+/// never appear as UTF-8 continuation bytes) and decoded once per line.
+#[derive(Debug)]
+pub(crate) struct IncrementalSseDecoder {
+    current_line: Vec<u8>,
+    event_buf: String,
+    max_line_bytes: usize,
+    max_event_bytes: usize,
+}
+
+impl IncrementalSseDecoder {
+    pub(crate) fn new(max_line_bytes: usize, max_event_bytes: usize) -> Self {
+        Self {
+            current_line: Vec::new(),
+            event_buf: String::new(),
+            max_line_bytes: max_line_bytes.max(1),
+            max_event_bytes: max_event_bytes.max(1),
+        }
+    }
+
+    fn emit_decoded_line(
+        raw_line: &[u8],
+        event_buf: &mut String,
+        out_events: &mut Vec<String>,
+        max_line_bytes: usize,
+        max_event_bytes: usize,
+    ) -> std::result::Result<(), ApiError> {
+        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if raw_line.len() > max_line_bytes {
+            return Err(ApiError::Parse(format!(
+                "provider SSE line exceeded the {max_line_bytes}-byte single-line limit"
+            )));
+        }
+        if raw_line.is_empty() {
+            if !event_buf.is_empty() {
+                out_events.push(std::mem::take(event_buf));
+            }
+            return Ok(());
+        }
+        if raw_line.starts_with(b":") {
+            // SSE comment line — ignored per specification; skipping here
+            // prevents an unbounded keep-alive comment flood from growing
+            // `event_buf`.
+            return Ok(());
+        }
+        let decoded = String::from_utf8_lossy(raw_line);
+        let sep_len = usize::from(!event_buf.is_empty());
+        let next_len = event_buf
+            .len()
+            .saturating_add(sep_len)
+            .saturating_add(decoded.len());
+        if next_len > max_event_bytes {
+            return Err(ApiError::Parse(format!(
+                "provider SSE event exceeded the {max_event_bytes}-byte event limit"
+            )));
+        }
+        if sep_len > 0 {
+            event_buf.push('\n');
+        }
+        event_buf.push_str(&decoded);
+        Ok(())
+    }
+
+    pub(crate) fn push_bytes(
+        &mut self,
+        bytes: &[u8],
+        out_events: &mut Vec<String>,
+    ) -> std::result::Result<(), ApiError> {
+        let mut cursor = 0usize;
+        while cursor < bytes.len() {
+            let slice = &bytes[cursor..];
+            if let Some(rel_nl) = slice.iter().position(|&b| b == b'\n') {
+                let fragment = &slice[..rel_nl];
+                cursor += rel_nl + 1;
+                if self.current_line.is_empty() {
+                    Self::emit_decoded_line(
+                        fragment,
+                        &mut self.event_buf,
+                        out_events,
+                        self.max_line_bytes,
+                        self.max_event_bytes,
+                    )?;
+                } else {
+                    let projected = self.current_line.len().saturating_add(fragment.len());
+                    let trailing_cr = usize::from(
+                        fragment
+                            .last()
+                            .copied()
+                            .or_else(|| self.current_line.last().copied())
+                            == Some(b'\r'),
+                    );
+                    if projected.saturating_sub(trailing_cr) > self.max_line_bytes {
+                        self.current_line.clear();
+                        return Err(ApiError::Parse(format!(
+                            "provider SSE line exceeded the {}-byte single-line limit",
+                            self.max_line_bytes
+                        )));
+                    }
+                    self.current_line.extend_from_slice(fragment);
+                    let res = Self::emit_decoded_line(
+                        &self.current_line,
+                        &mut self.event_buf,
+                        out_events,
+                        self.max_line_bytes,
+                        self.max_event_bytes,
+                    );
+                    self.current_line.clear();
+                    res?;
+                }
+            } else {
+                let projected = self.current_line.len().saturating_add(slice.len());
+                let trailing_cr = usize::from(
+                    slice
+                        .last()
+                        .copied()
+                        .or_else(|| self.current_line.last().copied())
+                        == Some(b'\r'),
+                );
+                if projected.saturating_sub(trailing_cr) > self.max_line_bytes {
+                    self.current_line.clear();
+                    return Err(ApiError::Parse(format!(
+                        "provider SSE line exceeded the {}-byte single-line limit",
+                        self.max_line_bytes
+                    )));
+                }
+                self.current_line.extend_from_slice(slice);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(&mut self) -> std::result::Result<Option<String>, ApiError> {
+        if !self.current_line.is_empty() {
+            let mut trailing_events = Vec::new();
+            let res = Self::emit_decoded_line(
+                &self.current_line,
+                &mut self.event_buf,
+                &mut trailing_events,
+                self.max_line_bytes,
+                self.max_event_bytes,
+            );
+            self.current_line.clear();
+            res?;
+        }
+        let trimmed = self.event_buf.trim();
+        if trimmed.is_empty() {
+            self.event_buf.clear();
+            Ok(None)
+        } else {
+            let out = trimmed.to_string();
+            self.event_buf.clear();
+            Ok(Some(out))
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn append_utf8_chunk(buffer: &mut String, pending: &mut Vec<u8>, bytes: &[u8]) {
     pending.extend_from_slice(bytes);
 
@@ -1230,10 +1445,7 @@ pub(crate) fn parse_sse_event(
         let json = match serde_json::from_str::<serde_json::Value>(&data) {
             Ok(j) => j,
             Err(e) => {
-                warn!(
-                    "Failed to parse SSE data line as JSON: {} (data: {})",
-                    e, data
-                );
+                warn!("{}", format_sse_parse_warning(&e, &data));
                 continue;
             }
         };
@@ -1255,9 +1467,9 @@ pub(crate) fn parse_sse_event(
             // A gateway can echo the key in a mid-stream error, and this text
             // becomes the run's error. Scrub it at the source, as
             // http_status_error does for HTTP-status bodies (review, 0.9.1).
-            chunks.push(StreamChunk::Error(
-                crate::observability::telemetry::redact_secrets(&msg),
-            ));
+            chunks.push(StreamChunk::Error(super::usage::redact_and_bound_preview(
+                &msg, 512,
+            )));
             continue;
         }
 
@@ -1324,14 +1536,32 @@ pub(crate) fn parse_sse_event(
             let coverage = super::usage::UsageCoverage::from_json(usage_val);
             match serde_json::from_value::<Usage>(usage_val.clone()) {
                 Ok(u) => chunks.push(StreamChunk::Usage(u, coverage)),
-                Err(e) => warn!(
-                    "Failed to parse streamed usage ({}); token counts for this stream will be underreported (raw: {})",
-                    e, usage_val
-                ),
+                Err(e) => warn!("{}", format_sse_usage_parse_warning(&e, usage_val)),
             }
         }
     }
     chunks
+}
+
+pub(crate) const SSE_LOG_PREVIEW_MAX_CHARS: usize = 240;
+
+pub(crate) fn format_sse_parse_warning(err: &serde_json::Error, data: &str) -> String {
+    format!(
+        "Failed to parse SSE data line as JSON: {} (data: {})",
+        super::usage::redact_and_bound_preview(&err.to_string(), 200),
+        super::usage::redact_and_bound_preview(data, SSE_LOG_PREVIEW_MAX_CHARS)
+    )
+}
+
+pub(crate) fn format_sse_usage_parse_warning(
+    err: &serde_json::Error,
+    usage_val: &serde_json::Value,
+) -> String {
+    format!(
+        "Failed to parse streamed usage ({}); token counts for this stream will be underreported (raw: {})",
+        super::usage::redact_and_bound_preview(&err.to_string(), 200),
+        super::usage::redact_and_bound_preview(&usage_val.to_string(), SSE_LOG_PREVIEW_MAX_CHARS)
+    )
 }
 
 /// Merge streaming logprobs chunk into accumulated logprobs structure.
@@ -1370,3 +1600,173 @@ pub(crate) fn merge_logprobs(existing: &mut serde_json::Value, new_val: serde_js
 #[cfg(test)]
 #[path = "../../tests/unit/api/streaming/streaming_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod sse_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_sse_and_usage_warnings_redact_all_secret_classes_and_bound_length() {
+        let raw_sse = format!(
+            "{{\"broken\": \"sk-or-v1-1234567890abcdef\", \"gh\": \"ghp_1234567890abcdef\", \
+             \"hdr\": \"Bearer secret_bearer_99\", \"url\": \"https://user:secret@host/v1?api_key=xyz\", \
+             \"flag\": \"--token=secret123\", \"pad\": \"{}\"",
+            "🔥".repeat(400)
+        );
+        let err = serde_json::from_str::<serde_json::Value>(&raw_sse).unwrap_err();
+        let warn_msg = format_sse_parse_warning(&err, &raw_sse);
+
+        for leaked in [
+            "1234567890abcdef",
+            "secret_bearer_99",
+            "user:secret",
+            "api_key=xyz",
+            "secret123",
+        ] {
+            assert!(
+                !warn_msg.contains(leaked),
+                "SSE parse warning leaked `{leaked}`: {warn_msg}"
+            );
+        }
+        assert!(warn_msg.contains("[REDACTED]"), "{warn_msg}");
+        assert!(warn_msg.ends_with("…[truncated])"), "{warn_msg}");
+
+        // Also exercise parse_sse_event directly on malformed line and mid-stream error URL/token.
+        let mut acc = ToolCallAccumulator::new();
+        let chunks = parse_sse_event(&format!("data: {raw_sse}"), &mut acc);
+        assert!(chunks.is_empty());
+
+        let err_event = "data: {\"error\":{\"message\":\"upstream https://user:secret@host/v1?api_key=xyz rejected Bearer my_bearer_secret and --token=secret123\"}}";
+        let err_chunks = parse_sse_event(err_event, &mut acc);
+        let StreamChunk::Error(scrubbed_err) = &err_chunks[0] else {
+            panic!("expected StreamChunk::Error, got {err_chunks:?}");
+        };
+        for leaked in [
+            "user:secret",
+            "api_key=xyz",
+            "my_bearer_secret",
+            "secret123",
+        ] {
+            assert!(!scrubbed_err.contains(leaked), "{scrubbed_err}");
+        }
+        assert!(scrubbed_err.contains("[REDACTED]"), "{scrubbed_err}");
+
+        let bad_usage = serde_json::json!({
+            "prompt_tokens": "not_a_number_sk-1234567890abcdef_https://user:secret@host/v1?api_key=xyz",
+            "pad": "x".repeat(400),
+        });
+        let u_err = serde_json::from_value::<Usage>(bad_usage.clone()).unwrap_err();
+        let u_warn = format_sse_usage_parse_warning(&u_err, &bad_usage);
+        assert!(!u_warn.contains("1234567890abcdef"), "{u_warn}");
+        assert!(!u_warn.contains("user:secret"), "{u_warn}");
+        assert!(!u_warn.contains("api_key=xyz"), "{u_warn}");
+        assert!(u_warn.ends_with("…[truncated])"), "{u_warn}");
+    }
+
+    #[test]
+    fn incremental_sse_decoder_handles_bytewise_split_crlf_multibyte_utf8_comments_and_multiline() {
+        let stream = concat!(
+            ": keep-alive comment\r\n",
+            "data: {\r\n",
+            "data: \"choices\":[{\"delta\":{\"content\":\"héllo 🦀\"}}]\r\n",
+            "data: }\r\n",
+            "\r\n",
+            ": second comment\n",
+            "data: [DONE]\r\n",
+            "\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"tail\"}}]}"
+        );
+
+        let mut decoder = IncrementalSseDecoder::new(256, 4096);
+        let mut events = Vec::new();
+        // Feed 1 byte at a time to split every `\r\n`, `\r\n\r\n`, and 4-byte UTF-8 sequence.
+        for &b in stream.as_bytes() {
+            decoder
+                .push_bytes(std::slice::from_ref(&b), &mut events)
+                .expect("1-byte incremental SSE push should succeed");
+        }
+        assert_eq!(events.len(), 2);
+
+        let mut acc = ToolCallAccumulator::new();
+        let first_chunks = parse_sse_event(&events[0], &mut acc);
+        assert!(
+            matches!(&first_chunks[0], StreamChunk::Content(text) if text == "héllo 🦀"),
+            "unexpected chunks: {first_chunks:?}"
+        );
+
+        let second_chunks = parse_sse_event(&events[1], &mut acc);
+        assert!(matches!(&second_chunks[0], StreamChunk::Done));
+
+        let trailing = decoder
+            .finish()
+            .expect("trailing finish")
+            .expect("expected trailing unterminated event");
+        let tail_chunks = parse_sse_event(&trailing, &mut acc);
+        assert!(matches!(&tail_chunks[0], StreamChunk::Content(text) if text == "tail"));
+    }
+
+    #[test]
+    fn incremental_sse_decoder_rejects_newline_free_single_line_flood_fail_closed() {
+        let mut decoder = IncrementalSseDecoder::new(64, 1024);
+        let mut events = Vec::new();
+        decoder
+            .push_bytes(&b"data: "[..], &mut events)
+            .expect("prefix within line cap");
+        let err = decoder
+            .push_bytes(&[b'a'; 60], &mut events)
+            .expect_err("66-byte newline-free line must exceed 64-byte single-line cap");
+        assert!(
+            matches!(
+                &err,
+                ApiError::Parse(msg)
+                    if msg == "provider SSE line exceeded the 64-byte single-line limit"
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_response_defaults_to_64mib_cap_and_enforces_single_line_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let body = format!("data: {}", "x".repeat(200));
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let response = reqwest::get(format!("http://{addr}")).await.unwrap();
+        let stream = StreamingResponse::new(response, Duration::from_secs(5), None);
+        assert_eq!(
+            stream.response_byte_limit(),
+            DEFAULT_MAIN_STREAM_RESPONSE_BYTE_LIMIT
+        );
+        let err = stream
+            .with_max_sse_line_bytes(64)
+            .collect()
+            .await
+            .expect_err("newline-free stream over single-line cap must fail closed");
+        let parse_msg = err
+            .chain()
+            .find_map(|c| match c.downcast_ref::<ApiError>() {
+                Some(ApiError::Parse(m)) => Some(m.as_str()),
+                _ => None,
+            });
+        assert_eq!(
+            parse_msg,
+            Some("provider SSE line exceeded the 64-byte single-line limit"),
+            "unexpected error: {err:?}"
+        );
+        server.await.unwrap();
+    }
+}

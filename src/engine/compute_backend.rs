@@ -13,6 +13,10 @@
 //! - **AMD MLIR / AMDGCN / ROCm HIP** (`gpu_amd_mlir`): Pure-Rust MLIR dialect
 //!   (`gpu`/`linalg`/`amdgpu`/`rocdl`) and AMDGCN LLVM IR emitter plus dynamic
 //!   `libamdhip64` / `libhiprtc` runtime — zero ROCm SDK at build time.
+//! - **Vulkan** (`gpu_vulkan`): Cross-OS (Linux/Android/Windows) dynamic Vulkan
+//!   physical-device probe + SPIR-V compute primitives (`libvulkan`/`vulkan-1.dll`).
+//!   Pure-Rust GGUF model inference currently routes across Metal, CUDA, AMD
+//!   MLIR/HIP, and CPU SIMD.
 //!
 //! Honest status guarantee (`AGENTS.md` Rule 3): every backend reports whether
 //! hardware execution is actually active, what compilation tier is live, and
@@ -27,11 +31,12 @@ use tracing::debug;
 
 use super::gguf_preflight::GgmlType;
 use super::gpu_amd_mlir::{
-    AmdCompilePath, AmdDeviceBuffer, AmdMlirComputeBackend, AmdMlirProbeStatus, AmdUmaMapping,
+    AmdCompilePath, AmdDeviceBuffer, AmdMatvecJob, AmdMlirComputeBackend, AmdMlirProbeStatus,
+    AmdUmaMapping,
 };
 use super::gpu_cuda::{
     format_cuda_devices_summary, ptx_emitter::PtxTarget, rank_cuda_devices, CudaComputeBackend,
-    CudaDeviceBuffer, CudaProbeStatus,
+    CudaDeviceBuffer, CudaMatvecJob, CudaProbeStatus,
 };
 use super::gpu_metal::{MetalComputeBackend, MetalDeviceInfo, MetalMatvecJob, MetalWeightRegion};
 use super::gpu_opencl::{
@@ -373,10 +378,9 @@ pub fn probe_cpu_simd_backend() -> ComputeBackendReport {
 /// compute kernels.
 const METAL_MIN_THREADS_PER_THREADGROUP: usize = 256;
 
-/// Returns `true` when `info` reports a 32-wide simdgroup execution width
-/// (either measured directly from `[MTLComputePipelineState threadExecutionWidth]`
-/// — including on Apple Virtualization `Apple Paravirtual device` — or from
-/// `Apple7+` / `Metal4` family metadata) and at least `256` threads per
+/// Returns `true` when `info` reports a measured 32-wide simdgroup execution
+/// width (probed directly from `[MTLComputePipelineState threadExecutionWidth]`
+/// — never inferred from GPU family metadata) and at least `256` threads per
 /// threadgroup.
 fn metal_supports_32_wide_kernels(info: &MetalDeviceInfo) -> bool {
     info.simd_width() == 32 && info.max_threads_per_threadgroup >= METAL_MIN_THREADS_PER_THREADGROUP
@@ -1786,9 +1790,14 @@ impl GpuComputeExecutor {
         res
     }
 
-    /// Execute a multi-token (`batch_size >= 1`) quantized matrix product against
-    /// the weight tensor at `byte_offset`. On Metal and Vulkan, executes all `batch_size`
-    /// tokens in ONE single GPU command buffer submit (`groups_y = batch_size`).
+    /// Execute a batched multi-token (`batch_size >= 1`) quantized matrix-matrix
+    /// multiply `out[t] = W * x[t]` for `t in 0..batch_size` (`x` is
+    /// `[batch_size, in_cols]`, `out` is `[batch_size, out_rows]`).
+    ///
+    /// Dispatches fused multi-token GEMM kernels (or single-command-buffer /
+    /// single-sync batched stream launches) on Apple Metal, Vulkan, NVIDIA CUDA,
+    /// and AMD ROCm/HIP, falling back to per-token `matvec_quant` on OpenCL.
+    /// Latches `runtime_fallback` on error.
     #[allow(clippy::too_many_arguments)]
     pub fn matvec_quant_multi_token(
         &self,
@@ -1797,8 +1806,8 @@ impl GpuComputeExecutor {
         out_rows: usize,
         in_cols: usize,
         batch_size: usize,
-        x_batch: &[f32],
-        out_batch: &mut [f32],
+        x: &[f32],
+        out: &mut [f32],
     ) -> Result<()> {
         let res = match self {
             Self::Metal {
@@ -1810,8 +1819,8 @@ impl GpuComputeExecutor {
                 out_rows,
                 in_cols,
                 batch_size,
-                x_batch,
-                out_batch,
+                x,
+                out,
             ),
             Self::Vulkan {
                 weights, backend, ..
@@ -1822,13 +1831,49 @@ impl GpuComputeExecutor {
                 out_rows,
                 in_cols,
                 batch_size,
-                x_batch,
-                out_batch,
+                x,
+                out,
             ),
-            Self::Cuda { .. } | Self::AmdMlir { .. } | Self::OpenCl { .. } => {
+            Self::Cuda {
+                weights, backend, ..
+            } => backend.matvec_quant_multi_token(
+                qtype,
+                weights,
+                byte_offset,
+                out_rows,
+                in_cols,
+                batch_size,
+                x,
+                out,
+            ),
+            Self::AmdMlir {
+                weights, backend, ..
+            } => match weights {
+                AmdWeightBacking::Device(buf) => backend.matvec_quant_multi_token_at_offset(
+                    qtype,
+                    buf,
+                    byte_offset,
+                    out_rows,
+                    in_cols,
+                    batch_size,
+                    x,
+                    out,
+                ),
+                AmdWeightBacking::Uma(uma) => backend.matvec_quant_multi_token_uma_at_offset(
+                    qtype,
+                    uma,
+                    byte_offset,
+                    out_rows,
+                    in_cols,
+                    batch_size,
+                    x,
+                    out,
+                ),
+            },
+            Self::OpenCl { .. } => {
                 for t in 0..batch_size {
-                    let x_t = &x_batch[t * in_cols..(t + 1) * in_cols];
-                    let out_t = &mut out_batch[t * out_rows..(t + 1) * out_rows];
+                    let x_t = &x[t * in_cols..(t + 1) * in_cols];
+                    let out_t = &mut out[t * out_rows..(t + 1) * out_rows];
                     self.matvec_quant(qtype, byte_offset, out_rows, in_cols, x_t, out_t)?;
                 }
                 Ok(())
@@ -1844,7 +1889,9 @@ impl GpuComputeExecutor {
     /// `gate/up`, MoE experts).
     ///
     /// On Apple Metal and Vulkan, encodes all jobs into a single command buffer
-    /// (deduplicating shared input vectors). On CUDA, AMD HIP, and OpenCL, dispatches each job in order.
+    /// (deduplicating shared input vectors). On NVIDIA CUDA and AMD ROCm/HIP,
+    /// stages inputs once, launches all kernels asynchronously on the backend
+    /// stream, and synchronizes once. On OpenCL, dispatches each job in order.
     pub fn matvec_quant_batch(&self, jobs: &mut [GpuMatvecJob<'_>]) -> Result<()> {
         if jobs.is_empty() {
             return Ok(());
@@ -1883,7 +1930,49 @@ impl GpuComputeExecutor {
                     .collect();
                 backend.matvec_quant_batch(weights, &mut vk_jobs)
             }
-            Self::Cuda { .. } | Self::AmdMlir { .. } | Self::OpenCl { .. } => {
+            Self::Cuda {
+                weights, backend, ..
+            } => {
+                let mut cuda_jobs: Vec<CudaMatvecJob<'_>> = jobs
+                    .iter_mut()
+                    .map(|job| CudaMatvecJob {
+                        qtype: job.qtype,
+                        weights,
+                        byte_offset: job.byte_offset,
+                        out_rows: job.out_rows,
+                        in_cols: job.in_cols,
+                        x: job.x,
+                        out: job.out,
+                    })
+                    .collect();
+                backend.matvec_quant_batch_at_offsets(&mut cuda_jobs)
+            }
+            Self::AmdMlir {
+                weights, backend, ..
+            } => {
+                let (weights_dev_ptr, weights_total_bytes) = match weights {
+                    AmdWeightBacking::Device(buf) => {
+                        (buf.device_ptr().cast_const(), buf.byte_len())
+                    }
+                    AmdWeightBacking::Uma(uma) => (uma.device_ptr().cast_const(), uma.byte_len()),
+                };
+                let mut amd_jobs: Vec<AmdMatvecJob<'_>> = jobs
+                    .iter_mut()
+                    .map(|job| AmdMatvecJob {
+                        qtype: job.qtype,
+                        weights_dev_ptr,
+                        weights_total_bytes,
+                        byte_offset: job.byte_offset,
+                        out_rows: job.out_rows,
+                        in_cols: job.in_cols,
+                        x: job.x,
+                        out: job.out,
+                    })
+                    .collect();
+                // SAFETY: `weights` is owned by `self` and lives for the full call.
+                unsafe { backend.matvec_quant_batch_device_ptrs(&mut amd_jobs) }
+            }
+            Self::OpenCl { .. } => {
                 for job in jobs.iter_mut() {
                     self.matvec_quant(
                         job.qtype,
@@ -2816,6 +2905,14 @@ mod tests {
         };
         assert!(!metal_supports_32_wide_kernels(&legacy_intel));
 
+        let unprobed_apple = MetalDeviceInfo {
+            measured_simd_width: 0,
+            supports_apple9: true,
+            supports_metal4: true,
+            ..apple_m2.clone()
+        };
+        assert!(!metal_supports_32_wide_kernels(&unprobed_apple));
+
         let small_tg = MetalDeviceInfo {
             max_threads_per_threadgroup: 128,
             ..apple_m2
@@ -3148,5 +3245,68 @@ mod tests {
             );
         }
         drop(exec);
+    }
+
+    #[test]
+    fn gpu_executor_matvec_quant_multi_token_matches_cpu_and_latches_on_error() {
+        use crate::engine::k_quants::vec_dot_row_f32;
+        use crate::engine::quant_kernels::{quantize_q8_0_block, BYTES_Q8_0, QK_Q8_0};
+
+        let rows = 32usize;
+        let cols = 64usize;
+        let n_blocks = cols / QK_Q8_0;
+        let rb = n_blocks * BYTES_Q8_0;
+        let mut w_bytes = Vec::with_capacity(rows * rb);
+        for r in 0..rows {
+            for b in 0..n_blocks {
+                let blk: [f32; QK_Q8_0] =
+                    std::array::from_fn(|i| (((r * 13 + b * 7 + i * 3) % 23) as f32 - 11.0) * 0.08);
+                w_bytes.extend_from_slice(&quantize_q8_0_block(&blk));
+            }
+        }
+        // Pad >= 32 KiB for zero-copy/device mapping compatibility.
+        let total_len = w_bytes.len().max(32_768);
+        w_bytes.resize(total_len, 0);
+
+        let Ok(Some(exec)) = (unsafe {
+            GpuComputeExecutor::try_open_for_weights(ComputeDevicePreference::Auto, &w_bytes, false)
+        }) else {
+            return;
+        };
+
+        for &batch_size in &[1usize, 3, 8, 16] {
+            let x: Vec<f32> = (0..(batch_size * cols))
+                .map(|i| (((i * 19 + 5) % 29) as f32 - 14.0) * 0.09)
+                .collect();
+            let mut out = vec![0.0f32; batch_size * rows];
+            exec.matvec_quant_multi_token(GgmlType::Q8_0, 0, rows, cols, batch_size, &x, &mut out)
+                .expect("multi_token matvec should succeed");
+
+            for t in 0..batch_size {
+                let xt = &x[t * cols..(t + 1) * cols];
+                let ot = &out[t * rows..(t + 1) * rows];
+                for (r, &g) in ot.iter().enumerate() {
+                    let cpu = vec_dot_row_f32(
+                        GgmlType::Q8_0,
+                        &w_bytes[r * rb..(r + 1) * rb],
+                        xt,
+                        CpuIsa::Scalar,
+                    )
+                    .unwrap();
+                    assert!(
+                        (g - cpu).abs() < 1e-2,
+                        "multi_token batch={batch_size} t={t} row={r}: gpu={g} cpu={cpu}"
+                    );
+                }
+            }
+        }
+
+        // Invalid zero-batch call must error and latch runtime fallback.
+        assert!(!exec.has_runtime_fallback());
+        let mut empty_out = Vec::new();
+        assert!(exec
+            .matvec_quant_multi_token(GgmlType::Q8_0, 0, rows, cols, 0, &[], &mut empty_out)
+            .is_err());
+        assert!(exec.has_runtime_fallback());
     }
 }

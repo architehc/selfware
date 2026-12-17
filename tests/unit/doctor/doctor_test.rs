@@ -434,3 +434,35 @@ fn test_newest_log_file_and_analyze_log_file_ignore_symlinks() {
         "analyze_log_file must reject symlinked log paths"
     );
 }
+
+#[test]
+fn container_runtime_hints_and_probe_evaluation_handle_podman_and_down_daemons() {
+    assert!(install_hint_for("podman", &["podman"]).is_some());
+    assert!(install_hint_for("docker-compose", &["docker-compose"]).is_some());
+    assert!(install_hint_for("podman-compose", &["podman-compose"]).is_some());
+
+    let missing = evaluate_container_runtime_probe("podman", "podman", None, None);
+    assert_eq!(missing.status, CheckStatus::Warning);
+    assert!(missing.fix_hint.is_some());
+
+    let daemon_down = evaluate_container_runtime_probe(
+        "podman",
+        "podman",
+        Some("podman version 5.2.0".to_string()),
+        None,
+    );
+    assert_eq!(daemon_down.status, CheckStatus::Warning);
+    assert_eq!(daemon_down.version.as_deref(), Some("5.2.0"));
+    assert!(daemon_down.message.contains("not responsive"));
+    assert!(daemon_down.fix_hint.is_some());
+
+    let responsive = evaluate_container_runtime_probe(
+        "podman",
+        "podman",
+        Some("podman version 5.2.0".to_string()),
+        Some("host: ...".to_string()),
+    );
+    assert_eq!(responsive.status, CheckStatus::Ok);
+    assert_eq!(responsive.version.as_deref(), Some("5.2.0"));
+    assert!(responsive.fix_hint.is_none());
+}

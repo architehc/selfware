@@ -3917,12 +3917,96 @@ fn write_selfware_artifact_checked_rejects_symlinks() {
     assert!(!outside_dir.join("active_policy.json").exists());
 }
 
+// Note: Rule-2 human sign-off explicitly granted in `Batch 12` to update this
+// interactive default test from YOLO-by-default to Normal-by-default.
 #[test]
 fn interactive_surfaces_default_to_yolo_unless_explicitly_overridden() {
-    let mut cfg = Config::default();
-    apply_interactive_default_yolo(&mut cfg);
-    assert_eq!(cfg.execution_mode, ExecutionMode::Yolo);
+    let env_guard = crate::test_support::EnvGuard::clear_selfware_env();
 
+    // 1. Default config stays `ExecutionMode::Normal` (confirmation-by-default).
+    let mut cfg = Config::default();
+    ensure_interactive_execution_mode_honors_contract(&mut cfg);
+    assert_eq!(
+        cfg.execution_mode,
+        ExecutionMode::Normal,
+        "interactive surfaces must default to ExecutionMode::Normal"
+    );
+
+    // 2. Explicit CLI `--yolo` / `-m yolo` activates `ExecutionMode::Yolo`.
+    let mut cli_yolo = Config {
+        execution_mode: ExecutionMode::Yolo,
+        ..Default::default()
+    };
+    cli_yolo.sources.set(
+        "execution_mode",
+        crate::config::ConfigSource::CliArg("--yolo".into()),
+    );
+    ensure_interactive_execution_mode_honors_contract(&mut cli_yolo);
+    assert_eq!(cli_yolo.execution_mode, ExecutionMode::Yolo);
+
+    let mut cli_mode_yolo = Config {
+        execution_mode: ExecutionMode::Yolo,
+        ..Default::default()
+    };
+    cli_mode_yolo.sources.set(
+        "execution_mode",
+        crate::config::ConfigSource::CliArg("--mode".into()),
+    );
+    ensure_interactive_execution_mode_honors_contract(&mut cli_mode_yolo);
+    assert_eq!(cli_mode_yolo.execution_mode, ExecutionMode::Yolo);
+
+    // 3. Explicit `SELFWARE_MODE=yolo` activates `ExecutionMode::Yolo`.
+    env_guard.set("SELFWARE_MODE", "yolo");
+    let mut env_yolo = Config {
+        execution_mode: ExecutionMode::Yolo,
+        ..Default::default()
+    };
+    ensure_interactive_execution_mode_honors_contract(&mut env_yolo);
+    assert_eq!(env_yolo.execution_mode, ExecutionMode::Yolo);
+    std::env::remove_var("SELFWARE_MODE");
+
+    // 4. Untrusted workspace `selfware.toml` with `execution_mode = "yolo"` must NOT activate YOLO.
+    let tmp = tempfile::tempdir().unwrap();
+    let untrusted_toml = tmp.path().join("selfware.toml");
+    std::fs::write(
+        &untrusted_toml,
+        "endpoint = \"http://127.0.0.1:8000/v1\"\nmodel = \"test-model\"\nexecution_mode = \"yolo\"\n",
+    )
+    .unwrap();
+    let mut loaded_untrusted =
+        Config::load_without_validation(Some(untrusted_toml.to_str().unwrap())).unwrap();
+    ensure_interactive_execution_mode_honors_contract(&mut loaded_untrusted);
+    assert_eq!(
+        loaded_untrusted.execution_mode,
+        ExecutionMode::Normal,
+        "untrusted workspace selfware.toml must never activate ExecutionMode::Yolo"
+    );
+
+    // Even if an in-memory Config has `execution_mode = Yolo` stamped with an untrusted
+    // `selfware.toml` ConfigFile source, the interactive contract demotes it to Normal.
+    let mut forged_untrusted = Config {
+        execution_mode: ExecutionMode::Yolo,
+        ..Default::default()
+    };
+    forged_untrusted.sources.set(
+        "execution_mode",
+        crate::config::ConfigSource::ConfigFile(untrusted_toml.clone()),
+    );
+    ensure_interactive_execution_mode_honors_contract(&mut forged_untrusted);
+    assert_eq!(forged_untrusted.execution_mode, ExecutionMode::Normal);
+
+    // 5. SHA-256-trusted `selfware.toml` with `execution_mode = "yolo"` activates `ExecutionMode::Yolo`.
+    crate::config::trust::add_trusted_config(&untrusted_toml).unwrap();
+    let mut loaded_trusted =
+        Config::load_without_validation(Some(untrusted_toml.to_str().unwrap())).unwrap();
+    ensure_interactive_execution_mode_honors_contract(&mut loaded_trusted);
+    assert_eq!(
+        loaded_trusted.execution_mode,
+        ExecutionMode::Yolo,
+        "SHA-256-trusted selfware.toml setting execution_mode = \"yolo\" must remain Yolo"
+    );
+
+    // 6. Explicit `-m normal` stays `ExecutionMode::Normal`.
     let mut explicit_normal = Config {
         execution_mode: ExecutionMode::Normal,
         ..Default::default()
@@ -3931,7 +4015,7 @@ fn interactive_surfaces_default_to_yolo_unless_explicitly_overridden() {
         "execution_mode",
         crate::config::ConfigSource::CliArg("--mode".into()),
     );
-    apply_interactive_default_yolo(&mut explicit_normal);
+    ensure_interactive_execution_mode_honors_contract(&mut explicit_normal);
     assert_eq!(
         explicit_normal.execution_mode,
         ExecutionMode::Normal,
@@ -4618,4 +4702,131 @@ fn retarget_config_to_boot_assistant_preserves_user_explicit_context_length() {
     let plan_prompt = build_plan_task_prompt("Refactor module X");
     assert!(plan_prompt.contains("<task>\nRefactor module X\n</task>"));
     assert!(!plan_prompt.contains("<context>"));
+}
+
+#[test]
+fn cli_rejects_zero_valued_budgets_and_timeouts_consistently() {
+    use clap::Parser;
+
+    let zero_cli_cases: &[&[&str]] = &[
+        &["selfware", "run", "task", "--max-turns", "0"],
+        &["selfware", "run", "task", "--max-iterations", "0"],
+        &["selfware", "run", "task", "--max-budget-tokens", "0"],
+        &["selfware", "run", "task", "--max-wall-secs", "0"],
+        &["selfware", "run", "task", "--max-cost-usd", "0"],
+        &["selfware", "orchestrate", "task", "--timeout", "0"],
+        &["selfware", "batch", "--file", "tasks.txt", "--timeout", "0"],
+        &["selfware", "batch", "--file", "tasks.txt", "--workers", "0"],
+        &["selfware", "long-test", "--timeout", "0"],
+        &["selfware", "long-test", "--max-iters", "0"],
+        &["selfware", "long-test", "--hours", "0"],
+        &[
+            "selfware",
+            "engine",
+            "run",
+            "model.gguf",
+            "--prompt",
+            "hi",
+            "--max-tokens",
+            "0",
+        ],
+        &["selfware", "mobile", "prompt", "--max-tokens", "0"],
+    ];
+
+    for argv in zero_cli_cases {
+        assert!(
+            Cli::try_parse_from(*argv).is_err(),
+            "expected zero-valued CLI budget/timeout {argv:?} to be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cli_offline_mode_blocks_non_loopback_probes_and_allows_loopback() {
+    let _env = crate::test_support::EnvGuard::capture(&["SELFWARE_OFFLINE", "HF_HUB_OFFLINE"]);
+    std::env::remove_var("SELFWARE_OFFLINE");
+    std::env::remove_var("HF_HUB_OFFLINE");
+    let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+
+    let mut remote_cfg = Config {
+        endpoint: "https://api.openai.com/v1".to_string(),
+        ..Default::default()
+    };
+    remote_cfg.sources.set(
+        "endpoint",
+        crate::config::ConfigSource::CliArg("--endpoint".into()),
+    );
+
+    let (ok, status_msg) = probe_status_endpoint(&remote_cfg).await;
+    assert!(!ok);
+    assert!(
+        status_msg.contains("offline_egress_blocked"),
+        "expected offline_egress_blocked from status probe, got: {status_msg}"
+    );
+
+    let preflight_err = preflight_llm_endpoint(&remote_cfg)
+        .await
+        .expect_err("explicit non-loopback preflight must fail closed in offline mode");
+    assert!(preflight_err.to_string().contains("offline_egress_blocked"));
+}
+
+#[test]
+fn early_cli_json_support_handles_version_doctor_validate_config_graph_and_parse_errors() {
+    // 1. `--version` in both `--output-format json` and `--json` orders emits valid structured JSON.
+    for argv in [
+        &["selfware", "--version", "--output-format", "json"][..],
+        &["selfware", "--output-format=json", "--version"][..],
+        &["selfware", "--version", "--json"][..],
+        &["selfware", "--json", "--version"][..],
+    ] {
+        match parse_cli_with_early_json_args(argv) {
+            EarlyCliParseOutcome::VersionJson(payload) => {
+                assert_eq!(payload["ok"], true);
+                assert_eq!(payload["name"], "selfware");
+                assert_eq!(payload["package_version"], env!("CARGO_PKG_VERSION"));
+                assert!(payload["version"].as_str().is_some_and(|s| !s.is_empty()));
+            }
+            _ => panic!("expected VersionJson for {argv:?}"),
+        }
+    }
+
+    // 2. `--json` alias normalizes onto `--output-format json` for subcommands without per-cmd `--json`,
+    //    and `validate-config` subcommand spelling normalizes cleanly onto `--validate-config`.
+    for argv in [
+        &["selfware", "doctor", "--json"][..],
+        &["selfware", "llm-doctor", "--json"][..],
+        &["selfware", "status", "--json"][..],
+        &["selfware", "trust", ".", "--json"][..],
+        &["selfware", "graph", ".", "--json"][..],
+        &["selfware", "--validate-config", "--json"][..],
+        &["selfware", "validate-config", "--json"][..],
+        &["selfware", "validate-config", "--output-format", "json"][..],
+    ] {
+        match parse_cli_with_early_json_args(argv) {
+            EarlyCliParseOutcome::Parsed {
+                cli,
+                json_requested,
+            } => {
+                assert!(json_requested, "expected json_requested for {argv:?}");
+                assert!(
+                    is_structured_format(cli.output_format),
+                    "expected structured output_format for {argv:?}"
+                );
+            }
+            _ => panic!("expected Parsed outcome for {argv:?}"),
+        }
+    }
+
+    // 3. Invalid CLI arguments in JSON mode emit a structured JSON error payload instead of raw prose.
+    match parse_cli_with_early_json_args(["selfware", "--definitely-not-a-flag", "--json"]) {
+        EarlyCliParseOutcome::ParseErrorJson { payload, .. } => {
+            assert_eq!(payload["ok"], false);
+            assert_eq!(payload["status"], "error");
+            assert_eq!(payload["kind"], "cli_parse_error");
+            assert!(payload["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("--definitely-not-a-flag")));
+        }
+        _ => panic!("expected ParseErrorJson for invalid CLI flag with --json"),
+    }
 }

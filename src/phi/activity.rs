@@ -44,7 +44,8 @@ impl ActivityCapture {
     }
 
     pub fn new(root: &Path, session_id: &str, agent_id: &str) -> io::Result<Self> {
-        let workspace_root = root.canonicalize()?;
+        let validated_root = validate_workspace_root_ancestors(root)?;
+        let workspace_root = validated_root.canonicalize()?;
         if !workspace_root.is_dir() || session_id.is_empty() || agent_id.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -126,6 +127,78 @@ impl ActivityCapture {
             "safe Phi activity capture unavailable on this platform",
         ))
     }
+}
+
+fn is_macos_system_root_symlink(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        (path == Path::new("/var")
+            && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/var")))
+            || (path == Path::new("/tmp")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/tmp")))
+            || (path == Path::new("/etc")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/etc")))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Validate `workspace_root` and every ancestor prefix with `symlink_metadata`,
+/// refusing any symlink except macOS `/var -> private/var`, `/tmp -> private/tmp`,
+/// and `/etc -> private/etc` firmlinks before `canonicalize` or directory opens.
+fn validate_workspace_root_ancestors(workspace_root: &Path) -> io::Result<PathBuf> {
+    let abs = if workspace_root.is_absolute() {
+        workspace_root.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(workspace_root)
+    };
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::Prefix(p) => {
+                cur.push(p.as_os_str());
+                continue;
+            }
+            std::path::Component::RootDir => {
+                cur.push(comp.as_os_str());
+                continue;
+            }
+            std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir => {
+                cur.pop();
+            }
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+            }
+        }
+        if cur.as_os_str().is_empty() || cur == Path::new("/") {
+            continue;
+        }
+        if is_macos_system_root_symlink(&cur) {
+            let meta = std::fs::metadata(&cur)?;
+            if !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("workspace ancestor {} is not a directory", cur.display()),
+                ));
+            }
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&cur)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing symlink or non-directory workspace ancestor {}",
+                    cur.display()
+                ),
+            ));
+        }
+    }
+    Ok(cur)
 }
 
 /// Traverse canonical root components without following replacement symlinks.
@@ -901,6 +974,42 @@ mod tests {
             hook_called.load(std::sync::atomic::Ordering::SeqCst),
             "pre-unlink hook must have been called"
         );
+    }
+
+    #[test]
+    fn test_activity_capture_refuses_non_system_ancestor_symlink() {
+        let base = tempfile::tempdir().unwrap();
+        let real_parent = base.path().join("real_parent");
+        let real_project = real_parent.join("project");
+        std::fs::create_dir_all(&real_project).unwrap();
+
+        let symlink_parent = base.path().join("symlink_dir");
+        std::os::unix::fs::symlink(&real_parent, &symlink_parent).unwrap();
+        let via_ancestor_symlink = symlink_parent.join("project");
+
+        let err = match ActivityCapture::new(&via_ancestor_symlink, "sess-1", "agent-1") {
+            Ok(_) => panic!("non-system ancestor symlink must be refused"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("refusing symlink"),
+            "unexpected error: {err}"
+        );
+        assert!(!real_project.join(".selfware").exists());
+
+        // Direct real workspace root (including macOS `/var/folders/...` system firmlink) succeeds.
+        let ok_capture = ActivityCapture::new(&real_project, "sess-1", "agent-1")
+            .expect("real workspace root must succeed");
+        ok_capture
+            .write(
+                "task-1",
+                ActivityPhase::Completed,
+                serde_json::json!({}),
+                false,
+            )
+            .unwrap();
+        assert!(real_project.join(".selfware/phi/activity").is_dir());
     }
 }
 

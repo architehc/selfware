@@ -1855,6 +1855,7 @@ async fn test_omitted_usage_fields_latch_budget_render_not_measured_and_keep_zer
             .expect("budget tracker");
         let trk = tracker_arc.lock().unwrap();
         assert_eq!(trk.actual_tokens, expected_known_tokens);
+        assert_eq!(trk.provider_measured_tokens, 0);
         assert!(trk.unmetered_tokens);
     }
 
@@ -1872,7 +1873,455 @@ async fn test_omitted_usage_fields_latch_budget_render_not_measured_and_keep_zer
     assert_eq!(results.len(), 4);
     assert!(results.iter().all(|r| r.success && r.usage.is_some()));
     assert_eq!(MultiAgentChat::total_usage(&results).total_tokens, 100);
+    let complete_tracker_arc = chat
+        .last_budget_tracker
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("budget tracker");
+    {
+        let trk = complete_tracker_arc.lock().unwrap();
+        assert_eq!(trk.actual_tokens, 100);
+        assert_eq!(trk.provider_measured_tokens, 100);
+        assert!(!trk.unmetered_tokens);
+    }
     let rows = super::view::summary_table_rows(&results);
     assert_eq!(rows[0][4], "25 (25+0)");
     assert_eq!(server_task.await.unwrap(), 4);
+}
+
+#[tokio::test]
+async fn test_multiagent_rejects_empty_choices_and_empty_content_and_reasoning() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_canned_choices_server(choices_json: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = format!(
+                    r#"{{"id":"x","object":"chat.completion","created":0,"model":"mock-model","choices":{choices_json},"usage":{{"prompt_tokens":10,"completion_tokens":0,"total_tokens":10}}}}"#
+                );
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(wire.as_bytes()).await;
+            }
+        });
+        url
+    }
+
+    for (label, choices_json) in [
+        ("empty_choices", "[]"),
+        (
+            "empty_content_and_reasoning",
+            r#"[{"index":0,"message":{"role":"assistant","content":"   \n ","reasoning_content":"  \t "},"finish_reason":"stop"}]"#,
+        ),
+    ] {
+        let endpoint = spawn_canned_choices_server(choices_json).await;
+        let config = mock_fanout_config(endpoint);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let chat = MultiAgentChat::new(
+            &config,
+            MultiAgentConfig::default()
+                .with_roles(vec![AgentRole::Architect, AgentRole::Coder])
+                .with_concurrency(2),
+        )
+        .unwrap()
+        .with_events(tx);
+
+        let results = chat.run_task("inspect").await.unwrap();
+        assert_eq!(results.len(), 2, "{label}: expected 2 results");
+        for r in &results {
+            assert!(
+                !r.success,
+                "{label}: empty completion must mark success=false, got {r:?}"
+            );
+            assert_eq!(
+                r.error.as_deref(),
+                Some("Model returned empty completion"),
+                "{label}: expected explicit empty completion error"
+            );
+        }
+
+        let mut view =
+            super::view::MultiChatView::from_roles(&[AgentRole::Architect, AgentRole::Coder]);
+        let mut rendered_lines = Vec::new();
+        let mut saw_failed_event = false;
+        let mut saw_all_completed = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, MultiAgentEvent::AgentFailed { .. }) {
+                saw_failed_event = true;
+            }
+            if let MultiAgentEvent::AllCompleted {
+                results: ref all, ..
+            } = ev
+            {
+                saw_all_completed = true;
+                assert!(
+                    all.iter().all(|r| !r.success),
+                    "{label}: AllCompleted must carry failed results"
+                );
+            }
+            rendered_lines.extend(view.apply(&ev, std::time::Instant::now()));
+        }
+        assert!(saw_failed_event, "{label}: expected AgentFailed event");
+        assert!(saw_all_completed, "{label}: expected AllCompleted event");
+        assert!(
+            !rendered_lines.iter().any(|l| l.text.contains("✓ done")),
+            "{label}: view must never emit '✓ done' for empty completion: {rendered_lines:?}"
+        );
+        assert!(
+            rendered_lines
+                .iter()
+                .any(|l| l.text.contains("✗ failed: Model returned empty completion")),
+            "{label}: view must emit failure line: {rendered_lines:?}"
+        );
+        let rows = super::view::summary_table_rows(&results);
+        assert!(
+            rows.iter().all(|row| row[2] == "failed"),
+            "{label}: summary rows must be marked failed: {rows:?}"
+        );
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
+)]
+async fn test_multiagent_w5_rejects_under_sum_zero_prompt_and_qualifies_partial_totals() {
+    use crate::api::types::Usage;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_wire_usage_server(
+        usage_json: &'static str,
+        max_reqs: usize,
+    ) -> (String, tokio::task::JoinHandle<usize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let mut served = 0usize;
+            for _ in 0..max_reqs {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                served += 1;
+                let body = format!(
+                    r#"{{"id":"x","object":"chat.completion","created":0,"model":"mock-model","choices":[{{"index":0,"message":{{"role":"assistant","content":"reply"}},"finish_reason":"stop"}}],"usage":{usage_json}}}"#
+                );
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(wire.as_bytes()).await;
+            }
+            served
+        });
+        (url, handle)
+    }
+
+    // 1. Live `30/20/40` (total < prompt + completion) and `0/20/20` (zero prompt)
+    // must latch `unmetered_tokens`, leave `provider_measured_tokens == 0`, store
+    // `usage: None`, and render `NOT_MEASURED` on done lines and summary rows.
+    for (label, usage_json, expected_charged) in [
+        (
+            "under_sum_30_20_40",
+            r#"{"prompt_tokens":30,"completion_tokens":20,"total_tokens":40}"#,
+            50usize,
+        ),
+        (
+            "zero_prompt_0_20_20",
+            r#"{"prompt_tokens":0,"completion_tokens":20,"total_tokens":20}"#,
+            20usize,
+        ),
+    ] {
+        let (endpoint, server_task) = spawn_wire_usage_server(usage_json, 1).await;
+        let mut config = mock_fanout_config(endpoint);
+        config.agent.max_budget_tokens = Some(100_000);
+        let chat =
+            MultiAgentChat::new(&config, MultiAgentConfig::default().with_concurrency(1)).unwrap();
+
+        let results = chat.run_task("say hi").await.unwrap();
+        assert_eq!(results.len(), 4, "{label}");
+        let ok_res: Vec<_> = results.iter().filter(|r| r.success).collect();
+        let skip_res: Vec<_> = results.iter().filter(|r| !r.success).collect();
+        assert_eq!(ok_res.len(), 1, "{label}: second wave must halt on latch");
+        assert_eq!(skip_res.len(), 3, "{label}");
+        assert!(
+            ok_res[0].usage.is_none(),
+            "{label}: W5-incomplete usage must be stored as None"
+        );
+
+        let rows = super::view::summary_table_rows(&results);
+        let ok_row = rows.iter().find(|r| r[2] == "ok").expect("ok row");
+        assert_eq!(ok_row[4], super::view::NOT_MEASURED, "{label}");
+
+        let mut view = super::view::MultiChatView::from_roles(&[ok_res[0].role]);
+        let lines = view.apply(
+            &MultiAgentEvent::AgentCompleted {
+                agent_id: ok_res[0].agent_id,
+                result: ok_res[0].clone(),
+            },
+            std::time::Instant::now(),
+        );
+        assert!(
+            lines.iter().any(|l| l
+                .text
+                .contains(&format!("{} tokens", super::view::NOT_MEASURED))),
+            "{label}: done line must render NOT_MEASURED: {lines:?}"
+        );
+
+        assert_eq!(server_task.await.unwrap(), 1, "{label}");
+        let tracker_arc = chat
+            .last_budget_tracker
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("budget tracker");
+        let trk = tracker_arc.lock().unwrap();
+        assert_eq!(trk.actual_tokens, expected_charged, "{label}");
+        assert_eq!(trk.provider_measured_tokens, 0, "{label}");
+        assert!(trk.unmetered_tokens, "{label}");
+    }
+
+    // 2. `format_agent_summary_total_line` qualifies partial and zero-known aggregates.
+    let measured_a = AgentResult {
+        agent_id: 0,
+        agent_name: "Agent-0-Architect".into(),
+        role: AgentRole::Architect,
+        content: "plan".into(),
+        usage: Some(Usage {
+            prompt_tokens: 60,
+            completion_tokens: 40,
+            total_tokens: 100,
+            ..Default::default()
+        }),
+        duration: Duration::from_millis(50),
+        success: true,
+        error: None,
+    };
+    let measured_b = AgentResult {
+        agent_id: 1,
+        agent_name: "Agent-1-Coder".into(),
+        role: AgentRole::Coder,
+        content: "code".into(),
+        usage: Some(Usage {
+            prompt_tokens: 30,
+            completion_tokens: 20,
+            total_tokens: 50,
+            ..Default::default()
+        }),
+        duration: Duration::from_millis(60),
+        success: true,
+        error: None,
+    };
+    let unmeasured_c = AgentResult {
+        agent_id: 2,
+        agent_name: "Agent-2-Tester".into(),
+        role: AgentRole::Tester,
+        content: "tests".into(),
+        usage: None,
+        duration: Duration::from_millis(40),
+        success: true,
+        error: None,
+    };
+
+    assert_eq!(
+        super::interactive::format_agent_summary_total_line(&[
+            measured_a.clone(),
+            measured_b.clone()
+        ])
+        .as_deref(),
+        Some("Total: 150 tokens")
+    );
+
+    let partial_line =
+        super::interactive::format_agent_summary_total_line(&[measured_a, unmeasured_c.clone()])
+            .expect("partial total line");
+    assert!(
+        partial_line.contains("100 known tokens")
+            && partial_line.contains("incomplete")
+            && partial_line.contains("NOT_MEASURED")
+            && !partial_line.starts_with("Total: 100 tokens"),
+        "partial summary total must not print bare Total: N tokens: {partial_line}"
+    );
+
+    let none_line = super::interactive::format_agent_summary_total_line(&[unmeasured_c])
+        .expect("none total line");
+    assert!(
+        none_line.starts_with("Total: NOT_MEASURED"),
+        "0-known summary total must render Total: NOT_MEASURED, got: {none_line}"
+    );
+}
+
+#[tokio::test]
+async fn test_multiagent_rejects_tool_call_only_empty_text_reply() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"id":"x","object":"chat.completion","created":0,"model":"mock-model","choices":[{"index":0,"message":{"role":"assistant","content":"  ","reasoning_content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"shell_exec","arguments":"{\"command\":\"pwd\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":15,"completion_tokens":8,"total_tokens":23}}"#;
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(wire.as_bytes()).await;
+        }
+    });
+
+    let config = mock_fanout_config(endpoint);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let chat = MultiAgentChat::new(
+        &config,
+        MultiAgentConfig::default()
+            .with_roles(vec![AgentRole::Architect, AgentRole::Coder])
+            .with_concurrency(2),
+    )
+    .unwrap()
+    .with_events(tx);
+
+    let results = chat
+        .run_task("give conceptual architecture notes")
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 2);
+    for r in &results {
+        assert!(
+            !r.success,
+            "tool-call-only empty-text reply must fail in toolless multi-agent chat: {r:?}"
+        );
+        assert!(r.content.is_empty());
+        assert_eq!(
+            r.error.as_deref(),
+            Some("Model returned tool calls without text in toolless multi-agent chat")
+        );
+    }
+
+    let mut view =
+        super::view::MultiChatView::from_roles(&[AgentRole::Architect, AgentRole::Coder]);
+    let mut rendered_lines = Vec::new();
+    let mut failed_events = 0usize;
+    let mut saw_all_completed = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let MultiAgentEvent::AgentFailed { ref error, .. } = ev {
+            assert_eq!(
+                error,
+                "Model returned tool calls without text in toolless multi-agent chat"
+            );
+            failed_events += 1;
+        }
+        if let MultiAgentEvent::AllCompleted {
+            results: ref all, ..
+        } = ev
+        {
+            saw_all_completed = true;
+            assert_eq!(
+                all.iter()
+                    .filter(|r| r.success && !r.content.trim().is_empty())
+                    .count(),
+                0
+            );
+        }
+        rendered_lines.extend(view.apply(&ev, std::time::Instant::now()));
+    }
+    assert_eq!(failed_events, 2);
+    assert!(saw_all_completed);
+    assert!(
+        !rendered_lines.iter().any(|l| l.text.contains("✓ done")),
+        "view must never emit done line for tool-call-only reply: {rendered_lines:?}"
+    );
+    assert!(
+        rendered_lines.iter().any(|l| l.text.contains(
+            "✗ failed: Model returned tool calls without text in toolless multi-agent chat"
+        )),
+        "view must emit explicit toolless failure line: {rendered_lines:?}"
+    );
+    let rows = super::view::summary_table_rows(&results);
+    assert!(rows.iter().all(|row| row[2] == "failed"));
+    let agg = MultiAgentChat::aggregate_results(&results);
+    assert!(agg.contains("(FAILED)") && agg.contains("toolless multi-agent chat"));
+}
+
+#[test]
+fn multiagent_status_counts_succeeded_failed_and_skipped_honestly() {
+    use std::time::Duration;
+
+    let results = vec![
+        AgentResult {
+            agent_id: 0,
+            agent_name: "Agent-0-Architect".to_string(),
+            role: AgentRole::Architect,
+            content: "Valid design".to_string(),
+            duration: Duration::from_millis(50),
+            success: true,
+            error: None,
+            usage: None,
+        },
+        // Whitespace-only reply even with `success: true` is failed, matching `summary_table_rows`
+        AgentResult {
+            agent_id: 1,
+            agent_name: "Agent-1-Coder".to_string(),
+            role: AgentRole::Coder,
+            content: "   \n  ".to_string(),
+            duration: Duration::from_millis(20),
+            success: true,
+            error: None,
+            usage: None,
+        },
+        // Transport / execution failure
+        AgentResult {
+            agent_id: 2,
+            agent_name: "Agent-2-Tester".to_string(),
+            role: AgentRole::Tester,
+            content: String::new(),
+            duration: Duration::from_millis(10),
+            success: false,
+            error: Some("HTTP 500".to_string()),
+            usage: None,
+        },
+        // Budget skip (`error` starts with `"skipped"`)
+        AgentResult {
+            agent_id: 3,
+            agent_name: "Agent-3-Reviewer".to_string(),
+            role: AgentRole::Reviewer,
+            content: String::new(),
+            duration: Duration::ZERO,
+            success: false,
+            error: Some("skipped: token budget reached".to_string()),
+            usage: None,
+        },
+    ];
+
+    assert_eq!(
+        super::interactive::summarize_task_outcomes(&results),
+        (1, 2, 1)
+    );
+    let rows = super::view::summary_table_rows(&results);
+    let table_ok = rows.iter().filter(|r| r[2] == "ok").count();
+    let table_failed = rows.iter().filter(|r| r[2] == "failed").count();
+    let table_skipped = rows.iter().filter(|r| r[2] == "skipped").count();
+    assert_eq!((table_ok, table_failed, table_skipped), (1, 2, 1));
+
+    let status = super::interactive::format_multiagent_status(4, 2, &results);
+    assert!(
+        status.contains("Succeeded Tasks: 1 (Failed: 2, Skipped: 1)"),
+        "unexpected /status output:\n{status}"
+    );
+    assert!(
+        !status.contains("Completed Tasks: 4"),
+        "/status must never label raw results.len() as Completed Tasks:\n{status}"
+    );
 }

@@ -464,7 +464,8 @@ impl MultiAgentChat {
         // Add user task to messages
         messages.push(Message::user(&task));
 
-        // Measure prompt tokens (measured, not estimated per Rule 4)
+        // Estimate prompt tokens via the local BPE tokenizer for conservative
+        // pre-call budget reservation (not a provider-measured total).
         let prompt_tokens: usize = messages
             .iter()
             .map(|m| crate::token_count::estimate_content_tokens(m.content.text()))
@@ -520,6 +521,7 @@ impl MultiAgentChat {
 
         // Call the API with timeout, retaining field-presence metadata so
         // omitted token fields or 0/0/0 snapshots cannot pass as cap-complete.
+        let attempts_before = client.usage_attempts().len();
         let mut result = tokio::time::timeout(
             timeout,
             client.chat_with_meta(messages.clone(), None, ThinkingMode::Enabled),
@@ -577,30 +579,62 @@ impl MultiAgentChat {
 
         let agent_result = match result {
             Ok(Ok((response, meta))) => {
-                let content = response
-                    .choices
-                    .first()
-                    .map(|c| {
+                let (content, empty_reply_error) = match response.choices.first() {
+                    Some(c) => {
                         let text = c.message.content.text_all();
-                        if !text.trim().is_empty() {
+                        let reasoning = c
+                            .reasoning_content
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| {
+                                c.message
+                                    .reasoning_content
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                            })
+                            .map(ToString::to_string);
+                        let has_tools = c
+                            .message
+                            .tool_calls
+                            .as_ref()
+                            .is_some_and(|calls| !calls.is_empty());
+                        let reply = if !text.trim().is_empty() {
                             text
                         } else {
-                            c.reasoning_content
-                                .clone()
-                                .or_else(|| c.message.reasoning_content.clone())
-                                .unwrap_or_default()
+                            reasoning.unwrap_or_default()
+                        };
+                        if reply.trim().is_empty() {
+                            let err = if has_tools {
+                                "Model returned tool calls without text in toolless multi-agent chat"
+                            } else {
+                                "Model returned empty completion"
+                            };
+                            (String::new(), Some(err.to_string()))
+                        } else {
+                            (reply, None)
                         }
-                    })
-                    .unwrap_or_default();
+                    }
+                    None => (
+                        String::new(),
+                        Some("Model returned empty completion".to_string()),
+                    ),
+                };
 
+                let attempts_after = client.usage_attempts();
+                let completed_wire_attempts: Vec<_> = attempts_after
+                    .get(attempts_before..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|a| matches!(a.outcome, crate::api::AttemptOutcome::Completed))
+                    .collect();
                 let provider_usage_complete =
-                    meta.has_complete_provider_token_usage(&response.usage);
+                    meta.is_w5_cap_complete(&response.usage, &completed_wire_attempts);
 
-                // Settle the budget reservation: drop the pessimistic estimate and
-                // record actual provider-reported usage, falling back to reported/derived
-                // or measured prompt + completion tokens when coverage is incomplete or 0/0/0
-                // (Rule 4: measured, not estimated) while latching `unmetered_tokens`
-                // so subsequent waves fail closed under `--max-budget-tokens`.
+                // Settle the budget reservation: drop the pessimistic reservation and
+                // record complete provider-reported usage into `provider_measured_tokens`,
+                // or charge partial wire counts / local tokenizer fallback estimates into
+                // `actual_tokens` for conservative cap enforcement while latching
+                // `unmetered_tokens` so subsequent waves fail closed under `--max-budget-tokens`.
                 let reported_total = response.usage.total_tokens.max(
                     response
                         .usage
@@ -620,15 +654,35 @@ impl MultiAgentChat {
                     );
                 }
 
-                AgentResult {
-                    agent_id,
-                    agent_name: agent_name.clone(),
-                    role,
-                    content,
-                    usage: provider_usage_complete.then_some(response.usage),
-                    duration,
-                    success: true,
-                    error: None,
+                if let Some(error) = empty_reply_error {
+                    settled.store(true, Ordering::Release);
+                    if let Some(ref tx) = event_tx {
+                        let _ = tx.try_send(MultiAgentEvent::AgentFailed {
+                            agent_id,
+                            error: error.clone(),
+                        });
+                    }
+                    AgentResult {
+                        agent_id,
+                        agent_name: agent_name.clone(),
+                        role,
+                        content: String::new(),
+                        usage: provider_usage_complete.then_some(response.usage),
+                        duration,
+                        success: false,
+                        error: Some(error),
+                    }
+                } else {
+                    AgentResult {
+                        agent_id,
+                        agent_name: agent_name.clone(),
+                        role,
+                        content,
+                        usage: provider_usage_complete.then_some(response.usage),
+                        duration,
+                        success: true,
+                        error: None,
+                    }
                 }
             }
             Ok(Err(e)) => {
@@ -749,7 +803,7 @@ impl MultiAgentChat {
         summary.push_str("## Multi-Agent Summary\n\n");
 
         for result in results {
-            if result.success {
+            if result.success && !result.content.trim().is_empty() {
                 summary.push_str(&format!(
                     "### {} ({})\n",
                     result.agent_name,
@@ -757,7 +811,11 @@ impl MultiAgentChat {
                 ));
                 summary.push_str(&result.content);
                 summary.push_str("\n\n");
-            } else if let Some(error) = &result.error {
+            } else {
+                let error = result
+                    .error
+                    .as_deref()
+                    .unwrap_or("Model returned empty completion");
                 summary.push_str(&format!(
                     "### {} (FAILED)\nError: {}\n\n",
                     result.agent_name, error
@@ -776,7 +834,7 @@ impl MultiAgentChat {
     pub fn total_usage(results: &[AgentResult]) -> Usage {
         let mut total = Usage::default();
         for result in results {
-            if let Some(usage) = &result.usage {
+            if let Some(usage) = result.usage.as_ref().filter(|u| u.has_w5_token_shape()) {
                 crate::api::usage::add_usage(&mut total, usage);
             }
         }
@@ -795,19 +853,27 @@ pub(super) struct BudgetLimits {
 /// Cumulative spend accounting shared by all agent tasks of one `run_task`.
 ///
 /// Token enforcement is *pessimistic*: each in-flight call reserves the
-/// per-call `max_tokens` cap when it starts and settles to the
-/// provider-reported `usage.total_tokens` when it completes, so a
-/// concurrent wave cannot overshoot the token budget. Cost enforcement uses
-/// actual provider-reported `usage.cost`, which is only known after a call
-/// completes — a wave already in flight is allowed to finish, and later
-/// launches are then blocked.
+/// per-call `max_tokens` cap plus a local BPE tokenizer prompt estimate when it
+/// starts, and settles to complete provider-reported `usage.total_tokens` (or a
+/// partial wire sum / local tokenizer fallback estimate for conservative cap
+/// enforcement) when it finishes, so a concurrent wave cannot overshoot the
+/// token budget. Cost enforcement uses actual provider-reported `usage.cost`,
+/// which is only known after a call completes — a wave already in flight is
+/// allowed to finish, and later launches are then blocked.
 ///
 /// Uses `std::sync::Mutex` (not tokio): critical sections are a few integer
 /// ops and are never held across an `.await`.
 #[derive(Debug, Default)]
 pub(super) struct BudgetTracker {
-    /// Sum of `usage.total_tokens` reported by completed calls.
+    /// Cumulative tokens charged against `--max-budget-tokens` across settled
+    /// calls: includes complete provider-reported totals plus partial wire sums
+    /// or local tokenizer fallback estimates when provider usage was incomplete
+    /// or omitted (for conservative cap enforcement; never a pure
+    /// provider-measured total — read `provider_measured_tokens` for that).
     pub(super) actual_tokens: usize,
+    /// Sum of `usage.total_tokens` strictly from complete provider-reported
+    /// calls (excludes partial wire sums and local tokenizer estimates).
+    pub(super) provider_measured_tokens: usize,
     /// Sum of provider-reported `usage.cost` from completed calls.
     pub(super) actual_cost: f64,
     /// Pessimistic reservations held by in-flight calls.
@@ -838,6 +904,14 @@ impl BudgetGuard {
             limits,
             estimate,
         }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn provider_measured_tokens(&self) -> usize {
+        self.tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .provider_measured_tokens
     }
 
     /// Try to reserve budget for one new call. Returns the reserved token count,
@@ -881,8 +955,8 @@ impl BudgetGuard {
 
     /// Settle a finished (or failed/timed-out/abandoned post-dispatch) call:
     /// release its reservation and record actual provider-reported usage when
-    /// complete (`prompt_tokens`, `completion_tokens`, and `total_tokens` all
-    /// reported and not `0/0/0`), or record known/fallback tokens and latch
+    /// complete (`prompt_tokens`, `completion_tokens`, and a non-zero
+    /// `total_tokens` all reported), or record known/fallback tokens and latch
     /// `unmetered_tokens` / `unmetered_cost` when usage is missing or incomplete.
     fn settle(
         &self,
@@ -897,15 +971,16 @@ impl BudgetGuard {
             let reported_total = usage
                 .total_tokens
                 .max(usage.prompt_tokens.saturating_add(usage.completion_tokens));
-            if provider_usage_complete && usage.is_complete_for_budget() {
-                tracker.actual_tokens += reported_total;
+            if provider_usage_complete && usage.has_w5_token_shape() {
+                tracker.actual_tokens += usage.total_tokens;
+                tracker.provider_measured_tokens += usage.total_tokens;
             } else {
-                let known_tokens = if reported_total > 0 {
+                let estimated_or_partial_tokens = if reported_total > 0 {
                     reported_total
                 } else {
                     fallback_tokens
                 };
-                tracker.actual_tokens += known_tokens;
+                tracker.actual_tokens += estimated_or_partial_tokens;
                 if self.limits.max_budget_tokens.is_some() {
                     tracker.unmetered_tokens = true;
                 }
@@ -923,5 +998,44 @@ impl BudgetGuard {
                 tracker.unmetered_cost = true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod zero_total_budget_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_zero_total_tokens_latches_unmetered_and_blocks_next_reservation() {
+        let guard = BudgetGuard::new(
+            BudgetLimits {
+                max_budget_tokens: Some(100),
+                max_cost_usd: None,
+            },
+            16,
+        );
+        let reserved = guard.try_reserve(10).expect("first call fits");
+        let zero_total_usage = Usage {
+            prompt_tokens: 30,
+            completion_tokens: 20,
+            total_tokens: 0,
+            cost: None,
+            ..Default::default()
+        };
+        guard.settle(reserved, Some(&zero_total_usage), true, 10);
+
+        let tracker = guard.tracker.lock().unwrap();
+        assert_eq!(tracker.actual_tokens, 50);
+        assert_eq!(tracker.provider_measured_tokens, 0);
+        assert!(
+            tracker.unmetered_tokens,
+            "total_tokens == 0 must latch unmetered_tokens even when provider_usage_complete was passed"
+        );
+        drop(tracker);
+
+        let err = guard
+            .try_reserve(10)
+            .expect_err("subsequent call must be blocked after zero-total partial usage");
+        assert!(err.contains("--max-budget-tokens=100"), "{err}");
     }
 }

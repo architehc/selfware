@@ -75,7 +75,7 @@ async fn native_fallback_rebuilds_schema_history_and_metadata_without_retry_budg
         {"role":"system","content":"Use tools to inspect the project"},
         {"role":"user","content":"inspect"},
         {"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_widget","arguments":"{\"path\":\"widget.rs\"}"}}]},
-        {"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"source"},{"type":"image_url","image_url":{"url":"data:image/png;base64,YQ=="}}]}
+        {"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"source"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC","measured_tokens":256}}]}
     ])).unwrap();
     let (_, meta) = client
         .chat_with_meta(history.clone(), tools(), ThinkingMode::Enabled)
@@ -88,6 +88,12 @@ async fn native_fallback_rebuilds_schema_history_and_metadata_without_retry_budg
     task.await.unwrap();
     let bodies = captured.lock().unwrap();
     assert_eq!(bodies.len(), 3);
+    assert!(
+        bodies
+            .iter()
+            .all(|b| !b.to_string().contains("measured_tokens")),
+        "measured_tokens must never be serialized onto outbound wire bodies"
+    );
     assert!(bodies[0].get("tools").is_some());
     for body in &bodies[1..] {
         assert!(body.get("tools").is_none());

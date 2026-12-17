@@ -19,28 +19,67 @@ const MAX_SOURCE_SCAN_BYTES: u64 = 128 * 1024;
 
 static TMP_PROFILE_SEQ: AtomicU64 = AtomicU64::new(0);
 static FAILED_ARENA_PROFILE_LOADS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+static FAILED_ARENA_PROFILE_SAVES: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
 
 fn failed_arena_profile_loads() -> &'static Mutex<HashMap<PathBuf, String>> {
     FAILED_ARENA_PROFILE_LOADS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn failed_arena_profile_saves() -> &'static Mutex<HashMap<PathBuf, String>> {
+    FAILED_ARENA_PROFILE_SAVES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn latch_arena_profile_load_error(canon_root: &Path, reason: impl Into<String>) {
-    if let Ok(mut guard) = failed_arena_profile_loads().lock() {
-        guard.insert(canon_root.to_path_buf(), reason.into());
-    }
+    let mut guard = failed_arena_profile_loads()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(canon_root.to_path_buf(), reason.into());
 }
 
 fn clear_arena_profile_load_error(canon_root: &Path) {
-    if let Ok(mut guard) = failed_arena_profile_loads().lock() {
-        guard.remove(canon_root);
-    }
+    let mut guard = failed_arena_profile_loads()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.remove(canon_root);
 }
 
 fn latched_arena_profile_load_error(canon_root: &Path) -> Option<String> {
     failed_arena_profile_loads()
         .lock()
-        .ok()
-        .and_then(|g| g.get(canon_root).cloned())
+        .unwrap_or_else(|e| e.into_inner())
+        .get(canon_root)
+        .cloned()
+}
+
+fn latch_arena_profile_save_error(canon_root: &Path, reason: impl Into<String>) {
+    let mut guard = failed_arena_profile_saves()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(canon_root.to_path_buf(), reason.into());
+}
+
+fn clear_arena_profile_save_error(canon_root: &Path) {
+    let mut guard = failed_arena_profile_saves()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.remove(canon_root);
+}
+
+fn latched_arena_profile_save_error(canon_root: &Path) -> Option<String> {
+    failed_arena_profile_saves()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(canon_root)
+        .cloned()
+}
+
+/// Return any latched arena profile load or save error for `workspace_root`.
+pub fn arena_profile_persistence_error(workspace_root: &Path) -> Option<String> {
+    let key = arena_latch_key(workspace_root);
+    latched_arena_profile_save_error(&key)
+        .or_else(|| latched_arena_profile_save_error(workspace_root))
+        .or_else(|| latched_arena_profile_load_error(&key))
+        .or_else(|| latched_arena_profile_load_error(workspace_root))
 }
 
 fn default_schema_version() -> u32 {
@@ -83,6 +122,10 @@ pub struct PhiArenaProfile {
     /// [`save_arena_profile`] from overwriting the existing file with defaults.
     #[serde(skip)]
     pub load_error: Option<String>,
+    /// Populated when the most recent [`save_arena_profile`] attempt for this
+    /// workspace failed to persist or fsync `.selfware/phi/arena_profile.json`.
+    #[serde(skip)]
+    pub save_error: Option<String>,
 }
 
 impl Default for PhiArenaProfile {
@@ -97,6 +140,7 @@ impl Default for PhiArenaProfile {
             citations_inspected: 0,
             achievements: Vec::new(),
             load_error: None,
+            save_error: None,
         }
     }
 }
@@ -183,6 +227,8 @@ impl PhiArenaProfile {
             "achievements": self.achievements,
             "achievement_badges": badges,
             "load_error": self.load_error,
+            "save_error": self.save_error,
+            "persistence_degraded": self.load_error.is_some() || self.save_error.is_some(),
         })
     }
 }
@@ -224,20 +270,146 @@ fn open_child_nofollow(
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+fn is_macos_system_root_symlink(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        (path == Path::new("/var")
+            && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/var")))
+            || (path == Path::new("/tmp")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/tmp")))
+            || (path == Path::new("/etc")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/etc")))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn arena_latch_key(workspace_root: &Path) -> PathBuf {
+    if workspace_root.is_absolute() {
+        workspace_root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(workspace_root))
+            .unwrap_or_else(|_| workspace_root.to_path_buf())
+    }
+}
+
+/// Validate `workspace_root` and every ancestor component with `symlink_metadata`,
+/// refusing any symlink except macOS `/var -> private/var`, `/tmp -> private/tmp`,
+/// and `/etc -> private/etc` firmlinks before any directory open or write.
+fn validate_workspace_root_ancestors(workspace_root: &Path) -> std::io::Result<PathBuf> {
+    let abs = if workspace_root.is_absolute() {
+        workspace_root.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(workspace_root)
+    };
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::Prefix(p) => {
+                cur.push(p.as_os_str());
+                continue;
+            }
+            std::path::Component::RootDir => {
+                cur.push(comp.as_os_str());
+                continue;
+            }
+            std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir => {
+                cur.pop();
+            }
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+            }
+        }
+        if cur.as_os_str().is_empty() {
+            continue;
+        }
+        if is_macos_system_root_symlink(&cur) {
+            let meta = std::fs::metadata(&cur)?;
+            if !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("workspace ancestor {} is not a directory", cur.display()),
+                ));
+            }
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&cur)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing symlink or non-directory workspace ancestor {}",
+                    cur.display()
+                ),
+            ));
+        }
+    }
+    Ok(cur)
+}
+
+#[cfg(unix)]
+fn open_root_dir_nofollow(validated_root: &Path) -> std::io::Result<File> {
+    use nix::libc;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = std::ffi::CString::new(validated_root.as_os_str().as_bytes())?;
+    let nofollow = if is_macos_system_root_symlink(validated_root) {
+        0
+    } else {
+        libc::O_NOFOLLOW
+    };
+    let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NONBLOCK | nofollow;
+    // SAFETY: `c_path` is a valid NUL-terminated path string.
+    let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn ensure_child_dir_nofollow(parent: &File, name: &str) -> std::io::Result<File> {
+    use nix::libc;
+    use std::os::fd::AsRawFd;
+
+    let c_name = std::ffi::CString::new(name)?;
+    // SAFETY: `parent` owns a live directory fd and `c_name` is NUL-terminated.
+    let rc = unsafe { libc::mkdirat(parent.as_raw_fd(), c_name.as_ptr(), 0o700) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(err);
+        }
+    }
+    open_child_nofollow(parent, std::ffi::OsStr::new(name), true)
+}
+
 /// Checked loader for `.selfware/phi/arena_profile.json` distinguishing genuine
 /// `NotFound` (`Ok(PhiArenaProfile::default())` with `load_error == None`) from
 /// symlinks, non-directories, permission/stat failures, hardlinks, oversized
 /// files, and corrupt or unsupported JSON (`Err(...)`, latching overwrite refusal).
 pub fn try_load_arena_profile(workspace_root: &Path) -> Result<PhiArenaProfile, String> {
-    let canon = workspace_root.canonicalize().map_err(|e| {
-        format!(
-            "failed to resolve workspace root {}: {e}",
-            workspace_root.display()
-        )
-    })?;
+    let raw_latch_key = arena_latch_key(workspace_root);
+    let root_path = match validate_workspace_root_ancestors(workspace_root) {
+        Ok(p) => p,
+        Err(e) => {
+            let msg = format!(
+                "failed to validate workspace root {}: {e}",
+                workspace_root.display()
+            );
+            latch_arena_profile_load_error(&raw_latch_key, msg.clone());
+            return Err(msg);
+        }
+    };
 
     let res = (|| -> Result<PhiArenaProfile, String> {
-        let selfware_path = canon.join(".selfware");
+        let selfware_path = root_path.join(".selfware");
         match std::fs::symlink_metadata(&selfware_path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(PhiArenaProfile::default());
@@ -299,8 +471,8 @@ pub fn try_load_arena_profile(workspace_root: &Path) -> Result<PhiArenaProfile, 
         #[cfg(unix)]
         let file = {
             use std::os::unix::fs::MetadataExt;
-            let root_dir = File::open(&canon)
-                .map_err(|e| format!("failed to open {}: {e}", canon.display()))?;
+            let root_dir = open_root_dir_nofollow(&root_path)
+                .map_err(|e| format!("failed to open {}: {e}", root_path.display()))?;
             let selfware_dir = open_child_nofollow(&root_dir, ".selfware".as_ref(), true)
                 .map_err(|e| format!("failed to open .selfware without following symlinks: {e}"))?;
             let phi_dir =
@@ -379,8 +551,14 @@ pub fn try_load_arena_profile(workspace_root: &Path) -> Result<PhiArenaProfile, 
     })();
 
     match &res {
-        Ok(_) => clear_arena_profile_load_error(&canon),
-        Err(reason) => latch_arena_profile_load_error(&canon, reason.clone()),
+        Ok(_) => {
+            clear_arena_profile_load_error(&root_path);
+            clear_arena_profile_load_error(&raw_latch_key);
+        }
+        Err(reason) => {
+            latch_arena_profile_load_error(&root_path, reason.clone());
+            latch_arena_profile_load_error(&raw_latch_key, reason.clone());
+        }
     }
     res
 }
@@ -391,10 +569,17 @@ pub fn try_load_arena_profile(workspace_root: &Path) -> Result<PhiArenaProfile, 
 /// stat, symlink, permission, size, or JSON failure populates `load_error` and
 /// latches the workspace root so [`save_arena_profile`] refuses to overwrite it.
 pub fn load_arena_profile(workspace_root: &Path) -> PhiArenaProfile {
+    let raw_latch_key = arena_latch_key(workspace_root);
+    let save_err = latched_arena_profile_save_error(&raw_latch_key)
+        .or_else(|| latched_arena_profile_save_error(workspace_root));
     match try_load_arena_profile(workspace_root) {
-        Ok(profile) => profile,
+        Ok(mut profile) => {
+            profile.save_error = save_err;
+            profile
+        }
         Err(err) => PhiArenaProfile {
             load_error: Some(err),
+            save_error: save_err,
             ..PhiArenaProfile::default()
         },
     }
@@ -402,19 +587,51 @@ pub fn load_arena_profile(workspace_root: &Path) -> PhiArenaProfile {
 
 /// Atomically persist `.selfware/phi/arena_profile.json` when `.selfware/phi` is free of symlinks
 /// and no prior load failure is latched against an existing file.
+///
+/// Propagates write, rename, and directory `fsync` errors, emitting `tracing::error!`
+/// and latching degraded persistence status on failure.
 pub fn save_arena_profile(workspace_root: &Path, profile: &PhiArenaProfile) -> std::io::Result<()> {
+    let raw_latch_key = arena_latch_key(workspace_root);
+    let result = save_arena_profile_inner(workspace_root, &raw_latch_key, profile);
+    match &result {
+        Ok(validated_root) => {
+            clear_arena_profile_save_error(&raw_latch_key);
+            clear_arena_profile_save_error(workspace_root);
+            clear_arena_profile_save_error(validated_root);
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            latch_arena_profile_save_error(&raw_latch_key, msg.clone());
+            latch_arena_profile_save_error(workspace_root, msg);
+            tracing::error!(
+                workspace = %workspace_root.display(),
+                error = %err,
+                "failed to durably persist .selfware/phi/arena_profile.json"
+            );
+        }
+    }
+    result.map(|_| ())
+}
+
+fn save_arena_profile_inner(
+    workspace_root: &Path,
+    raw_latch_key: &Path,
+    profile: &PhiArenaProfile,
+) -> std::io::Result<PathBuf> {
     if let Some(ref reason) = profile.load_error {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("refusing to overwrite arena_profile.json after failed load: {reason}"),
         ));
     }
-    let canon = workspace_root.canonicalize()?;
-    let selfware_path = canon.join(".selfware");
+    let root_path = validate_workspace_root_ancestors(workspace_root)?;
+    let selfware_path = root_path.join(".selfware");
     let phi_path = selfware_path.join("phi");
     let target = phi_path.join("arena_profile.json");
 
-    if let Some(latched_reason) = latched_arena_profile_load_error(&canon) {
+    if let Some(latched_reason) = latched_arena_profile_load_error(&root_path)
+        .or_else(|| latched_arena_profile_load_error(raw_latch_key))
+    {
         // Only lift a prior load-failure latch if the corrupt/blocked paths are now genuinely absent.
         let target_absent = matches!(
             std::fs::symlink_metadata(&target),
@@ -428,7 +645,8 @@ pub fn save_arena_profile(workspace_root: &Path, profile: &PhiArenaProfile) -> s
                     Err(e) => e.kind() == std::io::ErrorKind::NotFound,
                 });
         if target_absent && dirs_clean {
-            clear_arena_profile_load_error(&canon);
+            clear_arena_profile_load_error(&root_path);
+            clear_arena_profile_load_error(raw_latch_key);
         } else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -439,79 +657,105 @@ pub fn save_arena_profile(workspace_root: &Path, profile: &PhiArenaProfile) -> s
         }
     }
 
-    for dir in [&selfware_path, &phi_path] {
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "refusing to write arena profile through symlink or non-directory",
-                    ));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::create_dir(dir) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let meta = std::fs::symlink_metadata(dir)?;
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "refusing to write arena profile through symlink or non-directory",
-                        ));
-                    }
-                }
-                Err(err) => return Err(err),
-            },
-            Err(e) => return Err(e),
-        }
-    }
-
-    match std::fs::symlink_metadata(&target) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "refusing to overwrite symlinked or non-regular arena_profile.json",
-                ));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-
     let seq = TMP_PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = phi_path.join(format!(
-        ".tmp-arena-profile-{}-{seq}.json",
-        std::process::id()
-    ));
+    let tmp_name = format!(".tmp-arena-profile-{}-{seq}.json", std::process::id());
     let payload = serde_json::to_vec_pretty(profile)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW)
-            .open(&tmp_path)?;
-        f.write_all(&payload)?;
-        f.sync_all()?;
+        use nix::libc;
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let root_dir = open_root_dir_nofollow(&root_path)?;
+        let selfware_dir = ensure_child_dir_nofollow(&root_dir, ".selfware")?;
+        let phi_dir = ensure_child_dir_nofollow(&selfware_dir, "phi")?;
+
+        let c_target = std::ffi::CString::new("arena_profile.json")?;
+        let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+        // SAFETY: `phi_dir` owns a live directory fd and `c_target` is NUL-terminated.
+        let stat_rc = unsafe {
+            libc::fstatat(
+                phi_dir.as_raw_fd(),
+                c_target.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if stat_rc == 0 {
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to overwrite symlinked or non-regular arena_profile.json",
+                ));
+            }
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(err);
+            }
+        }
+
+        let c_tmp = std::ffi::CString::new(tmp_name.as_str())?;
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        // SAFETY: `phi_dir` owns a live directory fd and `c_tmp` is NUL-terminated.
+        let fd = unsafe { libc::openat(phi_dir.as_raw_fd(), c_tmp.as_ptr(), flags, 0o600) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut f = unsafe { File::from_raw_fd(fd) };
+        if let Err(e) = f.write_all(&payload).and_then(|()| f.sync_all()) {
+            drop(f);
+            unsafe {
+                libc::unlinkat(phi_dir.as_raw_fd(), c_tmp.as_ptr(), 0);
+            }
+            return Err(e);
+        }
+        drop(f);
+
+        let ren_rc = unsafe {
+            libc::renameat(
+                phi_dir.as_raw_fd(),
+                c_tmp.as_ptr(),
+                phi_dir.as_raw_fd(),
+                c_target.as_ptr(),
+            )
+        };
+        if ren_rc < 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::unlinkat(phi_dir.as_raw_fd(), c_tmp.as_ptr(), 0);
+            }
+            return Err(err);
+        }
+        phi_dir.sync_all()?;
     }
     #[cfg(not(unix))]
     {
+        for dir in [&selfware_path, &phi_path] {
+            if !dir.exists() {
+                std::fs::create_dir(dir)?;
+            }
+        }
+        let tmp_path = phi_path.join(&tmp_name);
         let mut f = File::create(&tmp_path)?;
         f.write_all(&payload)?;
         f.sync_all()?;
+        if let Err(e) = std::fs::rename(&tmp_path, &target) {
+            if let Err(rm_err) = std::fs::remove_file(&tmp_path) {
+                if rm_err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        tmp = %tmp_path.display(),
+                        error = %rm_err,
+                        "failed to remove temporary arena profile after rename error"
+                    );
+                }
+            }
+            return Err(e);
+        }
     }
-
-    if let Err(e) = std::fs::rename(&tmp_path, &target) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    Ok(())
+    Ok(root_path)
 }
 
 /// Gamified Debt Boss state derived from `.selfware/phi/activity`.
@@ -619,6 +863,21 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
         } else {
             "OBSERVATION ABSENT"
         };
+        let trust_state = if status == "incomplete"
+            || matches!(
+                reason,
+                "unsafe_path"
+                    | "unreadable_dir"
+                    | "capture_limit"
+                    | "rejected_captures"
+                    | "uncertain_evidence"
+            ) {
+            "degraded"
+        } else if reason == "stale_only" {
+            "warning"
+        } else {
+            "observed_signals"
+        };
         return DebtBossState {
             boss_name: boss_name.to_string(),
             current_hp,
@@ -626,13 +885,16 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
             max_hp,
             debt_ratio: 0.0,
             status_label: format!("{prefix} ({reason}) — NOT VERIFIED"),
-            trust_state: "observed_signals",
+            trust_state,
             quests: vec![
                 "Press [r] to probe workspace gates & status".to_string(),
                 "Press [b] to launch a grounded Boss Battle code drill".to_string(),
                 "Press [h] to lock Phi's optical laser onto a workspace symbol".to_string(),
             ],
-            emotion: if status == "incomplete" {
+            emotion: if status == "incomplete"
+                || trust_state == "degraded"
+                || trust_state == "warning"
+            {
                 "guard".to_string()
             } else {
                 "curious".to_string()
@@ -779,19 +1041,31 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
         );
     }
 
-    let emotion = agents
+    let raw_agent_emotion = agents
         .first()
-        .and_then(|a| a["fox_posture"]["emotion"].as_str())
-        .unwrap_or(if failed_runs > 0 {
-            "error"
-        } else if !obs_complete {
-            "guard"
-        } else if effective_hp > 0 {
-            "skeptical"
-        } else {
-            "curious"
-        })
-        .to_string();
+        .and_then(|a| a["fox_posture"]["emotion"].as_str());
+    let emotion = if failed_runs > 0 {
+        "error".to_string()
+    } else if !obs_complete || unknown_obl > 0 || unknown_runs > 0 {
+        match raw_agent_emotion {
+            Some(e @ ("error" | "unimpressed" | "skeptical" | "guard")) => e.to_string(),
+            _ => "guard".to_string(),
+        }
+    } else if let Some(agent_emo) = raw_agent_emotion {
+        agent_emo.to_string()
+    } else if effective_hp > 0 {
+        "skeptical".to_string()
+    } else {
+        "curious".to_string()
+    };
+
+    let trust_state = if !obs_complete {
+        "degraded"
+    } else if unknown_obl > 0 || unknown_runs > 0 {
+        "warning"
+    } else {
+        "observed_signals"
+    };
 
     let status_suffix = if obs_complete { "" } else { " · INCOMPLETE" };
     let status_label = format!(
@@ -806,7 +1080,7 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
         max_hp,
         debt_ratio: (effective_hp as f64 / (max_hp.max(1) as f64)).clamp(0.0, 1.0),
         status_label,
-        trust_state: "observed_signals",
+        trust_state,
         quests,
         emotion,
         failed_runs,
@@ -977,6 +1251,35 @@ pub fn generate_workspace_drill(workspace_root: &Path, seed: usize) -> BossBattl
     }
 }
 
+fn resolve_grounded_symbol_span(
+    rel_path: &str,
+    target_symbol: &str,
+    fallback_start: usize,
+    window_lines: usize,
+) -> (usize, usize) {
+    let candidates = [
+        PathBuf::from(rel_path),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel_path),
+    ];
+    for candidate in &candidates {
+        if let Ok(content) = crate::tools::file::read_to_string_capped(
+            candidate,
+            crate::tools::file::MAX_SOURCE_READ_SIZE,
+        ) {
+            let total_lines = content.lines().count().max(1);
+            if let Some(found_idx) = content.lines().position(|l| l.contains(target_symbol)) {
+                let start = found_idx + 1;
+                let end = (start + window_lines).min(total_lines);
+                return (start, end);
+            }
+            let clamped_start = fallback_start.clamp(1, total_lines);
+            let clamped_end = (clamped_start + window_lines).min(total_lines);
+            return (clamped_start, clamped_end);
+        }
+    }
+    (fallback_start.max(1), fallback_start.max(1) + window_lines)
+}
+
 /// Generate a grounded 3-option Boss Battle drill JSON payload from a `CodeGraph`.
 pub fn generate_graph_drill(graph: &crate::evolve::Graph, seed: usize) -> Value {
     let mut landmarks: Vec<(String, String, usize, usize)> = Vec::new();
@@ -999,23 +1302,33 @@ pub fn generate_graph_drill(graph: &crate::evolve::Graph, seed: usize) -> Value 
     }
 
     if landmarks.is_empty() {
+        let (p_start, p_end) =
+            resolve_grounded_symbol_span("src/phi/policy.rs", "pub struct PhiPolicy", 54, 27);
         landmarks.push((
             "PhiPolicy".to_string(),
             "src/phi/policy.rs".to_string(),
-            1,
-            24,
+            p_start,
+            p_end,
         ));
+        let (d_start, d_end) = resolve_grounded_symbol_span(
+            "src/evolve/dedup.rs",
+            "pub struct DeduplicationAnalyzer",
+            38,
+            22,
+        );
         landmarks.push((
             "DeduplicationAnalyzer".to_string(),
             "src/evolve/dedup.rs".to_string(),
-            38,
-            60,
+            d_start,
+            d_end,
         ));
+        let (v_start, v_end) =
+            resolve_grounded_symbol_span("src/phi/viseme.rs", "pub enum Viseme", 8, 13);
         landmarks.push((
             "Viseme".to_string(),
             "src/phi/viseme.rs".to_string(),
-            10,
-            21,
+            v_start,
+            v_end,
         ));
     }
 
@@ -1077,13 +1390,32 @@ pub fn generate_graph_drill(graph: &crate::evolve::Graph, seed: usize) -> Value 
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FormalRowCheck {
+    Verified,
+    Failed,
+    Unevaluated,
+}
+
 /// Check live conformance of a single exported `[domain, spec, expected]` row against
-/// the unconditionally compiled Phi / Arena / Evolve twins, or verify structural row
-/// well-formedness for feature-gated subsystem rows.
-fn check_formal_table_row(domain: &str, spec: &str, expected: &str, is_twin_table: bool) -> bool {
+/// the unconditionally compiled Phi / Arena / Evolve twins, classifying any row whose
+/// subsystem domain is not evaluated here as [`FormalRowCheck::Unevaluated`].
+pub(crate) fn check_formal_table_row(
+    domain: &str,
+    spec: &str,
+    expected: &str,
+    is_twin_table: bool,
+) -> FormalRowCheck {
     if domain.trim().is_empty() || expected.trim().is_empty() {
-        return false;
+        return FormalRowCheck::Failed;
     }
+    let verdict = |ok: bool| {
+        if ok {
+            FormalRowCheck::Verified
+        } else {
+            FormalRowCheck::Failed
+        }
+    };
     let parse_kv = |raw: &str| -> std::collections::BTreeMap<String, String> {
         raw.split(',')
             .filter_map(|pair| {
@@ -1104,7 +1436,7 @@ fn check_formal_table_row(domain: &str, spec: &str, expected: &str, is_twin_tabl
                 "clean_unverified" => (0usize, 0usize, 0usize),
                 "medium_debt" => (1usize, 55usize, 0usize),
                 "high_debt" => (1usize, 85usize, 0usize),
-                _ => return false,
+                _ => return FormalRowCheck::Failed,
             };
             let phase = match spec {
                 "running" => ActivityPhase::Running,
@@ -1112,7 +1444,7 @@ fn check_formal_table_row(domain: &str, spec: &str, expected: &str, is_twin_tabl
                 "partial" => ActivityPhase::Partial,
                 "failed" => ActivityPhase::Failed,
                 "abandoned" => ActivityPhase::Abandoned,
-                _ => return false,
+                _ => return FormalRowCheck::Failed,
             };
             let policy = PhiPolicy {
                 debt_gate_lines: 100,
@@ -1137,7 +1469,7 @@ fn check_formal_table_row(domain: &str, spec: &str, expected: &str, is_twin_tabl
                 FoxEmotion::Unimpressed => "unimpressed",
                 _ => "other",
             };
-            return actual == expected;
+            return verdict(actual == expected);
         }
         if domain == "phi_steward" {
             use super::ledger::{Ledger, Outcome};
@@ -1211,7 +1543,7 @@ fn check_formal_table_row(domain: &str, spec: &str, expected: &str, is_twin_tabl
                     });
                 }
                 "all_clear" => {}
-                _ => return false,
+                _ => return FormalRowCheck::Failed,
             }
             let actual = match steward
                 .propose(&ledger, &observations)
@@ -1225,9 +1557,9 @@ fn check_formal_table_row(domain: &str, spec: &str, expected: &str, is_twin_tabl
                 Some(ProposalKind::Explore) => "explore",
                 None => "none",
             };
-            return actual == expected;
+            return verdict(actual == expected);
         }
-        return true;
+        return FormalRowCheck::Unevaluated;
     }
 
     if domain.starts_with("signal_emotion:") {
@@ -1239,11 +1571,11 @@ fn check_formal_table_row(domain: &str, spec: &str, expected: &str, is_twin_tabl
             kv.get("run").and_then(|v| v.parse::<bool>().ok()),
             kv.get("cit").and_then(|v| v.parse::<bool>().ok()),
         ) else {
-            return false;
+            return FormalRowCheck::Failed;
         };
         let actual =
             crate::evolve::server::phi_activity::classify_signal_emotion(fail, debt, unc, run, cit);
-        return actual == expected;
+        return verdict(actual == expected);
     }
 
     if domain.starts_with("trust_state:") {
@@ -1253,18 +1585,106 @@ fn check_formal_table_row(domain: &str, spec: &str, expected: &str, is_twin_tabl
             kv.get("red").and_then(|v| v.parse::<bool>().ok()),
             kv.get("sem").and_then(|v| v.parse::<bool>().ok()),
         ) else {
-            return false;
+            return FormalRowCheck::Failed;
         };
-        let actual = if red {
-            "withheld"
-        } else if !cit {
-            "unverified"
-        } else if sem {
-            "verified"
-        } else {
-            "structural"
+        let actual = crate::evolve::assistant::derive_grounded_trust_state(
+            cit,
+            true,
+            red,
+            if sem { "performed" } else { "not_performed" },
+        );
+        return verdict(actual == expected);
+    }
+
+    if domain == "presence_route" {
+        use super::policy::{PhiPolicy, PhiPresence, PresenceChannel, SignalSeverity};
+        let policy = PhiPolicy {
+            interrupt_budget: 1,
+            quiet_after_activity_ms: 100,
+            glance_cooldown_ms: 100,
+            ..PhiPolicy::default()
         };
-        return actual == expected;
+        let surface_label = |ch: PresenceChannel| -> &'static str {
+            match ch {
+                PresenceChannel::Silent => "silent",
+                PresenceChannel::Ambient => "ambient",
+                PresenceChannel::Glance => "chip",
+                PresenceChannel::Interrupt => "interrupt",
+            }
+        };
+        let mut presence = PhiPresence::new(&policy);
+        let actual = match spec {
+            "busy_user" => {
+                presence.set_busy(true);
+                surface_label(presence.route("sig", SignalSeverity::High, 500))
+            }
+            "unsettled_turn" => {
+                presence.note_activity(450);
+                surface_label(presence.route("sig", SignalSeverity::High, 500))
+            }
+            "dismissed_category" => {
+                presence.dismiss("sig");
+                surface_label(presence.route("sig", SignalSeverity::High, 500))
+            }
+            "already_seen" => {
+                let _ = presence.route("sig", SignalSeverity::Medium, 500);
+                surface_label(presence.route("sig", SignalSeverity::Medium, 520))
+            }
+            "ignored_twice" => {
+                presence.ignore("sig");
+                presence.ignore("sig");
+                surface_label(presence.route("sig", SignalSeverity::High, 500))
+            }
+            "interrupt_ready" => {
+                if presence.route("sig", SignalSeverity::High, 200) != PresenceChannel::Ambient
+                    || presence.route("sig", SignalSeverity::High, 400) != PresenceChannel::Glance
+                {
+                    return FormalRowCheck::Failed;
+                }
+                for t in [600, 800, 1000] {
+                    if presence.route("sig", SignalSeverity::High, t) != PresenceChannel::Ambient {
+                        return FormalRowCheck::Failed;
+                    }
+                }
+                surface_label(presence.route("sig", SignalSeverity::High, 1200))
+            }
+            "quota_exhausted_downgrades_to_chip" => {
+                presence.budget = 0;
+                let _ = presence.route("sig", SignalSeverity::High, 200);
+                if presence.route("sig", SignalSeverity::High, 400) != PresenceChannel::Glance {
+                    return FormalRowCheck::Failed;
+                }
+                for t in [600, 800, 1000] {
+                    let _ = presence.route("sig", SignalSeverity::High, t);
+                }
+                surface_label(presence.route("sig", SignalSeverity::High, 1200))
+            }
+            "user_has_not_spoken_downgrades_to_chip" => {
+                let _ = presence.route("sig", SignalSeverity::High, 200);
+                surface_label(presence.route("sig", SignalSeverity::High, 400))
+            }
+            "ignored_once_downgrades_to_chip" => {
+                if presence.route("sig", SignalSeverity::High, 200) != PresenceChannel::Ambient
+                    || presence.route("sig", SignalSeverity::High, 400) != PresenceChannel::Glance
+                {
+                    return FormalRowCheck::Failed;
+                }
+                presence.ignore("sig");
+                let mut last = PresenceChannel::Ambient;
+                for step in 3..=12 {
+                    last = presence.route("sig", SignalSeverity::High, step * 200);
+                    if last != PresenceChannel::Ambient {
+                        break;
+                    }
+                }
+                surface_label(last)
+            }
+            "ambient_only_category" => {
+                surface_label(presence.route("sig", SignalSeverity::Medium, 200))
+            }
+            _ => return FormalRowCheck::Failed,
+        };
+        return verdict(actual == expected);
     }
 
     if domain.starts_with("debt_boss:") {
@@ -1291,11 +1711,11 @@ fn check_formal_table_row(domain: &str, spec: &str, expected: &str, is_twin_tabl
             kv.get("dmg").and_then(|v| v.parse::<u64>().ok()),
         )
         else {
-            return false;
+            return FormalRowCheck::Failed;
         };
         let (arch_name, hp, max_hp) =
             classify_debt_boss_archetype(obs, unrev, untest, out, fail, unk_r, unk_o, peak, dmg);
-        return format!("{arch_name}:hp={hp}:max={max_hp}") == expected;
+        return verdict(format!("{arch_name}:hp={hp}:max={max_hp}") == expected);
     }
 
     if domain.starts_with("dream_status:") {
@@ -1306,35 +1726,488 @@ fn check_formal_table_row(domain: &str, spec: &str, expected: &str, is_twin_tabl
             kv.get("raw_stored").and_then(|v| v.parse::<usize>().ok()),
             kv.get("raw_archived").and_then(|v| v.parse::<usize>().ok()),
         ) else {
-            return false;
+            return FormalRowCheck::Failed;
         };
-        let stored = if cf { 0 } else { rs };
-        let archived = if cf { 0 } else { ra };
-        let ok = !cf && err == 0;
-        return format!("ok={ok}:stored={stored}:archived={archived}") == expected;
+        let (ok, stored, archived) =
+            crate::cognitive::dream_subprocess::evaluate_dream_status(cf, err, rs, ra);
+        return verdict(format!("ok={ok}:stored={stored}:archived={archived}") == expected);
     }
 
     if domain.starts_with("arena_profile:") {
         let kv = parse_kv(spec);
         let Some(xp) = kv.get("xp").and_then(|v| v.parse::<u64>().ok()) else {
-            return false;
+            return FormalRowCheck::Failed;
         };
         let mut profile = PhiArenaProfile {
             xp,
             ..Default::default()
         };
         profile.recompute_level_and_achievements(1.0, 0, false);
-        return format!("level={}", profile.level) == expected;
+        return verdict(format!("level={}", profile.level) == expected);
     }
 
-    true
+    #[cfg(feature = "self-improvement")]
+    if domain.starts_with("apply_lifecycle:") {
+        let kv = parse_kv(spec);
+        let (Some(state), Some(event)) = (kv.get("state"), kv.get("event")) else {
+            return FormalRowCheck::Failed;
+        };
+        return match crate::evolve::apply::evaluate_lifecycle_transition_in_git_tempdir(
+            state, event,
+        ) {
+            Ok(status) => verdict(status.label() == expected),
+            Err(_) => FormalRowCheck::Failed,
+        };
+    }
+
+    if domain == "phi_viseme:lookup" {
+        use super::viseme::{active_viseme_at, Viseme, VisemeSpan};
+        let schedule = [
+            VisemeSpan {
+                start_ms: 100,
+                end_ms: 250,
+                viseme: Viseme::Mbp,
+            },
+            VisemeSpan {
+                start_ms: 250,
+                end_ms: 400,
+                viseme: Viseme::Ai,
+            },
+            VisemeSpan {
+                start_ms: 450,
+                end_ms: 600,
+                viseme: Viseme::O,
+            },
+        ];
+        let elapsed_ms = match spec {
+            "before_50ms" => 50,
+            "span1_150ms" => 150,
+            "boundary_250ms" => 250,
+            "gap_420ms" => 420,
+            "after_600ms" => 600,
+            _ => return FormalRowCheck::Failed,
+        };
+        let actual = active_viseme_at(&schedule, elapsed_ms).code();
+        return verdict(actual == expected);
+    }
+
+    if let Some(pl_op) = domain.strip_prefix("phi_ledger_posture:") {
+        let eval = (|| -> Option<String> {
+            match (pl_op, spec) {
+                (
+                    "ledger_obligation_discharge_and_deletion_retirement",
+                    "record_change_spawns_two_unknown_cov_increments_and_deletion_retires_prior",
+                ) => {
+                    use super::ledger::{Ledger, Outcome, Scope};
+                    let mut ledger = Ledger::new();
+                    ledger.record_change("src/a.rs", Some(30), 1, 100);
+                    let after_change = ledger.outstanding().len();
+                    let snap1 = ledger.snapshot();
+                    let ev_unk = ledger.record_test_run(
+                        snap1,
+                        Scope::WorkspaceCoverageUnknown,
+                        Outcome::Passed,
+                        Some("cargo test".to_string()),
+                        110,
+                    );
+                    let dis_unk = ledger
+                        .obligations()
+                        .iter()
+                        .filter(|o| o.satisfied_by == Some(ev_unk))
+                        .count();
+                    let unattributed_runs: usize = ledger
+                        .outstanding()
+                        .iter()
+                        .map(|o| o.passing_runs_without_coverage)
+                        .sum();
+                    let snap2 = ledger.snapshot();
+                    let ev_cov = ledger.record_test_run(
+                        snap2,
+                        Scope::WorkspaceWithCoverage(vec!["src/a.rs".into()]),
+                        Outcome::Passed,
+                        Some("lcov".to_string()),
+                        120,
+                    );
+                    let dis_cov = ledger
+                        .obligations()
+                        .iter()
+                        .filter(|o| o.satisfied_by == Some(ev_cov))
+                        .count();
+                    let after_cov_out = ledger.outstanding().len();
+                    ledger.record_deletion("src/a.rs", None, 2, 130);
+                    let after_del_out = ledger.outstanding().len();
+                    let total_obs = ledger.obligations().len();
+                    Some(format!(
+                        "after_change={after_change}:unknown_cov_discharged={dis_unk}:unattributed_runs={unattributed_runs}:with_cov_discharged={dis_cov}:after_cov_out={after_cov_out}:after_del_out={after_del_out}:total_obs={total_obs}"
+                    ))
+                }
+                (
+                    "ledger_assess_unsatisfied_rejection_hierarchy",
+                    "wrong_kind_dependents_unknown_failed_predates_raced_and_external_edit_guards",
+                ) => {
+                    use super::ledger::{Ledger, ObligationKind, Outcome, RunSnapshot, Scope};
+                    let mut ledger = Ledger::new();
+                    ledger.record_change("src/a.rs", Some(10), 1, 100);
+                    let cov_ob = ledger
+                        .obligations()
+                        .iter()
+                        .find(|o| o.kind == ObligationKind::UnconfirmedCoverage)?
+                        .clone();
+
+                    let snap_wrong = ledger.snapshot();
+                    let ev_wrong_id = ledger.record_human_review(
+                        snap_wrong,
+                        vec!["src/a.rs".into()],
+                        Outcome::Passed,
+                        Some("review".to_string()),
+                        110,
+                    );
+                    let ev_wrong = ledger
+                        .evidence()
+                        .iter()
+                        .find(|e| e.id == ev_wrong_id)?
+                        .clone();
+                    let wrong_kind = format!("{:?}", ledger.assess(&ev_wrong, &cov_ob).err()?);
+
+                    ledger.record_deletion("src/del.rs", None, 2, 120);
+                    let del_ob = ledger
+                        .obligations()
+                        .iter()
+                        .find(|o| o.kind == ObligationKind::BrokenByRemoval)?
+                        .clone();
+                    let snap_pass = ledger.snapshot();
+                    let ev_pass_id = ledger.record_test_run(
+                        snap_pass,
+                        Scope::WorkspaceWithCoverage(vec!["src/del.rs".into()]),
+                        Outcome::Passed,
+                        Some("test".to_string()),
+                        130,
+                    );
+                    let ev_pass = ledger
+                        .evidence()
+                        .iter()
+                        .find(|e| e.id == ev_pass_id)?
+                        .clone();
+                    let deps_unknown = format!("{:?}", ledger.assess(&ev_pass, &del_ob).err()?);
+
+                    let snap_fail = ledger.snapshot();
+                    let ev_fail_id = ledger.record_test_run(
+                        snap_fail,
+                        Scope::Paths(vec!["src/a.rs".into()]),
+                        Outcome::Failed,
+                        Some("fail".to_string()),
+                        140,
+                    );
+                    let ev_fail = ledger
+                        .evidence()
+                        .iter()
+                        .find(|e| e.id == ev_fail_id)?
+                        .clone();
+                    let failed = format!("{:?}", ledger.assess(&ev_fail, &cov_ob).err()?);
+
+                    let ev_pred_id = ledger.record_test_run(
+                        RunSnapshot { seq: 0 },
+                        Scope::Paths(vec!["src/a.rs".into()]),
+                        Outcome::Passed,
+                        Some("predates".to_string()),
+                        150,
+                    );
+                    let ev_pred = ledger
+                        .evidence()
+                        .iter()
+                        .find(|e| e.id == ev_pred_id)?
+                        .clone();
+                    let predates = format!("{:?}", ledger.assess(&ev_pred, &cov_ob).err()?);
+
+                    let mut race_ledger = Ledger::new();
+                    race_ledger.record_change("src/r.rs", Some(10), 1, 100);
+                    let r_ob = race_ledger
+                        .obligations()
+                        .iter()
+                        .find(|o| o.kind == ObligationKind::UnconfirmedCoverage)?
+                        .clone();
+                    let snap_before_race = race_ledger.snapshot();
+                    race_ledger.record_change("src/r.rs", Some(5), 2, 110);
+                    let ev_race_id = race_ledger.record_test_run(
+                        snap_before_race,
+                        Scope::Paths(vec!["src/r.rs".into()]),
+                        Outcome::Passed,
+                        Some("raced".to_string()),
+                        120,
+                    );
+                    let ev_race = race_ledger
+                        .evidence()
+                        .iter()
+                        .find(|e| e.id == ev_race_id)?
+                        .clone();
+                    let raced = format!("{:?}", race_ledger.assess(&ev_race, &r_ob).err()?);
+
+                    let mut ext_ledger = Ledger::new();
+                    ext_ledger.record_change("src/e.rs", Some(10), 1, 100);
+                    let e_ob = ext_ledger
+                        .obligations()
+                        .iter()
+                        .find(|o| o.kind == ObligationKind::UnconfirmedCoverage)?
+                        .clone();
+                    ext_ledger.record_external_change("src/e.rs", 110);
+                    let snap_ext = ext_ledger.snapshot();
+                    let ev_ext_id = ext_ledger.record_test_run(
+                        snap_ext,
+                        Scope::Paths(vec!["src/e.rs".into()]),
+                        Outcome::Passed,
+                        Some("ext".to_string()),
+                        120,
+                    );
+                    let ev_ext = ext_ledger
+                        .evidence()
+                        .iter()
+                        .find(|e| e.id == ev_ext_id)?
+                        .clone();
+                    let rev_unknown = format!("{:?}", ext_ledger.assess(&ev_ext, &e_ob).err()?);
+
+                    Some(format!(
+                        "wrong_kind={wrong_kind}:deps_unknown={deps_unknown}:failed={failed}:predates={predates}:raced={raced}:rev_unknown={rev_unknown}"
+                    ))
+                }
+                (
+                    "observer_tool_call_classification_and_sizing",
+                    "failed_mutation_unattributed_file_edit_max_lines_and_clippy_fix_opaque",
+                ) => {
+                    use super::observer::{classify, ObservedEvent, ToolCallRecord};
+                    let args_edit = json!({
+                        "path": "src/lib.rs",
+                        "old_str": "a\nb",
+                        "new_str": "a\nb\nc\nd"
+                    });
+                    let ev_fail = classify(&ToolCallRecord {
+                        tool: "file_edit",
+                        arguments: &args_edit,
+                        turn_index: 1,
+                        succeeded: false,
+                        output: None,
+                    });
+                    let failed_tag = match ev_fail.first() {
+                        Some(ObservedEvent::Unattributed { .. }) => "unattributed",
+                        _ => "other",
+                    };
+                    let ev_ok = classify(&ToolCallRecord {
+                        tool: "file_edit",
+                        arguments: &args_edit,
+                        turn_index: 2,
+                        succeeded: true,
+                        output: None,
+                    });
+                    let edit_lines = match ev_ok.first() {
+                        Some(ObservedEvent::Changed { line_count, .. }) => line_count.unwrap_or(0),
+                        _ => 0,
+                    };
+                    let empty_args = json!({});
+                    let ev_check = classify(&ToolCallRecord {
+                        tool: "cargo_check",
+                        arguments: &empty_args,
+                        turn_index: 3,
+                        succeeded: true,
+                        output: None,
+                    });
+                    let cargo_check_mut = match ev_check.first() {
+                        Some(ObservedEvent::OpaqueRun {
+                            may_have_mutated, ..
+                        }) => *may_have_mutated,
+                        _ => true,
+                    };
+                    let fix_true = json!({"fix": true});
+                    let ev_clippy_fix = classify(&ToolCallRecord {
+                        tool: "cargo_clippy",
+                        arguments: &fix_true,
+                        turn_index: 4,
+                        succeeded: true,
+                        output: None,
+                    });
+                    let clippy_fix_mut = match ev_clippy_fix.first() {
+                        Some(ObservedEvent::OpaqueRun {
+                            may_have_mutated, ..
+                        }) => *may_have_mutated,
+                        _ => false,
+                    };
+                    let fix_false = json!({"fix": false});
+                    let ev_clippy_nofix = classify(&ToolCallRecord {
+                        tool: "cargo_clippy",
+                        arguments: &fix_false,
+                        turn_index: 5,
+                        succeeded: true,
+                        output: None,
+                    });
+                    let clippy_nofix_mut = match ev_clippy_nofix.first() {
+                        Some(ObservedEvent::OpaqueRun {
+                            may_have_mutated, ..
+                        }) => *may_have_mutated,
+                        _ => true,
+                    };
+                    Some(format!(
+                        "failed_edit={failed_tag}:edit_lines={edit_lines}:cargo_check_mut={cargo_check_mut}:clippy_fix_mut={clippy_fix_mut}:clippy_nofix_mut={clippy_nofix_mut}"
+                    ))
+                }
+                (
+                    "policy_debt_ratio_fox_posture_and_steward_priority",
+                    "debt_ratio_clamp_emotion_thresholds_and_repair_verify_repay_orient_order",
+                ) => {
+                    use super::activity::ActivityPhase;
+                    use super::ledger::Ledger;
+                    use super::policy::{
+                        derive_fox_posture_from_counts, FoxEmotion, PhiMediator, PhiPolicy,
+                        PresenceChannel, ProposalKind,
+                    };
+                    let policy = PhiPolicy {
+                        debt_gate_lines: 200,
+                        ..Default::default()
+                    };
+                    let mut ledger = Ledger::new();
+                    let empty_pct = (policy.measured_debt_ratio(&ledger) * 100.0).round() as usize;
+
+                    ledger.record_change("src/a.rs", Some(100), 1, 100);
+                    let change100_pct =
+                        (policy.measured_debt_ratio(&ledger) * 100.0).round() as usize;
+
+                    ledger.record_deletion("src/b.rs", None, 2, 200);
+                    let with_del_pct =
+                        (policy.measured_debt_ratio(&ledger) * 100.0).round() as usize;
+
+                    let emo_high = derive_fox_posture_from_counts(
+                        2,
+                        180,
+                        180,
+                        0,
+                        0,
+                        ActivityPhase::Running,
+                        &policy,
+                        PresenceChannel::Ambient,
+                    )
+                    .emotion;
+                    let emo_mid = derive_fox_posture_from_counts(
+                        2,
+                        100,
+                        100,
+                        0,
+                        0,
+                        ActivityPhase::Running,
+                        &policy,
+                        PresenceChannel::Ambient,
+                    )
+                    .emotion;
+                    let emo_flow = derive_fox_posture_from_counts(
+                        0,
+                        0,
+                        0,
+                        0,
+                        1,
+                        ActivityPhase::Completed,
+                        &policy,
+                        PresenceChannel::Ambient,
+                    )
+                    .emotion;
+
+                    let mut guard_ledger = Ledger::new();
+                    guard_ledger.record_change("src/c.rs", Some(250), 1, 100);
+                    let mediator = PhiMediator::new(policy.clone());
+                    let emo_guard = if mediator
+                        .evaluate_outbound("write more", &guard_ledger, 0)
+                        .gate
+                        .is_some()
+                    {
+                        FoxEmotion::Guard
+                    } else {
+                        FoxEmotion::Idle
+                    };
+
+                    let mut kinds = [
+                        ProposalKind::Orient,
+                        ProposalKind::Repay,
+                        ProposalKind::Verify,
+                        ProposalKind::Repair,
+                    ];
+                    kinds.sort_by_key(|k| k.rank());
+                    let steward_order = kinds
+                        .iter()
+                        .map(|k| format!("{k:?}"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+
+                    Some(format!(
+                        "empty_pct={empty_pct}:change100_pct={change100_pct}:with_del_pct={with_del_pct}:emo_high={emo_high:?}:emo_mid={emo_mid:?}:emo_flow={emo_flow:?}:emo_guard={emo_guard:?}:steward_order={steward_order}"
+                    ))
+                }
+                (
+                    "activity_capture_id_bounds_and_roundtrip",
+                    "empty_or_over_128_ids_rejected_and_atomic_capture_roundtrip_preserves_state",
+                ) => {
+                    use super::activity::{ActivityCapture, ActivityPhase};
+                    let tmp = tempfile::tempdir().ok()?;
+                    let empty_sess = if ActivityCapture::new(tmp.path(), "", "agent-0").is_ok() {
+                        "ok"
+                    } else {
+                        "err"
+                    };
+                    let over128_agent =
+                        if ActivityCapture::new(tmp.path(), "sess-1", &"a".repeat(129)).is_ok() {
+                            "ok"
+                        } else {
+                            "err"
+                        };
+                    let cap = ActivityCapture::new(tmp.path(), "sess-1", "agent-0").ok()?;
+                    let empty_task = if cap
+                        .write("", ActivityPhase::Completed, json!("Verified"), false)
+                        .is_ok()
+                    {
+                        "ok"
+                    } else {
+                        "err"
+                    };
+                    let valid_write = if cap
+                        .write("task-1", ActivityPhase::Completed, json!("Verified"), false)
+                        .is_ok()
+                    {
+                        "ok"
+                    } else {
+                        "err"
+                    };
+                    let act_dir = tmp.path().join(".selfware/phi/activity");
+                    let entry = std::fs::read_dir(&act_dir)
+                        .ok()?
+                        .filter_map(|e| e.ok())
+                        .find(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".json")))?;
+                    let rec: Value =
+                        serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok()?;
+                    let schema = rec["schema_version"].as_u64().unwrap_or(0);
+                    let phase_str = match rec["phase"].as_str() {
+                        Some("completed") => "Completed",
+                        Some(other) => other,
+                        None => "unknown",
+                    };
+                    let evidence_str = rec["evidence"].as_str().unwrap_or("");
+                    let truncated = rec["observation_truncated"].as_bool().unwrap_or(true);
+                    Some(format!(
+                        "empty_sess={empty_sess}:over128_agent={over128_agent}:empty_task={empty_task}:valid_write={valid_write}:schema={schema}:phase={phase_str}:evidence={evidence_str}:truncated={truncated}"
+                    ))
+                }
+                _ => None,
+            }
+        })();
+        return match eval {
+            Some(actual) => verdict(actual == expected),
+            None => FormalRowCheck::Failed,
+        };
+    }
+
+    FormalRowCheck::Unevaluated
 }
 
 /// Return the live Lean 4 formal verification table-conformance summary for PA1–PA68 and PT1–PT5.
 ///
 /// Honest status (`AGENTS.md` Rule 3): `trust_state` is `"table_conformance_verified"` ONLY when
-/// both exported JSON tables parse cleanly, are non-empty, and every checked row passes (`failed_rows == 0`).
-/// Otherwise `trust_state` degrades to `"unverified"` (corrupt/empty table) or `"degraded"` (row mismatch).
+/// both exported JSON tables parse cleanly, are non-empty, and every counted row is evaluated and
+/// passes (`failed_rows == 0 && unevaluated_rows == 0`). When `verified_rows > 0 && failed_rows == 0`
+/// but `unevaluated_rows > 0`, `trust_state` is `"partial_table_conformance_unverified"`; otherwise
+/// it degrades to `"unverified"` (corrupt/empty table) or `"degraded"` (row mismatch).
 pub fn verify_phi_formal_invariants() -> Value {
     verify_phi_formal_invariants_from_tables(
         include_str!("../../formal/phi_arena_trust_table.json"),
@@ -1363,7 +2236,7 @@ pub fn verify_phi_formal_invariants_from_tables(arena_raw: &str, twin_raw: &str)
             "PA2",
             "Grounded Citation TrustState Lattice",
             &["redaction_always_withholds", "structural_only_never_verified", "verified_iff_all_grounded"],
-            "src/evolve/server/phi_activity.rs:1",
+            "src/evolve/assistant.rs:803",
         ),
         inv(
             "PA3",
@@ -1375,13 +2248,13 @@ pub fn verify_phi_formal_invariants_from_tables(arena_raw: &str, twin_raw: &str)
             "PA4",
             "DebtBoss Archetype Priority & HP Bounds",
             &["dormant_fog_when_obs_unavailable", "regression_hydra_dominates_observed", "max_hp_at_least_100"],
-            "src/phi/arena.rs:376",
+            "src/phi/arena.rs:689",
         ),
         inv(
             "PA5",
             "Dream Consolidation Honest Status",
             &["dream_honest_success_iff", "consolidate_failure_zeros_counters", "nonzero_errors_never_green"],
-            "src/cognitive/dream_subprocess.rs:180",
+            "src/cognitive/dream_subprocess.rs:237",
         ),
         inv(
             "PA6",
@@ -1495,13 +2368,13 @@ pub fn verify_phi_formal_invariants_from_tables(arena_raw: &str, twin_raw: &str)
             "PA24",
             "Memory Budget FIFO Eviction & Temporal Decay Monotonicity",
             &["derived_memory_cap_le_both_bounds", "evict_oldest_fits_when_new_entry_within_cap", "importance_decay_strictly_monotone"],
-            "src/memory/mod.rs:82",
+            "src/memory/mod.rs:293",
         ),
         inv(
             "PA25",
             "RSI Safety, DarwinX Non-Regression, Circuit-Breaker & Prompt Extension",
             &["darwinx_rejects_passed_to_failed", "rsi_no_eligible_mutation_preserves_breaker", "prompt_fresh_winner_not_immediately_best"],
-            "src/cognitive/rsi_orchestrator.rs:810",
+            "src/cognitive/rsi_orchestrator.rs:433",
         ),
         inv(
             "PA26",
@@ -1518,8 +2391,12 @@ pub fn verify_phi_formal_invariants_from_tables(arena_raw: &str, twin_raw: &str)
         inv(
             "PA28",
             "Self-Healing Recovery, Escalation & Health Prediction State Machine",
-            &["disabled_engine_returns_none", "escalation_success_resets_retry_attempts", "health_prediction_monotone_in_unhealthy"],
-            "src/self_healing/mod.rs:1272",
+            &[
+                "disabled_engine_returns_none",
+                "escalation_success_preserves_deferred_or_resets_retry_attempts",
+                "health_prediction_monotone_in_unhealthy",
+            ],
+            "src/self_healing/mod.rs:1741",
         ),
         inv(
             "PA29",
@@ -1537,7 +2414,7 @@ pub fn verify_phi_formal_invariants_from_tables(arena_raw: &str, twin_raw: &str)
             "PA31",
             "Meta-Learning Strategy Priority Weighting & PDVR Cycle Lattice",
             &["cooldown_always_zeros_priority_weight", "exploration_bonus_strictly_boosts_under_three", "cycle_phase_four_step_period"],
-            "src/cognitive/meta_learning.rs:58",
+            "src/cognitive/meta_learning.rs:150",
         ),
         inv(
             "PA32",
@@ -1639,7 +2516,7 @@ pub fn verify_phi_formal_invariants_from_tables(arena_raw: &str, twin_raw: &str)
             "PA48",
             "Phi Ledger Obligation Assessment, Observer Sizing, FoxPosture & Activity Capture Bounds",
             &["evidence_discharges_bijection", "workspace_unknown_cov_never_discharges", "high_debt_forces_unimpressed"],
-            "src/phi/ledger.rs:210",
+            "src/phi/ledger.rs:478",
         ),
         inv(
             "PA49",
@@ -1720,16 +2597,10 @@ pub fn verify_phi_formal_invariants_from_tables(arena_raw: &str, twin_raw: &str)
             "src/swl/runtime/mod.rs:1058",
         ),
         inv(
-            "PA62",
-            "Cognitive Episodic Decay, Knowledge Graph BFS & RAG Ranking Lattice",
-            &["episodic_decay_clamps_at_floor", "kg_path_zero_hops_iff_same_entity", "rag_min_chunk_size_clamped_at_one"],
-            "src/cognitive/episodic.rs:60",
-        ),
-        inv(
             "PA63",
             "Verification Suite, Language QA Stage & Rust Edition Gate",
             &["verification_passed_iff_all_and_nonempty", "language_qa_stops_on_first_blocking_failure", "rust_edition_fails_on_legacy_or_mismatch"],
-            "src/verification/mod.rs:116",
+            "src/testing/verification.rs:631",
         ),
         inv(
             "PA64",
@@ -1747,7 +2618,7 @@ pub fn verify_phi_formal_invariants_from_tables(arena_raw: &str, twin_raw: &str)
             "PA66",
             "Lifecycle State Machines, Cause Sanitization, TaskEdit Validation & Projection Queries",
             &["agent_stopped_is_absorbing_and_rejects_events", "only_interrupted_terminal_resumes_and_drainable_split", "task_edit_rejects_retroactive_turn_or_token_ceiling"],
-            "src/lifecycle/control.rs:85",
+            "src/lifecycle/control.rs:113",
         ),
         inv(
             "PA67",
@@ -1788,6 +2659,7 @@ pub fn verify_phi_formal_invariants_from_tables(arena_raw: &str, twin_raw: &str)
                     "formal/HarnessAndTwinBounds.lean",
                 ],
                 "verified_rows": 0,
+                "unevaluated_rows": 0,
                 "failed_rows": 1,
                 "total_rows": 0,
                 "parse_error": err_msg,
@@ -1797,35 +2669,66 @@ pub fn verify_phi_formal_invariants_from_tables(arena_raw: &str, twin_raw: &str)
     };
 
     let mut total_rows = 0usize;
+    let mut verified_rows = 0usize;
     let mut failed_rows = 0usize;
+    let mut unevaluated_rows = 0usize;
     let mut phi_twin_rows = 0usize;
+    let mut unevaluated_domains = std::collections::BTreeSet::new();
 
     for [domain, spec, expected] in &arena_rows {
         total_rows += 1;
-        if !check_formal_table_row(domain, spec, expected, false) {
-            failed_rows += 1;
+        match check_formal_table_row(domain, spec, expected, false) {
+            FormalRowCheck::Verified => verified_rows += 1,
+            FormalRowCheck::Failed => failed_rows += 1,
+            FormalRowCheck::Unevaluated => {
+                unevaluated_rows += 1;
+                unevaluated_domains.insert(
+                    domain
+                        .split(':')
+                        .next()
+                        .unwrap_or(domain.as_str())
+                        .to_string(),
+                );
+            }
         }
     }
     for [domain, spec, expected] in &twin_rows {
         if domain.starts_with("phi_posture:") || domain == "phi_steward" {
             phi_twin_rows += 1;
             total_rows += 1;
-            if !check_formal_table_row(domain, spec, expected, true) {
-                failed_rows += 1;
+            match check_formal_table_row(domain, spec, expected, true) {
+                FormalRowCheck::Verified => verified_rows += 1,
+                FormalRowCheck::Failed => failed_rows += 1,
+                FormalRowCheck::Unevaluated => {
+                    unevaluated_rows += 1;
+                    unevaluated_domains.insert(
+                        domain
+                            .split(':')
+                            .next()
+                            .unwrap_or(domain.as_str())
+                            .to_string(),
+                    );
+                }
             }
         }
     }
 
-    let verified_rows = total_rows.saturating_sub(failed_rows);
-    let all_passed =
-        !arena_rows.is_empty() && phi_twin_rows > 0 && total_rows > 0 && failed_rows == 0;
-    let trust_state = if all_passed {
-        "table_conformance_verified"
-    } else if total_rows == 0 || arena_rows.is_empty() || phi_twin_rows == 0 {
+    let all_passed = !arena_rows.is_empty()
+        && phi_twin_rows > 0
+        && total_rows > 0
+        && verified_rows == total_rows
+        && failed_rows == 0
+        && unevaluated_rows == 0;
+    let trust_state = if total_rows == 0 || arena_rows.is_empty() || phi_twin_rows == 0 {
         "unverified"
+    } else if all_passed {
+        "table_conformance_verified"
+    } else if verified_rows > 0 && failed_rows == 0 && unevaluated_rows > 0 {
+        "partial_table_conformance_unverified"
     } else {
         "degraded"
     };
+    let unevaluated_domain_list: Vec<String> = unevaluated_domains.into_iter().collect();
 
     json!({
         "trust_state": trust_state,
@@ -1835,6 +2738,8 @@ pub fn verify_phi_formal_invariants_from_tables(arena_raw: &str, twin_raw: &str)
             "formal/HarnessAndTwinBounds.lean",
         ],
         "verified_rows": verified_rows,
+        "unevaluated_rows": unevaluated_rows,
+        "unevaluated_domains": unevaluated_domain_list,
         "failed_rows": failed_rows,
         "total_rows": total_rows,
         "invariants": invariants,
@@ -1856,16 +2761,16 @@ pub fn read_rsi_umbrella_summary(workspace_root: &Path) -> Value {
     }
 
     let read_selfware_json = |file_name: &str| -> ArtifactLoad {
-        let canon = match workspace_root.canonicalize() {
-            Ok(c) => c,
+        let root_path = match validate_workspace_root_ancestors(workspace_root) {
+            Ok(p) => p,
             Err(e) => {
                 return ArtifactLoad::Failed(format!(
-                    "failed to resolve workspace root {}: {e}",
+                    "failed to validate workspace root {}: {e}",
                     workspace_root.display()
                 ));
             }
         };
-        let selfware_path = canon.join(".selfware");
+        let selfware_path = root_path.join(".selfware");
         match std::fs::symlink_metadata(&selfware_path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ArtifactLoad::Absent,
             Err(e) => {
@@ -1911,7 +2816,7 @@ pub fn read_rsi_umbrella_summary(workspace_root: &Path) -> Value {
         #[cfg(unix)]
         let file = {
             use std::os::unix::fs::MetadataExt;
-            let root_dir = match File::open(&canon) {
+            let root_dir = match open_root_dir_nofollow(&root_path) {
                 Ok(f) => f,
                 Err(e) => return ArtifactLoad::Failed(format!("failed to open root: {e}")),
             };
@@ -2015,8 +2920,20 @@ pub fn read_rsi_umbrella_summary(workspace_root: &Path) -> Value {
         .and_then(|v| v["kendall_w"].as_f64())
         .or_else(|| active_policy.as_ref().and_then(|v| v["kendall_w"].as_f64()));
 
+    let rsi_trust_state = if rsi_state_error.is_some()
+        || active_policy_error.is_some()
+        || replay_validation_error.is_some()
+    {
+        "degraded"
+    } else if circuit_breaker_open || consecutive_failures > 0 {
+        "warning"
+    } else {
+        "observed_signals"
+    };
+
     json!({
-        "trust_state": "observed_signals",
+        "trust_state": rsi_trust_state,
+        "signal_state": rsi_trust_state,
         "rsi_state_present": rsi_state_present,
         "rsi_state_error": rsi_state_error,
         "total_iterations": total_iterations,
@@ -2047,7 +2964,7 @@ pub fn generate_formal_drill(seed: usize) -> BossBattleDrill {
         ProofQuestion {
             id: "PA1:skeptical_dominates_non_error",
             question: "PROOF DRILL [PA1]: When `failure=false` and `debt=true`, which emotion does `classify_signal_emotion` guarantee?",
-            citation: "src/evolve/server/phi_activity.rs:586",
+            citation: "src/evolve/server/phi_activity.rs:795",
             snippet: "theorem skeptical_dominates_non_error : classifySignalEmotion false true u r c = .skeptical",
             correct: "skeptical — debt overrides running/citations until reviewed",
             wrong_a: "working — active agents override unverified debt",
@@ -2056,7 +2973,7 @@ pub fn generate_formal_drill(seed: usize) -> BossBattleDrill {
         ProofQuestion {
             id: "PA2:redaction_always_withholds",
             question: "PROOF DRILL [PA2]: Under `redaction_always_withholds`, what `TrustState` is returned if a cited span is redacted?",
-            citation: "src/evolve/server/phi_activity.rs:1",
+            citation: "src/evolve/assistant.rs:803",
             snippet: "theorem redaction_always_withholds : deriveTrustState cit true sem = .withheld",
             correct: "withheld — redacted content is never surfaced or marked verified",
             wrong_a: "structural — valid line numbers override redaction",
@@ -2065,7 +2982,7 @@ pub fn generate_formal_drill(seed: usize) -> BossBattleDrill {
         ProofQuestion {
             id: "PA4:regression_hydra_dominates_observed",
             question: "PROOF DRILL [PA4]: Under `regression_hydra_dominates_observed`, which Debt Boss spawns when `failed_runs > 0`?",
-            citation: "src/phi/arena.rs:376",
+            citation: "src/phi/arena.rs:689",
             snippet: "theorem regression_hydra_dominates_observed (hFail : fail > 0) : ... = .regressionHydra",
             correct: "Regression Hydra (Failing Command Runs)",
             wrong_a: "Boilerplate Golem (Unreviewed & Untested Diff)",
@@ -2073,10 +2990,10 @@ pub fn generate_formal_drill(seed: usize) -> BossBattleDrill {
         },
         ProofQuestion {
             id: "PA5:consolidate_failure_zeros_counters",
-            question: "PROOF DRILL [PA5]: Under `consolidate_failure_zeros_counters`, what does `run_dream` report if consolidation fails?",
-            citation: "src/cognitive/dream_subprocess.rs:180",
+            question: "PROOF DRILL [PA5]: Under `consolidate_failure_zeros_counters`, what does `evaluate_dream_status` report if consolidation fails?",
+            citation: "src/cognitive/dream_subprocess.rs:237",
             snippet: "st.success = false ∧ st.memoriesCreated = 0 ∧ st.sessionsArchived = 0",
-            correct: "success=false, memories_created=0, sessions_archived=0",
+            correct: "success=false, memories_consolidated=0, memories_pruned=0",
             wrong_a: "success=true with partial candidate counts",
             wrong_b: "success=false but retains raw candidate count as stored",
         },
@@ -2236,7 +3153,7 @@ pub fn generate_formal_drill(seed: usize) -> BossBattleDrill {
         ProofQuestion {
             id: "PA24:evict_oldest_fits_when_new_entry_within_cap",
             question: "PROOF DRILL [PA24]: Under `evict_oldest_fits_when_new_entry_within_cap`, how does `AgentMemory::add_raw_entry` enforce `max_memory_tokens`?",
-            citation: "src/memory/mod.rs:195",
+            citation: "src/memory/mod.rs:293",
             snippet: "theorem evict_oldest_fits_when_new_entry_within_cap : sumEntryTokens (addEntryWithEviction entries maxMem newTok) ≤ maxMem",
             correct: "Evicts oldest entries FIFO until `total_tokens + new_tokens <= max_memory_tokens` before appending",
             wrong_a: "Rejects the new entry when memory is full",
@@ -2245,7 +3162,7 @@ pub fn generate_formal_drill(seed: usize) -> BossBattleDrill {
         ProofQuestion {
             id: "PA25:rsi_no_eligible_mutation_preserves_breaker",
             question: "PROOF DRILL [PA25]: Under `rsi_no_eligible_mutation_preserves_breaker`, how does `RSIOrchestrator` treat `CycleOutcome::NoEligibleMutation`?",
-            citation: "src/cognitive/rsi_orchestrator.rs:286",
+            citation: "src/cognitive/rsi_orchestrator.rs:433",
             snippet: "theorem rsi_no_eligible_mutation_preserves_breaker : stepRsiBreaker failures maxFailures tripped .noEligibleMutation = (failures, tripped)",
             correct: "Stops the loop cleanly without incrementing `consecutive_failures` or tripping the circuit breaker",
             wrong_a: "Counts `NoEligibleMutation` as a failure toward the circuit breaker",
@@ -2270,13 +3187,13 @@ pub fn generate_formal_drill(seed: usize) -> BossBattleDrill {
             wrong_b: "Whenever at least 1 arm compiles",
         },
         ProofQuestion {
-            id: "PA28:escalation_success_resets_retry_attempts",
-            question: "PROOF DRILL [PA28]: Under `escalation_success_resets_retry_attempts`, what happens to `retry_attempt_count` when an escalated recovery succeeds?",
-            citation: "src/self_healing/mod.rs:1339",
-            snippet: "theorem escalation_success_resets_retry_attempts : stepSelfHealingError true c prev false true = some (true, true, 0)",
-            correct: "Resets `retry_attempt_count` to 0 for both the primary and escalated pattern keys",
-            wrong_a: "Keeps the accumulated retry count so the next error immediately fails",
-            wrong_b: "Increments the retry counter by 2",
+            id: "PA28:escalation_success_preserves_deferred_or_resets_retry_attempts",
+            question: "PROOF DRILL [PA28]: Under `escalation_success_preserves_deferred_or_resets_retry_attempts`, what happens to `retry_attempt_count` when an escalated recovery succeeds?",
+            citation: "src/self_healing/mod.rs:1741",
+            snippet: "theorem escalation_success_preserves_deferred_or_resets_retry_attempts : stepSelfHealingError true c prev false true = some (true, true, if escalationStrategyIsDeferred c then prev else 0)",
+            correct: "Deferred escalation strategies (`ParseError`) preserve `prev` until caller outcome confirmation; non-deferred escalations reset `retry_attempt_count` to 0",
+            wrong_a: "Always resets `retry_attempt_count` to 0 for every error class including deferred `ParseError` escalations",
+            wrong_b: "Increments `retry_attempt_count` by 2 on every escalated recovery",
         },
         ProofQuestion {
             id: "PA29:critical_finding_blocks_promotion",
@@ -2299,7 +3216,7 @@ pub fn generate_formal_drill(seed: usize) -> BossBattleDrill {
         ProofQuestion {
             id: "PA31:cooldown_always_zeros_priority_weight",
             question: "PROOF DRILL [PA31]: Under `cooldown_always_zeros_priority_weight`, what does `StrategyScore::priority_weight()` return during post-failure cooldown?",
-            citation: "src/cognitive/meta_learning.rs:58",
+            citation: "src/cognitive/meta_learning.rs:150",
             snippet: "theorem cooldown_always_zeros_priority_weight : strategyPriorityWeightPct true attempts successes neg mag = 0",
             correct: "`0.0` — cooldown suppresses the category regardless of historical success rate or exploration bonus",
             wrong_a: "The exploration bonus `0.2`",
@@ -2452,7 +3369,7 @@ pub fn generate_formal_drill(seed: usize) -> BossBattleDrill {
         ProofQuestion {
             id: "PA48:workspace_unknown_cov_never_discharges",
             question: "PROOF DRILL [PA48]: Under `workspace_unknown_cov_never_discharges`, what does `Ledger::record_evidence` do when `TestsExecuted` has `Scope::WorkspaceCoverageUnknown`?",
-            citation: "src/phi/ledger.rs:210",
+            citation: "src/phi/ledger.rs:478",
             snippet: "theorem workspace_unknown_cov_never_discharges : assessObligation .testsExecuted .unconfirmedCoverage .unknown true passed snapSeq obSeq false false = .error .coverageUnknown",
             correct: "Discharges 0 `UnconfirmedCoverage` obligations (`CoverageUnknown`) and increments `passing_runs_without_coverage` instead",
             wrong_a: "Discharges all `UnconfirmedCoverage` obligations in the workspace",
@@ -2576,18 +3493,9 @@ pub fn generate_formal_drill(seed: usize) -> BossBattleDrill {
             wrong_b: "Whenever a reducer block is syntactically present in the SWL file",
         },
         ProofQuestion {
-            id: "PA62:episodic_decay_clamps_at_floor",
-            question: "PROOF DRILL [PA62]: Under `episodic_decay_clamps_at_floor`, how does `Episode::decay_importance` bound decayed importance?",
-            citation: "src/cognitive/episodic.rs:60",
-            snippet: "theorem episodic_decay_clamps_at_floor : episodicDecayFloorBps imp rate ≥ 100",
-            correct: "Decays importance multiplicatively and clamps at the `0.01` (`100` bps) floor so episodes never decay to 0.0",
-            wrong_a: "Allows importance to decay all the way to 0.0 and auto-deletes the episode",
-            wrong_b: "Increases importance linearly on every decay tick",
-        },
-        ProofQuestion {
             id: "PA63:verification_passed_iff_all_and_nonempty",
             question: "PROOF DRILL [PA63]: Under `verification_passed_iff_all_and_nonempty`, what does `VerificationGate::verify` report when `checks` is empty?",
-            citation: "src/verification/mod.rs:116",
+            citation: "src/testing/verification.rs:631",
             snippet: "theorem verification_passed_iff_all_and_nonempty : verificationSuitePassed total passed = true ↔ (total > 0 ∧ passed = total)",
             correct: "Returns `passed = false` because vacuous 0-check suites never claim verified status (`AGENTS.md` Rule 3)",
             wrong_a: "Returns `passed = true` by vacuous truth (`all()` on an empty iterator)",
@@ -2614,7 +3522,7 @@ pub fn generate_formal_drill(seed: usize) -> BossBattleDrill {
         ProofQuestion {
             id: "PA66:task_edit_rejects_retroactive_turn_or_token_ceiling",
             question: "PROOF DRILL [PA66]: Under `task_edit_rejects_retroactive_turn_or_token_ceiling`, what does `TaskEdit::validate` do when `max_turns` or `token_budget` is `<=` already-consumed usage?",
-            citation: "src/lifecycle/control.rs:85",
+            citation: "src/lifecycle/control.rs:113",
             snippet: "theorem task_edit_rejects_retroactive_turn_or_token_ceiling (u : Nat) : validateTaskEditModel true u (some u) 100 none = false",
             correct: "Rejects the edit with a validation error so a live task cannot be retroactively placed into budget violation",
             wrong_a: "Accepts the edit and resets `turns_used` to 0",
@@ -2650,6 +3558,11 @@ pub fn generate_formal_drill(seed: usize) -> BossBattleDrill {
     ];
 
     let q = &QUESTIONS[seed % QUESTIONS.len()];
+    let (raw_path, raw_line) = q.citation.rsplit_once(':').unwrap_or((q.citation, "1"));
+    let fallback_line: usize = raw_line.parse().unwrap_or(1);
+    let target_sym = formal_drill_target_symbol(q.id);
+    let (resolved_start, _) = resolve_grounded_symbol_span(raw_path, target_sym, fallback_line, 12);
+    let resolved_citation = format!("{raw_path}:{resolved_start}");
     let correct_slot = seed % 3;
     let mut options = [String::new(), String::new(), String::new()];
     options[correct_slot] = q.correct.to_string();
@@ -2659,10 +3572,90 @@ pub fn generate_formal_drill(seed: usize) -> BossBattleDrill {
     BossBattleDrill {
         question: q.question.to_string(),
         symbol_name: q.id.to_string(),
-        citation: q.citation.to_string(),
+        citation: resolved_citation,
         code_snippet: q.snippet.to_string(),
         options,
         correct_index: correct_slot,
+    }
+}
+
+fn formal_drill_target_symbol(id: &str) -> &'static str {
+    match id {
+        "PA1:skeptical_dominates_non_error" => "fn classify_signal_emotion",
+        "PA2:redaction_always_withholds" => "fn derive_grounded_trust_state",
+        "PA4:regression_hydra_dominates_observed" => "fn classify_debt_boss_archetype(",
+        "PA5:consolidate_failure_zeros_counters" => "fn evaluate_dream_status",
+        "PA6:demote_preserves_first_message" => "fn demote_mid_conversation_system_messages",
+        "PA7:foreign_worktree_entry_always_retained" => "fn invalidate_path",
+        "PA8:corrupt_snapshot_never_restores" => "fn restore_checkpoint_guarded",
+        "PA10:non_trusted_never_auto_allowed" => "fn gate_decision",
+        "PA11:overflow_reports_map_and_fits_false" => "fn fit_tier",
+        "PA12:staged_from_running_iff_verified_and_compiled" => "enum ApplyStatus",
+        "PA13:auto_mode_prompts_destructive_protected_high_risk" => "RiskLevel::High",
+        "PA14:cb_half_open_single_failure_reopens" => "CircuitState::HalfOpen",
+        "PA15:depends_on_excluded_from_cycle_check" => "EdgeType::DependsOn",
+        "PA16:active_viseme_outside_single_span_is_rest" => "fn active_viseme_at",
+        "PA17:context_overflow_prefix_dominates_all" => "FailureKind::ContextOverflow",
+        "PA18:rate_limiter_clock_skew_stays_in_current_window" => "struct ActionRateLimiter",
+        "PA19:pre_tool_use_never_continues_on_hook_error" => "enum SkipKind",
+        "PA20:guardrail_eval_error_with_block_blocks" => "fn should_block",
+        "PA21:shell_exec_unsafe_env_or_custom_shell_never_reads" => "GIT_EXTERNAL_DIFF",
+        "PA22:critical_clamps_context_and_queue" => "fn adjust_for_pressure",
+        "PA23:intervening_mutation_excuses_duplicate" => "fn productive_streak",
+        "PA24:evict_oldest_fits_when_new_entry_within_cap" => "fn add_raw_entry",
+        "PA25:rsi_no_eligible_mutation_preserves_breaker" => "CycleOutcome::NoEligibleMutation",
+        "PA26:sabotage_test_deletion_never_promotes" => "fn evaluate_candidate_promotion",
+        "PA27:zero_threshold_never_meets_consensus" => "consensus_threshold",
+        "PA28:escalation_success_preserves_deferred_or_resets_retry_attempts" => {
+            "if escalated_execution.deferred_to_caller {"
+        }
+        "PA29:critical_finding_blocks_promotion" => "fn simulate_10000_reviewer_governance",
+        "PA30:word_boundary_blocks_false_positive_micro" => "fn is_micro_model",
+        "PA31:cooldown_always_zeros_priority_weight" => "fn priority_weight",
+        "PA32:incomplete_reporting_preserves_status" => "fn complete_task",
+        "PA33:temporal_decay_score_bps_bounded" => "fn decay_score_at",
+        "PA34:eval_composite_empty_always_passes" => "Condition::Composite",
+        "PA35:discovery_root_io_error_fails_closed" => "fn discovery_root_is_private",
+        "PA36:checkpoint_resume_requires_matching_fingerprint_and_completed" => "step_fingerprint",
+        "PA37:narrow_cargo_pass_does_not_clear_full_suite" => "cargo test",
+        "PA38:project_skill_requires_ledger_and_matching_hashes" => "fn discover_dir",
+        "PA39:vector_autocompact_triggers_strictly_above_30_pct" => "fn remove(",
+        "PA40:readiness_any_fail_gates_status_blocked" => "pub async fn evaluate",
+        "PA41:unsafe_quoting_blocks_pre_tool_use" => "SkipKind::HookFailure",
+        "PA42:mcp_default_gate_blocks_all_mutations" => "SELFWARE_MCP_ALLOW_DESTRUCTIVE",
+        "PA43:replay_promotion_ready_iff" => "fn promotion_readiness",
+        "PA44:anomaly_alert_gate_distinguishes_source_vs_spike" => "fn process_entry",
+        "PA45:registry_update_terminal_sticky" => "fn update_status",
+        "PA46:checkpoint_delta_rejects_cap_removal" => "fn compute_delta",
+        "PA47:docker_sock_mount_always_rejected" => "fn validate_volume_spec",
+        "PA48:workspace_unknown_cov_never_discharges" => "fn record_evidence(",
+        "PA49:spoofed_userinfo_never_local" => "fn is_local_endpoint",
+        "PA50:code_shaped_ge_64_strictly_boosted" => "fn estimate_content_tokens",
+        "PA51:unowned_or_above_visible_top_rejected_rule6" => "fn placement_inside_region",
+        "PA52:json_mode_routes_diagnostics_to_stderr" => "fn diagnostic_sink_for",
+        "PA53:unhonored_effort_immediately_disables_thinking" => "fn apply_reasoning_step_down",
+        "PA54:lite_preserves_non_rust_verbatim" => "ContextMode::Lite",
+        "PA55:zero_executed_tests_never_succeeds" => "fn test_run_verdict",
+        "PA56:external_modification_blocks_unforced_restore" => "fn restore_checkpoint_guarded",
+        "PA57:operator_home_candidate_never_selected" => "fn select_arm_git",
+        "PA58:preexisting_artifacts_and_markup_tags_allowed" => "fn refuse_display_artifacts",
+        "PA59:third_summary_failure_latches_disable" => "MAX_SUMMARY_FAILURES_PER_TASK",
+        "PA60:protected_or_outside_scope_always_rejected" => "fn verify_staged_diff",
+        "PA61:map_reduce_reducer_gated_on_completed" => "fn execute_map_reduce",
+        "PA63:verification_passed_iff_all_and_nonempty" => "pub struct VerificationGate",
+        "PA64:gpu_critical_blocks_compute" => "pub async fn throttle_compute",
+        "PA65:frozen_selector_ignores_official_eval_and_prefers_smaller_source_only_patch" => {
+            "fn select_frozen"
+        }
+        "PA66:task_edit_rejects_retroactive_turn_or_token_ceiling" => {
+            "pub fn validate(&self, current: &LiveTask)"
+        }
+        "PA67:single_tree_or_tied_scores_never_claim_ranking_stability" => {
+            "fn compute_ranking_stability"
+        }
+        "PA68:wall_clock_budget_precedes_token_budget_and_measured_max" => "WallClockBudget",
+        "PT1:tests_never_discharge_review" => "UnreviewedChange",
+        _ => "fn ",
     }
 }
 
@@ -2673,17 +3666,19 @@ pub fn generate_formal_drill_json(seed: usize) -> Value {
         .citation
         .rsplit_once(':')
         .unwrap_or((drill.citation.as_str(), "1"));
-    let start_line: usize = line_str.parse().unwrap_or(1);
+    let fallback_line: usize = line_str.parse().unwrap_or(1);
+    let target_sym = formal_drill_target_symbol(&drill.symbol_name);
+    let (start_line, end_line) = resolve_grounded_symbol_span(path, target_sym, fallback_line, 12);
     json!({
         "seed": seed,
         "kind": "formal_proof",
         "question": drill.question,
         "symbol_name": drill.symbol_name,
-        "citation": drill.citation,
+        "citation": format!("{path}:{start_line}"),
         "code_snippet": drill.code_snippet,
         "path": path,
         "start_line": start_line,
-        "end_line": start_line + 12,
+        "end_line": end_line,
         "options": drill.options,
         "correct_index": drill.correct_index,
     })
@@ -2696,9 +3691,56 @@ mod tests {
     #[test]
     fn verify_phi_formal_invariants_rejects_corrupt_empty_and_mismatched_tables() {
         let valid = verify_phi_formal_invariants();
-        assert_eq!(valid["all_passed"], true);
+        assert_eq!(valid["all_passed"], false);
         assert_eq!(valid["failed_rows"], 0);
-        assert_eq!(valid["trust_state"], "table_conformance_verified");
+        let verified = valid["verified_rows"].as_u64().unwrap();
+        let unevaluated = valid["unevaluated_rows"].as_u64().unwrap();
+        let total = valid["total_rows"].as_u64().unwrap();
+        assert!(verified > 0);
+        assert!(unevaluated > 0);
+        assert_eq!(verified + unevaluated, total);
+        assert_eq!(valid["trust_state"], "partial_table_conformance_unverified");
+        assert!(valid["unevaluated_domains"]
+            .as_array()
+            .is_some_and(|d| !d.is_empty()));
+        let uneval_names: Vec<&str> = valid["unevaluated_domains"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for phi_dom in [
+            "signal_emotion",
+            "trust_state",
+            "presence_route",
+            "debt_boss",
+            "dream_status",
+            "arena_profile",
+            "phi_viseme",
+            "phi_ledger_posture",
+            "phi_posture",
+            "phi_steward",
+        ] {
+            assert!(
+                !uneval_names.contains(&phi_dom),
+                "Phi domain {phi_dom} must not remain unevaluated in verify_phi_formal_invariants"
+            );
+        }
+        #[cfg(feature = "self-improvement")]
+        assert!(
+            !uneval_names.contains(&"apply_lifecycle"),
+            "apply_lifecycle must be evaluated by check_formal_table_row when self-improvement is enabled"
+        );
+
+        let fully_evaluated = verify_phi_formal_invariants_from_tables(
+            r#"[["signal_emotion:0","fail=true,debt=false,unc=false,run=false,cit=false","error"]]"#,
+            r#"[["phi_steward","all_clear","none"]]"#,
+        );
+        assert_eq!(fully_evaluated["all_passed"], true);
+        assert_eq!(fully_evaluated["verified_rows"], 2);
+        assert_eq!(fully_evaluated["unevaluated_rows"], 0);
+        assert_eq!(fully_evaluated["failed_rows"], 0);
+        assert_eq!(fully_evaluated["trust_state"], "table_conformance_verified");
 
         let corrupt = verify_phi_formal_invariants_from_tables("{corrupt", "[]");
         assert_eq!(corrupt["all_passed"], false);
@@ -2846,6 +3888,226 @@ mod tests {
             let linked_rsi = read_rsi_umbrella_summary(ws);
             assert!(linked_rsi["rsi_state_error"].is_string());
             assert_eq!(linked_rsi["circuit_breaker_open"], true);
+
+            // 4. Non-system ancestor symlink of `workspace_root` must be refused by
+            //    `try_load_arena_profile`, `save_arena_profile`, and `read_rsi_umbrella_summary`.
+            let real_ws = dir.path().join("real_workspace_target");
+            std::fs::create_dir_all(&real_ws).unwrap();
+            let symlink_parent = dir.path().join("ancestor_link");
+            std::os::unix::fs::symlink(&real_ws, &symlink_parent).unwrap();
+            let via_symlink = symlink_parent.join("sub");
+            std::fs::create_dir_all(real_ws.join("sub")).unwrap();
+
+            assert!(
+                try_load_arena_profile(&via_symlink).is_err(),
+                "try_load_arena_profile must refuse non-system ancestor symlink"
+            );
+            assert!(
+                save_arena_profile(&via_symlink, &PhiArenaProfile::default()).is_err(),
+                "save_arena_profile must refuse non-system ancestor symlink"
+            );
+            assert!(
+                !real_ws.join("sub/.selfware").exists(),
+                "save_arena_profile must never create .selfware through an ancestor symlink"
+            );
+            let ancestor_rsi = read_rsi_umbrella_summary(&via_symlink);
+            assert!(ancestor_rsi["rsi_state_error"].is_string());
+            assert_eq!(ancestor_rsi["circuit_breaker_open"], true);
         }
+    }
+
+    #[test]
+    fn every_formal_drill_and_fallback_landmark_cites_existing_file_and_target_symbol() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+        // 1. Empty-graph fallback landmarks (`PhiPolicy`, `DeduplicationAnalyzer`, `Viseme`)
+        let empty_graph = crate::evolve::Graph {
+            nodes: Vec::new(),
+            edges: Vec::new(),
+        };
+        for seed in 0..3 {
+            let drill = generate_graph_drill(&empty_graph, seed);
+            let rel = drill["path"].as_str().unwrap();
+            let sym = drill["symbol_name"].as_str().unwrap();
+            let start = drill["start_line"].as_u64().unwrap() as usize;
+            let end = drill["end_line"].as_u64().unwrap() as usize;
+            let full = repo_root.join(rel);
+            assert!(
+                full.is_file(),
+                "fallback landmark file missing: {}",
+                full.display()
+            );
+            let src = std::fs::read_to_string(&full).unwrap();
+            let lines: Vec<&str> = src.lines().collect();
+            assert!(
+                start >= 1 && start <= end && end <= lines.len(),
+                "invalid fallback span {rel}:{start}-{end} (len={})",
+                lines.len()
+            );
+            let excerpt = lines[(start - 1)..end].join("\n");
+            assert!(
+                excerpt.contains(sym),
+                "fallback span {rel}:{start}-{end} missing symbol `{sym}`:\n{excerpt}"
+            );
+        }
+
+        // 2. Every ProofQuestion in `generate_formal_drill_json`
+        let mut seen_ids = std::collections::HashSet::new();
+        for seed in 0..128 {
+            let drill = generate_formal_drill_json(seed);
+            let qid = drill["symbol_name"].as_str().unwrap().to_string();
+            let rel = drill["path"].as_str().unwrap();
+            let start = drill["start_line"].as_u64().unwrap() as usize;
+            let end = drill["end_line"].as_u64().unwrap() as usize;
+            let target_sym = formal_drill_target_symbol(&qid);
+            assert_ne!(
+                target_sym, "fn ",
+                "unmapped ProofQuestion target_symbol for {qid}"
+            );
+            let full = repo_root.join(rel);
+            assert!(
+                full.is_file(),
+                "ProofQuestion {qid} cites nonexistent file {rel}"
+            );
+            let src = std::fs::read_to_string(&full).unwrap();
+            let lines: Vec<&str> = src.lines().collect();
+            assert!(
+                start >= 1 && start <= end && end <= lines.len(),
+                "ProofQuestion {qid} has invalid span {rel}:{start}-{end} (len={})",
+                lines.len()
+            );
+            let excerpt = lines[(start - 1)..end].join("\n");
+            assert!(
+                excerpt.contains(target_sym),
+                "ProofQuestion {qid} span {rel}:{start}-{end} does not contain `{target_sym}`:\n{excerpt}"
+            );
+            if qid == "PA28:escalation_success_preserves_deferred_or_resets_retry_attempts" {
+                assert!(
+                    excerpt.contains("if escalated_execution.deferred_to_caller")
+                        && excerpt.contains("reset_retry_state(&escalation_key)"),
+                    "PA28 excerpt must prove both deferred preservation guard and non-deferred reset:\n{excerpt}"
+                );
+                let lean_src =
+                    std::fs::read_to_string(repo_root.join("formal/PhiArenaAndTrustBounds.lean"))
+                        .unwrap();
+                assert!(lean_src.contains(
+                    "theorem escalation_success_preserves_deferred_or_resets_retry_attempts"
+                ));
+            }
+            seen_ids.insert(qid);
+        }
+        assert!(
+            !seen_ids.iter().any(|id| id.starts_with("PA62:")),
+            "nonexistent PA62 episodic drill must not appear"
+        );
+        assert!(seen_ids.len() >= 65);
+    }
+
+    #[test]
+    fn debt_boss_and_rsi_umbrella_preserve_warning_and_degraded_states_and_save_errors_latch() {
+        // 1. Clean absent capture (`no_capture`) reports `observed_signals` with explicit ABSENT status,
+        //    whereas unsafe/unreadable absent capture preserves `degraded`.
+        let absent = json!({ "status": "unavailable", "reason": "no_capture", "agents": [] });
+        let absent_boss = compute_debt_boss_state(&absent, 100, 0);
+        assert_eq!(absent_boss.trust_state, "observed_signals");
+        assert!(absent_boss.status_label.contains("OBSERVATION ABSENT"));
+
+        let unsafe_absent =
+            json!({ "status": "unavailable", "reason": "unsafe_path", "agents": [] });
+        let unsafe_boss = compute_debt_boss_state(&unsafe_absent, 100, 0);
+        assert_eq!(unsafe_boss.trust_state, "degraded");
+        assert_eq!(unsafe_boss.emotion, "guard");
+
+        // 2. Stale-only capture surfaces `warning` posture with `guard` emotion.
+        let stale = json!({ "status": "unavailable", "reason": "stale_only", "agents": [] });
+        let stale_boss = compute_debt_boss_state(&stale, 100, 0);
+        assert_eq!(stale_boss.trust_state, "warning");
+        assert_eq!(stale_boss.emotion, "guard");
+
+        // 3. Incomplete capture overrides benign `flow` emotion to `guard` and reports `degraded`.
+        let incomplete_with_flow = json!({
+            "status": "incomplete",
+            "reason": "capture_limit",
+            "agents": [{
+                "status": "available",
+                "phase": "completed",
+                "fox_posture": { "emotion": "flow" },
+                "evidence": {
+                    "unreviewed_lines": 0,
+                    "untested_lines": 0,
+                    "outstanding": 0,
+                    "failed_runs": 0,
+                    "unknown_runs": 0,
+                    "unknown_size_obligations": 0,
+                    "unattributed_mutations": 0,
+                    "possible_unrecorded_mutations": 0
+                }
+            }]
+        });
+        let deg_boss = compute_debt_boss_state(&incomplete_with_flow, 100, 0);
+        assert_eq!(deg_boss.trust_state, "degraded");
+        assert_eq!(deg_boss.emotion, "guard");
+
+        // 4. Available capture with `unknown_runs > 0` surfaces `warning` (not `observed_signals`).
+        let warn_activity = json!({
+            "status": "available",
+            "reason": null,
+            "agents": [{
+                "status": "available",
+                "phase": "completed",
+                "fox_posture": { "emotion": "flow" },
+                "evidence": {
+                    "unreviewed_lines": 0,
+                    "untested_lines": 0,
+                    "outstanding": 0,
+                    "failed_runs": 0,
+                    "unknown_runs": 1,
+                    "unknown_size_obligations": 0,
+                    "unattributed_mutations": 0,
+                    "possible_unrecorded_mutations": 0
+                }
+            }]
+        });
+        let warn_boss = compute_debt_boss_state(&warn_activity, 100, 0);
+        assert_eq!(warn_boss.trust_state, "warning");
+        assert_eq!(warn_boss.emotion, "guard");
+
+        // 5. RSI umbrella preserves `warning` on consecutive failures / open circuit breaker
+        //    and `degraded` on artifact load failures.
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        std::fs::create_dir_all(ws.join(".selfware")).unwrap();
+        std::fs::write(
+            ws.join(".selfware/rsi_state.json"),
+            r#"{"total_iterations":4,"consecutive_failures":2,"max_iterations":10,"max_consecutive_failures":5}"#,
+        )
+        .unwrap();
+        let warn_rsi = read_rsi_umbrella_summary(ws);
+        assert_eq!(warn_rsi["trust_state"], "warning");
+        assert_eq!(warn_rsi["signal_state"], "warning");
+
+        std::fs::write(ws.join(".selfware/active_policy.json"), "{broken").unwrap();
+        let deg_rsi = read_rsi_umbrella_summary(ws);
+        assert_eq!(deg_rsi["trust_state"], "degraded");
+
+        // 6. Failed `save_arena_profile` latches `arena_profile_persistence_error` and surfaces
+        //    `save_error` + `persistence_degraded: true` on `load_arena_profile`, clearing on clean save.
+        let phi_blocker = ws.join(".selfware/phi");
+        std::fs::write(&phi_blocker, "regular file blocking phi dir").unwrap();
+        assert!(save_arena_profile(ws, &PhiArenaProfile::default()).is_err());
+        assert!(arena_profile_persistence_error(ws).is_some());
+        let degraded_prof = load_arena_profile(ws);
+        let pub_json = degraded_prof.to_public_json();
+        assert_eq!(pub_json["persistence_degraded"], true);
+        assert!(pub_json["save_error"].is_string());
+
+        std::fs::remove_file(&phi_blocker).unwrap();
+        let fresh = load_arena_profile(ws);
+        assert!(fresh.load_error.is_none());
+        save_arena_profile(ws, &fresh).unwrap();
+        assert_eq!(arena_profile_persistence_error(ws), None);
+        let clean_json = load_arena_profile(ws).to_public_json();
+        assert_eq!(clean_json["persistence_degraded"], false);
+        assert!(clean_json["save_error"].is_null());
     }
 }

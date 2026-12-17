@@ -49,6 +49,7 @@ pub mod line_numbers;
 pub mod localize_issue;
 pub mod lsp_tools;
 pub mod mobile_tools;
+pub mod models;
 pub mod net_policy;
 pub mod package;
 pub mod page_controller;
@@ -74,7 +75,8 @@ pub use clarify::ClarificationTool;
 pub use code_metrics::CodeMetricsTool;
 pub use codemap::{CodeMapTool, ContextActionTool, ContextBudgetTool};
 pub use computer::{
-    ComputerKeyboardTool, ComputerMouseTool, ComputerScreenTool, ComputerWindowTool,
+    preflight_gui_automation, ComputerKeyboardTool, ComputerMouseTool, ComputerScreenTool,
+    ComputerUiTreeTool, ComputerWindowTool,
 };
 pub use container::{
     ComposeDown, ComposeUp, ContainerBuild, ContainerExec, ContainerImages, ContainerList,
@@ -97,6 +99,7 @@ pub use knowledge::{
 };
 pub use localize_issue::LocalizeIssue;
 pub use mobile_tools::{MobileAppCompatAuditTool, MobileCapabilityMatrixTool};
+pub use models::{ModelsDownloadTool, ModelsSearchTool, ModelsSelectTool, ModelsUpgradeTool};
 pub use package::{NpmInstall, NpmRun, NpmScripts, PipFreeze, PipInstall, PipList, YarnInstall};
 pub use page_controller::PageControlTool;
 pub use patch_apply::PatchApply;
@@ -869,10 +872,11 @@ impl ToolRegistry {
             KnowledgeExport::new()
         });
 
-        // Deferred: Computer control (mouse, keyboard, screen, window)
+        // Deferred: Computer control (mouse, keyboard, screen, window, accessibility UI tree)
         registry.register_deferred(computer::ComputerMouseTool);
         registry.register_deferred(computer::ComputerKeyboardTool);
         registry.register_deferred(computer::ComputerScreenTool);
+        registry.register_deferred(computer::ComputerUiTreeTool::new());
         registry.register_deferred(if let Some(comp_cfg) = computer_config {
             computer::ComputerWindowTool::from_config(comp_cfg)
         } else {
@@ -1013,8 +1017,161 @@ impl ToolRegistry {
             schedule::ScheduleRunDueTool::new()
         });
 
+        // Deferred: Hugging Face trending search, hardware selection, atomic download, upgrade & behavior audit tools.
+        registry.register_deferred(models::ModelsSearchTool);
+        registry.register_deferred(models::ModelsSelectTool);
+        registry.register_deferred(models::ModelsDownloadTool);
+        registry.register_deferred(models::ModelsUpgradeTool);
+        registry.register_deferred(models::ModelsTestTool);
+
         registry.rebuild_search_index();
         registry
+    }
+
+    fn replace_preserving_activation<T: Tool + 'static>(
+        &mut self,
+        tool: T,
+        default_critical: bool,
+    ) {
+        let name = tool.name().to_string();
+        let was_critical = self
+            .all_tools
+            .get(&name)
+            .map(|info| info.is_critical)
+            .unwrap_or(default_critical);
+        let was_activated = self.activated_tools.contains(&name);
+        if was_critical {
+            self.register_critical(tool);
+        } else {
+            self.register_deferred(tool);
+            if was_activated {
+                self.activated_tools.insert(name);
+            }
+        }
+    }
+
+    /// Hot-reload `SafetyConfig` across all safety-configured built-in tools in place,
+    /// preserving tool critical/activated discovery state and rebuilding the search index (`ML-01`).
+    pub fn reload_safety_config(&mut self, safety: &crate::config::SafetyConfig) {
+        #[cfg(not(test))]
+        file::init_safety_config(safety);
+
+        // Critical file, search, and routine git tools
+        self.replace_preserving_activation(FileRead::with_safety_config(safety.clone()), true);
+        self.replace_preserving_activation(FileWrite::with_safety_config(safety.clone()), true);
+        self.replace_preserving_activation(FileEdit::with_safety_config(safety.clone()), true);
+        self.replace_preserving_activation(FileMultiEdit::with_safety_config(safety.clone()), true);
+        self.replace_preserving_activation(FileDelete::with_safety_config(safety.clone()), true);
+        self.replace_preserving_activation(DirectoryTree::with_safety_config(safety.clone()), true);
+        self.replace_preserving_activation(GrepSearch::with_safety_config(safety.clone()), true);
+        self.replace_preserving_activation(GlobFind::with_safety_config(safety.clone()), true);
+        self.replace_preserving_activation(SymbolSearch::with_safety_config(safety.clone()), true);
+        self.replace_preserving_activation(GitStatus::with_safety_config(safety.clone()), true);
+        self.replace_preserving_activation(GitDiff::with_safety_config(safety.clone()), true);
+
+        // Deferred git, worktree, PTY, and package manager tools
+        self.replace_preserving_activation(GitCommit::with_safety_config(safety.clone()), false);
+        self.replace_preserving_activation(GitPush::with_safety_config(safety.clone()), false);
+        self.replace_preserving_activation(
+            GitCheckpoint::with_safety_config(safety.clone()),
+            false,
+        );
+        self.replace_preserving_activation(
+            EnterWorktreeTool::with_safety_config(safety.clone()),
+            false,
+        );
+        self.replace_preserving_activation(
+            ExitWorktreeTool::with_safety_config(safety.clone()),
+            false,
+        );
+        self.replace_preserving_activation(
+            ListWorktreesTool::with_safety_config(safety.clone()),
+            false,
+        );
+        self.replace_preserving_activation(PtyShellTool::with_safety_config(safety.clone()), false);
+        self.replace_preserving_activation(NpmInstall::with_safety_config(safety.clone()), false);
+        self.replace_preserving_activation(NpmRun::with_safety_config(safety.clone()), false);
+        self.replace_preserving_activation(NpmScripts::with_safety_config(safety.clone()), false);
+        self.replace_preserving_activation(PipInstall::with_safety_config(safety.clone()), false);
+        self.replace_preserving_activation(PipFreeze::with_safety_config(safety.clone()), false);
+        self.replace_preserving_activation(YarnInstall::with_safety_config(safety.clone()), false);
+
+        // Deferred knowledge, localization, LSP, introspection, metrics, patch, access, schedule
+        self.replace_preserving_activation(
+            KnowledgeAutoExtract::with_safety_config(safety.clone()),
+            false,
+        );
+        self.replace_preserving_activation(
+            KnowledgeExport::with_safety_config(safety.clone()),
+            false,
+        );
+        self.replace_preserving_activation(
+            LocalizeIssue::with_safety_config(safety.clone()),
+            false,
+        );
+        let project_root = self.workspace_root.path();
+        let (lsp_goto, lsp_refs, lsp_syms, lsp_hover) =
+            lsp_tools::create_lsp_tools(project_root.clone(), Some(safety.clone()));
+        self.replace_preserving_activation(lsp_goto, false);
+        self.replace_preserving_activation(lsp_refs, false);
+        self.replace_preserving_activation(lsp_syms, false);
+        self.replace_preserving_activation(lsp_hover, false);
+        let (lsp_diag, lsp_ws, lsp_impl) =
+            lsp_tools::create_extra_lsp_tools(project_root, Some(safety.clone()));
+        self.replace_preserving_activation(lsp_diag, false);
+        self.replace_preserving_activation(lsp_ws, false);
+        self.replace_preserving_activation(lsp_impl, false);
+        self.replace_preserving_activation(
+            introspect::CodeIntrospect::with_safety_config(safety.clone()),
+            false,
+        );
+        self.replace_preserving_activation(
+            introspect::CodeQuery::with_safety_config(safety.clone()),
+            false,
+        );
+        self.replace_preserving_activation(
+            introspect::CodePlan::with_safety_config(safety.clone()),
+            false,
+        );
+        self.replace_preserving_activation(
+            introspect::CodeDiffPlan::with_safety_config(safety.clone()),
+            false,
+        );
+        self.replace_preserving_activation(
+            code_metrics::CodeMetricsTool::with_safety_config(safety.clone()),
+            false,
+        );
+        self.replace_preserving_activation(PatchApply::with_safety_config(safety.clone()), false);
+        self.replace_preserving_activation(
+            access::AccessCheckTool::with_safety_config(safety.clone()),
+            false,
+        );
+        self.replace_preserving_activation(
+            access::AccessSetTool::with_safety_config(safety.clone()),
+            false,
+        );
+        self.replace_preserving_activation(
+            schedule::ScheduleListTool::with_safety_config(safety.clone()),
+            false,
+        );
+        self.replace_preserving_activation(
+            schedule::ScheduleCheckTool::with_safety_config(safety.clone()),
+            false,
+        );
+        self.replace_preserving_activation(
+            schedule::ScheduleSetTool::with_safety_config(safety.clone()),
+            false,
+        );
+        self.replace_preserving_activation(
+            schedule::ScheduleRemoveTool::with_safety_config(safety.clone()),
+            false,
+        );
+        self.replace_preserving_activation(
+            schedule::ScheduleRunDueTool::with_safety_config(safety.clone()),
+            false,
+        );
+
+        self.rebuild_search_index();
     }
 
     /// Rebind the registered `subagent` tool with a live session supervisor,
@@ -1027,12 +1184,25 @@ impl ToolRegistry {
         max_depth: usize,
         parent_id: Option<crate::supervision::RunId>,
     ) {
-        let was_critical = self
-            .all_tools
-            .get("subagent")
-            .is_some_and(|info| info.is_critical);
-        let was_activated = self.activated_tools.contains("subagent");
-        let tool = subagent::SubagentTool::with_runtime(
+        self.configure_subagent_tool_with_taint(
+            supervisor, config, depth, max_depth, parent_id, None,
+        );
+    }
+
+    /// Rebind the registered `subagent` tool with an optional shared `SessionTaintState`
+    /// handle so spawned subagents inherit session taint and propagate child taint back (`ML-04`).
+    pub fn configure_subagent_tool_with_taint(
+        &mut self,
+        supervisor: Arc<crate::supervision::RunSupervisor>,
+        config: crate::config::Config,
+        depth: usize,
+        max_depth: usize,
+        parent_id: Option<crate::supervision::RunId>,
+        session_taint: Option<
+            Arc<std::sync::RwLock<crate::safety::taint_airlock::SessionTaintState>>,
+        >,
+    ) {
+        let mut tool = subagent::SubagentTool::with_runtime(
             supervisor,
             config,
             depth,
@@ -1040,14 +1210,10 @@ impl ToolRegistry {
             self.workspace_root.clone(),
             parent_id,
         );
-        if was_critical {
-            self.register_critical(tool);
-        } else {
-            self.register_deferred(tool);
-            if was_activated {
-                self.activated_tools.insert("subagent".to_string());
-            }
+        if let Some(taint_handle) = session_taint {
+            tool = tool.with_session_taint_handle(taint_handle);
         }
+        self.replace_preserving_activation(tool, false);
         self.rebuild_search_index();
     }
 
@@ -1124,6 +1290,23 @@ impl ToolRegistry {
     /// This checks all tools, not just activated ones.
     pub fn get(&self, name: &str) -> Option<&dyn Tool> {
         self.all_tools.get(name).map(|info| info.tool.as_ref())
+    }
+
+    /// Look up safety metadata for a registered tool (`Tool::metadata()`),
+    /// returning `None` when `name` is not registered in this registry.
+    pub fn registered_tool_metadata(&self, name: &str) -> Option<crate::safety::ToolMetadata> {
+        self.get(name.trim()).map(|tool| tool.metadata())
+    }
+
+    /// Resolve safety metadata for `name`: returns the registered tool's
+    /// `Tool::metadata()` when present (preserving per-server MCP metadata such
+    /// as `trusted_local_readonly`), falling back to
+    /// `crate::safety::default_tool_metadata(name)` only for unknown tools.
+    pub fn tool_metadata(&self, name: &str) -> crate::safety::ToolMetadata {
+        let trimmed = name.trim();
+        self.get(trimmed)
+            .map(|tool| tool.metadata())
+            .unwrap_or_else(|| crate::safety::default_tool_metadata(trimmed))
     }
 
     /// Look up a tool by name, but only if it's been activated.
@@ -1602,6 +1785,64 @@ fn compact_schema_descriptions(schema: &mut Value) {
                 compact_schema_descriptions(variant);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod hot_reload_and_ui_tree_registry_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reload_safety_config_preserves_activation_and_updates_live_file_tools() {
+        let ws = tempfile::tempdir().unwrap();
+        let extra = tempfile::tempdir().unwrap();
+        let extra_file = extra.path().join("shared.txt");
+        std::fs::write(&extra_file, "live-reload-ok").unwrap();
+
+        let initial_safety = crate::config::SafetyConfig {
+            allowed_paths: vec![format!("{}/**", ws.path().display())],
+            denied_paths: Vec::new(),
+            ..Default::default()
+        };
+        let mut registry = ToolRegistry::with_safety_config(Some(&initial_safety));
+        registry.set_workspace_root(workspace_root::WorkspaceRoot::fixed(
+            ws.path().to_path_buf(),
+        ));
+        assert!(registry.get("computer_ui_tree").is_some());
+        assert!(registry.activate("patch_apply"));
+        assert!(registry.promote_to_critical("git_commit"));
+
+        let blocked = registry
+            .execute(
+                "file_read",
+                serde_json::json!({"path": extra_file.to_string_lossy()}),
+            )
+            .await;
+        assert!(blocked.is_err());
+
+        let elevated_safety = crate::config::SafetyConfig {
+            allowed_paths: vec![
+                format!("{}/**", ws.path().display()),
+                format!("{}/**", extra.path().display()),
+            ],
+            denied_paths: Vec::new(),
+            ..Default::default()
+        };
+        registry.reload_safety_config(&elevated_safety);
+
+        assert!(registry.is_activated("patch_apply"));
+        assert!(registry
+            .list_critical()
+            .iter()
+            .any(|t| t.name() == "git_commit"));
+        let allowed = registry
+            .execute(
+                "file_read",
+                serde_json::json!({"path": extra_file.to_string_lossy()}),
+            )
+            .await
+            .expect("live reload must allow newly permitted directory");
+        assert!(allowed.to_string().contains("live-reload-ok"));
     }
 }
 

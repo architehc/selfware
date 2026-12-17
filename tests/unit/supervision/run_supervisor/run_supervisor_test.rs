@@ -727,9 +727,10 @@ async fn telemetry_logs_bounded_and_list_detailed_sorted() {
     assert!(
         sup.emit_event(
             &id1,
-            AgentEvent::TokenUsage {
+            AgentEvent::TokenUsageWithTotal {
                 prompt_tokens: 11,
                 completion_tokens: 7,
+                total_tokens: 25,
             },
         )
         .await
@@ -760,7 +761,29 @@ async fn telemetry_logs_bounded_and_list_detailed_sorted() {
     assert_eq!(snap.mutating_tool_calls, 1);
     assert_eq!(snap.prompt_tokens, 11);
     assert_eq!(snap.completion_tokens, 7);
-    assert_eq!(snap.total_tokens, 18);
+    assert_eq!(snap.total_tokens, 25);
+    assert!(snap.token_accounting_complete);
+    assert_eq!(snap.estimated_or_partial_tokens, 0);
+
+    // Component-only `AgentEvent::TokenUsage` (without provider `total_tokens`)
+    // marks `token_accounting_complete = false` and stores `11 + 7 = 18` under
+    // `estimated_or_partial_tokens`, never `total_tokens`.
+    assert!(
+        sup.emit_event(
+            &id2,
+            AgentEvent::TokenUsage {
+                prompt_tokens: 11,
+                completion_tokens: 7,
+            },
+        )
+        .await
+    );
+    let snap2 = sup.status_detailed(&id2).await.unwrap();
+    assert_eq!(snap2.prompt_tokens, 11);
+    assert_eq!(snap2.completion_tokens, 7);
+    assert_eq!(snap2.total_tokens, 0);
+    assert!(!snap2.token_accounting_complete);
+    assert_eq!(snap2.estimated_or_partial_tokens, 18);
 
     hold.notify_one();
     let outcomes = sup
@@ -977,4 +1000,298 @@ async fn steer_queue_refuses_overflow_without_dropping_oldest_guidance() {
     assert_eq!(msgs.len(), 100);
     assert_eq!(msgs.first().map(String::as_str), Some("msg-0"));
     assert_eq!(msgs.last().map(String::as_str), Some("msg-99"));
+}
+
+#[tokio::test]
+async fn incomplete_token_usage_keeps_measured_total_separate_and_formats_honestly() {
+    let sup = RunSupervisor::new();
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let hold_c = Arc::clone(&hold);
+
+    let id = sup
+        .spawn("partial-token-run".into(), async move {
+            hold_c.notified().await;
+            Ok(())
+        })
+        .await;
+
+    // 1. First emit an incomplete/fallback usage turn: total_tokens must stay 0,
+    //    token_accounting_complete flips false, estimated_or_partial_tokens = 35.
+    assert!(
+        sup.emit_event(
+            &id,
+            AgentEvent::TokenUsageIncomplete {
+                prompt_tokens: 20,
+                completion_tokens: 15,
+            },
+        )
+        .await
+    );
+    let snap_all_incomplete = sup.status_detailed(&id).await.unwrap();
+    assert!(!snap_all_incomplete.token_accounting_complete);
+    assert_eq!(snap_all_incomplete.total_tokens, 0);
+    assert_eq!(snap_all_incomplete.estimated_or_partial_tokens, 35);
+
+    // 2. Add a complete provider-measured turn (11 + 7 = 18): measured total_tokens
+    //    records only the 18 measured tokens while estimated_or_partial_tokens stays 35.
+    assert!(
+        sup.emit_event(
+            &id,
+            AgentEvent::TokenUsageWithTotal {
+                prompt_tokens: 11,
+                completion_tokens: 7,
+                total_tokens: 18,
+            },
+        )
+        .await
+    );
+    let snap_mixed = sup.status_detailed(&id).await.unwrap();
+    assert!(!snap_mixed.token_accounting_complete);
+    assert_eq!(snap_mixed.total_tokens, 18);
+    assert_eq!(snap_mixed.estimated_or_partial_tokens, 35);
+
+    let status_text = crate::cli::subagent_cmd::format_subagent_status(&snap_mixed, &[]);
+    assert!(
+        status_text.contains("tokens: incomplete (~53 incl. estimates; 18 measured)"),
+        "expected incomplete status rendering, got: {status_text}"
+    );
+
+    hold.notify_one();
+    let outcome = sup
+        .wait_result(&id, Some(Duration::from_secs(2)))
+        .await
+        .unwrap();
+    assert!(!outcome.token_accounting_complete);
+    assert_eq!(outcome.total_tokens, 18);
+    assert_eq!(outcome.estimated_or_partial_tokens, 35);
+
+    let outcome_text = crate::cli::subagent_cmd::format_subagent_outcome(&outcome);
+    assert!(
+        outcome_text.contains("tok=~53(incomplete)"),
+        "expected incomplete outcome rendering, got: {outcome_text}"
+    );
+}
+
+#[tokio::test]
+async fn completed_with_caveat_settles_status_persists_caveat_and_formats_honestly() {
+    let sup = RunSupervisor::new();
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let hold_c = Arc::clone(&hold);
+    let id = sup
+        .spawn("caveated-run".into(), async move {
+            hold_c.notified().await;
+            Ok(())
+        })
+        .await;
+
+    assert!(
+        sup.emit_event(
+            &id,
+            AgentEvent::CompletedWithCaveat {
+                message: "Caveated final answer".into(),
+                caveat: "edits landed, but verification NOT PERFORMED".into(),
+            },
+        )
+        .await
+    );
+    hold.notify_one();
+
+    let outcome = sup
+        .wait_result(&id, Some(Duration::from_secs(2)))
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, RunStatus::CompletedWithCaveat);
+    assert_eq!(outcome.status.as_str(), "completed_with_caveat");
+    assert_eq!(
+        outcome.caveat.as_deref(),
+        Some("edits landed, but verification NOT PERFORMED")
+    );
+    assert_eq!(
+        outcome.final_output.as_deref(),
+        Some("Caveated final answer")
+    );
+
+    let snap = sup.status_detailed(&id).await.unwrap();
+    assert_eq!(snap.status, RunStatus::CompletedWithCaveat);
+    assert_eq!(
+        snap.caveat.as_deref(),
+        Some("edits landed, but verification NOT PERFORMED")
+    );
+
+    let status_text = crate::cli::subagent_cmd::format_subagent_status(&snap, &[]);
+    assert!(
+        status_text.contains("CompletedWithCaveat")
+            && status_text.contains("caveat: edits landed, but verification NOT PERFORMED"),
+        "expected caveated status text, got: {status_text}"
+    );
+    let outcome_text = crate::cli::subagent_cmd::format_subagent_outcome(&outcome);
+    assert!(
+        outcome_text.contains("CompletedWithCaveat")
+            && outcome_text.contains("caveat: edits landed, but verification NOT PERFORMED"),
+        "expected caveated outcome text, got: {outcome_text}"
+    );
+
+    let logs = sup.logs(&id, 20).await.unwrap();
+    assert!(
+        logs.iter().any(|l| l.kind == "completed_with_caveat"
+            && l.message
+                .contains("edits landed, but verification NOT PERFORMED")),
+        "expected completed_with_caveat log entry: {logs:?}"
+    );
+    assert!(
+        !logs.iter().any(|l| l.kind == "completed"),
+        "caveated run must never emit a clean completed log kind: {logs:?}"
+    );
+}
+
+#[tokio::test]
+async fn agent_run_without_clean_completed_event_settles_as_caveated_and_steers_honestly() {
+    let dir = tempfile::tempdir().unwrap();
+    let target_file = dir.path().join("edited.txt");
+    std::fs::write(&target_file, "old line\n").unwrap();
+    let server = crate::testing::mock_api::MockLlmServer::builder()
+        .with_route(
+            "Inspect edited.txt and report line 1",
+            vec![
+                crate::testing::mock_api::MockResponse::ToolCalls(vec![
+                    crate::testing::mock_api::MockToolCall {
+                        id: "call_verify_read".to_string(),
+                        name: "file_read".to_string(),
+                        arguments: serde_json::json!({
+                            "path": target_file.to_string_lossy()
+                        })
+                        .to_string(),
+                    },
+                ]),
+                crate::testing::mock_api::MockResponse::Text(
+                    "Verified edited.txt:1 (`updated line`).".to_string(),
+                ),
+            ],
+            crate::testing::mock_api::MockResponse::Text(
+                "Verified edited.txt:1 (`updated line`).".to_string(),
+            ),
+        )
+        .with_route(
+            "Write edited.txt without verifying",
+            vec![
+                crate::testing::mock_api::MockResponse::ToolCalls(vec![
+                    crate::testing::mock_api::MockToolCall {
+                        id: "call_read".to_string(),
+                        name: "file_read".to_string(),
+                        arguments: serde_json::json!({
+                            "path": target_file.to_string_lossy()
+                        })
+                        .to_string(),
+                    },
+                ]),
+                crate::testing::mock_api::MockResponse::ToolCalls(vec![
+                    crate::testing::mock_api::MockToolCall {
+                        id: "call_write".to_string(),
+                        name: "file_write".to_string(),
+                        arguments: serde_json::json!({
+                            "path": target_file.to_string_lossy(),
+                            "content": "updated line\n"
+                        })
+                        .to_string(),
+                    },
+                ]),
+                crate::testing::mock_api::MockResponse::Text("Wrote edited.txt.".to_string()),
+            ],
+            crate::testing::mock_api::MockResponse::Text("Wrote edited.txt.".to_string()),
+        )
+        .build()
+        .await;
+
+    let mut cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+    cfg.retry.max_retries = 0;
+    cfg.agent.native_function_calling = true;
+
+    let sup = RunSupervisor::new();
+    let spec = SubagentStartSpec::new("Write edited.txt without verifying", cfg)
+        .with_role("coder")
+        .with_depth(1, 2)
+        .with_workspace_root(crate::tools::workspace_root::WorkspaceRoot::fixed(
+            dir.path(),
+        ));
+
+    let id = sup.start_subagent(spec).await.unwrap();
+    let outcome = sup
+        .wait_result(&id, Some(Duration::from_secs(15)))
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, RunStatus::CompletedWithCaveat);
+    assert!(
+        outcome
+            .caveat
+            .as_deref()
+            .is_some_and(|c| c.contains("verification NOT PERFORMED")),
+        "expected verification caveat on outcome, got: {:?}",
+        outcome.caveat
+    );
+
+    let steer_res = sup
+        .steer(&id, "Inspect edited.txt and report line 1".into())
+        .await
+        .unwrap();
+    let follow_up_id = match steer_res {
+        SteerOutcome::SpawnedFollowUp {
+            parent_id,
+            follow_up_id,
+        } => {
+            assert_eq!(parent_id, id);
+            follow_up_id
+        }
+        other => panic!("expected SpawnedFollowUp for CompletedWithCaveat run, got {other:?}"),
+    };
+    let follow_outcome = sup
+        .wait_result(&follow_up_id, Some(Duration::from_secs(15)))
+        .await
+        .unwrap();
+    assert_eq!(follow_outcome.status, RunStatus::Completed);
+
+    let captured = server.captured_request_bodies().await;
+    let last_body = captured.last().unwrap();
+    assert!(
+        last_body.contains("previous task finished with caveat"),
+        "expected caveated follow-up prompt wording, got: {last_body}"
+    );
+    assert!(
+        !last_body.contains("previous completed task"),
+        "caveated follow-up prompt must not claim previous completed task: {last_body}"
+    );
+    assert!(last_body.contains("verification NOT PERFORMED"));
+
+    // Also verify an agent-mode `spawn_with_options(..., true, ...)` returning `Ok(())`
+    // without emitting ANY terminal event settles as `CompletedWithCaveat` (never `Completed`).
+    let telemetry = Arc::new(RunTelemetry::new(None, 0, None, None));
+    let emitter = Arc::new(SupervisedEmitter::new_with_telemetry(Arc::clone(
+        &telemetry,
+    )));
+    let silent_agent_id = sup
+        .spawn_with_options(
+            "silent-agent-ok".into(),
+            emitter,
+            telemetry,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+            Arc::new(SyncMutex::new(None)),
+            Arc::new(SyncMutex::new(VecDeque::new())),
+            None,
+            true,
+            async { Ok(()) },
+        )
+        .await;
+    let silent_outcome = sup
+        .wait_result(&silent_agent_id, Some(Duration::from_secs(2)))
+        .await
+        .unwrap();
+    assert_eq!(silent_outcome.status, RunStatus::CompletedWithCaveat);
+    assert_eq!(
+        silent_outcome.caveat.as_deref(),
+        Some("outcome not verified clean")
+    );
+
+    server.stop().await;
 }

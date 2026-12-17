@@ -93,8 +93,9 @@ char *sw_mobile_probe_device_json(SwMobileHandle *handle);
 
 /**
  * Scan `models_dir_utf8` for pinned mobile GGUF weights, cryptographically verify SHA-256
- * digests (rejecting tampered/symlinked files), register verified badges in the Privacy
- * Ledger, and load engines according to the host device's RAM residency policy.
+ * digests on the pinned open file descriptor (rejecting tampered/symlinked files), register
+ * verified badges in the Privacy Ledger, and load engines according to the host device's RAM
+ * residency policy.
  *
  * Caller must free the returned string with `sw_mobile_free_string`.
  */
@@ -201,9 +202,9 @@ char *sw_mobile_voice_command_with_context_v2(
 
 /**
  * Dispatch a declarative UI/workflow action (`ActionDispatchRequest` JSON) against
- * an installed Micro-App's encrypted `data.enc`, enforcing SWL guardrails before
- * mutation and returning fresh `rendered_state`, optional `spoken_reply`, and
- * optional sandboxed `export_path`.
+ * an installed Micro-App's encrypted `data.enc`, enforcing SWL guardrails and optional
+ * `(op_generation, app_id, expected_version)` completion fencing before mutation and
+ * returning fresh `rendered_state`, optional `spoken_reply`, and optional sandboxed `export_path`.
  *
  * @param handle                    Active runtime handle.
  * @param app_id_utf8               Target installed Micro-App ID.
@@ -214,6 +215,16 @@ char *sw_mobile_dispatch_action(
     SwMobileHandle *handle,
     const char *app_id_utf8,
     const char *action_payload_json_utf8
+);
+
+/**
+ * Deterministically construct and validate canonical `ActionDispatchRequest` JSON for interactive
+ * UI widgets (`KanbanBoard`, `FlashcardDeck`, `Checklist`, `Form`, `Slider`, `Toggle`, `SegmentedControl`,
+ * `Button`, etc.) with `(op_generation, app_id, expected_version)` fencing so iOS and Android emit
+ * 1:1 identical interactive action payloads.
+ */
+char *sw_mobile_build_widget_action_json(
+    const char *request_json_utf8
 );
 
 /**
@@ -255,6 +266,15 @@ char *sw_mobile_build_or_edit_micro_app_v2(
 );
 
 /**
+ * Atomically cancel an in-flight operation (`operation_id == 0` cancels all active operations on `handle`).
+ * Lock-free: never blocks on the runtime state mutex. Returns `0` on success, `-1` on invalid/destroying handle.
+ */
+int32_t sw_mobile_cancel_operation(
+    SwMobileHandle *handle,
+    uint64_t operation_id
+);
+
+/**
  * List all Micro-Apps persisted in the encrypted vault as JSON.
  *
  * Caller must free the returned string with `sw_mobile_free_string`.
@@ -290,6 +310,17 @@ char *sw_mobile_rollback_micro_app(
  * Caller must free the returned string with `sw_mobile_free_string`.
  */
 char *sw_mobile_privacy_ledger_json(SwMobileHandle *handle);
+
+/**
+ * Record actual network socket outcomes (TX/RX bytes, HTTP status, blocked redirect/DNS rebind,
+ * Air-Gap Hard Lock quiescence transitions, and verified `POST /api/mesh/pair` `desktop_signature_hex`
+ * ack over `selfware-mesh-paired-ack:v1:{device_id}:{pk_lower}:{timestamp_ms}`) into the Privacy Ledger
+ * and encrypted paired-session store.
+ */
+char *sw_mobile_record_network_outcome(
+    SwMobileHandle *handle,
+    const char *outcome_json_utf8
+);
 
 /**
  * Notify the runtime of an OS lifecycle transition:
@@ -529,6 +560,79 @@ char *sw_mobile_record_energy_snapshot(
 char *sw_mobile_benchmark_model_json(
     SwMobileHandle *handle,
     const char *request_json_utf8
+);
+
+/**
+ * Inspect and scrub an outbound or inbound share-sheet payload offline (`0 B` network egress)
+ * with a strict 16 MiB cap on text and binary JPEG/PNG attachments (`attachment_base64`).
+ *
+ * @param request_json_utf8 NUL-terminated UTF-8 JSON object (`{ text, strip_exif?, strip_url_trackers?, scrub_pii?, block_on_secrets?, attachment_base64? }`).
+ * @return Heap-allocated JSON result (`sanitized_text`, `blocked`, `sanitized_attachment_base64`, `findings`, `haptic_trigger`); free with `sw_mobile_free_string`.
+ */
+char *sw_mobile_airlock_sanitize_outbound_share(
+    const char *request_json_utf8
+);
+
+/**
+ * Inspect a Solana MWA 2.0 transaction offline before Seed Vault signing (`0 B` network egress),
+ * flagging authority hijacks, unlimited `Approve` drainers, unknown programs, and lookalike address poisoning.
+ *
+ * @param request_json_utf8 NUL-terminated UTF-8 JSON encoding `SeekerTxPreflightRequest`.
+ * @return Heap-allocated JSON result; free with `sw_mobile_free_string`.
+ */
+char *sw_mobile_seeker_tx_preflight(
+    const char *request_json_utf8
+);
+
+/**
+ * Parse and validate a `selfware://mesh/pair?v=1&ep=...&pk=...&sec=...&fp=...` pairing URI,
+ * enforcing sovereign loopback/private-LAN SSRF boundaries and computing the current 6-digit TOTP.
+ *
+ * @param uri_utf8 NUL-terminated UTF-8 pairing URI string.
+ * @param unix_ms  Unix millisecond evaluation timestamp (`0` uses current system clock).
+ * @return Heap-allocated JSON result; free with `sw_mobile_free_string`.
+ */
+char *sw_mobile_mesh_parse_pairing_uri(
+    const char *uri_utf8,
+    uint64_t unix_ms
+);
+
+/**
+ * Construct and sign a Sovereign Device Mesh pairing handshake (`POST /api/mesh/pair`)
+ * using `HMAC-SHA256`, 6-digit `TOTP-SHA256`, a vaulted `Ed25519` device keypair, and optional
+ * hardware-attested NIST P-256 (`secp256r1`) biometric key enrollment.
+ *
+ * @param handle                    Active runtime handle (`AllowPrivateLanPairing` required).
+ * @param pairing_request_json_utf8 NUL-terminated UTF-8 JSON pairing parameters.
+ * @return Heap-allocated JSON result; free with `sw_mobile_free_string`.
+ */
+char *sw_mobile_pair_lan_node(
+    SwMobileHandle *handle,
+    const char *pairing_request_json_utf8
+);
+
+/**
+ * Authorize and sign authenticated `GET /api/mesh/approvals` polling headers
+ * (`x-selfware-mesh-device`, `x-selfware-mesh-ts`, `x-selfware-mesh-sig` over
+ * `selfware-mesh-poll-approvals:v1:{device_id}:{timestamp_ms}`) using the vaulted paired mesh identity.
+ */
+char *sw_mobile_sign_mesh_poll_headers(
+    SwMobileHandle *handle,
+    const char *poll_request_json_utf8
+);
+
+/**
+ * Sign a TOCTOU-bound remote tool approval decision (`POST /api/mesh/approvals/:id/decide`)
+ * strictly scoped to `"deny"` or `"once"` (never remote YOLO) with hardware-attested NIST P-256
+ * biometric `ECDSA-SHA256` assertion over the server-issued `biometric_challenge_nonce`.
+ *
+ * @param handle                     Active foreground runtime handle (`AllowPrivateLanPairing` required).
+ * @param decision_request_json_utf8 NUL-terminated UTF-8 JSON decision parameters.
+ * @return Heap-allocated JSON result; free with `sw_mobile_free_string`.
+ */
+char *sw_mobile_decide_remote_approval(
+    SwMobileHandle *handle,
+    const char *decision_request_json_utf8
 );
 
 /**

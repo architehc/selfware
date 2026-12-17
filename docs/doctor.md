@@ -7,27 +7,37 @@ Selfware includes two diagnostic modes to help verify your setup:
 
 ## System Doctor
 
-Run the system doctor to check all dependencies:
+Run the system doctor to check all dependencies (human-readable text or structured JSON):
 
 ```bash
 selfware doctor
+selfware doctor --output-format json   # or: selfware doctor --json
 ```
 
 ### What It Checks
 
-The doctor runs checks across 10 categories, all in parallel:
+The doctor runs checks across Core, Platform, Configuration, Languages, and Tooling categories in parallel:
 
-#### Core (Required)
+#### Core
 
-These must be present for selfware to function:
+| Tool | Requirement | Check Command |
+|------|-------------|--------------|
+| `git` | **Required** in all workspaces | `git --version` |
+| `rustc` | **Required** only when `Cargo.toml` is present (`optional — non-Rust workspace` otherwise) | `rustc --version` |
+| `cargo` | **Required** only when `Cargo.toml` is present (`optional — non-Rust workspace` otherwise) | `cargo --version` |
+| `rustc vs selfware MSRV` | **Required** only when `Cargo.toml` is present | Compares `rustc --version` against MSRV |
 
-| Tool | Check Command |
-|------|--------------|
-| `rustc` | `rustc --version` |
-| `cargo` | `cargo --version` |
-| `git` | `git --version` |
+If any required core tool or configuration load/validation check fails, the overall status is **broken** (exit code `1`).
 
-If any core tool is missing, the overall status is **broken**.
+#### Configuration
+
+`selfware doctor` loads and validates `-c/--config`, `SELFWARE_CONFIG`, `./selfware.toml`, or `~/.config/selfware/config.toml` explicitly (never silently falling back to built-in defaults when a config file is corrupt, unreadable, symlinked, or untrusted):
+
+- `config load` / `config file` — active config path, shadow/layer provenance, and parse/read integrity
+- `config trust` — warns when a checkout-local `selfware.toml` has not yet been trusted via `selfware trust`
+- `endpoint URL` — validates HTTP(S) URL syntax and host
+- `allowed_paths roots` — checks whether non-glob path prefixes exist on disk
+- `api_key` — verifies credentials are present for remote non-keyless endpoints and never sent over plaintext HTTP
 
 #### Languages (Optional)
 

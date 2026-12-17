@@ -7,7 +7,10 @@
 //! combos return an explicit "not supported" error rather than silently
 //! succeeding without performing the action.
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), not(test)))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    not(test)
+))]
 use anyhow::Context;
 use anyhow::{bail, Result};
 
@@ -18,7 +21,9 @@ use tracing::warn;
 
 #[cfg(target_os = "linux")]
 use super::xdotool::run_xdotool;
-use super::xdotool::{can_use_wsl_powershell, xdotool_available};
+use super::xdotool::{
+    can_use_native_windows_powershell, can_use_wsl_powershell, xdotool_available,
+};
 use super::{is_blocked_combo, ActionRateLimiter, TypingProfile};
 
 /// Backend used for keyboard input.
@@ -26,6 +31,7 @@ use super::{is_blocked_combo, ActionRateLimiter, TypingProfile};
 pub(crate) enum KeyboardBackend {
     Xdotool,
     WindowsWsl,
+    WindowsNative,
 }
 
 impl KeyboardBackend {
@@ -34,6 +40,7 @@ impl KeyboardBackend {
         match self {
             Self::Xdotool => "xdotool",
             Self::WindowsWsl => "windows_wsl",
+            Self::WindowsNative => "windows_powershell",
         }
     }
 
@@ -42,6 +49,7 @@ impl KeyboardBackend {
         match self {
             Self::Xdotool => "Keyboard control available via xdotool",
             Self::WindowsWsl => "Keyboard control available via Windows fallback (WSL)",
+            Self::WindowsNative => "Keyboard control available via Windows PowerShell SendKeys",
         }
     }
 }
@@ -50,7 +58,9 @@ impl KeyboardBackend {
 fn detect_backend() -> Option<KeyboardBackend> {
     static BACKEND: OnceLock<Option<KeyboardBackend>> = OnceLock::new();
     *BACKEND.get_or_init(|| {
-        if xdotool_available() {
+        if can_use_native_windows_powershell() {
+            Some(KeyboardBackend::WindowsNative)
+        } else if xdotool_available() {
             Some(KeyboardBackend::Xdotool)
         } else if can_use_wsl_powershell() {
             Some(KeyboardBackend::WindowsWsl)
@@ -224,41 +234,85 @@ fn escape_sendkeys_text(text: &str) -> String {
     out
 }
 
+/// Validate and map a single key press to PowerShell `SendKeys` notation,
+/// refusing Super/Cmd/Meta/Win and standalone modifiers that SendKeys cannot
+/// represent (preventing `press_key("super")` from typing literal letters).
+#[allow(dead_code)]
+pub(crate) fn build_sendkeys_single_key(key: &str) -> Result<String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        bail!("Key press requires a non-empty key name");
+    }
+    let norm = super::normalize_key_token(trimmed);
+    if norm == "cmd" || trimmed.eq_ignore_ascii_case("windows") {
+        bail!(
+            "Key '{}' uses Super/Cmd/Meta/Win modifier which is not supported by the Windows/WSL PowerShell SendKeys backend",
+            key
+        );
+    }
+    if super::is_modifier_token(&norm) {
+        bail!(
+            "Standalone modifier key '{}' is not supported by the Windows/WSL PowerShell SendKeys backend",
+            key
+        );
+    }
+    Ok(map_key_to_sendkeys(trimmed))
+}
+
 /// Build a PowerShell SendKeys combo string from "ctrl+shift+t" style input.
 /// SendKeys modifiers: ^ = Ctrl, % = Alt, + = Shift.
+/// Super/Meta/Cmd/Command/Win modifiers have no SendKeys representation and
+/// fail closed instead of silently remapping to Ctrl (`^`).
 #[allow(dead_code)]
-fn build_sendkeys_combo(combo: &str) -> String {
+pub(crate) fn build_sendkeys_combo(combo: &str) -> Result<String> {
     let mut prefix = String::new();
     let mut key_part = String::new();
 
     for part in combo.split('+') {
         let trimmed = part.trim();
-        match trimmed.to_lowercase().as_str() {
-            "ctrl" | "control" => prefix.push('^'),
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = super::normalize_key_token(trimmed);
+        match norm.as_str() {
+            "ctrl" => prefix.push('^'),
             "alt" => prefix.push('%'),
             "shift" => prefix.push('+'),
-            "super" | "meta" | "cmd" | "command" => prefix.push('^'), // best-effort: map super to ctrl on Windows
+            "cmd" => bail!(
+                "Key combo '{}' uses modifier '{}' (Super/Cmd/Meta/Win), which is not supported by the Windows/WSL PowerShell SendKeys backend",
+                combo,
+                trimmed
+            ),
+            _ if trimmed.eq_ignore_ascii_case("windows") => bail!(
+                "Key combo '{}' uses modifier '{}' (Super/Cmd/Meta/Win), which is not supported by the Windows/WSL PowerShell SendKeys backend",
+                combo,
+                trimmed
+            ),
             _ => key_part = map_key_to_sendkeys(trimmed),
         }
     }
 
-    format!("{}{}", prefix, key_part)
+    if key_part.is_empty() {
+        bail!(
+            "Key combo '{}' requires a non-modifier target key for PowerShell SendKeys",
+            combo
+        );
+    }
+
+    Ok(format!("{}{}", prefix, key_part))
 }
 
-/// Run a PowerShell SendKeys command via powershell.exe.
-#[cfg(all(target_os = "linux", not(test)))]
+/// Run a PowerShell SendKeys command via powershell.exe with zero script interpolation.
+#[cfg(all(any(target_os = "linux", target_os = "windows"), not(test)))]
 async fn run_powershell_sendkeys(sendkeys_sequence: &str) -> Result<()> {
     use tokio::process::Command;
 
-    let script = format!(
-        "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{}')",
-        sendkeys_sequence.replace('\'', "''")
-    );
-
+    const SCRIPT: &str = "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait([string]$env:SELFWARE_SENDKEYS_SEQ)";
     let mut cmd = Command::new("powershell.exe");
     crate::safety::process_env::sanitize_command_env_preserve(&mut cmd, super::SESSION_ENV_VARS);
     let output = cmd
-        .args(["-NoProfile", "-Command", &script])
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .env("SELFWARE_SENDKEYS_SEQ", sendkeys_sequence)
         .output()
         .await
         .context("Failed to execute powershell.exe for keyboard input")?;
@@ -276,7 +330,7 @@ async fn run_powershell_sendkeys(sendkeys_sequence: &str) -> Result<()> {
 }
 
 /// No-op PowerShell stub for tests.
-#[cfg(all(target_os = "linux", test))]
+#[cfg(all(any(target_os = "linux", target_os = "windows"), test))]
 async fn run_powershell_sendkeys(_sendkeys_sequence: &str) -> Result<()> {
     Ok(())
 }
@@ -326,6 +380,185 @@ async fn run_macos_keystroke(text: &str) -> Result<()> {
 #[cfg(all(target_os = "macos", test))]
 async fn run_macos_keystroke(text: &str) -> Result<()> {
     let _ = build_macos_keystroke_args(text);
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_virtual_key_code(raw: &str) -> Option<u16> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "enter" | "return" => Some(36),
+        "kp_enter" => Some(76),
+        "tab" => Some(48),
+        "space" => Some(49),
+        "backspace" => Some(51),
+        "escape" | "esc" => Some(53),
+        "delete" | "del" | "kp_delete" => Some(117),
+        "home" => Some(115),
+        "end" => Some(119),
+        "pageup" | "page_up" | "prior" => Some(116),
+        "pagedown" | "page_down" | "next" => Some(121),
+        "left" => Some(123),
+        "right" => Some(124),
+        "down" => Some(125),
+        "up" => Some(126),
+        "f1" => Some(122),
+        "f2" => Some(120),
+        "f3" => Some(99),
+        "f4" => Some(118),
+        "f5" => Some(96),
+        "f6" => Some(97),
+        "f7" => Some(98),
+        "f8" => Some(100),
+        "f9" => Some(101),
+        "f10" => Some(109),
+        "f11" => Some(103),
+        "f12" => Some(111),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_standalone_modifier_code(norm_mod: &str) -> Option<u16> {
+    match norm_mod {
+        "cmd" => Some(55),
+        "shift" => Some(56),
+        "alt" => Some(58),
+        "ctrl" => Some(59),
+        _ => None,
+    }
+}
+
+/// Build zero-interpolation `osascript` argv for a macOS `press_key` or `key_combo`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn build_macos_key_action_args(raw: &str) -> Result<Vec<String>> {
+    let mut saw_cmd = false;
+    let mut saw_ctrl = false;
+    let mut saw_alt = false;
+    let mut saw_shift = false;
+    let mut mod_tokens: Vec<String> = Vec::new();
+    let mut primary_raw: Vec<&str> = Vec::new();
+
+    for part in raw.split('+') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = super::normalize_key_token(trimmed);
+        match norm.as_str() {
+            "cmd" => {
+                saw_cmd = true;
+                mod_tokens.push(norm);
+            }
+            "ctrl" => {
+                saw_ctrl = true;
+                mod_tokens.push(norm);
+            }
+            "alt" => {
+                saw_alt = true;
+                mod_tokens.push(norm);
+            }
+            "shift" => {
+                saw_shift = true;
+                mod_tokens.push(norm);
+            }
+            _ => primary_raw.push(trimmed),
+        }
+    }
+
+    if primary_raw.len() > 1 {
+        bail!(
+            "macOS key action '{}' specifies multiple non-modifier keys",
+            raw
+        );
+    }
+
+    if primary_raw.is_empty() {
+        if mod_tokens.len() == 1 {
+            if let Some(code) = macos_standalone_modifier_code(&mod_tokens[0]) {
+                return Ok(vec![
+                    "-e".to_string(),
+                    format!("tell application \"System Events\" to key code {code}"),
+                ]);
+            }
+        }
+        bail!("macOS key action '{}' requires a target key", raw);
+    }
+
+    let mut using_parts = Vec::new();
+    if saw_cmd {
+        using_parts.push("command down");
+    }
+    if saw_ctrl {
+        using_parts.push("control down");
+    }
+    if saw_alt {
+        using_parts.push("option down");
+    }
+    if saw_shift {
+        using_parts.push("shift down");
+    }
+    let using_clause = if using_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" using {{{}}}", using_parts.join(", "))
+    };
+
+    let target = primary_raw[0];
+    if let Some(code) = macos_virtual_key_code(target) {
+        return Ok(vec![
+            "-e".to_string(),
+            format!("tell application \"System Events\" to key code {code}{using_clause}"),
+        ]);
+    }
+
+    if target.chars().count() == 1 {
+        let ch_arg = if !using_parts.is_empty() {
+            target.to_ascii_lowercase()
+        } else {
+            target.to_string()
+        };
+        return Ok(vec![
+            "-e".to_string(),
+            "on run argv".to_string(),
+            "-e".to_string(),
+            format!(
+                "tell application \"System Events\" to keystroke (item 1 of argv){using_clause}"
+            ),
+            "-e".to_string(),
+            "end run".to_string(),
+            "--".to_string(),
+            ch_arg,
+        ]);
+    }
+
+    bail!("Unsupported macOS key name '{}'", target)
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+async fn run_macos_key_action(raw: &str) -> Result<()> {
+    let args = build_macos_key_action_args(raw)?;
+    let mut cmd = tokio::process::Command::new("osascript");
+    crate::safety::process_env::sanitize_command_env_preserve(&mut cmd, super::SESSION_ENV_VARS);
+    let output = cmd
+        .args(&args)
+        .output()
+        .await
+        .context("failed to run osascript for macOS key action")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "macOS key action via System Events failed (exit {}): {} — grant Accessibility permissions",
+            output.status,
+            stderr.trim()
+        );
+    }
+    Ok(())
+}
+
+/// No-op osascript stub for tests (respects AGENTS.md Rule 6: never inject live desktop input).
+#[cfg(all(target_os = "macos", test))]
+async fn run_macos_key_action(raw: &str) -> Result<()> {
+    let _ = build_macos_key_action_args(raw)?;
     Ok(())
 }
 
@@ -430,7 +663,8 @@ impl KeyboardController {
                             let (_, args) = build_xdotool_type_cmd(&char_str);
                             run_xdotool(&args).await?;
                         }
-                        Some(KeyboardBackend::WindowsWsl) => {
+                        Some(KeyboardBackend::WindowsWsl)
+                        | Some(KeyboardBackend::WindowsNative) => {
                             let escaped = escape_sendkeys_text(&char_str);
                             run_powershell_sendkeys(&escaped).await?;
                         }
@@ -444,10 +678,29 @@ impl KeyboardController {
                         let (_, args) = build_xdotool_type_cmd(text);
                         run_xdotool(&args).await?;
                     }
-                    Some(KeyboardBackend::WindowsWsl) => {
+                    Some(KeyboardBackend::WindowsWsl) | Some(KeyboardBackend::WindowsNative) => {
                         let escaped = escape_sendkeys_text(text);
                         run_powershell_sendkeys(&escaped).await?;
                     }
+                }
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            if !text.is_empty() {
+                if self.typing_profile.base_delay_ms > 0 {
+                    for ch in text.chars() {
+                        let escaped = escape_sendkeys_text(&ch.to_string());
+                        run_powershell_sendkeys(&escaped).await?;
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            self.typing_profile.base_delay_ms,
+                        ))
+                        .await;
+                    }
+                } else {
+                    let escaped = escape_sendkeys_text(text);
+                    run_powershell_sendkeys(&escaped).await?;
                 }
             }
         }
@@ -459,7 +712,7 @@ impl KeyboardController {
             }
         }
 
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             if !text.is_empty() {
                 // Never silently succeed without typing anything.
@@ -488,29 +741,30 @@ impl KeyboardController {
                     let (_, args) = build_xdotool_key_cmd(mapped);
                     run_xdotool(&args).await?;
                 }
-                Some(KeyboardBackend::WindowsWsl) => {
-                    let sendkeys = map_key_to_sendkeys(key);
+                Some(KeyboardBackend::WindowsWsl) | Some(KeyboardBackend::WindowsNative) => {
+                    let sendkeys = build_sendkeys_single_key(key)?;
                     run_powershell_sendkeys(&sendkeys).await?;
                 }
             }
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(target_os = "windows")]
         {
-            // No key-name → macOS key-code mapping is implemented; never
-            // silently succeed without pressing anything.
-            bail!(
-                "keyboard press_key('{}') is not supported on macOS: no key-code backend implemented (requires Accessibility permissions)",
-                key
-            );
+            let sendkeys = build_sendkeys_single_key(key)?;
+            run_powershell_sendkeys(&sendkeys).await?;
         }
 
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "macos")]
+        {
+            run_macos_key_action(key).await?;
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             bail!("keyboard press_key is not supported on this platform");
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         Ok(())
     }
 
@@ -533,28 +787,32 @@ impl KeyboardController {
                     let (_, args) = build_xdotool_key_cmd(&xdotool_combo);
                     run_xdotool(&args).await?;
                 }
-                Some(KeyboardBackend::WindowsWsl) => {
-                    let sendkeys = build_sendkeys_combo(combo);
+                Some(KeyboardBackend::WindowsWsl) | Some(KeyboardBackend::WindowsNative) => {
+                    let sendkeys = build_sendkeys_combo(combo)?;
                     debug!("Key combo via SendKeys: {}", sendkeys);
                     run_powershell_sendkeys(&sendkeys).await?;
                 }
             }
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(target_os = "windows")]
         {
-            bail!(
-                "keyboard key_combo('{}') is not supported on macOS: no key-code backend implemented (requires Accessibility permissions)",
-                combo
-            );
+            let sendkeys = build_sendkeys_combo(combo)?;
+            debug!("Key combo via SendKeys: {}", sendkeys);
+            run_powershell_sendkeys(&sendkeys).await?;
         }
 
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "macos")]
+        {
+            run_macos_key_action(combo).await?;
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             bail!("keyboard key_combo is not supported on this platform");
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         Ok(())
     }
 
@@ -576,7 +834,7 @@ impl KeyboardController {
                     let (_, args) = build_xdotool_keydown_cmd(mapped);
                     run_xdotool(&args).await?;
                 }
-                Some(KeyboardBackend::WindowsWsl) => {
+                Some(KeyboardBackend::WindowsWsl) | Some(KeyboardBackend::WindowsNative) => {
                     bail!(
                         "keyboard key_down('{}') is not supported on WSL: PowerShell SendKeys has no key-hold semantics",
                         key
@@ -593,16 +851,25 @@ impl KeyboardController {
             Ok(())
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(target_os = "windows")]
         {
             let _ = new_modifiers;
             bail!(
-                "keyboard key_down('{}') is not supported on macOS: no key-code backend implemented (requires Accessibility permissions)",
+                "keyboard key_down('{}') is not supported on Windows: PowerShell SendKeys has no key-hold semantics",
                 key
             );
         }
 
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "macos")]
+        {
+            let _ = new_modifiers;
+            bail!(
+                "keyboard key_down('{}') is not supported on macOS: System Events has no cross-process key-hold semantics",
+                key
+            );
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             let _ = new_modifiers;
             bail!("keyboard key_down is not supported on this platform");
@@ -625,7 +892,7 @@ impl KeyboardController {
                     let (_, args) = build_xdotool_keyup_cmd(mapped);
                     run_xdotool(&args).await?;
                 }
-                Some(KeyboardBackend::WindowsWsl) => {
+                Some(KeyboardBackend::WindowsWsl) | Some(KeyboardBackend::WindowsNative) => {
                     bail!(
                         "keyboard key_up('{}') is not supported on WSL: PowerShell SendKeys has no key-hold semantics",
                         key
@@ -641,15 +908,23 @@ impl KeyboardController {
             }
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(target_os = "windows")]
         {
             bail!(
-                "keyboard key_up('{}') is not supported on macOS: no key-code backend implemented (requires Accessibility permissions)",
+                "keyboard key_up('{}') is not supported on Windows: PowerShell SendKeys has no key-hold semantics",
                 key
             );
         }
 
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "macos")]
+        {
+            bail!(
+                "keyboard key_up('{}') is not supported on macOS: System Events has no cross-process key-hold semantics",
+                key
+            );
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             bail!("keyboard key_up is not supported on this platform");
         }

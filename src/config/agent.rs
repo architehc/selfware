@@ -151,6 +151,17 @@ pub struct AgentConfig {
     /// default `2` allows root -> subagent -> grandchild).
     #[serde(default = "default_max_subagent_depth")]
     pub max_subagent_depth: usize,
+
+    /// Force zero-internet offline mode (skips remote probes and runs strictly
+    /// on local loopback neural inference).
+    #[serde(default)]
+    pub offline_mode: bool,
+
+    /// Automatically fail over to local FunctionGemma 270M (`NativeGemma3Engine`)
+    /// when the primary endpoint is unreachable (`is_endpoint_down_error`).
+    /// Enabled by default in production; mock-endpoint unit tests opt out.
+    #[serde(default = "default_true")]
+    pub auto_offline_fallback: bool,
 }
 
 impl Default for AgentConfig {
@@ -182,6 +193,8 @@ impl Default for AgentConfig {
             max_cost_usd: None,
             max_call_secs: None,
             max_subagent_depth: default_max_subagent_depth(),
+            offline_mode: false,
+            auto_offline_fallback: true,
         }
     }
 }

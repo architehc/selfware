@@ -16,13 +16,15 @@ param(
     [Alias("ChecksumUrl")]
     [string]$ChecksumsUrl = $(if ($env:SELFWARE_CHECKSUMS_URL) { $env:SELFWARE_CHECKSUMS_URL } else { "" }),
     [string]$Sha256 = $(if ($env:SELFWARE_SHA256) { $env:SELFWARE_SHA256 } else { "" }),
+    [string]$FromArchive = $(if ($env:SELFWARE_FROM_ARCHIVE) { $env:SELFWARE_FROM_ARCHIVE } else { "" }),
     [string]$BaseUrl = $(if ($env:SELFWARE_BASE_URL) { $env:SELFWARE_BASE_URL } else { "" }),
     [string]$ApiUrl = $(if ($env:SELFWARE_API_URL) { $env:SELFWARE_API_URL } else { "https://api.github.com" }),
-    [string]$Repo = $(if ($env:SELFWARE_REPO) { $env:SELFWARE_REPO } else { "architehc/selfware" }),
+    [string]$Repo = $(if ($env:SELFWARE_GITHUB_REPO) { $env:SELFWARE_GITHUB_REPO } elseif ($env:SELFWARE_REPO) { $env:SELFWARE_REPO } else { "architehc/selfware" }),
     [switch]$Hotpatch,
     [switch]$DryRun,
     [switch]$NoModifyPath,
     [switch]$AllowUnverified,
+    [switch]$AllowUnverifiedCosign,
     [switch]$Help
 )
 
@@ -45,12 +47,14 @@ VC++ runtime DLLs (vcruntime140.dll, vcruntime140_1.dll, msvcp140.dll),
 bin\llama-server.exe, and models\*.gguf inside -InstallDir.
 
 Options:
-  -Version <TAG|latest>     Release tag (e.g. v0.9.18) or 'latest'
+  -Version <TAG|latest>     Release tag (e.g. v0.9.19) or 'latest'
                             (env: SELFWARE_VERSION, default: latest)
   -InstallDir <DIR>         Bundle installation directory
                             (env: SELFWARE_INSTALL_DIR, default: %LOCALAPPDATA%\selfware)
   -Sha256 <HEX>             Expected 64-char hex SHA-256 digest (highest precedence)
                             (env: SELFWARE_SHA256)
+  -FromArchive <FILE>       Install offline from a pre-staged local .zip archive
+                            (env: SELFWARE_FROM_ARCHIVE)
   -ChecksumsUrl <URL>       URL to SHA256SUMS or .sha256 manifest (alias: -ChecksumUrl)
                             (env: SELFWARE_CHECKSUMS_URL)
   -BaseUrl <URL>            Direct release asset base URL (<BaseUrl>/<asset>)
@@ -62,6 +66,8 @@ Options:
   -NoModifyPath             Do not add -InstallDir to User PATH
   -AllowUnverified          Allow install ONLY when no checksum source exists
                             (a mismatched checksum ALWAYS fails closed)
+  -AllowUnverifiedCosign    Skip cosign signature check ONLY when paired with an
+                            explicit caller-pinned -Sha256 <64-hex>
   -Help                     Show this help message and exit
 "@
 }
@@ -136,7 +142,9 @@ if ($arch -notin @("X64", "AMD64")) {
     throw "Unsupported Windows architecture '$arch'. .github/workflows/release.yml currently publishes Windows x86_64 builds (selfware-windows-x86_64.zip) only; ARM64 native Windows release archives are not yet published."
 }
 
-$asset = if ($Hotpatch) {
+$asset = if (-not [string]::IsNullOrWhiteSpace($FromArchive)) {
+    [System.IO.Path]::GetFileName($FromArchive)
+} elseif ($Hotpatch) {
     "selfware-windows-x86_64-hotpatch.zip"
 } else {
     "selfware-windows-x86_64.zip"
@@ -146,14 +154,35 @@ $BaseUrl = $BaseUrl.TrimEnd("/")
 $ApiUrl = $ApiUrl.TrimEnd("/")
 $apiUrlExplicit = $PSBoundParameters.ContainsKey("ApiUrl") -or (-not [string]::IsNullOrWhiteSpace($env:SELFWARE_API_URL))
 
+if ($Repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
+    throw "Invalid GitHub repository slug '$Repo' (expected <owner>/<repo>)."
+}
+$cosignBin = if (-not [string]::IsNullOrWhiteSpace($env:SELFWARE_COSIGN_BIN)) { $env:SELFWARE_COSIGN_BIN } else { "cosign" }
+$cosignOidcIssuer = if (-not [string]::IsNullOrWhiteSpace($env:SELFWARE_COSIGN_OIDC_ISSUER)) { $env:SELFWARE_COSIGN_OIDC_ISSUER } else { "https://token.actions.githubusercontent.com" }
+$cosignIdentityRegexp = if (-not [string]::IsNullOrWhiteSpace($env:SELFWARE_COSIGN_IDENTITY_REGEXP)) {
+    $env:SELFWARE_COSIGN_IDENTITY_REGEXP
+} else {
+    "^https://github\.com/$([regex]::Escape($Repo))/\.github/workflows/release\.yml@refs/(tags/v.+|heads/main)$"
+}
+$allowUnverifiedCosignFlag = $AllowUnverifiedCosign.IsPresent -or ($env:SELFWARE_ALLOW_UNVERIFIED_COSIGN -eq "1")
+$callerPinnedSha256 = $false
+
 if (-not [string]::IsNullOrWhiteSpace($Sha256)) {
     $Sha256 = $Sha256.Trim().ToLowerInvariant()
     if (-not (Test-ValidSha256 $Sha256)) {
         throw "Invalid -Sha256 value (expected 64 hexadecimal characters): $Sha256"
     }
+    $callerPinnedSha256 = $true
 }
 
-if (-not [string]::IsNullOrWhiteSpace($BaseUrl)) {
+if ($allowUnverifiedCosignFlag -and [string]::IsNullOrWhiteSpace($FromArchive) -and (-not $callerPinnedSha256)) {
+    throw "-AllowUnverifiedCosign requires an explicit caller-pinned -Sha256 <64-hex> digest."
+}
+
+if (-not [string]::IsNullOrWhiteSpace($FromArchive)) {
+    $releaseBase = "local"
+    $assetUrl = "file://$FromArchive"
+} elseif (-not [string]::IsNullOrWhiteSpace($BaseUrl)) {
     $releaseBase = $BaseUrl
     $assetUrl = "$BaseUrl/$asset"
 } elseif ($Version -eq "latest") {
@@ -167,6 +196,8 @@ if (-not [string]::IsNullOrWhiteSpace($BaseUrl)) {
 if ($DryRun) {
     $checksumSource = if (-not [string]::IsNullOrWhiteSpace($Sha256)) {
         "explicit -Sha256 ($Sha256)"
+    } elseif (-not [string]::IsNullOrWhiteSpace($FromArchive)) {
+        "local -FromArchive ($FromArchive)"
     } elseif (-not [string]::IsNullOrWhiteSpace($ChecksumsUrl)) {
         "explicit -ChecksumsUrl ($ChecksumsUrl)"
     } else {
@@ -181,6 +212,7 @@ if ($DryRun) {
     Write-Host "  Asset:           $asset"
     Write-Host "  Download URL:    $assetUrl"
     Write-Host "  Checksum source: $checksumSource"
+    Write-Host "  Cosign identity: $cosignIdentityRegexp"
     Write-Host "  Install dir:     $InstallDir"
     Write-Host "  Modify PATH:     $(-not $NoModifyPath)"
     return
@@ -270,9 +302,272 @@ function Move-InstallEntrySafe {
     }
 }
 
+function Assert-NoReparsePointsInTree {
+    param([Parameter(Mandatory = $true)][string]$LiteralPath)
+    $rootItem = Get-Item -LiteralPath $LiteralPath -Force -ErrorAction Stop
+    if (Test-IsReparsePoint $rootItem) {
+        throw "Refusing unsafe reparse point / symbolic link in bundle: $($rootItem.FullName)"
+    }
+    if ($rootItem.PSIsContainer) {
+        foreach ($child in @(Get-ChildItem -LiteralPath $rootItem.FullName -Force)) {
+            Assert-NoReparsePointsInTree -LiteralPath $child.FullName
+        }
+    }
+}
+
+function Sync-FileDurable {
+    param([Parameter(Mandatory = $true)][string]$LiteralPath)
+    $item = Get-Item -LiteralPath $LiteralPath -Force -ErrorAction Stop
+    if ((Test-IsReparsePoint $item) -or $item.PSIsContainer) {
+        return
+    }
+    $wasReadOnly = (($item.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0)
+    if ($wasReadOnly) {
+        $item.Attributes = $item.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+    }
+    $fs = [System.IO.FileStream]::new(
+        $item.FullName,
+        [System.IO.FileMode]::Open,
+        [System.IO.FileAccess]::ReadWrite,
+        [System.IO.FileShare]::ReadWrite
+    )
+    try {
+        $fs.Flush($true)
+    } finally {
+        $fs.Dispose()
+        if ($wasReadOnly) {
+            $item.Attributes = $item.Attributes -bor [System.IO.FileAttributes]::ReadOnly
+        }
+    }
+}
+
+function Sync-TreeDurable {
+    param([Parameter(Mandatory = $true)][string]$LiteralPath)
+    if (-not (Test-InstallEntryExists -LiteralPath $LiteralPath)) {
+        return
+    }
+    $item = Get-Item -LiteralPath $LiteralPath -Force -ErrorAction Stop
+    if (Test-IsReparsePoint $item) {
+        return
+    }
+    if ($item.PSIsContainer) {
+        foreach ($child in @(Get-ChildItem -LiteralPath $item.FullName -Force)) {
+            Sync-TreeDurable -LiteralPath $child.FullName
+        }
+    } else {
+        Sync-FileDurable -LiteralPath $item.FullName
+    }
+}
+
+function Copy-BackupTreeDurable {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourcePath,
+        [Parameter(Mandatory = $true)][string]$DestinationPath
+    )
+    $item = Get-Item -LiteralPath $SourcePath -Force -ErrorAction Stop
+    if (Test-IsReparsePoint $item) {
+        throw "Refusing to copy reparse point into file backup tree: $($item.FullName)"
+    }
+    if ($item.PSIsContainer) {
+        New-Item -ItemType Directory -Path $DestinationPath -Force | Out-Null
+        foreach ($child in @(Get-ChildItem -LiteralPath $item.FullName -Force)) {
+            if (-not (Test-IsReparsePoint $child)) {
+                Copy-BackupTreeDurable -SourcePath $child.FullName -DestinationPath (Join-Path $DestinationPath $child.Name)
+            }
+        }
+    } else {
+        $destParent = Split-Path -Parent $DestinationPath
+        if ($destParent -and (-not (Test-Path -LiteralPath $destParent -PathType Container))) {
+            New-Item -ItemType Directory -Path $destParent -Force | Out-Null
+        }
+        [System.IO.File]::Copy($item.FullName, $DestinationPath, $true)
+        Sync-FileDurable -LiteralPath $DestinationPath
+    }
+}
+
+try {
+    if (([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) -and ($null -eq ("SelfwareNativeMove" -as [type]))) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class SelfwareNativeMove {
+    public const uint MOVEFILE_REPLACE_EXISTING = 0x00000001;
+    public const uint MOVEFILE_WRITE_THROUGH    = 0x00000008;
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+}
+"@ -ErrorAction Stop
+    }
+} catch {
+    # Fallback to [System.IO.File]::Replace / [System.IO.File]::Move when P/Invoke compilation is unavailable
+}
+
+function Replace-FileAtomicDurable {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourcePath,
+        [Parameter(Mandatory = $true)][string]$DestinationPath
+    )
+    Sync-FileDurable -LiteralPath $SourcePath
+    if (Test-InstallEntryExists -LiteralPath $DestinationPath) {
+        $destItem = Get-Item -LiteralPath $DestinationPath -Force -ErrorAction Stop
+        if (Test-IsReparsePoint $destItem) {
+            throw "Refusing non-atomic replacement of reparse point / symbolic link '$DestinationPath' with regular file; leaving existing entry untouched."
+        }
+        if ($destItem.PSIsContainer) {
+            throw "Refusing non-atomic replacement of directory '$DestinationPath' with regular file; leaving existing directory untouched."
+        }
+        if (($destItem.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+            $destItem.Attributes = $destItem.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+        }
+        if (([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) -and ($null -ne ("SelfwareNativeMove" -as [type]))) {
+            $flags = [SelfwareNativeMove]::MOVEFILE_REPLACE_EXISTING -bor [SelfwareNativeMove]::MOVEFILE_WRITE_THROUGH
+            if (-not [SelfwareNativeMove]::MoveFileExW($SourcePath, $DestinationPath, $flags)) {
+                $win32Err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+                try {
+                    [System.IO.File]::Replace($SourcePath, $DestinationPath, $null, $true)
+                } catch {
+                    throw "Atomic file replacement failed for '$DestinationPath' (Win32 error $win32Err): $($_.Exception.Message)"
+                }
+            }
+        } else {
+            try {
+                [System.IO.File]::Replace($SourcePath, $DestinationPath, $null, $true)
+            } catch [System.PlatformNotSupportedException] {
+                [System.IO.File]::Move($SourcePath, $DestinationPath, $true)
+            }
+        }
+    } else {
+        $destParent = Split-Path -Parent $DestinationPath
+        if ($destParent -and (-not (Test-Path -LiteralPath $destParent -PathType Container))) {
+            New-Item -ItemType Directory -Path $destParent -Force | Out-Null
+        }
+        if (([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) -and ($null -ne ("SelfwareNativeMove" -as [type]))) {
+            $flags = [SelfwareNativeMove]::MOVEFILE_REPLACE_EXISTING -bor [SelfwareNativeMove]::MOVEFILE_WRITE_THROUGH
+            if (-not [SelfwareNativeMove]::MoveFileExW($SourcePath, $DestinationPath, $flags)) {
+                [System.IO.File]::Move($SourcePath, $DestinationPath)
+            }
+        } else {
+            [System.IO.File]::Move($SourcePath, $DestinationPath)
+        }
+    }
+    Sync-FileDurable -LiteralPath $DestinationPath
+}
+
+function Assert-CompatibleInstallTree {
+    param(
+        [Parameter(Mandatory = $true)][System.IO.FileSystemInfo]$StagedItem,
+        [Parameter(Mandatory = $true)][string]$DestinationPath
+    )
+    if (-not (Test-InstallEntryExists -LiteralPath $DestinationPath)) {
+        return
+    }
+    $destItem = Get-Item -LiteralPath $DestinationPath -Force -ErrorAction Stop
+    if (Test-IsReparsePoint $destItem) {
+        throw "Refusing to overwrite reparse point / symbolic link '$DestinationPath'; leaving existing entry untouched."
+    }
+    if ($StagedItem.PSIsContainer -and (-not $destItem.PSIsContainer)) {
+        throw "Refusing non-atomic replacement of regular file '$DestinationPath' with directory; leaving existing file untouched."
+    }
+    if ((-not $StagedItem.PSIsContainer) -and $destItem.PSIsContainer) {
+        throw "Refusing non-atomic replacement of directory '$DestinationPath' with regular file; leaving existing directory untouched."
+    }
+    if ($StagedItem.PSIsContainer -and $destItem.PSIsContainer) {
+        foreach ($child in @(Get-ChildItem -LiteralPath $StagedItem.FullName -Force)) {
+            Assert-CompatibleInstallTree -StagedItem $child -DestinationPath (Join-Path $DestinationPath $child.Name)
+        }
+    }
+}
+
+function Install-StagedDirectoryInPlace {
+    param(
+        [Parameter(Mandatory = $true)][string]$StagedDir,
+        [Parameter(Mandatory = $true)][string]$LiveDir,
+        [Parameter(Mandatory = $true)][string]$ReferenceDir
+    )
+    $stalePaths = New-Object System.Collections.Generic.List[string]
+
+    foreach ($stagedChild in @(Get-ChildItem -LiteralPath $StagedDir -Force)) {
+        $liveChildPath = Join-Path $LiveDir $stagedChild.Name
+        $refChildPath = Join-Path $ReferenceDir $stagedChild.Name
+        if ($stagedChild.PSIsContainer) {
+            if (Test-InstallEntryExists -LiteralPath $liveChildPath) {
+                $existingChild = Get-Item -LiteralPath $liveChildPath -Force -ErrorAction Stop
+                if (Test-IsReparsePoint $existingChild) {
+                    throw "Refusing non-atomic replacement of reparse point / symbolic link '$liveChildPath' with directory; leaving existing entry untouched."
+                }
+                if (-not $existingChild.PSIsContainer) {
+                    throw "Refusing non-atomic replacement of regular file '$liveChildPath' with directory; leaving existing file untouched."
+                }
+                $nestedStale = Install-StagedDirectoryInPlace -StagedDir $stagedChild.FullName -LiveDir $liveChildPath -ReferenceDir $refChildPath
+                foreach ($sp in $nestedStale) {
+                    [void]$stalePaths.Add($sp)
+                }
+            } else {
+                Move-InstallEntrySafe -SourcePath $stagedChild.FullName -DestinationPath $liveChildPath
+                Sync-TreeDurable -LiteralPath $liveChildPath
+            }
+        } else {
+            Replace-FileAtomicDurable -SourcePath $stagedChild.FullName -DestinationPath $liveChildPath
+        }
+    }
+
+    foreach ($liveChild in @(Get-ChildItem -LiteralPath $LiveDir -Force)) {
+        $refCandidate = Join-Path $ReferenceDir $liveChild.Name
+        if (-not (Test-InstallEntryExists -LiteralPath $refCandidate)) {
+            [void]$stalePaths.Add($liveChild.FullName)
+        }
+    }
+    return ,$stalePaths.ToArray()
+}
+
+function Restore-BackupEntryInPlace {
+    param(
+        [Parameter(Mandatory = $true)][string]$BackupPath,
+        [Parameter(Mandatory = $true)][string]$RestoreTarget
+    )
+    $backupItem = Get-Item -LiteralPath $BackupPath -Force -ErrorAction Stop
+    if (-not $backupItem.PSIsContainer) {
+        Replace-FileAtomicDurable -SourcePath $backupItem.FullName -DestinationPath $RestoreTarget
+        return
+    }
+
+    if (-not (Test-InstallEntryExists -LiteralPath $RestoreTarget)) {
+        Move-InstallEntrySafe -SourcePath $backupItem.FullName -DestinationPath $RestoreTarget
+        Sync-TreeDurable -LiteralPath $RestoreTarget
+        return
+    }
+
+    $liveItem = Get-Item -LiteralPath $RestoreTarget -Force -ErrorAction Stop
+    if ((Test-IsReparsePoint $liveItem) -or (-not $liveItem.PSIsContainer)) {
+        throw "Refusing destructive directory rollback over non-directory or reparse point '$RestoreTarget'; preserving backup at '$BackupPath'."
+    }
+
+    $backupChildren = @(Get-ChildItem -LiteralPath $backupItem.FullName -Force)
+    $expectedNames = @{}
+    foreach ($child in $backupChildren) {
+        $expectedNames[$child.Name] = $true
+    }
+    foreach ($child in $backupChildren) {
+        Restore-BackupEntryInPlace -BackupPath $child.FullName -RestoreTarget (Join-Path $RestoreTarget $child.Name)
+    }
+    foreach ($liveChild in @(Get-ChildItem -LiteralPath $RestoreTarget -Force)) {
+        if (-not $expectedNames.ContainsKey($liveChild.Name)) {
+            Remove-InstallEntrySafe -LiteralPath $liveChild.FullName
+        }
+    }
+    if (@(Get-ChildItem -LiteralPath $backupItem.FullName -Force).Count -eq 0) {
+        if (($backupItem.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+            $backupItem.Attributes = $backupItem.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+        }
+        [System.IO.Directory]::Delete($backupItem.FullName, $false)
+    }
+}
+
 $installCommitted = $false
 $copyStarted = $false
 $backupDir = $null
+$destStageDir = $null
 $createdWithoutBackup = @()
 
 try {
@@ -332,83 +627,115 @@ try {
         return $result
     }
 
-    if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
-        $apiInfo = Invoke-ReleaseApiLookup -ApiBaseUrl $ApiUrl -Repository $Repo -TargetVersion $Version -AssetName $asset -ExplicitBaseUrl $BaseUrl
-        if ($apiInfo.Tag) { $resolvedTag = $apiInfo.Tag }
-        if ($apiInfo.AssetUrl) { $assetUrl = $apiInfo.AssetUrl }
-        if ($apiInfo.ReleaseBase) { $releaseBase = $apiInfo.ReleaseBase }
-        if ($apiInfo.ApiDigest) { $apiDigest = $apiInfo.ApiDigest }
-    }
-
     $expectedSha = $null
     $checksumSource = $null
+    $archivePath = Join-Path $tmpDir $asset
 
-    if (-not [string]::IsNullOrWhiteSpace($Sha256)) {
-        $expectedSha = $Sha256
-        $checksumSource = "explicit -Sha256"
-    } elseif (-not [string]::IsNullOrWhiteSpace($ChecksumsUrl)) {
-        try {
-            $manifestText = Get-WebText -Uri $ChecksumsUrl
-        } catch {
-            throw "Failed to download checksums from -ChecksumsUrl '$ChecksumsUrl': $($_.Exception.Message)"
+    if (-not [string]::IsNullOrWhiteSpace($FromArchive)) {
+        if (-not (Test-Path -LiteralPath $FromArchive -PathType Leaf)) {
+            throw "-FromArchive file does not exist or is not a regular file: $FromArchive"
         }
-        $expectedSha = Parse-ChecksumContent -Content $manifestText -AssetName $asset -AllowBare $true
-        if (-not $expectedSha) {
-            throw "Could not find a valid SHA-256 entry for '$asset' in '$ChecksumsUrl'."
+        $fromArchiveItem = Get-Item -LiteralPath $FromArchive -Force -ErrorAction Stop
+        if (Test-IsReparsePoint $fromArchiveItem) {
+            throw "Refusing reparse point / symbolic link for -FromArchive: $FromArchive"
         }
-        $checksumSource = "explicit -ChecksumsUrl ($ChecksumsUrl)"
-    } else {
-        # Sidecar <asset>.sha256
-        try {
-            $sidecarText = Get-WebText -Uri "$assetUrl.sha256"
-            $expectedSha = Parse-ChecksumContent -Content $sidecarText -AssetName $asset -AllowBare $true
-            if ($expectedSha) {
-                $checksumSource = "sidecar ($assetUrl.sha256)"
+        if (-not [string]::IsNullOrWhiteSpace($Sha256)) {
+            $expectedSha = $Sha256
+            $checksumSource = "explicit -Sha256"
+        } elseif (-not [string]::IsNullOrWhiteSpace($ChecksumsUrl)) {
+            try {
+                $manifestText = Get-WebText -Uri $ChecksumsUrl
+            } catch {
+                throw "Failed to download checksums from -ChecksumsUrl '$ChecksumsUrl': $($_.Exception.Message)"
             }
-        } catch {
-            # Continue to manifest fallback
+            $expectedSha = Parse-ChecksumContent -Content $manifestText -AssetName $asset -AllowBare $true
+            if (-not $expectedSha) {
+                throw "Could not find a valid SHA-256 entry for '$asset' in '$ChecksumsUrl'."
+            }
+            $checksumSource = "explicit -ChecksumsUrl ($ChecksumsUrl)"
+        } elseif (Test-Path -LiteralPath "$FromArchive.sha256" -PathType Leaf) {
+            $localSidecarText = Get-Content -LiteralPath "$FromArchive.sha256" -Raw -Encoding UTF8
+            $expectedSha = Parse-ChecksumContent -Content $localSidecarText -AssetName $asset -AllowBare $true
+            if ($expectedSha) {
+                $checksumSource = "local sidecar ($FromArchive.sha256)"
+            }
+        }
+        [System.IO.File]::Copy($fromArchiveItem.FullName, $archivePath, $true)
+    } else {
+        if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
+            $apiInfo = Invoke-ReleaseApiLookup -ApiBaseUrl $ApiUrl -Repository $Repo -TargetVersion $Version -AssetName $asset -ExplicitBaseUrl $BaseUrl
+            if ($apiInfo.Tag) { $resolvedTag = $apiInfo.Tag }
+            if ($apiInfo.AssetUrl) { $assetUrl = $apiInfo.AssetUrl }
+            if ($apiInfo.ReleaseBase) { $releaseBase = $apiInfo.ReleaseBase }
+            if ($apiInfo.ApiDigest) { $apiDigest = $apiInfo.ApiDigest }
         }
 
-        # Manifest SHA256SUMS / SHA256SUMS.txt
-        if (-not $expectedSha) {
-            foreach ($manifestName in @("SHA256SUMS", "SHA256SUMS.txt")) {
-                try {
-                    $manifestText = Get-WebText -Uri "$releaseBase/$manifestName"
-                    $expectedSha = Parse-ChecksumContent -Content $manifestText -AssetName $asset -AllowBare $false
-                    if ($expectedSha) {
-                        $checksumSource = "manifest ($releaseBase/$manifestName)"
-                        break
+        if (-not [string]::IsNullOrWhiteSpace($Sha256)) {
+            $expectedSha = $Sha256
+            $checksumSource = "explicit -Sha256"
+        } elseif (-not [string]::IsNullOrWhiteSpace($ChecksumsUrl)) {
+            try {
+                $manifestText = Get-WebText -Uri $ChecksumsUrl
+            } catch {
+                throw "Failed to download checksums from -ChecksumsUrl '$ChecksumsUrl': $($_.Exception.Message)"
+            }
+            $expectedSha = Parse-ChecksumContent -Content $manifestText -AssetName $asset -AllowBare $true
+            if (-not $expectedSha) {
+                throw "Could not find a valid SHA-256 entry for '$asset' in '$ChecksumsUrl'."
+            }
+            $checksumSource = "explicit -ChecksumsUrl ($ChecksumsUrl)"
+        } else {
+            # Sidecar <asset>.sha256
+            try {
+                $sidecarText = Get-WebText -Uri "$assetUrl.sha256"
+                $expectedSha = Parse-ChecksumContent -Content $sidecarText -AssetName $asset -AllowBare $true
+                if ($expectedSha) {
+                    $checksumSource = "sidecar ($assetUrl.sha256)"
+                }
+            } catch {
+                # Continue to manifest fallback
+            }
+
+            # Manifest SHA256SUMS / SHA256SUMS.txt
+            if (-not $expectedSha) {
+                foreach ($manifestName in @("SHA256SUMS", "SHA256SUMS.txt")) {
+                    try {
+                        $manifestText = Get-WebText -Uri "$releaseBase/$manifestName"
+                        $expectedSha = Parse-ChecksumContent -Content $manifestText -AssetName $asset -AllowBare $false
+                        if ($expectedSha) {
+                            $checksumSource = "manifest ($releaseBase/$manifestName)"
+                            break
+                        }
+                    } catch {
+                        # Try next candidate
                     }
-                } catch {
-                    # Try next candidate
+                }
+            }
+
+            # GitHub Release API assets[].digest
+            if (-not $expectedSha) {
+                if (-not $apiDigest -and (-not [string]::IsNullOrWhiteSpace($BaseUrl)) -and $apiUrlExplicit) {
+                    $apiInfo = Invoke-ReleaseApiLookup -ApiBaseUrl $ApiUrl -Repository $Repo -TargetVersion $Version -AssetName $asset -ExplicitBaseUrl $BaseUrl
+                    if ($apiInfo.ApiDigest) { $apiDigest = $apiInfo.ApiDigest }
+                }
+                if ($apiDigest) {
+                    $expectedSha = $apiDigest
+                    $checksumSource = "GitHub Releases API ($ApiUrl)"
                 }
             }
         }
 
-        # GitHub Release API assets[].digest
         if (-not $expectedSha) {
-            if (-not $apiDigest -and (-not [string]::IsNullOrWhiteSpace($BaseUrl)) -and $apiUrlExplicit) {
-                $apiInfo = Invoke-ReleaseApiLookup -ApiBaseUrl $ApiUrl -Repository $Repo -TargetVersion $Version -AssetName $asset -ExplicitBaseUrl $BaseUrl
-                if ($apiInfo.ApiDigest) { $apiDigest = $apiInfo.ApiDigest }
-            }
-            if ($apiDigest) {
-                $expectedSha = $apiDigest
-                $checksumSource = "GitHub Releases API ($ApiUrl)"
+            if ($AllowUnverified) {
+                Write-Warning "No SHA-256 checksum source found for $asset; proceeding only because -AllowUnverified was passed."
+            } else {
+                throw "No SHA-256 checksum found for $asset (checked -Sha256, -ChecksumsUrl, sidecar/SHA256SUMS, and GitHub API digest). Refusing to install unverified archive; pass -Sha256, -ChecksumsUrl, or -AllowUnverified."
             }
         }
-    }
 
-    if (-not $expectedSha) {
-        if ($AllowUnverified) {
-            Write-Warning "No SHA-256 checksum source found for $asset; proceeding only because -AllowUnverified was passed."
-        } else {
-            throw "No SHA-256 checksum found for $asset (checked -Sha256, -ChecksumsUrl, sidecar/SHA256SUMS, and GitHub API digest). Refusing to install unverified archive; pass -Sha256, -ChecksumsUrl, or -AllowUnverified."
-        }
+        Write-Host "Downloading $assetUrl..."
+        Invoke-WebRequest -Uri $assetUrl -OutFile $archivePath -UseBasicParsing
     }
-
-    $archivePath = Join-Path $tmpDir $asset
-    Write-Host "Downloading $assetUrl..."
-    Invoke-WebRequest -Uri $assetUrl -OutFile $archivePath -UseBasicParsing
 
     $actualSha = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($expectedSha) {
@@ -418,9 +745,52 @@ try {
         Write-Host "Verified SHA-256 ($checksumSource): $actualSha"
     }
 
+    if ([string]::IsNullOrWhiteSpace($FromArchive)) {
+        $cosignCmd = Get-Command $cosignBin -ErrorAction SilentlyContinue
+        if ($allowUnverifiedCosignFlag) {
+            Write-Warning "Skipping cosign signature verification because -AllowUnverifiedCosign was paired with explicit -Sha256 ($expectedSha)."
+        } elseif ($null -ne $cosignCmd) {
+            $sigUrl = "$assetUrl.sig"
+            $pemUrl = "$assetUrl.pem"
+            $sigPath = Join-Path $tmpDir "$asset.sig"
+            $pemPath = Join-Path $tmpDir "$asset.pem"
+            try {
+                Invoke-WebRequest -Uri $sigUrl -OutFile $sigPath -UseBasicParsing
+            } catch {
+                throw "Missing cosign signature bundle ($sigUrl); refusing to extract unverified release archive: $($_.Exception.Message)"
+            }
+            if ((-not (Test-Path -LiteralPath $sigPath -PathType Leaf)) -or ((Get-Item -LiteralPath $sigPath).Length -le 0)) {
+                throw "Empty cosign signature bundle ($sigUrl); refusing to extract unverified release archive."
+            }
+            try {
+                Invoke-WebRequest -Uri $pemUrl -OutFile $pemPath -UseBasicParsing
+            } catch {
+                throw "Missing cosign keyless certificate ($pemUrl); refusing to extract unverified release archive: $($_.Exception.Message)"
+            }
+            if ((-not (Test-Path -LiteralPath $pemPath -PathType Leaf)) -or ((Get-Item -LiteralPath $pemPath).Length -le 0)) {
+                throw "Empty cosign keyless certificate ($pemUrl); refusing to extract unverified release archive."
+            }
+            $cosignOutput = & $cosignCmd.Source verify-blob `
+                --signature $sigPath `
+                --certificate $pemPath `
+                --certificate-oidc-issuer $cosignOidcIssuer `
+                --certificate-identity-regexp $cosignIdentityRegexp `
+                $archivePath 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                throw "Cosign cryptographic signature verification failed for $asset (expected OIDC issuer '$cosignOidcIssuer', identity '$cosignIdentityRegexp'): $($cosignOutput -join ' ')"
+            }
+            Write-Host "Verified cosign keyless signature ($Repo)"
+        } elseif ($callerPinnedSha256) {
+            Write-Warning "'$cosignBin' is not installed; relying on explicit caller-pinned -Sha256 ($expectedSha). Install sigstore cosign for keyless OIDC signature verification."
+        } else {
+            throw "Cannot cryptographically verify remote release archive '$asset': '$cosignBin' is not installed and no explicit -Sha256 <64-hex> pin was supplied. Remediation: install sigstore cosign (https://docs.sigstore.dev/cosign/system_config/installation/) or pass an explicit -Sha256 <64-hex> digest."
+        }
+    }
+
     $stageDir = Join-Path $tmpDir "stage"
     New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
     Expand-Archive -Path $archivePath -DestinationPath $stageDir -Force
+    Assert-NoReparsePointsInTree -LiteralPath $stageDir
 
     $stagedExe = Join-Path $stageDir "selfware.exe"
     if (-not (Test-Path -LiteralPath $stagedExe -PathType Leaf)) {
@@ -439,37 +809,96 @@ try {
             Where-Object { $_.Name.ToLowerInvariant() -ne "models" -or $hasStagedModels }
     )
 
+    if (Test-InstallEntryExists -LiteralPath $InstallDir) {
+        $installDirItem = Get-Item -LiteralPath $InstallDir -Force -ErrorAction Stop
+        if (Test-IsReparsePoint $installDirItem) {
+            throw "Refusing to install into reparse point / symbolic link destination '$InstallDir'."
+        }
+    }
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) {
         throw "Install destination '$InstallDir' is not a directory."
     }
 
-    # Atomic backup-and-rollback transaction mirroring scripts/install.sh:
-    # move existing entries aside into .selfware-install-backup-$PID before copying
-    # (handling junctions / reparse points without recursing into their targets),
-    # commit only after all copies and post-copy checks succeed, and restore on error.
+    # Stage-flush-swap transaction mirroring scripts/install.sh without an empty-path window:
+    # 1. Stage all new bundle entries into .selfware-install-stage.$PID inside $InstallDir FIRST
+    #    and flush every staged file stream (`Flush($true)`) while existing live paths remain untouched.
+    # 2. Snapshot existing non-reparse entries into .selfware-install-backup-$PID without moving
+    #    live files off their installed paths during Copy-Item.
+    # 3. Atomically replace existing regular files via `[System.IO.File]::Replace` and swap
+    #    pre-staged same-volume directories (`bin`, `models`) with immediate adjacent moves.
+    # 4. Flush live entries, verify post-install invariants, and remove $backupDir only after commit.
+    $destStageDir = Join-Path $InstallDir ".selfware-install-stage.$PID"
+    if (Test-InstallEntryExists -LiteralPath $destStageDir) {
+        $staleStageItem = Get-Item -LiteralPath $destStageDir -Force -ErrorAction Stop
+        if (Test-IsReparsePoint $staleStageItem) {
+            throw "Refusing symbolic link / reparse point at staging path '$destStageDir'."
+        }
+        Remove-InstallEntrySafe -LiteralPath $destStageDir
+    }
+    New-Item -ItemType Directory -Path $destStageDir -Force | Out-Null
+
+    foreach ($stagedEntry in $stagedEntries) {
+        Copy-Item -LiteralPath $stagedEntry.FullName -Destination (Join-Path $destStageDir $stagedEntry.Name) -Recurse -Force
+    }
+    Assert-NoReparsePointsInTree -LiteralPath $destStageDir
+    Sync-TreeDurable -LiteralPath $destStageDir
+
     $backupDir = Join-Path $InstallDir ".selfware-install-backup-$PID"
-    if (Test-Path -LiteralPath $backupDir) {
+    if (Test-InstallEntryExists -LiteralPath $backupDir) {
+        $staleBackupItem = Get-Item -LiteralPath $backupDir -Force -ErrorAction Stop
+        if (Test-IsReparsePoint $staleBackupItem) {
+            throw "Refusing symbolic link / reparse point at backup path '$backupDir'."
+        }
         Remove-InstallEntrySafe -LiteralPath $backupDir
     }
     New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+
+    foreach ($stagedEntry in $stagedEntries) {
+        Assert-CompatibleInstallTree -StagedItem $stagedEntry -DestinationPath (Join-Path $InstallDir $stagedEntry.Name)
+    }
 
     foreach ($stagedEntry in $stagedEntries) {
         $entryName = $stagedEntry.Name
         $existingEntry = Join-Path $InstallDir $entryName
         if (Test-InstallEntryExists -LiteralPath $existingEntry) {
             $backupTarget = Join-Path $backupDir $entryName
-            Move-InstallEntrySafe -SourcePath $existingEntry -DestinationPath $backupTarget
+            Copy-BackupTreeDurable -SourcePath $existingEntry -DestinationPath $backupTarget
         } else {
             $createdWithoutBackup += $entryName
         }
     }
 
     $copyStarted = $true
-    # Copy entire bundle preserving selfware.exe, vcruntime140.dll, vcruntime140_1.dll,
-    # msvcp140.dll, bin\llama-server.exe + DLLs, and (when present) models\*.gguf together.
+    $stalePathsToPrune = New-Object System.Collections.Generic.List[string]
+    # Atomically swap pre-staged, flushed bundle entries preserving selfware.exe, vcruntime140.dll,
+    # vcruntime140_1.dll, msvcp140.dll, bin\llama-server.exe + DLLs, and (when present) models\*.gguf
+    # without moving existing live directories, files, or reparse points away before replacement.
     foreach ($stagedEntry in $stagedEntries) {
-        Copy-Item -LiteralPath $stagedEntry.FullName -Destination $InstallDir -Recurse -Force
+        $entryName = $stagedEntry.Name
+        $destStagedPath = Join-Path $destStageDir $entryName
+        $destPath = Join-Path $InstallDir $entryName
+
+        if (-not $stagedEntry.PSIsContainer) {
+            Replace-FileAtomicDurable -SourcePath $destStagedPath -DestinationPath $destPath
+        } else {
+            if (Test-InstallEntryExists -LiteralPath $destPath) {
+                $destItem = Get-Item -LiteralPath $destPath -Force -ErrorAction Stop
+                if (Test-IsReparsePoint $destItem) {
+                    throw "Refusing non-atomic replacement of reparse point / symbolic link '$destPath' with directory '$entryName'; leaving existing entry untouched."
+                }
+                if (-not $destItem.PSIsContainer) {
+                    throw "Refusing non-atomic replacement of regular file '$destPath' with directory '$entryName'; leaving existing file untouched."
+                }
+                $dirStale = Install-StagedDirectoryInPlace -StagedDir $destStagedPath -LiveDir $destPath -ReferenceDir $stagedEntry.FullName
+                foreach ($sp in $dirStale) {
+                    [void]$stalePathsToPrune.Add($sp)
+                }
+            } else {
+                Move-InstallEntrySafe -SourcePath $destStagedPath -DestinationPath $destPath
+            }
+            Sync-TreeDurable -LiteralPath $destPath
+        }
     }
 
     $installedExe = Join-Path $InstallDir "selfware.exe"
@@ -492,6 +921,26 @@ try {
             throw "Post-install verification failed: missing '$installedModels'."
         }
     }
+    foreach ($stagedEntry in $stagedEntries) {
+        $verifyTarget = Join-Path $InstallDir $stagedEntry.Name
+        if ($stagedEntry.PSIsContainer) {
+            if (-not (Test-Path -LiteralPath $verifyTarget -PathType Container)) {
+                throw "Post-install verification failed: missing directory '$verifyTarget'."
+            }
+        } else {
+            if (-not (Test-Path -LiteralPath $verifyTarget -PathType Leaf)) {
+                throw "Post-install verification failed: missing file '$verifyTarget'."
+            }
+        }
+    }
+
+    foreach ($stalePath in $stalePathsToPrune) {
+        if (Test-InstallEntryExists -LiteralPath $stalePath) {
+            Remove-InstallEntrySafe -LiteralPath $stalePath
+        }
+    }
+    Remove-InstallEntrySafe -LiteralPath $destStageDir
+    $destStageDir = $null
 
     $resolvedInstallDir = (Resolve-Path -LiteralPath $InstallDir).Path
     $pathUpdated = $false
@@ -553,14 +1002,17 @@ try {
 } finally {
     try {
         if ((-not $installCommitted) -and (-not [string]::IsNullOrWhiteSpace($backupDir)) -and (Test-Path -LiteralPath $backupDir)) {
-            foreach ($backedUpItem in @(Get-ChildItem -LiteralPath $backupDir -Force)) {
-                $restoreTarget = Join-Path $InstallDir $backedUpItem.Name
-                if (Test-InstallEntryExists -LiteralPath $restoreTarget) {
-                    Remove-InstallEntrySafe -LiteralPath $restoreTarget
-                }
-                Move-InstallEntrySafe -SourcePath $backedUpItem.FullName -DestinationPath $restoreTarget
-            }
+            $rollbackFailed = $false
             if ($copyStarted) {
+                foreach ($backedUpItem in @(Get-ChildItem -LiteralPath $backupDir -Force)) {
+                    $restoreTarget = Join-Path $InstallDir $backedUpItem.Name
+                    try {
+                        Restore-BackupEntryInPlace -BackupPath $backedUpItem.FullName -RestoreTarget $restoreTarget
+                    } catch {
+                        $rollbackFailed = $true
+                        Write-Warning "Rollback failed for '$restoreTarget'; preserving backup inside '$backupDir': $($_.Exception.Message)"
+                    }
+                }
                 foreach ($createdName in $createdWithoutBackup) {
                     $createdTarget = Join-Path $InstallDir $createdName
                     if (Test-InstallEntryExists -LiteralPath $createdTarget) {
@@ -568,8 +1020,14 @@ try {
                     }
                 }
             }
-            if (@(Get-ChildItem -LiteralPath $backupDir -Force).Count -eq 0) {
+            if (-not $rollbackFailed) {
                 Remove-InstallEntrySafe -LiteralPath $backupDir
+            }
+        }
+        if ((-not [string]::IsNullOrWhiteSpace($destStageDir)) -and (Test-InstallEntryExists -LiteralPath $destStageDir)) {
+            $stageCleanupItem = Get-Item -LiteralPath $destStageDir -Force -ErrorAction SilentlyContinue
+            if (($null -ne $stageCleanupItem) -and (-not (Test-IsReparsePoint $stageCleanupItem))) {
+                Remove-InstallEntrySafe -LiteralPath $destStageDir
             }
         }
     } finally {

@@ -8,6 +8,12 @@
 
 use std::time::Duration;
 
+/// Default maximum bytes captured per stream (`stdout` / `stderr`) by
+/// [`output_in_process_group`], [`GroupedOutputExt::output_grouped`], and
+/// [`std_output_retry_etxtbsy`] (16 MiB) so a runaway subprocess (`yes`,
+/// infinite log stream) cannot OOM the host process.
+pub const MAX_GROUPED_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
 /// An RAII guard that manages the process group of a spawned child process.
 ///
 /// When spawned in its own process group (`cmd.process_group(0)` on Unix), the child's
@@ -101,16 +107,146 @@ pub async fn spawn_tokio_retry_etxtbsy(
     }
 }
 
-/// Run a synchronous `std::process::Command::output`, retrying transient Linux
+/// Run a synchronous `std::process::Command::output` with bounded pipe capture
+/// ([`MAX_GROUPED_OUTPUT_BYTES`] per stream), retrying transient Linux
 /// `ETXTBSY` (`ExecutableFileBusy`) both on direct `execve` of `cmd` and when a
 /// POSIX wrapper script (`#!/bin/sh\nexec 'target'`) hits `"Text file busy"`
 /// (`exit 126`) exec'ing a freshly written target binary.
 pub fn std_output_retry_etxtbsy(
     cmd: &mut std::process::Command,
 ) -> std::io::Result<std::process::Output> {
+    std_output_retry_etxtbsy_capped(cmd, MAX_GROUPED_OUTPUT_BYTES)
+}
+
+/// Bounded non-blocking reap loop for `std::process::Child` so cleanup paths
+/// never block forever on a stuck kernel/pipe wait.
+pub(crate) fn wait_std_child_bounded(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(Some(status)),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Bounded variant of [`std_output_retry_etxtbsy`] enforcing `max_output_bytes`
+/// per stream (`stdout` / `stderr`) and killing the spawned process group fail-closed
+/// if either stream exceeds the cap.
+pub fn std_output_retry_etxtbsy_capped(
+    cmd: &mut std::process::Command,
+    max_output_bytes: usize,
+) -> std::io::Result<std::process::Output> {
+    fn run_once_capped(
+        cmd: &mut std::process::Command,
+        max_output_bytes: usize,
+    ) -> std::io::Result<std::process::Output> {
+        use std::io::Read;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+
+        let mut child = cmd.spawn()?;
+        let pgid = child.id();
+        let mut guard = ProcessGroupGuard::new(Some(pgid));
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let aborted = Arc::new(AtomicBool::new(false));
+
+        fn read_sync_capped<R: Read>(
+            pipe: Option<R>,
+            stream_name: &'static str,
+            max_output_bytes: usize,
+            aborted: &AtomicBool,
+            pgid: u32,
+        ) -> std::io::Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            let Some(mut pipe) = pipe else {
+                return Ok(buf);
+            };
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => return Ok(buf),
+                    Ok(n) => {
+                        if buf.len().saturating_add(n) > max_output_bytes {
+                            aborted.store(true, Ordering::Release);
+                            #[cfg(unix)]
+                            if pgid > 0 {
+                                use nix::sys::signal::{killpg, Signal};
+                                use nix::unistd::Pid;
+                                let _ = killpg(Pid::from_raw(pgid as i32), Signal::SIGKILL);
+                            }
+                            return Err(std::io::Error::other(format!(
+                                "grouped subprocess {stream_name} exceeded {max_output_bytes}-byte output limit"
+                            )));
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        let (stdout_res, stderr_res) = std::thread::scope(|s| {
+            let aborted_out = Arc::clone(&aborted);
+            let aborted_err = Arc::clone(&aborted);
+            let out_h = s.spawn(move || {
+                read_sync_capped(stdout_pipe, "stdout", max_output_bytes, &aborted_out, pgid)
+            });
+            let err_h = s.spawn(move || {
+                read_sync_capped(stderr_pipe, "stderr", max_output_bytes, &aborted_err, pgid)
+            });
+            let out_r = out_h
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("stdout reader panicked")));
+            let err_r = err_h
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("stderr reader panicked")));
+            (out_r, err_r)
+        });
+
+        if aborted.load(Ordering::Acquire) || stdout_res.is_err() || stderr_res.is_err() {
+            guard.kill();
+            let _ = child.kill();
+            let _ = wait_std_child_bounded(&mut child, Duration::from_secs(2));
+            let err = stdout_res
+                .err()
+                .or_else(|| stderr_res.err())
+                .unwrap_or_else(|| std::io::Error::other("grouped subprocess output aborted"));
+            return Err(err);
+        }
+
+        let status = child.wait()?;
+        guard.disarm();
+        Ok(std::process::Output {
+            status,
+            stdout: stdout_res?,
+            stderr: stderr_res?,
+        })
+    }
+
     let mut attempt = 0u32;
     loop {
-        match cmd.output() {
+        match run_once_capped(cmd, max_output_bytes) {
             Ok(out) => {
                 let busy_subexec = out.status.code() == Some(126)
                     && String::from_utf8_lossy(&out.stderr).contains("Text file busy");
@@ -133,6 +269,15 @@ pub fn std_output_retry_etxtbsy(
 pub async fn output_in_process_group(
     cmd: &mut tokio::process::Command,
 ) -> std::io::Result<std::process::Output> {
+    output_in_process_group_capped(cmd, MAX_GROUPED_OUTPUT_BYTES).await
+}
+
+/// Bounded variant of [`output_in_process_group`]: kills the entire process group
+/// and fails closed with `io::Error` if `stdout` or `stderr` exceeds `max_output_bytes`.
+pub async fn output_in_process_group_capped(
+    cmd: &mut tokio::process::Command,
+    max_output_bytes: usize,
+) -> std::io::Result<std::process::Output> {
     #[cfg(unix)]
     cmd.process_group(0);
     cmd.kill_on_drop(true);
@@ -145,9 +290,18 @@ pub async fn output_in_process_group(
     // Otherwise a descendant can hold a pipe open after the leader was reaped,
     // and an outer timeout can drop the still-armed guard after that numeric
     // pgid has already been reused by an unrelated process group.
-    let output = wait_with_output_without_reaping(&mut child).await?;
-    guard.disarm();
-    Ok(output)
+    match wait_with_output_without_reaping_capped(&mut child, max_output_bytes).await {
+        Ok(output) => {
+            guard.disarm();
+            Ok(output)
+        }
+        Err(err) => {
+            guard.kill();
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            Err(err)
+        }
+    }
 }
 
 /// Method form of [`output_in_process_group`] for builder chains:
@@ -157,6 +311,12 @@ pub trait GroupedOutputExt {
     fn output_grouped(
         &mut self,
     ) -> impl std::future::Future<Output = std::io::Result<std::process::Output>> + Send + '_;
+
+    /// See [`output_in_process_group_capped`].
+    fn output_grouped_capped(
+        &mut self,
+        max_output_bytes: usize,
+    ) -> impl std::future::Future<Output = std::io::Result<std::process::Output>> + Send + '_;
 }
 
 impl GroupedOutputExt for tokio::process::Command {
@@ -164,6 +324,13 @@ impl GroupedOutputExt for tokio::process::Command {
         &mut self,
     ) -> impl std::future::Future<Output = std::io::Result<std::process::Output>> + Send + '_ {
         output_in_process_group(self)
+    }
+
+    fn output_grouped_capped(
+        &mut self,
+        max_output_bytes: usize,
+    ) -> impl std::future::Future<Output = std::io::Result<std::process::Output>> + Send + '_ {
+        output_in_process_group_capped(self, max_output_bytes)
     }
 }
 
@@ -372,13 +539,37 @@ pub(crate) async fn wait_for_locked_child_exit(child: &tokio::sync::Mutex<tokio:
 pub(crate) async fn wait_with_output_without_reaping(
     child: &mut tokio::process::Child,
 ) -> std::io::Result<std::process::Output> {
-    async fn read_all<R: tokio::io::AsyncRead + Unpin>(
+    wait_with_output_without_reaping_capped(child, MAX_GROUPED_OUTPUT_BYTES).await
+}
+
+/// Bounded variant of [`wait_with_output_without_reaping`]: reads `stdout` and
+/// `stderr` in fixed chunks up to `max_output_bytes` per stream and aborts
+/// immediately with `io::Error` if either stream exceeds `max_output_bytes`.
+pub(crate) async fn wait_with_output_without_reaping_capped(
+    child: &mut tokio::process::Child,
+    max_output_bytes: usize,
+) -> std::io::Result<std::process::Output> {
+    async fn read_capped_or_fail<R: tokio::io::AsyncRead + Unpin>(
         pipe: Option<R>,
+        stream_name: &'static str,
+        max_output_bytes: usize,
     ) -> std::io::Result<Vec<u8>> {
         use tokio::io::AsyncReadExt;
         let mut bytes = Vec::new();
         if let Some(mut pipe) = pipe {
-            pipe.read_to_end(&mut bytes).await?;
+            let mut chunk = [0u8; 8192];
+            loop {
+                let n = pipe.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                if bytes.len().saturating_add(n) > max_output_bytes {
+                    return Err(std::io::Error::other(format!(
+                        "grouped subprocess {stream_name} exceeded {max_output_bytes}-byte output limit"
+                    )));
+                }
+                bytes.extend_from_slice(&chunk[..n]);
+            }
         }
         Ok(bytes)
     }
@@ -387,8 +578,8 @@ pub(crate) async fn wait_with_output_without_reaping(
     let stderr = child.stderr.take();
     let (status_before_reap, stdout, stderr) = tokio::try_join!(
         wait_for_exit_without_reaping(child),
-        read_all(stdout),
-        read_all(stderr),
+        read_capped_or_fail(stdout, "stdout", max_output_bytes),
+        read_capped_or_fail(stderr, "stderr", max_output_bytes),
     )?;
     let status = match status_before_reap {
         Some(status) => status,
@@ -886,5 +1077,67 @@ pub(crate) mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "out");
         assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "err");
         assert_eq!(out.status.code(), Some(3));
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn output_grouped_capped_kills_runaway_process_group_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let leader_pidfile = dir.path().join("leader.pid");
+        let desc_pidfile = dir.path().join("desc.pid");
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg(format!(
+            "echo $$ > '{}'; sleep 60 & echo $! > '{}'; yes xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            leader_pidfile.display(),
+            desc_pidfile.display()
+        ));
+
+        let err =
+            tokio::time::timeout(Duration::from_secs(5), cmd.output_grouped_capped(16 * 1024))
+                .await
+                .expect("capped output_grouped must abort promptly on flood")
+                .expect_err("runaway yes flood must fail closed when exceeding cap");
+        assert!(
+            err.to_string().contains("exceeded 16384-byte output limit"),
+            "unexpected error: {err}"
+        );
+        let mut pids = Vec::new();
+        if let Some(pid) = wait_for_pidfile(
+            &leader_pidfile,
+            std::time::Instant::now() + Duration::from_millis(300),
+        )
+        .await
+        {
+            pids.push(pid);
+        }
+        if let Some(pid) = wait_for_pidfile(
+            &desc_pidfile,
+            std::time::Instant::now() + Duration::from_millis(300),
+        )
+        .await
+        {
+            pids.push(pid);
+        }
+        assert!(
+            !pids.is_empty(),
+            "expected spawned shell to record leader/descendant pids"
+        );
+        assert!(
+            all_gone(&pids).await,
+            "runaway process group {pids:?} must be killed and reaped"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn std_output_retry_etxtbsy_capped_kills_runaway_stdout_fail_closed() {
+        let mut cmd = std::process::Command::new("yes");
+        cmd.arg("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+        let err = std_output_retry_etxtbsy_capped(&mut cmd, 8192)
+            .expect_err("synchronous capped grouped output must reject yes flood");
+        assert!(
+            err.to_string().contains("exceeded 8192-byte output limit"),
+            "unexpected error: {err}"
+        );
     }
 }

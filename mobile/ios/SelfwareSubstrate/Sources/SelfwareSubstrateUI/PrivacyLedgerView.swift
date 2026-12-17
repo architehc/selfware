@@ -3,7 +3,8 @@ import SwiftUI
 
 /// Live sovereign Privacy Ledger & Peripherals view displaying zero-egress accounting,
 /// Air-Gap Hard Lock, SHA-256 verified active models, 4-bit `RotatedQ4_0` KV telemetry,
-/// 12-interface Apple hardware peripheral inventory, and optional Sovereign LAN pairing.
+/// 12-interface Apple hardware peripheral inventory, real-device condition monitor,
+/// and optional Sovereign LAN pairing.
 public struct PrivacyLedgerView: View {
     public let ledger: PrivacyLedger
     @Binding public var airGapHardLock: Bool
@@ -18,13 +19,17 @@ public struct PrivacyLedgerView: View {
     public let devicePromptResult: DevicePromptBuildResult?
     public let lastKillSwitchReceipt: String?
     public let transferPolicy: AirGapTransferPolicyController
+    public let networkController: AirGapNetworkController?
     public let rawLedgerJsonOverride: String?
     public let vaultKeyProvenance: VaultKeyProvenance?
+    public let deviceConditions: DeviceConditionMonitor?
+    public let isNativeLedgerBacked: Bool
     public let vaultKeyBackedByKeychain: Bool?
     public let measuredKeychainAccessibleClass: String?
     public let measuredBackupExcluded: Bool?
     public let measuredFallbackFileModeOctal: Int?
     public let vaultCipherAttested: String?
+    public let socketTelemetry: SocketTelemetrySnapshot?
     public let onRefresh: () -> Void
     public let onPrivacyModeChanged: (PrivacyMode) -> Void
     public let onSelectScopeApp: ((String) -> Void)?
@@ -52,13 +57,17 @@ public struct PrivacyLedgerView: View {
         devicePromptResult: DevicePromptBuildResult? = nil,
         lastKillSwitchReceipt: String? = nil,
         transferPolicy: AirGapTransferPolicyController = .shared,
+        networkController: AirGapNetworkController? = nil,
         rawLedgerJsonOverride: String? = nil,
         vaultKeyProvenance: VaultKeyProvenance? = nil,
+        deviceConditions: DeviceConditionMonitor? = nil,
+        isNativeLedgerBacked: Bool = true,
         vaultKeyBackedByKeychain: Bool? = nil,
         measuredKeychainAccessibleClass: String? = nil,
         measuredBackupExcluded: Bool? = nil,
         measuredFallbackFileModeOctal: Int? = nil,
         vaultCipherAttested: String? = nil,
+        socketTelemetry: SocketTelemetrySnapshot? = nil,
         onRefresh: @escaping () -> Void,
         onPrivacyModeChanged: @escaping (PrivacyMode) -> Void,
         onSelectScopeApp: ((String) -> Void)? = nil,
@@ -82,13 +91,17 @@ public struct PrivacyLedgerView: View {
         self.devicePromptResult = devicePromptResult
         self.lastKillSwitchReceipt = lastKillSwitchReceipt
         self.transferPolicy = transferPolicy
+        self.networkController = networkController
         self.rawLedgerJsonOverride = rawLedgerJsonOverride
         self.vaultKeyProvenance = vaultKeyProvenance
+        self.deviceConditions = deviceConditions
+        self.isNativeLedgerBacked = isNativeLedgerBacked
         self.vaultKeyBackedByKeychain = vaultKeyBackedByKeychain
         self.measuredKeychainAccessibleClass = measuredKeychainAccessibleClass
         self.measuredBackupExcluded = measuredBackupExcluded
         self.measuredFallbackFileModeOctal = measuredFallbackFileModeOctal
         self.vaultCipherAttested = vaultCipherAttested
+        self.socketTelemetry = socketTelemetry
         self.onRefresh = onRefresh
         self.onPrivacyModeChanged = onPrivacyModeChanged
         self.onSelectScopeApp = onSelectScopeApp
@@ -101,26 +114,68 @@ public struct PrivacyLedgerView: View {
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            sheetHeader
-            Divider().background(SelfwarePalette.hairline)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    phiPrivacyGuardianHeader
-                    egressCounterCard
-                    airGapControlCard
+        Group {
+            if onClose != nil {
+                VStack(spacing: 0) {
+                    sheetHeader
+                    Divider().background(SelfwarePalette.hairline)
+                    scrollContent
+                }
+                .background(SelfwarePalette.canvas.ignoresSafeArea())
+            } else {
+                scrollContent
+                    .background(SelfwarePalette.canvas.ignoresSafeArea())
+                    .navigationTitle("Privacy Ledger")
+                    .toolbar {
+                        ToolbarItem(placement: .primaryAction) {
+                            Button {
+                                SelfwareHaptics.tap()
+                                deviceConditions?.refresh()
+                                onRefresh()
+                            } label: {
+                                Label("Refresh Ledger", systemImage: "arrow.clockwise")
+                            }
+                            .higTouchTarget()
+                            .accessibilityLabel("Refresh Privacy Ledger")
+                            .accessibilityIdentifier("sw.privacy.refresh")
+                        }
+                    }
+            }
+        }
+    }
+
+    private var scrollContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                phiPrivacyGuardianHeader
+                egressCounterCard
+                airGapControlCard
+                if let deviceConditions {
+                    DeviceConditionsCard(monitor: deviceConditions)
+                }
+                if hasPeripheralControls {
                     peripheralScopeAndKillSwitchCard
                     interfaceTogglesCard
                     devicePromptPreviewCard
                     peripheralAuditCard
-                    kvTelemetryCard
-                    verifiedModelsCard
-                    vaultSecurityCard
                 }
-                .padding(16)
+                kvTelemetryCard
+                verifiedModelsCard
+                vaultSecurityCard
             }
+            .selfwareCenteredColumn(maxWidth: SelfwareMetrics.wideContentMaxWidth)
+            .padding(16)
         }
-        .background(SelfwarePalette.canvas.ignoresSafeArea())
+    }
+
+    private var hasPeripheralControls: Bool {
+        onClose != nil
+            || peripheralInterfacesCount != nil
+            || peripheralAuditSummary != nil
+            || !interfaceToggles.isEmpty
+            || devicePromptResult != nil
+            || onToggleInterface != nil
+            || onRevokeAllKillSwitch != nil
     }
 
     private var sheetHeader: some View {
@@ -135,18 +190,25 @@ public struct PrivacyLedgerView: View {
                     .foregroundStyle(SelfwarePalette.textMuted)
             }
             Spacer()
-            Button(action: onRefresh) {
+            Button {
+                SelfwareHaptics.tap()
+                deviceConditions?.refresh()
+                onRefresh()
+            } label: {
                 Label("Refresh", systemImage: "arrow.clockwise")
                     .font(.caption.weight(.semibold))
             }
             .buttonStyle(.bordered)
             .tint(SelfwarePalette.chromeAccentInk)
+            .higTouchTarget()
             .accessibilityLabel("Refresh Privacy Ledger")
+            .accessibilityIdentifier("sw.privacy.refresh")
 
             if let onClose {
                 Button("Done", action: onClose)
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                    .higTouchTarget()
                     .accessibilityLabel("Close Privacy and Peripherals")
             }
         }
@@ -169,20 +231,20 @@ public struct PrivacyLedgerView: View {
                 audioLevel: 0.0,
                 reduceMotion: calmMode ? true : nil,
                 style: .compact,
-                size: 62
+                size: 56
             )
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Circle()
                         .fill(statusAccent)
-                        .frame(width: 7, height: 7)
+                        .frame(width: 8, height: 8)
                     Text(airGapHardLock ? "AIR-GAP GUARD ACTIVE" : "LOCAL LAN GUARD")
-                        .font(.caption.monospaced().weight(.bold))
+                        .font(SelfwareTypography.monoBadge)
                         .foregroundStyle(statusTextInk)
                 }
                 Text("Sovereign Air-Gap Shield")
-                    .font(.headline)
+                    .font(SelfwareTypography.cardTitle)
                     .foregroundStyle(SelfwarePalette.textPrimary)
                 if let personaCopy {
                     PhiPersonaCaptionView(
@@ -196,23 +258,17 @@ public struct PrivacyLedgerView: View {
                             ? "Zero cloud egress enforced. All voice transcripts, micro-apps, and vault records stay encrypted on-device."
                             : "Local LAN pairing enabled. Cloud egress remains permanently disabled."
                     )
-                    .font(.caption)
+                    .font(SelfwareTypography.bodySecondary)
                     .foregroundStyle(SelfwarePalette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 0)
         }
-        .padding(14)
-        .background(SelfwarePalette.panel)
-        .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .selfwareCard()
     }
 
-    // MARK: - Egress Counter (AGENTS.md Rule 3 & P1 #8: Fail-Closed Telemetry Schema)
+    // MARK: - Egress Counter (AGENTS.md Rule 3 & P0 #4 / P1 #7 / P1 #8: Fail-Closed & Separate OS vs App Socket Accounting)
 
     public static func evaluateDisplayLedger(
         ledger: PrivacyLedger,
@@ -235,102 +291,194 @@ public struct PrivacyLedgerView: View {
         }
     }
 
+    public static func formatMeasuredLedgerBytes(
+        _ bytes: UInt64,
+        measured: Bool,
+        securityStatus: LedgerSecurityStatus
+    ) -> String {
+        guard measured, securityStatus == .measured else {
+            return "UNKNOWN / BLOCKED"
+        }
+        return formatByteCount(bytes)
+    }
+
+    public static func resolvePreflightSecurityBadge(
+        _ report: SeekerTxPreflightReport
+    ) -> TelemetryBadgeResolution {
+        switch report.securityVerdict {
+        case .safe:
+            return TelemetryBadgeResolution(label: "SAFE", level: .verified)
+        case .warn:
+            return TelemetryBadgeResolution(label: "WARNING", level: .partial)
+        case .block:
+            return TelemetryBadgeResolution(label: "BLOCKED", level: .blocked)
+        case .unknownBlocked:
+            return TelemetryBadgeResolution(label: "UNKNOWN / BLOCKED", level: .blocked)
+        }
+    }
+
     private var egressCounterCard: some View {
         let validation = Self.evaluateDisplayLedger(
             ledger: ledger,
             rawLedgerJsonOverride: rawLedgerJsonOverride
         )
-        let statusLabel: String
-        let statusLevel: HonestStatusBadge.Level
-        let cloudDisplay: String
-        let cloudColor: Color
-        let lanDisplay: String
-
-        switch validation {
-        case .unknownBlocked:
-            statusLabel = StrictPrivacyLedgerValidator.failClosedBadgeLabel
-            statusLevel = .blocked
-            cloudDisplay = StrictPrivacyLedgerValidator.failClosedBadgeLabel
-            cloudColor = SelfwarePalette.statusBlockedInk
-            lanDisplay = "UNVERIFIED"
-        case .violationBlocked(let validLedger, _):
-            statusLabel = "UNEXPECTED EGRESS"
-            statusLevel = .blocked
-            cloudDisplay = formatBytes(validLedger.cloudBytesSent)
-            cloudColor = SelfwarePalette.statusBlockedInk
-            lanDisplay = formatBytes(validLedger.lanBytesSent)
-        case .verified(let validLedger):
-            if airGapHardLock && validLedger.lanBytesSent == 0 {
-                statusLabel = "AIR-GAP VERIFIED"
-                statusLevel = .verified
-            } else if sovereignLanPairingEnabled {
-                statusLabel = "LOCAL LAN ONLY"
-                statusLevel = .info
-            } else {
-                statusLabel = "ZERO CLOUD EGRESS"
-                statusLevel = .partial
+        let failClosed = ledger.isFailClosedBlocked || validation.isFailClosedBlocked
+        let uidTxBytes = deviceConditions?.snapshot.uidTxBytes
+        let airGapStatus: AirGapStatusState = {
+            if failClosed {
+                let label = rawLedgerJsonOverride != nil
+                    ? StrictPrivacyLedgerValidator.failClosedBadgeLabel
+                    : "UNKNOWN / BLOCKED"
+                return AirGapStatusState(
+                    heroLabel: label,
+                    heroLevel: .blocked,
+                    ledgerLabel: label,
+                    ledgerLevel: .blocked
+                )
             }
-            cloudDisplay = formatBytes(validLedger.cloudBytesSent)
-            cloudColor = SelfwarePalette.statusVerifiedInk
-            lanDisplay = formatBytes(validLedger.lanBytesSent)
-        }
+            return SubstrateAppCoordinator.resolveAirGapStatus(
+                airGapHardLock: airGapHardLock,
+                sovereignLanPairingEnabled: sovereignLanPairingEnabled,
+                cloudBytesSent: ledger.cloudBytesSent,
+                lanBytesSent: ledger.lanBytesSent + (socketTelemetry?.lanTxBytes ?? 0),
+                uidTxBytes: uidTxBytes,
+                hasLiveLedger: isNativeLedgerBacked
+            )
+        }()
 
-        return VStack(alignment: .leading, spacing: 10) {
+        let cloudDisplay: String = {
+            if rawLedgerJsonOverride != nil {
+                return Self.displayCloudBytesText(for: validation)
+            }
+            return Self.formatMeasuredLedgerBytes(
+                ledger.cloudBytesSent,
+                measured: ledger.cloudBytesMeasured,
+                securityStatus: ledger.securityStatus
+            )
+        }()
+        let lanDisplay = Self.formatMeasuredLedgerBytes(
+            ledger.lanBytesSent,
+            measured: ledger.lanBytesMeasured,
+            securityStatus: ledger.securityStatus
+        )
+        let isZeroCloud = !failClosed && ledger.cloudBytesSent == 0
+
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("EGRESS ACCOUNTING")
-                    .font(.caption.monospaced().weight(.semibold))
+                    .font(SelfwareTypography.sectionLabel)
                     .foregroundStyle(SelfwarePalette.textMuted)
                 Spacer()
-                HonestStatusBadge(statusLabel, level: statusLevel)
+                HonestStatusBadge(airGapStatus.ledgerLabel, level: airGapStatus.ledgerLevel)
                     .accessibilityIdentifier("sw.privacy.airGapBadge")
             }
 
             HStack(alignment: .firstTextBaseline) {
-                Text("Cloud Bytes Sent:")
-                    .font(.headline)
+                Text("Cloud Bytes Sent")
+                    .font(SelfwareTypography.body.weight(.medium))
                     .foregroundStyle(SelfwarePalette.textSecondary)
                 Spacer()
                 Text(cloudDisplay)
-                    .font(validation.isFailClosedBlocked ? SelfwareTypography.monoBadge : .title2.monospaced().weight(.bold))
+                    .font(failClosed ? SelfwareTypography.monoBadge : SelfwareTypography.monoMetric)
                     .monospacedDigit()
-                    .foregroundStyle(cloudColor)
+                    .foregroundStyle(
+                        failClosed
+                            ? SelfwarePalette.statusBlockedInk
+                            : (isZeroCloud
+                                ? (isNativeLedgerBacked ? SelfwarePalette.statusVerifiedInk : SelfwarePalette.statusPartialInk)
+                                : SelfwarePalette.statusBlockedInk)
+                    )
                     .accessibilityIdentifier("sw.privacy.cloudBytes")
             }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("Cloud Bytes Sent: \(cloudDisplay)")
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("sw.privacy.cloudBytesRow")
 
             HStack(alignment: .firstTextBaseline) {
-                Text("Private LAN Bytes Sent:")
-                    .font(.subheadline)
+                Text("Core Mesh LAN Bytes")
+                    .font(SelfwareTypography.bodySecondary)
                     .foregroundStyle(SelfwarePalette.textSecondary)
                 Spacer()
                 Text(lanDisplay)
-                    .font(.callout.monospaced().weight(.semibold))
+                    .font(SelfwareTypography.monoBadge)
                     .monospacedDigit()
-                    .foregroundStyle(SelfwarePalette.textPrimary)
+                    .foregroundStyle(failClosed ? SelfwarePalette.statusBlockedInk : SelfwarePalette.textPrimary)
             }
+
+            if let sock = socketTelemetry {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("App Socket LAN TX / RX")
+                        .font(SelfwareTypography.bodySecondary)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                    Spacer()
+                    Text("\(formatBytes(sock.lanTxBytes)) TX · \(formatBytes(sock.lanRxBytes)) RX")
+                        .font(SelfwareTypography.monoCode.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .accessibilityIdentifier("sw.privacy.socketLanBytes")
+                }
+
+                HStack(alignment: .firstTextBaseline) {
+                    Text("App Model Download RX")
+                        .font(SelfwareTypography.bodySecondary)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                    Spacer()
+                    Text(formatBytes(sock.modelDownloadRxBytes))
+                        .font(SelfwareTypography.monoCode.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .accessibilityIdentifier("sw.privacy.socketDownloadBytes")
+                }
+
+                HStack(alignment: .firstTextBaseline) {
+                    Text("App Gatekeeper Blocks")
+                        .font(SelfwareTypography.bodySecondary)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                    Spacer()
+                    let totalBlocks = ledger.egressBlocks + sock.blockedRequests
+                    Text("\(totalBlocks) blocked · \(sock.cancelledTasks) aborted · \(sock.activeTaskCount) active")
+                        .font(SelfwareTypography.monoCode)
+                        .monospacedDigit()
+                        .foregroundStyle(totalBlocks > 0 ? SelfwarePalette.statusPartialInk : SelfwarePalette.textMuted)
+                        .accessibilityIdentifier("sw.privacy.socketBlocks")
+                }
+            }
+
+            HStack(alignment: .firstTextBaseline) {
+                Text("OS UID TX Bytes")
+                    .font(SelfwareTypography.bodySecondary)
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+                Spacer()
+                if let uidTxBytes, uidTxBytes >= 0 {
+                    Text(formatBytes(UInt64(uidTxBytes)))
+                        .font(SelfwareTypography.monoBadge)
+                        .monospacedDigit()
+                        .foregroundStyle(uidTxBytes == 0 ? SelfwarePalette.statusVerifiedInk : SelfwarePalette.statusBlockedInk)
+                        .accessibilityIdentifier("sw.privacy.uidTxBytes")
+                } else {
+                    Text("UNMEASURED (No iOS UID API)")
+                        .font(SelfwareTypography.monoCode.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.statusPartialInk)
+                        .accessibilityIdentifier("sw.privacy.uidTxBytes")
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("sw.privacy.uidTxBytesRow")
 
             if let ts = ledger.lastAuditTimestamp {
                 Text("Last Rust FFI Audit: \(ts)")
-                    .font(.caption2.monospaced())
+                    .font(SelfwareTypography.monoCode)
                     .foregroundStyle(SelfwarePalette.textMuted)
             }
         }
-        .padding(14)
-        .background(SelfwarePalette.panel)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .selfwareCard()
     }
 
-    // MARK: - Air-Gap Hard Lock & Sovereign LAN Pairing (P0 #2 Immediate Quiescence)
+    // MARK: - Air-Gap Hard Lock & Sovereign LAN Pairing (P0 #2 / P0 #4 Immediate Quiescence)
 
     private var airGapControlCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
             Text("NETWORK ISOLATION")
-                .font(.caption.monospaced().weight(.semibold))
+                .font(SelfwareTypography.sectionLabel)
                 .foregroundStyle(SelfwarePalette.textMuted)
 
             Toggle(isOn: Binding(
@@ -342,12 +490,15 @@ public struct PrivacyLedgerView: View {
                         sovereignLanPairingEnabled = false
                         _ = transferPolicy.engageAirGapHardLockImmediate()
                         let policy = transferPolicy
+                        let netController = networkController
                         Task { @MainActor in
+                            await netController?.engageHardLock()
                             let snap = await policy.engageAirGapHardLockAndQuiesce()
                             lastQuiescenceReceipt = "Air-Gap epoch #\(snap.policyEpoch) quiesced (\(snap.cancelledTasks) cancelled, \(snap.activeRemaining) active)."
                         }
                         onPrivacyModeChanged(.sovereignDeviceOnly)
                     } else {
+                        networkController?.setHardLocked(false)
                         if sovereignLanPairingEnabled {
                             transferPolicy.unlockLanControlWindow(alsoAllowPinnedDownloads: true)
                         } else {
@@ -357,12 +508,12 @@ public struct PrivacyLedgerView: View {
                     }
                 }
             )) {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text("Air-Gap Hard Lock")
-                        .font(.headline)
+                        .font(SelfwareTypography.cardTitle)
                         .foregroundStyle(SelfwarePalette.textPrimary)
                     Text("Enforces SovereignDeviceOnly (0). Immediately cancels in-flight downloads and LAN sessions.")
-                        .font(.caption)
+                        .font(SelfwareTypography.bodySecondary)
                         .foregroundStyle(SelfwarePalette.textSecondary)
                 }
             }
@@ -385,6 +536,7 @@ public struct PrivacyLedgerView: View {
                     if newValue {
                         airGapHardLock = false
                         sovereignLanPairingEnabled = true
+                        networkController?.setHardLocked(false)
                         transferPolicy.unlockLanControlWindow(alsoAllowPinnedDownloads: true)
                         onPrivacyModeChanged(.allowPrivateLanPairing)
                     } else {
@@ -393,12 +545,12 @@ public struct PrivacyLedgerView: View {
                     }
                 }
             )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Sovereign LAN Pairing (Optional)")
-                        .font(.headline)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Sovereign LAN Pairing")
+                        .font(SelfwareTypography.cardTitle)
                         .foregroundStyle(SelfwarePalette.textPrimary)
-                    Text("Local RFC-1918 mTLS pairing with your own desktop Selfware workstation. Never uses cloud servers.")
-                        .font(.caption)
+                    Text("Private RFC-1918 mTLS sync with your desktop workstation. Never uses cloud servers.")
+                        .font(SelfwareTypography.bodySecondary)
                         .foregroundStyle(SelfwarePalette.textSecondary)
                 }
             }
@@ -407,13 +559,7 @@ public struct PrivacyLedgerView: View {
             .tint(SelfwarePalette.chromeAccent)
             .accessibilityIdentifier("sw.privacy.lanToggle")
         }
-        .padding(14)
-        .background(SelfwarePalette.panel)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .selfwareCard()
     }
 
     // MARK: - Per-Micro-App Scope, Grant / Take-Back Toggles & Global Kill-Switch
@@ -469,6 +615,7 @@ public struct PrivacyLedgerView: View {
                                 .foregroundStyle(isSelected ? SelfwarePalette.chromeAccentInk : SelfwarePalette.textSecondary)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
+                                .frame(minHeight: SelfwareMetrics.minTouchTarget - 8)
                                 .background(isSelected ? SelfwarePalette.chromeAccent.opacity(0.16) : SelfwarePalette.panelAlt)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 8)
@@ -490,8 +637,7 @@ public struct PrivacyLedgerView: View {
             } label: {
                 Label("Revoke All / Kill-Switch", systemImage: "xmark.shield.fill")
                     .font(.subheadline.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget - 8)
             }
             .buttonStyle(.bordered)
             .tint(SelfwarePalette.statusBlockedInk)
@@ -504,13 +650,7 @@ public struct PrivacyLedgerView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(14)
-        .background(SelfwarePalette.panel)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .selfwareCard()
     }
 
     private var interfaceTogglesCard: some View {
@@ -603,22 +743,10 @@ public struct PrivacyLedgerView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .padding(10)
-                .background(SelfwarePalette.panelAlt)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .selfwareCard(background: SelfwarePalette.panelAlt, padding: 10)
             }
         }
-        .padding(14)
-        .background(SelfwarePalette.panel)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .selfwareCard()
     }
 
     private var devicePromptPreviewCard: some View {
@@ -675,13 +803,7 @@ public struct PrivacyLedgerView: View {
                     .foregroundStyle(SelfwarePalette.textMuted)
             }
         }
-        .padding(14)
-        .background(SelfwarePalette.panel)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .selfwareCard()
     }
 
     private func badgeLevel(for status: String) -> HonestStatusBadge.Level {
@@ -714,108 +836,50 @@ public struct PrivacyLedgerView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(14)
-        .background(SelfwarePalette.panel)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .selfwareCard()
     }
 
     // MARK: - 4-bit RotatedQ4_0 GPU KV Cache Telemetry
 
-    private var kvTelemetryCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("METAL GPU KV TELEMETRY")
-                    .font(.caption.monospaced().weight(.semibold))
-                    .foregroundStyle(SelfwarePalette.textMuted)
-                Spacer()
-                HonestStatusBadge(
-                    ledger.kvPrecision.shortBadgeLabel,
-                    level: ledger.kvPrecision == .f32 || ledger.kvPrecision == .f16 ? .info : .verified
-                )
-            }
-
-            telemetryRow("KV Precision", value: ledger.kvPrecision.label)
-            telemetryRow("Allocated GPU KV", value: formatBytes(ledger.kvCacheBytes))
-            telemetryRow(
-                "Compression vs F16",
-                value: String(format: "%.2fx (%@)", ledger.kvCompressionRatio, ledger.kvPrecision.blockDescriptor)
-            )
-        }
-        .padding(14)
-        .background(SelfwarePalette.panel)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-    }
-
-    // MARK: - Active SHA-256 Verified Models
-
-    private var verifiedModelsCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("ACTIVE SHA-256 VERIFIED MODELS")
-                .font(.caption.monospaced().weight(.semibold))
-                .foregroundStyle(SelfwarePalette.textMuted)
-
-            if ledger.activeModels.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("No verified GGUF weights currently loaded.")
-                        .font(.subheadline)
-                        .foregroundStyle(SelfwarePalette.textSecondary)
-                    Text("Install FunctionGemma 270M UD-Q6_K_XL and LFM3-1.7B GSQ-RCO IQ4_XS_RCO in the Models tab.")
-                        .font(.caption)
-                        .foregroundStyle(SelfwarePalette.textMuted)
-                }
-            } else {
-                ForEach(ledger.activeModels) { model in
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text(model.name)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(SelfwarePalette.textPrimary)
-                            Spacer()
-                            HonestStatusBadge(
-                                model.sha256Verified ? "SHA-256 VERIFIED" : "UNVERIFIED",
-                                level: model.sha256Verified ? .verified : .blocked
-                            )
-                        }
-                        Text("\(model.filename) · \(model.quantization) · \(formatBytes(model.sizeBytes))")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(SelfwarePalette.textSecondary)
-                        if !model.sha256.isEmpty {
-                            Text("sha256: \(model.sha256.prefix(24))...")
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(SelfwarePalette.textMuted)
-                        }
-                    }
-                    .padding(10)
-                    .background(SelfwarePalette.panelAlt)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
-            }
-        }
-        .padding(14)
-        .background(SelfwarePalette.panel)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-    }
-
-    // MARK: - Vault & Keychain Attestation
-
     public struct TelemetryBadgeResolution: Equatable, Sendable {
         public let label: String
         public let level: HonestStatusBadge.Level
+
+        public init(label: String, level: HonestStatusBadge.Level) {
+            self.label = label
+            self.level = level
+        }
+    }
+
+    public static func resolveKvTelemetryBadge(_ precision: KvPrecision?) -> TelemetryBadgeResolution {
+        switch precision {
+        case .none:
+            return TelemetryBadgeResolution(label: "KV UNMEASURED", level: .partial)
+        case .some(.rotatedQ4_0):
+            return TelemetryBadgeResolution(label: "4-BIT FWHT ACTIVE", level: .verified)
+        case .some(.rotatedQ4K2V):
+            return TelemetryBadgeResolution(label: "K4/V2 TURBOQUANT", level: .info)
+        case .some(.q4_0):
+            return TelemetryBadgeResolution(label: "4-BIT Q4_0", level: .info)
+        case .some(.gsqQ4_0):
+            return TelemetryBadgeResolution(label: "4-BIT GSQ Q4_0", level: .info)
+        case .some(let prec):
+            return TelemetryBadgeResolution(label: prec.label, level: .info)
+        }
     }
 
     public static let attestedSwmvAes256Gcm = "SWMV-AES-256-GCM"
+
+    public static func parseVaultCipherAttested(fromJson rawJson: String) -> String? {
+        guard let data = rawJson.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return nil
+        }
+        let raw = (obj["vault_cipher_attested"] as? String) ?? (obj["vaultCipherAttested"] as? String)
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
 
     public static func resolveVaultSecurityBadge(
         _ vaultEncrypted: Bool?,
@@ -824,7 +888,7 @@ public struct PrivacyLedgerView: View {
         switch vaultEncrypted {
         case .some(true):
             let cleaned = vaultCipherAttested?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if cleaned == nil || cleaned == attestedSwmvAes256Gcm {
+            if cleaned == attestedSwmvAes256Gcm {
                 return TelemetryBadgeResolution(label: "AES-256-GCM", level: .verified)
             }
             return TelemetryBadgeResolution(label: "ENCRYPTED", level: .partial)
@@ -834,6 +898,96 @@ public struct PrivacyLedgerView: View {
             return TelemetryBadgeResolution(label: "UNMEASURED", level: .partial)
         }
     }
+
+    public static func formatKvPrecisionRow(_ precision: KvPrecision?) -> String {
+        precision?.label ?? "UNMEASURED"
+    }
+
+    public static func formatKvCacheBytesRow(_ bytes: UInt64?) -> String {
+        bytes.map(formatByteCount) ?? "UNMEASURED"
+    }
+
+    public static func formatKvCompressionRow(
+        _ ratio: Double?,
+        precision: KvPrecision? = nil
+    ) -> String {
+        guard let ratio, ratio.isFinite else { return "UNMEASURED" }
+        switch precision {
+        case .some(.rotatedQ4_0), .some(.q4_0):
+            return String(format: "%.2fx (18B / 32-elem block)", ratio)
+        default:
+            return String(format: "%.2fx", ratio)
+        }
+    }
+
+    private var kvTelemetryCard: some View {
+        let kvBadge = Self.resolveKvTelemetryBadge(ledger.kvPrecision)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("GPU KV CACHE")
+                    .font(SelfwareTypography.sectionLabel)
+                    .foregroundStyle(SelfwarePalette.textMuted)
+                Spacer()
+                HonestStatusBadge(kvBadge.label, level: kvBadge.level)
+            }
+
+            telemetryRow("KV Precision", value: Self.formatKvPrecisionRow(ledger.kvPrecision))
+            telemetryRow("Allocated GPU KV", value: Self.formatKvCacheBytesRow(ledger.kvCacheBytes))
+            telemetryRow(
+                "Compression vs F16",
+                value: Self.formatKvCompressionRow(ledger.kvCompressionRatio, precision: ledger.kvPrecision)
+            )
+        }
+        .selfwareCard()
+    }
+
+    // MARK: - Active SHA-256 Verified Models
+
+    private var verifiedModelsCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("ACTIVE VERIFIED MODELS")
+                .font(SelfwareTypography.sectionLabel)
+                .foregroundStyle(SelfwarePalette.textMuted)
+
+            if ledger.activeModels.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("No verified GGUF weights loaded.")
+                        .font(SelfwareTypography.body)
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                    Text("Install local models in the Models tab to enable neural inference.")
+                        .font(SelfwareTypography.bodySecondary)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                }
+            } else {
+                ForEach(ledger.activeModels) { model in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(model.name)
+                                .font(SelfwareTypography.body.weight(.semibold))
+                                .foregroundStyle(SelfwarePalette.textPrimary)
+                            Spacer()
+                            HonestStatusBadge(
+                                model.sha256Verified ? "SHA-256 VERIFIED" : "UNVERIFIED",
+                                level: model.sha256Verified ? .verified : .blocked
+                            )
+                        }
+                        Text("\(model.filename) · \(model.quantization) · \(formatBytes(model.sizeBytes))")
+                            .font(SelfwareTypography.monoCode)
+                            .foregroundStyle(SelfwarePalette.textSecondary)
+                        if !model.sha256.isEmpty {
+                            Text("sha256: \(model.sha256.prefix(24))…")
+                                .font(SelfwareTypography.monoCode)
+                                .foregroundStyle(SelfwarePalette.textMuted)
+                        }
+                    }
+                    .selfwareCard(background: SelfwarePalette.panelAlt, padding: 12)
+                }
+            }
+        }
+        .selfwareCard()
+    }
+
+    // MARK: - Vault & Keychain Attestation
 
     public static func resolveKeychainProtectionBadge(
         _ backed: Bool?,
@@ -848,39 +1002,92 @@ public struct PrivacyLedgerView: View {
             case .legacyKeychainMigrated:
                 return TelemetryBadgeResolution(label: "Migrated -> ThisDeviceOnly", level: .verified)
             case .keychainThisDeviceOnly:
-                let cls = measuredKeychainAccessibleClass ?? "AfterFirstUnlockThisDeviceOnly"
+                let cleaned = measuredKeychainAccessibleClass?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let cls = cleaned.isEmpty ? "AfterFirstUnlockThisDeviceOnly" : cleaned
                 return TelemetryBadgeResolution(label: cls, level: .verified)
             case .developmentFileFallback:
-                let masked = (measuredFallbackFileModeOctal ?? 0o600) & 0o777
+                guard let mode = measuredFallbackFileModeOctal else {
+                    return TelemetryBadgeResolution(label: "UNMEASURED", level: .partial)
+                }
+                let masked = mode & 0o777
+                let octal = String(format: "%04o", masked)
                 let level: HonestStatusBadge.Level = (masked & 0o077) == 0 ? .info : .blocked
                 return TelemetryBadgeResolution(
-                    label: String(format: "Dev File Fallback (%04o)", masked),
+                    label: "Dev File Fallback (\(octal), Not Keychain)",
                     level: level
                 )
             }
         }
+
         switch backed {
         case .some(true):
             let cleaned = measuredKeychainAccessibleClass?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !cleaned.isEmpty else {
-                return TelemetryBadgeResolution(label: "AfterFirstUnlockThisDeviceOnly", level: .verified)
+                return TelemetryBadgeResolution(label: "UNMEASURED", level: .partial)
             }
-            let level: HonestStatusBadge.Level = cleaned.hasSuffix("ThisDeviceOnly") ? .verified : .partial
+            let level: HonestStatusBadge.Level =
+                cleaned == "AfterFirstUnlockThisDeviceOnly"
+                || cleaned == "WhenUnlockedThisDeviceOnly"
+                || cleaned == "WhenPasscodeSetThisDeviceOnly"
+                ? .verified
+                : .partial
             return TelemetryBadgeResolution(label: cleaned, level: level)
         case .some(false):
             guard let mode = measuredFallbackFileModeOctal else {
                 return TelemetryBadgeResolution(label: "UNMEASURED", level: .partial)
             }
             let masked = mode & 0o777
+            let octal = String(format: "%04o", masked)
             let level: HonestStatusBadge.Level = (masked & 0o077) == 0 ? .info : .blocked
             return TelemetryBadgeResolution(
-                label: String(format: "Dev File Fallback (%04o, Not Keychain)", masked),
+                label: "Dev File Fallback (\(octal), Not Keychain)",
                 level: level
             )
         case .none:
-            return TelemetryBadgeResolution(label: "AfterFirstUnlockThisDeviceOnly", level: .verified)
+            return TelemetryBadgeResolution(label: "UNMEASURED", level: .partial)
         }
+    }
+
+    public static func resolveKeychainProtectionLabel(
+        _ backed: Bool?,
+        measuredKeychainAccessibleClass: String? = nil,
+        measuredFallbackFileModeOctal: Int? = nil
+    ) -> String {
+        resolveKeychainProtectionBadge(
+            backed,
+            measuredKeychainAccessibleClass: measuredKeychainAccessibleClass,
+            measuredFallbackFileModeOctal: measuredFallbackFileModeOctal
+        ).label
+    }
+
+    public static func resolveBackupExclusionBadge(
+        _ backed: Bool?,
+        measuredBackupExcluded: Bool? = nil
+    ) -> TelemetryBadgeResolution {
+        guard let backed, let excluded = measuredBackupExcluded else {
+            return TelemetryBadgeResolution(label: "UNMEASURED", level: .partial)
+        }
+        if backed {
+            return excluded
+                ? TelemetryBadgeResolution(label: "Disabled (Excluded)", level: .verified)
+                : TelemetryBadgeResolution(label: "Enabled (Not Excluded)", level: .blocked)
+        } else {
+            return excluded
+                ? TelemetryBadgeResolution(label: "Local File Backup Excluded", level: .info)
+                : TelemetryBadgeResolution(label: "Local File NOT Backup Excluded", level: .blocked)
+        }
+    }
+
+    public static func resolveBackupExclusionLabel(
+        _ backed: Bool?,
+        measuredBackupExcluded: Bool? = nil
+    ) -> String {
+        resolveBackupExclusionBadge(
+            backed,
+            measuredBackupExcluded: measuredBackupExcluded
+        ).label
     }
 
     private var vaultSecurityCard: some View {
@@ -894,19 +1101,34 @@ public struct PrivacyLedgerView: View {
             measuredKeychainAccessibleClass: measuredKeychainAccessibleClass,
             measuredFallbackFileModeOctal: measuredFallbackFileModeOctal
         )
-        return VStack(alignment: .leading, spacing: 8) {
+        let backupBadge = Self.resolveBackupExclusionBadge(
+            vaultKeyBackedByKeychain,
+            measuredBackupExcluded: measuredBackupExcluded
+        )
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("ENCRYPTED VAULT & KEYCHAIN")
-                    .font(.caption.monospaced().weight(.semibold))
+                    .font(SelfwareTypography.sectionLabel)
                     .foregroundStyle(SelfwarePalette.textMuted)
                 Spacer()
                 HonestStatusBadge(vaultBadge.label, level: vaultBadge.level)
             }
-            telemetryRow("Keychain Protection", value: protectionBadge.label)
-            telemetryRow(
-                "iCloud Keychain / Backup",
-                value: (measuredBackupExcluded == false) ? "Not Excluded" : "Disabled (Excluded)"
-            )
+            HStack {
+                Text("Keychain Protection")
+                    .font(SelfwareTypography.bodySecondary)
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+                Spacer()
+                HonestStatusBadge(protectionBadge.label, level: protectionBadge.level)
+                    .accessibilityIdentifier("sw.privacy.keychainProtectionBadge")
+            }
+            HStack {
+                Text("iCloud Keychain / Backup")
+                    .font(SelfwareTypography.bodySecondary)
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+                Spacer()
+                HonestStatusBadge(backupBadge.label, level: backupBadge.level)
+                    .accessibilityIdentifier("sw.privacy.backupExclusionBadge")
+            }
 
             if let onOpenPqWallet {
                 Button(action: onOpenPqWallet) {
@@ -922,7 +1144,7 @@ public struct PrivacyLedgerView: View {
                     }
                     .foregroundStyle(SelfwarePalette.chromeAccentInk)
                     .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
                     .background(SelfwarePalette.chromeAccent.opacity(0.12))
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -937,23 +1159,18 @@ public struct PrivacyLedgerView: View {
                 .accessibilityLabel("Open Post-Quantum Identity and Wallet")
             }
         }
-        .padding(14)
-        .background(SelfwarePalette.panel)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .selfwareCard()
     }
 
     private func telemetryRow(_ key: String, value: String) -> some View {
         HStack {
             Text(key)
-                .font(.caption)
+                .font(SelfwareTypography.bodySecondary)
                 .foregroundStyle(SelfwarePalette.textSecondary)
             Spacer()
             Text(value)
-                .font(.caption.monospaced().weight(.medium))
+                .font(SelfwareTypography.monoCode.weight(.medium))
+                .monospacedDigit()
                 .foregroundStyle(SelfwarePalette.textPrimary)
         }
     }
@@ -968,5 +1185,136 @@ public struct PrivacyLedgerView: View {
         formatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]
         formatter.countStyle = .binary
         return formatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))))
+    }
+}
+
+/// Real-world hardware & OS condition card inspecting Biometrics, Camera, GPS, Battery/Thermal,
+/// and Network Path strictly on-device with zero unsolicited permission prompts or network egress.
+public struct DeviceConditionsCard: View {
+    @ObservedObject public var monitor: DeviceConditionMonitor
+
+    public init(monitor: DeviceConditionMonitor) {
+        self.monitor = monitor
+    }
+
+    public var body: some View {
+        let snap = monitor.snapshot
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("DEVICE CONDITIONS")
+                    .font(SelfwareTypography.sectionLabel)
+                    .foregroundStyle(SelfwarePalette.textMuted)
+                Spacer()
+                Button {
+                    SelfwareHaptics.tap()
+                    monitor.refresh()
+                } label: {
+                    Text("Refresh")
+                        .font(SelfwareTypography.monoBadge)
+                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                        .padding(.horizontal, 10)
+                        .higTouchTarget()
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("sw.deviceConditions.refresh")
+            }
+
+            conditionRow(
+                id: "biometrics",
+                title: "Biometrics",
+                value: "\(snap.biometrics.biometryTypeLabel) · \(snap.biometrics.lastOutcome)",
+                availability: snap.biometrics.availability,
+                actionLabel: "Verify",
+                action: { monitor.authenticateBiometrics() }
+            )
+
+            conditionRow(
+                id: "camera",
+                title: "Camera",
+                value: "\(snap.camera.deviceCount) device(s) · \(snap.camera.authorizationLabel)",
+                availability: snap.camera.availability,
+                actionLabel: "Probe",
+                action: { monitor.requestCameraProbe() }
+            )
+
+            conditionRow(
+                id: "location",
+                title: "GPS (On-Device)",
+                value: "\(snap.location.formattedCoordinates) · \(snap.location.authorizationLabel)",
+                availability: snap.location.availability,
+                actionLabel: "Locate",
+                action: { monitor.requestSingleLocation() }
+            )
+
+            conditionRow(
+                id: "batteryThermal",
+                title: "Battery & Thermal",
+                value: snap.batteryThermal.formattedSummary,
+                availability: snap.batteryThermal.availability,
+                actionLabel: nil,
+                action: nil
+            )
+
+            conditionRow(
+                id: "network",
+                title: "Network Path",
+                value: snap.network.formattedSummary,
+                availability: snap.network.availability,
+                actionLabel: nil,
+                action: nil
+            )
+        }
+        .selfwareCard()
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sw.deviceConditionsCard")
+    }
+
+    private func conditionRow(
+        id: String,
+        title: String,
+        value: String,
+        availability: DeviceConditionAvailability,
+        actionLabel: String?,
+        action: (() -> Void)?
+    ) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(SelfwareTypography.bodySecondary.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+                Text(value)
+                    .font(SelfwareTypography.monoCode)
+                    .foregroundStyle(SelfwarePalette.textPrimary)
+                    .accessibilityIdentifier("sw.deviceCondition.\(id).value")
+            }
+            Spacer(minLength: 8)
+            HonestStatusBadge(availability.badgeLabel, level: badgeLevel(for: availability))
+            if let actionLabel, let action {
+                Button {
+                    SelfwareHaptics.tap()
+                    action()
+                } label: {
+                    Text(actionLabel)
+                        .font(SelfwareTypography.monoBadge)
+                        .frame(minHeight: SelfwareMetrics.minTouchTarget - 8)
+                }
+                .buttonStyle(.bordered)
+                .tint(SelfwarePalette.chromeAccentInk)
+                .accessibilityIdentifier("sw.deviceCondition.\(id).action")
+            }
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sw.deviceCondition.\(id)")
+    }
+
+    private func badgeLevel(for availability: DeviceConditionAvailability) -> HonestStatusBadge.Level {
+        switch availability {
+        case .verified: return .verified
+        case .available: return .info
+        case .simulated: return .info
+        case .permissionRequired: return .partial
+        case .unavailable, .denied: return .blocked
+        }
     }
 }

@@ -21,6 +21,35 @@ pub(crate) fn xdotool_available() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether we are running on native Windows with PowerShell available.
+pub(crate) fn can_use_native_windows_powershell() -> bool {
+    #[cfg(all(target_os = "windows", test))]
+    {
+        true
+    }
+    #[cfg(all(target_os = "windows", not(test)))]
+    {
+        let mut cmd = std::process::Command::new("powershell.exe");
+        crate::safety::process_env::sanitize_std_command_env_preserve(
+            &mut cmd,
+            super::SESSION_ENV_VARS,
+        );
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Write-Output ok",
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Whether we are running under WSL with a working `powershell.exe` interop.
 pub(crate) fn can_use_wsl_powershell() -> bool {
     is_wsl_environment() && {

@@ -478,7 +478,7 @@ fn presence_tracks_whole_ranges_truncated_and_stubbed_reads() {
         "file_read",
         serde_json::json!({"path": "src/d.rs", "line_range": [10, 20]}),
     ));
-    messages.push(Message::tool(read_payload("fn x() {}\n"), "r"));
+    messages.push(Message::tool(read_payload(&"fn x() {}\n".repeat(11)), "r"));
     let _ = compact_tool_results_to_budget(&mut messages, 10_000, 1, 200, &|_| None);
     let presence = ContextPresence::from_messages(&messages, &|p| p.to_string());
     assert!(!presence.whole("src/a.rs"), "stubbed");
@@ -1389,22 +1389,54 @@ fn a_resumed_ledger_keeps_coverage_symbols_and_findings_of_stubbed_reads() {
 fn a_resumed_ledger_keeps_the_coverage_of_slimmed_and_skips_superseded_stubs() {
     let mut live = WorkLedger::new();
     let mut messages = stubbed_review_history(&mut live);
-    messages[3].content =
-        MessageContent::Text(slim_stub("file_read", r#"{"path":"src/a.rs"}"#, false));
-    messages[5].content = MessageContent::Text(slim_stub(
+    let existing_whole_stub = messages[3].content.text().to_string();
+    messages[3].content = MessageContent::Text(slim_stub_from_payload(
+        "file_read",
+        r#"{"path":"src/a.rs"}"#,
+        Some(&existing_whole_stub),
+        false,
+    ));
+    messages[5].content = MessageContent::Text(slim_stub_from_payload(
         "file_read",
         r#"{"path":"src/b.rs","line_range":[1,40]}"#,
+        Some(messages[5].content.text()),
         true,
     ));
     let rebuilt = resume(&messages);
     assert!(
         entry(&rebuilt, "src/a.rs").whole_file,
-        "a slim stub still names its coverage"
+        "a slim stub derived from a verified whole-file stub keeps whole-file coverage"
     );
     assert!(
         !rebuilt.files().iter().any(|f| f.path == "src/b.rs"),
         "a superseded stub defers to the later read that carries its lines"
     );
+    // An unverified null-range slim stub (lacking `whole_read: true` and `1..=total_lines`)
+    // fails closed as partial coverage and never claims `whole_file`.
+    let mut unverified_msgs = vec![
+        Message::system("sys"),
+        Message::user("review"),
+        native_call(
+            "u1",
+            "file_read",
+            serde_json::json!({"path": "src/unverified.rs"}),
+        ),
+        Message::tool(
+            slim_stub("file_read", r#"{"path":"src/unverified.rs"}"#, false),
+            "u1",
+        ),
+    ];
+    let unverified_ledger = resume(&unverified_msgs);
+    let unverified_entry = entry(&unverified_ledger, "src/unverified.rs");
+    assert!(!unverified_entry.whole_file);
+    assert!(unverified_entry.partial);
+    let rendered_unverified = unverified_ledger.render(2_000).unwrap_or_default();
+    assert!(
+        !rendered_unverified.contains("whole file"),
+        "{rendered_unverified}"
+    );
+    let _ = &mut unverified_msgs;
+
     // A later read of the same file is not taken for a changed version: the
     // slim stub restored no content hash to compare against.
     let mut later = messages.clone();
@@ -1417,6 +1449,130 @@ fn a_resumed_ledger_keeps_the_coverage_of_slimmed_and_skips_superseded_stubs() {
     let mut rebuilt = resume(&messages);
     rebuilt.observe(&later, None);
     assert!(entry(&rebuilt, "src/a.rs").whole_file);
+}
+
+#[test]
+fn stage4_slimmed_chunked_whole_read_restores_chunk_span_without_whole_file_or_clearing_modified_turn(
+) {
+    let source = rust_source("chunk", 12_000);
+    let raw_payload = read_payload(&source);
+    let total_lines = source.lines().count();
+    let chunked = chunk_whole_read(&raw_payload, 1_400).expect("chunked whole-file read");
+    let chunk_v: Value = serde_json::from_str(&chunked).unwrap();
+    let shown = chunk_v["shown_line_range"].as_array().unwrap();
+    let keep = shown[1].as_u64().unwrap() as usize;
+    assert!(
+        keep > 0 && keep < total_lines,
+        "keep={keep}, total={total_lines}"
+    );
+
+    let filler = rust_source("recent", 5_000);
+    let mut messages = vec![
+        Message::system("sys"),
+        Message::user("edit and review"),
+        native_call(
+            "w0",
+            "file_edit",
+            serde_json::json!({"path": "src/chunked.rs", "old_str": "a", "new_str": "b"}),
+        ),
+        Message::tool("{\"ok\":true}".to_string(), "w0"),
+        native_call(
+            "r_chunk",
+            "file_read",
+            serde_json::json!({"path": "src/chunked.rs"}),
+        ),
+        Message::tool(chunked, "r_chunk"),
+        native_call(
+            "r_other1",
+            "file_read",
+            serde_json::json!({"path": "src/other1.rs"}),
+        ),
+        Message::tool(read_payload(&filler), "r_other1"),
+        native_call(
+            "r_other2",
+            "file_read",
+            serde_json::json!({"path": "src/other2.rs"}),
+        ),
+        Message::tool(read_payload(&filler), "r_other2"),
+        native_call(
+            "r_latest",
+            "file_read",
+            serde_json::json!({"path": "src/latest.rs"}),
+        ),
+        Message::tool(read_payload(&rust_source("lat", 1_200)), "r_latest"),
+    ];
+
+    // Budget forces Stage 3 (stub `r_chunk`, `r_other1`) + Stage 4 (`slim_pass` on those stubs).
+    let report = compact_tool_results_to_budget(&mut messages, 1_100, 1, 200, &|_| None)
+        .expect("compaction ran");
+    assert!(
+        report.slimmed.iter().any(|s| s.contains("src/chunked.rs")),
+        "expected stage-4 slimming on chunked read, got: {report:?}"
+    );
+
+    let slim_v: Value = serde_json::from_str(messages[5].content.text()).unwrap();
+    assert_eq!(slim_v["slim"], true, "{slim_v}");
+    assert_eq!(
+        slim_v["line_range"],
+        serde_json::json!([1, keep]),
+        "{slim_v}"
+    );
+    assert_eq!(slim_v["total_lines"], total_lines, "{slim_v}");
+    assert_eq!(slim_v[CHUNKED_WHOLE_READ_KEY], true, "{slim_v}");
+    assert_eq!(slim_v["partial_read"], true, "{slim_v}");
+
+    // Seed an initial read before the edit so `w0` sets `modified_turn`, then ensure
+    // resuming over the stage-4 slimmed chunk restores `(1, keep)` (`partial: true`),
+    // never renders `whole file`, and never clears `modified_turn`!
+    let mut history_with_edit = vec![
+        Message::system("sys"),
+        Message::user("edit and review"),
+        native_call(
+            "r_pre",
+            "file_read",
+            serde_json::json!({"path": "src/chunked.rs", "line_range": [1, 10]}),
+        ),
+        Message::tool(
+            serde_json::json!({"content": "fn pre() {}\n", "lines_returned": 1, "total_lines": total_lines}).to_string(),
+            "r_pre",
+        ),
+    ];
+    history_with_edit.extend_from_slice(&messages[2..]);
+
+    let rebuilt = resume(&history_with_edit);
+    let restored = entry(&rebuilt, "src/chunked.rs");
+    assert!(
+        !restored.whole_file,
+        "slimmed chunk must not restore whole_file: {restored:?}"
+    );
+    assert!(
+        restored.partial,
+        "slimmed chunk must restore partial=true: {restored:?}"
+    );
+    assert_eq!(restored.ranges, vec![(1, keep)]);
+    assert_eq!(restored.total_lines, Some(total_lines));
+    assert!(
+        restored.modified_turn.is_some(),
+        "partial chunked reread after edit must NOT clear modified_turn: {restored:?}"
+    );
+
+    let rendered = rebuilt.render(4_000).expect("rendered ledger");
+    let chunked_line = rendered
+        .lines()
+        .find(|l| l.contains("src/chunked.rs") && !l.contains("file_edit"))
+        .expect("chunked file read line");
+    assert!(
+        !chunked_line.contains("whole file"),
+        "rendered ledger must never claim whole file for chunked read: {chunked_line}"
+    );
+    assert!(
+        chunked_line.contains(&format!("lines 1-{keep} of {total_lines}")),
+        "rendered ledger must name chunk span: {chunked_line}"
+    );
+    assert!(
+        chunked_line.contains("you modified it at turn"),
+        "rendered ledger must keep post-edit partial reread warning: {chunked_line}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2562,4 +2718,141 @@ fn relabel_partial_budget_cuts_across_file_read_and_shell_truncations_never_incr
             }
         }
     }
+}
+
+#[test]
+fn stage6_truncate_result_trims_outline_symbols_sets_omitted_and_drops_every_item_wording() {
+    let source = c24_context_source();
+    let symbols = symbol_digest(&source, 1);
+    let lines: Vec<String> = symbols
+        .iter()
+        .map(|(n, s)| format!("{n}: {}", compact_symbol(s)))
+        .collect();
+    let total_syms = lines.len();
+    let args = r#"{"path":"src/agent/context.rs"}"#;
+
+    for marker_key in [OUTLINE_REREAD_KEY, "unchanged_since_step"] {
+        let mut outline_payload = serde_json::json!({
+            "path": "src/agent/context.rs",
+            "content_returned": false,
+            "content_in_context": false,
+            "total_lines": source.lines().count(),
+            "prior_shown_line_range": [1, 189],
+            "note": "NO file content is returned by this read. `src/agent/context.rs` is unchanged since your whole-file read at turn 1. `symbols` is its outline: every item with its line number.",
+            "symbols": lines,
+            "symbols_form": "kind and name only; signatures elided",
+        });
+        outline_payload[marker_key] = serde_json::json!(1);
+        let payload_str = outline_payload.to_string();
+
+        let tight_budget = 160usize;
+        let cut = truncate_result("file_read", args, &payload_str, tight_budget);
+        let bisect = truncate_result_bisect("file_read", args, &payload_str, tight_budget);
+        assert_eq!(
+            cut, bisect,
+            "truncate_result and truncate_result_bisect must agree on outline payload ({marker_key})"
+        );
+        let cut_tokens = estimate_content_tokens(&cut);
+        assert!(
+            cut_tokens <= tight_budget,
+            "truncated outline ({cut_tokens}) exceeded {tight_budget}: {cut}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&cut).expect("valid JSON");
+        assert_eq!(v[COMPACTED_RESULT_KEY], "truncated");
+        assert!(
+            v.get("head").is_none(),
+            "must not fall back to raw head cut: {v}"
+        );
+        assert_eq!(v[marker_key], 1);
+        let kept = v["symbols"].as_array().expect("symbols array").len();
+        let omitted = v["symbols_omitted"].as_u64().expect("symbols_omitted set") as usize;
+        assert!(
+            omitted > 0 && kept < total_syms,
+            "kept={kept}, omitted={omitted}"
+        );
+        assert_eq!(kept + omitted, total_syms);
+        let note = v["note"].as_str().unwrap();
+        assert!(!note.contains("every item"), "{note}");
+        assert!(!note.contains("whole-file read"), "{note}");
+
+        // End-to-end stage-6 compaction when the latest tool result is an oversized outline payload.
+        let mut msgs = vec![
+            Message::system("sys"),
+            Message::user("inspect context.rs"),
+            native_call(
+                "o_latest",
+                "file_read",
+                serde_json::json!({"path": "src/agent/context.rs"}),
+            ),
+            Message::tool(payload_str.clone(), "o_latest"),
+        ];
+        let before = estimate_messages_tokens(&msgs);
+        let target_budget = before - 80;
+        let report = compact_tool_results_to_budget(
+            &mut msgs,
+            target_budget,
+            RECENT_RESULTS_KEPT_INTACT,
+            stub_token_budget(target_budget),
+            &|_| None,
+        )
+        .expect("stage 6 must shrink oversized outline");
+        assert_eq!(report.truncated, vec!["file_read src/agent/context.rs"]);
+        assert!(estimate_messages_tokens(&msgs) <= target_budget);
+        let stage6_v: serde_json::Value =
+            serde_json::from_str(msgs[3].content.text()).expect("valid stage-6 outline JSON");
+        assert!(stage6_v.get("head").is_none(), "{stage6_v}");
+        assert!(
+            stage6_v["symbols_omitted"].as_u64().unwrap() > 0,
+            "{stage6_v}"
+        );
+        let stage6_note = stage6_v["note"].as_str().unwrap();
+        assert!(!stage6_note.contains("every item"), "{stage6_note}");
+        assert!(!stage6_note.contains("whole-file read"), "{stage6_note}");
+    }
+}
+
+#[test]
+fn delivered_file_read_span_and_stubs_clamp_short_body_and_inflated_shown_range() {
+    let short = serde_json::json!({
+        "content": "l1\nl2\nl3",
+        "total_lines": 12
+    });
+    let span_short = delivered_file_read_span(&serde_json::json!({"path": "src/s.rs"}), &short)
+        .expect("delivers clamped span");
+    assert_eq!(span_short.presence_range, Some((1, 3)));
+    assert_eq!(span_short.ledger_range, Some((1, 3)));
+    assert!(!span_short.whole_file);
+
+    let stub_short: serde_json::Value = serde_json::from_str(&build_stub(
+        "file_read",
+        r#"{"path":"src/s.rs"}"#,
+        &short.to_string(),
+        350,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(stub_short["line_range"], serde_json::json!([1, 3]));
+    assert!(stub_short.get("whole_read").is_none(), "{stub_short}");
+
+    let shown = serde_json::json!({
+        "content": "x",
+        "total_lines": 900,
+        "shown_line_range": [1, 300]
+    });
+    let span_shown = delivered_file_read_span(&serde_json::json!({"path": "src/b.rs"}), &shown)
+        .expect("delivers clamped shown span");
+    assert_eq!(span_shown.presence_range, Some((1, 1)));
+    assert_eq!(span_shown.ledger_range, Some((1, 1)));
+    assert!(!span_shown.whole_file);
+
+    let stub_shown: serde_json::Value = serde_json::from_str(&build_stub(
+        "file_read",
+        r#"{"path":"src/b.rs"}"#,
+        &shown.to_string(),
+        350,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(stub_shown["line_range"], serde_json::json!([1, 1]));
+    assert!(stub_shown.get("whole_read").is_none(), "{stub_shown}");
 }

@@ -5,11 +5,108 @@ use anyhow::{anyhow, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, info};
 
 use super::temporal::TemporalRecord;
 use crate::analysis::vector_store::{EmbeddingProvider, TfIdfEmbeddingProvider, VectorIndex};
+
+const STORE_MANIFEST_FILENAME: &str = ".store_manifest.v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct StoreManifest {
+    schema_version: u32,
+    generation: u64,
+}
+
+/// Typed error returned when an independent [`LongTermStore`] instance attempts
+/// to compact against a stale generation after another instance advanced the
+/// on-disk store generation.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "consolidation store generation conflict in {}: expected generation {expected_generation}, found on-disk generation {on_disk_generation}",
+    storage_dir.display()
+)]
+pub struct GenerationConflictError {
+    pub storage_dir: std::path::PathBuf,
+    pub expected_generation: u64,
+    pub on_disk_generation: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CommitState {
+    local_seq: u64,
+    opened_disk_generation: Option<u64>,
+    synced_disk_generation: Option<u64>,
+}
+
+fn read_on_disk_generation_unlocked(storage_dir: &std::path::Path) -> Result<u64> {
+    let manifest_path = storage_dir.join(STORE_MANIFEST_FILENAME);
+    match std::fs::symlink_metadata(&manifest_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(anyhow!(
+            "Failed to inspect consolidation generation manifest {}: {e}",
+            manifest_path.display()
+        )),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(anyhow!(
+                    "Refusing symlink or non-regular consolidation generation manifest {}",
+                    manifest_path.display()
+                ));
+            }
+            let raw = crate::tools::file::read_to_string_capped(&manifest_path, 64 * 1024)
+                .map_err(|e| {
+                    anyhow!(
+                        "Failed to read consolidation generation manifest {}: {e}",
+                        manifest_path.display()
+                    )
+                })?;
+            let parsed: StoreManifest = serde_json::from_str(&raw).map_err(|e| {
+                anyhow!(
+                    "Corrupt consolidation generation manifest {}: {e}",
+                    manifest_path.display()
+                )
+            })?;
+            Ok(parsed.generation)
+        }
+    }
+}
+
+fn write_on_disk_generation_unlocked(storage_dir: &std::path::Path, generation: u64) -> Result<()> {
+    let manifest_path = storage_dir.join(STORE_MANIFEST_FILENAME);
+    match std::fs::symlink_metadata(&manifest_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(anyhow!(
+                "Failed to inspect consolidation generation manifest {}: {e}",
+                manifest_path.display()
+            ));
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(anyhow!(
+                "Refusing to overwrite symlink or non-regular consolidation generation manifest {}",
+                manifest_path.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let payload = serde_json::to_vec_pretty(&StoreManifest {
+        schema_version: 1,
+        generation,
+    })
+    .map_err(|e| anyhow!("Failed to serialize consolidation generation manifest: {e}"))?;
+    crate::session::checkpoint::write_bytes_atomically(&manifest_path, &payload, 0o600).map_err(
+        |e| {
+            anyhow!(
+                "Failed to persist consolidation generation manifest {}: {e}",
+                manifest_path.display()
+            )
+        },
+    )?;
+    Ok(())
+}
 
 /// Build a single text blob from a [`TemporalRecord`]'s compacted content
 /// for embedding purposes.  Concatenates the summary with key facts,
@@ -65,6 +162,14 @@ pub struct LongTermStore {
     storage_dir: std::path::PathBuf,
     /// Offline embedding provider (default: TfIdf).
     embedder: Arc<dyn EmbeddingProvider>,
+    /// Serializes async `store` / `append` / `compact_records` / `index_existing` / auto-reindex
+    /// mutations so concurrent async operations cannot interleave stale index views with JSON writes.
+    async_op_lock: AsyncMutex<()>,
+    /// Process-wide path-keyed mutex serializing synchronous & multi-instance mutations on `storage_dir`.
+    process_dir_lock: Arc<StdMutex<()>>,
+    /// Synchronous commit mutex + local/on-disk generation tracking (never held across `.await`).
+    /// Always acquired BEFORE `embeddings` and `records` when publishing or snapshotting index state.
+    commit_lock: StdMutex<CommitState>,
     /// In-memory index: record_id -> embedding vector.
     embeddings: RwLock<HashMap<String, Vec<f32>>>,
     /// In-memory cache: record_id -> TemporalRecord.
@@ -72,6 +177,71 @@ pub struct LongTermStore {
     /// True only when the in-memory `embeddings` and `records` maps cover
     /// every persisted record in `storage_dir` without partial/failed embeds.
     index_complete: AtomicBool,
+}
+
+fn process_consolidation_dir_lock(storage_dir: &std::path::Path) -> Arc<StdMutex<()>> {
+    static DIR_LOCKS: std::sync::OnceLock<
+        StdMutex<HashMap<std::path::PathBuf, Arc<StdMutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let registry = DIR_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let key = std::fs::canonicalize(storage_dir).unwrap_or_else(|_| storage_dir.to_path_buf());
+    let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        map.entry(key)
+            .or_insert_with(|| Arc::new(StdMutex::new(()))),
+    )
+}
+
+#[cfg(unix)]
+struct DirFlockGuard {
+    file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for DirFlockGuard {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        unsafe {
+            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn acquire_storage_dir_flock(
+    storage_dir: &std::path::Path,
+    exclusive: bool,
+) -> Result<Option<DirFlockGuard>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let file = match opts.open(storage_dir) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(anyhow!(
+                "Failed to open consolidation storage directory {} for advisory lock: {e}",
+                storage_dir.display()
+            ));
+        }
+    };
+    let op = if exclusive {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_SH
+    };
+    let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(anyhow!(
+            "Failed to acquire advisory flock on consolidation storage directory {}: {err}",
+            storage_dir.display()
+        ));
+    }
+    Ok(Some(DirFlockGuard { file }))
 }
 
 impl LongTermStore {
@@ -88,14 +258,112 @@ impl LongTermStore {
         storage_dir: std::path::PathBuf,
         embedder: Arc<dyn EmbeddingProvider>,
     ) -> Self {
+        let process_dir_lock = process_consolidation_dir_lock(&storage_dir);
+        let opened_disk_generation = Self::peek_initial_generation(&storage_dir, &process_dir_lock);
         Self {
             collection_name: "consolidated".into(),
             storage_dir,
             embedder,
+            async_op_lock: AsyncMutex::new(()),
+            process_dir_lock,
+            commit_lock: StdMutex::new(CommitState {
+                local_seq: 0,
+                opened_disk_generation,
+                synced_disk_generation: None,
+            }),
             embeddings: RwLock::new(HashMap::new()),
             records: RwLock::new(HashMap::new()),
             index_complete: AtomicBool::new(false),
         }
+    }
+
+    fn peek_initial_generation(
+        storage_dir: &std::path::Path,
+        process_dir_lock: &Arc<StdMutex<()>>,
+    ) -> Option<u64> {
+        let _proc_guard = process_dir_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dir_exists = false;
+        for (idx, anc) in storage_dir.ancestors().enumerate() {
+            if anc.as_os_str().is_empty() {
+                break;
+            }
+            if is_macos_system_root_symlink(anc) {
+                if idx == 0 && std::fs::metadata(anc).is_ok_and(|m| m.is_dir()) {
+                    dir_exists = true;
+                }
+                continue;
+            }
+            match std::fs::symlink_metadata(anc) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return None;
+                    }
+                    if idx == 0 {
+                        dir_exists = true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            }
+        }
+        if !dir_exists {
+            return Some(0);
+        }
+        #[cfg(unix)]
+        let _dir_flock = acquire_storage_dir_flock(storage_dir, false).ok()?;
+        read_on_disk_generation_unlocked(storage_dir).ok()
+    }
+
+    /// Read the current monotonic generation persisted in the on-disk manifest
+    /// (`0` when the directory or manifest has not been created yet).
+    pub fn on_disk_generation(&self) -> Result<u64> {
+        let _proc_guard = self
+            .process_dir_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _commit_guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.validate_storage_dir()? {
+            return Ok(0);
+        }
+        #[cfg(unix)]
+        let _dir_flock = acquire_storage_dir_flock(&self.storage_dir, false)?;
+        read_on_disk_generation_unlocked(&self.storage_dir)
+    }
+
+    /// Return the on-disk generation currently synchronized with this instance's
+    /// in-memory state, if any.
+    pub fn synced_generation(&self) -> Option<u64> {
+        self.commit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .synced_disk_generation
+    }
+
+    fn needs_generation_refresh(&self) -> Result<bool> {
+        if !self.index_complete.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let _proc_guard = self
+            .process_dir_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let state = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.index_complete.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let dir_exists = self.validate_storage_dir()?;
+        let disk_gen = if dir_exists {
+            #[cfg(unix)]
+            let _dir_flock = acquire_storage_dir_flock(&self.storage_dir, false)?;
+            read_on_disk_generation_unlocked(&self.storage_dir)?
+        } else {
+            0
+        };
+        if state.synced_disk_generation != Some(disk_gen) {
+            self.index_complete.store(false, Ordering::Release);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Resolve a collision-free JSON path inside `storage_dir` for `record_id`.
@@ -223,73 +491,136 @@ impl LongTermStore {
         Ok(dir_exists)
     }
 
-    /// Store consolidated records.
+    /// Append a single consolidated record under the serialized store operation lock.
+    pub async fn append(&self, record: &TemporalRecord) -> Result<StoreResult> {
+        self.store(std::slice::from_ref(record)).await
+    }
+
+    /// Store consolidated records under the operation-level serialization lock.
     ///
     /// 1. Persist each record as a JSON file (disambiguating sanitized-ID collisions
     ///    so distinct IDs never overwrite one another or double-count `stored`).
-    /// 2. Embed each record's textual content and add it to the in-memory
-    ///    vector index for semantic retrieval.
+    /// 2. Embed each record's textual content and publish the batch atomically to
+    ///    the in-memory vector index ONLY when persistence and embedding succeed.
     pub async fn store(&self, records: &[TemporalRecord]) -> Result<StoreResult> {
-        let dir_exists = self.validate_storage_dir()?;
-        let was_index_complete = self.index_complete.load(Ordering::Acquire);
-        let had_existing_json = if was_index_complete || !dir_exists {
-            false
-        } else {
-            match std::fs::read_dir(&self.storage_dir) {
-                Ok(mut entries) => entries.any(|entry| match entry {
-                    Ok(e) => e.path().extension().and_then(|ext| ext.to_str()) == Some("json"),
-                    Err(_) => true,
-                }),
-                Err(_) => true,
-            }
-        };
+        let _async_guard = self.async_op_lock.lock().await;
+        self.store_locked(records).await
+    }
 
+    async fn store_locked(&self, records: &[TemporalRecord]) -> Result<StoreResult> {
+        self.validate_storage_dir()?;
         tokio::fs::create_dir_all(&self.storage_dir).await?;
         self.validate_storage_dir()?;
+
+        // If this instance previously built a complete index and another instance
+        // advanced the on-disk generation, reconcile/reload from the newer generation
+        // BEFORE applying this append so in-memory caches never drop peer writes.
+        if self.index_complete.load(Ordering::Acquire) && self.needs_generation_refresh()? {
+            self.index_existing_locked().await?;
+        }
 
         let mut errors = Vec::new();
         let mut persisted_by_id: HashMap<String, TemporalRecord> = HashMap::new();
         let mut persisted_order: Vec<String> = Vec::new();
 
-        for record in records {
-            let path = match self.resolve_record_path(&record.id) {
-                Ok(p) => p,
-                Err(e) => {
-                    errors.push(e);
-                    continue;
+        let (
+            index_matched_disk,
+            had_existing_json,
+            write_seq,
+            written_disk_gen,
+            was_complete_before,
+        ) = {
+            let _proc_guard = self
+                .process_dir_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut gen_guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.validate_storage_dir()?;
+            #[cfg(unix)]
+            let _dir_flock = acquire_storage_dir_flock(&self.storage_dir, true)?;
+
+            let disk_gen_before = read_on_disk_generation_unlocked(&self.storage_dir)?;
+            let was_complete = self.index_complete.load(Ordering::Acquire);
+            let matched_disk =
+                was_complete && gen_guard.synced_disk_generation == Some(disk_gen_before);
+            let had_existing = if matched_disk {
+                false
+            } else {
+                match std::fs::read_dir(&self.storage_dir) {
+                    Ok(mut entries) => entries.any(|entry| match entry {
+                        Ok(e) => e.path().extension().and_then(|ext| ext.to_str()) == Some("json"),
+                        Err(_) => true,
+                    }),
+                    Err(_) => true,
                 }
             };
 
-            match serde_json::to_string_pretty(record) {
-                Ok(json) => {
-                    if let Err(e) = crate::session::checkpoint::write_bytes_atomically(
-                        &path,
-                        json.as_bytes(),
-                        0o600,
-                    ) {
-                        errors.push(format!("Failed to write {}: {e}", record.id));
-                    } else {
-                        if !persisted_by_id.contains_key(&record.id) {
-                            persisted_order.push(record.id.clone());
+            for record in records {
+                let path = match self.resolve_record_path(&record.id) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        errors.push(e);
+                        continue;
+                    }
+                };
+
+                match serde_json::to_string_pretty(record) {
+                    Ok(json) => {
+                        if let Err(e) = crate::session::checkpoint::write_bytes_atomically(
+                            &path,
+                            json.as_bytes(),
+                            0o600,
+                        ) {
+                            errors.push(format!("Failed to write {}: {e}", record.id));
+                        } else {
+                            if !persisted_by_id.contains_key(&record.id) {
+                                persisted_order.push(record.id.clone());
+                            }
+                            persisted_by_id.insert(record.id.clone(), record.clone());
+                            debug!(
+                                record_id = %record.id,
+                                sources = record.source_ids.len(),
+                                "Stored consolidated record"
+                            );
                         }
-                        persisted_by_id.insert(record.id.clone(), record.clone());
-                        debug!(
-                            record_id = %record.id,
-                            sources = record.source_ids.len(),
-                            "Stored consolidated record"
-                        );
+                    }
+                    Err(e) => {
+                        errors.push(format!("Failed to serialize {}: {e}", record.id));
                     }
                 }
-                Err(e) => {
-                    errors.push(format!("Failed to serialize {}: {e}", record.id));
-                }
             }
-        }
+
+            let mut target_disk_gen = disk_gen_before;
+            if !persisted_by_id.is_empty() {
+                let next_gen = disk_gen_before
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("Consolidation store generation overflow"))?;
+                write_on_disk_generation_unlocked(&self.storage_dir, next_gen)?;
+                target_disk_gen = next_gen;
+                gen_guard.opened_disk_generation = Some(next_gen);
+                gen_guard.synced_disk_generation = Some(next_gen);
+            }
+            if !persisted_by_id.is_empty() || !errors.is_empty() {
+                gen_guard.local_seq = gen_guard.local_seq.wrapping_add(1);
+                // Mark index incomplete while awaiting embeddings so concurrent readers never observe
+                // on-disk records absent from the in-memory index as "complete".
+                self.index_complete.store(false, Ordering::Release);
+            }
+            (
+                matched_disk,
+                had_existing,
+                gen_guard.local_seq,
+                target_disk_gen,
+                was_complete,
+            )
+        };
 
         let stored = persisted_by_id.len();
         let mut embed_failed = false;
+        let mut staged_embeddings: HashMap<String, Vec<f32>> =
+            HashMap::with_capacity(persisted_order.len());
 
-        // Index persisted records into the in-memory vector store for retrieval.
+        // Stage embeddings before committing so a partial embed or write failure never leaves a half-updated index.
         for id in &persisted_order {
             let Some(record) = persisted_by_id.get(id) else {
                 continue;
@@ -297,10 +628,7 @@ impl LongTermStore {
             let text = record_text(record);
             match self.embedder.embed(&text).await {
                 Ok(embedding) => {
-                    let mut emb_map = self.embeddings.write().unwrap_or_else(|e| e.into_inner());
-                    let mut rec_map = self.records.write().unwrap_or_else(|e| e.into_inner());
-                    emb_map.insert(record.id.clone(), embedding);
-                    rec_map.insert(record.id.clone(), record.clone());
+                    staged_embeddings.insert(record.id.clone(), embedding);
                 }
                 Err(e) => {
                     embed_failed = true;
@@ -309,10 +637,47 @@ impl LongTermStore {
             }
         }
 
-        if !errors.is_empty() || embed_failed || (!was_index_complete && had_existing_json) {
-            self.index_complete.store(false, Ordering::Release);
-        } else {
-            self.index_complete.store(true, Ordering::Release);
+        let mut needs_full_reconcile = false;
+        {
+            let _proc_guard = self
+                .process_dir_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut gen_guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(unix)]
+            let _dir_flock = acquire_storage_dir_flock(&self.storage_dir, false)?;
+            let current_disk_gen = read_on_disk_generation_unlocked(&self.storage_dir)?;
+            if errors.is_empty()
+                && !embed_failed
+                && gen_guard.local_seq == write_seq
+                && current_disk_gen == written_disk_gen
+            {
+                let mut emb_map = self.embeddings.write().unwrap_or_else(|e| e.into_inner());
+                let mut rec_map = self.records.write().unwrap_or_else(|e| e.into_inner());
+                for (id, emb) in staged_embeddings {
+                    emb_map.insert(id, emb);
+                }
+                for (id, rec) in persisted_by_id {
+                    rec_map.insert(id, rec);
+                }
+                gen_guard.local_seq = gen_guard.local_seq.wrapping_add(1);
+                gen_guard.synced_disk_generation = Some(current_disk_gen);
+                gen_guard.opened_disk_generation = Some(current_disk_gen);
+                if !index_matched_disk && had_existing_json {
+                    self.index_complete.store(false, Ordering::Release);
+                    needs_full_reconcile = was_complete_before;
+                } else {
+                    self.index_complete.store(true, Ordering::Release);
+                }
+            } else {
+                self.index_complete.store(false, Ordering::Release);
+                if errors.is_empty() && !embed_failed && was_complete_before {
+                    needs_full_reconcile = true;
+                }
+            }
+        }
+        if needs_full_reconcile {
+            self.index_existing_locked().await?;
         }
 
         info!(
@@ -337,13 +702,215 @@ impl LongTermStore {
         })
     }
 
-    pub(crate) const MAX_LOADED_FILES: usize = 512;
-    #[cfg(test)]
-    pub(crate) const MAX_INDEXED_RECORDS: usize = 256;
+    /// Atomically compact `superseded_ids` into `replacement_records` under a single
+    /// serialized operation lock so concurrent `index_existing`, `retrieve`, or `store`
+    /// calls never observe an intermediate half-compacted view, propagating any I/O,
+    /// parse, or embedding failure as `Result::Err`.
+    pub async fn compact_records(
+        &self,
+        superseded_ids: &[String],
+        replacement_records: &[TemporalRecord],
+    ) -> Result<StoreResult> {
+        let _async_guard = self.async_op_lock.lock().await;
+        self.validate_storage_dir()?;
+
+        // 1. Pre-compute embeddings for replacement records BEFORE touching disk so an
+        //    embedder failure aborts compaction cleanly without deleting superseded files.
+        let mut staged_embeddings: HashMap<String, Vec<f32>> =
+            HashMap::with_capacity(replacement_records.len());
+        let mut staged_records: HashMap<String, TemporalRecord> =
+            HashMap::with_capacity(replacement_records.len());
+        for rec in replacement_records {
+            if sanitize_record_id(&rec.id).is_empty() {
+                return Err(anyhow!("Compaction replacement record ID cannot be empty"));
+            }
+            let emb = self.embedder.embed(&record_text(rec)).await.map_err(|e| {
+                anyhow!(
+                    "LongTermStore::compact_records failed embedding '{}': {e}",
+                    rec.id
+                )
+            })?;
+            staged_embeddings.insert(rec.id.clone(), emb);
+            staged_records.insert(rec.id.clone(), rec.clone());
+        }
+
+        if !replacement_records.is_empty() {
+            tokio::fs::create_dir_all(&self.storage_dir).await?;
+        }
+
+        let _proc_guard = self
+            .process_dir_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut gen_guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let dir_exists = self.validate_storage_dir()?;
+        #[cfg(unix)]
+        let _dir_flock = if dir_exists {
+            acquire_storage_dir_flock(&self.storage_dir, true)?
+        } else {
+            None
+        };
+
+        // Cross-instance generation check under LOCK_EX: fail closed with a typed
+        // GenerationConflictError if another instance advanced the on-disk generation
+        // past the generation this instance observed/indexed, so a stale instance can
+        // NEVER clobber a newer generation.
+        let on_disk_gen = if dir_exists {
+            read_on_disk_generation_unlocked(&self.storage_dir)?
+        } else {
+            0
+        };
+        if let Some(expected_gen) = gen_guard
+            .synced_disk_generation
+            .or(gen_guard.opened_disk_generation)
+        {
+            if expected_gen != on_disk_gen {
+                self.index_complete.store(false, Ordering::Release);
+                return Err(anyhow::Error::new(GenerationConflictError {
+                    storage_dir: self.storage_dir.clone(),
+                    expected_generation: expected_gen,
+                    on_disk_generation: on_disk_gen,
+                }));
+            }
+        }
+
+        let ids_to_unlink: Vec<String> = superseded_ids
+            .iter()
+            .filter(|id| !staged_records.contains_key(id.as_str()))
+            .cloned()
+            .collect();
+
+        // 2. Pre-validate all superseded candidates and replacement targets BEFORE mutating disk.
+        let unlink_plan = if dir_exists {
+            self.plan_verified_removals(&ids_to_unlink)?
+        } else {
+            for id in &ids_to_unlink {
+                if sanitize_record_id(id).is_empty() {
+                    return Err(anyhow!("Cannot compact empty/invalid record ID '{id}'"));
+                }
+            }
+            Vec::new()
+        };
+
+        let mut write_targets: Vec<(std::path::PathBuf, Vec<u8>, String)> =
+            Vec::with_capacity(replacement_records.len());
+        for rec in replacement_records {
+            let path = self
+                .resolve_record_path(&rec.id)
+                .map_err(|e| anyhow!("Compaction target validation failed: {e}"))?;
+            let json = serde_json::to_vec_pretty(rec)
+                .map_err(|e| anyhow!("Failed to serialize '{}': {e}", rec.id))?;
+            write_targets.push((path, json, rec.id.clone()));
+        }
+
+        let was_index_complete = self.index_complete.load(Ordering::Acquire)
+            && gen_guard.synced_disk_generation == Some(on_disk_gen);
+        let had_existing_json = if was_index_complete || !dir_exists {
+            false
+        } else {
+            match std::fs::read_dir(&self.storage_dir) {
+                Ok(mut entries) => entries.any(|entry| match entry {
+                    Ok(e) => e.path().extension().and_then(|ext| ext.to_str()) == Some("json"),
+                    Err(_) => true,
+                }),
+                Err(_) => true,
+            }
+        };
+
+        // 3. Persist replacement files first so disk never has a window with neither old nor new records.
+        let mut written_paths: Vec<std::path::PathBuf> = Vec::with_capacity(write_targets.len());
+        for (path, bytes, id) in &write_targets {
+            if let Err(err) = crate::session::checkpoint::write_bytes_atomically(path, bytes, 0o600)
+            {
+                self.index_complete.store(false, Ordering::Release);
+                return Err(anyhow!(
+                    "LongTermStore::compact_records failed writing '{id}' ({}): {err}",
+                    path.display()
+                ));
+            }
+            written_paths.push(path.clone());
+        }
+
+        // 4. Unlink superseded files (excluding any path we just wrote).
+        let mut unlinked_any = false;
+        for (_id, paths) in &unlink_plan {
+            for path in paths {
+                if written_paths.iter().any(|w| w == path) {
+                    continue;
+                }
+                match std::fs::remove_file(path) {
+                    Ok(()) => unlinked_any = true,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        self.index_complete.store(false, Ordering::Release);
+                        return Err(anyhow!(
+                            "LongTermStore::compact_records failed unlinking superseded {}: {err}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 5. Advance persisted manifest generation under LOCK_EX whenever disk mutated.
+        let mut next_disk_gen = on_disk_gen;
+        if dir_exists && (!written_paths.is_empty() || unlinked_any) {
+            next_disk_gen = on_disk_gen
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("Consolidation store generation overflow"))?;
+            write_on_disk_generation_unlocked(&self.storage_dir, next_disk_gen)?;
+        }
+
+        // 6. Commit in-memory index + cache atomically.
+        let stored = staged_records.len();
+        {
+            let mut emb_map = self.embeddings.write().unwrap_or_else(|e| e.into_inner());
+            let mut rec_map = self.records.write().unwrap_or_else(|e| e.into_inner());
+            for id in &ids_to_unlink {
+                emb_map.remove(id);
+                rec_map.remove(id);
+            }
+            for (id, emb) in staged_embeddings {
+                emb_map.insert(id, emb);
+            }
+            for (id, rec) in staged_records {
+                rec_map.insert(id, rec);
+            }
+            gen_guard.local_seq = gen_guard.local_seq.wrapping_add(1);
+            gen_guard.opened_disk_generation = Some(next_disk_gen);
+            gen_guard.synced_disk_generation = Some(next_disk_gen);
+            if !was_index_complete && had_existing_json {
+                self.index_complete.store(false, Ordering::Release);
+            } else {
+                self.index_complete.store(true, Ordering::Release);
+            }
+        }
+
+        Ok(StoreResult {
+            stored,
+            errors: Vec::new(),
+            collection: self.collection_name.clone(),
+        })
+    }
+
+    pub const MAX_LOADED_FILES: usize = 512;
+
+    /// Number of records currently held in the in-memory vector retrieval index.
+    pub fn indexed_record_count(&self) -> usize {
+        self.embeddings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
 
     /// Load all stored records from disk (bounded to the 512 most recently modified files),
     /// returning explicit counts of skipped/corrupt entries and truncation status.
     pub fn load_all_report(&self) -> Result<LoadAllReport> {
+        let _proc_guard = self
+            .process_dir_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _commit_guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut records = Vec::new();
         let mut skipped_errors = 0usize;
         let mut truncated = false;
@@ -355,6 +922,9 @@ impl LongTermStore {
                 truncated,
             });
         }
+
+        #[cfg(unix)]
+        let _dir_flock = acquire_storage_dir_flock(&self.storage_dir, false)?;
 
         let mut json_entries: Vec<(std::path::PathBuf, std::time::SystemTime)> = Vec::new();
         for entry_res in std::fs::read_dir(&self.storage_dir)? {
@@ -465,77 +1035,224 @@ impl LongTermStore {
             .collect())
     }
 
-    /// Remove superseded records by ID from disk and in-memory caches,
-    /// verifying stored `record.id` before unlinking so disambiguated collisions
-    /// never delete a sibling record.
-    pub fn remove_records(&self, ids: &[String]) {
-        if ids.is_empty() {
-            return;
-        }
-        {
-            let mut emb_map = self.embeddings.write().unwrap_or_else(|e| e.into_inner());
-            let mut rec_map = self.records.write().unwrap_or_else(|e| e.into_inner());
-            for id in ids {
-                emb_map.remove(id);
-                rec_map.remove(id);
-            }
-        }
-        match self.validate_storage_dir() {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(e) => {
-                self.index_complete.store(false, Ordering::Release);
-                tracing::warn!(
-                    "Refusing to remove records from invalid consolidation storage dir {}: {e}",
-                    self.storage_dir.display()
-                );
-                return;
-            }
-        }
+    fn plan_verified_removals(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<(String, Vec<std::path::PathBuf>)>> {
+        let mut plan = Vec::with_capacity(ids.len());
         for id in ids {
             let safe_id = sanitize_record_id(id);
+            if safe_id.is_empty() {
+                return Err(anyhow!("Refusing to remove empty/invalid record ID '{id}'"));
+            }
             let candidates = [
                 self.storage_dir.join(format!("{safe_id}.json")),
                 self.storage_dir
                     .join(format!("{}.json", disambiguated_record_stem(id))),
             ];
-            for path in candidates {
-                match std::fs::symlink_metadata(&path) {
+            let mut matching_paths = Vec::new();
+            for path in &candidates {
+                match std::fs::symlink_metadata(path) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(_) => {
-                        self.index_complete.store(false, Ordering::Release);
-                        continue;
+                    Err(e) => {
+                        return Err(anyhow!(
+                            "Failed to inspect candidate record {} for '{id}': {e}",
+                            path.display()
+                        ));
                     }
                     Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-                        self.index_complete.store(false, Ordering::Release);
-                        continue;
+                        return Err(anyhow!(
+                            "Refusing symlink or non-regular record file {} for '{id}'",
+                            path.display()
+                        ));
                     }
                     Ok(_) => {}
                 }
-                let Ok(raw) = crate::tools::file::read_to_string_capped(
-                    &path,
+                let raw = crate::tools::file::read_to_string_capped(
+                    path,
                     crate::tools::file::MAX_SOURCE_READ_SIZE,
-                ) else {
-                    self.index_complete.store(false, Ordering::Release);
-                    continue;
-                };
-                let Ok(parsed) = serde_json::from_str::<TemporalRecord>(&raw) else {
-                    self.index_complete.store(false, Ordering::Release);
-                    continue;
-                };
-                if &parsed.id != id {
-                    continue;
-                }
-                if let Err(e) = std::fs::remove_file(&path) {
-                    if e.kind() != std::io::ErrorKind::NotFound {
-                        self.index_complete.store(false, Ordering::Release);
-                        tracing::warn!(
-                            "Failed to remove superseded record {}: {e}",
-                            path.display()
-                        );
-                    }
+                )
+                .map_err(|e| {
+                    anyhow!(
+                        "Failed to read candidate record {} for '{id}': {e}",
+                        path.display()
+                    )
+                })?;
+                let parsed = serde_json::from_str::<TemporalRecord>(&raw).map_err(|e| {
+                    anyhow!(
+                        "Failed to parse candidate record {} for '{id}': {e}",
+                        path.display()
+                    )
+                })?;
+                if &parsed.id == id {
+                    matching_paths.push(path.clone());
                 }
             }
+            plan.push((id.clone(), matching_paths));
+        }
+        Ok(plan)
+    }
+
+    /// Fallibly remove superseded records by ID from disk and in-memory caches under
+    /// the serialized commit + advisory directory lock, propagating any validation,
+    /// parse, symlink, or unlink error as `Result::Err` without leaving stale partial caches.
+    pub fn try_remove_records(&self, ids: &[String]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let _proc_guard = self
+            .process_dir_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut gen_guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let dir_exists = match self.validate_storage_dir() {
+            Ok(exists) => exists,
+            Err(e) => {
+                self.index_complete.store(false, Ordering::Release);
+                return Err(e);
+            }
+        };
+
+        if !dir_exists {
+            let mut valid_ids = Vec::with_capacity(ids.len());
+            for id in ids {
+                if sanitize_record_id(id).is_empty() {
+                    self.index_complete.store(false, Ordering::Release);
+                    return Err(anyhow!("Refusing to remove empty/invalid record ID '{id}'"));
+                }
+                valid_ids.push(id);
+            }
+            self.index_complete.store(false, Ordering::Release);
+            let mut emb_map = self.embeddings.write().unwrap_or_else(|e| e.into_inner());
+            let mut rec_map = self.records.write().unwrap_or_else(|e| e.into_inner());
+            let mut removed = 0usize;
+            for id in valid_ids {
+                let r1 = emb_map.remove(id).is_some();
+                let r2 = rec_map.remove(id).is_some();
+                if r1 || r2 {
+                    removed += 1;
+                }
+            }
+            gen_guard.local_seq = gen_guard.local_seq.wrapping_add(1);
+            return Ok(removed);
+        }
+
+        #[cfg(unix)]
+        let _dir_flock = match acquire_storage_dir_flock(&self.storage_dir, true) {
+            Ok(g) => g,
+            Err(e) => {
+                self.index_complete.store(false, Ordering::Release);
+                return Err(e);
+            }
+        };
+
+        let disk_gen_before = match read_on_disk_generation_unlocked(&self.storage_dir) {
+            Ok(g) => g,
+            Err(e) => {
+                self.index_complete.store(false, Ordering::Release);
+                return Err(e);
+            }
+        };
+        let was_index_complete = self.index_complete.swap(false, Ordering::AcqRel)
+            && gen_guard.synced_disk_generation == Some(disk_gen_before);
+        let mut unlinked_ids = Vec::with_capacity(ids.len());
+        let mut errors = Vec::new();
+        let mut removed_count = 0usize;
+
+        for id in ids {
+            match self.plan_verified_removals(std::slice::from_ref(id)) {
+                Ok(single_plan) => {
+                    let mut unlink_failed = false;
+                    let mut unlinked_any = false;
+                    for (_planned_id, paths) in single_plan {
+                        for path in paths {
+                            match std::fs::remove_file(&path) {
+                                Ok(()) => unlinked_any = true,
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => {
+                                    unlink_failed = true;
+                                    errors.push(format!(
+                                        "Failed to remove superseded record {}: {e}",
+                                        path.display()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if !unlink_failed {
+                        if unlinked_any {
+                            removed_count += 1;
+                        }
+                        unlinked_ids.push(id.clone());
+                    }
+                }
+                Err(err) => {
+                    errors.push(err.to_string());
+                }
+            }
+        }
+
+        let mut next_disk_gen = disk_gen_before;
+        if removed_count > 0 {
+            match disk_gen_before
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("Consolidation store generation overflow"))
+                .and_then(|g| {
+                    write_on_disk_generation_unlocked(&self.storage_dir, g)?;
+                    Ok(g)
+                }) {
+                Ok(g) => {
+                    next_disk_gen = g;
+                    gen_guard.opened_disk_generation = Some(g);
+                }
+                Err(err) => {
+                    errors.push(err.to_string());
+                }
+            }
+        }
+
+        if !unlinked_ids.is_empty() {
+            let mut emb_map = self.embeddings.write().unwrap_or_else(|e| e.into_inner());
+            let mut rec_map = self.records.write().unwrap_or_else(|e| e.into_inner());
+            for id in &unlinked_ids {
+                emb_map.remove(id);
+                rec_map.remove(id);
+            }
+        }
+        gen_guard.local_seq = gen_guard.local_seq.wrapping_add(1);
+
+        if errors.is_empty() {
+            if was_index_complete {
+                gen_guard.synced_disk_generation = Some(next_disk_gen);
+                self.index_complete.store(true, Ordering::Release);
+            } else {
+                self.index_complete.store(false, Ordering::Release);
+            }
+            Ok(removed_count)
+        } else {
+            self.index_complete.store(false, Ordering::Release);
+            Err(anyhow!(
+                "LongTermStore::try_remove_records failed in {}: {}",
+                self.storage_dir.display(),
+                errors.join("; ")
+            ))
+        }
+    }
+
+    /// Remove superseded records by ID from disk and in-memory caches,
+    /// validating `storage_dir` and candidate paths BEFORE mutating in-memory maps
+    /// and verifying stored `record.id` before unlinking so disambiguated collisions
+    /// never delete a sibling record.
+    ///
+    /// Prefer [`Self::try_remove_records`] or [`Self::compact_records`] when callers
+    /// need explicit `Result` propagation.
+    pub fn remove_records(&self, ids: &[String]) {
+        if let Err(err) = self.try_remove_records(ids) {
+            tracing::warn!(
+                "LongTermStore::remove_records encountered error in {}: {err}",
+                self.storage_dir.display()
+            );
         }
     }
 
@@ -543,10 +1260,25 @@ impl LongTermStore {
     /// omission, failing closed if any `.json` file is unreadable, symlinked, or
     /// fails deserialization.
     fn load_all_strict(&self) -> Result<Vec<TemporalRecord>> {
+        let (records, _, _) = self.load_all_strict_with_generation()?;
+        Ok(records)
+    }
+
+    fn load_all_strict_with_generation(&self) -> Result<(Vec<TemporalRecord>, u64, u64)> {
+        let _proc_guard = self
+            .process_dir_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let gen_guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot_local_seq = gen_guard.local_seq;
         let mut records = Vec::new();
         if !self.validate_storage_dir()? {
-            return Ok(records);
+            return Ok((records, snapshot_local_seq, 0));
         }
+
+        #[cfg(unix)]
+        let _dir_flock = acquire_storage_dir_flock(&self.storage_dir, false)?;
+        let snapshot_disk_gen = read_on_disk_generation_unlocked(&self.storage_dir)?;
 
         for entry in std::fs::read_dir(&self.storage_dir)? {
             let entry = entry?;
@@ -574,46 +1306,92 @@ impl LongTermStore {
         records.sort_by(|a, b| {
             a.sequence_order
                 .cmp(&b.sequence_order)
+                .then_with(|| a.created_at.cmp(&b.created_at))
                 .then_with(|| a.id.cmp(&b.id))
         });
-        Ok(records)
+        Ok((records, snapshot_local_seq, snapshot_disk_gen))
     }
 
     /// Index all persisted records from disk into the in-memory vector index.
     ///
-    /// Indexes every persisted record (never silently dropping records past 256)
-    /// and returns an error without publishing a partial index if any persisted
-    /// record cannot be read, parsed, or embedded.
+    /// Serialized under `async_op_lock` and `commit_lock` so concurrent `store`,
+    /// `compact_records`, `try_remove_records`, or `retrieve` calls cannot interleave
+    /// stale index snapshots with on-disk JSON mutations. Strictly validates every
+    /// persisted `.json` file on disk via `Self::load_all_strict` (failing closed without
+    /// publishing a partial index if any file is corrupt, unreadable, or symlinked).
     pub async fn index_existing(&self) -> Result<usize> {
+        let _async_guard = self.async_op_lock.lock().await;
+        self.index_existing_locked().await
+    }
+
+    async fn index_existing_locked(&self) -> Result<usize> {
+        const MAX_GENERATION_RETRIES: usize = 3;
         self.index_complete.store(false, Ordering::Release);
-        let records = self.load_all_strict()?;
-        let mut new_embeddings = HashMap::with_capacity(records.len());
-        let mut new_records = HashMap::with_capacity(records.len());
 
-        for record in &records {
-            let text = record_text(record);
-            let embedding = self.embedder.embed(&text).await.map_err(|e| {
-                anyhow!(
-                    "Failed to embed persisted record '{}' during index_existing: {}",
-                    record.id,
-                    e
-                )
-            })?;
-            new_embeddings.insert(record.id.clone(), embedding);
-            new_records.insert(record.id.clone(), record.clone());
+        for attempt in 0..=MAX_GENERATION_RETRIES {
+            let (records, snapshot_local_seq, snapshot_disk_gen) =
+                self.load_all_strict_with_generation()?;
+            let mut new_embeddings = HashMap::with_capacity(records.len());
+            let mut new_records = HashMap::with_capacity(records.len());
+
+            for record in &records {
+                let text = record_text(record);
+                let embedding = self.embedder.embed(&text).await.map_err(|e| {
+                    anyhow!(
+                        "Failed to embed persisted record '{}' during index_existing: {}",
+                        record.id,
+                        e
+                    )
+                })?;
+                new_embeddings.insert(record.id.clone(), embedding);
+                new_records.insert(record.id.clone(), record.clone());
+            }
+
+            let indexed = new_embeddings.len();
+            let committed = {
+                let _proc_guard = self
+                    .process_dir_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut gen_guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let dir_exists = self.validate_storage_dir()?;
+                let current_disk_gen = if dir_exists {
+                    #[cfg(unix)]
+                    let _dir_flock = acquire_storage_dir_flock(&self.storage_dir, false)?;
+                    read_on_disk_generation_unlocked(&self.storage_dir)?
+                } else {
+                    0
+                };
+                if gen_guard.local_seq != snapshot_local_seq
+                    || current_disk_gen != snapshot_disk_gen
+                {
+                    false
+                } else {
+                    let mut emb_map = self.embeddings.write().unwrap_or_else(|e| e.into_inner());
+                    let mut rec_map = self.records.write().unwrap_or_else(|e| e.into_inner());
+                    *emb_map = new_embeddings;
+                    *rec_map = new_records;
+                    gen_guard.local_seq = gen_guard.local_seq.wrapping_add(1);
+                    gen_guard.synced_disk_generation = Some(snapshot_disk_gen);
+                    gen_guard.opened_disk_generation = Some(snapshot_disk_gen);
+                    self.index_complete.store(true, Ordering::Release);
+                    true
+                }
+            };
+
+            if committed {
+                info!("Indexed {} existing records for retrieval", indexed);
+                return Ok(indexed);
+            }
+            if attempt == MAX_GENERATION_RETRIES {
+                self.index_complete.store(false, Ordering::Release);
+                return Err(anyhow!(
+                    "LongTermStore::index_existing aborted after concurrent mutation contention in {}",
+                    self.storage_dir.display()
+                ));
+            }
         }
-
-        let indexed = new_embeddings.len();
-        {
-            let mut emb_map = self.embeddings.write().unwrap_or_else(|e| e.into_inner());
-            let mut rec_map = self.records.write().unwrap_or_else(|e| e.into_inner());
-            *emb_map = new_embeddings;
-            *rec_map = new_records;
-            self.index_complete.store(true, Ordering::Release);
-        }
-
-        info!("Indexed {} existing records for retrieval", indexed);
-        Ok(indexed)
+        unreachable!("loop either returns or errors on MAX_GENERATION_RETRIES")
     }
 
     /// Hybrid retrieval: semantic vector search + causal-graph expansion.
@@ -642,18 +1420,22 @@ impl LongTermStore {
             return Ok(Vec::new());
         }
 
-        // Rebuild the in-memory index whenever it is not known to be complete
-        // (e.g. fresh process startup, prior partial embed failure in `store` or
-        // `index_existing`, or a failed unlink in `remove_records`).
-        if !self.index_complete.load(Ordering::Acquire) {
-            self.index_existing().await?;
-        }
-
         // Embed the query with the same offline embedder.
         let query_embedding = self.embedder.embed(query).await?;
 
-        // Compute cosine similarity for all indexed records.
+        // Serialize against in-flight `store` / `compact_records` / `index_existing` so we never
+        // observe an intermediate disk-vs-index transition, and rebuild when `!index_complete`
+        // OR when another `LongTermStore` instance advanced the on-disk generation!
+        let _async_guard = self.async_op_lock.lock().await;
+        if self.needs_generation_refresh()? {
+            self.index_existing_locked().await?;
+        }
+
+        // Hold `commit_lock`, `embeddings.read()`, and `records.read()` together in canonical order
+        // so semantic hits and 1-hop causal neighbors are evaluated on a single atomic snapshot.
+        let _commit_guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let emb_map = self.embeddings.read().unwrap_or_else(|e| e.into_inner());
+        let rec_map = self.records.read().unwrap_or_else(|e| e.into_inner());
 
         let mut scored: Vec<(String, f32)> = emb_map
             .iter()
@@ -669,15 +1451,11 @@ impl LongTermStore {
         // Take top-k semantic hits.
         let semantic_hits: Vec<(String, f32)> = scored.into_iter().take(k).collect();
 
-        drop(emb_map);
-
         // Collect semantic hit IDs (ordered by similarity).
         let mut result_ids: Vec<String> = semantic_hits.iter().map(|(id, _)| id.clone()).collect();
         let mut seen: HashSet<String> = result_ids.iter().cloned().collect();
 
         // Graph expansion: for each semantic hit, add 1-hop causal neighbors.
-        let rec_map = self.records.read().unwrap_or_else(|e| e.into_inner());
-
         for (id, _) in &semantic_hits {
             if let Some(record) = rec_map.get(id) {
                 for parent in &record.causal_parents {
@@ -701,14 +1479,11 @@ impl LongTermStore {
             result_ids.truncate(cap);
         }
 
-        // Load and return the TemporalRecords in order (semantic hits first,
-        // then causal neighbors).
         let results: Vec<TemporalRecord> = result_ids
             .iter()
             .filter_map(|id| rec_map.get(id).cloned())
             .collect();
 
-        drop(rec_map);
         Ok(results)
     }
 }
@@ -772,3 +1547,305 @@ pub struct LoadAllReport {
 #[cfg(test)]
 #[path = "../../tests/unit/consolidation/store/store_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod shard_b4_remove_records_tests {
+    use super::*;
+    use crate::consolidation::temporal::{CompactedContent, RecordImportance};
+
+    fn sample_record(id: &str) -> TemporalRecord {
+        let now = chrono::Utc::now();
+        TemporalRecord {
+            id: id.to_string(),
+            created_at: now,
+            source_timestamps: vec![now],
+            sequence_order: 1,
+            causal_parents: vec![],
+            causal_children: vec![],
+            decay_score: 1.0,
+            access_count: 0,
+            last_accessed: now,
+            content: CompactedContent {
+                summary: format!("summary for {id}"),
+                key_facts: vec![format!("fact for {id}")],
+                entities: vec![],
+                actions: vec![],
+                outcomes: vec![],
+                insights: vec![],
+            },
+            multimodal_refs: vec![],
+            source_ids: vec!["src-1".to_string()],
+            tags: vec!["test".to_string()],
+            importance: RecordImportance::Normal,
+            session_id: None,
+            metadata: HashMap::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_records_preserves_in_memory_cache_on_symlink_or_candidate_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_root = dir.path().join("real_root");
+        let store_dir = real_root.join("consolidated");
+        let store = LongTermStore::new(store_dir.clone());
+
+        store
+            .store(&[sample_record("rec-a"), sample_record("rec-b")])
+            .await
+            .unwrap();
+        assert!(store.index_complete.load(Ordering::Acquire));
+
+        // 1. Replace `rec-a.json` on disk with a symlink: `remove_records` must refuse
+        //    BEFORE mutating `embeddings`/`records` and set `index_complete` false.
+        let rec_a_path = store_dir.join("rec-a.json");
+        let backup_a = dir.path().join("backup-a.json");
+        std::fs::rename(&rec_a_path, &backup_a).unwrap();
+        std::os::unix::fs::symlink(&backup_a, &rec_a_path).unwrap();
+
+        store.remove_records(&["rec-a".to_string()]);
+        assert!(!store.index_complete.load(Ordering::Acquire));
+        assert!(store.records.read().unwrap().contains_key("rec-a"));
+        assert!(store.embeddings.read().unwrap().contains_key("rec-a"));
+
+        // Restore real `rec-a.json` and re-index.
+        std::fs::remove_file(&rec_a_path).unwrap();
+        std::fs::rename(&backup_a, &rec_a_path).unwrap();
+        store.index_existing().await.unwrap();
+        assert!(store.index_complete.load(Ordering::Acquire));
+
+        // 2. Replace `store_dir` itself with a symlink after backup: `validate_storage_dir()`
+        //    refusal must leave in-memory `rec-a` and `rec-b` untouched!
+        let moved_dir = dir.path().join("moved_consolidated");
+        std::fs::rename(&store_dir, &moved_dir).unwrap();
+        std::os::unix::fs::symlink(&moved_dir, &store_dir).unwrap();
+
+        store.remove_records(&["rec-a".to_string(), "rec-b".to_string()]);
+        assert!(!store.index_complete.load(Ordering::Acquire));
+        assert!(store.records.read().unwrap().contains_key("rec-a"));
+        assert!(store.records.read().unwrap().contains_key("rec-b"));
+        assert!(store.embeddings.read().unwrap().contains_key("rec-a"));
+        assert!(store.embeddings.read().unwrap().contains_key("rec-b"));
+        assert!(moved_dir.join("rec-a.json").exists());
+        assert!(moved_dir.join("rec-b.json").exists());
+    }
+
+    #[tokio::test]
+    async fn index_existing_indexes_all_300_persisted_records_without_dropping_oldest() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = LongTermStore::new(dir.path().to_path_buf());
+        let mut batch = Vec::with_capacity(300);
+        for idx in 0..300 {
+            let mut r = sample_record(&format!("rec-{idx:03}"));
+            r.sequence_order = idx as u64;
+            if idx == 0 {
+                r.content.summary = "oldest_retained_obsidian_needle".to_string();
+            } else if idx == 299 {
+                r.content.summary = "newest_retained_quartz_needle".to_string();
+            }
+            batch.push(r);
+        }
+        writer.store(&batch).await.unwrap();
+
+        let reloaded = LongTermStore::new(dir.path().to_path_buf());
+        let indexed = reloaded.index_existing().await.unwrap();
+        assert_eq!(indexed, 300);
+        assert_eq!(reloaded.indexed_record_count(), 300);
+        assert_eq!(reloaded.load_all().unwrap().len(), 300);
+
+        let oldest_hits = reloaded
+            .retrieve("oldest_retained_obsidian_needle", 1)
+            .await
+            .unwrap();
+        assert_eq!(oldest_hits[0].id, "rec-000");
+
+        let newest_hits = reloaded
+            .retrieve("newest_retained_quartz_needle", 1)
+            .await
+            .unwrap();
+        assert_eq!(newest_hits[0].id, "rec-299");
+    }
+
+    #[tokio::test]
+    async fn concurrent_append_compaction_and_reindex_serialize_without_stale_index_or_silent_drops(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(LongTermStore::new(dir.path().to_path_buf()));
+
+        // 1. Concurrent `append`, `compact_records`, and `index_existing` tasks must serialize
+        //    cleanly so the final index and on-disk JSON set match 1:1 with zero dropped records.
+        store
+            .store(&[
+                sample_record("base-0"),
+                sample_record("base-1"),
+                sample_record("base-2"),
+            ])
+            .await
+            .unwrap();
+
+        let mut tasks = Vec::new();
+        for i in 0..12usize {
+            let s = Arc::clone(&store);
+            tasks.push(tokio::spawn(async move {
+                let mut rec = sample_record(&format!("live-{i:02}"));
+                rec.sequence_order = 10 + i as u64;
+                s.append(&rec).await.map(|_| ())
+            }));
+            if i % 3 == 0 {
+                let s_idx = Arc::clone(&store);
+                tasks.push(tokio::spawn(async move {
+                    s_idx.index_existing().await.map(|_| ())
+                }));
+            }
+        }
+        let s_compact = Arc::clone(&store);
+        tasks.push(tokio::spawn(async move {
+            let mut merged = sample_record("compacted-base-0-1");
+            merged.content.summary = "compacted summary replacing base-0 and base-1".to_string();
+            s_compact
+                .compact_records(&["base-0".to_string(), "base-1".to_string()], &[merged])
+                .await
+                .map(|_| ())
+        }));
+
+        for t in tasks {
+            t.await.expect("join").expect("serialized store op");
+        }
+
+        assert!(store.index_complete.load(Ordering::Acquire));
+        let disk_records = store.load_all().unwrap();
+        // 3 base - 2 superseded + 1 compacted + 12 live = 14 records
+        assert_eq!(disk_records.len(), 14);
+        assert_eq!(store.indexed_record_count(), 14);
+        let disk_ids: HashSet<String> = disk_records.iter().map(|r| r.id.clone()).collect();
+        assert!(!disk_ids.contains("base-0"));
+        assert!(!disk_ids.contains("base-1"));
+        assert!(disk_ids.contains("base-2"));
+        assert!(disk_ids.contains("compacted-base-0-1"));
+        for i in 0..12usize {
+            assert!(disk_ids.contains(&format!("live-{i:02}")));
+        }
+
+        // 2. Corrupt JSON or symlink candidate propagates `Err` from `try_remove_records`,
+        //    `compact_records`, and `index_existing` without leaving a half-rebuilt index.
+        let corrupt_path = dir.path().join("base-2.json");
+        let saved_base2 = std::fs::read(&corrupt_path).unwrap();
+        std::fs::write(&corrupt_path, b"{corrupt json").unwrap();
+
+        assert!(
+            store.try_remove_records(&["base-2".to_string()]).is_err(),
+            "try_remove_records must propagate parse/corruption failure as Err"
+        );
+        assert!(
+            store
+                .compact_records(
+                    &["base-2".to_string()],
+                    &[sample_record("should-not-commit")]
+                )
+                .await
+                .is_err(),
+            "compact_records must propagate corrupt superseded record failure before writing replacement"
+        );
+        assert!(
+            !dir.path().join("should-not-commit.json").exists(),
+            "failed compaction precheck must not write orphan replacement file"
+        );
+
+        // Fresh store `index_existing` on corrupt directory fails closed with 0 published embeddings.
+        let fresh = LongTermStore::new(dir.path().to_path_buf());
+        assert!(fresh.index_existing().await.is_err());
+        assert_eq!(fresh.indexed_record_count(), 0);
+        assert!(!fresh.index_complete.load(Ordering::Acquire));
+
+        // Restore valid `base-2.json` and confirm recovery.
+        std::fs::write(&corrupt_path, &saved_base2).unwrap();
+        assert_eq!(fresh.index_existing().await.unwrap(), 14);
+    }
+
+    #[tokio::test]
+    async fn two_independent_store_instances_reconcile_appends_refresh_reads_and_reject_stale_compaction(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store_a = LongTermStore::new(dir.path().to_path_buf());
+        let store_b = LongTermStore::new(dir.path().to_path_buf());
+
+        // 1. Instance A seeds two records -> generation 1.
+        let mut r1 = sample_record("alpha-1");
+        r1.content.summary = "initial alpha architecture notes".to_string();
+        let mut r2 = sample_record("alpha-2");
+        r2.content.summary = "secondary alpha subsystem design".to_string();
+        store_a.store(&[r1, r2]).await.unwrap();
+        assert_eq!(store_a.on_disk_generation().unwrap(), 1);
+        assert_eq!(store_a.synced_generation(), Some(1));
+
+        // Instance B indexes generation 1 so both instances hold live in-memory indexes at gen 1.
+        assert_eq!(store_b.index_existing().await.unwrap(), 2);
+        assert_eq!(store_b.synced_generation(), Some(1));
+
+        // 2. Instance A appends `alpha-3` -> advances on-disk generation to 2 while Instance B is stale at 1.
+        let mut r3 = sample_record("alpha-3");
+        r3.content.summary = "unique_sapphire_beacon added by instance A".to_string();
+        store_a.append(&r3).await.unwrap();
+        assert_eq!(store_a.on_disk_generation().unwrap(), 2);
+        assert_eq!(store_b.synced_generation(), Some(1));
+
+        // 3. Stale compaction from Instance B (still at generation 1) MUST fail closed with typed
+        //    `GenerationConflictError` without clobbering `alpha-3` or deleting `alpha-1`/`alpha-2`!
+        let mut stale_compacted = sample_record("stale-compacted");
+        stale_compacted.content.summary = "stale compaction that must be rejected".to_string();
+        let conflict_err = store_b
+            .compact_records(
+                &["alpha-1".to_string(), "alpha-2".to_string()],
+                &[stale_compacted],
+            )
+            .await
+            .expect_err("stale instance B compaction must fail closed on generation mismatch");
+        let typed_conflict = conflict_err
+            .downcast_ref::<GenerationConflictError>()
+            .expect("expected typed GenerationConflictError");
+        assert_eq!(typed_conflict.expected_generation, 1);
+        assert_eq!(typed_conflict.on_disk_generation, 2);
+        assert!(!dir.path().join("stale-compacted.json").exists());
+        assert!(dir.path().join("alpha-1.json").exists());
+        assert!(dir.path().join("alpha-2.json").exists());
+        assert!(dir.path().join("alpha-3.json").exists());
+
+        // 4. Read refresh on Instance B (`retrieve`) detects `on_disk_generation == 2` and reloads,
+        //    returning `alpha-3` written by Instance A!
+        let hits_b = store_b.retrieve("unique_sapphire_beacon", 1).await.unwrap();
+        assert_eq!(hits_b[0].id, "alpha-3");
+        assert_eq!(store_b.synced_generation(), Some(2));
+        assert_eq!(store_b.indexed_record_count(), 3);
+
+        // 5. Cross-instance append reconciliation: Instance A compacts `alpha-1`+`alpha-2` -> `alpha-12`
+        //    (advancing to generation 3), and then Instance B (still at generation 2) appends `alpha-4`:
+        //    Instance B reconciles generation 3 before appending `alpha-4`, advancing to generation 4
+        //    without resurrecting `alpha-1`/`alpha-2` or dropping `alpha-12`!
+        let mut merged_12 = sample_record("alpha-12");
+        merged_12.content.summary = "merged_emerald_summary from instance A".to_string();
+        store_a
+            .compact_records(
+                &["alpha-1".to_string(), "alpha-2".to_string()],
+                &[merged_12],
+            )
+            .await
+            .unwrap();
+        assert_eq!(store_a.on_disk_generation().unwrap(), 3);
+
+        let mut r4 = sample_record("alpha-4");
+        r4.content.summary = "fresh_topaz_append from instance B".to_string();
+        store_b.append(&r4).await.unwrap();
+        assert_eq!(store_b.on_disk_generation().unwrap(), 4);
+        assert_eq!(store_b.synced_generation(), Some(4));
+        assert_eq!(
+            store_b.indexed_record_count(),
+            3,
+            "instance B index must reflect reconciled [alpha-12, alpha-3, alpha-4]"
+        );
+
+        // Instance A read refresh also picks up generation 4 (`alpha-4`) automatically!
+        let hits_a = store_a.retrieve("fresh_topaz_append", 1).await.unwrap();
+        assert_eq!(hits_a[0].id, "alpha-4");
+        assert_eq!(store_a.synced_generation(), Some(4));
+    }
+}

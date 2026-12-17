@@ -12,8 +12,14 @@ pub mod check;
 pub mod enablement_orchestrator;
 pub mod endpoint_scout;
 pub mod env_doctor;
+pub mod hf_hub;
 pub mod model;
+pub mod model_behavior_tester;
+pub mod monitor;
+pub mod offline_fallback;
 pub mod sim;
+pub mod state_machine;
+pub mod upgrade;
 pub mod wizard;
 
 pub use bench::{
@@ -73,23 +79,35 @@ pub use env_doctor::{
     EndpointFailureClass, EnvCheckCategory, EnvCheckSeverity, EnvFinding,
     EnvironmentPreflightInput, EnvironmentPreflightReport,
 };
+pub use hf_hub::{
+    is_hf_offline_env, join_safe_model_dest, resolve_hf_api_base, resolve_hf_repo_gguf,
+    resolve_ollama_api_base, search_models, select_best_model, validate_hf_api_base,
+    validate_hf_repo_id, validate_hf_revision, validate_safe_gguf_filename, ModelCandidate,
+    ModelDiscoveryQuery, ModelSearchReport, ModelSelectionOutcome, ModelSource,
+    ResolvedHfGgufArtifact,
+};
 pub use model::{
     active_boot_server_kind, boot_dir, build_server_args_with_context,
-    bundled_llama_server_candidates, bundled_model_candidates, current_platform_llama_runtime_spec,
-    detect_available_disk_mb, detect_available_disk_measured, embedded_stub_port,
-    ensure_background_boot_server, ensure_background_boot_server_for_model,
+    bundled_llama_server_candidates, bundled_model_candidates,
+    check_download_disk_reserve_for_size_bytes, check_download_disk_reserve_with_provenance,
+    current_platform_llama_runtime_spec, detect_available_disk_mb, detect_available_disk_measured,
+    download_model_spec_with_options, download_verified_model_file,
+    download_verified_model_file_with_backup, embedded_stub_port, ensure_background_boot_server,
+    ensure_background_boot_server_for_local_gguf, ensure_background_boot_server_for_model,
     ensure_background_boot_server_for_model_with_context, ensure_embedded_functiongemma_server,
     ensure_llama_server, ensure_model_spec, evaluate_model_resource_readiness_with_measurement,
     find_boot_model_spec, find_bundled_model, find_llama_server, find_llama_server_in_path,
     format_model_fit_survey_and_upgrade_guide, is_boot_server_endpoint, is_boot_server_healthy,
     is_llama_health_json, is_stub_health_json, is_stub_json_value, is_stub_server_healthy,
-    llama_runtime_spec_for, measure_memory_snapshot, model_path_in, pick_boot_model_for_memory,
-    resolve_boot_model_context, runtime_marker_matches, sha256_file, shipped_boot_model_spec,
-    shutdown_background_boot_server, spawn_server_with_context, verify_any_boot_model_file,
+    is_valid_sha256_hex, llama_runtime_spec_for, measure_memory_snapshot, model_path_in,
+    pick_boot_model_for_memory, resolve_boot_model_context, restore_boot_server_snapshot,
+    runtime_marker_matches, sha256_file, shipped_boot_model_spec, shutdown_background_boot_server,
+    snapshot_active_boot_server, spawn_server_with_context, verify_any_boot_model_file,
     verify_model_file, verify_model_file_spec, BootMemorySnapshot, BootModelSpec,
-    LlamaServerRuntimeSpec, BONSAI_27B_MODEL_FILE_NAME, BONSAI_27B_MODEL_ID,
-    BONSAI_27B_MODEL_SHA256, BONSAI_27B_MODEL_SIZE_BYTES, BONSAI_27B_MODEL_URL, BONSAI_CTX_16K,
-    BONSAI_CTX_32K, BONSAI_CTX_64K, BOOT_MODELS, BOOT_PORT_RANGE, INKLING_2_MINI_MODEL_FILE_NAME,
+    BootServerRuntimeSnapshot, LlamaServerRuntimeSpec, VerifiedDownloadSpec,
+    BONSAI_27B_MODEL_FILE_NAME, BONSAI_27B_MODEL_ID, BONSAI_27B_MODEL_SHA256,
+    BONSAI_27B_MODEL_SIZE_BYTES, BONSAI_27B_MODEL_URL, BONSAI_CTX_16K, BONSAI_CTX_32K,
+    BONSAI_CTX_64K, BOOT_MODELS, BOOT_PORT_RANGE, INKLING_2_MINI_MODEL_FILE_NAME,
     INKLING_2_MINI_MODEL_ID, INKLING_2_MINI_MODEL_SHA256, INKLING_2_MINI_MODEL_SIZE_BYTES,
     INKLING_2_MINI_MODEL_URL, INKLING_CTX_128K, INKLING_CTX_32K, INKLING_CTX_64K,
     LFM3_1GB_MODEL_FILE_NAME, LFM3_1GB_MODEL_SHA256, LFM3_1GB_MODEL_SIZE_BYTES, LFM3_1GB_MODEL_URL,
@@ -97,6 +115,39 @@ pub use model::{
     LFM3_SLQ_MODEL_SIZE_BYTES, LFM3_SLQ_MODEL_URL, LFM3_SUPPORTED_CONTEXTS,
     LLAMA_RUNTIME_MARKER_FILE, LLAMA_SERVER_BIN_NAME, LLAMA_SERVER_RUNTIMES, MODEL_FILE_NAME,
     MODEL_SHA256, MODEL_SIZE_BYTES, MODEL_URL, SERVER_ALIAS, SERVER_PORT, SHIPPED_BOOT_MODEL_ID,
+};
+pub use model_behavior_tester::{
+    render_behavior_audit_markdown_scorecard, resolve_local_gguf_for_test,
+    run_all_cached_behavior_audit, run_local_gguf_behavior_audit, run_model_behavior_audit,
+    AllCachedBehaviorReport, AxisAuditResult, BehaviorAuditConfig, BehaviorAxis,
+    CachedModelBehaviorEntry, ModelBehaviorAuditReport,
+};
+pub use monitor::{
+    is_global_monitor_active, latest_global_monitor_snapshot, render_monitor_snapshot_text,
+    run_monitor_cli_loop, spawn_background_monitor, DeviceMonitorAlert, DeviceMonitorAlertSeverity,
+    DeviceMonitorConfig, DeviceMonitorService, DeviceMonitorSnapshot, MonitorHandle,
+    MonitorLifecycleEvent, MonitorLifecycleSnapshot, MonitorMemorySnapshot, PhiMonitorTickSummary,
+    DEFAULT_MONITOR_INTERVAL_SECS, MONITOR_RSS_TARGET_MB,
+};
+pub use offline_fallback::{
+    estimate_compact_profile_tokens, is_offline_connectivity_error, is_offline_forced,
+    resolve_cached_offline_gguf, should_auto_offline_fallback, spawn_inprocess_offline_server,
+    OfflineActivationOutcome, OfflineFallbackController, OfflineFallbackState,
+    OfflineFallbackStatus, PrimaryEndpointSnapshot, ResolvedOfflineGguf, RestorePrimaryOutcome,
+    OFFLINE_CAPABILITY_BANNER,
+};
+pub use state_machine::{
+    all_solutions, all_states, all_transitions, build_host_upgrade_scorecard, find_state,
+    find_transition, max_safe_context_for_budget, measure_exact_footprint_bytes,
+    recommend_resources_for_state, solution_for_state, transition_graph_reachability_check,
+    transitions_from, transitions_to, GardenStatus, HostUpgradeCandidate, HostUpgradeScorecard,
+    NetworkPosture, ResourceRecommendation, StateMachineState, StateMachineTransition, StatePlane,
+    StateSolution, TransitionActor, DEV_CI_DISK_RESERVE_MB, STANDARD_DISK_RESERVE_MB,
+};
+pub use upgrade::{
+    execute_model_upgrade, format_endpoint_upgrade_failure, format_endpoint_upgrade_success,
+    inspect_regular_gguf, upgrade_agent_endpoint, verify_structured_tool_call_canary, CanaryReport,
+    UpgradeCandidate, UpgradeOptions, UpgradeOutcome,
 };
 pub use wizard::{
     build_auto_wizard_plan, merge_preserved_safety_section, run_boot_auto_for_path,

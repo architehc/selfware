@@ -454,10 +454,11 @@ fn clean_success_rate_follows_the_banner_not_the_completion() {
         clean_success: false,
     };
     let unverified = PerformanceSnapshot::from_terminal_run(&stats);
-    assert_eq!(unverified.task_success_rate, 1.0);
+    assert_eq!(unverified.task_success_rate, 0.0);
     assert_eq!(unverified.clean_success_rate, Some(0.0));
     stats.clean_success = true;
     let clean = PerformanceSnapshot::from_terminal_run(&stats);
+    assert_eq!(clean.task_success_rate, 1.0);
     assert_eq!(clean.clean_success_rate, Some(1.0));
 
     let mut legacy = clean.clone();

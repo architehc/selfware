@@ -17,6 +17,7 @@
 //! - `--model NAME`    Model id (default: auto-detect from `/v1/models`)
 //! - `--api-key KEY`   Optional bearer token
 //! - `--image PATH`    Optional image for the multimodal probe
+//! - `--offline`       Enforce zero-internet loopback-only mode (also via `SELFWARE_OFFLINE=1`)
 //!
 //! Exit code is `0` if every check passes, `1` otherwise.
 //!
@@ -45,8 +46,12 @@ use selfware::api::types::{
     ContentBlock, FunctionDefinition, ImageUrl, Message, MessageContent, ToolDefinition,
 };
 use selfware::api::{ApiClient, StreamChunk, ThinkingMode};
+use selfware::boot::offline_fallback::{
+    ensure_endpoint_allowed_in_offline_mode, is_process_offline_mode, set_process_offline_mode,
+};
 use selfware::config::{AgentConfig, Config, RedactedString};
 
+const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8000/v1";
 const PER_CHECK_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Parser, Debug)]
@@ -59,7 +64,7 @@ const PER_CHECK_TIMEOUT: Duration = Duration::from_secs(180);
 )]
 struct Cli {
     /// Endpoint base URL (must include the `/v1` path segment).
-    #[arg(long, default_value = "https://llm.selfware.design/v1")]
+    #[arg(long, default_value = DEFAULT_ENDPOINT)]
     endpoint: String,
 
     /// Model id. If omitted, the first model from `/v1/models` is used.
@@ -73,6 +78,19 @@ struct Cli {
     /// Optional path to an image (PNG/JPEG) for the multimodal probe.
     #[arg(long)]
     image: Option<String>,
+
+    /// Enforce zero-internet offline mode (loopback endpoints only; also enabled by `SELFWARE_OFFLINE=1`).
+    #[arg(long)]
+    offline: bool,
+}
+
+fn enforce_offline_policy(cli: &Cli) -> Result<bool> {
+    let offline = cli.offline || is_process_offline_mode();
+    if offline {
+        set_process_offline_mode(true);
+    }
+    ensure_endpoint_allowed_in_offline_mode(&cli.endpoint)?;
+    Ok(offline)
 }
 
 /// One pass/fail line of output, accumulated and replayed in the summary.
@@ -114,9 +132,13 @@ impl CheckResult {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let offline = enforce_offline_policy(&cli)?;
 
     println!("=== selfware endpoint smoke test ===");
     println!("endpoint: {}", cli.endpoint);
+    if offline {
+        println!("offline:  true (loopback-only)");
+    }
     if let Some(ref m) = cli.model {
         println!("model:    {} (user-supplied)", m);
     } else {
@@ -130,9 +152,15 @@ async fn main() -> Result<()> {
     }
     println!();
 
-    let http = HttpClient::builder()
+    let mut http_builder = HttpClient::builder()
         .timeout(PER_CHECK_TIMEOUT)
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(10));
+    if offline {
+        http_builder = http_builder
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+    }
+    let http = http_builder
         .build()
         .context("failed to build smoke-test http client")?;
 
@@ -468,31 +496,10 @@ async fn check_backend(
     let start = Instant::now();
     let base = endpoint.trim_end_matches('/');
 
-    // Inspect headers from the /v1/models response first.
-    if let Some(headers) = models_headers {
-        if let Some(server) = headers
-            .get(reqwest::header::SERVER)
-            .and_then(|v| v.to_str().ok())
-        {
-            let lower = server.to_lowercase();
-            if lower.contains("vllm") {
-                return CheckResult::pass(
-                    "backend_classify",
-                    start.elapsed().as_millis(),
-                    format!("vllm (Server header: {})", server),
-                );
-            }
-            if lower.contains("sglang") {
-                return CheckResult::pass(
-                    "backend_classify",
-                    start.elapsed().as_millis(),
-                    format!("sglang (Server header: {})", server),
-                );
-            }
-        }
-    }
+    let _ = models_headers;
 
-    // SGLang exposes /get_server_info on the same host (without /v1 prefix).
+    // SGLang exposes /get_server_info on the same host (without /v1 prefix)
+    // with a structured string `"sglang_version"`.
     let host_root = strip_v1(base);
     if let Ok(resp) = http
         .get(format!("{}/get_server_info", host_root))
@@ -501,76 +508,47 @@ async fn check_backend(
         .await
     {
         if resp.status().is_success() {
-            return CheckResult::pass(
-                "backend_classify",
-                start.elapsed().as_millis(),
-                "sglang (/get_server_info responded)",
-            );
-        }
-    }
-
-    // vLLM exposes /version under the /v1 base.
-    if let Ok(resp) = http
-        .get(format!("{}/version", base))
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(text) = resp.text().await {
-                if text.to_lowercase().contains("vllm") {
+            if let Ok(v) = resp.json::<Value>().await {
+                if let Some(ver) = payload_identifies_sglang(&v) {
                     return CheckResult::pass(
                         "backend_classify",
                         start.elapsed().as_millis(),
-                        format!("vllm (/version: {})", truncate(text.trim(), 80)),
+                        format!("sglang (/get_server_info sglang_version={ver})"),
                     );
                 }
             }
         }
     }
 
-    // Ollama exposes /api/tags off the host root.
-    if let Ok(resp) = http
-        .get(format!("{}/api/tags", host_root))
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            return CheckResult::pass(
-                "backend_classify",
-                start.elapsed().as_millis(),
-                "ollama (/api/tags responded)",
-            );
-        }
-    }
+    let models_owned_by_vllm = models_body_has_exact_owned_by(models_body, "vllm");
 
-    // Heuristics from the /v1/models JSON body.
-    if let Some(body) = models_body {
-        if let Some(data) = body.get("data").and_then(|d| d.as_array()) {
-            for item in data {
-                let raw = item.to_string().to_lowercase();
-                if raw.contains("lm-studio") || raw.contains("lmstudio") {
-                    return CheckResult::pass(
-                        "backend_classify",
-                        start.elapsed().as_millis(),
-                        "lm-studio (model id contains 'lm-studio')",
-                    );
-                }
-                if let Some(owned_by) = item.get("owned_by").and_then(|v| v.as_str()) {
-                    let lower = owned_by.to_lowercase();
-                    if lower.contains("vllm") {
+    // vLLM / SGLang expose JSON `/version` (either on host root or under `/v1`)
+    // carrying `"vllm_version"`, `"sglang_version"`, or structured `"version"`
+    // paired with `owned_by == "vllm"`.
+    for ver_url in [
+        format!("{}/version", host_root),
+        format!("{}/version", base),
+    ] {
+        if let Ok(resp) = http
+            .get(&ver_url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(ver) = payload_identifies_sglang(&v) {
                         return CheckResult::pass(
                             "backend_classify",
                             start.elapsed().as_millis(),
-                            format!("vllm (owned_by={})", owned_by),
+                            format!("sglang (/version sglang_version={ver})"),
                         );
                     }
-                    if lower.contains("sglang") {
+                    if let Some(ver) = payload_identifies_vllm_version(&v, models_owned_by_vllm) {
                         return CheckResult::pass(
                             "backend_classify",
                             start.elapsed().as_millis(),
-                            format!("sglang (owned_by={})", owned_by),
+                            format!("vllm (structured version={ver})"),
                         );
                     }
                 }
@@ -578,11 +556,262 @@ async fn check_backend(
         }
     }
 
-    CheckResult::pass(
+    // Ollama requires BOTH `/api/version` JSON `{"version": "<non-empty>"}` AND
+    // `/api/tags` JSON `"models"` array off the host root.
+    if let Ok(ver_resp) = http
+        .get(format!("{}/api/version", host_root))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        if ver_resp.status().is_success() {
+            if let Ok(ver_json) = ver_resp.json::<Value>().await {
+                if let Ok(tags_resp) = http
+                    .get(format!("{}/api/tags", host_root))
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+                {
+                    if tags_resp.status().is_success() {
+                        if let Ok(tags_json) = tags_resp.json::<Value>().await {
+                            if let Some(ver) =
+                                payload_identifies_ollama_version_and_tags(&ver_json, &tags_json)
+                            {
+                                return CheckResult::pass(
+                                    "backend_classify",
+                                    start.elapsed().as_millis(),
+                                    format!(
+                                        "ollama (/api/version={ver} + /api/tags models array verified)"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // llama.cpp (`llama-server`) exposes JSON `/props` with `total_slots > 0`
+    // alongside generation/context or build telemetry.
+    if let Ok(props_resp) = http
+        .get(format!("{}/props", host_root))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        if props_resp.status().is_success() {
+            if let Ok(props_json) = props_resp.json::<Value>().await {
+                if let Some(detail) = payload_identifies_llamacpp_props(&props_json) {
+                    return CheckResult::pass(
+                        "backend_classify",
+                        start.elapsed().as_millis(),
+                        format!("llama.cpp (/props {detail})"),
+                    );
+                }
+            }
+        }
+    }
+
+    // Pure-Rust in-process `selfware-rust-native` exposes structured `/health`
+    // engine + `neural_inference: true` proof.
+    if let Ok(health_resp) = http
+        .get(format!("{}/health", host_root))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        if health_resp.status().is_success() {
+            if let Ok(health_json) = health_resp.json::<Value>().await {
+                if let Some(model) = payload_identifies_native_health(&health_json) {
+                    return CheckResult::pass(
+                        "backend_classify",
+                        start.elapsed().as_millis(),
+                        format!(
+                            "selfware-rust-native (/health engine=selfware-rust-native, model={model})"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    // Client-visible `owned_by` strings on `/v1/models` alone do NOT verify server
+    // identity when structured `/version`, `/get_server_info`, `/api/version`,
+    // `/props`, and `/health` probes all failed.
+    if let Some(owner) = first_models_owned_by(models_body) {
+        return CheckResult::fail(
+            "backend_classify",
+            start.elapsed().as_millis(),
+            format!(
+                "unverified backend (owned_by={owner} without structured /version, /get_server_info, /api/version, /props, or native /health proof)"
+            ),
+        );
+    }
+
+    CheckResult::fail(
         "backend_classify",
         start.elapsed().as_millis(),
-        "unknown (OpenAI-compatible) — no distinguishing markers found",
+        "unidentified backend — no structured backend identity field matched",
     )
+}
+
+fn first_models_owned_by(models_body: Option<&Value>) -> Option<String> {
+    models_body?
+        .get("data")?
+        .as_array()?
+        .iter()
+        .find_map(|item| {
+            item.get("owned_by")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+}
+
+fn payload_is_stub(v: &Value) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    if obj.get("stub").and_then(Value::as_bool) == Some(true)
+        || obj.get("neural_inference").and_then(Value::as_bool) == Some(false)
+    {
+        return true;
+    }
+    ["engine", "engine_kind", "owned_by", "status"]
+        .iter()
+        .any(|k| {
+            obj.get(*k)
+                .and_then(Value::as_str)
+                .map(|s| s.to_ascii_lowercase())
+                .is_some_and(|s| s.contains("stub") || s.contains("harness"))
+        })
+}
+
+fn payload_identifies_llamacpp_props(v: &Value) -> Option<String> {
+    if payload_is_stub(v) {
+        return None;
+    }
+    let obj = v.as_object()?;
+    let slots = obj
+        .get("total_slots")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)?;
+    let n_ctx = obj
+        .get("default_generation_settings")
+        .and_then(|s| s.get("n_ctx"))
+        .and_then(Value::as_u64)
+        .or_else(|| obj.get("n_ctx").and_then(Value::as_u64))
+        .filter(|&n| n > 0);
+    let build_info = obj
+        .get("build_info")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if n_ctx.is_none() && build_info.is_none() {
+        return None;
+    }
+    match (n_ctx, build_info) {
+        (Some(ctx), Some(bi)) => Some(format!("total_slots={slots}, n_ctx={ctx}, build_info={bi}")),
+        (Some(ctx), None) => Some(format!("total_slots={slots}, n_ctx={ctx}")),
+        (None, Some(bi)) => Some(format!("total_slots={slots}, build_info={bi}")),
+        (None, None) => None,
+    }
+}
+
+fn payload_identifies_native_health(v: &Value) -> Option<String> {
+    if payload_is_stub(v) {
+        return None;
+    }
+    let obj = v.as_object()?;
+    if obj.get("status").and_then(Value::as_str) != Some("ok") {
+        return None;
+    }
+    let engine = obj.get("engine").and_then(Value::as_str)?.trim();
+    if !engine.eq_ignore_ascii_case(selfware::engine::NATIVE_ENGINE_LABEL) {
+        return None;
+    }
+    if obj.get("neural_inference").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    obj.get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn models_body_has_exact_owned_by(models_body: Option<&Value>, expected_owner: &str) -> bool {
+    models_body
+        .and_then(|b| b.get("data"))
+        .and_then(|d| d.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|item| {
+                item.get("owned_by")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .is_some_and(|owner| owner.eq_ignore_ascii_case(expected_owner))
+            })
+        })
+}
+
+fn payload_identifies_sglang(v: &Value) -> Option<String> {
+    v.as_object()?
+        .get("sglang_version")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn payload_identifies_vllm_version(v: &Value, models_owned_by_vllm: bool) -> Option<String> {
+    let obj = v.as_object()?;
+    if let Some(ver) = obj
+        .get("vllm_version")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(ver.to_string());
+    }
+    if models_owned_by_vllm {
+        if let Some(ver) = obj
+            .get("version")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(ver.to_string());
+        }
+    }
+    None
+}
+
+fn payload_identifies_ollama_version_and_tags(ver_v: &Value, tags_v: &Value) -> Option<String> {
+    if payload_is_stub(ver_v) || payload_is_stub(tags_v) {
+        return None;
+    }
+    let version = ver_v
+        .as_object()?
+        .get("version")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let models = tags_v.as_object()?.get("models")?.as_array()?;
+    if models.is_empty() || !models.iter().all(Value::is_object) {
+        return None;
+    }
+    let has_named_model = models.iter().any(|m| {
+        m.as_object().is_some_and(|obj| {
+            obj.get("name")
+                .or_else(|| obj.get("model"))
+                .and_then(|n| n.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+    });
+    has_named_model.then_some(version)
 }
 
 fn strip_v1(base: &str) -> String {
@@ -616,6 +845,8 @@ fn build_config(
         agent: AgentConfig {
             native_function_calling,
             step_timeout_secs: 30,
+            offline_mode: is_process_offline_mode(),
+            auto_offline_fallback: false,
             ..AgentConfig::default()
         },
         extra_body,
@@ -1039,6 +1270,7 @@ async fn check_multimodal(
             image_url: ImageUrl {
                 url: data_url,
                 detail: None,
+                measured_tokens: None,
             },
         },
     ]);
@@ -1089,4 +1321,291 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
         return Some("image/webp");
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structured_backend_classifiers_reject_substrings_and_generic_arrays() {
+        // SGLang requires structured `"sglang_version"` string; drops `tp_size` + `model_path`.
+        assert_eq!(
+            payload_identifies_sglang(&json!({"sglang_version": "0.4.6"})),
+            Some("0.4.6".to_string())
+        );
+        assert_eq!(
+            payload_identifies_sglang(&json!({"tp_size": 2, "model_path": "/models/qwen"})),
+            None
+        );
+        assert_eq!(
+            payload_identifies_sglang(&json!({"version": "my-sglang-proxy"})),
+            None
+        );
+
+        // Ollama requires BOTH `/api/version` `{"version": "<non-empty>"}` AND a non-empty
+        // `/api/tags` `"models"` object array with at least one non-empty `"name"` or `"model"`.
+        assert_eq!(
+            payload_identifies_ollama_version_and_tags(
+                &json!({"version": "0.6.2"}),
+                &json!({"models": [{"name": "qwen2.5-coder:7b"}]}),
+            ),
+            Some("0.6.2".to_string())
+        );
+        assert_eq!(
+            payload_identifies_ollama_version_and_tags(
+                &json!({"version": "0.6.2"}),
+                &json!({"models": [{"model": "llama3.2:3b"}]}),
+            ),
+            Some("0.6.2".to_string())
+        );
+        assert_eq!(
+            payload_identifies_ollama_version_and_tags(
+                &json!({"version": "0.6.2"}),
+                &json!({"models": []}),
+            ),
+            None
+        );
+        assert_eq!(
+            payload_identifies_ollama_version_and_tags(
+                &json!({"version": "0.6.2"}),
+                &json!({"models": [{}]}),
+            ),
+            None
+        );
+        assert_eq!(
+            payload_identifies_ollama_version_and_tags(
+                &json!({"version": "0.6.2"}),
+                &json!({"models": [{"name": "qwen2.5-coder:7b"}, "not-an-object"]}),
+            ),
+            None
+        );
+        assert_eq!(
+            payload_identifies_ollama_version_and_tags(&json!({}), &json!({"models": []})),
+            None
+        );
+        assert_eq!(
+            payload_identifies_ollama_version_and_tags(
+                &json!({"version": "0.6.2"}),
+                &json!({"data": []}),
+            ),
+            None
+        );
+
+        // vLLM requires `owned_by == "vllm"` or structured `"vllm_version"` / `"version"` + `owned_by == "vllm"`.
+        assert_eq!(
+            payload_identifies_vllm_version(&json!({"vllm_version": "0.8.4"}), false),
+            Some("0.8.4".to_string())
+        );
+        assert_eq!(
+            payload_identifies_vllm_version(&json!({"version": "0.8.4"}), false),
+            None
+        );
+        assert_eq!(
+            payload_identifies_vllm_version(&json!({"version": "0.8.4"}), true),
+            Some("0.8.4".to_string())
+        );
+        assert!(models_body_has_exact_owned_by(
+            Some(&json!({"data": [{"id": "qwen", "owned_by": "vllm"}]})),
+            "vllm",
+        ));
+        assert!(!models_body_has_exact_owned_by(
+            Some(&json!({"data": [{"id": "qwen", "owned_by": "my-vllm-proxy"}]})),
+            "vllm",
+        ));
+
+        // llama.cpp `/props` requires `total_slots > 0` plus `n_ctx` or `build_info`, rejecting stubs.
+        assert!(payload_identifies_llamacpp_props(&json!({
+            "total_slots": 4,
+            "default_generation_settings": { "n_ctx": 32768 }
+        }))
+        .is_some());
+        assert!(payload_identifies_llamacpp_props(&json!({
+            "total_slots": 0,
+            "default_generation_settings": { "n_ctx": 32768 }
+        }))
+        .is_none());
+        assert!(payload_identifies_llamacpp_props(&json!({
+            "total_slots": 2,
+            "stub": true,
+            "default_generation_settings": { "n_ctx": 32768 }
+        }))
+        .is_none());
+
+        // Native `/health` requires `status == "ok"`, `engine == "selfware-rust-native"`,
+        // `neural_inference == true`, and non-empty `model`.
+        assert_eq!(
+            payload_identifies_native_health(&json!({
+                "status": "ok",
+                "engine": "selfware-rust-native",
+                "neural_inference": true,
+                "model": "boot-assistant"
+            })),
+            Some("boot-assistant".to_string())
+        );
+        assert_eq!(
+            payload_identifies_native_health(&json!({
+                "status": "ok",
+                "engine": "selfware-rust-native",
+                "neural_inference": false,
+                "model": "boot-assistant"
+            })),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn check_backend_rejects_owned_by_only_and_passes_structured_server_proofs() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_mock_backend(routes: Vec<(&'static str, &'static str)>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let routes = routes.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req_line = String::from_utf8_lossy(&buf[..n])
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                        let resp = if let Some((_, body)) = routes.iter().find(|(p, _)| *p == path)
+                        {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        };
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            format!("http://{addr}/v1")
+        }
+
+        let http = HttpClient::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+
+        // 1. Client-visible `/v1/models` `owned_by` strings alone MUST NOT pass `backend_classify`.
+        let empty_endpoint = spawn_mock_backend(vec![]).await;
+        for owner in [
+            "vllm",
+            "sglang",
+            "llamacpp",
+            "llama.cpp",
+            "selfware-rust-native",
+            "lm-studio",
+        ] {
+            let models_body = json!({"data": [{"id": "test-model", "owned_by": owner}]});
+            let res = check_backend(&http, &empty_endpoint, Some(&models_body), None).await;
+            assert!(
+                !res.passed,
+                "owned_by={owner} without structured endpoint proof must fail backend_classify: {}",
+                res.note
+            );
+            assert!(
+                res.note.contains("unverified"),
+                "expected unverified note for owned_by={owner}, got: {}",
+                res.note
+            );
+        }
+
+        // 2. Structured `/version` (`vllm_version`) passes.
+        let vllm_ep = spawn_mock_backend(vec![("/version", r#"{"vllm_version":"0.8.4"}"#)]).await;
+        let vllm_res = check_backend(
+            &http,
+            &vllm_ep,
+            Some(&json!({"data": [{"id": "qwen", "owned_by": "vllm"}]})),
+            None,
+        )
+        .await;
+        assert!(vllm_res.passed, "{}", vllm_res.note);
+
+        // 3. Structured `/get_server_info` (`sglang_version`) passes.
+        let sglang_ep =
+            spawn_mock_backend(vec![("/get_server_info", r#"{"sglang_version":"0.4.6"}"#)]).await;
+        let sglang_res = check_backend(&http, &sglang_ep, None, None).await;
+        assert!(sglang_res.passed, "{}", sglang_res.note);
+
+        // 4. Structured `/props` (`total_slots > 0`) passes.
+        let llama_ep = spawn_mock_backend(vec![(
+            "/props",
+            r#"{"total_slots":2,"default_generation_settings":{"n_ctx":32768}}"#,
+        )])
+        .await;
+        let llama_res = check_backend(&http, &llama_ep, None, None).await;
+        assert!(llama_res.passed, "{}", llama_res.note);
+
+        // 5. Structured native `/health` passes.
+        let native_ep = spawn_mock_backend(vec![(
+            "/health",
+            r#"{"status":"ok","engine":"selfware-rust-native","neural_inference":true,"model":"boot-assistant"}"#,
+        )])
+        .await;
+        let native_res = check_backend(&http, &native_ep, None, None).await;
+        assert!(native_res.passed, "{}", native_res.note);
+    }
+
+    #[test]
+    fn cli_defaults_to_local_loopback_and_enforces_offline_mode() {
+        let parsed = Cli::try_parse_from(["endpoint_smoke"]).expect("parse default cli");
+        assert_eq!(parsed.endpoint, "http://127.0.0.1:8000/v1");
+        assert!(!parsed.offline);
+
+        let prior = is_process_offline_mode();
+        struct ResetOffline(bool);
+        impl Drop for ResetOffline {
+            fn drop(&mut self) {
+                set_process_offline_mode(self.0);
+            }
+        }
+        let _guard = ResetOffline(prior);
+        set_process_offline_mode(false);
+
+        // `--offline` permits default loopback endpoint.
+        let cli_local_offline =
+            Cli::try_parse_from(["endpoint_smoke", "--offline"]).expect("parse --offline");
+        assert!(enforce_offline_policy(&cli_local_offline).expect("loopback allowed offline"));
+        assert!(is_process_offline_mode());
+
+        // `--offline` rejects remote non-loopback endpoint before any network I/O.
+        let cli_remote_offline = Cli::try_parse_from([
+            "endpoint_smoke",
+            "--offline",
+            "--endpoint",
+            "https://api.openai.com/v1",
+        ])
+        .expect("parse remote --offline");
+        let err = enforce_offline_policy(&cli_remote_offline)
+            .expect_err("remote endpoint must be blocked in offline mode");
+        assert!(
+            err.to_string().contains("offline") || err.to_string().contains("loopback"),
+            "unexpected offline error: {err:#}"
+        );
+
+        // Process offline latch (as set by SELFWARE_OFFLINE=1) also rejects remote endpoints
+        // even when `--offline` flag is omitted.
+        set_process_offline_mode(true);
+        let cli_remote_env = Cli::try_parse_from([
+            "endpoint_smoke",
+            "--endpoint",
+            "https://llm.selfware.design/v1",
+        ])
+        .expect("parse remote without flag");
+        assert!(enforce_offline_policy(&cli_remote_env).is_err());
+    }
 }

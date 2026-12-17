@@ -664,7 +664,8 @@ async fn test_default_worktree_base_is_searchable_and_exit_validates_path() {
         &wt_path
     ));
 
-    // Broad search tools inside the default worktree must see the files with truncated == false.
+    // Broad search tools inside the default worktree must find workspace files while
+    // honestly flagging the omitted depth-1 `.git` worktree gitfile (`incomplete_corpus: true`).
     let safety = SafetyConfig {
         allowed_paths: vec!["/**".to_string()],
         ..SafetyConfig::default()
@@ -681,7 +682,8 @@ async fn test_default_worktree_base_is_searchable_and_exit_validates_path() {
     .await
     .expect("grep_search inside default worktree");
     assert_eq!(grep_out["count"], 1, "{grep_out}");
-    assert_eq!(grep_out["truncated"], false, "{grep_out}");
+    assert_eq!(grep_out["incomplete_corpus"], true, "{grep_out}");
+    assert_eq!(grep_out["truncated"], true, "{grep_out}");
 
     // Mismatched `path` on exit_worktree must fail without exiting or removing the active worktree.
     let exit = ExitWorktreeTool::new();

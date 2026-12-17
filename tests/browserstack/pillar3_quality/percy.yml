@@ -1,0 +1,14 @@
+version: 2
+snapshot:
+  widths:
+    - 375
+    - 1280
+    - 1920
+  min-height: 800
+  percy-css: ""
+discovery:
+  allowed-hostnames:
+    - 127.0.0.1
+    - localhost
+    - bs-local.com
+  network-idle-timeout: 750

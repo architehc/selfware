@@ -440,72 +440,118 @@ fn starts_with_keyword_at(s: &str, idx: usize, kw: &str) -> bool {
     prev_ok && next_ok
 }
 
-/// Split a comment/string/attribute-masked Rust line into top-level item clauses,
-/// refusing to split on `{`, `}`, or `;` while `(` or `[` is open on the delimiter stack.
-pub(crate) fn split_rust_masked_line_clauses(masked_line: &str) -> Vec<(usize, &str)> {
-    let bytes = masked_line.as_bytes();
-    let mut clauses = Vec::new();
-    let mut clause_start = 0usize;
-    let mut delim_stack: Vec<u8> = Vec::new();
-
-    for (i, &b) in bytes.iter().enumerate() {
-        let in_paren_or_bracket = delim_stack.iter().any(|&d| d == b'(' || d == b'[');
-        match b {
-            b'[' | b'(' => delim_stack.push(b),
-            b']' => {
-                if delim_stack.last() == Some(&b'[') {
-                    delim_stack.pop();
-                }
-            }
-            b')' => {
-                if delim_stack.last() == Some(&b'(') {
-                    delim_stack.pop();
-                }
-            }
-            b'{' => {
-                delim_stack.push(b'{');
-                if !in_paren_or_bracket {
-                    let clause = &masked_line[clause_start..=i];
-                    if !clause.trim().is_empty() {
-                        clauses.push((clause_start, clause));
-                    }
-                    clause_start = i + 1;
-                }
-            }
-            b'}' => {
-                if delim_stack.last() == Some(&b'{') {
-                    delim_stack.pop();
-                }
-                if !in_paren_or_bracket {
-                    let clause = &masked_line[clause_start..i];
-                    if !clause.trim().is_empty() {
-                        clauses.push((clause_start, clause));
-                    }
-                    clause_start = i + 1;
-                }
-            }
-            b';' if !in_paren_or_bracket => {
-                let clause = &masked_line[clause_start..=i];
-                if !clause.trim().is_empty() {
-                    clauses.push((clause_start, clause));
-                }
-                clause_start = i + 1;
-            }
-            _ => {}
-        }
-    }
-
-    if clause_start < bytes.len() {
-        let tail = &masked_line[clause_start..];
-        if !tail.trim().is_empty() {
-            clauses.push((clause_start, tail));
-        }
-    }
-
-    clauses
+/// A single-line top-level Rust clause produced after masking comments, strings,
+/// attributes, macro bodies, and multi-line `(...)` / `[...]` groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RustMaskedClause<'a> {
+    pub line_idx: usize,
+    pub abs_offset: usize,
+    pub text: &'a str,
 }
 
-fn is_existential_impl_position(before: &str) -> bool {
+/// Split a comment/string/attribute/macro-masked Rust buffer into top-level item
+/// clauses while tracking `(` and `[` delimiter depth across lines.
+pub(crate) fn split_rust_masked_clauses(masked: &str) -> (Vec<RustMaskedClause<'_>>, bool) {
+    let bytes = masked.as_bytes();
+    let mut clauses = Vec::new();
+    let mut group_stack: Vec<u8> = Vec::new();
+    let mut unbalanced_group = false;
+    let mut line_start = 0usize;
+    let mut line_idx = 0usize;
+
+    while line_start < bytes.len() {
+        let nl_pos = masked[line_start..]
+            .find('\n')
+            .map(|off| line_start + off)
+            .unwrap_or(bytes.len());
+        let line_end = if nl_pos > line_start && bytes[nl_pos - 1] == b'\r' {
+            nl_pos - 1
+        } else {
+            nl_pos
+        };
+        let mut clause_start = group_stack.is_empty().then_some(line_start);
+
+        for offset in line_start..line_end {
+            let b = bytes[offset];
+            let in_group = !group_stack.is_empty();
+            match b {
+                b'(' | b'[' => group_stack.push(b),
+                b')' => {
+                    if group_stack.last() == Some(&b'(') {
+                        group_stack.pop();
+                        if group_stack.is_empty() && clause_start.is_none() {
+                            clause_start = Some(offset + 1);
+                        }
+                    } else {
+                        unbalanced_group = true;
+                    }
+                }
+                b']' => {
+                    if group_stack.last() == Some(&b'[') {
+                        group_stack.pop();
+                        if group_stack.is_empty() && clause_start.is_none() {
+                            clause_start = Some(offset + 1);
+                        }
+                    } else {
+                        unbalanced_group = true;
+                    }
+                }
+                b'{' | b';' if !in_group => {
+                    if let Some(start) = clause_start {
+                        let text = &masked[start..=offset];
+                        if !text.trim().is_empty() {
+                            clauses.push(RustMaskedClause {
+                                line_idx,
+                                abs_offset: start,
+                                text,
+                            });
+                        }
+                    }
+                    clause_start = Some(offset + 1);
+                }
+                b'}' if !in_group => {
+                    if let Some(start) = clause_start {
+                        let text = &masked[start..offset];
+                        if !text.trim().is_empty() {
+                            clauses.push(RustMaskedClause {
+                                line_idx,
+                                abs_offset: start,
+                                text,
+                            });
+                        }
+                    }
+                    clause_start = Some(offset + 1);
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(start) = clause_start {
+            if start < line_end {
+                let tail = &masked[start..line_end];
+                if !tail.trim().is_empty() {
+                    clauses.push(RustMaskedClause {
+                        line_idx,
+                        abs_offset: start,
+                        text: tail,
+                    });
+                }
+            }
+        }
+        if nl_pos >= bytes.len() {
+            break;
+        }
+        line_start = nl_pos + 1;
+        line_idx += 1;
+    }
+
+    if !group_stack.is_empty() {
+        unbalanced_group = true;
+    }
+    (clauses, unbalanced_group)
+}
+
+pub(crate) fn is_existential_impl_position(before: &str) -> bool {
     let mut b = before.trim_end();
     if let Some(stripped) = b.strip_suffix("mut") {
         if stripped.ends_with(char::is_whitespace) || stripped.ends_with('&') {
@@ -1082,6 +1128,194 @@ pub(crate) fn mask_rust_attributes_preserving_layout(masked: &str) -> (String, b
     )
 }
 
+fn scan_balanced_rust_macro_delim(bytes: &[u8], open_idx: usize) -> std::result::Result<usize, ()> {
+    let expected_first = match bytes.get(open_idx) {
+        Some(b'{') => b'}',
+        Some(b'(') => b')',
+        Some(b'[') => b']',
+        _ => return Err(()),
+    };
+    let mut stack = vec![expected_first];
+    let mut k = open_idx + 1;
+    while k < bytes.len() {
+        match bytes[k] {
+            b'{' => stack.push(b'}'),
+            b'(' => stack.push(b')'),
+            b'[' => stack.push(b']'),
+            b'}' | b')' | b']' => {
+                if stack.last() == Some(&bytes[k]) {
+                    stack.pop();
+                    if stack.is_empty() {
+                        return Ok(k);
+                    }
+                } else {
+                    return Err(());
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    Err(())
+}
+
+fn take_rust_ident_at(s: &str, pos: usize) -> Option<(bool, &str, usize)> {
+    let bytes = s.as_bytes();
+    if pos >= bytes.len() {
+        return None;
+    }
+    let (is_raw, start) = if bytes[pos] == b'r'
+        && bytes.get(pos + 1) == Some(&b'#')
+        && bytes
+            .get(pos + 2)
+            .copied()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+    {
+        (true, pos + 2)
+    } else if bytes[pos].is_ascii_alphabetic() || bytes[pos] == b'_' {
+        (false, pos)
+    } else {
+        return None;
+    };
+    let mut end = start + 1;
+    while end < bytes.len() && is_ascii_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    Some((is_raw, &s[start..end], end))
+}
+
+fn mask_delim_group_at(
+    bytes: &[u8],
+    delim_pos: usize,
+    out: &mut [u8],
+    unbalanced: &mut bool,
+) -> Option<usize> {
+    match scan_balanced_rust_macro_delim(bytes, delim_pos) {
+        Ok(close_idx) => {
+            blank_non_newlines(out, (delim_pos + 1)..close_idx);
+            Some(close_idx + 1)
+        }
+        Err(()) => {
+            *unbalanced = true;
+            blank_non_newlines(out, (delim_pos + 1)..bytes.len());
+            None
+        }
+    }
+}
+
+/// Blank out the interior token trees of Rust macro invocations (`path! { ... }`,
+/// `path!(...)`, `path![...]`), `macro_rules! name { ... }`, and declarative
+/// `macro name ... { ... }` bodies in an already comment/string/attribute-masked
+/// buffer while preserving outer delimiters, every `'\n'`, and 1:1 byte offsets.
+pub(crate) fn mask_rust_macro_bodies_preserving_layout(attr_masked: &str) -> (String, bool) {
+    let bytes = attr_masked.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut unbalanced = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let prev_is_ident_or_quote =
+            i > 0 && (is_ascii_ident_byte(bytes[i - 1]) || bytes[i - 1] == b'\'');
+        if !prev_is_ident_or_quote {
+            if let Some((is_raw, ident, ident_end)) = take_rust_ident_at(attr_masked, i) {
+                let after_ident = skip_ascii_ws(attr_masked, ident_end);
+
+                if !is_raw
+                    && ident == "macro_rules"
+                    && bytes.get(after_ident) == Some(&b'!')
+                    && bytes.get(after_ident + 1) != Some(&b'=')
+                {
+                    let after_bang = skip_ascii_ws(attr_masked, after_ident + 1);
+                    let delim_pos = if let Some((_, _, name_end)) =
+                        take_rust_ident_at(attr_masked, after_bang)
+                    {
+                        skip_ascii_ws(attr_masked, name_end)
+                    } else {
+                        after_bang
+                    };
+                    if matches!(bytes.get(delim_pos), Some(b'{' | b'(' | b'[')) {
+                        let Some(next_i) =
+                            mask_delim_group_at(bytes, delim_pos, &mut out, &mut unbalanced)
+                        else {
+                            break;
+                        };
+                        i = next_i;
+                        continue;
+                    }
+                    i = ident_end;
+                    continue;
+                }
+
+                if (is_raw || (!is_rust_strict_keyword(ident) && ident != "macro"))
+                    && bytes.get(after_ident) == Some(&b'!')
+                    && bytes.get(after_ident + 1) != Some(&b'=')
+                {
+                    let delim_pos = skip_ascii_ws(attr_masked, after_ident + 1);
+                    if matches!(bytes.get(delim_pos), Some(b'{' | b'(' | b'[')) {
+                        let Some(next_i) =
+                            mask_delim_group_at(bytes, delim_pos, &mut out, &mut unbalanced)
+                        else {
+                            break;
+                        };
+                        i = next_i;
+                        continue;
+                    }
+                }
+
+                if !is_raw && ident == "macro" {
+                    let before = attr_masked[..i].trim_end();
+                    if !before.ends_with('.') && !before.ends_with("::") {
+                        if let Some((name_raw, name, name_end)) =
+                            take_rust_ident_at(attr_masked, after_ident)
+                        {
+                            if name_raw || (!is_rust_strict_keyword(name) && name != "macro") {
+                                let mut delim_pos = skip_ascii_ws(attr_masked, name_end);
+                                if bytes.get(delim_pos) == Some(&b'(') {
+                                    let Some(after_paren) = mask_delim_group_at(
+                                        bytes,
+                                        delim_pos,
+                                        &mut out,
+                                        &mut unbalanced,
+                                    ) else {
+                                        break;
+                                    };
+                                    delim_pos = skip_ascii_ws(attr_masked, after_paren);
+                                }
+                                if bytes.get(delim_pos) == Some(&b'{') {
+                                    let Some(next_i) = mask_delim_group_at(
+                                        bytes,
+                                        delim_pos,
+                                        &mut out,
+                                        &mut unbalanced,
+                                    ) else {
+                                        break;
+                                    };
+                                    i = next_i;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                i = ident_end;
+                continue;
+            }
+        }
+
+        if let Some(ch) = attr_masked[i..].chars().next() {
+            i += ch.len_utf8();
+        } else {
+            i += 1;
+        }
+    }
+
+    (
+        String::from_utf8(out).expect("ASCII macro masking preserves valid UTF-8"),
+        unbalanced,
+    )
+}
+
 /// Extract the function name from a Rust `fn` item line (with any leading
 /// same-line attributes, visibility, and qualifier order). Returns `None` for
 /// non-function lines and fn-pointer types.
@@ -1527,11 +1761,14 @@ pub fn parse_rust(content: &str) -> ParsedFile {
 
     let masked = mask_code_preserving_layout(content, Language::Rust);
     let (attr_masked, has_unclosed_attr) = mask_rust_attributes_preserving_layout(&masked);
-    if has_unclosed_attr {
+    let (attr_masked, has_unbalanced_macro) =
+        mask_rust_macro_bodies_preserving_layout(&attr_masked);
+    let (clauses, has_unbalanced_group) = split_rust_masked_clauses(&attr_masked);
+    if has_unclosed_attr || has_unbalanced_macro || has_unbalanced_group {
         partial = true;
     }
 
-    // Extract imports (use statements) from non-comment/non-string code lines
+    // Extract imports (use statements) from non-comment/non-string/non-macro code lines
     for (raw_line, attr_masked_line) in content.lines().zip(attr_masked.lines()) {
         let Some(cap) = RUST_USE_REGEX.captures(attr_masked_line) else {
             continue;
@@ -1550,78 +1787,148 @@ pub fn parse_rust(content: &str) -> ParsedFile {
         }
     }
 
-    let mut line_starts = vec![0usize];
-    for (idx, b) in attr_masked.bytes().enumerate() {
-        if b == b'\n' {
-            line_starts.push(idx + 1);
-        }
-    }
-
     let mut covered_until_byte = 0usize;
 
-    for (idx, attr_masked_line) in attr_masked.lines().enumerate() {
-        if attr_masked_line.trim().is_empty() {
+    for clause_entry in clauses {
+        let line_no = clause_entry.line_idx + 1;
+        let clause_abs_offset = clause_entry.abs_offset;
+        let clause = clause_entry.text;
+        let leading_ws = clause.len() - clause.trim_start().len();
+        let token_abs_offset = clause_abs_offset + leading_ws;
+        if token_abs_offset < covered_until_byte {
             continue;
         }
-        let line_no = idx + 1;
-        let line_offset = line_starts.get(idx).copied().unwrap_or(0);
+        let is_existential_impl = is_existential_impl_position(&attr_masked[..clause_abs_offset]);
+        let slice_from_clause = &attr_masked[clause_abs_offset..];
 
-        for (clause_rel_offset, clause) in split_rust_masked_line_clauses(attr_masked_line) {
-            let clause_abs_offset = line_offset + clause_rel_offset;
-            let leading_ws = clause.len() - clause.trim_start().len();
-            let token_abs_offset = clause_abs_offset + leading_ws;
-            if token_abs_offset < covered_until_byte {
+        // 1. Functions (including multi-line `pub fn\nsplit_name()`)
+        if let Some(cap) = RUST_FN_HEADER_REGEX.captures(slice_from_clause) {
+            let full_match = cap.get(0).expect("group 0");
+            let abs_start = clause_abs_offset + full_match.start();
+            let abs_name_end = clause_abs_offset + full_match.end();
+            let is_raw = cap.get(2).is_some();
+            let name = cap
+                .get(3)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
+            if !is_raw && is_rust_strict_keyword(&name) {
+                partial = true;
+                covered_until_byte = covered_until_byte.max(abs_name_end);
                 continue;
             }
-            let slice_from_clause = &attr_masked[clause_abs_offset..];
+            let Some((params, ret)) = scan_rust_fn_signature(content, &attr_masked, abs_name_end)
+            else {
+                partial = true;
+                covered_until_byte = covered_until_byte.max(abs_name_end);
+                continue;
+            };
+            if full_match.end() <= clause.len()
+                && clause_has_trailing_unparsed_rust_decl(clause, full_match.end())
+            {
+                partial = true;
+            }
+            if let Some((delim_idx, _)) = find_rust_header_delimiter(&attr_masked, abs_name_end) {
+                covered_until_byte = covered_until_byte.max(delim_idx + 1);
+            } else {
+                covered_until_byte = covered_until_byte.max(abs_name_end);
+            }
+            let line_start = line_number_at(&attr_masked, abs_start);
+            let line_end = find_rust_fn_body_end_line(&attr_masked, abs_start);
+            let vis_str = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+            let visibility = parse_visibility(vis_str);
+            let signature = if let Some(ret) = ret {
+                format!("fn {}({}) -> {}", name, params, ret)
+            } else {
+                format!("fn {}({})", name, params)
+            };
+            symbols.push(Symbol {
+                name,
+                kind: SymbolKind::Function,
+                visibility,
+                signature,
+                documentation: None,
+                line_start,
+                line_end,
+                children: Vec::new(),
+                attributes: Vec::new(),
+            });
+            continue;
+        }
 
-            // 1. Functions (including multi-line `pub fn\nsplit_name()`)
-            if let Some(cap) = RUST_FN_HEADER_REGEX.captures(slice_from_clause) {
-                let full_match = cap.get(0).expect("group 0");
-                let abs_start = clause_abs_offset + full_match.start();
-                let abs_name_end = clause_abs_offset + full_match.end();
-                let is_raw = cap.get(2).is_some();
-                let name = cap
-                    .get(3)
-                    .map(|m| m.as_str().to_string())
-                    .unwrap_or_default();
-                if !is_raw && is_rust_strict_keyword(&name) {
+        // 2. Structs, enums, and unions (`pub union` / `unsafe union` / `union`)
+        if let Some(cap) = RUST_STRUCT_REGEX.captures(slice_from_clause) {
+            let full_match = cap.get(0).expect("group 0");
+            let abs_start = clause_abs_offset + full_match.start();
+            let abs_name_end = clause_abs_offset + full_match.end();
+            let vis_str = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+            let kw = cap.get(2).map(|m| m.as_str().trim()).unwrap_or("struct");
+            let is_union = kw.ends_with("union");
+            let is_unsafe_union = is_union && kw.starts_with("unsafe");
+            let is_raw = cap.get(3).is_some();
+            let name = cap
+                .get(4)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
+
+            let after_name = skip_ascii_ws(&attr_masked, abs_name_end);
+            // Bare contextual `union` in a non-declaration expression (`union foo = 1;`)
+            if is_union
+                && !is_unsafe_union
+                && vis_str.is_empty()
+                && matches!(
+                    attr_masked.as_bytes().get(after_name),
+                    Some(b':' | b'(' | b'=' | b'.' | b',')
+                )
+            {
+                if clause_has_trailing_unparsed_rust_decl(clause, 0) {
                     partial = true;
-                    covered_until_byte = covered_until_byte.max(abs_name_end);
-                    continue;
                 }
-                let Some((params, ret)) =
-                    scan_rust_fn_signature(content, &attr_masked, abs_name_end)
-                else {
+                continue;
+            }
+
+            if !is_raw && is_rust_strict_keyword(&name) {
+                partial = true;
+                covered_until_byte = covered_until_byte.max(abs_name_end);
+                continue;
+            }
+
+            let mut cursor = after_name;
+            if attr_masked.as_bytes().get(cursor) == Some(&b'<') {
+                let Some(after_gen) = scan_balanced_angle(&attr_masked, cursor) else {
                     partial = true;
                     covered_until_byte = covered_until_byte.max(abs_name_end);
                     continue;
                 };
-                if full_match.end() <= clause.len()
-                    && clause_has_trailing_unparsed_rust_decl(clause, full_match.end())
-                {
+                cursor = skip_ascii_ws(&attr_masked, after_gen);
+            }
+
+            if full_match.end() <= clause.len()
+                && clause_has_trailing_unparsed_rust_decl(clause, full_match.end())
+            {
+                partial = true;
+            }
+
+            if is_union {
+                let valid_union_follow = attr_masked.as_bytes().get(cursor) == Some(&b'{')
+                    || starts_with_keyword_at(&attr_masked, cursor, "where");
+                let line_end = find_rust_fn_body_end_line(&attr_masked, abs_start);
+                if !valid_union_follow || line_end.is_none() {
                     partial = true;
+                    covered_until_byte = covered_until_byte.max(abs_name_end);
+                    continue;
                 }
-                if let Some((delim_idx, _)) = find_rust_header_delimiter(&attr_masked, abs_name_end)
-                {
+                if let Some((delim_idx, _)) = find_rust_header_delimiter(&attr_masked, cursor) {
                     covered_until_byte = covered_until_byte.max(delim_idx + 1);
                 } else {
                     covered_until_byte = covered_until_byte.max(abs_name_end);
                 }
                 let line_start = line_number_at(&attr_masked, abs_start);
-                let line_end = find_rust_fn_body_end_line(&attr_masked, abs_start);
-                let vis_str = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
                 let visibility = parse_visibility(vis_str);
-                let signature = if let Some(ret) = ret {
-                    format!("fn {}({}) -> {}", name, params, ret)
-                } else {
-                    format!("fn {}({})", name, params)
-                };
                 symbols.push(Symbol {
-                    name,
-                    kind: SymbolKind::Function,
+                    name: name.clone(),
+                    kind: SymbolKind::Struct,
                     visibility,
-                    signature,
+                    signature: format!("union {}", name),
                     documentation: None,
                     line_start,
                     line_end,
@@ -1631,506 +1938,427 @@ pub fn parse_rust(content: &str) -> ParsedFile {
                 continue;
             }
 
-            // 2. Structs, enums, and unions (`pub union` / `unsafe union` / `union`)
-            if let Some(cap) = RUST_STRUCT_REGEX.captures(slice_from_clause) {
-                let full_match = cap.get(0).expect("group 0");
-                let abs_start = clause_abs_offset + full_match.start();
-                let abs_name_end = clause_abs_offset + full_match.end();
-                let vis_str = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-                let kw = cap.get(2).map(|m| m.as_str().trim()).unwrap_or("struct");
-                let is_union = kw.ends_with("union");
-                let is_unsafe_union = is_union && kw.starts_with("unsafe");
-                let is_raw = cap.get(3).is_some();
-                let name = cap
-                    .get(4)
-                    .map(|m| m.as_str().to_string())
-                    .unwrap_or_default();
+            let valid_follow = if kw == "enum" {
+                attr_masked.as_bytes().get(cursor) == Some(&b'{')
+                    || starts_with_keyword_at(&attr_masked, cursor, "where")
+            } else {
+                matches!(attr_masked.as_bytes().get(cursor), Some(b'{' | b'(' | b';'))
+                    || starts_with_keyword_at(&attr_masked, cursor, "where")
+            };
+            let line_end = if kw == "enum" {
+                find_rust_fn_body_end_line(&attr_masked, abs_start)
+            } else {
+                find_brace_span_end_line(&attr_masked, abs_start)
+            };
+            if !valid_follow || line_end.is_none() {
+                partial = true;
+                covered_until_byte = covered_until_byte.max(abs_name_end);
+                continue;
+            }
+            if let Some((delim_idx, _)) = find_rust_header_delimiter(&attr_masked, cursor) {
+                covered_until_byte = covered_until_byte.max(delim_idx + 1);
+            } else {
+                covered_until_byte = covered_until_byte.max(abs_name_end);
+            }
+            let line_start = line_number_at(&attr_masked, abs_start);
+            let visibility = parse_visibility(vis_str);
+            let (kind, signature) = if kw == "enum" {
+                (SymbolKind::Enum, format!("enum {}", name))
+            } else {
+                (SymbolKind::Struct, format!("struct {}", name))
+            };
+            symbols.push(Symbol {
+                name,
+                kind,
+                visibility,
+                signature,
+                documentation: None,
+                line_start,
+                line_end,
+                children: Vec::new(),
+                attributes: Vec::new(),
+            });
+            continue;
+        }
 
-                let after_name = skip_ascii_ws(&attr_masked, abs_name_end);
-                // Bare contextual `union` in a non-declaration expression (`union foo = 1;`)
-                if is_union
-                    && !is_unsafe_union
-                    && vis_str.is_empty()
-                    && matches!(
-                        attr_masked.as_bytes().get(after_name),
-                        Some(b':' | b'(' | b'=' | b'.' | b',')
-                    )
-                {
-                    if clause_has_trailing_unparsed_rust_decl(clause, 0) {
+        // 3. Traits (`trait`, `unsafe trait`, `auto trait`)
+        if let Some(cap) = RUST_TRAIT_REGEX.captures(slice_from_clause) {
+            let full_match = cap.get(0).expect("group 0");
+            let abs_start = clause_abs_offset + full_match.start();
+            let abs_name_end = clause_abs_offset + full_match.end();
+            let is_raw = cap.get(2).is_some();
+            let name = cap
+                .get(3)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
+            if !is_raw && is_rust_strict_keyword(&name) {
+                partial = true;
+                covered_until_byte = covered_until_byte.max(abs_name_end);
+                continue;
+            }
+            let mut cursor = skip_ascii_ws(&attr_masked, abs_name_end);
+            if attr_masked.as_bytes().get(cursor) == Some(&b'<') {
+                let Some(after_gen) = scan_balanced_angle(&attr_masked, cursor) else {
+                    partial = true;
+                    covered_until_byte = covered_until_byte.max(abs_name_end);
+                    continue;
+                };
+                cursor = skip_ascii_ws(&attr_masked, after_gen);
+            }
+            if full_match.end() <= clause.len()
+                && clause_has_trailing_unparsed_rust_decl(clause, full_match.end())
+            {
+                partial = true;
+            }
+            let valid_follow =
+                matches!(attr_masked.as_bytes().get(cursor), Some(b'{' | b':' | b'='))
+                    || starts_with_keyword_at(&attr_masked, cursor, "where");
+            let line_end = find_brace_span_end_line(&attr_masked, abs_start);
+            if !valid_follow || line_end.is_none() {
+                partial = true;
+                covered_until_byte = covered_until_byte.max(abs_name_end);
+                continue;
+            }
+            if let Some((delim_idx, _)) = find_rust_header_delimiter(&attr_masked, cursor) {
+                covered_until_byte = covered_until_byte.max(delim_idx + 1);
+            } else {
+                covered_until_byte = covered_until_byte.max(abs_name_end);
+            }
+            let line_start = line_number_at(&attr_masked, abs_start);
+            let vis_str = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+            let visibility = parse_visibility(vis_str);
+            symbols.push(Symbol {
+                name: name.clone(),
+                kind: SymbolKind::Trait,
+                visibility,
+                signature: format!("trait {}", name),
+                documentation: None,
+                line_start,
+                line_end,
+                children: Vec::new(),
+                attributes: Vec::new(),
+            });
+            continue;
+        }
+
+        // 4. Type aliases and associated types
+        if let Some(cap) = RUST_TYPE_REGEX.captures(slice_from_clause) {
+            let full_match = cap.get(0).expect("group 0");
+            let abs_start = clause_abs_offset + full_match.start();
+            let abs_name_end = clause_abs_offset + full_match.end();
+            let is_raw = cap.get(2).is_some();
+            let name = cap
+                .get(3)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
+            if !is_raw && is_rust_strict_keyword(&name) {
+                partial = true;
+                covered_until_byte = covered_until_byte.max(abs_name_end);
+                continue;
+            }
+            let mut cursor = skip_ascii_ws(&attr_masked, abs_name_end);
+            if attr_masked.as_bytes().get(cursor) == Some(&b'<') {
+                let Some(after_gen) = scan_balanced_angle(&attr_masked, cursor) else {
+                    partial = true;
+                    covered_until_byte = covered_until_byte.max(abs_name_end);
+                    continue;
+                };
+                cursor = skip_ascii_ws(&attr_masked, after_gen);
+            }
+            let next_b = attr_masked.as_bytes().get(cursor).copied();
+            let valid_follow = matches!(next_b, Some(b'=' | b':' | b';'))
+                || starts_with_keyword_at(&attr_masked, cursor, "where");
+            let semi_idx = valid_follow
+                .then(|| find_balanced_rust_semicolon_end(&attr_masked, cursor))
+                .flatten();
+            let Some(semi_idx) = semi_idx else {
+                partial = true;
+                covered_until_byte = covered_until_byte.max(abs_name_end);
+                continue;
+            };
+            covered_until_byte = covered_until_byte.max(semi_idx + 1);
+            let line_start = line_number_at(&attr_masked, abs_start);
+            let line_end = Some(line_number_at(&attr_masked, semi_idx));
+            let vis_str = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+            let visibility = parse_visibility(vis_str);
+            symbols.push(Symbol {
+                name: name.clone(),
+                kind: SymbolKind::TypeAlias,
+                visibility,
+                signature: format!("type {}", name),
+                documentation: None,
+                line_start,
+                line_end,
+                children: Vec::new(),
+                attributes: Vec::new(),
+            });
+            continue;
+        }
+
+        // 5. Constants (`const NAME: Type = ...;` / `const _: () = ...;`)
+        if let Some(cap) = RUST_CONST_REGEX.captures(slice_from_clause) {
+            let full_match = cap.get(0).expect("group 0");
+            let abs_start = clause_abs_offset + full_match.start();
+            let abs_name_end = clause_abs_offset + full_match.end();
+            let is_raw = cap.get(2).is_some();
+            let name = cap
+                .get(3)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
+            let mut cursor = skip_ascii_ws(&attr_masked, abs_name_end);
+            if !is_raw
+                && matches!(name.as_str(), "safe" | "default")
+                && ["fn", "async", "unsafe", "extern"]
+                    .iter()
+                    .any(|kw| starts_with_keyword_at(&attr_masked, cursor, kw))
+            {
+                partial = true;
+                covered_until_byte = covered_until_byte.max(abs_name_end);
+                continue;
+            }
+            if !is_raw && is_rust_strict_keyword(&name) {
+                partial = true;
+                covered_until_byte = covered_until_byte.max(abs_name_end);
+                continue;
+            }
+            if attr_masked.as_bytes().get(cursor) == Some(&b'<') {
+                let Some(after_gen) = scan_balanced_angle(&attr_masked, cursor) else {
+                    partial = true;
+                    covered_until_byte = covered_until_byte.max(abs_name_end);
+                    continue;
+                };
+                cursor = skip_ascii_ws(&attr_masked, after_gen);
+            }
+            let semi_idx = (attr_masked.as_bytes().get(cursor) == Some(&b':'))
+                .then(|| find_balanced_rust_semicolon_end(&attr_masked, cursor + 1))
+                .flatten();
+            let Some(semi_idx) = semi_idx else {
+                partial = true;
+                covered_until_byte = covered_until_byte.max(abs_name_end);
+                continue;
+            };
+            covered_until_byte = covered_until_byte.max(semi_idx + 1);
+            let line_start = line_number_at(&attr_masked, abs_start);
+            let line_end = Some(line_number_at(&attr_masked, semi_idx));
+            let vis_str = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+            let visibility = parse_visibility(vis_str);
+            symbols.push(Symbol {
+                name: name.clone(),
+                kind: SymbolKind::Const,
+                visibility,
+                signature: format!("const {}", name),
+                documentation: None,
+                line_start,
+                line_end,
+                children: Vec::new(),
+                attributes: Vec::new(),
+            });
+            continue;
+        }
+
+        // 6. Statics (`static [mut] NAME: Type = ...;`)
+        if let Some(cap) = RUST_STATIC_REGEX.captures(slice_from_clause) {
+            let full_match = cap.get(0).expect("group 0");
+            let abs_start = clause_abs_offset + full_match.start();
+            let abs_name_end = clause_abs_offset + full_match.end();
+            let vis_str = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+            let is_mut = cap.get(2).is_some();
+            let is_raw = cap.get(3).is_some();
+            let name = cap
+                .get(4)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
+            let cursor = skip_ascii_ws(&attr_masked, abs_name_end);
+            if vis_str.is_empty()
+                && !is_mut
+                && !is_raw
+                && name == "move"
+                && attr_masked.as_bytes().get(cursor) == Some(&b'|')
+            {
+                continue;
+            }
+            if !is_raw && is_rust_strict_keyword(&name) {
+                partial = true;
+                covered_until_byte = covered_until_byte.max(abs_name_end);
+                continue;
+            }
+            let semi_idx = (attr_masked.as_bytes().get(cursor) == Some(&b':'))
+                .then(|| find_balanced_rust_semicolon_end(&attr_masked, cursor + 1))
+                .flatten();
+            let Some(semi_idx) = semi_idx else {
+                partial = true;
+                covered_until_byte = covered_until_byte.max(abs_name_end);
+                continue;
+            };
+            covered_until_byte = covered_until_byte.max(semi_idx + 1);
+            let line_start = line_number_at(&attr_masked, abs_start);
+            let line_end = Some(line_number_at(&attr_masked, semi_idx));
+            let visibility = parse_visibility(vis_str);
+            let signature = if is_mut {
+                format!("static mut {}", name)
+            } else {
+                format!("static {}", name)
+            };
+            symbols.push(Symbol {
+                name,
+                kind: SymbolKind::Static,
+                visibility,
+                signature,
+                documentation: None,
+                line_start,
+                line_end,
+                children: Vec::new(),
+                attributes: Vec::new(),
+            });
+            continue;
+        }
+
+        // 7. Modules (`mod name;` and `mod name { ... }`)
+        if let Some(cap) = RUST_MOD_REGEX.captures(slice_from_clause) {
+            let full_match = cap.get(0).expect("group 0");
+            let abs_start = clause_abs_offset + full_match.start();
+            let abs_name_end = clause_abs_offset + full_match.end();
+            let is_raw = cap.get(2).is_some();
+            let name = cap
+                .get(3)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
+            if !is_raw && is_rust_strict_keyword(&name) {
+                partial = true;
+                covered_until_byte = covered_until_byte.max(abs_name_end);
+                continue;
+            }
+            let cursor = skip_ascii_ws(&attr_masked, abs_name_end);
+            let line_end = match attr_masked.as_bytes().get(cursor).copied() {
+                Some(b';') => {
+                    covered_until_byte = covered_until_byte.max(cursor + 1);
+                    Some(line_number_at(&attr_masked, cursor))
+                }
+                Some(b'{') => {
+                    covered_until_byte = covered_until_byte.max(cursor + 1);
+                    let end_ln = find_rust_fn_body_end_line(&attr_masked, abs_start);
+                    if end_ln.is_none() {
                         partial = true;
                     }
-                    continue;
+                    end_ln
                 }
-
-                if !is_raw && is_rust_strict_keyword(&name) {
+                _ => {
                     partial = true;
                     covered_until_byte = covered_until_byte.max(abs_name_end);
                     continue;
                 }
+            };
+            let line_start = line_number_at(&attr_masked, abs_start);
+            let vis_str = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+            let visibility = parse_visibility(vis_str);
+            symbols.push(Symbol {
+                name: name.clone(),
+                kind: SymbolKind::Module,
+                visibility,
+                signature: format!("mod {}", name),
+                documentation: None,
+                line_start,
+                line_end,
+                children: Vec::new(),
+                attributes: Vec::new(),
+            });
+            continue;
+        }
 
-                let mut cursor = after_name;
-                if attr_masked.as_bytes().get(cursor) == Some(&b'<') {
-                    let Some(after_gen) = scan_balanced_angle(&attr_masked, cursor) else {
+        // 8. `macro_rules!` definitions
+        if let Some(cap) = RUST_MACRO_REGEX.captures(slice_from_clause) {
+            let full_match = cap.get(0).expect("group 0");
+            let abs_start = clause_abs_offset + full_match.start();
+            let abs_name_end = clause_abs_offset + full_match.end();
+            let is_raw = cap.get(2).is_some();
+            let name = cap
+                .get(3)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
+            if !is_raw && is_rust_strict_keyword(&name) {
+                partial = true;
+                covered_until_byte = covered_until_byte.max(abs_name_end);
+                continue;
+            }
+            let Some(end_byte) = find_brace_span_end_byte_inner(&attr_masked, abs_start, true)
+            else {
+                partial = true;
+                covered_until_byte = covered_until_byte.max(abs_name_end);
+                continue;
+            };
+            covered_until_byte = covered_until_byte.max(end_byte + 1);
+            let line_start = line_number_at(&attr_masked, abs_start);
+            let line_end = Some(line_number_at(&attr_masked, end_byte));
+            let vis_str = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+            let visibility = parse_visibility(vis_str);
+            symbols.push(Symbol {
+                name: name.clone(),
+                kind: SymbolKind::Macro,
+                visibility,
+                signature: format!("macro_rules! {}", name),
+                documentation: None,
+                line_start,
+                line_end,
+                children: Vec::new(),
+                attributes: Vec::new(),
+            });
+            continue;
+        }
+
+        // 9. `impl` blocks
+        if !is_existential_impl && line_starts_rust_impl_header(clause) {
+            let impl_kw_rel = clause.find("impl").map(|p| p + 4).unwrap_or(0);
+            if clause_has_trailing_unparsed_rust_decl(clause, impl_kw_rel) {
+                partial = true;
+            }
+            let delim = find_rust_header_delimiter(&attr_masked, clause_abs_offset);
+            let open_brace_idx = match delim {
+                Some((idx, b'{')) => Some(idx),
+                _ => None,
+            };
+            match (
+                open_brace_idx,
+                open_brace_idx
+                    .and_then(|_| parse_rust_impl_targets(&attr_masked, clause_abs_offset)),
+            ) {
+                (Some(brace_idx), Some((trait_opt, target_name))) => {
+                    covered_until_byte = covered_until_byte.max(brace_idx + 1);
+                    let line_end = find_rust_fn_body_end_line(&attr_masked, clause_abs_offset);
+                    if line_end.is_none() {
                         partial = true;
-                        covered_until_byte = covered_until_byte.max(abs_name_end);
-                        continue;
+                    }
+                    let signature = match trait_opt {
+                        Some(trait_name) => format!("impl {} for {}", trait_name, target_name),
+                        None => format!("impl {}", target_name),
                     };
-                    cursor = skip_ascii_ws(&attr_masked, after_gen);
-                }
-
-                if full_match.end() <= clause.len()
-                    && clause_has_trailing_unparsed_rust_decl(clause, full_match.end())
-                {
-                    partial = true;
-                }
-
-                if is_union {
-                    let valid_union_follow = attr_masked.as_bytes().get(cursor) == Some(&b'{')
-                        || starts_with_keyword_at(&attr_masked, cursor, "where");
-                    let line_end = find_rust_fn_body_end_line(&attr_masked, abs_start);
-                    if !valid_union_follow || line_end.is_none() {
-                        partial = true;
-                        covered_until_byte = covered_until_byte.max(abs_name_end);
-                        continue;
-                    }
-                    if let Some((delim_idx, _)) = find_rust_header_delimiter(&attr_masked, cursor) {
-                        covered_until_byte = covered_until_byte.max(delim_idx + 1);
-                    } else {
-                        covered_until_byte = covered_until_byte.max(abs_name_end);
-                    }
-                    let line_start = line_number_at(&attr_masked, abs_start);
-                    let visibility = parse_visibility(vis_str);
                     symbols.push(Symbol {
-                        name: name.clone(),
-                        kind: SymbolKind::Struct,
-                        visibility,
-                        signature: format!("union {}", name),
+                        name: target_name,
+                        kind: SymbolKind::Impl,
+                        visibility: Visibility::Private,
+                        signature,
                         documentation: None,
-                        line_start,
+                        line_start: line_no,
                         line_end,
                         children: Vec::new(),
                         attributes: Vec::new(),
                     });
-                    continue;
                 }
-
-                let valid_follow = if kw == "enum" {
-                    attr_masked.as_bytes().get(cursor) == Some(&b'{')
-                        || starts_with_keyword_at(&attr_masked, cursor, "where")
-                } else {
-                    matches!(attr_masked.as_bytes().get(cursor), Some(b'{' | b'(' | b';'))
-                        || starts_with_keyword_at(&attr_masked, cursor, "where")
-                };
-                let line_end = if kw == "enum" {
-                    find_rust_fn_body_end_line(&attr_masked, abs_start)
-                } else {
-                    find_brace_span_end_line(&attr_masked, abs_start)
-                };
-                if !valid_follow || line_end.is_none() {
+                _ => {
                     partial = true;
-                    covered_until_byte = covered_until_byte.max(abs_name_end);
-                    continue;
                 }
-                if let Some((delim_idx, _)) = find_rust_header_delimiter(&attr_masked, cursor) {
-                    covered_until_byte = covered_until_byte.max(delim_idx + 1);
-                } else {
-                    covered_until_byte = covered_until_byte.max(abs_name_end);
-                }
-                let line_start = line_number_at(&attr_masked, abs_start);
-                let visibility = parse_visibility(vis_str);
-                let (kind, signature) = if kw == "enum" {
-                    (SymbolKind::Enum, format!("enum {}", name))
-                } else {
-                    (SymbolKind::Struct, format!("struct {}", name))
-                };
-                symbols.push(Symbol {
-                    name,
-                    kind,
-                    visibility,
-                    signature,
-                    documentation: None,
-                    line_start,
-                    line_end,
-                    children: Vec::new(),
-                    attributes: Vec::new(),
-                });
-                continue;
             }
+            continue;
+        }
 
-            // 3. Traits (`trait`, `unsafe trait`, `auto trait`)
-            if let Some(cap) = RUST_TRAIT_REGEX.captures(slice_from_clause) {
-                let full_match = cap.get(0).expect("group 0");
-                let abs_start = clause_abs_offset + full_match.start();
-                let abs_name_end = clause_abs_offset + full_match.end();
-                let is_raw = cap.get(2).is_some();
-                let name = cap
-                    .get(3)
-                    .map(|m| m.as_str().to_string())
-                    .unwrap_or_default();
-                if !is_raw && is_rust_strict_keyword(&name) {
-                    partial = true;
-                    covered_until_byte = covered_until_byte.max(abs_name_end);
-                    continue;
-                }
-                let mut cursor = skip_ascii_ws(&attr_masked, abs_name_end);
-                if attr_masked.as_bytes().get(cursor) == Some(&b'<') {
-                    let Some(after_gen) = scan_balanced_angle(&attr_masked, cursor) else {
-                        partial = true;
-                        covered_until_byte = covered_until_byte.max(abs_name_end);
-                        continue;
-                    };
-                    cursor = skip_ascii_ws(&attr_masked, after_gen);
-                }
-                if full_match.end() <= clause.len()
-                    && clause_has_trailing_unparsed_rust_decl(clause, full_match.end())
-                {
-                    partial = true;
-                }
-                let valid_follow =
-                    matches!(attr_masked.as_bytes().get(cursor), Some(b'{' | b':' | b'='))
-                        || starts_with_keyword_at(&attr_masked, cursor, "where");
-                let line_end = find_brace_span_end_line(&attr_masked, abs_start);
-                if !valid_follow || line_end.is_none() {
-                    partial = true;
-                    covered_until_byte = covered_until_byte.max(abs_name_end);
-                    continue;
-                }
-                if let Some((delim_idx, _)) = find_rust_header_delimiter(&attr_masked, cursor) {
-                    covered_until_byte = covered_until_byte.max(delim_idx + 1);
-                } else {
-                    covered_until_byte = covered_until_byte.max(abs_name_end);
-                }
-                let line_start = line_number_at(&attr_masked, abs_start);
-                let vis_str = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-                let visibility = parse_visibility(vis_str);
-                symbols.push(Symbol {
-                    name: name.clone(),
-                    kind: SymbolKind::Trait,
-                    visibility,
-                    signature: format!("trait {}", name),
-                    documentation: None,
-                    line_start,
-                    line_end,
-                    children: Vec::new(),
-                    attributes: Vec::new(),
-                });
-                continue;
-            }
-
-            // 4. Type aliases and associated types
-            if let Some(cap) = RUST_TYPE_REGEX.captures(slice_from_clause) {
-                let full_match = cap.get(0).expect("group 0");
-                let abs_start = clause_abs_offset + full_match.start();
-                let abs_name_end = clause_abs_offset + full_match.end();
-                let is_raw = cap.get(2).is_some();
-                let name = cap
-                    .get(3)
-                    .map(|m| m.as_str().to_string())
-                    .unwrap_or_default();
-                if !is_raw && is_rust_strict_keyword(&name) {
-                    partial = true;
-                    covered_until_byte = covered_until_byte.max(abs_name_end);
-                    continue;
-                }
-                let mut cursor = skip_ascii_ws(&attr_masked, abs_name_end);
-                if attr_masked.as_bytes().get(cursor) == Some(&b'<') {
-                    let Some(after_gen) = scan_balanced_angle(&attr_masked, cursor) else {
-                        partial = true;
-                        covered_until_byte = covered_until_byte.max(abs_name_end);
-                        continue;
-                    };
-                    cursor = skip_ascii_ws(&attr_masked, after_gen);
-                }
-                let next_b = attr_masked.as_bytes().get(cursor).copied();
-                let valid_follow = matches!(next_b, Some(b'=' | b':' | b';'))
-                    || starts_with_keyword_at(&attr_masked, cursor, "where");
-                let semi_idx = valid_follow
-                    .then(|| find_balanced_rust_semicolon_end(&attr_masked, cursor))
-                    .flatten();
-                let Some(semi_idx) = semi_idx else {
-                    partial = true;
-                    covered_until_byte = covered_until_byte.max(abs_name_end);
-                    continue;
-                };
-                covered_until_byte = covered_until_byte.max(semi_idx + 1);
-                let line_start = line_number_at(&attr_masked, abs_start);
-                let line_end = Some(line_number_at(&attr_masked, semi_idx));
-                let vis_str = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-                let visibility = parse_visibility(vis_str);
-                symbols.push(Symbol {
-                    name: name.clone(),
-                    kind: SymbolKind::TypeAlias,
-                    visibility,
-                    signature: format!("type {}", name),
-                    documentation: None,
-                    line_start,
-                    line_end,
-                    children: Vec::new(),
-                    attributes: Vec::new(),
-                });
-                continue;
-            }
-
-            // 5. Constants (`const NAME: Type = ...;` / `const _: () = ...;`)
-            if let Some(cap) = RUST_CONST_REGEX.captures(slice_from_clause) {
-                let full_match = cap.get(0).expect("group 0");
-                let abs_start = clause_abs_offset + full_match.start();
-                let abs_name_end = clause_abs_offset + full_match.end();
-                let is_raw = cap.get(2).is_some();
-                let name = cap
-                    .get(3)
-                    .map(|m| m.as_str().to_string())
-                    .unwrap_or_default();
-                let mut cursor = skip_ascii_ws(&attr_masked, abs_name_end);
-                if !is_raw
-                    && matches!(name.as_str(), "safe" | "default")
-                    && ["fn", "async", "unsafe", "extern"]
-                        .iter()
-                        .any(|kw| starts_with_keyword_at(&attr_masked, cursor, kw))
-                {
-                    partial = true;
-                    covered_until_byte = covered_until_byte.max(abs_name_end);
-                    continue;
-                }
-                if !is_raw && is_rust_strict_keyword(&name) {
-                    partial = true;
-                    covered_until_byte = covered_until_byte.max(abs_name_end);
-                    continue;
-                }
-                if attr_masked.as_bytes().get(cursor) == Some(&b'<') {
-                    let Some(after_gen) = scan_balanced_angle(&attr_masked, cursor) else {
-                        partial = true;
-                        covered_until_byte = covered_until_byte.max(abs_name_end);
-                        continue;
-                    };
-                    cursor = skip_ascii_ws(&attr_masked, after_gen);
-                }
-                let semi_idx = (attr_masked.as_bytes().get(cursor) == Some(&b':'))
-                    .then(|| find_balanced_rust_semicolon_end(&attr_masked, cursor + 1))
-                    .flatten();
-                let Some(semi_idx) = semi_idx else {
-                    partial = true;
-                    covered_until_byte = covered_until_byte.max(abs_name_end);
-                    continue;
-                };
-                covered_until_byte = covered_until_byte.max(semi_idx + 1);
-                let line_start = line_number_at(&attr_masked, abs_start);
-                let line_end = Some(line_number_at(&attr_masked, semi_idx));
-                let vis_str = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-                let visibility = parse_visibility(vis_str);
-                symbols.push(Symbol {
-                    name: name.clone(),
-                    kind: SymbolKind::Const,
-                    visibility,
-                    signature: format!("const {}", name),
-                    documentation: None,
-                    line_start,
-                    line_end,
-                    children: Vec::new(),
-                    attributes: Vec::new(),
-                });
-                continue;
-            }
-
-            // 6. Statics (`static [mut] NAME: Type = ...;`)
-            if let Some(cap) = RUST_STATIC_REGEX.captures(slice_from_clause) {
-                let full_match = cap.get(0).expect("group 0");
-                let abs_start = clause_abs_offset + full_match.start();
-                let abs_name_end = clause_abs_offset + full_match.end();
-                let vis_str = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-                let is_mut = cap.get(2).is_some();
-                let is_raw = cap.get(3).is_some();
-                let name = cap
-                    .get(4)
-                    .map(|m| m.as_str().to_string())
-                    .unwrap_or_default();
-                let cursor = skip_ascii_ws(&attr_masked, abs_name_end);
-                if vis_str.is_empty()
-                    && !is_mut
-                    && !is_raw
-                    && name == "move"
-                    && attr_masked.as_bytes().get(cursor) == Some(&b'|')
-                {
-                    continue;
-                }
-                if !is_raw && is_rust_strict_keyword(&name) {
-                    partial = true;
-                    covered_until_byte = covered_until_byte.max(abs_name_end);
-                    continue;
-                }
-                let semi_idx = (attr_masked.as_bytes().get(cursor) == Some(&b':'))
-                    .then(|| find_balanced_rust_semicolon_end(&attr_masked, cursor + 1))
-                    .flatten();
-                let Some(semi_idx) = semi_idx else {
-                    partial = true;
-                    covered_until_byte = covered_until_byte.max(abs_name_end);
-                    continue;
-                };
-                covered_until_byte = covered_until_byte.max(semi_idx + 1);
-                let line_start = line_number_at(&attr_masked, abs_start);
-                let line_end = Some(line_number_at(&attr_masked, semi_idx));
-                let visibility = parse_visibility(vis_str);
-                let signature = if is_mut {
-                    format!("static mut {}", name)
-                } else {
-                    format!("static {}", name)
-                };
-                symbols.push(Symbol {
-                    name,
-                    kind: SymbolKind::Static,
-                    visibility,
-                    signature,
-                    documentation: None,
-                    line_start,
-                    line_end,
-                    children: Vec::new(),
-                    attributes: Vec::new(),
-                });
-                continue;
-            }
-
-            // 7. Modules (`mod name;` and `mod name { ... }`)
-            if let Some(cap) = RUST_MOD_REGEX.captures(slice_from_clause) {
-                let full_match = cap.get(0).expect("group 0");
-                let abs_start = clause_abs_offset + full_match.start();
-                let abs_name_end = clause_abs_offset + full_match.end();
-                let is_raw = cap.get(2).is_some();
-                let name = cap
-                    .get(3)
-                    .map(|m| m.as_str().to_string())
-                    .unwrap_or_default();
-                if !is_raw && is_rust_strict_keyword(&name) {
-                    partial = true;
-                    covered_until_byte = covered_until_byte.max(abs_name_end);
-                    continue;
-                }
-                let cursor = skip_ascii_ws(&attr_masked, abs_name_end);
-                let line_end = match attr_masked.as_bytes().get(cursor).copied() {
-                    Some(b';') => {
-                        covered_until_byte = covered_until_byte.max(cursor + 1);
-                        Some(line_number_at(&attr_masked, cursor))
-                    }
-                    Some(b'{') => {
-                        covered_until_byte = covered_until_byte.max(cursor + 1);
-                        let end_ln = find_rust_fn_body_end_line(&attr_masked, abs_start);
-                        if end_ln.is_none() {
-                            partial = true;
-                        }
-                        end_ln
-                    }
-                    _ => {
-                        partial = true;
-                        covered_until_byte = covered_until_byte.max(abs_name_end);
-                        continue;
-                    }
-                };
-                let line_start = line_number_at(&attr_masked, abs_start);
-                let vis_str = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-                let visibility = parse_visibility(vis_str);
-                symbols.push(Symbol {
-                    name: name.clone(),
-                    kind: SymbolKind::Module,
-                    visibility,
-                    signature: format!("mod {}", name),
-                    documentation: None,
-                    line_start,
-                    line_end,
-                    children: Vec::new(),
-                    attributes: Vec::new(),
-                });
-                continue;
-            }
-
-            // 8. `macro_rules!` definitions
-            if let Some(cap) = RUST_MACRO_REGEX.captures(slice_from_clause) {
-                let full_match = cap.get(0).expect("group 0");
-                let abs_start = clause_abs_offset + full_match.start();
-                let abs_name_end = clause_abs_offset + full_match.end();
-                let is_raw = cap.get(2).is_some();
-                let name = cap
-                    .get(3)
-                    .map(|m| m.as_str().to_string())
-                    .unwrap_or_default();
-                if !is_raw && is_rust_strict_keyword(&name) {
-                    partial = true;
-                    covered_until_byte = covered_until_byte.max(abs_name_end);
-                    continue;
-                }
-                let Some(end_byte) = find_brace_span_end_byte_inner(&attr_masked, abs_start, true)
-                else {
-                    partial = true;
-                    covered_until_byte = covered_until_byte.max(abs_name_end);
-                    continue;
-                };
-                covered_until_byte = covered_until_byte.max(end_byte + 1);
-                let line_start = line_number_at(&attr_masked, abs_start);
-                let line_end = Some(line_number_at(&attr_masked, end_byte));
-                let vis_str = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-                let visibility = parse_visibility(vis_str);
-                symbols.push(Symbol {
-                    name: name.clone(),
-                    kind: SymbolKind::Macro,
-                    visibility,
-                    signature: format!("macro_rules! {}", name),
-                    documentation: None,
-                    line_start,
-                    line_end,
-                    children: Vec::new(),
-                    attributes: Vec::new(),
-                });
-                continue;
-            }
-
-            // 9. `impl` blocks
-            if line_starts_rust_impl_header(clause) {
-                let impl_kw_rel = clause.find("impl").map(|p| p + 4).unwrap_or(0);
-                if clause_has_trailing_unparsed_rust_decl(clause, impl_kw_rel) {
-                    partial = true;
-                }
-                let delim = find_rust_header_delimiter(&attr_masked, clause_abs_offset);
-                let open_brace_idx = match delim {
-                    Some((idx, b'{')) => Some(idx),
-                    _ => None,
-                };
-                match (
-                    open_brace_idx,
-                    open_brace_idx
-                        .and_then(|_| parse_rust_impl_targets(&attr_masked, clause_abs_offset)),
-                ) {
-                    (Some(brace_idx), Some((trait_opt, target_name))) => {
-                        covered_until_byte = covered_until_byte.max(brace_idx + 1);
-                        let line_end = find_rust_fn_body_end_line(&attr_masked, clause_abs_offset);
-                        if line_end.is_none() {
-                            partial = true;
-                        }
-                        let signature = match trait_opt {
-                            Some(trait_name) => format!("impl {} for {}", trait_name, target_name),
-                            None => format!("impl {}", target_name),
-                        };
-                        symbols.push(Symbol {
-                            name: target_name,
-                            kind: SymbolKind::Impl,
-                            visibility: Visibility::Private,
-                            signature,
-                            documentation: None,
-                            line_start: line_no,
-                            line_end,
-                            children: Vec::new(),
-                            attributes: Vec::new(),
-                        });
-                    }
-                    _ => {
-                        partial = true;
-                    }
-                }
-                continue;
-            }
-
-            if line_has_unparsed_rust_item(clause)
-                || clause_has_trailing_unparsed_rust_decl(clause, 0)
-            {
-                partial = true;
-            }
+        let fallback_scan = if is_existential_impl && clause.trim_start().starts_with("impl") {
+            leading_ws + 4
+        } else {
+            0
+        };
+        if (!is_existential_impl && line_has_unparsed_rust_item(clause))
+            || clause_has_trailing_unparsed_rust_decl(clause, fallback_scan)
+        {
+            partial = true;
         }
     }
 
@@ -4494,3 +4722,70 @@ fn extract_dependencies(parsed: &ParsedFile) -> Vec<Symbol> {
 #[cfg(test)]
 #[path = "../../../tests/unit/tools/introspect/parser/parser_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod macro_masking_tests {
+    use super::*;
+
+    #[test]
+    fn parse_rust_suppresses_macro_interior_items_and_flags_unclosed_macros() {
+        let code = r#"
+use real::TopUse;
+pub struct RealBefore;
+
+macro_rules! def_mac {
+    () => {
+        use invented::InMacroRules;
+        pub struct FakeMrStruct;
+        pub fn fake_mr_fn() {}
+        impl FakeMrImpl {}
+    };
+}
+
+quote! { struct NotReal; use invented::SingleLine; pub fn ghost() {} }
+a::b::bar! {
+    use invented::MultiLineBrace;
+    pub struct FakeBraceStruct;
+    impl FakeBraceImpl { pub fn fake_brace_method() {} }
+}
+baz![use invented::InBracketMacro; pub struct FakeBracketStruct;];
+qux!(use invented::InParenMacro; pub fn fake_paren_fn() {});
+
+impl RealBefore {
+    pub fn real_method(&self) { pub struct NestedRealInFn; }
+}
+"#;
+        let parsed = parse_rust(code);
+        assert!(!parsed.partial, "{parsed:?}");
+        let import_paths: Vec<&str> = parsed.imports.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(import_paths, vec!["real::TopUse"]);
+
+        for expected in ["RealBefore", "def_mac", "real_method", "NestedRealInFn"] {
+            assert!(
+                parsed.symbols.iter().any(|s| s.name == expected),
+                "missing {expected}"
+            );
+        }
+        for forbidden in [
+            "NotReal",
+            "ghost",
+            "FakeMrStruct",
+            "fake_mr_fn",
+            "FakeMrImpl",
+            "FakeBraceStruct",
+            "FakeBraceImpl",
+            "fake_brace_method",
+            "FakeBracketStruct",
+            "fake_paren_fn",
+        ] {
+            assert!(
+                parsed.symbols.iter().all(|s| s.name != forbidden),
+                "leaked {forbidden}"
+            );
+        }
+
+        let bad = parse_rust("use real::OkUse;\nquote! {\n    pub struct FakeUnclosed;\n");
+        assert!(bad.partial);
+        assert!(bad.symbols.iter().all(|s| s.name != "FakeUnclosed"));
+    }
+}

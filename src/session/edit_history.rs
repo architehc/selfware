@@ -41,6 +41,14 @@ pub struct FileSnapshot {
     pub unix_mode: Option<u32>,
 }
 
+/// Prefix stored in `FileSnapshot::hash` for newly-created file tombstones (`!existed_before`),
+/// followed by the sealed post-creation SHA-256 hex digest (if sealed).
+///
+/// Using this non-hex prefix preserves `FileSnapshot`'s exact struct fields across existing
+/// literal initializers while unambiguously distinguishing created-file tombstones from
+/// pre-existing regular-file SHA-256 content snapshots.
+pub const CREATED_TOMBSTONE_HASH_PREFIX: &str = "created_tombstone:";
+
 impl FileSnapshot {
     /// Create a new file snapshot (recording existing regular-file Unix permissions if present)
     pub fn new(path: PathBuf, content: String) -> Self {
@@ -54,6 +62,86 @@ impl FileSnapshot {
             hash,
             unix_mode,
         }
+    }
+
+    /// Create a tombstone snapshot for a newly-created file (`!existed_before`) sealed
+    /// with its expected post-create SHA-256 digest (`after_sha256`).
+    ///
+    /// On `/undo`, `restore_checkpoint_guarded` delegates to
+    /// `crate::session::device_journal::unlink_created_file_guarded` instead of
+    /// writing empty content or blindly unlinking drifted/symlinked files.
+    pub fn created_tombstone(path: PathBuf, after_sha256: Option<String>) -> Self {
+        let clean_after = after_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        Self {
+            path,
+            content: String::new(),
+            size: 0,
+            hash: format!("{CREATED_TOMBSTONE_HASH_PREFIX}{clean_after}"),
+            unix_mode: None,
+        }
+    }
+
+    /// Create an unsealed tombstone snapshot for a file that did not exist prior to
+    /// creation (`!existed_before`); seal with [`Self::seal_created_tombstone_from_disk`]
+    /// or [`Self::with_after_sha256`] once the file is written.
+    pub fn missing(path: PathBuf) -> Self {
+        Self::created_tombstone(path, None)
+    }
+
+    /// Capture a created-file tombstone sealing `after_sha256` from the current regular
+    /// file bytes on disk at `path` (if readable within `MAX_GUARDED_FILE_BYTES`).
+    pub fn created_tombstone_from_disk(path: PathBuf) -> Self {
+        let mut snap = Self::created_tombstone(path, None);
+        let _ = snap.seal_created_tombstone_from_disk();
+        snap
+    }
+
+    /// Update the expected post-creation SHA-256 digest on a created-file tombstone.
+    pub fn with_after_sha256(mut self, after_sha256: impl Into<String>) -> Self {
+        if self.is_created_tombstone() {
+            let raw = after_sha256.into();
+            self.hash = format!("{CREATED_TOMBSTONE_HASH_PREFIX}{}", raw.trim());
+        }
+        self
+    }
+
+    /// Seal `after_sha256` on a created-file tombstone by hashing the regular file at `self.path`.
+    pub fn seal_created_tombstone_from_disk(&mut self) -> std::io::Result<()> {
+        if !self.is_created_tombstone() {
+            return Ok(());
+        }
+        let mut pre =
+            crate::session::device_journal::FileBytesPreImage::capture_before(&self.path)?;
+        pre.seal_after()?;
+        if let Some(digest) = pre
+            .after_sha256
+            .filter(|d| d != crate::session::device_journal::FileBytesPreImage::ABSENT_AFTER_SHA256)
+        {
+            self.hash = format!("{CREATED_TOMBSTONE_HASH_PREFIX}{digest}");
+        }
+        Ok(())
+    }
+
+    /// Whether this snapshot is a created-file tombstone (`!existed_before`).
+    pub fn is_created_tombstone(&self) -> bool {
+        self.hash.starts_with(CREATED_TOMBSTONE_HASH_PREFIX)
+    }
+
+    /// Whether the file existed prior to this edit checkpoint.
+    pub fn existed_before(&self) -> bool {
+        !self.is_created_tombstone()
+    }
+
+    /// Expected post-creation SHA-256 digest for a created-file tombstone, if sealed.
+    pub fn created_after_sha256(&self) -> Option<&str> {
+        self.hash
+            .strip_prefix(CREATED_TOMBSTONE_HASH_PREFIX)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 
     /// Explicitly set the recorded Unix permission mode (`mode & 0o777`).
@@ -157,6 +245,9 @@ impl EditAction {
 pub struct EditCheckpoint {
     /// Unique identifier
     pub id: EditCheckpointId,
+    /// Process-wide monotonic causal sequence number shared with `DeviceTransactionJournal`
+    #[serde(default)]
+    pub undo_seq: u64,
     /// When this checkpoint was created
     pub timestamp: DateTime<Utc>,
     /// What action caused this checkpoint
@@ -174,10 +265,11 @@ pub struct EditCheckpoint {
 }
 
 impl EditCheckpoint {
-    /// Create a new checkpoint
+    /// Create a new checkpoint allocating the next global causal `undo_seq`
     pub fn new(id: EditCheckpointId, action: EditAction) -> Self {
         Self {
             id,
+            undo_seq: crate::session::device_journal::next_global_undo_seq(),
             timestamp: Utc::now(),
             action,
             files: HashMap::new(),
@@ -188,9 +280,29 @@ impl EditCheckpoint {
         }
     }
 
+    /// Override `undo_seq` explicitly (e.g. when replaying a serialized checkpoint)
+    pub fn with_undo_seq(mut self, undo_seq: u64) -> Self {
+        self.undo_seq = undo_seq;
+        self
+    }
+
     /// Add a file snapshot
     pub fn add_file(&mut self, snapshot: FileSnapshot) {
         self.files.insert(snapshot.path.clone(), snapshot);
+    }
+
+    /// Add a created-file tombstone (`!existed_before`) with optional sealed `after_sha256`
+    pub fn add_created_tombstone(&mut self, path: PathBuf, after_sha256: Option<String>) {
+        self.add_file(FileSnapshot::created_tombstone(path, after_sha256));
+    }
+
+    /// Seal any unsealed created-file tombstones in this checkpoint from disk
+    pub fn seal_created_tombstones_from_disk(&mut self) {
+        for snap in self.files.values_mut() {
+            if snap.is_created_tombstone() && snap.created_after_sha256().is_none() {
+                let _ = snap.seal_created_tombstone_from_disk();
+            }
+        }
     }
 
     /// Set git hash
@@ -319,6 +431,44 @@ impl EditHistory {
         if let Some(checkpoint) = self.checkpoints.last_mut() {
             checkpoint.add_file(snapshot);
         }
+    }
+
+    /// Add a created-file tombstone (`!existed_before`) to the current checkpoint
+    pub fn add_created_tombstone_to_current(
+        &mut self,
+        path: PathBuf,
+        after_sha256: Option<String>,
+    ) {
+        if let Some(checkpoint) = self.checkpoints.last_mut() {
+            checkpoint.add_created_tombstone(path, after_sha256);
+        }
+    }
+
+    /// Seal any unsealed created-file tombstones on the current checkpoint from disk
+    pub fn seal_current_created_tombstones(&mut self) {
+        if let Some(checkpoint) = self.checkpoints.last_mut() {
+            checkpoint.seal_created_tombstones_from_disk();
+        }
+    }
+
+    /// Peek the causal `undo_seq` of the next undoable edit checkpoint (`None` when `!can_undo()`).
+    pub fn peek_undo_seq(&self) -> Option<u64> {
+        if !self.can_undo() {
+            return None;
+        }
+        self.checkpoints
+            .get(self.current - 1)
+            .map(|checkpoint| checkpoint.undo_seq)
+    }
+
+    /// Peek the causal `undo_seq` of the next redoable edit checkpoint (`None` when `!can_redo()`).
+    pub fn peek_redo_seq(&self) -> Option<u64> {
+        if !self.can_redo() {
+            return None;
+        }
+        self.checkpoints
+            .get(self.current)
+            .map(|checkpoint| checkpoint.undo_seq)
     }
 
     /// Get current checkpoint
@@ -645,6 +795,17 @@ fn write_restored_snapshot_atomically(
 ) -> std::io::Result<()> {
     use std::io::Write;
 
+    if let Some(parent) = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        if !parent.exists() {
+            crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)?;
+            std::fs::create_dir_all(parent)?;
+            crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)?;
+        }
+    }
+
     let target_mode = unix_mode & 0o777;
     // Reserve the sibling temp inode at `0o600` (`create_new` + `O_NOFOLLOW`), write the
     // snapshot bytes, and `fchmod` the open file handle (`file.set_permissions`) to
@@ -695,6 +856,24 @@ pub(crate) async fn restore_checkpoint_guarded(
     sorted_files.sort_by_key(|(a, _)| *a);
     let mut outcomes = Vec::with_capacity(sorted_files.len());
     for (path, snapshot) in sorted_files {
+        if snapshot.is_created_tombstone() {
+            let outcome = match crate::session::device_journal::unlink_created_file_guarded(
+                path,
+                snapshot.created_after_sha256(),
+            ) {
+                crate::session::device_journal::CreatedUnlinkOutcome::UnlinkedCreated => {
+                    RestoreOutcome::Restored
+                }
+                crate::session::device_journal::CreatedUnlinkOutcome::AlreadyAbsent => {
+                    RestoreOutcome::AlreadyCurrent
+                }
+                crate::session::device_journal::CreatedUnlinkOutcome::SkippedDriftedCreate(_) => {
+                    RestoreOutcome::WriteFailed
+                }
+            };
+            outcomes.push((path.clone(), outcome));
+            continue;
+        }
         // Snapshot integrity: the recorded hash must match the snapshot's
         // own content, or the checkpoint is corrupt and must not be trusted.
         if compute_hash(&snapshot.content) != snapshot.hash {
@@ -750,4 +929,79 @@ pub(crate) async fn restore_checkpoint_guarded(
         ));
     }
     outcomes
+}
+
+#[cfg(test)]
+mod created_tombstone_and_undo_seq_tests {
+    use super::*;
+    use crate::session::device_journal::{
+        sha256_hex, DevicePreImage, DeviceTransactionJournal, FileBytesPreImage,
+    };
+
+    #[test]
+    fn edit_history_causal_undo_redo_seq_interleaves_with_device_journal() {
+        let mut edits = EditHistory::new();
+        let mut device = DeviceTransactionJournal::new();
+
+        // Bare SessionStart without file snapshots is not undoable -> peek_undo_seq is None.
+        edits.create_checkpoint(EditAction::SessionStart);
+        assert_eq!(edits.peek_undo_seq(), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let sched_pre = FileBytesPreImage::capture_before(&dir.path().join("s.json")).unwrap();
+        let dev_seq_1 = device.record("schedule add", DevicePreImage::ScheduleStore(sched_pre));
+
+        edits.create_checkpoint(EditAction::FileEdit {
+            path: PathBuf::from("src/lib.rs"),
+            tool: "file_edit".to_string(),
+        });
+        edits.add_file_to_current(FileSnapshot::new(
+            PathBuf::from("src/lib.rs"),
+            "fn a() {}".to_string(),
+        ));
+        let edit_seq_1 = edits.peek_undo_seq().expect("edit_1 undoable");
+        assert!(edit_seq_1 > dev_seq_1);
+        assert_eq!(edits.peek_redo_seq(), None);
+
+        // Undo edit_1 -> peek_undo_seq returns None (bare SessionStart left) and peek_redo_seq exposes edit_seq_1.
+        let undone = edits.undo().unwrap();
+        assert_eq!(undone.undo_seq, edit_seq_1);
+        assert_eq!(edits.peek_undo_seq(), None);
+        assert_eq!(edits.peek_redo_seq(), Some(edit_seq_1));
+    }
+
+    #[tokio::test]
+    async fn restore_checkpoint_guarded_unlinks_sealed_created_tombstone_and_refuses_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let created = dir.path().join("new_module.rs");
+        std::fs::write(&created, b"pub fn created() {}\n").unwrap();
+        let digest = sha256_hex(b"pub fn created() {}\n");
+
+        let mut files = HashMap::new();
+        files.insert(
+            created.clone(),
+            FileSnapshot::created_tombstone(created.clone(), Some(digest.clone())),
+        );
+
+        // Drifted post-create bytes must refuse deletion (`WriteFailed`).
+        std::fs::write(&created, b"pub fn user_modified() {}\n").unwrap();
+        let drifted = restore_checkpoint_guarded(&files).await;
+        assert_eq!(
+            drifted,
+            vec![(created.clone(), RestoreOutcome::WriteFailed)]
+        );
+        assert!(created.exists());
+
+        // Matching post-create bytes unlink cleanly (`Restored`), then `AlreadyCurrent`.
+        std::fs::write(&created, b"pub fn created() {}\n").unwrap();
+        let unlinked = restore_checkpoint_guarded(&files).await;
+        assert_eq!(unlinked, vec![(created.clone(), RestoreOutcome::Restored)]);
+        assert!(!created.exists());
+
+        let absent = restore_checkpoint_guarded(&files).await;
+        assert_eq!(
+            absent,
+            vec![(created.clone(), RestoreOutcome::AlreadyCurrent)]
+        );
+    }
 }

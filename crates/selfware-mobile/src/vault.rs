@@ -276,6 +276,53 @@ pub struct WipeReceipt {
     pub key_zeroized: bool,
 }
 
+/// Enrolled hardware-attested NIST P-256 (`secp256r1`) biometric public key persisted inside
+/// `mesh_biometric.enc` (AES-256-GCM AAD-bound).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrolledHardwareBiometricRecord {
+    /// Paired mobile `device_id`.
+    pub device_id: String,
+    /// Mobile platform (`"ios"`, `"android"`, `"seeker"`).
+    pub platform: String,
+    /// Signature algorithm (`"p256_ecdsa_sha256"`).
+    pub algorithm: String,
+    /// Verified hardware key provenance (`"secure_enclave"`, `"strongbox"`, `"hardware_tee"`).
+    pub key_provenance: String,
+    /// Canonical `65`-byte uncompressed (`04 || X || Y`) hardware biometric P-256 public key hex.
+    pub biometric_pubkey_uncompressed_hex: String,
+    /// Canonical `65`-byte uncompressed platform attestation root P-256 public key hex.
+    pub attestation_root_pubkey_uncompressed_hex: String,
+    /// Unix millisecond enrollment timestamp.
+    pub enrolled_at_ms: u64,
+}
+
+/// Encrypted paired desktop mesh session state persisted inside `mesh_paired_session.enc`
+/// and promoted to `desktop_ack_verified = true` only after `sw_mobile_record_network_outcome`
+/// verifies the desktop's Ed25519 signature over `selfware-mesh-paired-ack:v1:...`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultPairedMeshSession {
+    /// Paired mobile `device_id`.
+    pub device_id: String,
+    /// Lowercase 64-char hex mobile transport Ed25519 public key.
+    pub device_public_key_hex: String,
+    /// Desktop mesh base HTTP(S) endpoint URL.
+    pub desktop_endpoint: String,
+    /// Lowercase 64-char hex pinned desktop Ed25519 public key.
+    pub desktop_public_key_hex: String,
+    /// Lowercase SHA-256 fingerprint of `desktop_public_key_hex`.
+    pub desktop_fingerprint_hex: String,
+    /// Timestamp (ms) bound into the `POST /api/mesh/pair` handshake & ack transcript.
+    pub paired_timestamp_ms: u64,
+    /// Verified 128-char hex desktop Ed25519 signature (empty while pending ack).
+    #[serde(default)]
+    pub desktop_ack_signature_hex: String,
+    /// `true` ONLY after `desktop_signature_hex` verified against `desktop_public_key_hex`.
+    pub desktop_ack_verified: bool,
+    /// `true` when hardware-attested P-256 biometric enrollment succeeded during pairing.
+    #[serde(default)]
+    pub biometric_hardware_attested: bool,
+}
+
 /// AES-256-GCM encrypted Micro-App vault with immutable pre-mutation rollback snapshots.
 pub struct EncryptedVault {
     root_dir: PathBuf,
@@ -383,6 +430,166 @@ impl EncryptedVault {
     pub fn app_dir(&self, app_id: &str) -> Result<PathBuf, VaultError> {
         validate_app_id(app_id)?;
         Ok(self.root_dir.join("apps").join(app_id))
+    }
+
+    /// Load or atomically provision an AES-256-GCM encrypted 32-byte Ed25519 device identity
+    /// seed (`mesh_identity.enc`) wrapped in [`Zeroizing`].
+    ///
+    /// Serialized under `<vault>/.vault.lock` via OS `flock` so concurrent `SwMobileHandle`
+    /// instances NEVER race or overwrite `mesh_identity.enc`.
+    pub fn load_or_create_mesh_identity_seed(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        let identity_path = self.root_dir.join("mesh_identity.enc");
+        if confined_path_exists(&self.root_dir, &identity_path)? {
+            let blob = read_regular_file_confined(&self.root_dir, &identity_path)?;
+            let plain = Zeroizing::new(self.decrypt_bytes(
+                "_mesh_identity",
+                "ed25519_seed",
+                &blob,
+                "mesh_identity.enc",
+            )?);
+            if plain.len() != 32 || plain.iter().all(|&b| b == 0) {
+                return Err(VaultError::TamperDetected {
+                    artifact: "mesh_identity.enc".to_string(),
+                    reason: "decrypted mesh Ed25519 seed is invalid or all-zero".to_string(),
+                });
+            }
+            let mut seed = Zeroizing::new([0u8; 32]);
+            seed.copy_from_slice(&plain);
+            return Ok(seed);
+        }
+
+        let mut seed = Self::generate_device_key();
+        if seed.iter().all(|&b| b == 0) {
+            seed[0] = 0x5a;
+        }
+        let ciphertext = self.encrypt_bytes("_mesh_identity", "ed25519_seed", &*seed)?;
+        atomic_write_file_confined(&self.root_dir, &identity_path, &ciphertext)?;
+        Ok(seed)
+    }
+
+    /// Atomically encrypt and persist a verified [`EnrolledHardwareBiometricRecord`] under
+    /// `<vault>/mesh_biometric.enc` while holding `<vault>/.vault.lock`.
+    pub fn save_enrolled_hardware_biometric(
+        &self,
+        record: &EnrolledHardwareBiometricRecord,
+    ) -> Result<(), VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        let path = self.root_dir.join("mesh_biometric.enc");
+        let plaintext = Zeroizing::new(serde_json::to_vec(record)?);
+        let ciphertext = self.encrypt_bytes("_mesh_biometric", "p256_enrollment", &plaintext)?;
+        atomic_write_file_confined(&self.root_dir, &path, &ciphertext)
+    }
+
+    /// Load and decrypt `<vault>/mesh_biometric.enc` if present.
+    pub fn load_enrolled_hardware_biometric(
+        &self,
+    ) -> Result<Option<EnrolledHardwareBiometricRecord>, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Shared)?;
+        let path = self.root_dir.join("mesh_biometric.enc");
+        if !confined_path_exists(&self.root_dir, &path)? {
+            return Ok(None);
+        }
+        let blob = read_regular_file_confined(&self.root_dir, &path)?;
+        let plaintext = Zeroizing::new(self.decrypt_bytes(
+            "_mesh_biometric",
+            "p256_enrollment",
+            &blob,
+            "mesh_biometric.enc",
+        )?);
+        let record: EnrolledHardwareBiometricRecord =
+            serde_json::from_slice(&plaintext).map_err(|e| VaultError::TamperDetected {
+                artifact: "mesh_biometric.enc".to_string(),
+                reason: format!("corrupt hardware biometric record JSON: {e}"),
+            })?;
+        Ok(Some(record))
+    }
+
+    /// Atomically encrypt and persist a [`VaultPairedMeshSession`] under
+    /// `<vault>/mesh_paired_session.enc` while holding `<vault>/.vault.lock`.
+    pub fn save_paired_mesh_session(
+        &self,
+        session: &VaultPairedMeshSession,
+    ) -> Result<(), VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        let path = self.root_dir.join("mesh_paired_session.enc");
+        let plaintext = Zeroizing::new(serde_json::to_vec(session)?);
+        let ciphertext = self.encrypt_bytes("_mesh_session", "paired_ack", &plaintext)?;
+        atomic_write_file_confined(&self.root_dir, &path, &ciphertext)
+    }
+
+    /// Load and decrypt `<vault>/mesh_paired_session.enc` if present.
+    pub fn load_paired_mesh_session(&self) -> Result<Option<VaultPairedMeshSession>, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Shared)?;
+        let path = self.root_dir.join("mesh_paired_session.enc");
+        if !confined_path_exists(&self.root_dir, &path)? {
+            return Ok(None);
+        }
+        let blob = read_regular_file_confined(&self.root_dir, &path)?;
+        let plaintext = Zeroizing::new(self.decrypt_bytes(
+            "_mesh_session",
+            "paired_ack",
+            &blob,
+            "mesh_paired_session.enc",
+        )?);
+        let session: VaultPairedMeshSession =
+            serde_json::from_slice(&plaintext).map_err(|e| VaultError::TamperDetected {
+                artifact: "mesh_paired_session.enc".to_string(),
+                reason: format!("corrupt paired mesh session JSON: {e}"),
+            })?;
+        Ok(Some(session))
+    }
+
+    /// Read the raw opaque `SWMV\x01` AES-256-GCM encrypted vault artifact (`"bundle"` or `"data"`)
+    /// for `app_id` without exposing plaintext, suitable for zero-knowledge LAN vault delta sync.
+    pub fn export_swmv_blob(
+        &self,
+        app_id: &str,
+        artifact_kind: &str,
+    ) -> Result<Vec<u8>, VaultError> {
+        validate_app_id(app_id)?;
+        let filename = match artifact_kind {
+            "bundle" => "bundle.enc",
+            "data" => "data.enc",
+            _ => {
+                return Err(VaultError::TamperDetected {
+                    artifact: artifact_kind.to_string(),
+                    reason: "unsupported SWMV export artifact_kind (expected 'bundle' or 'data')"
+                        .to_string(),
+                })
+            }
+        };
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Shared)?;
+        let path = self.app_dir(app_id)?.join(filename);
+        if !confined_path_exists(&self.root_dir, &path)? {
+            return Err(VaultError::AppNotFound {
+                app_id: app_id.to_string(),
+            });
+        }
+        let blob = read_regular_file_confined(&self.root_dir, &path)?;
+        if blob.len() < MIN_BLOB_LEN || &blob[..4] != VAULT_MAGIC || blob[4] != VAULT_FORMAT_VERSION
+        {
+            return Err(VaultError::TamperDetected {
+                artifact: path.display().to_string(),
+                reason: "stored vault artifact failed SWMV\\x01 envelope verification".to_string(),
+            });
+        }
+        Ok(blob)
     }
 
     /// Acquire an OS advisory `flock` (`LOCK_SH` or `LOCK_EX`) on `<vault_root>/.vault.lock`
@@ -655,7 +862,19 @@ impl EncryptedVault {
     /// both `bundle.enc` (`snapshots/v<N>.enc`) and `data.enc` (`snapshots/v<N>.data.enc`).
     pub fn put_or_upgrade_bundle(
         &self,
+        bundle: MicroAppBundle,
+        privacy_mode: PrivacyMode,
+    ) -> Result<MicroAppBundle, VaultError> {
+        self.put_or_upgrade_bundle_cas(bundle, None, privacy_mode)
+    }
+
+    /// Compare-and-swap variant of [`Self::put_or_upgrade_bundle`] verifying `expected_prev_version`
+    /// (`Some(0)` when creating a new app, `Some(v)` when editing version `v`) atomically under
+    /// `<vault>/.vault.lock`.
+    pub fn put_or_upgrade_bundle_cas(
+        &self,
         mut bundle: MicroAppBundle,
+        expected_prev_version: Option<u64>,
         privacy_mode: PrivacyMode,
     ) -> Result<MicroAppBundle, VaultError> {
         if self.is_key_zeroized() {
@@ -666,9 +885,25 @@ impl EncryptedVault {
         let bundle_path = self.app_dir(&bundle.id)?.join("bundle.enc");
         let prev_version = if confined_path_exists(&self.root_dir, &bundle_path)? {
             let prev = self.load_bundle_envelope_unlocked(&bundle.id)?;
+            if let Some(exp) = expected_prev_version {
+                if prev.version != exp {
+                    return Err(VaultError::RevisionConflict {
+                        expected: exp,
+                        actual: prev.version,
+                    });
+                }
+            }
             bundle.version = prev.version.saturating_add(1);
             Some(prev.version)
         } else {
+            if let Some(exp) = expected_prev_version {
+                if exp != 0 {
+                    return Err(VaultError::RevisionConflict {
+                        expected: exp,
+                        actual: 0,
+                    });
+                }
+            }
             if bundle.version == 0 {
                 bundle.version = 1;
             }
@@ -758,6 +993,66 @@ impl EncryptedVault {
         validate_app_id(app_id)?;
         let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
         self.save_data_unlocked(app_id, data)
+    }
+
+    /// Compare-and-swap (CAS) persistence of `data.enc` under `<vault>/.vault.lock`.
+    ///
+    /// - When `expected_revision` is `Some(exp)`, requires the currently persisted `data.enc`
+    ///   revision to equal `exp` (`RevisionConflict` on mismatch) and `data.revision >= exp`.
+    /// - Even when `expected_revision` is `None`, enforces monotonic non-decreasing revision
+    ///   against any intact existing `data.enc`.
+    pub fn save_data_cas(
+        &self,
+        app_id: &str,
+        expected_revision: Option<u64>,
+        data: &MicroAppDataStore,
+    ) -> Result<u64, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        validate_app_id(app_id)?;
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        let app_dir = self.app_dir(app_id)?;
+        if !confined_path_exists(&self.root_dir, &app_dir.join("bundle.enc"))? {
+            return Err(VaultError::AppNotFound {
+                app_id: app_id.to_string(),
+            });
+        }
+        let data_path = app_dir.join("data.enc");
+        if confined_path_exists(&self.root_dir, &data_path)? {
+            match self.load_data_unlocked(app_id) {
+                Ok(current) => {
+                    if let Some(exp) = expected_revision {
+                        if current.revision != exp {
+                            return Err(VaultError::RevisionConflict {
+                                expected: exp,
+                                actual: current.revision,
+                            });
+                        }
+                    }
+                    if data.revision < current.revision {
+                        return Err(VaultError::RevisionConflict {
+                            expected: current.revision,
+                            actual: data.revision,
+                        });
+                    }
+                }
+                Err(err) => {
+                    if expected_revision.is_some() {
+                        return Err(err);
+                    }
+                }
+            }
+        } else if let Some(exp) = expected_revision {
+            if exp != 0 {
+                return Err(VaultError::RevisionConflict {
+                    expected: exp,
+                    actual: 0,
+                });
+            }
+        }
+        self.save_data_unlocked(app_id, data)?;
+        Ok(data.revision)
     }
 
     fn save_data_unlocked(&self, app_id: &str, data: &MicroAppDataStore) -> Result<(), VaultError> {
@@ -1169,15 +1464,23 @@ impl EncryptedVault {
 
         match self.load_bundle_envelope_unlocked(app_id) {
             Ok(current) => {
-                let target_version = versions
+                let mut last_err: Option<VaultError> = None;
+                for target_version in versions
                     .iter()
                     .copied()
                     .rev()
-                    .find(|&v| v < current.version)
-                    .ok_or_else(|| VaultError::NoSnapshotAvailable {
-                        app_id: app_id.to_string(),
-                    })?;
-                self.rollback_to_version_unlocked(app_id, target_version)
+                    .filter(|&v| v < current.version)
+                {
+                    match self.rollback_to_version_unlocked(app_id, target_version) {
+                        Ok(bundle) => return Ok(bundle),
+                        Err(err @ VaultError::Io { .. })
+                        | Err(err @ VaultError::DowngradeUnsupported { .. }) => return Err(err),
+                        Err(err) => last_err = Some(err),
+                    }
+                }
+                Err(last_err.unwrap_or_else(|| VaultError::NoSnapshotAvailable {
+                    app_id: app_id.to_string(),
+                }))
             }
             Err(VaultError::AppNotFound { .. }) => Err(VaultError::AppNotFound {
                 app_id: app_id.to_string(),
@@ -3137,5 +3440,138 @@ mod tests {
             .expect("load restored v2 data");
         assert_eq!(restored_data.records["daily_logs"].len(), 2);
         assert_eq!(restored_data.records["daily_logs"][1]["record_id"], "r2");
+    }
+
+    #[test]
+    fn concurrent_vault_flock_mesh_identity_cas_and_corrupt_snapshot_fallback() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "selfware_vault_cas_mesh_test_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let key = [0x42u8; 32];
+
+        // 1. Concurrent handles calling `load_or_create_mesh_identity_seed` on a brand-new vault
+        //    MUST serialize under `.vault.lock` and converge on the exact same 32-byte Ed25519 seed.
+        let barrier = Arc::new(Barrier::new(6));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let dir_clone = tmp_dir.clone();
+            let bar = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let vault = EncryptedVault::open(&dir_clone, key).expect("open vault");
+                bar.wait();
+                let seed = vault
+                    .load_or_create_mesh_identity_seed()
+                    .expect("serialized mesh identity creation");
+                *seed
+            }));
+        }
+        let seeds: Vec<[u8; 32]> = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread join"))
+            .collect();
+        for s in &seeds[1..] {
+            assert_eq!(
+                &seeds[0], s,
+                "concurrent load_or_create_mesh_identity_seed calls must never overwrite mesh identity"
+            );
+        }
+
+        // 2. Monotonic revision CAS on `save_data_cas` must reject stale revisions.
+        let sample_bundle = |id: &str, version: u64, title: &str| {
+            let mut b =
+                synthesize_micro_app("Build a private note tracker", None, TIER2_BUILDER_MODEL_ID);
+            b.id = id.to_string();
+            b.version = version;
+            b.title = title.to_string();
+            b
+        };
+        let vault = EncryptedVault::open(&tmp_dir, key).expect("open vault");
+        let b1 = vault
+            .put_or_upgrade_bundle(
+                sample_bundle("cas_probe", 1, "Version 1"),
+                PrivacyMode::SovereignDeviceOnly,
+            )
+            .expect("v1 saved");
+        assert_eq!(b1.version, 1);
+
+        let mut d1 = vault.load_data("cas_probe").expect("load d1");
+        assert_eq!(d1.revision, 0);
+        d1.revision = 1;
+        d1.kv
+            .insert("step".to_string(), serde_json::Value::from("v1_state"));
+        vault
+            .save_data_cas("cas_probe", Some(0), &d1)
+            .expect("CAS 0 -> 1 succeeds");
+
+        let mut stale = d1.clone();
+        stale.revision = 2;
+        let cas_err = vault
+            .save_data_cas("cas_probe", Some(0), &stale)
+            .expect_err("stale CAS expected_revision=0 must fail");
+        assert!(
+            matches!(
+                cas_err,
+                VaultError::RevisionConflict {
+                    expected: 0,
+                    actual: 1,
+                }
+            ),
+            "expected RevisionConflict(0 vs 1), got {cas_err:?}"
+        );
+
+        // 3. Build v2 and v3 snapshots, then corrupt v2's snapshot (`v2.enc`) AND active `data.enc`,
+        //    and verify descending `rollback_latest` skips corrupt v2 to restore intact `(v1.enc, v1.data.enc)`.
+        let b2 = vault
+            .put_or_upgrade_bundle_cas(
+                sample_bundle("cas_probe", 2, "Version 2"),
+                Some(1),
+                PrivacyMode::SovereignDeviceOnly,
+            )
+            .expect("v2 saved (snapshots v1.enc + v1.data.enc written)");
+        assert_eq!(b2.version, 2);
+
+        let mut d2 = vault.load_data("cas_probe").expect("load d2");
+        d2.revision = 2;
+        d2.kv
+            .insert("step".to_string(), serde_json::Value::from("v2_state"));
+        vault
+            .save_data_cas("cas_probe", Some(1), &d2)
+            .expect("CAS 1 -> 2 succeeds");
+
+        let b3 = vault
+            .put_or_upgrade_bundle_cas(
+                sample_bundle("cas_probe", 3, "Version 3"),
+                Some(2),
+                PrivacyMode::SovereignDeviceOnly,
+            )
+            .expect("v3 saved (snapshots v2.enc + v2.data.enc written)");
+        assert_eq!(b3.version, 3);
+
+        let app_dir = tmp_dir.join("apps").join("cas_probe");
+        fs::write(app_dir.join("snapshots").join("v2.enc"), b"CORRUPT_SNAP_V2")
+            .expect("corrupt v2.enc");
+        fs::write(app_dir.join("data.enc"), b"CORRUPT_ACTIVE_DATA").expect("corrupt data.enc");
+
+        let recovered = vault
+            .rollback_latest("cas_probe")
+            .expect("descending rollback_latest must skip corrupt v2 and restore intact v1");
+        assert_eq!(recovered.version, 1);
+        assert_eq!(recovered.title, "Version 1");
+
+        let recovered_data = vault
+            .load_data("cas_probe")
+            .expect("restored v1.data.enc must load cleanly");
+        assert_eq!(recovered_data.revision, 1);
+        assert_eq!(
+            recovered_data.kv.get("step").and_then(|v| v.as_str()),
+            Some("v1_state")
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

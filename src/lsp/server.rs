@@ -465,24 +465,27 @@ impl SelfwareLspServer {
                     "Document symbol indexing is only supported for Rust (.rs) files",
                 ));
             }
+            let completeness = self.load_intelligence()?.completeness();
+            let walk_omitted = completeness.walk_errors > 0 || completeness.skipped_files > 0;
             let (parsed, partial) =
                 ProjectIntelligence::extract_rust_symbols_checked(&path, &open_doc.text);
-            if parsed.is_empty() && partial {
+            if parsed.is_empty() && (partial || walk_omitted) {
                 return Err(incomplete_symbol_index_error(
-                    "Document contains unparsed Rust item declarations; symbol outline is incomplete",
-                    false,
+                    "Document symbol outline is incomplete due to workspace omissions or unparsed declarations",
+                    completeness.is_incomplete(),
                     true,
-                    true,
+                    partial,
                 ));
             }
             let result = parsed
                 .iter()
                 .map(|symbol| {
                     let mut val = document_symbol_value(symbol);
-                    if partial {
+                    if partial || walk_omitted {
                         val["data"] = serde_json::json!({
-                            "partial": true,
+                            "partial": partial,
                             "truncated": true,
+                            "incomplete_index": completeness.is_incomplete(),
                         });
                     }
                     val
@@ -499,6 +502,7 @@ impl SelfwareLspServer {
 
         let intelligence = self.load_intelligence()?;
         let completeness = intelligence.completeness();
+        let walk_omitted = completeness.walk_errors > 0 || completeness.skipped_files > 0;
         let symbols = intelligence
             .symbols()
             .read()
@@ -521,10 +525,11 @@ impl SelfwareLspServer {
                     .iter()
                     .map(|symbol| {
                         let mut val = document_symbol_value(symbol);
-                        if partial {
+                        if partial || walk_omitted {
                             val["data"] = serde_json::json!({
-                                "partial": true,
+                                "partial": partial,
                                 "truncated": true,
+                                "incomplete_index": completeness.is_incomplete(),
                             });
                         }
                         val
@@ -532,12 +537,12 @@ impl SelfwareLspServer {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        if result.is_empty() && partial {
+        if result.is_empty() && (partial || walk_omitted) {
             return Err(incomplete_symbol_index_error(
-                "Document contains unparsed Rust item declarations; symbol outline is incomplete",
+                "Document symbol outline is incomplete due to workspace omissions or unparsed declarations",
                 completeness.is_incomplete(),
                 true,
-                true,
+                partial,
             ));
         }
 
@@ -634,10 +639,6 @@ impl SelfwareLspServer {
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize;
 
-        let Some(token) = extract_token_at(&content, line, character) else {
-            return Ok(Value::Null);
-        };
-
         let open_partial = self.check_open_document_partial(&path);
         let intelligence = self.load_intelligence()?;
         let completeness = intelligence.completeness();
@@ -647,23 +648,84 @@ impl SelfwareLspServer {
             .map_err(|_| internal_error("Failed to acquire symbol index"))?;
         let file_indexed = symbols.is_file_indexed(&path);
         let file_partial = symbols.is_file_partial(&path) || open_partial.unwrap_or(false);
+        let index_incomplete = completeness.is_incomplete() || !file_indexed || file_partial;
 
-        let target = symbols.get(&token).and_then(|matches| {
-            resolve_symbol_for_file(matches, &path, |f| self.is_trusted_symbol_file(f))
-        });
-        if let Some(symbol) = target {
-            let Some(loc) = location_value(symbol) else {
+        let Some(token) = extract_token_at(&content, line, character) else {
+            if index_incomplete {
                 return Err(incomplete_symbol_index_error(
-                    "Definition target cannot be represented as a valid UTF-8 file URI",
-                    true,
+                    "Definition lookup missed on an incomplete workspace or document symbol index",
+                    completeness.is_incomplete(),
                     file_indexed,
                     file_partial,
                 ));
-            };
-            return Ok(loc);
+            }
+            return Ok(Value::Null);
+        };
+
+        let resolution = match symbols.get(&token) {
+            Some(matches) => {
+                resolve_symbol_for_file(matches, &path, |f| self.is_trusted_symbol_file(f))
+            }
+            None => SymbolResolution::NotFound,
+        };
+        let attach_incomplete_metadata = |loc: &mut Value| {
+            if index_incomplete {
+                loc["incomplete_index"] = Value::Bool(completeness.is_incomplete());
+                loc["truncated"] = Value::Bool(true);
+                loc["data"] = serde_json::json!({
+                    "truncated": true,
+                    "incomplete_index": completeness.is_incomplete(),
+                    "file_indexed": file_indexed,
+                    "file_partial": file_partial,
+                });
+            }
+        };
+        match resolution {
+            SymbolResolution::Single(symbol) => {
+                let Some(mut loc) = location_value(symbol) else {
+                    return Err(incomplete_symbol_index_error(
+                        "Definition target cannot be represented as a valid UTF-8 file URI",
+                        true,
+                        file_indexed,
+                        file_partial,
+                    ));
+                };
+                attach_incomplete_metadata(&mut loc);
+                return Ok(loc);
+            }
+            SymbolResolution::Ambiguous(candidates) => {
+                let mut locs = Vec::with_capacity(candidates.len());
+                for symbol in candidates {
+                    let Some(mut loc) = location_value(symbol) else {
+                        return Err(incomplete_symbol_index_error(
+                            "Definition target cannot be represented as a valid UTF-8 file URI",
+                            true,
+                            file_indexed,
+                            file_partial,
+                        ));
+                    };
+                    attach_incomplete_metadata(&mut loc);
+                    locs.push(loc);
+                }
+                return Ok(Value::Array(locs));
+            }
+            SymbolResolution::TrustFiltered {
+                raw_matches,
+                filtered_out,
+            } => {
+                return Err(trust_filtered_symbol_error(
+                    "Definition",
+                    completeness.is_incomplete(),
+                    file_indexed,
+                    file_partial,
+                    raw_matches,
+                    filtered_out,
+                ));
+            }
+            SymbolResolution::NotFound => {}
         }
 
-        if completeness.is_incomplete() || !file_indexed || file_partial {
+        if index_incomplete {
             return Err(incomplete_symbol_index_error(
                 "Definition lookup missed on an incomplete workspace or document symbol index",
                 completeness.is_incomplete(),
@@ -694,10 +756,6 @@ impl SelfwareLspServer {
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize;
 
-        let Some(token) = extract_token_at(&content, line, character) else {
-            return Ok(Value::Null);
-        };
-
         let open_partial = self.check_open_document_partial(&path);
         let intelligence = self.load_intelligence()?;
         let completeness = intelligence.completeness();
@@ -707,11 +765,10 @@ impl SelfwareLspServer {
             .map_err(|_| internal_error("Failed to acquire symbol index"))?;
         let file_indexed = symbols.is_file_indexed(&path);
         let file_partial = symbols.is_file_partial(&path) || open_partial.unwrap_or(false);
+        let index_incomplete = completeness.is_incomplete() || !file_indexed || file_partial;
 
-        let Some(symbol) = symbols.get(&token).and_then(|items| {
-            resolve_symbol_for_file(items, &path, |f| self.is_trusted_symbol_file(f))
-        }) else {
-            if completeness.is_incomplete() || !file_indexed || file_partial {
+        let Some(token) = extract_token_at(&content, line, character) else {
+            if index_incomplete {
                 return Err(incomplete_symbol_index_error(
                     "Hover lookup missed on an incomplete workspace or document symbol index",
                     completeness.is_incomplete(),
@@ -720,6 +777,54 @@ impl SelfwareLspServer {
                 ));
             }
             return Ok(Value::Null);
+        };
+
+        let resolution = match symbols.get(&token) {
+            Some(items) => {
+                resolve_symbol_for_file(items, &path, |f| self.is_trusted_symbol_file(f))
+            }
+            None => SymbolResolution::NotFound,
+        };
+        let symbol = match resolution {
+            SymbolResolution::Single(symbol) => symbol,
+            SymbolResolution::TrustFiltered {
+                raw_matches,
+                filtered_out,
+            } => {
+                return Err(trust_filtered_symbol_error(
+                    "Hover",
+                    completeness.is_incomplete(),
+                    file_indexed,
+                    file_partial,
+                    raw_matches,
+                    filtered_out,
+                ));
+            }
+            SymbolResolution::Ambiguous(candidates) => {
+                let distinct_files = candidates
+                    .iter()
+                    .map(|s| &s.file)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len();
+                return Err(ambiguous_hover_symbol_error(
+                    completeness.is_incomplete(),
+                    file_indexed,
+                    file_partial,
+                    candidates.len(),
+                    distinct_files,
+                ));
+            }
+            SymbolResolution::NotFound => {
+                if index_incomplete {
+                    return Err(incomplete_symbol_index_error(
+                        "Hover lookup missed on an incomplete workspace or document symbol index",
+                        completeness.is_incomplete(),
+                        file_indexed,
+                        file_partial,
+                    ));
+                }
+                return Ok(Value::Null);
+            }
         };
 
         let Some(file_str) = symbol
@@ -740,13 +845,25 @@ impl SelfwareLspServer {
             symbol.signature, file_str, symbol.line
         );
 
-        Ok(serde_json::json!({
+        let mut resp = serde_json::json!({
             "contents": {
                 "kind": "markdown",
                 "value": body
             },
             "range": symbol_range(symbol)
-        }))
+        });
+        if index_incomplete {
+            resp["incomplete_index"] = Value::Bool(completeness.is_incomplete());
+            resp["truncated"] = Value::Bool(true);
+            resp["data"] = serde_json::json!({
+                "truncated": true,
+                "incomplete_index": completeness.is_incomplete(),
+                "file_indexed": file_indexed,
+                "file_partial": file_partial,
+            });
+        }
+
+        Ok(resp)
     }
 
     fn load_intelligence(&self) -> std::result::Result<ProjectIntelligence, JsonRpcError> {
@@ -833,25 +950,57 @@ fn path_to_uri(path: &Path) -> Option<String> {
     Url::from_file_path(path).ok().map(|url| url.to_string())
 }
 
+enum SymbolResolution<'a> {
+    NotFound,
+    TrustFiltered {
+        raw_matches: usize,
+        filtered_out: usize,
+    },
+    Single(&'a Symbol),
+    Ambiguous(Vec<&'a Symbol>),
+}
+
 fn resolve_symbol_for_file<'a>(
     matches: &'a [Symbol],
     current_file: &Path,
     is_trusted: impl Fn(&Path) -> bool,
-) -> Option<&'a Symbol> {
-    let trusted: Vec<&'a Symbol> = matches
+) -> SymbolResolution<'a> {
+    let raw_matches = matches.len();
+    if raw_matches == 0 {
+        return SymbolResolution::NotFound;
+    }
+    let mut trusted: Vec<&'a Symbol> = matches
         .iter()
         .filter(|symbol| is_trusted(&symbol.file))
         .collect();
-    if let Some(same_file) = trusted.iter().copied().find(|symbol| {
-        symbol.file == current_file
-            || symbol.file.canonicalize().ok().as_deref() == Some(current_file)
-    }) {
-        return Some(same_file);
+    let filtered_out = raw_matches.saturating_sub(trusted.len());
+    if filtered_out > 0 {
+        return SymbolResolution::TrustFiltered {
+            raw_matches,
+            filtered_out,
+        };
+    }
+    let same_file: Vec<&'a Symbol> = trusted
+        .iter()
+        .copied()
+        .filter(|symbol| {
+            symbol.file == current_file
+                || symbol.file.canonicalize().ok().as_deref() == Some(current_file)
+        })
+        .collect();
+    if same_file.len() == 1 {
+        return SymbolResolution::Single(same_file[0]);
     }
     if trusted.len() == 1 {
-        Some(trusted[0])
+        SymbolResolution::Single(trusted[0])
     } else {
-        None
+        trusted.sort_by(|a, b| {
+            a.file
+                .cmp(&b.file)
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.column.cmp(&b.column))
+        });
+        SymbolResolution::Ambiguous(trusted)
     }
 }
 
@@ -989,6 +1138,59 @@ fn incomplete_symbol_index_error(
             "incomplete_index": incomplete_index,
             "file_indexed": file_indexed,
             "file_partial": file_partial,
+        })),
+    }
+}
+
+fn trust_filtered_symbol_error(
+    operation: &str,
+    incomplete_index: bool,
+    file_indexed: bool,
+    file_partial: bool,
+    raw_matches: usize,
+    filtered_out: usize,
+) -> JsonRpcError {
+    JsonRpcError {
+        code: INTERNAL_ERROR,
+        message: format!(
+            "{operation} lookup omitted {filtered_out} of {raw_matches} trust-filtered candidate(s)"
+        ),
+        data: Some(serde_json::json!({
+            "truncated": true,
+            "incomplete": true,
+            "partial": true,
+            "incomplete_index": incomplete_index,
+            "file_indexed": file_indexed,
+            "file_partial": file_partial,
+            "trust_filtered": true,
+            "raw_matches": raw_matches,
+            "filtered_out": filtered_out,
+        })),
+    }
+}
+
+fn ambiguous_hover_symbol_error(
+    incomplete_index: bool,
+    file_indexed: bool,
+    file_partial: bool,
+    candidate_count: usize,
+    file_count: usize,
+) -> JsonRpcError {
+    JsonRpcError {
+        code: INTERNAL_ERROR,
+        message: format!(
+            "Hover lookup matched {candidate_count} ambiguous definitions across {file_count} files"
+        ),
+        data: Some(serde_json::json!({
+            "truncated": true,
+            "incomplete": true,
+            "partial": true,
+            "incomplete_index": incomplete_index,
+            "file_indexed": file_indexed,
+            "file_partial": file_partial,
+            "ambiguous": true,
+            "candidate_count": candidate_count,
+            "file_count": file_count,
         })),
     }
 }

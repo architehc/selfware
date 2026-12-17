@@ -502,3 +502,124 @@ fn test_git_push_metadata_parity() {
         .metadata();
     assert_eq!(classified, registered);
 }
+
+#[test]
+fn test_models_tools_metadata_parity_and_yolo_gates() {
+    let registry = crate::tools::ToolRegistry::new();
+    for (name, ro, destr, risk, net, shell) in [
+        ("models_search", true, false, RiskLevel::Low, true, false),
+        ("models_select", true, false, RiskLevel::Low, false, false),
+        (
+            "models_download",
+            false,
+            false,
+            RiskLevel::High,
+            true,
+            false,
+        ),
+        ("models_upgrade", false, true, RiskLevel::High, true, false),
+    ] {
+        let classified = classify_tool_metadata(name).expect("models_* must be classified");
+        assert_eq!(classified.read_only, ro, "{name}.read_only");
+        assert_eq!(classified.destructive, destr, "{name}.destructive");
+        assert_eq!(classified.risk_level, risk, "{name}.risk_level");
+        assert_eq!(classified.network_access, net, "{name}.network_access");
+        assert_eq!(classified.shell_execution, shell, "{name}.shell_execution");
+        let registered = registry.get(name).expect("registered").metadata();
+        assert_eq!(classified, registered, "{name} registry parity");
+    }
+
+    // With allow_network = false in YOLO mode, models_search / models_download / models_upgrade must prompt
+    let mut no_net = PermissionChecker::new(ExecutionMode::Yolo);
+    no_net.allow_network = false;
+    for net_tool in ["models_search", "models_download", "models_upgrade"] {
+        let meta = classify_tool_metadata(net_tool).unwrap();
+        assert!(
+            matches!(
+                no_net.check(net_tool, &meta, &Value::Null),
+                PermissionResult::Prompt { .. }
+            ),
+            "{net_tool} must require confirmation when allow_network = false"
+        );
+    }
+
+    // In YOLO mode without destructive allowance, models_upgrade must require confirmation
+    let yolo = crate::safety::yolo::YoloManager::new(Default::default());
+    yolo.enable();
+    assert!(matches!(
+        yolo.should_auto_approve("models_upgrade", &serde_json::json!({})),
+        crate::safety::yolo::YoloDecision::RequireConfirmation(_)
+    ));
+}
+
+#[test]
+fn test_computer_tools_metadata_parity_and_yolo_gates() {
+    let registry = crate::tools::ToolRegistry::new();
+    for (name, ro, destr, risk) in [
+        ("computer_mouse", false, true, RiskLevel::High),
+        ("computer_keyboard", false, true, RiskLevel::High),
+        ("computer_window", false, true, RiskLevel::High),
+        ("computer_screen", false, false, RiskLevel::High),
+        ("computer_ui_tree", true, false, RiskLevel::Low),
+    ] {
+        let classified = classify_tool_metadata(name).expect("computer_* must be classified");
+        assert_eq!(classified.read_only, ro, "{name}.read_only");
+        assert_eq!(classified.destructive, destr, "{name}.destructive");
+        assert_eq!(classified.risk_level, risk, "{name}.risk_level");
+        assert!(!classified.network_access, "{name}.network_access");
+        assert!(!classified.shell_execution, "{name}.shell_execution");
+        let registered = registry.get(name).expect("registered").metadata();
+        assert_eq!(classified, registered, "{name} registry parity");
+    }
+
+    let yolo_default = crate::safety::yolo::YoloManager::new(Default::default());
+    yolo_default.enable();
+    let yolo_sandbox = crate::safety::yolo::YoloManager::new(
+        crate::safety::yolo::YoloConfig {
+            enabled: true,
+            ..crate::safety::yolo::YoloConfig::fully_autonomous()
+        }
+        .with_sandbox_destructive(true),
+    );
+
+    for (mutating_tool, args) in [
+        (
+            "computer_mouse",
+            serde_json::json!({ "action": "click", "x": 100, "y": 100 }),
+        ),
+        (
+            "computer_keyboard",
+            serde_json::json!({ "action": "type", "text": "hello" }),
+        ),
+        (
+            "computer_window",
+            serde_json::json!({ "action": "close", "window_id": 1 }),
+        ),
+    ] {
+        assert!(
+            matches!(
+                yolo_default.should_auto_approve(mutating_tool, &args),
+                crate::safety::yolo::YoloDecision::RequireConfirmation(_)
+            ),
+            "{mutating_tool} must require confirmation in default YOLO"
+        );
+        assert!(
+            matches!(
+                yolo_sandbox.should_auto_approve(mutating_tool, &args),
+                crate::safety::yolo::YoloDecision::RequireConfirmation(_)
+            ),
+            "{mutating_tool} must require confirmation in sandbox YOLO without allow_destructive_shell"
+        );
+    }
+
+    // Observation-only computer tools stay non-destructive.
+    assert_eq!(
+        yolo_default
+            .should_auto_approve("computer_screen", &serde_json::json!({ "action": "full" })),
+        crate::safety::yolo::YoloDecision::AutoApprove
+    );
+    assert_eq!(
+        yolo_default.should_auto_approve("computer_ui_tree", &serde_json::json!({})),
+        crate::safety::yolo::YoloDecision::AutoApprove
+    );
+}

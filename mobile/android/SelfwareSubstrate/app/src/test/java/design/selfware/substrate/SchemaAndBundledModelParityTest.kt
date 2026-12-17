@@ -25,7 +25,7 @@ class SchemaAndBundledModelParityTest {
 
     @Test
     fun canonicalEnumCountsMatchRustRegistry() {
-        assertEquals(25, UiNodeKind.entries.size)
+        assertEquals(28, UiNodeKind.entries.size)
         assertEquals(10, SwlActionKind.entries.size)
         assertEquals(3, SwlTriggerKind.entries.size)
         assertEquals(8, SummaryOpKind.entries.size)
@@ -35,7 +35,7 @@ class SchemaAndBundledModelParityTest {
         assertEquals(3, DeviceCapabilityTierKind.entries.size)
         assertEquals(12, PeripheralInterfaceKind.entries.size)
         assertEquals(5, AmbiguityDomainKind.entries.size)
-        assertEquals(9, KvPrecision.entries.size)
+        assertEquals(10, KvPrecision.entries.size)
         assertEquals("deterministic_fallback", InferenceMode.OFFLINE_DETERMINISTIC.wireValue)
     }
 

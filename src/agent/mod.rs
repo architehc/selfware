@@ -145,6 +145,7 @@ pub mod tui_events;
 pub mod turn_artifacts;
 pub mod turn_workload;
 pub(crate) mod verification_scope;
+pub mod workdir_assist;
 
 pub use context::ContextCompressor;
 pub use context_map::{ContextMap, ContextModality};
@@ -660,6 +661,10 @@ struct WholeReadDelivery {
     turn: usize,
     /// `Agent::mutation_sequence` when it was delivered.
     mutation_sequence: usize,
+    /// Line span actually placed in the message: `None` when the full file was
+    /// delivered intact, `Some((start, end))` when only a chunk (e.g.
+    /// `whole_file_chunked`) was delivered.
+    shown_lines: Option<(usize, usize)>,
 }
 
 /// Re-reads of one path forgiven per guard after its content left the
@@ -1806,6 +1811,38 @@ pub struct Agent {
     /// True when running inside a background `RunSupervisor` task with no direct
     /// terminal owner (must never block on `stdin` or interactive prompts).
     supervised_background: bool,
+    /// Monotonic capability taint state for dynamic exfil/privilege airlocking (`ML-04`).
+    pub(crate) session_taint: crate::safety::taint_airlock::SessionTaintState,
+    /// Causal host/device transaction journal interleaved with `edit_history` (`ML-09`).
+    pub(crate) device_journal: crate::session::device_journal::DeviceTransactionJournal,
+    /// Shared interactive approval broker bridging CLI/TUI/Web Panel R4 approvals.
+    pub(crate) approval_broker: Option<Arc<crate::safety::jit_access::PendingApprovalBroker>>,
+    /// First-encounter session latch for the R4 "Did you know?" micro-explanation.
+    pub(crate) r4_walkthrough_tip_shown: bool,
+    /// Suggested workdirs already handled or dismissed in this session.
+    pub(crate) dismissed_workdir_mismatches: HashSet<std::path::PathBuf>,
+    /// Optional config/home/trust path overrides for isolated persistence tests.
+    pub(crate) r4_persist_overrides: Option<R4PersistOverrides>,
+    /// Zero-internet offline neural fallback controller (FunctionGemma 270M via `NativeGemma3Engine`).
+    pub(crate) offline_fallback: crate::boot::offline_fallback::OfflineFallbackController,
+    /// Session-bounded `"Did you know?"` first-encounter micro-explanation tracker (`SPEC.md` §5A).
+    pub(crate) micro_tips: crate::cli::tour_cmd::MicroTipRegistry,
+    /// True once terminal checkpoint finalization (`finalize_completed_checkpoint`
+    /// or `fail_checkpoint`) has begun for the active task, so bounded-timeout
+    /// wrappers let `save_final` settle instead of dropping mid-write.
+    pub(crate) in_terminal_settlement: Arc<AtomicBool>,
+    /// True strictly AFTER `CheckpointManager::save_final` succeeds on disk for
+    /// `terminal_journal_task_id` (or when no `CheckpointManager` is configured).
+    pub(crate) terminal_journal_persisted: Arc<AtomicBool>,
+    /// Task ID whose terminal checkpoint journal was durably persisted on disk.
+    pub(crate) terminal_journal_task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct R4PersistOverrides {
+    pub config_path: Option<std::path::PathBuf>,
+    pub home_dir: Option<std::path::PathBuf>,
+    pub trust_file: Option<std::path::PathBuf>,
 }
 
 fn compact_verification_rule(pt: ProjectType) -> &'static str {
@@ -2218,9 +2255,26 @@ impl Agent {
     /// context compression pipeline. Returns an error if the API client
     /// cannot be created (e.g. missing API key).
     pub async fn new(config: Config) -> Result<Self> {
+        Self::new_boxed(config).await
+    }
+
+    #[inline(never)]
+    fn new_boxed(
+        config: Config,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send>> {
+        Box::pin(Self::new_inner(config))
+    }
+
+    async fn new_inner(config: Config) -> Result<Self> {
         let cache_config = config.cache.clone();
         let client = ApiClient::new(&config)?;
         let mut tools = ToolRegistry::with_safety_config(Some(&config.safety));
+        if !tools.workspace_root().is_explicit() {
+            let scoped_root = crate::tools::workspace_root::current();
+            if scoped_root.is_explicit() {
+                tools.set_workspace_root(scoped_root);
+            }
+        }
         tools.register_critical(crate::tools::fim::FileFimEdit::with_safety_config(
             std::sync::Arc::new(client.clone()),
             config.safety.clone(),
@@ -2255,9 +2309,22 @@ impl Agent {
         ));
         tools.rebuild_search_index();
         let memory = AgentMemory::new(&config)?;
-        let safety = SafetyChecker::new(&config.safety);
+        let mut safety = SafetyChecker::new(&config.safety);
+        safety.set_working_dir(tools.workspace_root().path().to_path_buf());
         // Keep global init as fallback for tools not yet migrated to per-instance config.
+        // Under `#[cfg(test)]`, avoid clobbering the process-global fallback with a narrow
+        // single-tempdir allowlist that would race concurrent default-tool unit tests.
+        #[cfg(not(test))]
         init_safety_config(&config.safety);
+        #[cfg(test)]
+        if config
+            .safety
+            .allowed_paths
+            .iter()
+            .any(|p| matches!(p.trim(), "." | "./**" | "/" | "/**"))
+        {
+            init_safety_config(&config.safety);
+        }
         let yolo_manager = {
             use crate::safety::yolo::YoloConfig as SafetyYoloConfig;
             let is_yolo_mode = matches!(
@@ -2754,8 +2821,26 @@ impl Agent {
             delegated_mutating_calls: 0,
             task_control_explicit: false,
             supervised_background: false,
+            session_taint: crate::safety::taint_airlock::SessionTaintState::default(),
+            device_journal: crate::session::device_journal::DeviceTransactionJournal::new(),
+            approval_broker: None,
+            r4_walkthrough_tip_shown: false,
+            dismissed_workdir_mismatches: HashSet::new(),
+            r4_persist_overrides: None,
+            offline_fallback: crate::boot::offline_fallback::OfflineFallbackController::new(),
+            micro_tips: crate::cli::tour_cmd::MicroTipRegistry::new(),
+            in_terminal_settlement: Arc::new(AtomicBool::new(false)),
+            terminal_journal_persisted: Arc::new(AtomicBool::new(false)),
+            terminal_journal_task_id: None,
         };
         agent.rebind_subagent_tool();
+
+        if crate::boot::offline_fallback::is_offline_forced(&agent.config) {
+            let banner = agent.activate_offline_fallback_live(None, true).await?;
+            if !crate::output::should_suppress_output() {
+                cli_println!("  {}", banner);
+            }
+        }
 
         let reconcile_report = crate::tools::process::reconcile_managed_processes(true).await;
         let inventory = crate::tools::process::process_inventory(5).await;
@@ -3702,7 +3787,8 @@ impl Agent {
                 });
             }
             if !self.current_task_context.trim().is_empty() {
-                let task_type = crate::tools::classify_task(self.task_context_for_classification());
+                let task_type =
+                    crate::tools::classify_task(self.active_task_context_for_classification());
                 defs = crate::tools::reorder_tools(defs, task_type);
             }
             Some(defs)
@@ -4993,6 +5079,14 @@ impl Agent {
         self.last_run_failure_mode.as_ref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_last_run_failure_mode_for_test(
+        &mut self,
+        mode: Option<failure_mode::FailureMode>,
+    ) {
+        self.last_run_failure_mode = mode;
+    }
+
     /// Current segment's iteration-budget counter (the `N` of the run
     /// summary's `iterations: N/max`). The planning turn does not consume a
     /// slot, so this can be lower than [`Self::turns_run`].
@@ -5129,14 +5223,885 @@ impl Agent {
         out
     }
 
-    /// Undo the most recent file edit (/undo): restore the pre-edit bytes
-    /// captured in the tip checkpoint. Before reverting, the current bytes
-    /// are pushed onto the redo stack so /redo can honestly reapply (one
-    /// stack entry per undo, most recent first). Single-step per call —
-    /// chained undos/redos walk the stack in order. Returns a
-    /// human-readable result line.
+    /// Live-reload `[safety]` configuration across `Agent`, `SafetyChecker`,
+    /// `ToolRegistry`, `FileFimEdit`, `YoloManager`, and file fallback state.
+    pub fn reload_safety_config(&mut self, new_safety: crate::config::SafetyConfig) {
+        self.config.safety = new_safety;
+        #[cfg(not(test))]
+        init_safety_config(&self.config.safety);
+        self.safety.reload_safety_config(&self.config.safety);
+        self.tools.reload_safety_config(&self.config.safety);
+        self.tools
+            .register_critical(crate::tools::fim::FileFimEdit::with_safety_config(
+                Arc::new(self.client.clone()),
+                self.config.safety.clone(),
+            ));
+        self.yolo_manager
+            .reload_denied_paths(self.config.safety.denied_paths.clone());
+    }
+
+    /// Record a new causal device transaction on `self.device_journal`, clearing
+    /// any invalidated file-edit redo branch so `/undo` and `/redo` stay linear.
+    pub(crate) fn record_device_transaction(
+        &mut self,
+        description: impl Into<String>,
+        pre_image: crate::session::device_journal::DevicePreImage,
+    ) -> u64 {
+        self.redo_stack.clear();
+        self.device_journal.record(description, pre_image)
+    }
+
+    /// Attach a shared [`crate::safety::jit_access::PendingApprovalBroker`] for Web Panel / remote R4 approvals.
+    pub fn with_approval_broker(
+        mut self,
+        broker: Arc<crate::safety::jit_access::PendingApprovalBroker>,
+    ) -> Self {
+        self.approval_broker = Some(broker);
+        self
+    }
+
+    /// Replace or clear the attached [`crate::safety::jit_access::PendingApprovalBroker`].
+    pub fn set_approval_broker(
+        &mut self,
+        broker: Option<Arc<crate::safety::jit_access::PendingApprovalBroker>>,
+    ) {
+        self.approval_broker = broker;
+    }
+
+    /// Borrow the attached [`crate::safety::jit_access::PendingApprovalBroker`], if any.
+    pub fn approval_broker(
+        &self,
+    ) -> Option<&Arc<crate::safety::jit_access::PendingApprovalBroker>> {
+        self.approval_broker.as_ref()
+    }
+
+    /// Returns `true` when an interactive Web Panel operator is attached to `approval_broker`.
+    pub fn has_web_approval_bridge(&self) -> bool {
+        self.approval_broker
+            .as_ref()
+            .is_some_and(|b| b.has_web_operator())
+    }
+
+    /// Snapshot operator availability for R4 fail-closed interactive prompting.
+    pub fn interactive_assist_context(&self) -> workdir_assist::InteractiveAssistContext {
+        let is_tty = self.is_interactive();
+        let has_tui = self.has_tui_renderer();
+        let has_web = self.has_web_approval_bridge();
+        workdir_assist::InteractiveAssistContext {
+            is_interactive_tty: is_tty,
+            has_tui_renderer: has_tui,
+            has_web_approval_bridge: has_web,
+            unattended: self.config.yolo.unattended,
+            headless: !is_tty && !has_tui && !has_web,
+            supervised_background: self.supervised_background,
+            subagent_depth: self.subagent_depth,
+            is_daemon: self.config.execution_mode == crate::config::ExecutionMode::Daemon,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_r4_persist_overrides(&mut self, overrides: Option<R4PersistOverrides>) {
+        self.r4_persist_overrides = overrides;
+    }
+
+    pub(crate) fn emit_r4_walkthrough_tip_once(&mut self) {
+        if !self.r4_walkthrough_tip_shown
+            && !crate::output::should_suppress_output()
+            && self.interactive_assist_context().can_prompt_operator()
+        {
+            use colored::Colorize;
+            self.r4_walkthrough_tip_shown = true;
+            self.micro_tips
+                .mark_shown(crate::cli::tour_cmd::MicroTipKind::JitWorkdirAssist);
+            cli_println!(
+                "  {} {}",
+                "💡 Did you know?".bright_cyan(),
+                "Use /undo anytime to revert both file edits and working-dir/config updates; .git, .env, and credential paths remain hard-locked."
+            );
+        }
+    }
+
+    /// Emit a session-bounded 1-line `"Did you know?"` micro-explanation on
+    /// first encounter when interactive and not suppressed by `--quiet`/`--json`.
+    pub(crate) fn emit_micro_tip_once(
+        &mut self,
+        kind: crate::cli::tour_cmd::MicroTipKind,
+    ) -> Option<&'static str> {
+        let suppress = crate::output::should_suppress_output()
+            || self.supervised_background
+            || self.subagent_depth > 0
+            || !self.interactive_assist_context().can_prompt_operator();
+        let tip = self.micro_tips.maybe_emit(kind, suppress)?;
+        let body = tip.strip_prefix("Did you know? ").unwrap_or(tip);
+        use colored::Colorize;
+        cli_println!("  {} {}", "💡 Did you know?".bright_cyan(), body);
+        Some(tip)
+    }
+
+    /// Apply working-directory and `[safety]` configuration in memory without
+    /// calling `std::env::set_current_dir` or mutating global `SAFETY_CONFIG` under test.
+    pub(crate) async fn apply_workdir_state_live(
+        &mut self,
+        workdir: &std::path::Path,
+        safety: crate::config::SafetyConfig,
+    ) {
+        let current_wd = self.tools.workspace_root().path();
+        if current_wd != workdir {
+            let dir = workdir.to_path_buf();
+            self.safety.set_working_dir(dir.clone());
+            self.tools
+                .set_workspace_root(crate::tools::workspace_root::WorkspaceRoot::fixed(
+                    dir.clone(),
+                ));
+            self.path_key_base = dir.clone();
+            self.sync_path_key_root();
+            self.verification_gate.set_working_dir(dir.clone());
+            self.task_verification_root = Some(dir.clone());
+            self.project_type = detect_project_type_at(&dir).await;
+        }
+        self.reload_safety_config(safety);
+    }
+
+    /// Validate and apply an approved R4 working-directory switch and/or
+    /// `safety.allowed_paths` expansion (session-only or atomically persisted),
+    /// recording [`crate::session::device_journal::DevicePreImage::WorkdirAndAccess`]
+    /// in `self.device_journal` for causal `/undo` and `/redo`.
+    pub(crate) async fn apply_workdir_and_access_update(
+        &mut self,
+        new_workdir: Option<std::path::PathBuf>,
+        extra_allowed_dir: Option<std::path::PathBuf>,
+        persist_to_config: bool,
+        trust_confirmed: bool,
+        description: impl Into<String>,
+    ) -> Result<Option<crate::safety::jit_access::PersistAllowedPathOutcome>> {
+        use crate::safety::jit_access::{
+            persist_allowed_path_atomically, validate_allowed_dir_candidate,
+            ConfigTargetPreference, PersistAllowedPathOptions,
+        };
+        use crate::session::device_journal::DevicePreImage;
+
+        let prev_workdir = self.tools.workspace_root().path();
+        let safety_before = self.config.safety.clone();
+
+        let target_workdir = if let Some(ref wd) = new_workdir {
+            if !workdir_assist::is_safe_workdir_candidate(wd, &safety_before) {
+                anyhow::bail!(
+                    "Refused switching working directory to unsafe or hard-denied path `{}`",
+                    wd.display()
+                );
+            }
+            Some(crate::safety::checker::normalize_path(wd))
+        } else {
+            None
+        };
+
+        let resolved_allowed_dir = if let Some(ref dir) = extra_allowed_dir {
+            Some(
+                validate_allowed_dir_candidate(dir, &safety_before)
+                    .map_err(|reason| anyhow::anyhow!(reason))?,
+            )
+        } else {
+            None
+        };
+
+        let mut persist_outcome = None;
+        let (new_safety, config_file, trust_file) = if persist_to_config {
+            let persist_dir = resolved_allowed_dir
+                .clone()
+                .or_else(|| target_workdir.clone())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Cannot persist allowed_paths without a target directory")
+                })?;
+            let effective_wd = target_workdir
+                .clone()
+                .unwrap_or_else(|| prev_workdir.clone());
+            let overrides = self.r4_persist_overrides.clone().unwrap_or_default();
+            let config_path_override = overrides.config_path.or_else(|| {
+                let loaded = self.config.loaded_config_path()?;
+                let loaded_norm = crate::safety::checker::normalize_path(loaded);
+                let active_wd = crate::safety::checker::normalize_path(&effective_wd);
+                if loaded_norm.starts_with(&active_wd) {
+                    return Some(loaded.to_path_buf());
+                }
+                if std::fs::symlink_metadata(active_wd.join("selfware.toml")).is_ok() {
+                    return None;
+                }
+                let prev_norm = crate::safety::checker::normalize_path(&prev_workdir);
+                let is_repo_local_elsewhere = (target_workdir.is_some()
+                    && loaded_norm.starts_with(&prev_norm))
+                    || loaded.file_name().is_some_and(|n| n == "selfware.toml");
+                if is_repo_local_elsewhere {
+                    return None;
+                }
+                Some(loaded.to_path_buf())
+            });
+            let opts = PersistAllowedPathOptions {
+                workdir: effective_wd,
+                allowed_dir: persist_dir,
+                config_path_override,
+                home_override: overrides.home_dir,
+                trust_file_override: overrides.trust_file,
+                preference: ConfigTargetPreference::Auto,
+                trust_confirmed,
+            };
+            let outcome = persist_allowed_path_atomically(&opts, &safety_before)
+                .map_err(|reason| anyhow::anyhow!(reason))?;
+            let updated_safety = outcome.updated_safety.clone();
+            let cfg_pre = Some(outcome.config_pre_image.clone());
+            let trust_pre = outcome.trust_pre_image.clone();
+            persist_outcome = Some(outcome);
+            (updated_safety, cfg_pre, trust_pre)
+        } else {
+            let mut next_safety = safety_before.clone();
+            if let Some(ref dir) = resolved_allowed_dir {
+                let entry = format!(
+                    "{}/**",
+                    crate::safety::checker::to_glob_form(&dir.to_string_lossy())
+                        .trim_end_matches('/')
+                );
+                if !next_safety.allowed_paths.contains(&entry) {
+                    next_safety.allowed_paths.push(entry);
+                }
+            }
+            next_safety.denied_paths = crate::config::safety::union_with_default_denied_paths(
+                next_safety.denied_paths.clone(),
+            );
+            (next_safety, None, None)
+        };
+
+        let effective_workdir = target_workdir.unwrap_or_else(|| prev_workdir.clone());
+        self.apply_workdir_state_live(&effective_workdir, new_safety)
+            .await;
+
+        self.record_device_transaction(
+            description,
+            DevicePreImage::WorkdirAndAccess {
+                prev_workdir,
+                safety_before,
+                config_file,
+                trust_file,
+            },
+        );
+
+        Ok(persist_outcome)
+    }
+}
+
+/// Outcome of hot-switching the session model (including local boot server
+/// lifecycle and rollback compensation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelSwitchOutcome {
+    /// Session switched to the requested model (`config.model` & `config.endpoint` are live).
+    Switched { previous_model: String },
+    /// Target switch was refused after the boot server moved, and compensation
+    /// restored `active_model` on a live server (`restored_endpoint`) and rebound
+    /// `config.endpoint` + `client`.
+    RolledBackLive {
+        active_model: String,
+        restored_endpoint: String,
+        warning: String,
+    },
+    /// Target switch failed after stopping/mutating the previous boot server,
+    /// and rollback could not restore a live server so the dead endpoint was
+    /// moved offline (`offline_endpoint`, e.g. `http://127.0.0.1:0/v1`).
+    RolledBackOffline {
+        active_model: String,
+        attempted_model: String,
+        offline_endpoint: String,
+        error: String,
+    },
+}
+
+impl ModelSwitchOutcome {
+    /// Render the `/model <name>` slash-command outcome line for TUI and REPL.
+    pub fn render_slash_message(&self, agent: &Agent) -> String {
+        match self {
+            Self::Switched { previous_model } => format!(
+                "/model: session model switched {previous_model} → {} @ {} (config file unchanged)",
+                agent.config().model,
+                crate::config::redact_endpoint(&agent.config().endpoint)
+            ),
+            Self::RolledBackLive {
+                active_model,
+                restored_endpoint,
+                warning,
+            } => format!(
+                "/model: switch refused ({warning}); kept `{active_model}` on restored boot server `{}` (session endpoint rebound)",
+                crate::config::redact_endpoint(restored_endpoint)
+            ),
+            Self::RolledBackOffline {
+                active_model,
+                attempted_model,
+                offline_endpoint,
+                error,
+            } => format!(
+                "⚠️ /model: switch to `{attempted_model}` failed ({error}); rollback could not restore the local boot server for `{active_model}`, so the dead endpoint was moved offline to `{}`",
+                crate::config::redact_endpoint(offline_endpoint)
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BootCompensationOutcome {
+    ReboundLive {
+        url: String,
+        note: String,
+    },
+    MovedOffline {
+        offline_endpoint: String,
+        note: String,
+    },
+    Unchanged {
+        note: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum DeviceTxApplyCommitted {
+    Applied {
+        inverse: crate::session::device_journal::DeviceTxEntry,
+        summary: String,
+    },
+    RolledBackLive {
+        kept_entry: crate::session::device_journal::DeviceTxEntry,
+        rebound_url: String,
+        summary: String,
+    },
+    RolledBackOffline {
+        kept_entry: crate::session::device_journal::DeviceTxEntry,
+        offline_endpoint: String,
+        summary: String,
+    },
+}
+
+fn rebase_model_switch_entry_endpoint(
+    entry: &mut crate::session::device_journal::DeviceTxEntry,
+    active_model: &str,
+    old_endpoint: &str,
+    old_port: Option<u16>,
+    rebound_url: &str,
+) {
+    let new_port = reqwest::Url::parse(rebound_url).ok().and_then(|u| u.port());
+    if let crate::session::device_journal::DevicePreImage::ModelSwitch {
+        ref mut prev_endpoint,
+        ref prev_model,
+        ref mut prev_boot_server,
+        ..
+    } = entry.pre_image
+    {
+        let endpoint_matches = prev_endpoint == old_endpoint
+            || prev_boot_server.endpoint_v1.as_deref() == Some(old_endpoint)
+            || (old_port.is_some() && prev_boot_server.port == old_port);
+        if prev_model == active_model && endpoint_matches {
+            *prev_endpoint = rebound_url.to_string();
+            if prev_boot_server.kind.is_some() {
+                prev_boot_server.endpoint_v1 = Some(rebound_url.to_string());
+                if let Some(p) = new_port {
+                    prev_boot_server.port = Some(p);
+                }
+            }
+        }
+    }
+}
+
+impl Agent {
+    fn rebase_device_journal_endpoint(
+        &mut self,
+        active_model: &str,
+        old_endpoint: &str,
+        old_port: Option<u16>,
+        rebound_url: &str,
+    ) {
+        let mut undos = Vec::new();
+        while let Some(mut e) = self.device_journal.pop_for_undo() {
+            rebase_model_switch_entry_endpoint(
+                &mut e,
+                active_model,
+                old_endpoint,
+                old_port,
+                rebound_url,
+            );
+            undos.push(e);
+        }
+        for e in undos.into_iter().rev() {
+            self.device_journal.push_undo(e);
+        }
+        let mut redos = Vec::new();
+        while let Some(mut e) = self.device_journal.pop_for_redo() {
+            rebase_model_switch_entry_endpoint(
+                &mut e,
+                active_model,
+                old_endpoint,
+                old_port,
+                rebound_url,
+            );
+            redos.push(e);
+        }
+        for e in redos.into_iter().rev() {
+            self.device_journal.push_redo(e);
+        }
+    }
+
+    async fn apply_device_tx_entry(
+        &mut self,
+        verb: &str,
+        entry: crate::session::device_journal::DeviceTxEntry,
+    ) -> std::result::Result<
+        DeviceTxApplyCommitted,
+        (crate::session::device_journal::DeviceTxEntry, String),
+    > {
+        self.apply_device_tx_entry_with_boot_ops(
+            verb,
+            entry,
+            crate::boot::model::snapshot_active_boot_server,
+            |snap| {
+                Box::pin(
+                    async move { crate::boot::model::restore_boot_server_snapshot(&snap).await },
+                )
+            },
+        )
+        .await
+    }
+
+    async fn apply_device_tx_entry_with_boot_ops<S, R>(
+        &mut self,
+        verb: &str,
+        entry: crate::session::device_journal::DeviceTxEntry,
+        mut snapshot_boot: S,
+        mut restore_boot: R,
+    ) -> std::result::Result<
+        DeviceTxApplyCommitted,
+        (crate::session::device_journal::DeviceTxEntry, String),
+    >
+    where
+        S: FnMut() -> crate::boot::model::BootServerRuntimeSnapshot,
+        R: FnMut(
+            crate::boot::model::BootServerRuntimeSnapshot,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Option<String>>> + Send>,
+        >,
+    {
+        use crate::session::device_journal::{DevicePreImage, DeviceTxEntry, FileBytesPreImage};
+
+        match entry.pre_image {
+            DevicePreImage::ScheduleStore(ref store_pre) => {
+                let mut inv_store = match FileBytesPreImage::capture_before(&store_pre.path) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Err((
+                            entry.clone(),
+                            format!("Refused {verb} ({}): {e}", entry.description),
+                        ))
+                    }
+                };
+                let outcome = match store_pre.restore_guarded() {
+                    Ok(msg) => msg,
+                    Err(e) => {
+                        return Err((
+                            entry.clone(),
+                            format!("Refused {verb} ({}): {e}", entry.description),
+                        ))
+                    }
+                };
+                let _ = inv_store.seal_after();
+                let inv = DeviceTxEntry::with_seq(
+                    entry.undo_seq,
+                    entry.description.clone(),
+                    DevicePreImage::ScheduleStore(inv_store),
+                );
+                Ok(DeviceTxApplyCommitted::Applied {
+                    inverse: inv,
+                    summary: format!("{verb}: {} ({outcome})", entry.description),
+                })
+            }
+            DevicePreImage::AccessState {
+                ref safety_before,
+                ref config_file,
+                ref trust_file,
+                ref modes_before,
+            } => {
+                let mut inv_config = match config_file
+                    .as_ref()
+                    .map(|cf| FileBytesPreImage::capture_before(&cf.path))
+                    .transpose()
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Err((
+                            entry.clone(),
+                            format!("Refused {verb} ({}): {e}", entry.description),
+                        ))
+                    }
+                };
+                let inv_trust = match trust_file
+                    .as_ref()
+                    .map(|tf| FileBytesPreImage::capture_before(&tf.path))
+                    .transpose()
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Err((
+                            entry.clone(),
+                            format!("Refused {verb} ({}): {e}", entry.description),
+                        ))
+                    }
+                };
+                let mut inv_modes = Vec::with_capacity(modes_before.len());
+                for (path, _) in modes_before {
+                    match std::fs::symlink_metadata(path) {
+                        Ok(meta) if !meta.file_type().is_symlink() => {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                inv_modes.push((path.clone(), meta.permissions().mode() & 0o777));
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                inv_modes.push((path.clone(), 0o600));
+                            }
+                        }
+                        Ok(_) => {
+                            return Err((
+                                entry.clone(),
+                                format!(
+                                    "Refused {verb} ({}): `{}` is a symlink",
+                                    entry.description,
+                                    path.display()
+                                ),
+                            ))
+                        }
+                        Err(e) => {
+                            return Err((
+                                entry.clone(),
+                                format!("Refused {verb} ({}): {e}", entry.description),
+                            ))
+                        }
+                    }
+                }
+                if let Some(ref cf) = config_file {
+                    if let Err(e) = cf.restore_guarded() {
+                        return Err((
+                            entry.clone(),
+                            format!("Refused {verb} ({}): {e}", entry.description),
+                        ));
+                    }
+                    if let Some(ref mut ic) = inv_config {
+                        let _ = ic.seal_after();
+                    }
+                }
+                if let Some(ref tf) = trust_file {
+                    if let Err(e) = tf.restore_guarded() {
+                        if let Some(ref ic) = inv_config {
+                            let _ = ic.restore_guarded();
+                        }
+                        return Err((
+                            entry.clone(),
+                            format!("Refused {verb} ({}): {e}", entry.description),
+                        ));
+                    }
+                }
+                #[cfg(unix)]
+                for (path, mode) in modes_before {
+                    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                    if let Ok(f) = std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(path)
+                    {
+                        let _ = f.set_permissions(std::fs::Permissions::from_mode(*mode & 0o777));
+                    }
+                }
+                let inv_safety = self.config.safety.clone();
+                self.reload_safety_config(safety_before.clone());
+                let mut inv_pre = DevicePreImage::AccessState {
+                    safety_before: inv_safety,
+                    config_file: inv_config,
+                    trust_file: inv_trust,
+                    modes_before: inv_modes,
+                };
+                let _ = inv_pre.seal_files_after();
+                let inv =
+                    DeviceTxEntry::with_seq(entry.undo_seq, entry.description.clone(), inv_pre);
+                Ok(DeviceTxApplyCommitted::Applied {
+                    inverse: inv,
+                    summary: format!(
+                        "{verb}: {} (allowed_paths: {:?})",
+                        entry.description, self.config.safety.allowed_paths
+                    ),
+                })
+            }
+            DevicePreImage::WorkdirAndAccess {
+                ref prev_workdir,
+                ref safety_before,
+                ref config_file,
+                ref trust_file,
+            } => {
+                let current_workdir = self.tools.workspace_root().path();
+                let current_safety = self.config.safety.clone();
+                let (inv_pre, restored_workdir, restored_safety) =
+                    match DevicePreImage::restore_workdir_and_access_files_with_inverse(
+                        prev_workdir,
+                        safety_before,
+                        config_file.as_ref(),
+                        trust_file.as_ref(),
+                        &current_workdir,
+                        &current_safety,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Err((
+                                entry.clone(),
+                                format!("Refused {verb} ({}): {e}", entry.description),
+                            ))
+                        }
+                    };
+                self.apply_workdir_state_live(&restored_workdir, restored_safety)
+                    .await;
+                let inv =
+                    DeviceTxEntry::with_seq(entry.undo_seq, entry.description.clone(), inv_pre);
+                Ok(DeviceTxApplyCommitted::Applied {
+                    inverse: inv,
+                    summary: format!(
+                        "{verb}: {} (workdir: {}, allowed_paths: {:?})",
+                        entry.description,
+                        self.tools.workspace_root().path().display(),
+                        self.config.safety.allowed_paths
+                    ),
+                })
+            }
+            DevicePreImage::ModelSwitch {
+                ref prev_endpoint,
+                ref prev_model,
+                prev_context_length,
+                prev_max_tokens,
+                ref prev_boot_server,
+            } => {
+                // Pre-validate `derive_context_budget` and `ApiClient::new` BEFORE
+                // touching or shutting down any active local boot server.
+                let mut preflight_cfg = self.config.clone();
+                preflight_cfg.endpoint = prev_boot_server
+                    .endpoint_v1
+                    .clone()
+                    .unwrap_or_else(|| prev_endpoint.clone());
+                preflight_cfg.model = prev_model.clone();
+                preflight_cfg.context_length = prev_context_length;
+                preflight_cfg.max_tokens = prev_max_tokens;
+                preflight_cfg.sync_default_model_profile();
+                if let Err(e) = Self::prevalidate_config_install(&preflight_cfg) {
+                    return Err((
+                        entry.clone(),
+                        format!("Refused {verb} ({}): {e}", entry.description),
+                    ));
+                }
+
+                let pre_undo_endpoint = self.config.endpoint.clone();
+                let pre_undo_boot_snapshot = snapshot_boot();
+                let inv_pre = DevicePreImage::ModelSwitch {
+                    prev_endpoint: pre_undo_endpoint.clone(),
+                    prev_model: self.config.model.clone(),
+                    prev_context_length: self.config.context_length,
+                    prev_max_tokens: self.config.max_tokens,
+                    prev_boot_server: pre_undo_boot_snapshot.clone(),
+                };
+                let did_restore_boot =
+                    prev_boot_server.kind.is_some() || pre_undo_boot_snapshot.kind.is_some();
+                let restored_url = if did_restore_boot {
+                    match restore_boot(prev_boot_server.clone()).await {
+                        Ok(url) => url,
+                        Err(e) => {
+                            let comp = if pre_undo_boot_snapshot.kind.is_some() {
+                                self.compensate_boot_server_after_config_error(
+                                    &pre_undo_boot_snapshot,
+                                    &pre_undo_endpoint,
+                                    &mut restore_boot,
+                                )
+                                .await
+                            } else {
+                                BootCompensationOutcome::Unchanged {
+                                    note: String::new(),
+                                }
+                            };
+                            return match comp {
+                                BootCompensationOutcome::ReboundLive { url, note } => {
+                                    let active_model = self.config.model.clone();
+                                    let mut kept_entry = entry.clone();
+                                    rebase_model_switch_entry_endpoint(
+                                        &mut kept_entry,
+                                        &active_model,
+                                        &pre_undo_endpoint,
+                                        pre_undo_boot_snapshot.port,
+                                        &url,
+                                    );
+                                    self.rebase_device_journal_endpoint(
+                                        &active_model,
+                                        &pre_undo_endpoint,
+                                        pre_undo_boot_snapshot.port,
+                                        &url,
+                                    );
+                                    let summary = format!(
+                                        "Refused {verb} ({}): {e}{note} (active model: `{}` @ `{url}`)",
+                                        entry.description, self.config.model
+                                    );
+                                    Ok(DeviceTxApplyCommitted::RolledBackLive {
+                                        kept_entry,
+                                        rebound_url: url,
+                                        summary,
+                                    })
+                                }
+                                BootCompensationOutcome::MovedOffline {
+                                    offline_endpoint,
+                                    note,
+                                } => {
+                                    let summary = format!(
+                                        "Refused {verb} ({}): {e}{note}",
+                                        entry.description
+                                    );
+                                    Ok(DeviceTxApplyCommitted::RolledBackOffline {
+                                        kept_entry: entry.clone(),
+                                        offline_endpoint,
+                                        summary,
+                                    })
+                                }
+                                BootCompensationOutcome::Unchanged { note } => Err((
+                                    entry.clone(),
+                                    format!("Refused {verb} ({}): {e}{note}", entry.description),
+                                )),
+                            };
+                        }
+                    }
+                } else {
+                    None
+                };
+                let mut next_cfg = self.config.clone();
+                next_cfg.endpoint = restored_url.unwrap_or_else(|| prev_endpoint.clone());
+                next_cfg.model = prev_model.clone();
+                next_cfg.context_length = prev_context_length;
+                next_cfg.max_tokens = prev_max_tokens;
+                next_cfg.sync_default_model_profile();
+                if let Err(e) = self.install_config(next_cfg) {
+                    let comp = if did_restore_boot {
+                        self.compensate_boot_server_after_config_error(
+                            &pre_undo_boot_snapshot,
+                            &pre_undo_endpoint,
+                            &mut restore_boot,
+                        )
+                        .await
+                    } else {
+                        BootCompensationOutcome::Unchanged {
+                            note: String::new(),
+                        }
+                    };
+                    return match comp {
+                        BootCompensationOutcome::ReboundLive { url, note } => {
+                            let active_model = self.config.model.clone();
+                            let mut kept_entry = entry.clone();
+                            rebase_model_switch_entry_endpoint(
+                                &mut kept_entry,
+                                &active_model,
+                                &pre_undo_endpoint,
+                                pre_undo_boot_snapshot.port,
+                                &url,
+                            );
+                            self.rebase_device_journal_endpoint(
+                                &active_model,
+                                &pre_undo_endpoint,
+                                pre_undo_boot_snapshot.port,
+                                &url,
+                            );
+                            let summary = format!(
+                                "Refused {verb} ({}): {e}{note} (active model: `{}` @ `{url}`)",
+                                entry.description, self.config.model
+                            );
+                            Ok(DeviceTxApplyCommitted::RolledBackLive {
+                                kept_entry,
+                                rebound_url: url,
+                                summary,
+                            })
+                        }
+                        BootCompensationOutcome::MovedOffline {
+                            offline_endpoint,
+                            note,
+                        } => {
+                            let summary =
+                                format!("Refused {verb} ({}): {e}{note}", entry.description);
+                            Ok(DeviceTxApplyCommitted::RolledBackOffline {
+                                kept_entry: entry.clone(),
+                                offline_endpoint,
+                                summary,
+                            })
+                        }
+                        BootCompensationOutcome::Unchanged { note } => Err((
+                            entry.clone(),
+                            format!("Refused {verb} ({}): {e}{note}", entry.description),
+                        )),
+                    };
+                }
+                let inv =
+                    DeviceTxEntry::with_seq(entry.undo_seq, entry.description.clone(), inv_pre);
+                Ok(DeviceTxApplyCommitted::Applied {
+                    inverse: inv,
+                    summary: format!(
+                        "{verb}: {} (active model: `{}` @ `{}`)",
+                        entry.description, self.config.model, self.config.endpoint
+                    ),
+                })
+            }
+        }
+    }
+
+    /// Undo the most recent causal action (/undo): compares `edit_history.peek_undo_seq()`
+    /// against `device_journal.peek_undo_seq()` so whichever file edit or device
+    /// transaction occurred most recently is reverted first.
     pub async fn undo_last_edit(&mut self) -> String {
         use crate::session::edit_history::FileSnapshot;
+
+        let edit_seq = self.edit_history.peek_undo_seq();
+        let dev_seq = self.device_journal.peek_undo_seq();
+        let undo_device = match (edit_seq, dev_seq) {
+            (Some(e), Some(d)) => d > e,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if undo_device {
+            if let Some(entry) = self.device_journal.pop_for_undo() {
+                return match self.apply_device_tx_entry("Undone", entry).await {
+                    Ok(DeviceTxApplyCommitted::Applied { inverse, summary }) => {
+                        self.device_journal.push_redo(inverse);
+                        summary
+                    }
+                    Ok(DeviceTxApplyCommitted::RolledBackLive {
+                        kept_entry,
+                        rebound_url,
+                        summary,
+                    }) => {
+                        info!(
+                            rebound_url = %rebound_url,
+                            "Device undo rollback rebound active local endpoint"
+                        );
+                        self.device_journal.push_undo(kept_entry);
+                        summary
+                    }
+                    Ok(DeviceTxApplyCommitted::RolledBackOffline {
+                        kept_entry,
+                        offline_endpoint,
+                        summary,
+                    }) => {
+                        warn!(
+                            offline_endpoint = %offline_endpoint,
+                            "Device undo rollback moved dead local endpoint offline"
+                        );
+                        self.device_journal.push_undo(kept_entry);
+                        summary
+                    }
+                    Err((original, err_msg)) => {
+                        self.device_journal.push_undo(original);
+                        err_msg
+                    }
+                };
+            }
+        }
+
         if let Some(tip) = self.edit_history.current_checkpoint() {
             if !tip.files.is_empty() {
                 let mut snapshots = std::collections::HashMap::new();
@@ -5164,11 +6129,60 @@ impl Agent {
         render_restore_outcomes("Undone", &checkpoint.action.description(), &outcomes)
     }
 
-    /// Redo the last undone edit (/redo): pop the redo stack entry the
-    /// matching /undo pushed (the file bytes as they were BEFORE the undo —
-    /// i.e. the reapplied state). Never claims to reapply changes no
-    /// snapshot covers.
+    /// Redo the last undone causal action (/redo): compares `edit_history.peek_redo_seq()`
+    /// against `device_journal.peek_redo_seq()` so forward replay follows exact causal order.
     pub async fn redo_last_edit(&mut self) -> String {
+        let has_edit_redo = !self.redo_stack.is_empty();
+        let edit_seq = if has_edit_redo {
+            self.edit_history.peek_redo_seq()
+        } else {
+            None
+        };
+        let dev_seq = self.device_journal.peek_redo_seq();
+        let redo_device = match (edit_seq, dev_seq) {
+            (Some(e), Some(d)) => d < e,
+            (None, Some(_)) if !has_edit_redo => true,
+            _ => false,
+        };
+        if redo_device {
+            if let Some(entry) = self.device_journal.pop_for_redo() {
+                return match self.apply_device_tx_entry("Reapplied", entry).await {
+                    Ok(DeviceTxApplyCommitted::Applied { inverse, summary }) => {
+                        self.device_journal.push_undo(inverse);
+                        summary
+                    }
+                    Ok(DeviceTxApplyCommitted::RolledBackLive {
+                        kept_entry,
+                        rebound_url,
+                        summary,
+                    }) => {
+                        info!(
+                            rebound_url = %rebound_url,
+                            "Device redo rollback rebound active local endpoint"
+                        );
+                        self.device_journal.push_redo(kept_entry);
+                        summary
+                    }
+                    Ok(DeviceTxApplyCommitted::RolledBackOffline {
+                        kept_entry,
+                        offline_endpoint,
+                        summary,
+                    }) => {
+                        warn!(
+                            offline_endpoint = %offline_endpoint,
+                            "Device redo rollback moved dead local endpoint offline"
+                        );
+                        self.device_journal.push_redo(kept_entry);
+                        summary
+                    }
+                    Err((original, err_msg)) => {
+                        self.device_journal.push_redo(original);
+                        err_msg
+                    }
+                };
+            }
+        }
+
         let Some((description, snapshots)) = self.redo_stack.pop() else {
             return "Nothing to redo".to_string();
         };
@@ -5199,6 +6213,10 @@ impl Agent {
             "model name must not be empty (it overrides the `model` config key)"
         );
         let previous = self.config.model.clone();
+        let prev_endpoint = self.config.endpoint.clone();
+        let prev_ctx = self.config.context_length;
+        let prev_max_tokens = self.config.max_tokens;
+        let prev_boot = crate::boot::model::snapshot_active_boot_server();
         let mut config = self.config.clone();
         if !config.sources.is_empty() {
             config.apply_cli_model_override(model.to_string());
@@ -5213,7 +6231,129 @@ impl Agent {
         }
         self.install_config(config)?;
         crate::token_count::set_configured_model(&self.config.model);
+        if previous != self.config.model || prev_endpoint != self.config.endpoint {
+            self.record_device_transaction(
+                format!("switch model `{previous}` -> `{}`", self.config.model),
+                crate::session::device_journal::DevicePreImage::ModelSwitch {
+                    prev_endpoint,
+                    prev_model: previous.clone(),
+                    prev_context_length: prev_ctx,
+                    prev_max_tokens,
+                    prev_boot_server: prev_boot,
+                },
+            );
+        }
         Ok(previous)
+    }
+
+    fn prevalidate_config_install(config: &Config) -> Result<()> {
+        let _ = config.derive_context_budget()?;
+        let _ = crate::api::ApiClient::new(config)?;
+        Ok(())
+    }
+
+    fn mark_dead_boot_endpoint_offline(&mut self) {
+        const OFFLINE_BOOT_ENDPOINT: &str = "http://127.0.0.1:0/v1";
+        let mut offline_cfg = self.config.clone();
+        offline_cfg.endpoint = OFFLINE_BOOT_ENDPOINT.to_string();
+        offline_cfg.sync_default_model_profile();
+        if let Ok(client) = self.client.rebuild(&offline_cfg) {
+            self.config = offline_cfg;
+            self.install_api_client(client);
+            self.client
+                .with_progress_emitter(std::sync::Arc::clone(&self.progress_emitter));
+        } else {
+            self.config.endpoint = OFFLINE_BOOT_ENDPOINT.to_string();
+        }
+    }
+
+    async fn compensate_boot_server_after_config_error<R>(
+        &mut self,
+        pre_snapshot: &crate::boot::model::BootServerRuntimeSnapshot,
+        pre_endpoint: &str,
+        restore_boot: &mut R,
+    ) -> BootCompensationOutcome
+    where
+        R: FnMut(
+            crate::boot::model::BootServerRuntimeSnapshot,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Option<String>>> + Send>,
+        >,
+    {
+        let boot_server_existed = pre_snapshot.kind.is_some();
+        let session_bound_to_pre_boot = boot_server_existed
+            && (pre_snapshot.endpoint_v1.as_deref() == Some(pre_endpoint)
+                || crate::config::is_local_endpoint(pre_endpoint));
+        match restore_boot(pre_snapshot.clone()).await {
+            Ok(Some(rollback_url)) => {
+                if rollback_url != self.config.endpoint {
+                    let mut rebind_cfg = self.config.clone();
+                    rebind_cfg.endpoint = rollback_url.clone();
+                    rebind_cfg.sync_default_model_profile();
+                    match self.install_config(rebind_cfg) {
+                        Ok(()) => BootCompensationOutcome::ReboundLive {
+                            note: format!(
+                                "; previous boot server restored on `{rollback_url}` (session endpoint rebound)"
+                            ),
+                            url: rollback_url,
+                        },
+                        Err(rebind_err) => {
+                            if session_bound_to_pre_boot || self.config.endpoint != pre_endpoint {
+                                self.mark_dead_boot_endpoint_offline();
+                            }
+                            BootCompensationOutcome::MovedOffline {
+                                offline_endpoint: self.config.endpoint.clone(),
+                                note: format!(
+                                    "; boot server restored on `{rollback_url}` but config rebind failed: {rebind_err} (session endpoint: `{}`)",
+                                    self.config.endpoint
+                                ),
+                            }
+                        }
+                    }
+                } else {
+                    BootCompensationOutcome::ReboundLive {
+                        note: format!("; previous boot server restored on `{rollback_url}`"),
+                        url: rollback_url,
+                    }
+                }
+            }
+            Ok(None) => {
+                if boot_server_existed {
+                    if session_bound_to_pre_boot {
+                        self.mark_dead_boot_endpoint_offline();
+                    }
+                    BootCompensationOutcome::MovedOffline {
+                        offline_endpoint: self.config.endpoint.clone(),
+                        note: format!(
+                            "; previous boot server did not restart; session endpoint marked offline (`{}`)",
+                            self.config.endpoint
+                        ),
+                    }
+                } else {
+                    BootCompensationOutcome::Unchanged {
+                        note: String::new(),
+                    }
+                }
+            }
+            Err(rb_err) => {
+                if boot_server_existed {
+                    if session_bound_to_pre_boot {
+                        self.mark_dead_boot_endpoint_offline();
+                    }
+                    BootCompensationOutcome::MovedOffline {
+                        offline_endpoint: self.config.endpoint.clone(),
+                        note: format!(
+                            "; boot server rollback also failed: {rb_err} (server stopped; session endpoint marked offline at `{}`)",
+                            self.config.endpoint
+                        ),
+                    }
+                } else {
+                    BootCompensationOutcome::Unchanged {
+                        note: format!("; boot server rollback also failed: {rb_err}"),
+                    }
+                }
+            }
+        }
     }
 
     /// Hot-switch the session model, automatically downloading and starting (or
@@ -5221,13 +6361,67 @@ impl Agent {
     /// the pinned local CPU models (`boot-assistant`, `functiongemma-270m-it`,
     /// `lfm3-1.7b-gsq-1gb`, `lfm3-1.7b-gsq-128k`, `lfm3-1.7b-gsq-256k`,
     /// `lfm3-1.7b-gsq-slq`).
-    pub async fn switch_model_with_local_boot(&mut self, model: &str) -> Result<String> {
+    pub async fn switch_model_with_local_boot(
+        &mut self,
+        model: &str,
+    ) -> Result<ModelSwitchOutcome> {
+        let model_owned = model.trim().to_string();
+        let is_boot = crate::boot::model::find_boot_model_spec(&model_owned).is_some();
+        let model_for_spawn = model_owned.clone();
+        self.switch_model_with_boot_ops(
+            &model_owned,
+            is_boot,
+            crate::boot::model::snapshot_active_boot_server,
+            move |target_ctx, user_explicit_ctx| {
+                Box::pin(async move {
+                    let base_url =
+                        crate::boot::model::ensure_background_boot_server_for_model_with_context_provenance(
+                            Some(&model_for_spawn),
+                            Some(target_ctx),
+                            user_explicit_ctx,
+                        )
+                        .await?;
+                    let active_ctx = crate::boot::model::active_native_boot_server_context();
+                    Ok((base_url, active_ctx))
+                })
+            },
+            |snap| {
+                Box::pin(async move {
+                    crate::boot::model::restore_boot_server_snapshot(&snap).await
+                })
+            },
+        )
+        .await
+    }
+
+    async fn switch_model_with_boot_ops<S, E, R>(
+        &mut self,
+        model: &str,
+        is_boot_model: bool,
+        mut snapshot_boot: S,
+        ensure_boot: E,
+        mut restore_boot: R,
+    ) -> Result<ModelSwitchOutcome>
+    where
+        S: FnMut() -> crate::boot::model::BootServerRuntimeSnapshot,
+        E: FnOnce(
+            usize,
+            bool,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(String, Option<usize>)>> + Send>,
+        >,
+        R: FnMut(
+            crate::boot::model::BootServerRuntimeSnapshot,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Option<String>>> + Send>,
+        >,
+    {
         let model = model.trim();
         anyhow::ensure!(
             !model.is_empty(),
             "model name must not be empty (it overrides the `model` config key)"
         );
-        if crate::boot::model::find_boot_model_spec(model).is_some() {
+        if is_boot_model {
             let user_explicit_ctx =
                 crate::config::unpack::provenance_is_user_set(&self.config, "context_length");
             let target_ctx = if user_explicit_ctx {
@@ -5237,27 +6431,288 @@ impl Agent {
             } else {
                 crate::boot::model::resolve_boot_model_context(Some(model), None)
             };
-            let base_url =
-                crate::boot::model::ensure_background_boot_server_for_model_with_context_provenance(
-                    Some(model),
-                    Some(target_ctx),
-                    user_explicit_ctx,
-                )
-                .await?;
+
+            // Pre-validate `derive_context_budget` and `ApiClient::new` BEFORE
+            // shutting down the current boot server or spawning the new one.
+            let mut preflight_cfg = self.config.clone();
+            preflight_cfg.endpoint =
+                format!("http://127.0.0.1:{}/v1", crate::boot::model::SERVER_PORT);
+            preflight_cfg.apply_cli_model_override(model.to_string());
+            if !user_explicit_ctx {
+                preflight_cfg.context_length = target_ctx;
+            }
+            preflight_cfg.sync_default_model_profile();
+            Self::prevalidate_config_install(&preflight_cfg)?;
+
             let previous = self.config.model.clone();
+            let prev_endpoint = self.config.endpoint.clone();
+            let prev_ctx = self.config.context_length;
+            let prev_max_tokens = self.config.max_tokens;
+            let server_snapshot = snapshot_boot();
+            let (base_url, active_native_ctx) =
+                match ensure_boot(target_ctx, user_explicit_ctx).await {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let comp = self
+                            .compensate_boot_server_after_config_error(
+                                &server_snapshot,
+                                &prev_endpoint,
+                                &mut restore_boot,
+                            )
+                            .await;
+                        return match comp {
+                            BootCompensationOutcome::ReboundLive { url, .. } => {
+                                self.rebase_device_journal_endpoint(
+                                    &previous,
+                                    &prev_endpoint,
+                                    server_snapshot.port,
+                                    &url,
+                                );
+                                Ok(ModelSwitchOutcome::RolledBackLive {
+                                    active_model: previous,
+                                    restored_endpoint: url,
+                                    warning: format!("target model `{model}` boot failed: {err}"),
+                                })
+                            }
+                            BootCompensationOutcome::MovedOffline {
+                                offline_endpoint,
+                                note,
+                            } => Ok(ModelSwitchOutcome::RolledBackOffline {
+                                active_model: previous,
+                                attempted_model: model.to_string(),
+                                offline_endpoint,
+                                error: format!("{err}{note}"),
+                            }),
+                            BootCompensationOutcome::Unchanged { note } => {
+                                Err(anyhow::anyhow!("{err}{note}"))
+                            }
+                        };
+                    }
+                };
             let mut config = self.config.clone();
             config.endpoint = base_url;
             config.apply_cli_model_override(model.to_string());
             if !user_explicit_ctx {
-                config.context_length =
-                    crate::boot::model::active_native_boot_server_context().unwrap_or(target_ctx);
+                config.context_length = active_native_ctx.unwrap_or(target_ctx);
             }
             config.sync_default_model_profile();
-            self.install_config(config)?;
+            if let Err(err) = self.install_config(config) {
+                let comp = self
+                    .compensate_boot_server_after_config_error(
+                        &server_snapshot,
+                        &prev_endpoint,
+                        &mut restore_boot,
+                    )
+                    .await;
+                return match comp {
+                    BootCompensationOutcome::ReboundLive { url, .. } => {
+                        self.rebase_device_journal_endpoint(
+                            &previous,
+                            &prev_endpoint,
+                            server_snapshot.port,
+                            &url,
+                        );
+                        Ok(ModelSwitchOutcome::RolledBackLive {
+                            active_model: previous,
+                            restored_endpoint: url,
+                            warning: format!("target model `{model}` rejected: {err}"),
+                        })
+                    }
+                    BootCompensationOutcome::MovedOffline {
+                        offline_endpoint,
+                        note,
+                    } => Ok(ModelSwitchOutcome::RolledBackOffline {
+                        active_model: previous,
+                        attempted_model: model.to_string(),
+                        offline_endpoint,
+                        error: format!("{err}{note}"),
+                    }),
+                    BootCompensationOutcome::Unchanged { note } => {
+                        Err(anyhow::anyhow!("{err}{note}"))
+                    }
+                };
+            }
             crate::token_count::set_configured_model(&self.config.model);
-            return Ok(previous);
+            if previous != self.config.model || prev_endpoint != self.config.endpoint {
+                self.record_device_transaction(
+                    format!("switch model `{previous}` -> `{}`", self.config.model),
+                    crate::session::device_journal::DevicePreImage::ModelSwitch {
+                        prev_endpoint,
+                        prev_model: previous.clone(),
+                        prev_context_length: prev_ctx,
+                        prev_max_tokens,
+                        prev_boot_server: server_snapshot,
+                    },
+                );
+            }
+            return Ok(ModelSwitchOutcome::Switched {
+                previous_model: previous,
+            });
         }
-        self.switch_model(model)
+        let previous = self.switch_model(model)?;
+        Ok(ModelSwitchOutcome::Switched {
+            previous_model: previous,
+        })
+    }
+
+    /// Whether the active checkpoint's terminal state (`Completed`,
+    /// `CompletedWithCaveat`, or `Failed`) has been durably written via
+    /// `CheckpointManager::save_final`.
+    pub(crate) fn has_terminal_journal_persisted(&self) -> bool {
+        self.terminal_journal_persisted
+            .load(std::sync::atomic::Ordering::Acquire)
+            && matches!(
+                (&self.current_checkpoint, &self.terminal_journal_task_id),
+                (Some(cp), Some(saved_id)) if &cp.task_id == saved_id
+            )
+    }
+
+    pub(crate) fn reset_terminal_journal_latch(&mut self) {
+        self.in_terminal_settlement
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.terminal_journal_persisted
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.terminal_journal_task_id = None;
+    }
+
+    /// Execute `task` bounded by `limit`, coordinating timeout cancellation with
+    /// durable terminal journal persistence (`save_final`) across orchestrate,
+    /// batch, scheduled tasks, and supervised subagents.
+    pub(crate) async fn run_task_bounded(
+        &mut self,
+        task: &str,
+        limit: std::time::Duration,
+        timeout_message: String,
+        abort_supervisor: bool,
+    ) -> Result<()> {
+        self.reset_terminal_journal_latch();
+        let prev_max_wall = self.config.agent.max_wall_secs;
+        let bound_secs = limit.as_secs().max(1);
+        self.config.agent.max_wall_secs = Some(
+            prev_max_wall
+                .filter(|&w| w > 0)
+                .map_or(bound_secs, |w| w.min(bound_secs)),
+        );
+
+        let cancel = self.cancel_token();
+        let supervisor = self.run_supervisor();
+        let in_settlement = Arc::clone(&self.in_terminal_settlement);
+        let persisted_flag = Arc::clone(&self.terminal_journal_persisted);
+        let settlement_grace = std::time::Duration::from_secs(
+            self.config
+                .resources
+                .teardown_deadline_secs
+                .saturating_add(5)
+                .max(5),
+        );
+
+        let outcome = {
+            let mut fut = Box::pin(self.run_task(task));
+            match tokio::time::timeout(limit, &mut fut).await {
+                Ok(res) => Some(res),
+                Err(_) => {
+                    // 1. Brief pre-cancel poll (100ms) so a run about to enter
+                    //    terminal settlement finishes without user-interrupt classification.
+                    match tokio::time::timeout(std::time::Duration::from_millis(100), &mut fut)
+                        .await
+                    {
+                        Ok(res) => Some(res),
+                        Err(_) => {
+                            // 2. If the run has ALREADY entered terminal settlement or
+                            //    persisted `save_final`, keep polling without setting `cancel`
+                            //    until `save_final` + `lifecycle_finish` + `teardown_after_run`
+                            //    settle within the bounded settlement window.
+                            if in_settlement.load(std::sync::atomic::Ordering::Acquire)
+                                || persisted_flag.load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                tokio::time::timeout(settlement_grace, &mut fut).await.ok()
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        self.config.agent.max_wall_secs = prev_max_wall;
+
+        let completed_and_persisted = self.has_terminal_journal_persisted()
+            && matches!(
+                self.current_checkpoint.as_ref().map(|c| &c.status),
+                Some(
+                    crate::session::checkpoint::TaskStatus::Completed
+                        | crate::session::checkpoint::TaskStatus::CompletedWithCaveat
+                )
+            );
+
+        match outcome {
+            Some(Ok(())) => {
+                if self.checkpoint_manager.is_some()
+                    && self.current_checkpoint.is_some()
+                    && !self.has_terminal_journal_persisted()
+                {
+                    let is_clean = self
+                        .last_run_failure_mode
+                        .as_ref()
+                        .is_some_and(|fm| fm.is_clean_success());
+                    if is_clean {
+                        self.complete_checkpoint()?;
+                    } else {
+                        self.complete_checkpoint_with_caveat()?;
+                    }
+                }
+                Ok(())
+            }
+            Some(Err(e)) => {
+                if self.checkpoint_manager.is_some()
+                    && self.current_checkpoint.is_some()
+                    && !self.has_terminal_journal_persisted()
+                {
+                    let _ = self.fail_checkpoint(&e.to_string());
+                }
+                let is_wall_exceeded = e
+                    .chain()
+                    .any(|c| c.is::<crate::api::client::WallClockBudgetExceeded>());
+                if is_wall_exceeded && !e.to_string().contains(&timeout_message) {
+                    Err(e.context(timeout_message))
+                } else {
+                    Err(e)
+                }
+            }
+            None => {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                if abort_supervisor {
+                    supervisor.abort_all().await;
+                }
+                if completed_and_persisted {
+                    let ok_res: Result<()> = Ok(());
+                    self.finish_forced_cancel(&ok_res).await;
+                    return ok_res;
+                }
+                let _ = self.fail_checkpoint(&timeout_message);
+                let timeout_err = anyhow::Error::new(crate::api::client::WallClockBudgetExceeded {
+                    elapsed_secs: bound_secs,
+                    limit_secs: bound_secs,
+                })
+                .context(timeout_message);
+                let err_res: Result<()> = Err(timeout_err);
+                self.finish_forced_cancel(&err_res).await;
+                err_res
+            }
+        }
+    }
+
+    /// Execute an orchestrated task bounded by `limit`, ensuring the checkpoint
+    /// journal, task lifecycle, and returned `Result` agree on timeout vs settled
+    /// completion.
+    pub(crate) async fn run_orchestrated_task_bounded(
+        &mut self,
+        task: &str,
+        limit: std::time::Duration,
+        timeout_message: String,
+    ) -> Result<()> {
+        self.run_task_bounded(task, limit, timeout_message, true)
+            .await
     }
 
     /// Apply a verified [`crate::boot::endpoint_scout::ScoutedEndpoint`] to this
@@ -5383,6 +6838,11 @@ impl Agent {
         &mut self,
         allow_boot_spawn: bool,
     ) -> Result<Option<crate::boot::endpoint_scout::EndpointScoutReport>> {
+        if self.offline_fallback.is_active()
+            || crate::boot::offline_fallback::is_offline_forced(&self.config)
+        {
+            return Ok(None);
+        }
         let report =
             crate::boot::endpoint_scout::scout_and_select_endpoint(&self.config, allow_boot_spawn)
                 .await;
@@ -5391,6 +6851,63 @@ impl Agent {
             return Ok(Some(report));
         }
         Ok(None)
+    }
+
+    /// Activate automatic zero-internet neural fallback (`NativeGemma3Engine`
+    /// FunctionGemma 270M on `127.0.0.1` loopback), rebind config + client to
+    /// compact core tools, record `DevicePreImage::ModelSwitch`, and return the
+    /// honest capability banner.
+    pub(crate) async fn activate_offline_fallback_live(
+        &mut self,
+        preferred_model_or_path: Option<&str>,
+        air_gap: bool,
+    ) -> Result<String> {
+        let mut next_cfg = self.config.clone();
+        let outcome = self
+            .offline_fallback
+            .activate(&mut next_cfg, preferred_model_or_path, air_gap)
+            .await?;
+        self.install_config(next_cfg)?;
+        self.record_device_transaction(
+            format!(
+                "offline fallback `{} -> {}`",
+                outcome.previous_model, outcome.resolved_gguf.model_id
+            ),
+            outcome.device_pre_image,
+        );
+        self.emit_micro_tip_once(crate::cli::tour_cmd::MicroTipKind::OfflineFallback);
+        Ok(outcome.status.capability_banner)
+    }
+
+    /// Re-verify and restore the saved primary endpoint (`/restore-primary`, `T122`).
+    pub async fn restore_primary_endpoint(&mut self) -> Result<String> {
+        let mut next_cfg = self.config.clone();
+        let outcome = self.offline_fallback.restore_primary(&mut next_cfg).await?;
+        self.install_config(next_cfg)?;
+        self.record_device_transaction(
+            format!(
+                "restore primary endpoint `{} ({})`",
+                outcome.restored_model,
+                crate::config::redact_endpoint(&outcome.restored_endpoint)
+            ),
+            outcome.device_pre_image,
+        );
+        Ok(format!(
+            "/restore-primary: restored `{}` @ {} (verified via llm-doctor preflight)",
+            outcome.restored_model,
+            crate::config::redact_endpoint(&outcome.restored_endpoint)
+        ))
+    }
+
+    /// Snapshot current offline fallback status & telemetry.
+    pub fn offline_fallback_status(&self) -> crate::boot::offline_fallback::OfflineFallbackStatus {
+        self.offline_fallback.status()
+    }
+
+    /// Return the current workspace root path.
+    #[allow(dead_code)]
+    pub(crate) fn workspace_root_path(&self) -> std::path::PathBuf {
+        self.tools.workspace_root().path()
     }
 
     pub(crate) fn should_rebuild_system_prompt_on_config_install(
@@ -5518,10 +7035,66 @@ impl Agent {
     /// aborts, force-mutation fallbacks, completion demands) consults this
     /// one method, so honoring the stored decision in this single place
     /// gates them all consistently.
+    /// Active objective text for task-policy classification (`classify_task_policy`,
+    /// `current_task_requires_mutation`, `classify_task`, review-session scoping).
+    ///
+    /// When `RunSupervisor::steer` spawns a follow-up subagent run, the task
+    /// prompt prefixes historical recap (`"Follow-up guidance for your previous ...\n\nPrevious task:\n...\n\nNew guidance:\n<active>"`).
+    /// Mutation/read-only policy for the new run must classify `<active>` rather
+    /// than inheriting mutation verbs from `Previous task:`.
+    pub(super) fn active_task_context_for_classification(&self) -> &str {
+        let ctx = self.task_context_for_classification();
+        if ctx.starts_with("Follow-up guidance for your previous ") {
+            if let Some(pos) = ctx.rfind("\n\nNew guidance:\n") {
+                let guidance = ctx[pos + "\n\nNew guidance:\n".len()..].trim();
+                if !guidance.is_empty() {
+                    return guidance;
+                }
+            }
+        }
+        ctx
+    }
+
+    /// Mask file-path tokens (tokens containing `/` or ending in a common file
+    /// extension such as `edited.txt`, `fixer.rs`, `writer.py`) so incidental
+    /// substrings inside filenames (`edit`, `fix`, `write`) do not masquerade as
+    /// English mutation imperatives during task-policy classification.
+    fn mask_filepath_tokens_for_policy(text: &str) -> String {
+        const EXTENSIONS: &[&str] = &[
+            ".txt", ".rs", ".py", ".md", ".toml", ".json", ".yaml", ".yml", ".js", ".ts", ".tsx",
+            ".jsx", ".go", ".c", ".h", ".cpp", ".hpp", ".java", ".kt", ".swift", ".sh", ".html",
+            ".css", ".lean", ".sql", ".xml", ".lock",
+        ];
+        text.split_whitespace()
+            .map(|raw| {
+                let trimmed = raw.trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`'
+                    )
+                });
+                let lower = trimmed.to_ascii_lowercase();
+                let is_file_token = trimmed.contains('/')
+                    || EXTENSIONS
+                        .iter()
+                        .any(|ext| lower.len() > ext.len() && lower.ends_with(ext));
+                if is_file_token {
+                    "file"
+                } else {
+                    raw
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     pub fn current_task_requires_mutation(&self) -> bool {
-        !self.current_task_is_read_only()
-            && !self.task_is_chat
-            && tool_dispatch::task_requires_mutation(self.task_context_for_classification())
+        if self.current_task_is_read_only() || self.task_is_chat {
+            return false;
+        }
+        let masked =
+            Self::mask_filepath_tokens_for_policy(self.active_task_context_for_classification());
+        tool_dispatch::task_requires_mutation(&masked)
     }
 
     /// True when the current task was classified read-only (review /
@@ -5538,13 +7111,24 @@ impl Agent {
     /// required) and store the decision. Deterministic and unit-testable
     /// via `task_policy::task_is_read_only`.
     pub(super) fn classify_task_policy(&mut self) {
-        self.task_is_read_only = self.read_only_mode
-            || task_policy::task_is_read_only(self.task_context_for_classification());
-        // The whole learning context, not the classification text: a task
-        // that names tools it must call ("This task explicitly requires
-        // these tools ...") is never chat.
-        self.task_is_chat =
-            !self.read_only_mode && chat_turn::is_pure_chat(self.learning_context());
+        let (task_is_read_only, task_is_chat) = {
+            let active_ctx = self.active_task_context_for_classification();
+            let masked_ctx = Self::mask_filepath_tokens_for_policy(active_ctx);
+            let read_only = self.read_only_mode || task_policy::task_is_read_only(&masked_ctx);
+            // The whole learning context, not the classification text: a task
+            // that names tools it must call ("This task explicitly requires
+            // these tools ...") is never chat.
+            let full_ctx = self.learning_context();
+            let chat_ctx = if full_ctx.contains("\n\nThis task explicitly requires these tools") {
+                full_ctx
+            } else {
+                active_ctx
+            };
+            let is_chat = !self.read_only_mode && chat_turn::is_pure_chat(chat_ctx);
+            (read_only, is_chat)
+        };
+        self.task_is_read_only = task_is_read_only;
+        self.task_is_chat = task_is_chat;
     }
 
     /// Reset all per-task failure-mode counters. Called when starting or
@@ -5903,6 +7487,7 @@ mod scout_failover_tests {
 
     #[tokio::test]
     async fn apply_scouted_endpoint_fills_missing_profile_api_key_from_env() {
+        let _tok = crate::token_count::IsolatedTokenizerGuard::isolate_for_test(Some("mock-model"));
         let env = EnvGuard::capture(&["HF_TOKEN", "HUGGINGFACE_API_KEY", "SELFWARE_LOCAL_API_KEY"]);
         env.set("HF_TOKEN", "hf_test_profile_secret_token");
         std::env::remove_var("HUGGINGFACE_API_KEY");
@@ -5957,6 +7542,7 @@ mod scout_failover_tests {
             context_length: Some(32_768),
             latency_ms: 42,
             profile_name: Some("hf".to_string()),
+            health_verified: false,
         };
         agent
             .apply_scouted_endpoint(&hf_selected)
@@ -5982,6 +7568,7 @@ mod scout_failover_tests {
             context_length: Some(32_768),
             latency_ms: 6,
             profile_name: Some("local".to_string()),
+            health_verified: true,
         };
         agent
             .apply_scouted_endpoint(&local_selected)
@@ -5999,6 +7586,7 @@ mod scout_failover_tests {
             context_length: Some(32_768),
             latency_ms: 20,
             profile_name: Some("cloud".to_string()),
+            health_verified: false,
         };
         agent
             .apply_scouted_endpoint(&cloud_selected)
@@ -6023,6 +7611,7 @@ mod scout_failover_tests {
     #[tokio::test]
     async fn apply_scouted_endpoint_withholds_unverified_profile_and_old_config_context_when_live_ctx_is_none(
     ) {
+        let _tok = crate::token_count::IsolatedTokenizerGuard::isolate_for_test(Some("mock-model"));
         let mut cfg = mock_agent_config("http://127.0.0.1:9/v1");
         cfg.context_length = 1_000_000;
         cfg.max_tokens = 65_536;
@@ -6049,6 +7638,7 @@ mod scout_failover_tests {
             context_length: None,
             latency_ms: 4,
             profile_name: None,
+            health_verified: true,
         };
         agent
             .apply_scouted_endpoint(&unknown_live_ctx)
@@ -6072,6 +7662,7 @@ mod scout_failover_tests {
             context_length: None,
             latency_ms: 4,
             profile_name: Some("local256k".to_string()),
+            health_verified: true,
         };
         agent
             .apply_scouted_endpoint(&named_unknown_ctx)
@@ -6331,6 +7922,629 @@ mod scout_failover_tests {
         assert_eq!(
             &test_names[..4],
             &["cargo_test", "file_read", "file_edit", "cargo_check"]
+        );
+    }
+
+    #[tokio::test]
+    async fn model_switch_undo_rolls_back_boot_server_when_install_config_fails() {
+        use crate::boot::model::BootServerRuntimeSnapshot;
+        use crate::engine::EngineKind;
+        use crate::session::device_journal::{DevicePreImage, DeviceTxEntry};
+
+        let mut cfg = mock_agent_config("http://127.0.0.1:29111/v1");
+        cfg.model = "active-local-model".to_string();
+        cfg.context_length = 65_536;
+        let mut agent = Agent::new(cfg).await.expect("construct agent");
+
+        let pre_undo_boot = BootServerRuntimeSnapshot {
+            kind: Some(EngineKind::InProcessRust),
+            model_id: Some("active-local-model".to_string()),
+            ctx_size: Some(65_536),
+            port: Some(29111),
+            endpoint_v1: Some("http://127.0.0.1:29111/v1".to_string()),
+            model_path: None,
+        };
+        let prev_boot = BootServerRuntimeSnapshot {
+            kind: Some(EngineKind::ManagedLlamaUpstream),
+            model_id: Some("prev-local-model".to_string()),
+            ctx_size: Some(32_768),
+            port: Some(28111),
+            endpoint_v1: Some("http://127.0.0.1:28111/v1".to_string()),
+            model_path: None,
+        };
+
+        // 0. Pre-validation rejects invalid `prev_context_length: 64` BEFORE touching `restore_boot`.
+        let invalid_budget_entry = DeviceTxEntry::with_seq(
+            6,
+            "switch model `prev-local-model` -> `active-local-model`".to_string(),
+            DevicePreImage::ModelSwitch {
+                prev_endpoint: "http://127.0.0.1:28111/v1".to_string(),
+                prev_model: "prev-local-model".to_string(),
+                prev_context_length: 64,
+                prev_max_tokens: 4_096,
+                prev_boot_server: prev_boot.clone(),
+            },
+        );
+        let preflight_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let preflight_calls_cb = std::sync::Arc::clone(&preflight_calls);
+        let pre_for_preflight = pre_undo_boot.clone();
+        let (_, preflight_err) = agent
+            .apply_device_tx_entry_with_boot_ops(
+                "Undone",
+                invalid_budget_entry,
+                move || pre_for_preflight.clone(),
+                move |snap| {
+                    let calls = std::sync::Arc::clone(&preflight_calls_cb);
+                    Box::pin(async move {
+                        calls.lock().unwrap().push(snap);
+                        Ok(None)
+                    })
+                },
+            )
+            .await
+            .expect_err("preflight must reject context_length=64");
+        assert!(
+            preflight_err.contains("max_context_tokens too small"),
+            "{preflight_err}"
+        );
+        assert!(
+            preflight_calls.lock().unwrap().is_empty(),
+            "preflight failure must not touch or stop the active boot server"
+        );
+        assert_eq!(agent.config.endpoint, "http://127.0.0.1:29111/v1");
+
+        // Post-rebind `install_config` failure: preflight passes on `prev_boot`,
+        // then `restore_boot(prev_boot)` returns a credential-embedding URL that
+        // `ApiClient::new` / `ApiClient::rebuild` rejects during `install_config`.
+        agent.config.api_key = Some(crate::config::RedactedString::new("sk-test-local"));
+        let entry = DeviceTxEntry::with_seq(
+            7,
+            "switch model `prev-local-model` -> `active-local-model`".to_string(),
+            DevicePreImage::ModelSwitch {
+                prev_endpoint: "http://127.0.0.1:28111/v1".to_string(),
+                prev_model: "prev-local-model".to_string(),
+                prev_context_length: 32_768,
+                prev_max_tokens: 4_096,
+                prev_boot_server: prev_boot.clone(),
+            },
+        );
+
+        // 1. Successful boot-server rollback to a NEW ephemeral port rebinds `config.endpoint` + `client`
+        //    and rebases existing `device_journal` entries off the dead port.
+        agent.device_journal.push_redo(DeviceTxEntry::with_seq(
+            8,
+            "switch model `active-local-model` -> `future-model`".to_string(),
+            DevicePreImage::ModelSwitch {
+                prev_endpoint: "http://127.0.0.1:29111/v1".to_string(),
+                prev_model: "active-local-model".to_string(),
+                prev_context_length: 32_768,
+                prev_max_tokens: 4_096,
+                prev_boot_server: pre_undo_boot.clone(),
+            },
+        ));
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls_for_cb = std::sync::Arc::clone(&calls);
+        let pre_for_snap = pre_undo_boot.clone();
+        let res = agent
+            .apply_device_tx_entry_with_boot_ops(
+                "Undone",
+                entry.clone(),
+                move || pre_for_snap.clone(),
+                move |snap| {
+                    let calls = std::sync::Arc::clone(&calls_for_cb);
+                    Box::pin(async move {
+                        let mut guard = calls.lock().unwrap();
+                        let attempt_idx = guard.len();
+                        guard.push(snap);
+                        if attempt_idx == 0 {
+                            Ok(Some("http://user:secret@127.0.0.1:28111/v1".to_string()))
+                        } else {
+                            Ok(Some("http://127.0.0.1:31222/v1".to_string()))
+                        }
+                    })
+                },
+            )
+            .await;
+
+        let committed = res.expect("live rollback rebind must return Ok(RolledBackLive)");
+        let (returned_entry, rebound_url, rollback_summary) = match committed {
+            DeviceTxApplyCommitted::RolledBackLive {
+                kept_entry,
+                rebound_url,
+                summary,
+            } => (kept_entry, rebound_url, summary),
+            other => panic!("expected RolledBackLive, got {other:?}"),
+        };
+        assert_eq!(returned_entry.undo_seq, 7);
+        assert_eq!(rebound_url, "http://127.0.0.1:31222/v1");
+        assert!(
+            rollback_summary.contains("Refused Undone"),
+            "{rollback_summary}"
+        );
+        assert!(
+            rollback_summary.contains("http://127.0.0.1:31222/v1"),
+            "{rollback_summary}"
+        );
+        assert!(
+            !rollback_summary.contains("rollback also failed"),
+            "clean rollback must not report rollback failure: {rollback_summary}"
+        );
+        let rebased_redo = agent
+            .device_journal
+            .pop_for_redo()
+            .expect("redo entry preserved and rebased");
+        match rebased_redo.pre_image {
+            DevicePreImage::ModelSwitch {
+                prev_endpoint,
+                prev_boot_server,
+                ..
+            } => {
+                assert_eq!(prev_endpoint, "http://127.0.0.1:31222/v1");
+                assert_eq!(
+                    prev_boot_server.endpoint_v1.as_deref(),
+                    Some("http://127.0.0.1:31222/v1")
+                );
+                assert_eq!(prev_boot_server.port, Some(31222));
+            }
+            other => panic!("unexpected pre_image: {other:?}"),
+        }
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(
+            recorded.len(),
+            2,
+            "must call restore_boot twice: first prev_boot, then rollback to pre_undo_boot"
+        );
+        assert_eq!(recorded[0], prev_boot);
+        assert_eq!(recorded[1], pre_undo_boot);
+        assert_eq!(agent.config.model, "active-local-model");
+        assert_eq!(
+            agent.config.endpoint, "http://127.0.0.1:31222/v1",
+            "ephemeral-port rollback must rebind session endpoint"
+        );
+        assert_eq!(agent.client.base_url, "http://127.0.0.1:31222/v1");
+
+        // 2. When rollback itself fails (leaving the boot server stopped), mark endpoint offline
+        //    and return `Ok(DeviceTxApplyCommitted::RolledBackOffline)` (AGENTS.md Rule-2 Batch 11
+        //    sign-off: state/endpoint moved offline, so return typed RolledBackOffline, not Err).
+        let mut pre_on_31222 = pre_undo_boot.clone();
+        pre_on_31222.port = Some(31222);
+        pre_on_31222.endpoint_v1 = Some("http://127.0.0.1:31222/v1".to_string());
+        let attempt = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempt_for_cb = std::sync::Arc::clone(&attempt);
+        let offline_committed = agent
+            .apply_device_tx_entry_with_boot_ops(
+                "Reapplied",
+                entry,
+                move || pre_on_31222.clone(),
+                move |_snap| {
+                    let n = attempt_for_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async move {
+                        if n == 0 {
+                            Ok(Some("http://user:secret@127.0.0.1:28111/v1".to_string()))
+                        } else {
+                            Err(anyhow::anyhow!("port 31222 already bound"))
+                        }
+                    })
+                },
+            )
+            .await
+            .expect("dead rollback moving endpoint offline must return Ok(RolledBackOffline)");
+        let (offline_entry, offline_ep, rb_err_msg) = match offline_committed {
+            DeviceTxApplyCommitted::RolledBackOffline {
+                kept_entry,
+                offline_endpoint,
+                summary,
+            } => (kept_entry, offline_endpoint, summary),
+            other => panic!("expected RolledBackOffline, got {other:?}"),
+        };
+        assert_eq!(offline_entry.undo_seq, 7);
+        assert_eq!(offline_ep, "http://127.0.0.1:0/v1");
+        assert!(
+            rb_err_msg.contains("boot server rollback also failed: port 31222 already bound"),
+            "rollback failure must be attached to summary: {rb_err_msg}"
+        );
+        assert_eq!(
+            agent.config.endpoint, "http://127.0.0.1:0/v1",
+            "failed rollback must not leave config.endpoint claiming dead port 31222 is live"
+        );
+        assert_eq!(agent.client.base_url, "http://127.0.0.1:0/v1");
+    }
+
+    #[tokio::test]
+    async fn switch_model_with_local_boot_prevalidates_and_handles_ephemeral_rebind_and_dead_rollback(
+    ) {
+        use crate::boot::model::BootServerRuntimeSnapshot;
+        use crate::engine::EngineKind;
+
+        let prev_snap = BootServerRuntimeSnapshot {
+            kind: Some(EngineKind::InProcessRust),
+            model_id: Some("mock-boot-model".to_string()),
+            ctx_size: Some(32_768),
+            port: Some(29555),
+            endpoint_v1: Some("http://127.0.0.1:29555/v1".to_string()),
+            model_path: None,
+        };
+
+        // 1. Pre-validation rejects user-pinned tiny `context_length = 64` BEFORE calling `ensure_boot`.
+        {
+            let mut cfg = mock_agent_config("http://127.0.0.1:29555/v1");
+            cfg.model = "mock-boot-model".to_string();
+            cfg.context_length = 64;
+            cfg.max_tokens = 4_096;
+            cfg.sources.set(
+                "context_length",
+                crate::config::ConfigSource::CliArg("--context-length".to_string()),
+            );
+            // Build agent with valid context first, then pin invalid user context for switch attempt.
+            let mut valid_init = cfg.clone();
+            valid_init.context_length = 32_768;
+            let mut agent = Agent::new(valid_init).await.unwrap();
+            agent.config.context_length = 64;
+            agent.config.sources.set(
+                "context_length",
+                crate::config::ConfigSource::CliArg("--context-length".to_string()),
+            );
+
+            let spawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let spawned_cb = std::sync::Arc::clone(&spawned);
+            let snap_clone = prev_snap.clone();
+            let err = agent
+                .switch_model_with_boot_ops(
+                    "lfm3-1.7b-gsq-1gb",
+                    true,
+                    move || snap_clone.clone(),
+                    move |_, _| {
+                        spawned_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Box::pin(async {
+                            Ok(("http://127.0.0.1:8787/v1".to_string(), Some(32_768)))
+                        })
+                    },
+                    |_snap| Box::pin(async { Ok(None) }),
+                )
+                .await
+                .expect_err("preflight must reject context_length=64");
+            assert!(
+                err.to_string().contains("max_context_tokens too small"),
+                "{err}"
+            );
+            assert!(
+                !spawned.load(std::sync::atomic::Ordering::SeqCst),
+                "ensure_boot must never run when preflight config validation fails"
+            );
+            assert_eq!(agent.config.endpoint, "http://127.0.0.1:29555/v1");
+        }
+
+        // 2. Post-spawn `install_config` failure (`active_native_ctx = Some(64)`) + rollback on new ephemeral port:
+        //    rebinds `agent.config.endpoint` + `agent.client` to the restored port and leaves `device_journal` clean.
+        {
+            let mut cfg = mock_agent_config("http://127.0.0.1:29555/v1");
+            cfg.model = "mock-boot-model".to_string();
+            cfg.context_length = 32_768;
+            let mut agent = Agent::new(cfg).await.unwrap();
+            let snap_clone = prev_snap.clone();
+            let outcome = agent
+                .switch_model_with_boot_ops(
+                    "lfm3-1.7b-gsq-1gb",
+                    true,
+                    move || snap_clone.clone(),
+                    |_, _| {
+                        Box::pin(async { Ok(("http://127.0.0.1:8787/v1".to_string(), Some(64))) })
+                    },
+                    |_snap| Box::pin(async { Ok(Some("http://127.0.0.1:31777/v1".to_string())) }),
+                )
+                .await
+                .expect("live rollback rebind must return Ok(RolledBackLive)");
+            match &outcome {
+                ModelSwitchOutcome::RolledBackLive {
+                    active_model,
+                    restored_endpoint,
+                    warning,
+                } => {
+                    assert_eq!(active_model, "mock-boot-model");
+                    assert_eq!(restored_endpoint, "http://127.0.0.1:31777/v1");
+                    assert!(
+                        warning.contains("max_context_tokens too small"),
+                        "{warning}"
+                    );
+                }
+                other => panic!("expected RolledBackLive, got {other:?}"),
+            }
+            let slash_line = outcome.render_slash_message(&agent);
+            assert!(
+                slash_line.contains("mock-boot-model")
+                    && slash_line.contains("http://127.0.0.1:31777/v1")
+                    && slash_line.contains("switch refused"),
+                "{slash_line}"
+            );
+            assert_eq!(agent.config.model, "mock-boot-model");
+            assert_eq!(agent.config.endpoint, "http://127.0.0.1:31777/v1");
+            assert_eq!(agent.client.base_url, "http://127.0.0.1:31777/v1");
+            assert!(agent.device_journal.peek_undo_seq().is_none());
+        }
+
+        // 3. Post-spawn `install_config` failure + rollback failure (server stopped):
+        //    marks `agent.config.endpoint` offline (`http://127.0.0.1:0/v1`) and returns
+        //    `Ok(ModelSwitchOutcome::RolledBackOffline)` (AGENTS.md Rule-2 Batch 11 sign-off).
+        {
+            let mut cfg = mock_agent_config("http://127.0.0.1:29555/v1");
+            cfg.model = "mock-boot-model".to_string();
+            cfg.context_length = 32_768;
+            let mut agent = Agent::new(cfg).await.unwrap();
+            let snap_clone = prev_snap.clone();
+            let outcome = agent
+                .switch_model_with_boot_ops(
+                    "lfm3-1.7b-gsq-1gb",
+                    true,
+                    move || snap_clone.clone(),
+                    |_, _| {
+                        Box::pin(async { Ok(("http://127.0.0.1:8787/v1".to_string(), Some(64))) })
+                    },
+                    |_snap| Box::pin(async { Err(anyhow::anyhow!("respawn failed")) }),
+                )
+                .await
+                .expect("dead rollback moving endpoint offline must return Ok(RolledBackOffline)");
+            match &outcome {
+                ModelSwitchOutcome::RolledBackOffline {
+                    active_model,
+                    attempted_model,
+                    offline_endpoint,
+                    error,
+                } => {
+                    assert_eq!(active_model, "mock-boot-model");
+                    assert_eq!(attempted_model, "lfm3-1.7b-gsq-1gb");
+                    assert_eq!(offline_endpoint, "http://127.0.0.1:0/v1");
+                    assert!(
+                        error.contains("boot server rollback also failed: respawn failed"),
+                        "{error}"
+                    );
+                }
+                other => panic!("expected RolledBackOffline, got {other:?}"),
+            }
+            let slash_line = outcome.render_slash_message(&agent);
+            assert!(
+                slash_line.contains("lfm3-1.7b-gsq-1gb")
+                    && slash_line.contains("http://127.0.0.1:0/v1")
+                    && slash_line.contains("offline"),
+                "{slash_line}"
+            );
+            assert_eq!(agent.config.endpoint, "http://127.0.0.1:0/v1");
+            assert_eq!(agent.client.base_url, "http://127.0.0.1:0/v1");
+            assert!(agent.device_journal.peek_undo_seq().is_none());
+        }
+
+        // 4. `ensure_boot` failure AFTER stopping previous boot server: restores `server_snapshot`
+        //    and returns `Ok(ModelSwitchOutcome::RolledBackLive)` when live restore succeeds, or
+        //    `Ok(ModelSwitchOutcome::RolledBackOffline)` when restore also fails (and `Err` strictly
+        //    when no prior boot server existed and `config.endpoint` did not move).
+        {
+            let mut cfg = mock_agent_config("http://127.0.0.1:29555/v1");
+            cfg.model = "mock-boot-model".to_string();
+            cfg.context_length = 32_768;
+            let mut agent = Agent::new(cfg).await.unwrap();
+            let snap_clone = prev_snap.clone();
+            let live_rb = agent
+                .switch_model_with_boot_ops(
+                    "lfm3-1.7b-gsq-1gb",
+                    true,
+                    move || snap_clone.clone(),
+                    |_, _| {
+                        Box::pin(async {
+                            Err(anyhow::anyhow!("target boot health check timed out"))
+                        })
+                    },
+                    |_snap| Box::pin(async { Ok(Some("http://127.0.0.1:31888/v1".to_string())) }),
+                )
+                .await
+                .expect("ensure_boot failure with live rollback must return Ok(RolledBackLive)");
+            assert!(matches!(
+                live_rb,
+                ModelSwitchOutcome::RolledBackLive {
+                    ref active_model,
+                    ref restored_endpoint,
+                    ..
+                } if active_model == "mock-boot-model" && restored_endpoint == "http://127.0.0.1:31888/v1"
+            ));
+            assert_eq!(agent.config.endpoint, "http://127.0.0.1:31888/v1");
+            assert_eq!(agent.client.base_url, "http://127.0.0.1:31888/v1");
+
+            let mut snap_31888 = prev_snap;
+            snap_31888.port = Some(31888);
+            snap_31888.endpoint_v1 = Some("http://127.0.0.1:31888/v1".to_string());
+            let offline_rb = agent
+                .switch_model_with_boot_ops(
+                    "lfm3-1.7b-gsq-1gb",
+                    true,
+                    move || snap_31888.clone(),
+                    |_, _| {
+                        Box::pin(async { Err(anyhow::anyhow!("target boot crashed after stop")) })
+                    },
+                    |_snap| Box::pin(async { Err(anyhow::anyhow!("snapshot respawn failed")) }),
+                )
+                .await
+                .expect("ensure_boot failure with dead rollback must return Ok(RolledBackOffline)");
+            assert!(matches!(
+                offline_rb,
+                ModelSwitchOutcome::RolledBackOffline {
+                    ref offline_endpoint,
+                    ref error,
+                    ..
+                } if offline_endpoint == "http://127.0.0.1:0/v1"
+                    && error.contains("target boot crashed after stop")
+                    && error.contains("snapshot respawn failed")
+            ));
+            assert_eq!(agent.config.endpoint, "http://127.0.0.1:0/v1");
+            assert_eq!(agent.client.base_url, "http://127.0.0.1:0/v1");
+
+            // Remote/non-boot previous session (`snap.kind == None`) where `ensure_boot` fails
+            // without moving `config.endpoint`: must return `Err` and preserve endpoint.
+            let mut remote_cfg = mock_agent_config("http://127.0.0.1:19000/v1");
+            remote_cfg.model = "remote-model".to_string();
+            let mut remote_agent = Agent::new(remote_cfg).await.unwrap();
+            let unchanged_err = remote_agent
+                .switch_model_with_boot_ops(
+                    "lfm3-1.7b-gsq-1gb",
+                    true,
+                    BootServerRuntimeSnapshot::default,
+                    |_, _| Box::pin(async { Err(anyhow::anyhow!("gguf download failed")) }),
+                    |_snap| Box::pin(async { Ok(None) }),
+                )
+                .await
+                .expect_err("unchanged remote endpoint with no prior boot server must return Err");
+            assert!(unchanged_err.to_string().contains("gguf download failed"));
+            assert_eq!(remote_agent.config.endpoint, "http://127.0.0.1:19000/v1");
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_workdir_and_access_update_never_modifies_previous_repo_toml() {
+        let repo_a = tempfile::tempdir().expect("repo_a");
+        let repo_b = tempfile::tempdir().expect("repo_b");
+        let fake_home = tempfile::tempdir().expect("fake_home");
+        let repo_a_canon = std::fs::canonicalize(repo_a.path()).unwrap();
+        let repo_b_canon = std::fs::canonicalize(repo_b.path()).unwrap();
+        let home_canon = std::fs::canonicalize(fake_home.path()).unwrap();
+
+        std::fs::write(
+            repo_a_canon.join("Cargo.toml"),
+            "[package]\nname=\"repo_a\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_b_canon.join("Cargo.toml"),
+            "[package]\nname=\"repo_b\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let repo_a_toml = repo_a_canon.join("selfware.toml");
+        let repo_a_orig = "[safety]\nallowed_paths = [\"./**\"]\n";
+        std::fs::write(&repo_a_toml, repo_a_orig).unwrap();
+
+        let global_cfg = home_canon
+            .join(".config")
+            .join("selfware")
+            .join("config.toml");
+        std::fs::create_dir_all(global_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&global_cfg, "[safety]\nallowed_paths = []\n").unwrap();
+
+        let trust_file = home_canon.join(".selfware").join("trusted_repos");
+        std::fs::create_dir_all(trust_file.parent().unwrap()).unwrap();
+        std::fs::write(&trust_file, "# trusted\n").unwrap();
+
+        let mut cfg = mock_agent_config("http://127.0.0.1:9/v1");
+        cfg.safety.allowed_paths = vec![format!("{}/**", repo_a_canon.display())];
+        cfg.sources.set(
+            "__config_path",
+            crate::config::ConfigSource::ConfigFile(repo_a_toml.clone()),
+        );
+
+        let mut agent = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(repo_a_canon.clone()),
+            Agent::new(cfg),
+        )
+        .await
+        .expect("agent");
+        agent.set_r4_persist_overrides(Some(R4PersistOverrides {
+            config_path: None,
+            home_dir: Some(home_canon.clone()),
+            trust_file: Some(trust_file.clone()),
+        }));
+
+        // 1. Switch RepoA -> RepoB when RepoB has no selfware.toml: resolves to global config
+        //    and leaves RepoA/selfware.toml untouched.
+        let outcome_global = agent
+            .apply_workdir_and_access_update(
+                Some(repo_b_canon.clone()),
+                Some(repo_b_canon.clone()),
+                true,
+                true,
+                "Switch RepoA -> RepoB (global config)",
+            )
+            .await
+            .expect("switch to RepoB")
+            .expect("persist outcome");
+        assert_eq!(outcome_global.config_path, global_cfg);
+        assert_eq!(std::fs::read_to_string(&repo_a_toml).unwrap(), repo_a_orig);
+        assert!(std::fs::read_to_string(&global_cfg)
+            .unwrap()
+            .contains(&repo_b_canon.to_string_lossy().to_string()));
+
+        // Undo back to RepoA and restore global_cfg, then create RepoB/selfware.toml.
+        let undo_msg = agent.undo_last_edit().await;
+        assert!(undo_msg.contains("Undone"), "{undo_msg}");
+        assert_eq!(agent.tools.workspace_root().path(), repo_a_canon);
+
+        let repo_b_toml = repo_b_canon.join("selfware.toml");
+        std::fs::write(&repo_b_toml, "[safety]\nallowed_paths = [\"./**\"]\n").unwrap();
+
+        // 2. Switch RepoA -> RepoB when RepoB/selfware.toml exists: resolves to RepoB/selfware.toml
+        //    and still leaves RepoA/selfware.toml untouched.
+        let outcome_local = agent
+            .apply_workdir_and_access_update(
+                Some(repo_b_canon.clone()),
+                Some(repo_b_canon.clone()),
+                true,
+                true,
+                "Switch RepoA -> RepoB (local config)",
+            )
+            .await
+            .expect("switch to RepoB with local toml")
+            .expect("persist outcome");
+        assert_eq!(outcome_local.config_path, repo_b_toml);
+        assert_eq!(std::fs::read_to_string(&repo_a_toml).unwrap(), repo_a_orig);
+        assert!(std::fs::read_to_string(&repo_b_toml)
+            .unwrap()
+            .contains(&repo_b_canon.to_string_lossy().to_string()));
+    }
+
+    #[tokio::test]
+    async fn terminal_journal_persisted_flag_protects_completed_journal_and_tracks_save_final() {
+        use crate::session::checkpoint::{CheckpointManager, TaskCheckpoint, TaskStatus};
+
+        let cp_dir = tempfile::tempdir().expect("cp dir");
+        let manager = CheckpointManager::new(cp_dir.path().to_path_buf()).expect("manager");
+        let cfg = mock_agent_config("http://127.0.0.1:9/v1");
+        let mut agent = Agent::new(cfg).await.expect("agent");
+        agent.checkpoint_manager = Some(manager);
+
+        let task_id = uuid::Uuid::new_v4().to_string();
+        let mut cp = TaskCheckpoint::new(task_id.clone(), "verify save_final coordination".into());
+        // Simulate an in-memory status flip BEFORE `save_final` has run:
+        // `has_terminal_journal_persisted()` MUST remain false until `save_final` succeeds!
+        cp.set_status(TaskStatus::Completed);
+        agent.current_checkpoint = Some(cp);
+        assert!(
+            !agent.has_terminal_journal_persisted(),
+            "in-memory Completed status without save_final must not count as persisted"
+        );
+
+        // Reset status to InProgress and run `complete_checkpoint()` (`save_final` on disk).
+        agent
+            .current_checkpoint
+            .as_mut()
+            .unwrap()
+            .set_status(TaskStatus::InProgress);
+        agent.complete_checkpoint().expect("save_final succeeds");
+        assert!(agent.has_terminal_journal_persisted());
+
+        // Subsequent `fail_checkpoint` or `save_checkpoint` (e.g. a racing timeout or cancel)
+        // MUST NOT overwrite the persisted `Completed` journal on disk.
+        agent
+            .fail_checkpoint("late timeout after save_final")
+            .expect("no-op once terminal journal persisted");
+        agent
+            .save_checkpoint("verify save_final coordination")
+            .expect("no-op once terminal journal persisted");
+
+        let reloaded = agent
+            .checkpoint_manager
+            .as_ref()
+            .unwrap()
+            .load(&task_id)
+            .expect("load persisted journal");
+        assert_eq!(
+            reloaded.status,
+            TaskStatus::Completed,
+            "persisted Completed journal must never be overwritten by late timeout/cancel"
         );
     }
 }

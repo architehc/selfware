@@ -93,13 +93,17 @@ fn test_file_watcher_scan() {
     let config = RagConfig::rust();
     let mut watcher = FileWatcher::new(dir.path(), config);
 
-    let changes = watcher.scan_changes();
+    let changes = watcher.scan_changes().unwrap();
     assert_eq!(changes.len(), 1);
     assert!(matches!(changes[0], FileChange::Added(_)));
+    assert!(!changes.incomplete);
+    assert_eq!(changes.omitted_files, 0);
 
     // Second scan should show no changes
-    let changes2 = watcher.scan_changes();
+    let changes2 = watcher.scan_changes().unwrap();
     assert!(changes2.is_empty());
+    assert!(!changes2.incomplete);
+    assert_eq!(changes2.omitted_files, 0);
 }
 
 #[test]
@@ -111,16 +115,18 @@ fn test_file_watcher_detect_modification() {
     let config = RagConfig::rust();
     let mut watcher = FileWatcher::new(dir.path(), config);
 
-    watcher.scan_changes(); // Initial scan
+    watcher.scan_changes().unwrap(); // Initial scan
 
     // Modify file
     std::thread::sleep(std::time::Duration::from_millis(100));
     std::fs::write(&file, "fn main() { println!(\"hello\"); }").unwrap();
 
-    let changes = watcher.scan_changes();
+    let changes = watcher.scan_changes().unwrap();
     // May or may not detect depending on filesystem time resolution
     // Just verify it doesn't crash
     assert!(changes.len() <= 1);
+    assert!(!changes.incomplete);
+    assert_eq!(changes.omitted_files, 0);
 }
 
 #[test]
@@ -130,7 +136,7 @@ fn file_watcher_detects_mtime_rollback() {
     std::fs::write(&file, "fn main() {}").unwrap();
 
     let mut watcher = FileWatcher::new(dir.path(), RagConfig::rust());
-    watcher.scan_changes();
+    watcher.scan_changes().unwrap();
 
     let earlier = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
     std::fs::File::options()
@@ -140,8 +146,10 @@ fn file_watcher_detects_mtime_rollback() {
         .set_modified(earlier)
         .unwrap();
 
-    let changes = watcher.scan_changes();
+    let changes = watcher.scan_changes().unwrap();
     assert!(matches!(changes.as_slice(), [FileChange::Modified(path)] if path == &file));
+    assert!(!changes.incomplete);
+    assert_eq!(changes.omitted_files, 0);
 }
 
 #[test]
@@ -153,14 +161,16 @@ fn test_file_watcher_detect_deletion() {
     let config = RagConfig::rust();
     let mut watcher = FileWatcher::new(dir.path(), config);
 
-    watcher.scan_changes(); // Initial scan
+    watcher.scan_changes().unwrap(); // Initial scan
 
     // Delete file
     std::fs::remove_file(&file).unwrap();
 
-    let changes = watcher.scan_changes();
+    let changes = watcher.scan_changes().unwrap();
     assert_eq!(changes.len(), 1);
     assert!(matches!(changes[0], FileChange::Deleted(_)));
+    assert!(!changes.incomplete);
+    assert_eq!(changes.omitted_files, 0);
 }
 
 #[tokio::test]
@@ -228,9 +238,11 @@ async fn full_and_incremental_scans_prune_private_tool_state() {
     );
 
     let mut watcher = FileWatcher::new(dir.path(), config);
-    let changes = watcher.scan_changes();
-    assert_eq!(changes.len(), 1);
-    assert!(matches!(&changes[0], FileChange::Added(path) if path == &visible));
+    let report = watcher.scan_changes().unwrap();
+    assert_eq!(report.len(), 1);
+    assert!(matches!(&report[0], FileChange::Added(path) if path == &visible));
+    assert!(report.incomplete, "{report:?}");
+    assert_eq!(report.omitted_files, 5, "{report:?}");
 }
 
 #[tokio::test]
@@ -256,8 +268,10 @@ async fn explicitly_selected_private_named_root_is_not_broadly_scanned() {
     assert!(engine.indexed_files.is_empty());
 
     let mut watcher = FileWatcher::new(&root, config);
-    let changes = watcher.scan_changes();
-    assert!(changes.is_empty());
+    let report = watcher.scan_changes().unwrap();
+    assert!(report.is_empty(), "{report:?}");
+    assert!(report.incomplete, "{report:?}");
+    assert_eq!(report.omitted_files, 1, "{report:?}");
 }
 
 #[tokio::test]
@@ -278,7 +292,10 @@ async fn root_nested_below_private_state_is_not_broadly_scanned() {
     let stats = engine.build_index().await.unwrap();
     assert_eq!(stats.total_files, 0);
     assert!(engine.indexed_files.is_empty());
-    assert!(FileWatcher::new(&root, config).scan_changes().is_empty());
+    let report = FileWatcher::new(&root, config).scan_changes().unwrap();
+    assert!(report.is_empty(), "{report:?}");
+    assert!(report.incomplete, "{report:?}");
+    assert_eq!(report.omitted_files, 1, "{report:?}");
 }
 
 #[cfg(unix)]
@@ -304,7 +321,10 @@ async fn public_alias_to_private_state_is_not_broadly_scanned() {
     let stats = engine.build_index().await.unwrap();
     assert_eq!(stats.total_files, 0);
     assert!(engine.indexed_files.is_empty());
-    assert!(FileWatcher::new(&alias, config).scan_changes().is_empty());
+    let report = FileWatcher::new(&alias, config).scan_changes().unwrap();
+    assert!(report.is_empty(), "{report:?}");
+    assert!(report.incomplete, "{report:?}");
+    assert_eq!(report.omitted_files, 1, "{report:?}");
 }
 
 #[tokio::test]
@@ -431,6 +451,16 @@ async fn load_scrubs_each_stale_path_class_and_update_reindexes_current_files() 
 
         let mut loaded = RagEngine::new(&root, provider, config).with_storage(&storage);
         loaded.load().unwrap();
+        assert!(
+            loaded.stats().incomplete,
+            "stripping stale chunks for edited visible.rs must mark loaded stats incomplete ({case}): {:?}",
+            loaded.stats()
+        );
+        assert!(
+            loaded.stats().omitted_files >= 1,
+            "stripping stale chunks must count in omitted_files ({case}): {:?}",
+            loaded.stats()
+        );
 
         let before_update = loaded
             .store
@@ -449,9 +479,10 @@ async fn load_scrubs_each_stale_path_class_and_update_reindexes_current_files() 
             "stale persisted source reached retrieval before refresh ({case})"
         );
 
-        let changes = loaded.update_index().await.unwrap();
+        let report = loaded.update_index().await.unwrap();
         assert!(
-            changes
+            report
+                .changes
                 .iter()
                 .any(|change| matches!(change, FileChange::Added(path) if path == &visible)),
             "load must leave current files pending for reindex ({case})"
@@ -495,9 +526,11 @@ async fn full_and_incremental_scans_skip_file_and_directory_symlinks() {
     );
 
     let mut watcher = FileWatcher::new(dir.path(), config);
-    let changes = watcher.scan_changes();
-    assert_eq!(changes.len(), 1);
-    assert!(matches!(&changes[0], FileChange::Added(path) if path == &visible));
+    let report = watcher.scan_changes().unwrap();
+    assert_eq!(report.len(), 1);
+    assert!(matches!(&report[0], FileChange::Added(path) if path == &visible));
+    assert!(report.incomplete, "{report:?}");
+    assert_eq!(report.omitted_files, 2, "{report:?}");
 }
 
 #[cfg(any(unix, windows))]
@@ -530,7 +563,10 @@ async fn full_and_incremental_scans_skip_multiply_linked_files() {
     let stats = engine.build_index().await.unwrap();
     assert_eq!(stats.total_files, 0);
     assert!(engine.indexed_files.is_empty());
-    assert!(FileWatcher::new(&root, config).scan_changes().is_empty());
+    let report = FileWatcher::new(&root, config).scan_changes().unwrap();
+    assert!(report.is_empty(), "{report:?}");
+    assert!(report.incomplete, "{report:?}");
+    assert!(report.omitted_files >= 3, "{report:?}");
 }
 
 #[tokio::test]
@@ -581,8 +617,10 @@ async fn test_rag_engine_update_index() {
     // Add new file
     std::fs::write(dir.path().join("lib.rs"), "pub fn test() {}").unwrap();
 
-    let changes = engine.update_index().await.unwrap();
-    assert!(!changes.is_empty());
+    let report = engine.update_index().await.unwrap();
+    assert!(!report.changes.is_empty());
+    assert!(!report.incomplete);
+    assert_eq!(report.omitted_files, 0);
 }
 
 #[tokio::test]
@@ -648,11 +686,14 @@ async fn failed_incremental_embedding_preserves_and_retries_last_good_file() {
     assert!(engine
         .watcher
         .pending_changes()
+        .unwrap()
         .iter()
         .any(|change| matches!(change, FileChange::Modified(path) if path == &file)));
 
     fail.store(false, Ordering::SeqCst);
-    engine.update_index().await.unwrap();
+    let recovered = engine.update_index().await.unwrap();
+    assert!(!recovered.changes.is_empty());
+    assert!(!recovered.incomplete);
     assert!(engine
         .store
         .get_collection(&engine.collection_name)
@@ -800,6 +841,7 @@ fn watcher_acknowledges_the_version_observed_before_indexing() {
 
     assert!(watcher
         .pending_changes()
+        .unwrap()
         .iter()
         .any(|change| matches!(change, FileChange::Modified(path) if path == &file)));
 }
@@ -827,6 +869,8 @@ fn test_context_builder_with_context() {
         query: "test".to_string(),
         retrieval_time_ms: 5,
         omitted_chunks: 0,
+        incomplete: false,
+        omitted_files: 0,
     };
 
     let builder = ContextBuilder::new()
@@ -1024,6 +1068,8 @@ fn test_rag_stats_serialization() {
         last_update: Some(12346),
         build_time_ms: 500,
         files_by_language: files_by_lang,
+        incomplete: true,
+        omitted_files: 2,
     };
 
     let json = serde_json::to_string(&stats).unwrap();
@@ -1031,6 +1077,8 @@ fn test_rag_stats_serialization() {
 
     assert_eq!(stats.total_files, deserialized.total_files);
     assert_eq!(stats.build_time_ms, deserialized.build_time_ms);
+    assert_eq!(stats.incomplete, deserialized.incomplete);
+    assert_eq!(stats.omitted_files, deserialized.omitted_files);
 }
 
 #[test]
@@ -1086,6 +1134,8 @@ fn test_retrieved_context_clone() {
         query: "test query".to_string(),
         retrieval_time_ms: 50,
         omitted_chunks: 0,
+        incomplete: false,
+        omitted_files: 0,
     };
 
     let cloned = context.clone();
@@ -1186,6 +1236,8 @@ fn test_context_builder_all_fields() {
         query: "struct".to_string(),
         retrieval_time_ms: 10,
         omitted_chunks: 0,
+        incomplete: false,
+        omitted_files: 0,
     };
 
     let builder = ContextBuilder::new()
@@ -1242,6 +1294,8 @@ fn test_retrieved_context_debug() {
         query: "query".to_string(),
         retrieval_time_ms: 5,
         omitted_chunks: 0,
+        incomplete: false,
+        omitted_files: 0,
     };
 
     let debug_str = format!("{:?}", context);
@@ -1304,4 +1358,742 @@ async fn test_retrieve_within_assembles_whole_chunks_and_counts_omitted() {
     assert!(zero.context.is_empty());
     assert_eq!(zero.token_count, 0);
     assert_eq!(zero.omitted_chunks, generous.sources.len());
+}
+
+#[tokio::test]
+async fn build_index_marks_omissions_incomplete_keeps_active_git_clean_and_aborts_on_walk_error() {
+    // 1. Clean repo (`src/lib.rs` + `.git/` + `target/`) stays complete with `omitted_files == 0`.
+    let clean = tempdir().unwrap();
+    std::fs::create_dir_all(clean.path().join("src")).unwrap();
+    std::fs::write(clean.path().join("src/lib.rs"), "pub fn clean_entry() {}\n").unwrap();
+    std::fs::create_dir_all(clean.path().join(".git")).unwrap();
+    std::fs::write(clean.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(clean.path().join("target")).unwrap();
+    std::fs::write(
+        clean.path().join("target/gen.rs"),
+        "pub fn gen_entry() {}\n",
+    )
+    .unwrap();
+
+    let provider = Arc::new(EmbeddingBackend::Mock(MockEmbeddingProvider::default()));
+    let mut clean_engine = RagEngine::new(clean.path(), provider.clone(), RagConfig::rust());
+    let clean_stats = clean_engine.build_index().await.unwrap();
+    assert_eq!(clean_stats.total_files, 1);
+    assert!(!clean_stats.incomplete, "{clean_stats:?}");
+    assert_eq!(clean_stats.omitted_files, 0, "{clean_stats:?}");
+
+    // 2. Pruned child private discovery dir (`.claude/notes.rs`) sets `incomplete = true`.
+    let priv_dir = tempdir().unwrap();
+    std::fs::create_dir_all(priv_dir.path().join("src")).unwrap();
+    std::fs::write(priv_dir.path().join("src/lib.rs"), "pub fn visible() {}\n").unwrap();
+    std::fs::create_dir_all(priv_dir.path().join(".claude")).unwrap();
+    std::fs::write(
+        priv_dir.path().join(".claude/notes.rs"),
+        "pub fn note() {}\n",
+    )
+    .unwrap();
+
+    let mut priv_engine = RagEngine::new(priv_dir.path(), provider.clone(), RagConfig::rust());
+    let priv_stats = priv_engine.build_index().await.unwrap();
+    assert_eq!(priv_stats.total_files, 1);
+    assert!(priv_stats.incomplete, "{priv_stats:?}");
+    assert_eq!(priv_stats.omitted_files, 1, "{priv_stats:?}");
+
+    // 3. Symlinks, hard links, and WalkDir permission errors.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let outside = tempdir().unwrap();
+        let ext_rs = outside.path().join("ext.rs");
+        std::fs::write(&ext_rs, "pub fn ext_fn() {}\n").unwrap();
+
+        let mixed = tempdir().unwrap();
+        std::fs::write(mixed.path().join("ok.rs"), "pub fn ok_fn() {}\n").unwrap();
+        symlink(&ext_rs, mixed.path().join("sym.rs")).unwrap();
+        std::fs::hard_link(&ext_rs, mixed.path().join("hard.rs")).unwrap();
+
+        let mut mixed_engine = RagEngine::new(mixed.path(), provider.clone(), RagConfig::rust());
+        let mixed_stats = mixed_engine.build_index().await.unwrap();
+        assert_eq!(mixed_stats.total_files, 1);
+        assert!(mixed_stats.incomplete, "{mixed_stats:?}");
+        assert_eq!(mixed_stats.omitted_files, 2, "{mixed_stats:?}");
+
+        // WalkDir error aborts rebuild and retains previous live index & stats.
+        let locked_ws = tempdir().unwrap();
+        std::fs::create_dir_all(locked_ws.path().join("src")).unwrap();
+        std::fs::write(locked_ws.path().join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+        let mut err_engine = RagEngine::new(locked_ws.path(), provider, RagConfig::rust());
+        let before = err_engine.build_index().await.unwrap();
+        assert_eq!(before.total_files, 1);
+        assert!(!before.incomplete);
+
+        let unreadable_sub = locked_ws.path().join("src/locked_sub");
+        std::fs::create_dir_all(&unreadable_sub).unwrap();
+        std::fs::write(unreadable_sub.join("secret.rs"), "pub fn locked() {}\n").unwrap();
+        std::fs::set_permissions(&unreadable_sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let is_locked = std::fs::read_dir(&unreadable_sub).is_err();
+
+        let rebuild_res = err_engine.build_index().await;
+        std::fs::set_permissions(&unreadable_sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        if is_locked {
+            let err = rebuild_res.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("previous index retained"),
+                "{err:#}"
+            );
+            assert_eq!(err_engine.stats().total_files, 1);
+            assert!(!err_engine.stats().incomplete);
+        }
+    }
+}
+
+#[tokio::test]
+async fn update_index_propagates_omissions_and_aborts_on_walk_error_without_deleting_chunks() {
+    let provider = Arc::new(EmbeddingBackend::Mock(MockEmbeddingProvider::default()));
+
+    // 1. Adding `.claude/secret.rs` (and on Unix a symlink) after a clean `build_index`
+    // marks `stats().incomplete == true` and updates `omitted_files` even with zero file changes.
+    let ws = tempdir().unwrap();
+    std::fs::create_dir_all(ws.path().join("src")).unwrap();
+    std::fs::write(ws.path().join("src/lib.rs"), "pub fn public_api() {}\n").unwrap();
+
+    let mut engine = RagEngine::new(ws.path(), provider.clone(), RagConfig::rust());
+    let initial = engine.build_index().await.unwrap();
+    assert!(!initial.incomplete, "{initial:?}");
+    assert_eq!(initial.omitted_files, 0, "{initial:?}");
+
+    std::fs::create_dir_all(ws.path().join(".claude")).unwrap();
+    std::fs::write(
+        ws.path().join(".claude/secret.rs"),
+        "pub fn secret_note() {}\n",
+    )
+    .unwrap();
+    let report = engine.update_index().await.unwrap();
+    assert!(report.changes.is_empty(), "{report:?}");
+    assert!(report.incomplete, "{report:?}");
+    assert_eq!(report.omitted_files, 1, "{report:?}");
+    assert!(engine.stats().incomplete, "{:?}", engine.stats());
+    assert_eq!(engine.stats().omitted_files, 1, "{:?}", engine.stats());
+
+    #[cfg(unix)]
+    {
+        let outside = tempdir().unwrap();
+        let ext = outside.path().join("ext.rs");
+        std::fs::write(&ext, "pub fn ext_api() {}\n").unwrap();
+        std::os::unix::fs::symlink(&ext, ws.path().join("src/sym.rs")).unwrap();
+
+        let sym_report = engine.update_index().await.unwrap();
+        assert!(sym_report.changes.is_empty(), "{sym_report:?}");
+        assert!(sym_report.incomplete, "{sym_report:?}");
+        assert_eq!(sym_report.omitted_files, 2, "{sym_report:?}");
+        assert!(engine.stats().incomplete, "{:?}", engine.stats());
+        assert_eq!(engine.stats().omitted_files, 2, "{:?}", engine.stats());
+
+        std::fs::remove_file(ws.path().join("src/sym.rs")).unwrap();
+    }
+
+    std::fs::remove_dir_all(ws.path().join(".claude")).unwrap();
+    let cleared_report = engine.update_index().await.unwrap();
+    assert!(cleared_report.changes.is_empty(), "{cleared_report:?}");
+    assert!(!cleared_report.incomplete, "{cleared_report:?}");
+    assert_eq!(cleared_report.omitted_files, 0, "{cleared_report:?}");
+    assert!(!engine.stats().incomplete, "{:?}", engine.stats());
+    assert_eq!(engine.stats().omitted_files, 0, "{:?}", engine.stats());
+
+    // 2. `chmod 000` subdirectory during `update_index` returns `Err` and preserves
+    // previously indexed chunks (including chunks inside the locked subdirectory).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let locked_ws = tempdir().unwrap();
+        let sub = locked_ws.path().join("src/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(locked_ws.path().join("src/lib.rs"), "pub fn root_fn() {}\n").unwrap();
+        let sub_file = sub.join("nested.rs");
+        std::fs::write(&sub_file, "pub fn nested_preserved_fn() {}\n").unwrap();
+
+        let mut locked_engine = RagEngine::new(locked_ws.path(), provider, RagConfig::rust());
+        let built = locked_engine.build_index().await.unwrap();
+        assert_eq!(built.total_files, 2);
+        assert!(!built.incomplete);
+        let chunks_before: Vec<(String, String)> = locked_engine
+            .store
+            .get_collection(&locked_engine.collection_name)
+            .unwrap()
+            .chunks()
+            .iter()
+            .map(|c| (c.id.clone(), c.content.clone()))
+            .collect();
+        let tracked_before = locked_engine.watcher.tracked_files.clone();
+
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let is_locked = std::fs::read_dir(&sub).is_err();
+        let update_res = locked_engine.update_index().await;
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        if is_locked {
+            let err = update_res.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("previous index retained"),
+                "{err:#}"
+            );
+            let chunks_after: Vec<(String, String)> = locked_engine
+                .store
+                .get_collection(&locked_engine.collection_name)
+                .unwrap()
+                .chunks()
+                .iter()
+                .map(|c| (c.id.clone(), c.content.clone()))
+                .collect();
+            assert_eq!(
+                chunks_after, chunks_before,
+                "walk error in update_index must not delete chunks from an unreadable subdir"
+            );
+            assert_eq!(locked_engine.watcher.tracked_files, tracked_before);
+            assert_eq!(locked_engine.stats().total_files, 2);
+            assert!(!locked_engine.stats().incomplete);
+        }
+    }
+}
+
+#[tokio::test]
+async fn load_propagates_omissions_and_fails_closed_on_walk_or_read_errors() {
+    let provider = Arc::new(EmbeddingBackend::Mock(MockEmbeddingProvider::default()));
+    let parent = tempdir().unwrap();
+    let root = parent.path().join("project");
+    let storage = parent.path().join("cache");
+    std::fs::create_dir_all(root.join("src/sub")).unwrap();
+    let lib_rs = root.join("src/lib.rs");
+    let sub_rs = root.join("src/sub/mod.rs");
+    std::fs::write(&lib_rs, "pub fn persisted_lib() {}\n").unwrap();
+    std::fs::write(&sub_rs, "pub fn persisted_sub() {}\n").unwrap();
+
+    let mut builder =
+        RagEngine::new(&root, provider.clone(), RagConfig::rust()).with_storage(&storage);
+    let built = builder.build_index().await.unwrap();
+    assert_eq!(built.total_files, 2);
+    assert!(!built.incomplete);
+    builder.save().unwrap();
+
+    // 1. `load` on a workspace containing `.claude/secret.rs` retains current persisted chunks
+    // and reports `stats().incomplete == true` and `omitted_files == 1` alongside loaded counts.
+    std::fs::create_dir_all(root.join(".claude")).unwrap();
+    std::fs::write(root.join(".claude/secret.rs"), "pub fn hidden() {}\n").unwrap();
+
+    let mut loaded_with_private =
+        RagEngine::new(&root, provider.clone(), RagConfig::rust()).with_storage(&storage);
+    loaded_with_private.load().unwrap();
+    assert!(
+        loaded_with_private.stats().incomplete,
+        "{:?}",
+        loaded_with_private.stats()
+    );
+    assert_eq!(loaded_with_private.stats().omitted_files, 1);
+    assert_eq!(loaded_with_private.stats().total_files, 2);
+    assert_eq!(loaded_with_private.stats().total_chunks, built.total_chunks);
+    assert_eq!(loaded_with_private.indexed_files().len(), 2);
+
+    // 2. `chmod 000` subdirectory or unreadable allowed file during `load` returns `Err`
+    // without purging persisted chunks or mutating an existing live store.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let sub_dir = root.join("src/sub");
+        std::fs::set_permissions(&sub_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let dir_locked = std::fs::read_dir(&sub_dir).is_err();
+
+        let before_chunks: Vec<String> = loaded_with_private
+            .store
+            .get_collection(&loaded_with_private.collection_name)
+            .unwrap()
+            .chunks()
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        let reload_res = loaded_with_private.load();
+        std::fs::set_permissions(&sub_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        if dir_locked {
+            let err = reload_res.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("persisted index retained"),
+                "{err:#}"
+            );
+            let after_chunks: Vec<String> = loaded_with_private
+                .store
+                .get_collection(&loaded_with_private.collection_name)
+                .unwrap()
+                .chunks()
+                .iter()
+                .map(|c| c.id.clone())
+                .collect();
+            assert_eq!(after_chunks, before_chunks);
+        }
+
+        // Unreadable existing allowed file (`file_chunks_match_current` I/O error) must fail closed.
+        std::fs::set_permissions(&lib_rs, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let file_locked = std::fs::read_to_string(&lib_rs).is_err();
+        let mut fresh_loader =
+            RagEngine::new(&root, provider.clone(), RagConfig::rust()).with_storage(&storage);
+        let file_err_res = fresh_loader.load();
+        std::fs::set_permissions(&lib_rs, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        if file_locked {
+            assert!(
+                file_err_res.is_err(),
+                "unreadable allowed file during load must return Err instead of silently dropping chunks"
+            );
+        }
+
+        // Once permissions are restored, persisted cache is still intact on disk and loads cleanly.
+        std::fs::remove_dir_all(root.join(".claude")).unwrap();
+        let mut clean_loader =
+            RagEngine::new(&root, provider, RagConfig::rust()).with_storage(&storage);
+        clean_loader.load().unwrap();
+        assert!(!clean_loader.stats().incomplete);
+        assert_eq!(clean_loader.stats().omitted_files, 0);
+        assert_eq!(clean_loader.stats().total_files, 2);
+        assert_eq!(clean_loader.stats().total_chunks, built.total_chunks);
+    }
+}
+
+#[tokio::test]
+async fn scan_changes_reports_dot_directory_omissions_and_fails_on_walk_error() {
+    let provider = Arc::new(EmbeddingBackend::Mock(MockEmbeddingProvider::default()));
+
+    // 1. Clean workspace (`src/lib.rs` + `.git/HEAD` + `target/gen.rs` + non-dot `pyvenv.cfg`)
+    // reports `incomplete == false, omitted_files == 0`.
+    let clean = tempdir().unwrap();
+    std::fs::create_dir_all(clean.path().join("src")).unwrap();
+    std::fs::write(clean.path().join("src/lib.rs"), "pub fn clean_ok() {}\n").unwrap();
+    std::fs::create_dir_all(clean.path().join(".git")).unwrap();
+    std::fs::write(clean.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(clean.path().join("target")).unwrap();
+    std::fs::write(clean.path().join("target/gen.rs"), "pub fn gen_ok() {}\n").unwrap();
+    std::fs::create_dir_all(clean.path().join("plain_venv")).unwrap();
+    std::fs::write(
+        clean.path().join("plain_venv/pyvenv.cfg"),
+        "home = /usr/bin\n",
+    )
+    .unwrap();
+    std::fs::write(clean.path().join("plain_venv/dep.rs"), "pub fn dep() {}\n").unwrap();
+
+    let mut clean_watcher = FileWatcher::new(clean.path(), RagConfig::rust());
+    let clean_report = clean_watcher.scan_changes().unwrap();
+    assert_eq!(clean_report.len(), 1);
+    assert!(!clean_report.incomplete, "{clean_report:?}");
+    assert_eq!(clean_report.omitted_files, 0, "{clean_report:?}");
+
+    // 2. Both excluded dot-dirs (`.worktrees`, `.venv`) and non-excluded dot-dirs (`src/.hidden`)
+    // prune descent and increment `omitted_files` across `build_index` and `scan_changes`.
+    for dot_rel in [".worktrees", ".venv", "src/.hidden"] {
+        let dot_ws = tempdir().unwrap();
+        std::fs::create_dir_all(dot_ws.path().join("src")).unwrap();
+        let vis = dot_ws.path().join("src/lib.rs");
+        std::fs::write(&vis, "pub fn vis_fn() {}\n").unwrap();
+        std::fs::create_dir_all(dot_ws.path().join(dot_rel)).unwrap();
+        std::fs::write(
+            dot_ws.path().join(dot_rel).join("hidden.rs"),
+            "pub fn hid_fn() {}\n",
+        )
+        .unwrap();
+
+        let mut eng = RagEngine::new(dot_ws.path(), provider.clone(), RagConfig::rust());
+        let stats = eng.build_index().await.unwrap();
+        assert_eq!(stats.total_files, 1, "{dot_rel}: {stats:?}");
+        assert!(stats.incomplete, "{dot_rel}: {stats:?}");
+        assert_eq!(stats.omitted_files, 1, "{dot_rel}: {stats:?}");
+
+        let mut watcher = FileWatcher::new(dot_ws.path(), RagConfig::rust());
+        let rep = watcher.scan_changes().unwrap();
+        assert_eq!(rep.len(), 1, "{dot_rel}: {rep:?}");
+        assert!(matches!(&rep[0], FileChange::Added(p) if p == &vis));
+        assert!(rep.incomplete, "{dot_rel}: {rep:?}");
+        assert_eq!(rep.omitted_files, 1, "{dot_rel}: {rep:?}");
+    }
+
+    // 3. `chmod 000` unreadable directory causes `scan_changes()` to return `Err` instead of `Ok([])`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let err_ws = tempdir().unwrap();
+        let sub = err_ws.path().join("src/locked");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(err_ws.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(sub.join("inside.rs"), "pub fn locked() {}\n").unwrap();
+
+        let mut watcher = FileWatcher::new(err_ws.path(), RagConfig::rust());
+        let first = watcher.scan_changes().unwrap();
+        assert_eq!(first.len(), 2);
+
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let is_locked = std::fs::read_dir(&sub).is_err();
+        let err_res = watcher.scan_changes();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        if is_locked {
+            assert!(
+                err_res.is_err(),
+                "scan_changes must fail closed with Err on walk error instead of returning empty changes"
+            );
+            assert_eq!(watcher.tracked_count(), 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn load_marks_stats_incomplete_when_edited_file_chunks_are_stripped_until_reindexed() {
+    let provider = Arc::new(EmbeddingBackend::Mock(MockEmbeddingProvider::default()));
+    let parent = tempdir().unwrap();
+    let root = parent.path().join("project");
+    let storage = parent.path().join("cache");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+
+    let lib_rs = root.join("src/lib.rs");
+    let keep_rs = root.join("src/keep.rs");
+    std::fs::write(&lib_rs, "pub fn initial_lib_symbol() {}\n").unwrap();
+    std::fs::write(&keep_rs, "pub fn unchanged_keep_symbol() {}\n").unwrap();
+
+    let mut builder =
+        RagEngine::new(&root, provider.clone(), RagConfig::rust()).with_storage(&storage);
+    let built = builder.build_index().await.unwrap();
+    assert_eq!(built.total_files, 2);
+    assert!(!built.incomplete);
+    assert_eq!(built.omitted_files, 0);
+    builder.save().unwrap();
+
+    // Edit `src/lib.rs` after saving the cache without updating the persisted store.
+    std::fs::write(&lib_rs, "pub fn edited_on_disk_lib_symbol() {}\n").unwrap();
+
+    let mut loaded =
+        RagEngine::new(&root, provider.clone(), RagConfig::rust()).with_storage(&storage);
+    loaded.load().unwrap();
+
+    // Stale `src/lib.rs` chunks were stripped without indexing the edited disk bytes, so
+    // `stats()` must report `incomplete == true` and `omitted_files == 1` (`total_files == 1`).
+    assert_eq!(loaded.stats().total_files, 1, "{:?}", loaded.stats());
+    assert!(loaded.stats().incomplete, "{:?}", loaded.stats());
+    assert_eq!(loaded.stats().omitted_files, 1, "{:?}", loaded.stats());
+
+    // Once `update_index()` re-indexes the edited file on the clean tree, completeness returns to clean.
+    let report = loaded.update_index().await.unwrap();
+    assert!(report
+        .changes
+        .iter()
+        .any(|c| matches!(c, FileChange::Added(p) if p == &lib_rs)));
+    assert!(!report.incomplete, "{report:?}");
+    assert_eq!(report.omitted_files, 0, "{report:?}");
+    assert_eq!(loaded.stats().total_files, 2, "{:?}", loaded.stats());
+    assert!(!loaded.stats().incomplete, "{:?}", loaded.stats());
+    assert_eq!(loaded.stats().omitted_files, 0, "{:?}", loaded.stats());
+}
+
+#[tokio::test]
+async fn update_index_returns_incomplete_report_when_no_visible_edits_exist_beside_pruned_dirs() {
+    let provider = Arc::new(EmbeddingBackend::Mock(MockEmbeddingProvider::default()));
+
+    for pruned_rel in [".claude", "src/.hidden"] {
+        let ws = tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        std::fs::write(ws.path().join("src/lib.rs"), "pub fn stable_api() {}\n").unwrap();
+        std::fs::create_dir_all(ws.path().join(pruned_rel)).unwrap();
+        std::fs::write(
+            ws.path().join(pruned_rel).join("hidden.rs"),
+            "pub fn omitted_symbol() {}\n",
+        )
+        .unwrap();
+
+        let mut engine = RagEngine::new(ws.path(), provider.clone(), RagConfig::rust());
+        let built = engine.build_index().await.unwrap();
+        assert!(built.incomplete, "{pruned_rel}: {built:?}");
+        assert!(built.omitted_files > 0, "{pruned_rel}: {built:?}");
+
+        // Incremental `update_index()` with zero new visible edits must still surface
+        // `report.incomplete && report.omitted_files > 0` on the returned `ScanChangesReport`.
+        let report = engine.update_index().await.unwrap();
+        assert!(report.changes.is_empty(), "{pruned_rel}: {report:?}");
+        assert!(report.incomplete, "{pruned_rel}: {report:?}");
+        assert!(report.omitted_files > 0, "{pruned_rel}: {report:?}");
+    }
+}
+
+#[tokio::test]
+async fn depth_one_gitfile_and_git_symlink_mark_build_index_and_empty_update_index_incomplete() {
+    let provider = Arc::new(EmbeddingBackend::Mock(MockEmbeddingProvider::default()));
+
+    // 1. Depth-1 `.git` regular file (gitfile) counts in `omitted_files` for both `build_index`
+    // and `update_index` (including when `changes.is_empty()` and the gitfile is the only new omission).
+    let ws = tempdir().unwrap();
+    std::fs::create_dir_all(ws.path().join("src")).unwrap();
+    std::fs::write(
+        ws.path().join("src/lib.rs"),
+        "pub fn rag_gitfile_sym() {}\n",
+    )
+    .unwrap();
+
+    let mut engine = RagEngine::new(ws.path(), provider.clone(), RagConfig::rust());
+    let clean_built = engine.build_index().await.unwrap();
+    assert_eq!(clean_built.total_files, 1);
+    assert!(!clean_built.incomplete, "{clean_built:?}");
+    assert_eq!(clean_built.omitted_files, 0, "{clean_built:?}");
+
+    // Add depth-1 `.git` gitfile as the ONLY change after `build_index`.
+    std::fs::write(ws.path().join(".git"), "gitdir: /tmp/external_worktree\n").unwrap();
+    let inc_report = engine.update_index().await.unwrap();
+    assert!(inc_report.changes.is_empty(), "{inc_report:?}");
+    assert!(inc_report.incomplete, "{inc_report:?}");
+    assert_eq!(inc_report.omitted_files, 1, "{inc_report:?}");
+    assert!(engine.stats().incomplete, "{:?}", engine.stats());
+    assert_eq!(engine.stats().omitted_files, 1, "{:?}", engine.stats());
+
+    let rebuilt = engine.build_index().await.unwrap();
+    assert_eq!(rebuilt.total_files, 1);
+    assert!(rebuilt.incomplete, "{rebuilt:?}");
+    assert_eq!(rebuilt.omitted_files, 1, "{rebuilt:?}");
+
+    // 2. Depth-1 `.git` symlink marks both `build_index` and empty-changes `update_index` incomplete.
+    #[cfg(unix)]
+    {
+        let sym_ws = tempdir().unwrap();
+        let ext_git = tempdir().unwrap();
+        std::fs::write(ext_git.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(sym_ws.path().join("src")).unwrap();
+        std::fs::write(
+            sym_ws.path().join("src/lib.rs"),
+            "pub fn rag_gitsym_sym() {}\n",
+        )
+        .unwrap();
+
+        let mut sym_engine = RagEngine::new(sym_ws.path(), provider, RagConfig::rust());
+        let sym_clean = sym_engine.build_index().await.unwrap();
+        assert!(!sym_clean.incomplete);
+        assert_eq!(sym_clean.omitted_files, 0);
+
+        std::os::unix::fs::symlink(ext_git.path(), sym_ws.path().join(".git")).unwrap();
+        let sym_update = sym_engine.update_index().await.unwrap();
+        assert!(sym_update.changes.is_empty(), "{sym_update:?}");
+        assert!(sym_update.incomplete, "{sym_update:?}");
+        assert_eq!(sym_update.omitted_files, 1, "{sym_update:?}");
+        assert!(sym_engine.stats().incomplete);
+        assert_eq!(sym_engine.stats().omitted_files, 1);
+
+        let sym_rebuilt = sym_engine.build_index().await.unwrap();
+        assert!(sym_rebuilt.incomplete, "{sym_rebuilt:?}");
+        assert_eq!(sym_rebuilt.omitted_files, 1, "{sym_rebuilt:?}");
+    }
+}
+
+#[tokio::test]
+async fn excluded_hardlinks_dir_pattern_regular_files_and_retrieved_context_incompleteness_propagate_to_assistant_hint(
+) {
+    let provider = Arc::new(EmbeddingBackend::Mock(MockEmbeddingProvider::default()));
+
+    // 1. Trailing-slash directory patterns (`generated.rs/`, `.git/`, `target/`) must NOT
+    // match a regular file leaf of the same name.
+    let dir_pat_ws = tempdir().unwrap();
+    std::fs::create_dir_all(dir_pat_ws.path().join("src")).unwrap();
+    std::fs::write(
+        dir_pat_ws.path().join("src/generated.rs"),
+        "pub fn regular_file_not_dir() {}\n",
+    )
+    .unwrap();
+    let dir_pat_cfg = RagConfig {
+        include_extensions: vec!["rs".into()],
+        exclude_patterns: vec!["generated.rs/".into(), ".git/".into(), "target/".into()],
+        min_score: -1.0,
+        ..RagConfig::default()
+    };
+    let watcher_check = FileWatcher::new(dir_pat_ws.path(), dir_pat_cfg.clone());
+    assert!(
+        !watcher_check.is_excluded(&dir_pat_ws.path().join("src/generated.rs")),
+        "trailing-slash directory exclude must not match a regular file leaf"
+    );
+
+    let mut clean_engine = RagEngine::new(dir_pat_ws.path(), provider.clone(), dir_pat_cfg);
+    let clean_stats = clean_engine.build_index().await.unwrap();
+    assert_eq!(clean_stats.total_files, 1);
+    assert!(!clean_stats.incomplete);
+    assert_eq!(clean_stats.omitted_files, 0);
+
+    let clean_ctx = clean_engine.retrieve("regular_file_not_dir").await.unwrap();
+    assert!(!clean_ctx.incomplete);
+    assert_eq!(clean_ctx.omitted_files, 0);
+    let clean_hint =
+        crate::agent::Agent::format_rag_turn_hint_with(&clean_ctx, 4_000, |raw| raw.to_string())
+            .expect("non-empty clean RAG hint");
+    assert!(clean_hint.contains("regular_file_not_dir"), "{clean_hint}");
+    assert!(
+        !clean_hint.contains("RAG index incomplete"),
+        "clean index must not emit incomplete caveat: {clean_hint}"
+    );
+
+    // 2. Depth-1 `.git` gitfile (even with `.git/` in `exclude_patterns`) marks `RetrievedContext`
+    // incomplete across `retrieve`, `retrieve_within`, and `context_for_files`, and surfaces on
+    // the assistant RAG hint.
+    let gf_ws = tempdir().unwrap();
+    std::fs::create_dir_all(gf_ws.path().join("src")).unwrap();
+    let gf_lib = gf_ws.path().join("src/lib.rs");
+    std::fs::write(&gf_lib, "pub fn gitfile_rag_symbol() {}\n").unwrap();
+    std::fs::write(gf_ws.path().join(".git"), "gitdir: /tmp/external_wt\n").unwrap();
+
+    let mut gf_cfg = RagConfig::rust();
+    gf_cfg.min_score = -1.0;
+    let mut gf_engine = RagEngine::new(gf_ws.path(), provider.clone(), gf_cfg);
+    let gf_stats = gf_engine.build_index().await.unwrap();
+    assert!(gf_stats.incomplete);
+    assert_eq!(gf_stats.omitted_files, 1);
+
+    let gf_ret = gf_engine.retrieve("gitfile_rag_symbol").await.unwrap();
+    assert!(gf_ret.incomplete);
+    assert_eq!(gf_ret.omitted_files, 1);
+
+    let gf_within = gf_engine
+        .retrieve_within("gitfile_rag_symbol", 4_000)
+        .await
+        .unwrap();
+    assert!(gf_within.incomplete);
+    assert_eq!(gf_within.omitted_files, 1);
+
+    let gf_for_files = gf_engine
+        .context_for_files(&[gf_lib], "gitfile_rag_symbol")
+        .await
+        .unwrap();
+    assert!(gf_for_files.incomplete);
+    assert_eq!(gf_for_files.omitted_files, 1);
+
+    let gf_hint =
+        crate::agent::Agent::format_rag_turn_hint_with(&gf_within, 4_000, |raw| raw.to_string())
+            .expect("incomplete RAG hint with chunks");
+    assert!(gf_hint.contains("gitfile_rag_symbol"), "{gf_hint}");
+    assert!(
+        gf_hint.contains("RAG index incomplete: 1 file(s)/director(ies) omitted"),
+        "assistant hint must surface omitted_files caveat: {gf_hint}"
+    );
+
+    // Empty chunk match on an incomplete index must ALSO emit the incomplete-index caveat
+    // when budget allows, whereas empty chunk match on a complete index returns None.
+    let empty_clean = RetrievedContext {
+        context: String::new(),
+        sources: Vec::new(),
+        token_count: 0,
+        query: "missing".to_string(),
+        retrieval_time_ms: 1,
+        omitted_chunks: 0,
+        incomplete: false,
+        omitted_files: 0,
+    };
+    assert!(
+        crate::agent::Agent::format_rag_turn_hint_with(&empty_clean, 4_000, |s| s.to_string())
+            .is_none()
+    );
+    let empty_incomplete = RetrievedContext {
+        incomplete: true,
+        omitted_files: 3,
+        omitted_chunks: 2,
+        ..empty_clean
+    };
+    let empty_inc_hint =
+        crate::agent::Agent::format_rag_turn_hint_with(&empty_incomplete, 4_000, |s| s.to_string())
+            .expect("incomplete empty RAG retrieval must still surface caveat");
+    assert!(
+        empty_inc_hint.contains("RAG index incomplete: 3 file(s)/director(ies) omitted"),
+        "{empty_inc_hint}"
+    );
+    assert!(
+        empty_inc_hint.contains("2 retrieved chunk(s) omitted"),
+        "{empty_inc_hint}"
+    );
+
+    // 3. Excluded hard-linked files (extension exclude `*.min.js`, exact exclude `excluded.rs`,
+    // and leaf name matching directory exclude `target/`) and depth-1 `.git` symlinks MUST set
+    // `incomplete == true` and `omitted_files > 0` (while a normal single-link excluded file stays 0).
+    #[cfg(unix)]
+    {
+        let outside = tempdir().unwrap();
+        let ext_js = outside.path().join("ext.min.js");
+        let ext_rs = outside.path().join("ext.rs");
+        let ext_target = outside.path().join("ext_target");
+        std::fs::write(&ext_js, "console.log('secret');\n").unwrap();
+        std::fs::write(&ext_rs, "pub fn secret_rs() {}\n").unwrap();
+        std::fs::write(&ext_target, "hardlinked target leaf\n").unwrap();
+
+        // Single-link excluded `bundle.min.js` stays clean (`omitted_files == 0`).
+        let single_exc_ws = tempdir().unwrap();
+        std::fs::write(single_exc_ws.path().join("lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(
+            single_exc_ws.path().join("bundle.min.js"),
+            "console.log(1);\n",
+        )
+        .unwrap();
+        let mut single_exc_engine = RagEngine::new(
+            single_exc_ws.path(),
+            provider.clone(),
+            RagConfig {
+                min_score: -1.0,
+                ..RagConfig::default()
+            },
+        );
+        let single_exc_stats = single_exc_engine.build_index().await.unwrap();
+        assert!(!single_exc_stats.incomplete, "{single_exc_stats:?}");
+        assert_eq!(single_exc_stats.omitted_files, 0, "{single_exc_stats:?}");
+
+        // Hard-linked excluded files increment `omitted_files` and set `RetrievedContext.incomplete`.
+        let hl_exc_ws = tempdir().unwrap();
+        std::fs::write(
+            hl_exc_ws.path().join("lib.rs"),
+            "pub fn visible_hl_symbol() {}\n",
+        )
+        .unwrap();
+        std::fs::hard_link(&ext_js, hl_exc_ws.path().join("bundle.min.js")).unwrap();
+        std::fs::hard_link(&ext_rs, hl_exc_ws.path().join("excluded.rs")).unwrap();
+        std::fs::hard_link(&ext_target, hl_exc_ws.path().join("target")).unwrap();
+
+        let mut hl_cfg = RagConfig::default();
+        hl_cfg.exclude_patterns.push("excluded.rs".into());
+        hl_cfg.min_score = -1.0;
+
+        let mut hl_engine = RagEngine::new(hl_exc_ws.path(), provider.clone(), hl_cfg);
+        let hl_stats = hl_engine.build_index().await.unwrap();
+        assert_eq!(hl_stats.total_files, 1, "{hl_stats:?}");
+        assert!(hl_stats.incomplete, "{hl_stats:?}");
+        assert_eq!(hl_stats.omitted_files, 3, "{hl_stats:?}");
+
+        let hl_ctx = hl_engine.retrieve("visible_hl_symbol").await.unwrap();
+        assert!(hl_ctx.incomplete, "{hl_ctx:?}");
+        assert_eq!(hl_ctx.omitted_files, 3, "{hl_ctx:?}");
+        let hl_hint =
+            crate::agent::Agent::format_rag_turn_hint_with(&hl_ctx, 4_000, |s| s.to_string())
+                .unwrap();
+        assert!(
+            hl_hint.contains("RAG index incomplete: 3 file(s)/director(ies) omitted"),
+            "{hl_hint}"
+        );
+
+        // Depth-1 `.git` symlink also propagates `incomplete == true` onto `RetrievedContext`.
+        let gitsym_ws = tempdir().unwrap();
+        let ext_git_dir = tempdir().unwrap();
+        std::fs::write(ext_git_dir.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            gitsym_ws.path().join("lib.rs"),
+            "pub fn gitsym_retrieved_symbol() {}\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(ext_git_dir.path(), gitsym_ws.path().join(".git")).unwrap();
+
+        let mut gitsym_cfg = RagConfig::rust();
+        gitsym_cfg.min_score = -1.0;
+        let mut gitsym_engine = RagEngine::new(gitsym_ws.path(), provider, gitsym_cfg);
+        gitsym_engine.build_index().await.unwrap();
+        let gitsym_ctx = gitsym_engine
+            .retrieve("gitsym_retrieved_symbol")
+            .await
+            .unwrap();
+        assert!(gitsym_ctx.incomplete, "{gitsym_ctx:?}");
+        assert_eq!(gitsym_ctx.omitted_files, 1, "{gitsym_ctx:?}");
+    }
 }

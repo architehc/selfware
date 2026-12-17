@@ -205,6 +205,82 @@ final class SelfwareSubstrateUITests: XCTestCase {
     }
 
     @MainActor
+    func testControlPlaneProductionDefaultsAreEmptyAndUnmeasured() throws {
+        let app = XCUIApplication()
+        app.launchArguments = defaultLaunchArgs
+        app.launch()
+
+        let controlTab = app.tabBars.buttons["Control"]
+        XCTAssertTrue(controlTab.waitForExistence(timeout: 10), "Expected Control tab bar item")
+        controlTab.tap()
+
+        XCTAssertFalse(
+            app.descendants(matching: .any)["sw.control.previewBanner"].exists,
+            "Production Control Plane must not enable Preview Sandbox by default"
+        )
+        let contextReadout = app.staticTexts["sw.control.contextReadout"]
+        XCTAssertTrue(contextReadout.waitForExistence(timeout: 5), "Expected Context Window readout")
+        XCTAssertEqual(contextReadout.label, "UNMEASURED")
+
+        let budgetReadout = app.staticTexts["sw.control.budgetReadout"]
+        XCTAssertTrue(budgetReadout.waitForExistence(timeout: 5), "Expected Compute Budget readout")
+        XCTAssertEqual(budgetReadout.label, "UNMEASURED")
+
+        XCTAssertFalse(
+            app.buttons["sw.control.approvalCard.appr_preview_01"].exists,
+            "Production Control Plane must not render demo preview approval fixtures"
+        )
+    }
+
+    @MainActor
+    func testCaptureAllPassAbcScreenshots() throws {
+        let app = XCUIApplication()
+        app.launchArguments = defaultLaunchArgs + ["-SELFWARE_CONTROL_PREVIEW"]
+        app.launch()
+
+        attachScreenshot(of: app, named: "01-canvas")
+
+        let controlTab = app.tabBars.buttons["Control"]
+        XCTAssertTrue(controlTab.waitForExistence(timeout: 10), "Expected Control tab bar item")
+        controlTab.tap()
+
+        let previewBanner = app.descendants(matching: .any)["sw.control.previewBanner"]
+        XCTAssertTrue(
+            previewBanner.waitForExistence(timeout: 5),
+            "Expected PREVIEW SANDBOX — DEMO DATA ONLY banner when -SELFWARE_CONTROL_PREVIEW is passed"
+        )
+        attachScreenshot(of: app, named: "02-control-preview")
+
+        let previewCard = app.buttons["sw.control.approvalCard.appr_preview_01"]
+        scrollToElement(previewCard, in: app)
+        XCTAssertTrue(previewCard.waitForExistence(timeout: 5), "Expected preview approval card in Preview Mode")
+        previewCard.tap()
+
+        let approveBtn = app.buttons["sw.approvalSheet.approve"]
+        XCTAssertTrue(approveBtn.waitForExistence(timeout: 5), "Expected Approve button in preview diff sheet")
+        attachScreenshot(of: app, named: "03-approval-sheet-preview")
+        approveBtn.tap()
+
+        let privacyTab = app.tabBars.buttons["Privacy"]
+        XCTAssertTrue(privacyTab.waitForExistence(timeout: 5))
+        privacyTab.tap()
+        attachScreenshot(of: app, named: "04-privacy-ledger")
+
+        let modelsTab = app.tabBars.buttons["Models"]
+        XCTAssertTrue(modelsTab.waitForExistence(timeout: 5))
+        modelsTab.tap()
+        attachScreenshot(of: app, named: "05-models-nodes")
+    }
+
+    @MainActor
+    private func attachScreenshot(of app: XCUIApplication, named name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    @MainActor
     private func scrollToElement(_ element: XCUIElement, in app: XCUIApplication, maxSwipes: Int = 6) {
         var swipes = 0
         while (!element.exists || !element.isHittable) && swipes < maxSwipes {

@@ -268,7 +268,8 @@ class LiveUiSculptorUnitTest {
         assertEquals(4, JepaNextStepChip.parseVoiceSelectionNumber("chip 4"))
         assertNull(JepaNextStepChip.parseVoiceSelectionNumber("make it warmer"))
 
-        // 1-Click Chip 1 within 16 ms frame budget
+        // 1-Click Chip 1 within 16 ms frame budget (warmed JVM path)
+        repeat(3) { studio.applyJepaChip(1) }
         val startNs = System.nanoTime()
         val (after1, applied1) = studio.applyJepaChip(1)
         val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0

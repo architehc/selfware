@@ -30,7 +30,11 @@ use crate::safety::SafetyChecker;
 use crate::tools::find_dangerous_shell_pattern;
 
 use self::cron::{parse_cron, CronExpr};
-pub use self::runner::run_due_schedules;
+pub use self::runner::{
+    run_due_schedules, run_due_schedules_with_executor, run_schedule_daemon,
+    AgentScheduleTaskExecutor, ScheduleDaemonOptions, ScheduleDaemonReport, ScheduleTaskExecutor,
+    ScheduleTaskOutcome, ScheduleTaskRequest,
+};
 use self::store::{load_store, resolve_store_path, save_store, ScheduleStoreFile};
 
 const MAX_JOB_NAME_LEN: usize = 128;
@@ -40,6 +44,31 @@ const OVERLAP_SAMPLE_COUNT: usize = 64;
 
 fn default_true() -> bool {
     true
+}
+
+/// Optional event condition gating a scheduled job's execution.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EventTrigger {
+    /// Fires when matching regular files under `dir` change since the last baseline.
+    FileModified {
+        dir: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        glob: Option<String>,
+    },
+    /// Fires when AC / mains power transitions to connected.
+    PowerAcConnected,
+    /// Fires when the git repository `HEAD` commit in `workdir` changes.
+    GitHeadChanged,
+}
+
+/// Result of evaluating an [`EventTrigger`] against current workspace/system state.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EventTriggerEvaluation {
+    pub triggered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    pub detail: String,
 }
 
 /// Persisted scheduled job entry inside `schedules.json`.
@@ -55,6 +84,12 @@ pub struct ScheduleEntry {
     pub workdir: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_trigger: Option<EventTrigger>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_trigger_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notify: bool,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -311,6 +346,8 @@ pub struct DueJobResult {
     pub stdout: String,
     pub stderr: String,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notify: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -334,6 +371,13 @@ pub struct RunDueReport {
 }
 
 impl RunDueReport {
+    pub fn unexecuted_task_count(&self) -> usize {
+        self.due
+            .iter()
+            .filter(|d| d.status == "queued_for_agent")
+            .count()
+    }
+
     pub fn redacted(mut self) -> Self {
         self.error = self.error.map(|e| redact_secrets(&e).into_owned());
         self.remediation = self
@@ -369,6 +413,14 @@ fn redact_entry(entry: &mut ScheduleEntry) {
         .take()
         .map(|c| redact_secrets(&c).into_owned());
     entry.task = entry.task.take().map(|t| redact_secrets(&t).into_owned());
+    if let Some(EventTrigger::FileModified {
+        ref mut dir,
+        ref mut glob,
+    }) = entry.event_trigger
+    {
+        *dir = redact_secrets(dir).into_owned();
+        *glob = glob.take().map(|g| redact_secrets(&g).into_owned());
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1515,15 +1567,15 @@ fn validate_schedule_workdir_inner(
             .and_then(|v| parse_sandbox_env_bool(&v)),
     };
     let active_session_sandbox = crate::tools::shell_exec::is_container_sandbox_enabled();
-    let configured_sandbox = ctx
-        .sandbox_override
-        .or(env_sandbox)
-        .or_else(|| config_trusted.then_some(access_ctx.yolo_sandbox).flatten())
+    let trusted_config_sandbox = config_trusted
+        .then_some(access_ctx.yolo_sandbox)
+        .flatten()
         .unwrap_or(false);
+    let configured_sandbox = env_sandbox.unwrap_or(false) || trusted_config_sandbox;
+    let sandbox_floor = active_session_sandbox || configured_sandbox;
     let sandbox_enabled = match ctx.sandbox_override {
-        Some(false) => false,
         Some(true) => true,
-        None => active_session_sandbox || configured_sandbox,
+        Some(false) | None => sandbox_floor,
     };
 
     let env_sandbox_image = match ctx.env_override.as_ref() {
@@ -1769,6 +1821,448 @@ fn validate_task_string(task: &str) -> Result<(), ScheduleValidationError> {
         ));
     }
     Ok(())
+}
+
+const MAX_TRIGGER_SCAN_FILES: usize = 4096;
+
+pub(crate) fn validate_event_trigger_checked(
+    ctx: &ScheduleContext,
+    workdir: &Path,
+    trigger: &EventTrigger,
+) -> Result<EventTrigger, ScheduleValidationError> {
+    match trigger {
+        EventTrigger::FileModified { dir, glob } => {
+            let trimmed_dir = dir.trim();
+            if trimmed_dir.is_empty() {
+                return Err(ScheduleValidationError::invalid(
+                    "FileModified trigger `dir` must not be empty",
+                ));
+            }
+            if Path::new(trimmed_dir)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(ScheduleValidationError::safety(
+                    "path_traversal_blocked",
+                    format!(
+                        "FileModified trigger dir `{trimmed_dir}` must not contain `..` traversal"
+                    ),
+                    None,
+                ));
+            }
+            let target_raw = if Path::new(trimmed_dir).is_absolute()
+                || trimmed_dir == "~"
+                || trimmed_dir.starts_with("~/")
+                || trimmed_dir.starts_with("~\\")
+            {
+                trimmed_dir.to_string()
+            } else {
+                workdir.join(trimmed_dir).to_string_lossy().into_owned()
+            };
+            let validated_dir = validate_schedule_workdir(ctx, &target_raw)?;
+            let norm_glob = match glob.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(g) => {
+                    if g.chars().any(|c| c.is_control()) {
+                        return Err(ScheduleValidationError::safety(
+                            "unsafe_trigger_glob",
+                            "FileModified trigger `glob` contains disallowed control characters",
+                            None,
+                        ));
+                    }
+                    if g.contains("..") {
+                        return Err(ScheduleValidationError::safety(
+                            "path_traversal_blocked",
+                            format!("FileModified trigger glob `{g}` must not contain `..`"),
+                            None,
+                        ));
+                    }
+                    glob::Pattern::new(g).map_err(|e| {
+                        ScheduleValidationError::invalid(format!(
+                            "Invalid FileModified glob pattern `{g}`: {e}"
+                        ))
+                    })?;
+                    Some(g.to_string())
+                }
+                None => None,
+            };
+            Ok(EventTrigger::FileModified {
+                dir: validated_dir.display_path,
+                glob: norm_glob,
+            })
+        }
+        EventTrigger::PowerAcConnected => Ok(EventTrigger::PowerAcConnected),
+        EventTrigger::GitHeadChanged => {
+            git2::Repository::discover(workdir).map_err(|e| {
+                ScheduleValidationError::invalid(format!(
+                    "GitHeadChanged trigger requires workdir `{}` to be inside a git repository: {e}",
+                    workdir.display()
+                ))
+            })?;
+            Ok(EventTrigger::GitHeadChanged)
+        }
+    }
+}
+
+/// Validate and normalize an [`EventTrigger`] against workspace safety boundaries.
+pub fn validate_event_trigger(
+    ctx: &ScheduleContext,
+    workdir: &Path,
+    trigger: &EventTrigger,
+) -> Result<EventTrigger, String> {
+    validate_event_trigger_checked(ctx, workdir, trigger).map_err(|e| e.message)
+}
+
+/// Parse a Linux `/sys/class/power_supply`-shaped directory into AC-online state.
+///
+/// Fails closed (`Err`) when `dir` cannot be read, when zero readable power-supply
+/// `type` files exist, or when a supply's `type` / `online` / `status` file needed
+/// for determination cannot be read. Returns `Ok(true)` only when at least one
+/// readable Mains/USB/AC supply reports `online == "1"` and no present battery is
+/// actively `Discharging`.
+pub fn parse_linux_power_supply_dir(dir: &Path) -> Result<bool, String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| {
+        format!(
+            "Failed to read Linux power supply directory `{}`: {e}",
+            dir.display()
+        )
+    })?;
+
+    let mut readable_supply_count = 0usize;
+    let mut saw_mains_online = false;
+    let mut any_battery_discharging = false;
+
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            format!(
+                "Failed to enumerate entry in power supply directory `{}`: {e}",
+                dir.display()
+            )
+        })?;
+        let p = entry.path();
+        let meta = std::fs::metadata(&p).map_err(|e| {
+            format!(
+                "Failed to inspect power supply entry `{}`: {e}",
+                p.display()
+            )
+        })?;
+        if !meta.is_dir() {
+            continue;
+        }
+        let type_path = p.join("type");
+        let raw_kind = std::fs::read_to_string(&type_path).map_err(|e| {
+            format!(
+                "Failed to read power supply type `{}`: {e}",
+                type_path.display()
+            )
+        })?;
+        let trimmed_kind = raw_kind.trim();
+        if trimmed_kind.is_empty() {
+            return Err(format!(
+                "Empty power supply type in `{}`",
+                type_path.display()
+            ));
+        }
+        readable_supply_count += 1;
+
+        if trimmed_kind.eq_ignore_ascii_case("Mains") {
+            let online_path = p.join("online");
+            let online_raw = std::fs::read_to_string(&online_path).map_err(|e| {
+                format!(
+                    "Failed to read power supply online state `{}`: {e}",
+                    online_path.display()
+                )
+            })?;
+            match online_raw.trim() {
+                "1" => saw_mains_online = true,
+                "0" => {}
+                other => {
+                    return Err(format!(
+                        "Unexpected power supply online value `{other}` in `{}`",
+                        online_path.display()
+                    ));
+                }
+            }
+        } else if trimmed_kind.eq_ignore_ascii_case("Battery") {
+            let status_path = p.join("status");
+            let status_raw = std::fs::read_to_string(&status_path).map_err(|e| {
+                format!(
+                    "Failed to read battery status `{}`: {e}",
+                    status_path.display()
+                )
+            })?;
+            let status = status_raw.trim().to_ascii_lowercase();
+            if status.is_empty() {
+                return Err(format!(
+                    "Empty battery status in `{}`",
+                    status_path.display()
+                ));
+            }
+            if status == "discharging" {
+                any_battery_discharging = true;
+            }
+        }
+    }
+
+    if readable_supply_count == 0 {
+        return Err(format!(
+            "No readable power supply entries found in `{}`",
+            dir.display()
+        ));
+    }
+
+    Ok(saw_mains_online && !any_battery_discharging)
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn parse_pmset_ac_power_output(
+    out: &std::process::Output,
+) -> Result<bool, ScheduleValidationError> {
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr.trim();
+        return Err(ScheduleValidationError::invalid(if detail.is_empty() {
+            format!("pmset exited with non-zero status ({})", out.status)
+        } else {
+            format!(
+                "pmset exited with non-zero status ({}): {detail}",
+                out.status
+            )
+        }));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text.contains("'AC Power'") || text.contains("AC Power"))
+}
+
+fn detect_ac_power_connected(ctx: &ScheduleContext) -> Result<bool, ScheduleValidationError> {
+    let env_ac_online = match ctx.env_override.as_ref() {
+        Some(map) => map
+            .get("SELFWARE_POWER_AC_ONLINE")
+            .and_then(|v| parse_sandbox_env_bool(v)),
+        None => std::env::var("SELFWARE_POWER_AC_ONLINE")
+            .ok()
+            .and_then(|v| parse_sandbox_env_bool(&v)),
+    };
+    if let Some(b) = env_ac_online {
+        return Ok(b);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("pmset");
+        crate::safety::process_env::sanitize_std_command_env(&mut cmd);
+        let out = cmd.args(["-g", "batt"]).output().map_err(|e| {
+            ScheduleValidationError::invalid(format!("Failed to query macOS power state: {e}"))
+        })?;
+        parse_pmset_ac_power_output(&out)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        parse_linux_power_supply_dir(Path::new("/sys/class/power_supply"))
+            .map_err(ScheduleValidationError::invalid)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("powershell.exe");
+        crate::safety::process_env::sanitize_std_command_env(&mut cmd);
+        let out = cmd
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus",
+            ])
+            .output()
+            .map_err(|e| {
+                ScheduleValidationError::invalid(format!(
+                    "Failed to query Windows power state: {e}"
+                ))
+            })?;
+        if !out.status.success() {
+            return Err(ScheduleValidationError::invalid(format!(
+                "PowerShell power query exited with non-zero status ({})",
+                out.status
+            )));
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        Ok(text.trim().eq_ignore_ascii_case("Online"))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        Err(ScheduleValidationError::invalid(
+            "PowerAcConnected trigger is not supported on this platform",
+        ))
+    }
+}
+
+fn compute_file_modified_fingerprint(
+    dir: &Path,
+    glob_pat: Option<&str>,
+) -> Result<(String, usize), ScheduleValidationError> {
+    use sha2::{Digest, Sha256};
+
+    let compiled_glob = match glob_pat {
+        Some(g) => Some(glob::Pattern::new(g).map_err(|e| {
+            ScheduleValidationError::invalid(format!("Invalid FileModified glob `{g}`: {e}"))
+        })?),
+        None => None,
+    };
+
+    let mut records: Vec<(String, u64, u128)> = Vec::new();
+    let walker = walkdir::WalkDir::new(dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if entry.path_is_symlink() {
+                return false;
+            }
+            let os_name = entry.file_name();
+            let name = os_name.to_string_lossy();
+            !crate::safety::source_context::is_private_discovery_dir_name(os_name)
+                && !name.eq_ignore_ascii_case(".git")
+                && !name.eq_ignore_ascii_case(".selfware")
+        });
+
+    for entry in walker.flatten() {
+        if entry.path_is_symlink() || !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(dir) else {
+            continue;
+        };
+        let rel_slash = rel.to_string_lossy().replace('\\', "/");
+        if let Some(ref pat) = compiled_glob {
+            let file_name = entry.file_name().to_string_lossy();
+            let has_sep = glob_pat.is_some_and(|g| g.contains('/') || g.contains('\\'));
+            if !pat.matches(&rel_slash) && (has_sep || !pat.matches(&file_name)) {
+                continue;
+            }
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        records.push((rel_slash, meta.len(), mtime_nanos));
+        if records.len() >= MAX_TRIGGER_SCAN_FILES {
+            break;
+        }
+    }
+
+    records.sort();
+    let count = records.len();
+    let mut hasher = Sha256::new();
+    for (rel, len, nanos) in records {
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(len.to_le_bytes());
+        hasher.update(nanos.to_le_bytes());
+    }
+    Ok((
+        format!("file_mod:{}", hex::encode(hasher.finalize())),
+        count,
+    ))
+}
+
+pub(crate) fn evaluate_event_trigger_checked(
+    ctx: &ScheduleContext,
+    workdir: &Path,
+    trigger: &EventTrigger,
+    previous_fingerprint: Option<&str>,
+) -> Result<EventTriggerEvaluation, ScheduleValidationError> {
+    let norm = validate_event_trigger_checked(ctx, workdir, trigger)?;
+    match norm {
+        EventTrigger::FileModified { dir, glob } => {
+            let (fp, count) = compute_file_modified_fingerprint(Path::new(&dir), glob.as_deref())?;
+            let triggered = previous_fingerprint.is_some_and(|prev| prev != fp);
+            let detail = if previous_fingerprint.is_none() {
+                format!("Initialized FileModified baseline across {count} file(s)")
+            } else if triggered {
+                format!("Detected file change across {count} watched file(s)")
+            } else {
+                format!("No file modification detected across {count} watched file(s)")
+            };
+            Ok(EventTriggerEvaluation {
+                triggered,
+                fingerprint: Some(fp),
+                detail,
+            })
+        }
+        EventTrigger::PowerAcConnected => {
+            let ac_online = detect_ac_power_connected(ctx)?;
+            let fp = if ac_online {
+                "power_ac:online".to_string()
+            } else {
+                "power_ac:offline".to_string()
+            };
+            let triggered = ac_online && previous_fingerprint != Some("power_ac:online");
+            let detail = if triggered {
+                "AC power connected".to_string()
+            } else if ac_online {
+                "AC power remains connected (already triggered)".to_string()
+            } else {
+                "Running on battery / AC disconnected".to_string()
+            };
+            Ok(EventTriggerEvaluation {
+                triggered,
+                fingerprint: Some(fp),
+                detail,
+            })
+        }
+        EventTrigger::GitHeadChanged => {
+            let repo = git2::Repository::discover(workdir).map_err(|e| {
+                ScheduleValidationError::invalid(format!(
+                    "GitHeadChanged trigger requires git repository at `{}`: {e}",
+                    workdir.display()
+                ))
+            })?;
+            let fp = match repo.head() {
+                Ok(head) => {
+                    if let Some(oid) = head.target() {
+                        format!("git_head:{oid}")
+                    } else if let Ok(commit) = head.peel_to_commit() {
+                        format!("git_head:{}", commit.id())
+                    } else {
+                        format!("git_head:sym:{}", head.name().unwrap_or("HEAD"))
+                    }
+                }
+                Err(_) => "git_head:unborn".to_string(),
+            };
+            let triggered = previous_fingerprint.is_some_and(|prev| prev != fp);
+            let detail = if previous_fingerprint.is_none() {
+                format!("Initialized GitHeadChanged baseline ({fp})")
+            } else if triggered {
+                format!("Git HEAD changed to {fp}")
+            } else {
+                format!("Git HEAD unchanged ({fp})")
+            };
+            Ok(EventTriggerEvaluation {
+                triggered,
+                fingerprint: Some(fp),
+                detail,
+            })
+        }
+    }
+}
+
+/// Evaluate an [`EventTrigger`] against current workspace/system state and `previous_fingerprint`.
+pub fn evaluate_event_trigger(
+    ctx: &ScheduleContext,
+    workdir: &Path,
+    trigger: &EventTrigger,
+    previous_fingerprint: Option<&str>,
+) -> Result<EventTriggerEvaluation, String> {
+    evaluate_event_trigger_checked(ctx, workdir, trigger, previous_fingerprint)
+        .map_err(|e| e.message)
 }
 
 fn validate_job_name(raw: &str) -> Result<String, String> {
@@ -2338,17 +2832,39 @@ pub fn check_schedule(ctx: &ScheduleContext, req: &ScheduleCheckRequest) -> Sche
 /// Add a new scheduled job after validating cron, workdir, command/task, and
 /// store safety. Refuses duplicate names or identical jobs without touching disk.
 pub fn add_schedule(ctx: &ScheduleContext, req: &ScheduleAddRequest) -> ScheduleMutationReport {
-    add_or_upsert_schedule(ctx, req, false)
+    add_or_upsert_schedule(ctx, req, None, false, false)
+}
+
+/// Add a new scheduled job with optional [`EventTrigger`] and OS desktop `notify` flag.
+pub fn add_schedule_with_opts(
+    ctx: &ScheduleContext,
+    req: &ScheduleAddRequest,
+    event_trigger: Option<EventTrigger>,
+    notify: bool,
+) -> ScheduleMutationReport {
+    add_or_upsert_schedule(ctx, req, event_trigger, notify, false)
 }
 
 /// Upsert a scheduled job by `name` (used by `schedule_set` tool).
 pub fn upsert_schedule(ctx: &ScheduleContext, req: &ScheduleAddRequest) -> ScheduleMutationReport {
-    add_or_upsert_schedule(ctx, req, true)
+    add_or_upsert_schedule(ctx, req, None, false, true)
+}
+
+/// Upsert a scheduled job by `name` with optional [`EventTrigger`] and OS desktop `notify` flag.
+pub fn upsert_schedule_with_opts(
+    ctx: &ScheduleContext,
+    req: &ScheduleAddRequest,
+    event_trigger: Option<EventTrigger>,
+    notify: bool,
+) -> ScheduleMutationReport {
+    add_or_upsert_schedule(ctx, req, event_trigger, notify, true)
 }
 
 fn add_or_upsert_schedule(
     ctx: &ScheduleContext,
     req: &ScheduleAddRequest,
+    event_trigger: Option<EventTrigger>,
+    notify: bool,
     allow_upsert_by_name: bool,
 ) -> ScheduleMutationReport {
     let store_path = match resolve_store_path(
@@ -2478,6 +2994,40 @@ fn add_or_upsert_schedule(
         }
     };
 
+    let (norm_trigger, initial_trigger_fp) = match event_trigger {
+        Some(ref trig) => {
+            let norm = match validate_event_trigger_checked(ctx, &validated_wd.canonical_path, trig)
+            {
+                Ok(t) => t,
+                Err(err) => {
+                    return ScheduleMutationReport {
+                        ok: false,
+                        status: err.status,
+                        action_taken: err.message.clone(),
+                        store_path: store_display,
+                        job: None,
+                        removed_id: None,
+                        conflicts: Vec::new(),
+                        guardrails_triggered: err.guardrails,
+                        remediation: err.remediation,
+                        error: Some(err.message),
+                    }
+                    .redacted();
+                }
+            };
+            let seed_fp = match norm {
+                EventTrigger::PowerAcConnected => None,
+                EventTrigger::FileModified { .. } | EventTrigger::GitHeadChanged => {
+                    evaluate_event_trigger_checked(ctx, &validated_wd.canonical_path, &norm, None)
+                        .ok()
+                        .and_then(|e| e.fingerprint)
+                }
+            };
+            (Some(norm), seed_fp)
+        }
+        None => (None, None),
+    };
+
     let mut store = match load_store(&store_path) {
         Ok(s) => s,
         Err(e) => {
@@ -2561,6 +3111,11 @@ fn add_or_upsert_schedule(
         job.task = norm_task;
         job.workdir = validated_wd.display_path;
         job.enabled = req.enabled;
+        if job.event_trigger != norm_trigger {
+            job.event_trigger = norm_trigger;
+            job.last_trigger_fingerprint = initial_trigger_fp;
+        }
+        job.notify = notify;
         job.updated_at = now_str;
         (format!("Updated scheduled job `{}`", job.id), job.clone())
     } else {
@@ -2573,6 +3128,9 @@ fn add_or_upsert_schedule(
             task: norm_task,
             workdir: validated_wd.display_path,
             enabled: req.enabled,
+            event_trigger: norm_trigger,
+            last_trigger_fingerprint: initial_trigger_fp,
+            notify,
             created_at: now_str.clone(),
             updated_at: now_str,
             last_run_at: None,
@@ -2770,6 +3328,24 @@ pub fn update_schedule(
             .redacted();
         }
     };
+
+    if let Some(ref trig) = current.event_trigger {
+        if let Err(err) = validate_event_trigger_checked(ctx, &validated_wd.canonical_path, trig) {
+            return ScheduleMutationReport {
+                ok: false,
+                status: err.status,
+                action_taken: err.message.clone(),
+                store_path: store_display,
+                job: None,
+                removed_id: None,
+                conflicts: Vec::new(),
+                guardrails_triggered: err.guardrails,
+                remediation: err.remediation,
+                error: Some(err.message),
+            }
+            .redacted();
+        }
+    }
 
     let (eff_cmd, eff_task) = match (req.command.as_deref(), req.task.as_deref()) {
         (Some(c), Some(t)) => (Some(c), Some(t)),

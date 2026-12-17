@@ -1460,7 +1460,7 @@ pub struct ProgressPhase {
 
 /// Multi-step progress tracker with ETA
 pub struct TaskProgress {
-    phases: Vec<ProgressPhase>,
+    pub(crate) phases: Vec<ProgressPhase>,
     current_phase: usize,
     start_time: Instant,
     /// Phases are being appended as the run goes (one per agent step), so

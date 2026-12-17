@@ -4,6 +4,9 @@
 
     <!-- Microphone access strictly for 100% on-device speech recognition (API 31+ createOnDeviceSpeechRecognizer; 16 kHz local PCM fallback on API 29-30). -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!-- Local tactile feedback via AndroidPeripheralBridge (VibratorManager / VibrationEffect). -->
     <uses-permission android:name="android.permission.VIBRATE" />
@@ -114,6 +117,11 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
 

@@ -1301,16 +1301,68 @@ const MAX_QUOTE_LOCATIONS: usize = 64;
 /// Bound on candidate starts tried per file when locating a quote.
 const MAX_QUOTE_TRIES: usize = 10_000;
 
+/// Collapse whitespace: drop whitespace adjacent to punctuation/operators, and
+/// preserve a single `' '` strictly between two identifier characters so
+/// distinct tokens (`return x`, `fn foo`) never merge into one.
+fn squash_code_preserving_ident_boundaries(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut pending_ws = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            pending_ws = true;
+            continue;
+        }
+        if pending_ws {
+            if out.chars().next_back().is_some_and(is_ident_char) && is_ident_char(ch) {
+                out.push(' ');
+            }
+            pending_ws = false;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn find_bounded_fragment(hay: &str, from: usize, frag: &str, tries: &mut usize) -> Option<usize> {
+    let check_first = frag.chars().next().is_some_and(is_ident_char);
+    let check_last = frag.chars().next_back().is_some_and(is_ident_char);
+    let mut cursor = from;
+    while let Some(rel) = hay[cursor..].find(frag) {
+        *tries += 1;
+        if *tries > MAX_QUOTE_TRIES {
+            return None;
+        }
+        let start = cursor + rel;
+        let end = start + frag.len();
+        let first_ok = !check_first
+            || hay[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_ident_char(c));
+        let last_ok = !check_last || hay[end..].chars().next().is_none_or(|c| !is_ident_char(c));
+        if first_ok && last_ok {
+            return Some(start);
+        }
+        cursor = start + hay[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
 impl QuotePattern {
     /// `None` when the quote is too weak to check (fewer than 3 identifier
     /// characters): `x`, `0`, `->` confirm nothing.
     fn new(quote: &str) -> Option<Self> {
-        let squashed: String = quote.chars().filter(|c| !c.is_whitespace()).collect();
-        let normalized = squashed.replace('…', "..").replace("...", "..");
-        let fragments: Vec<String> = normalized
+        let replaced = quote.replace('…', "..").replace("...", "..");
+        let fragments: Vec<String> = replaced
             .split("..")
+            .map(|frag| {
+                frag.lines()
+                    .map(squash_code_preserving_ident_boundaries)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
             .filter(|f| !f.is_empty())
-            .map(str::to_string)
             .collect();
         let ident_chars = fragments
             .iter()
@@ -1349,7 +1401,12 @@ impl QuotePattern {
     fn pins_a_line(&self) -> bool {
         self.code_shaped
             && !self.bare_name
-            && self.fragments.iter().map(String::len).sum::<usize>() >= MIN_PINNING_QUOTE_CHARS
+            && self
+                .fragments
+                .iter()
+                .map(|f| f.chars().filter(|c| !c.is_whitespace()).count())
+                .sum::<usize>()
+                >= MIN_PINNING_QUOTE_CHARS
     }
 
     /// Every place (1-based first and last line, plus the exact 1-based lines
@@ -1364,17 +1421,26 @@ impl QuotePattern {
     ) -> Vec<(usize, usize, Vec<usize>)> {
         let mut squashed = String::new();
         let mut starts = Vec::with_capacity(lines.len());
+        let mut spans = Vec::with_capacity(lines.len());
         for l in lines {
-            starts.push(squashed.len());
-            squashed.extend(l.chars().filter(|c| !c.is_whitespace()));
+            // Never insert a synthetic space `' '` across a newline boundary:
+            // separate non-empty source lines with `'\n'` so a one-line quote
+            // (which contains no `'\n'`) cannot match tokens glued across two
+            // adjacent file lines, while identifier word boundaries at line
+            // ends/starts remain intact (`!is_ident_char('\n')`).
+            let line_squashed = squash_code_preserving_ident_boundaries(l);
+            if !squashed.is_empty() && !line_squashed.is_empty() {
+                squashed.push('\n');
+            }
+            let lo = squashed.len();
+            squashed.push_str(&line_squashed);
+            let hi = squashed.len();
+            starts.push(lo);
+            spans.push((lo, hi));
         }
         // 1-based index into `lines` holding squashed byte `off`.
         let local_line_at = |off: usize| starts.partition_point(|&s| s <= off);
-        let line_span = |local_line: usize| -> (usize, usize) {
-            let lo = starts[local_line - 1];
-            let hi = starts.get(local_line).copied().unwrap_or(squashed.len());
-            (lo, hi)
-        };
+        let line_span = |local_line: usize| -> (usize, usize) { spans[local_line - 1] };
         let max_span = self.lines - 1 + 2 * LINE_TOLERANCE;
         let Some((first, rest)) = self.fragments.split_first() else {
             return Vec::new();
@@ -1382,19 +1448,13 @@ impl QuotePattern {
         let mut out: Vec<(usize, usize, Vec<usize>)> = Vec::new();
         let mut from = 0;
         let mut tries = 0;
-        while let Some(at) = squashed[from..].find(first.as_str()) {
-            tries += 1;
-            if tries > MAX_QUOTE_TRIES {
-                break;
-            }
-            let start = from + at;
+        while let Some(start) = find_bounded_fragment(&squashed, from, first.as_str(), &mut tries) {
             let mut end = start + first.len();
             let mut frag_ranges = Vec::with_capacity(self.fragments.len());
             frag_ranges.push(start..end);
             for frag in rest {
-                match squashed[end..].find(frag.as_str()) {
-                    Some(a) => {
-                        let f_start = end + a;
+                match find_bounded_fragment(&squashed, end, frag.as_str(), &mut tries) {
+                    Some(f_start) => {
                         end = f_start + frag.len();
                         frag_ranges.push(f_start..end);
                     }
@@ -1463,11 +1523,57 @@ impl QuotePattern {
         hits
     }
 
-    /// The quote occurs with at least one matched non-empty fragment line
+    /// The quote has an occurrence whose EVERY matched fragment line lies
     /// directly inside `lo..=hi` (never crediting an unmatched gap line
-    /// between fragments or widening past `lo..=hi`).
+    /// between fragments or a multi-line match that spills outside `lo..=hi`).
     fn at_range(&self, lines: &[String], lo: usize, hi: usize) -> bool {
-        !self.matched_lines_overlapping(lines, lo, hi).is_empty()
+        if lo == 0 || hi < lo || lo > lines.len() {
+            return false;
+        }
+        let hi = hi.min(lines.len());
+        let max_span = self.lines - 1 + 2 * LINE_TOLERANCE;
+        let win_lo = lo.saturating_sub(max_span).max(1);
+        let win_hi = (hi + max_span).min(lines.len());
+        self.locate_with_matched_lines(&lines[win_lo - 1..win_hi], win_lo, false)
+            .into_iter()
+            .any(|(_, _, matched)| {
+                !matched.is_empty() && matched.iter().all(|ln| (lo..=hi).contains(ln))
+            })
+    }
+
+    /// A multi-line fenced code block (`self.lines > 1` with no `..` wildcard)
+    /// attached to a single-line heading citation (`cited_line`) verifies when
+    /// an occurrence matches all its lines within `window_lo..=window_hi` and
+    /// directly covers `cited_line`.
+    fn multi_line_block_covers_cited_line(
+        &self,
+        lines: &[String],
+        cited_line: usize,
+        window_lo: usize,
+        window_hi: usize,
+    ) -> bool {
+        if self.lines <= 1
+            || self.fragments.len() != 1
+            || cited_line == 0
+            || window_lo == 0
+            || window_hi < window_lo
+            || cited_line > lines.len()
+        {
+            return false;
+        }
+        let window_hi = window_hi.min(lines.len());
+        let max_span = self.lines - 1 + 2 * LINE_TOLERANCE;
+        let win_lo = window_lo.saturating_sub(max_span).max(1);
+        let win_hi = (window_hi + max_span).min(lines.len());
+        self.locate_with_matched_lines(&lines[win_lo - 1..win_hi], win_lo, false)
+            .into_iter()
+            .any(|(_, _, matched)| {
+                matched.len() >= self.lines
+                    && matched.contains(&cited_line)
+                    && matched
+                        .iter()
+                        .all(|ln| (window_lo..=window_hi).contains(ln))
+            })
     }
 
     /// The matched fragment line within `lo..=hi` nearest `target`, if any.
@@ -1791,44 +1897,129 @@ impl CitationResolver {
     fn index(&mut self) -> &[PathBuf] {
         if self.index.is_none() {
             let mut entries = Vec::new();
-            let mut incomplete = false;
+            let incomplete_cell = std::cell::Cell::new(false);
+            let mut omitted_gitlinks = std::collections::HashSet::new();
+            match crate::analysis::repo_inventory::probe_git_visible_files_detailed(&self.root) {
+                crate::analysis::repo_inventory::GitVisibleDetailedProbe::Visible {
+                    invalid_utf8_paths,
+                    omitted_nested_roots,
+                    ..
+                } => {
+                    if !invalid_utf8_paths.is_empty() || !omitted_nested_roots.is_empty() {
+                        incomplete_cell.set(true);
+                    }
+                    for nested in omitted_nested_roots {
+                        let trimmed = nested.trim_matches('/').to_string();
+                        if !trimmed.is_empty() {
+                            omitted_gitlinks.insert(trimmed);
+                        }
+                    }
+                }
+                crate::analysis::repo_inventory::GitVisibleDetailedProbe::NotAGitRepository => {
+                    if std::fs::symlink_metadata(self.root.join(".git")).is_ok() {
+                        incomplete_cell.set(true);
+                    }
+                }
+                crate::analysis::repo_inventory::GitVisibleDetailedProbe::GitCommandFailed(_) => {
+                    incomplete_cell.set(true);
+                }
+            }
             // `follow_links(false)`: a symlink is reported as a symlink, not
             // as its target's type, so the file filter below drops every
             // symlink — one pointing outside the root never enters the
             // suffix index (and each candidate is re-confined on read).
+            // Any skipped symlink, gitlink, hard link, walk error, entry cap,
+            // or pruned private/dot directory (other than exact depth-1
+            // non-symlink `.git`, `target`, `node_modules`) marks
+            // `index_incomplete` so bare-name resolution fails closed to
+            // `Unverifiable` rather than `MissingFile` or false `Verified`.
+            let root_ref = &self.root;
+            let incomplete_ref = &incomplete_cell;
+            let omitted_gitlinks_ref = &omitted_gitlinks;
             let walker = walkdir::WalkDir::new(&self.root)
                 .follow_links(false)
                 .into_iter()
                 .filter_entry(|e| {
+                    if e.depth() == 0 {
+                        if crate::safety::source_context::discovery_root_is_private(e.path()) {
+                            incomplete_ref.set(true);
+                            return false;
+                        }
+                        return true;
+                    }
+                    let is_symlink = e.path_is_symlink() || e.file_type().is_symlink();
+                    if is_symlink {
+                        incomplete_ref.set(true);
+                        return false;
+                    }
                     let name = e.file_name().to_string_lossy();
-                    (e.depth() == 0
-                        && !crate::safety::source_context::discovery_root_is_private(e.path()))
-                        || (e.depth() > 0
-                            && !(name.starts_with('.')
-                                || name == "target"
-                                || name == "node_modules"
-                                || name == "__pycache__"))
+                    let is_exempt_top_dir = e.depth() == 1
+                        && (name == ".git"
+                            || (e.file_type().is_dir()
+                                && (name == "target" || name == "node_modules")));
+                    if is_exempt_top_dir {
+                        return false;
+                    }
+                    if name.starts_with('.')
+                        || crate::safety::source_context::is_private_discovery_dir_name(
+                            e.file_name(),
+                        )
+                        || name == "target"
+                        || name == "node_modules"
+                        || name == "__pycache__"
+                    {
+                        incomplete_ref.set(true);
+                        return false;
+                    }
+                    if e.file_type().is_dir() {
+                        let rel_slash = e
+                            .path()
+                            .strip_prefix(root_ref)
+                            .ok()
+                            .map(|rel| {
+                                rel.components()
+                                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                                    .collect::<Vec<_>>()
+                                    .join("/")
+                            })
+                            .unwrap_or_default();
+                        if (!rel_slash.is_empty() && omitted_gitlinks_ref.contains(&rel_slash))
+                            || std::fs::symlink_metadata(e.path().join(".git")).is_ok()
+                        {
+                            incomplete_ref.set(true);
+                            return false;
+                        }
+                    }
+                    true
                 });
             for entry_res in walker {
                 let entry = match entry_res {
                     Ok(entry) => entry,
                     Err(_) => {
-                        incomplete = true;
+                        incomplete_cell.set(true);
                         continue;
                     }
                 };
-                if entry.file_type().is_file()
-                    && !entry.path_is_symlink()
-                    && crate::safety::source_context::broad_discovery_file_is_safe(entry.path())
-                {
-                    if entries.len() >= self.max_index_entries {
-                        incomplete = true;
-                        break;
-                    }
-                    entries.push(entry.into_path());
+                if entry.path_is_symlink() || entry.file_type().is_symlink() {
+                    incomplete_cell.set(true);
+                    continue;
                 }
+                if entry.file_type().is_dir() {
+                    continue;
+                }
+                if !entry.file_type().is_file()
+                    || !crate::safety::source_context::broad_discovery_file_is_safe(entry.path())
+                {
+                    incomplete_cell.set(true);
+                    continue;
+                }
+                if entries.len() >= self.max_index_entries {
+                    incomplete_cell.set(true);
+                    break;
+                }
+                entries.push(entry.into_path());
             }
-            self.index_incomplete = incomplete;
+            self.index_incomplete = incomplete_cell.get();
             self.index = Some(entries);
         }
         self.index.as_deref().unwrap_or(&[])
@@ -1842,9 +2033,17 @@ impl CitationResolver {
         }
         // Bare or partial path (`verification_scope.rs`): match by suffix.
         // Only in-root, non-symlink index entries can match (see `index`).
+        // When the candidate index is incomplete (any symlink, gitlink, hard
+        // link, private/dot dir, walk error, or entry cap omitted paths),
+        // unique suffix resolution cannot be guaranteed even when 0 or 1
+        // regular candidates matched — fail closed to `IndexIncomplete`.
         let suffix: Vec<&str> = cited.split('/').filter(|s| !s.is_empty()).collect();
         if suffix.is_empty() {
             return Resolution::Missing;
+        }
+        let _ = self.index();
+        if self.index_incomplete {
+            return Resolution::IndexIncomplete;
         }
         let root = self.root.clone();
         let candidates: Vec<PathBuf> = self
@@ -1865,13 +2064,7 @@ impl CitationResolver {
             .cloned()
             .collect();
         match candidates.len() {
-            0 => {
-                if self.index_incomplete {
-                    Resolution::IndexIncomplete
-                } else {
-                    Resolution::Missing
-                }
-            }
+            0 => Resolution::Missing,
             1 => Resolution::Found(candidates.into_iter().next().expect("one candidate")),
             _ => {
                 // Prefer a candidate whose full relative path the text names.
@@ -1976,7 +2169,10 @@ impl CitationResolver {
         let hi = (c.end + LINE_TOLERANCE).min(line_count);
         let quote = c.quote.as_deref().and_then(QuotePattern::new);
         if let Some(q) = &quote {
-            if q.at_range(lines, c.start, c.end) {
+            if q.at_range(lines, c.start, c.end)
+                || (c.start == c.end
+                    && q.multi_line_block_covers_cited_line(lines, c.start, lo, hi))
+            {
                 return CitationVerdict::Verified { file };
             }
             // Quote matched only in the ±LINE_TOLERANCE window (or cited an
@@ -1991,8 +2187,10 @@ impl CitationResolver {
             // the code it quotes. (Several occurrences: which one was meant
             // is unknown — not evidence either way.)
             if q.pins_a_line() {
-                if let [(actual_line, _)] = q.locate(lines)[..] {
-                    return CitationVerdict::WrongLine { file, actual_line };
+                if let [(actual_line, actual_end)] = q.locate(lines)[..] {
+                    if c.end < actual_line || c.start > actual_end {
+                        return CitationVerdict::WrongLine { file, actual_line };
+                    }
                 }
             }
             if q.absent_from(lines) {
@@ -2025,9 +2223,8 @@ impl CitationResolver {
         match self.resolve(&c.path) {
             Resolution::Missing => CitationVerdict::MissingFile,
             Resolution::IndexIncomplete => CitationVerdict::Unverifiable {
-                reason:
-                    "workspace bare-name index incomplete (hit entry cap or directory read error)"
-                        .to_string(),
+                reason: "workspace bare-name index incomplete (hit entry cap, directory read error, or omitted symlink/gitlink/hard-link/private directory)"
+                    .to_string(),
             },
             Resolution::Refused => CitationVerdict::Unverifiable {
                 reason: OUTSIDE_POLICY_REASON.to_string(),
@@ -2717,3 +2914,63 @@ impl super::Agent {
 #[cfg(test)]
 #[path = "../../tests/unit/agent/citation_check/citation_check_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod quote_word_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn quote_pattern_requires_identifier_word_boundaries() {
+        let lines = vec![
+            "pub fn foobar(x: usize, n_total: usize) -> usize {".to_string(),
+            "    return x / n_total;".to_string(),
+            "}".to_string(),
+            "pub fn foo(x: usize, n: usize) -> usize {".to_string(),
+            "    return x / n;".to_string(),
+            "}".to_string(),
+        ];
+
+        let q_ratio = QuotePattern::new("return x / n").expect("pattern");
+        assert!(!q_ratio.at_range(&lines, 2, 2));
+        assert!(q_ratio.at_range(&lines, 5, 5));
+
+        let q_fn = QuotePattern::new("fn foo").expect("pattern");
+        assert!(!q_fn.at_range(&lines, 1, 1));
+        assert!(q_fn.at_range(&lines, 4, 4));
+    }
+
+    #[test]
+    fn single_line_quote_never_glues_tokens_across_newline_and_at_range_requires_all_matched_lines()
+    {
+        let split_return = vec!["return".to_string(), "x".to_string()];
+        let q_return = QuotePattern::new("return x").expect("pattern");
+        assert!(
+            !q_return.at_range(&split_return, 1, 1),
+            "single-line `return x` must not verify across `return\\nx` at line 1"
+        );
+        assert!(
+            !q_return.at_range(&split_return, 1, 2),
+            "single-line `return x` must not match synthetic space across newline even over 1..=2"
+        );
+
+        let split_expr = vec!["foo()".to_string(), "+ bar()".to_string()];
+        let q_expr = QuotePattern::new("foo() + bar()").expect("pattern");
+        assert!(!q_expr.at_range(&split_expr, 1, 1));
+        assert!(!q_expr.at_range(&split_expr, 1, 2));
+
+        let multi_frag_lines = vec![
+            "insertions.append(upper_dict)".to_string(),
+            "// gap".to_string(),
+            "char_list.insert(0, upper_dict)".to_string(),
+        ];
+        let q_wildcard =
+            QuotePattern::new("insertions.append(upper_dict) .. char_list.insert(0, upper_dict)")
+                .expect("wildcard pattern");
+        assert!(
+            !q_wildcard.at_range(&multi_frag_lines, 1, 1),
+            "at_range must require EVERY matched line of the quote occurrence to lie in lo..=hi"
+        );
+        assert!(!q_wildcard.at_range(&multi_frag_lines, 3, 3));
+        assert!(q_wildcard.at_range(&multi_frag_lines, 1, 3));
+    }
+}

@@ -10,7 +10,7 @@
 # ---------------------------------------------------------------------------
 # Stage 1: Builder — compile selfware from local source
 # ---------------------------------------------------------------------------
-FROM rust:1.95-bookworm AS builder
+FROM docker.io/library/rust:1.95-bookworm AS builder
 
 # Build dependencies (mirrors production Dockerfile)
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -87,7 +87,7 @@ RUN strip /app/target/release/selfware
 # `selfware doctor` treats rustc and cargo as required core tools. Keep the
 # validation runtime on the same pinned toolchain as the builder so the user
 # journey exercises an environment that satisfies the project's Rust version.
-FROM rust:1.95-bookworm
+FROM docker.io/library/rust:1.95-bookworm
 
 # Runtime deps + language toolchains for template / QA validation
 RUN apt-get update && apt-get install -y --no-install-recommends \

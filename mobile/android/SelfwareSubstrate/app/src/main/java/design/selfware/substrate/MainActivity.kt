@@ -10,11 +10,12 @@ import android.graphics.Bitmap
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Color as AndroidColor
 import android.net.TrafficStats
+import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.os.Process
 import android.provider.Settings
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -123,7 +124,17 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
+import design.selfware.substrate.bridge.AirGapNetworkController
 import design.selfware.substrate.bridge.AirGapTransferPolicyController
+import design.selfware.substrate.bridge.AirlockShareReport
+import design.selfware.substrate.bridge.DeviceConditionBridge
+import design.selfware.substrate.bridge.DeviceMeshHubClient
+import design.selfware.substrate.bridge.HardwareBiometricSignedAssertion
+import design.selfware.substrate.bridge.JepaPredictionReport
+import design.selfware.substrate.bridge.MeshBiometricHardwareProvider
+import design.selfware.substrate.bridge.SelfwareJsonParser
+import design.selfware.substrate.bridge.TransactionalDecisionOutcome
+import design.selfware.substrate.bridge.WidgetOperationFence
 import design.selfware.substrate.bridge.AndroidLocalVisionFastOcr
 import design.selfware.substrate.bridge.AndroidOfflineSpeechRecognizer
 import design.selfware.substrate.bridge.BiometricApprovalProofModel
@@ -172,7 +183,12 @@ import design.selfware.substrate.ui.ClarificationSheet
 import design.selfware.substrate.ui.ComposableComponentLauncherCard
 import design.selfware.substrate.ui.ComposableComponentStudioSheet
 import design.selfware.substrate.ui.ComposableStudioConstants
+import design.selfware.substrate.ui.ControlPlaneBudgetTelemetry
 import design.selfware.substrate.ui.ControlPlaneModalOverlay
+import design.selfware.substrate.ui.EXTRA_CONTROL_PREVIEW_MODE
+import design.selfware.substrate.ui.FrostCheckpointEntry
+import design.selfware.substrate.ui.TraceStepState
+import design.selfware.substrate.ui.resolveHeroAirGapBadge
 import design.selfware.substrate.ui.CustomizeAppSheet
 import design.selfware.substrate.ui.DeepAssistantAndMigrationsScreen
 import design.selfware.substrate.ui.FloatingPhiOrbController
@@ -255,14 +271,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 
-class MainActivity : ComponentActivity(), ComponentCallbacks2 {
+class MainActivity : FragmentActivity(), ComponentCallbacks2 {
 
     private lateinit var modelsDir: File
     private lateinit var vaultDir: File
@@ -270,13 +290,20 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     private lateinit var biometricGateManager: AndroidBiometricGateManager
     private lateinit var voiceGuide: VoiceGuideManager
     private lateinit var offlineSpeechRecognizer: AndroidOfflineSpeechRecognizer
+    internal lateinit var deviceConditionBridge: DeviceConditionBridge
     private var powerManager: PowerManager? = null
     private var client by mutableStateOf<SelfwareSubstrateClient?>(null)
+    @Volatile
+    private var deviceMeshClient: DeviceMeshHubClient? = null
+    private val clientInitMutex = Mutex()
+    private val opGenerationCounter = AtomicLong(1L)
 
     private var apps by mutableStateOf<List<MicroAppBundle>>(emptyList())
     private var activeApp by mutableStateOf<MicroAppBundle?>(null)
     private var activeAppState by mutableStateOf<Map<String, String>>(emptyMap())
     private var activeRenderedState by mutableStateOf<RenderedAppState?>(null)
+    private var currentOpGeneration by mutableStateOf(1L)
+    private var widgetRollbackSignal by mutableIntStateOf(0)
     private var inferenceMode by mutableStateOf(InferenceMode.OFFLINE_DETERMINISTIC)
     private var modelsReport by mutableStateOf<LoadedModelsReport?>(null)
     private var isMorphing by mutableStateOf(false)
@@ -288,15 +315,21 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     private var lastTimingsMs by mutableStateOf<Map<String, Double>>(emptyMap())
     private var airGapHardLock by mutableStateOf(true)
     private var sovereignLanPairingEnabled by mutableStateOf(false)
+    private var keystoreSecurityLevel by mutableStateOf(StrongBoxKeystoreManager.KeystoreSecurityLevel.UNMEASURED)
     private var strongBoxBacked by mutableStateOf(false)
     private var typedInstruction by mutableStateOf("")
     private var statusMessage by mutableStateOf<String?>(null)
     private var clientInitError by mutableStateOf<String?>(null)
     private var lastOperationSucceeded by mutableStateOf(false)
     private var lastOperationFailed by mutableStateOf(false)
-    private var thermalLevel by mutableStateOf(MobileThermalLevel.NOMINAL)
+    private var thermalLevel by mutableStateOf(MobileThermalLevel.UNMEASURED)
     private var reduceMotionEnabled by mutableStateOf(false)
     private var ledger by mutableStateOf(defaultEmptyLedger())
+    private var ledgerMeasuredFromCore by mutableStateOf(false)
+    private var jepaReport by mutableStateOf<JepaPredictionReport?>(null)
+    private var pairedLanEndpoint by mutableStateOf<String?>(null)
+    private var livePendingApprovals by mutableStateOf<List<MobilePendingApproval>>(emptyList())
+    private var controlPreviewSandboxMode by mutableStateOf(false)
     private var activePersona by mutableStateOf(SelfwarePersonaFallback.DEFAULT_PERSONA)
     private var personaProfiles by mutableStateOf(SelfwarePersonaFallback.profiles)
     private var activePeripheral by mutableStateOf<String?>(null)
@@ -371,7 +404,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     private val thermalListener = PowerManager.OnThermalStatusChangedListener { status ->
         val mapped = mapAndroidThermalStatus(status)
         thermalLevel = mapped
-        client?.onLifecycleEvent(MobileLifecycleEvent.THERMAL_CHANGE, mapped)
+        client?.onLifecycleEventNonBlocking(MobileLifecycleEvent.THERMAL_CHANGE, mapped)
     }
 
     private val audioPermissionLauncher = registerForActivityResult(
@@ -464,13 +497,21 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             }
         )
 
+        deviceConditionBridge = DeviceConditionBridge(this)
+        deviceConditionBridge.applyIntentOverrides(intent)
+        deviceConditionBridge.refresh()
+
         powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
-        powerManager?.let { pm ->
-            thermalLevel = mapAndroidThermalStatus(pm.currentThermalStatus)
-            pm.addThermalStatusListener(mainExecutor, thermalListener)
+        syncThermalLevelFromBridge(notifyCore = false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            powerManager?.addThermalStatusListener(mainExecutor, thermalListener)
         }
 
+        applyControlPreviewIntent(intent)
         initializeClient(PrivacyMode.SOVEREIGN_DEVICE_ONLY)
+        applyTestSeedIntent(intent)
+        handleInboundShareIntent(intent)
+        refreshJepaSuggestions()
         if (intent?.getBooleanExtra(EXTRA_OPEN_HEALTH_DIAGNOSTICS, false) == true) {
             showHealthDiagnosticsSheet = true
         }
@@ -551,6 +592,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         applyLoadingGalleryIntent(intent)
 
         setContent {
+            val deviceConditions by deviceConditionBridge.snapshot.collectAsState()
             val dynamicHex = activeRenderedState?.accentHex ?: activeApp?.accentHex
             SelfwareSubstrateTheme(accentHex = dynamicHex) {
                 Box(modifier = Modifier.fillMaxSize()) {
@@ -927,15 +969,36 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         }
                     }
 
-                    // Wave 18: Hardened Control Plane Overlay (Pass A-C + P0 #2/#3/#4 + P1 #5)
+                    // Wave 18: Hardened Control Plane Overlay (Pass A-C + P0 #2/#3/#4 + P1 #5 + DeviceMeshHub)
                     BackHandler(enabled = showControlPlaneSheet) {
                         showControlPlaneSheet = false
                     }
                     ControlPlaneModalOverlay(
                         visible = showControlPlaneSheet,
                         airGapHardLock = airGapHardLock,
+                        pairedEndpoint = pairedLanEndpoint,
+                        initialPreviewSandboxMode = controlPreviewSandboxMode,
                         onClose = { showControlPlaneSheet = false },
-                        initialLiveApprovals = listOf(DEFAULT_HARDENED_LIVE_GATE_APPROVAL)
+                        initialLiveApprovals = if (livePendingApprovals.isNotEmpty()) {
+                            livePendingApprovals
+                        } else {
+                            listOf(DEFAULT_HARDENED_LIVE_GATE_APPROVAL)
+                        },
+                        liveCheckpoints = buildLiveVaultCheckpoints(apps),
+                        liveBudget = ControlPlaneBudgetTelemetry(),
+                        onPollLiveApprovals = { pollLiveMeshApprovalsSuspend() },
+                        onDecideLiveApproval = { approval, decision ->
+                            decideLiveMeshApprovalSuspend(approval, decision)
+                        },
+                        onAbortActiveOperation = {
+                            bumpOpGeneration()
+                            val rc = client?.cancelOperation(0L) ?: -1
+                            isMorphing = false
+                            rc
+                        },
+                        onResumeCheckpoint = { ckpt ->
+                            resumeVaultCheckpointSuspend(ckpt)
+                        }
                     )
 
                     // Wave 18: Full-Screen Models & Zero-Key Recipes Overlay (Pass C + P0 #2/#4)
@@ -983,6 +1046,11 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                     airGapHardLock = airGapHardLock,
                                     modelsReport = modelsReport,
                                     inferenceMode = inferenceMode,
+                                    pairedEndpoint = pairedLanEndpoint,
+                                    networkController = AirGapNetworkController.shared,
+                                    onPairDesktopUriSuspend = { uri ->
+                                        pairDesktopOverLanSuspend(uri)
+                                    },
                                     onModelsChanged = { loadLocalModels(explicitReload = true) },
                                     compatibilityReport = compatibilityReport,
                                     onEvaluateCompatibility = { evaluateLiveModelCompatibility() },
@@ -1067,7 +1135,20 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                     airGapHardLock = airGapHardLock,
                                     sovereignLanPairingEnabled = sovereignLanPairingEnabled,
                                     strongBoxBacked = strongBoxBacked,
-                                    onRefresh = { verifyPrivacyAirlock() },
+                                    keystoreSecurityLevel = keystoreSecurityLevel,
+                                    networkController = AirGapNetworkController.shared,
+                                    deviceConditions = deviceConditions,
+                                    onRefreshConditions = { deviceConditionBridge.refresh() },
+                                    onTriggerBiometric = {
+                                        deviceConditionBridge.authenticate(this@MainActivity) { ok, detail ->
+                                            statusMessage = "Biometric check: ${if (ok) "authenticated" else detail}"
+                                        }
+                                    },
+                                    ledgerMeasured = ledgerMeasuredFromCore,
+                                    onRefresh = {
+                                        deviceConditionBridge.refresh()
+                                        verifyPrivacyAirlock()
+                                    },
                                     onPrivacyModeChanged = { nextMode -> handleUiPrivacyModeChanged(nextMode) },
                                     selectedPersona = activePersona,
                                     personaProfiles = personaProfiles,
@@ -1131,6 +1212,12 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        deviceConditionBridge.applyIntentOverrides(intent)
+        syncThermalLevelFromBridge(notifyCore = true)
+        applyControlPreviewIntent(intent)
+        applyTestSeedIntent(intent)
+        handleInboundShareIntent(intent)
+        refreshJepaSuggestions()
         val requestedRoute = UnifiedStudioRoute.fromWireId(intent.getStringExtra(EXTRA_OPEN_STUDIO_ROUTE))
         val requestedGallery = shouldOpenLoadingGalleryFromIntentExtras(
             intent.getBooleanExtra(EXTRA_OPEN_LOADING_GALLERY, false),
@@ -1268,10 +1355,32 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         }
     }
 
+    private fun syncThermalLevelFromBridge(notifyCore: Boolean) {
+        val snap = deviceConditionBridge.snapshot.value
+        val nextThermal = if (snap.overrideActive) {
+            snap.thermalLevel
+        } else {
+            powerManager?.let { pm ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    runCatching { mapAndroidThermalStatus(pm.currentThermalStatus) }
+                        .getOrDefault(MobileThermalLevel.UNMEASURED)
+                } else {
+                    MobileThermalLevel.UNMEASURED
+                }
+            } ?: snap.thermalLevel
+        }
+        val changed = thermalLevel != nextThermal
+        thermalLevel = nextThermal
+        if (notifyCore && changed) {
+            client?.onLifecycleEventNonBlocking(MobileLifecycleEvent.THERMAL_CHANGE, nextThermal)
+        }
+    }
+
     override fun onStart() {
         super.onStart()
         reduceMotionEnabled = readSystemReduceMotion()
-        client?.onLifecycleEvent(MobileLifecycleEvent.FOREGROUND, thermalLevel)
+        deviceConditionBridge.registerCallbacks()
+        client?.onLifecycleEventNonBlocking(MobileLifecycleEvent.FOREGROUND, thermalLevel)
     }
 
     override fun onResume() {
@@ -1300,13 +1409,14 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         voiceGuide.cancel()
         offlineSpeechRecognizer.cancel()
         offlineDictationActive = false
+        deviceConditionBridge.unregisterCallbacks()
         val activeClient = client
         val currentThermal = thermalLevel
         lifecycleScope.launch(Dispatchers.Default) {
             activeClient?.notifyLifecycleUrgent(MobileLifecycleEvent.MEMORY_WARNING, currentThermal)
             activeClient?.cancelActiveOperation()
         }
-        client?.onLifecycleEvent(MobileLifecycleEvent.BACKGROUND, thermalLevel)
+        client?.onLifecycleEventNonBlocking(MobileLifecycleEvent.BACKGROUND, thermalLevel)
         clearBurnableConfidantUiStateIfActive()
     }
 
@@ -1322,11 +1432,18 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
 
     override fun onDestroy() {
         kvReuseRelaxJob?.cancel()
-        powerManager?.removeThermalStatusListener(thermalListener)
+        deviceConditionBridge.unregisterCallbacks()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            powerManager?.removeThermalStatusListener(thermalListener)
+        }
         offlineSpeechRecognizer.destroy()
         voiceGuide.shutdown()
-        client?.close()
+        val closing = client
         client = null
+        deviceMeshClient = null
+        AirGapNetworkController.shared.bindCoreBridge(null)
+        closing?.cancelOperation(0L)
+        closing?.close()
         super.onDestroy()
     }
 
@@ -1368,6 +1485,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         val isLocalPcmOnly by voiceGuide.isLocalPcmOnly.collectAsState()
         val localPcmStatusHint by voiceGuide.localPcmStatusHint.collectAsState()
         val shouldFocusComposer by voiceGuide.shouldFocusComposer.collectAsState()
+        val deviceConditions by deviceConditionBridge.snapshot.collectAsState()
         val composerFocusRequester = remember { FocusRequester() }
 
         val accentColor = parseHexColorOrAccent(activeRenderedState?.accentHex ?: activeApp?.accentHex)
@@ -1664,6 +1782,12 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                 onRollback = { appId -> rollbackApp(appId) },
                                 onCustomize = { showCustomizeAppSheet = true },
                                 viewportMetrics = viewportMetrics,
+                                jepaReport = jepaReport,
+                                onJepaSuggestionSelected = { suggestion ->
+                                    handleInstruction(suggestion.voicePrompt)
+                                },
+                                opGeneration = currentOpGeneration,
+                                rollbackSignal = widgetRollbackSignal,
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth()
@@ -1905,10 +2029,12 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         },
                         onSelectApp = { app -> selectApp(app) },
                         onNewMorph = {
+                            bumpOpGeneration()
                             activeApp = null
                             activeRenderedState = null
                             activeAppState = emptyMap()
                             lastOperationSucceeded = false
+                            refreshJepaSuggestions()
                         },
                         morphSheetContent = {
                             MorphTypeSheetContent(
@@ -2035,7 +2161,20 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                 airGapHardLock = airGapHardLock,
                                 sovereignLanPairingEnabled = sovereignLanPairingEnabled,
                                 strongBoxBacked = strongBoxBacked,
-                                onRefresh = { verifyPrivacyAirlock() },
+                                keystoreSecurityLevel = keystoreSecurityLevel,
+                                networkController = AirGapNetworkController.shared,
+                                deviceConditions = deviceConditions,
+                                onRefreshConditions = { deviceConditionBridge.refresh() },
+                                onTriggerBiometric = {
+                                    deviceConditionBridge.authenticate(this@MainActivity) { ok, detail ->
+                                        statusMessage = "Biometric check: ${if (ok) "authenticated" else detail}"
+                                    }
+                                },
+                                ledgerMeasured = ledgerMeasuredFromCore,
+                                onRefresh = {
+                                    deviceConditionBridge.refresh()
+                                    verifyPrivacyAirlock()
+                                },
                                 onPrivacyModeChanged = { nextMode -> handleUiPrivacyModeChanged(nextMode) },
                                 viseme = currentViseme,
                                 selectedPersona = activePersona,
@@ -2078,6 +2217,11 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                 airGapHardLock = airGapHardLock,
                                 modelsReport = modelsReport,
                                 inferenceMode = inferenceMode,
+                                pairedEndpoint = pairedLanEndpoint,
+                                networkController = AirGapNetworkController.shared,
+                                onPairDesktopUriSuspend = { uri ->
+                                    pairDesktopOverLanSuspend(uri)
+                                },
                                 onModelsChanged = { loadLocalModels(explicitReload = true) },
                                 compatibilityReport = compatibilityReport,
                                 onEvaluateCompatibility = { evaluateLiveModelCompatibility() },
@@ -2342,6 +2486,14 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 // Single calm top privacy indicator + live Phi status (engine details live in Model Manager)
+                val liveHeroTxBytes = deviceConditionBridge.snapshot.collectAsState().value.uidTxBytes
+                val heroAirGap = resolveHeroAirGapBadge(
+                    airGapHardLock = airGapHardLock,
+                    cloudBytesSent = ledger.cloudBytesSent,
+                    lanBytesSent = ledger.lanBytesSent,
+                    uidTxBytes = liveHeroTxBytes,
+                    ledgerMeasured = ledgerMeasuredFromCore
+                )
                 FlowRow(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2350,9 +2502,11 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     HonestStatusBadge(
-                        if (airGapHardLock) "AIR-GAP · 0 B CLOUD" else "LOCAL LAN ENABLED",
-                        if (airGapHardLock) HonestStatusLevel.VERIFIED else HonestStatusLevel.INFO,
-                        modifier = Modifier.align(Alignment.CenterVertically)
+                        label = heroAirGap.label,
+                        level = heroAirGap.level,
+                        modifier = Modifier
+                            .align(Alignment.CenterVertically)
+                            .testTag("hero_air_gap_badge")
                     )
                     PhiStatusPill(
                         mood = phiMood,
@@ -3280,7 +3434,16 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         }
     }
 
-    private fun selectApp(bundle: MicroAppBundle) {
+    private fun bumpOpGeneration(): Long {
+        val next = opGenerationCounter.incrementAndGet()
+        currentOpGeneration = next
+        return next
+    }
+
+    private fun selectApp(bundle: MicroAppBundle, bumpGeneration: Boolean = true) {
+        if (bumpGeneration && (activeApp?.appId != bundle.appId || activeApp?.version != bundle.version)) {
+            bumpOpGeneration()
+        }
         activeApp = bundle
         val rendered = bundle.renderedState
         activeRenderedState = rendered
@@ -3289,7 +3452,96 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         } else {
             bundle.state
         }
+        refreshJepaSuggestions()
     }
+
+    private fun refreshJepaSuggestions(transcriptHint: String = "") {
+        val currentBundle = activeApp
+        val activeClient = client
+        if (activeClient != null && currentBundle?.appId != SEED_27_WIDGETS_APP_ID) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                val nextReport = runCatching {
+                    activeClient.jepaSuggestNextSteps(
+                        transcript = transcriptHint,
+                        activeAppId = currentBundle?.appId,
+                        topK = 4
+                    )
+                }.getOrElse {
+                    SelfwareCoreJni.jepaSuggestNextStepsFallback(
+                        transcript = transcriptHint,
+                        activeBundle = currentBundle,
+                        topK = 4
+                    )
+                }
+                withContext(Dispatchers.Main) {
+                    jepaReport = nextReport
+                }
+            }
+        } else {
+            jepaReport = SelfwareCoreJni.jepaSuggestNextStepsFallback(
+                transcript = transcriptHint,
+                activeBundle = currentBundle,
+                topK = 4
+            )
+        }
+    }
+
+    private fun handleInboundShareIntent(intent: Intent?) {
+        if (intent == null || intent.action != Intent.ACTION_SEND) return
+        val report = sanitizeInboundSendPayload(
+            action = intent.action,
+            mimeType = intent.type,
+            sharedText = intent.getStringExtra(Intent.EXTRA_TEXT),
+            sharedSubject = intent.getStringExtra(Intent.EXTRA_SUBJECT)
+        ) ?: return
+        if (report.blocked) {
+            lastOperationFailed = true
+            lastOperationSucceeded = false
+            statusMessage = "Share Airlock blocked inbound payload containing secrets or private keys."
+        } else {
+            typedInstruction = report.sanitizedText
+            lastOperationFailed = false
+            statusMessage = if (report.modified) {
+                "Share Airlock scrubbed inbound text (${report.urlTrackersStripped} trackers, ${report.piiRedacted} PII, ${report.exifTagsStripped} GPS/EXIF)."
+            } else {
+                "Share Airlock verified clean inbound text (0 B egress)."
+            }
+        }
+    }
+
+    private fun createAndroidBiometricHardwareProvider(): MeshBiometricHardwareProvider =
+        object : MeshBiometricHardwareProvider {
+            override suspend fun enrollOrLoadHardwareBiometricKey(
+                deviceId: String,
+                attestationChallenge: ByteArray
+            ): StrongBoxKeystoreManager.MeshBiometricKeyMaterial = withContext(Dispatchers.IO) {
+                keystoreManager.loadOrCreateMeshBiometricKey(
+                    challengeContext = String(attestationChallenge, StandardCharsets.UTF_8),
+                    requireHardwareProvenance = true
+                )
+            }
+
+            override suspend fun signApprovalAssertion(
+                transcriptUtf8: String,
+                approvalId: String,
+                toolName: String,
+                decision: String
+            ): HardwareBiometricSignedAssertion? {
+                val (sigDerHex, material) = keystoreManager.authenticateAndSignBiometricAssertion(
+                    activity = this@MainActivity,
+                    approvalSummary = "$toolName (${decision.uppercase(Locale.US)} · $approvalId)",
+                    assertionTranscript = transcriptUtf8
+                )
+                return HardwareBiometricSignedAssertion(
+                    provenance = material.provenance,
+                    biometricModality = material.biometricModality,
+                    p256PublicKeyX963Hex = material.publicKeySec1UncompressedHex,
+                    p256PublicKeyDerHex = material.publicKeySpkiDerHex,
+                    signatureDerHex = sigDerHex,
+                    attestationChainDerBase64 = material.attestationChainDerBase64
+                )
+            }
+        }
 
     private fun requestMicAndStartVoice(seedPrompt: String?) {
         val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
@@ -3388,25 +3640,109 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         }
     }
 
+    private suspend fun ensureClientForModeLocked(
+        mode: PrivacyMode,
+        forceAirGapLocked: Boolean = (mode == PrivacyMode.SOVEREIGN_DEVICE_ONLY)
+    ): SelfwareSubstrateClient {
+        val current = client
+        if (current != null && current.privacyMode == mode && airGapHardLock == forceAirGapLocked) {
+            return current
+        }
+        if (forceAirGapLocked) {
+            AirGapTransferPolicyController.global.setAirGapMode(
+                hardLock = true,
+                allowDownloadsOrLan = false
+            )
+            AirGapNetworkController.shared.engageHardLock()
+            deviceMeshClient?.clearPairedSession()
+            withContext(Dispatchers.Main) {
+                pairedLanEndpoint = null
+                livePendingApprovals = emptyList()
+            }
+        } else {
+            AirGapTransferPolicyController.global.setAirGapMode(
+                hardLock = false,
+                allowDownloadsOrLan = true
+            )
+            AirGapNetworkController.shared.setHardLocked(false)
+        }
+
+        val oldClient = client
+        withContext(Dispatchers.Main) {
+            client = null
+        }
+        deviceMeshClient = null
+        AirGapNetworkController.shared.bindCoreBridge(null)
+        oldClient?.cancelOperation(0L)
+        oldClient?.close()
+
+        val nextClient = SelfwareSubstrateClient(
+            modelsDir = modelsDir,
+            vaultDir = vaultDir,
+            keystoreManager = keystoreManager,
+            privacyMode = mode,
+            maxContext = 4096,
+            kvPrecision = KvPrecision.ROTATED_Q4_0
+        )
+        AirGapNetworkController.shared.bindCoreBridge(nextClient)
+        val nextMeshClient = DeviceMeshHubClient(
+            coreBridge = nextClient,
+            networkController = AirGapNetworkController.shared,
+            biometricProvider = createAndroidBiometricHardwareProvider()
+        )
+        val personas = runCatching { nextClient.listPersonas() }.getOrDefault(SelfwarePersonaFallback.profiles)
+        runCatching { nextClient.setPersona(activePersona) }
+        val initialLedger = runCatching { nextClient.privacyLedger() }.getOrNull()
+        deviceMeshClient = nextMeshClient
+        withContext(Dispatchers.Main) {
+            client = nextClient
+            bumpOpGeneration()
+            airGapHardLock = forceAirGapLocked
+            sovereignLanPairingEnabled = !forceAirGapLocked && (mode == PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING)
+            keystoreSecurityLevel = nextClient.keystoreSecurityLevel
+            strongBoxBacked = nextClient.strongBoxBacked
+            personaProfiles = personas
+            if (initialLedger != null) {
+                ledger = initialLedger
+                ledgerMeasuredFromCore = true
+            }
+            statusMessage = null
+            clientInitError = null
+            lastOperationFailed = false
+        }
+        return nextClient
+    }
+
     private fun handleUiPrivacyModeChanged(nextMode: PrivacyMode) {
-        when {
-            nextMode == PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING -> {
-                AirGapTransferPolicyController.global.setAirGapMode(
-                    hardLock = false,
-                    allowDownloadsOrLan = true
-                )
-                initializeClient(nextMode, forceAirGapLocked = false)
-            }
-            airGapHardLock && !AirGapTransferPolicyController.global.isHardLocked -> {
-                // User explicitly toggled Air-Gap Hard Lock OFF to unlock local LAN / pinned download window.
-                initializeClient(nextMode, forceAirGapLocked = false)
-            }
-            else -> {
-                AirGapTransferPolicyController.global.setAirGapMode(
-                    hardLock = true,
-                    allowDownloadsOrLan = false
-                )
-                initializeClient(PrivacyMode.SOVEREIGN_DEVICE_ONLY, forceAirGapLocked = true)
+        val forceLocked = when {
+            nextMode == PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING -> false
+            airGapHardLock && !AirGapTransferPolicyController.global.isHardLocked -> false
+            else -> true
+        }
+        val effectiveMode = if (forceLocked) PrivacyMode.SOVEREIGN_DEVICE_ONLY else nextMode
+        airGapHardLock = forceLocked
+        sovereignLanPairingEnabled = !forceLocked && (effectiveMode == PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING)
+        if (forceLocked) {
+            pairedLanEndpoint = null
+            livePendingApprovals = emptyList()
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            clientInitMutex.withLock {
+                try {
+                    ensureClientForModeLocked(effectiveMode, forceAirGapLocked = forceLocked)
+                    refreshFromCore()
+                    loadLocalModels()
+                } catch (err: Exception) {
+                    withContext(Dispatchers.Main) {
+                        lastOperationFailed = true
+                        clientInitError = err.message ?: err.javaClass.simpleName
+                        statusMessage = resolveSubstrateUnavailableMessage(
+                            jniLoaded = SelfwareCoreJni.isLoaded,
+                            jniLoadError = SelfwareCoreJni.loadError,
+                            clientInitError = clientInitError
+                        )
+                    }
+                }
             }
         }
     }
@@ -3417,9 +3753,27 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     ) {
         airGapHardLock = forceAirGapLocked
         sovereignLanPairingEnabled = !forceAirGapLocked && (mode == PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING)
-        client?.close()
+        AirGapTransferPolicyController.global.setAirGapMode(
+            hardLock = forceAirGapLocked,
+            allowDownloadsOrLan = !forceAirGapLocked
+        )
+        AirGapNetworkController.shared.setHardLocked(forceAirGapLocked)
+        if (forceAirGapLocked) {
+            deviceMeshClient?.clearPairedSession()
+            pairedLanEndpoint = null
+            livePendingApprovals = emptyList()
+        }
+        val oldClient = client
         client = null
+        deviceMeshClient = null
+        AirGapNetworkController.shared.bindCoreBridge(null)
+        oldClient?.cancelOperation(0L)
+        oldClient?.close()
         try {
+            val probedLevel = runCatching {
+                keystoreManager.probeExistingVaultKeySecurityLevel()
+            }.getOrDefault(StrongBoxKeystoreManager.KeystoreSecurityLevel.UNMEASURED)
+            keystoreSecurityLevel = probedLevel
             val nextClient = SelfwareSubstrateClient(
                 modelsDir = modelsDir,
                 vaultDir = vaultDir,
@@ -3428,10 +3782,22 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 maxContext = 4096,
                 kvPrecision = KvPrecision.ROTATED_Q4_0
             )
+            AirGapNetworkController.shared.bindCoreBridge(nextClient)
+            deviceMeshClient = DeviceMeshHubClient(
+                coreBridge = nextClient,
+                networkController = AirGapNetworkController.shared,
+                biometricProvider = createAndroidBiometricHardwareProvider()
+            )
+            keystoreSecurityLevel = nextClient.keystoreSecurityLevel
             strongBoxBacked = nextClient.strongBoxBacked
             client = nextClient
+            bumpOpGeneration()
             personaProfiles = runCatching { nextClient.listPersonas() }.getOrDefault(SelfwarePersonaFallback.profiles)
             runCatching { nextClient.setPersona(activePersona) }
+            runCatching { nextClient.privacyLedger() }.getOrNull()?.let { initialLedger ->
+                ledger = initialLedger
+                ledgerMeasuredFromCore = true
+            }
             statusMessage = null
             clientInitError = null
             lastOperationFailed = false
@@ -3446,6 +3812,101 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 clientInitError = clientInitError
             )
         }
+    }
+
+    private suspend fun pairDesktopOverLanSuspend(uri: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val activeMeshClient = clientInitMutex.withLock {
+                ensureClientForModeLocked(PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING, forceAirGapLocked = false)
+                deviceMeshClient ?: error("DeviceMeshHubClient unavailable after LAN client initialization.")
+            }
+            val session = activeMeshClient.pairWithDesktop(
+                pairingUri = uri,
+                deviceId = resolveStableDeviceSlug(),
+                deviceName = "Selfware Android",
+                platform = "android"
+            )
+            val updatedLedger = runCatching { client?.privacyLedger() }.getOrNull()
+            withContext(Dispatchers.Main) {
+                pairedLanEndpoint = session.endpoint
+                livePendingApprovals = emptyList()
+                if (updatedLedger != null) {
+                    ledger = updatedLedger
+                    ledgerMeasuredFromCore = true
+                }
+            }
+            "Paired & desktop ack verified at ${session.endpoint} (${session.desktopFingerprintHex.take(12)}… · ${session.biometricKeyProvenance.wireValue})"
+        }
+    }
+
+    private suspend fun pollLiveMeshApprovalsSuspend(): Result<List<MobilePendingApproval>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val mesh = deviceMeshClient ?: error("No paired DeviceMeshHub session active.")
+                val cards = mesh.pollPendingApprovals()
+                    .map { MobilePendingApproval.fromRemoteCard(it) }
+                val updatedLedger = runCatching { client?.privacyLedger() }.getOrNull()
+                withContext(Dispatchers.Main) {
+                    livePendingApprovals = cards
+                    if (updatedLedger != null) {
+                        ledger = updatedLedger
+                        ledgerMeasuredFromCore = true
+                    }
+                }
+                cards
+            }
+        }
+
+    private suspend fun decideLiveMeshApprovalSuspend(
+        approval: MobilePendingApproval,
+        decision: String
+    ): TransactionalDecisionOutcome = withContext(Dispatchers.IO) {
+        val mesh = deviceMeshClient ?: return@withContext TransactionalDecisionOutcome.keepPendingFailure(
+            approvalId = approval.approvalId,
+            errorCode = "endpoint_unpaired",
+            errorMessage = "No paired DeviceMeshHub session active; approval kept pending."
+        )
+        val outcome = mesh.submitTransactionalDecision(
+            card = approval.toRemoteCard(),
+            decision = decision
+        )
+        val updatedLedger = runCatching { client?.privacyLedger() }.getOrNull()
+        withContext(Dispatchers.Main) {
+            if (outcome.committed) {
+                livePendingApprovals = livePendingApprovals.filterNot { it.approvalId == approval.approvalId }
+            }
+            if (updatedLedger != null) {
+                ledger = updatedLedger
+                ledgerMeasuredFromCore = true
+            }
+        }
+        outcome
+    }
+
+    private suspend fun resumeVaultCheckpointSuspend(ckpt: FrostCheckpointEntry): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val activeClient = client ?: error("Native substrate client unavailable.")
+                val appId = ckpt.appId ?: activeApp?.appId ?: error("No vaulted Micro-App selected for rollback.")
+                val reverted = activeClient.rollbackMicroApp(appId, ckpt.targetVersion)
+                val updatedList = activeClient.listMicroApps()
+                withContext(Dispatchers.Main) {
+                    bumpOpGeneration()
+                    apps = updatedList
+                    selectApp(reverted, bumpGeneration = false)
+                    lastOperationSucceeded = true
+                    lastOperationFailed = false
+                }
+                "Restored ${reverted.name} to v${reverted.version}."
+            }
+        }
+
+    private fun resolveStableDeviceSlug(): String {
+        val rawAndroidId = runCatching {
+            Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
+        }.getOrNull().orEmpty().lowercase(Locale.US).filter { it in 'a'..'z' || it in '0'..'9' }
+        val suffix = rawAndroidId.take(12).ifEmpty { "mobile" }
+        return "android-selfware-$suffix"
     }
 
     internal fun isSubstrateClientReadyForTest(): Boolean =
@@ -3510,9 +3971,10 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     modelHydrationLoadedMiB = null
                     modelHydrationTotalMiB = null
                     modelsReport = report
-                    inferenceMode = if (report.isNeuralLiveReady) InferenceMode.NEURAL_LIVE else InferenceMode.OFFLINE_DETERMINISTIC
+                    inferenceMode = if (report.isVerifiedNeuralLiveReady) InferenceMode.NEURAL_LIVE else InferenceMode.OFFLINE_DETERMINISTIC
                     if (updatedLedger != null) {
                         ledger = updatedLedger
+                        ledgerMeasuredFromCore = true
                     }
                 }
             } catch (err: Exception) {
@@ -3542,6 +4004,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 val prompt = runCatching { activeClient.buildDevicePromptForContext(appContext, scopeAppId) }.getOrNull()
                 withContext(Dispatchers.Main) {
                     ledger = currentLedger
+                    ledgerMeasuredFromCore = true
                     if (toggles != null && toggles.ok) {
                         interfaceToggles = toggles.interfaces
                     }
@@ -3592,7 +4055,12 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     activeClient.selectClinicalModelTier(tierProbe.toString())
                 }.getOrNull()
                 withContext(Dispatchers.Main) {
-                    apps = loadedApps
+                    val seeded = activeApp?.takeIf { it.appId == SEED_27_WIDGETS_APP_ID }
+                    apps = if (seeded != null && loadedApps.none { it.appId == SEED_27_WIDGETS_APP_ID }) {
+                        listOf(seeded) + loadedApps
+                    } else {
+                        loadedApps
+                    }
                     workspacesReport?.let { wsRep ->
                         if (wsRep.ok) {
                             activeWorkspaceId = wsRep.activeWorkspaceId
@@ -3601,9 +4069,10 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         }
                     }
                     activeApp?.let { current ->
-                        loadedApps.firstOrNull { it.appId == current.appId }?.let { selectApp(it) }
+                        loadedApps.firstOrNull { it.appId == current.appId }?.let { selectApp(it, bumpGeneration = false) }
                     }
                     ledger = currentLedger
+                    ledgerMeasuredFromCore = true
                     if (togglesReport != null && togglesReport.ok) {
                         interfaceToggles = togglesReport.interfaces
                     }
@@ -4158,6 +4627,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             return
         }
 
+        val turnGeneration = bumpOpGeneration()
         lastVoiceTranscript = trimmed
         statusMessage = null
         lastOperationFailed = false
@@ -4194,27 +4664,42 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     uxContextJson = uxContextJson,
                     visionDigestJson = visionDigestJson
                 ) { token ->
+                    if (opGenerationCounter.get() != turnGeneration) {
+                        return@voiceCommandWithContext false
+                    }
                     acc.append(token)
                     val snapshot = acc.toString()
                     val count = tokenCounter.incrementAndGet()
                     voiceGuide.reportBuildingProgress(trimmed, snapshot)
                     runOnUiThread {
-                        morphStreamPreview = snapshot
-                        streamedTokenCount = count
+                        if (opGenerationCounter.get() == turnGeneration) {
+                            morphStreamPreview = snapshot
+                            streamedTokenCount = count
+                        }
                     }
-                    true
+                    opGenerationCounter.get() == turnGeneration
                 }
                 val updatedList = runCatching { activeClient.listMicroApps() }.getOrDefault(emptyList())
                 val updatedLedger = result.privacyLedger ?: runCatching { activeClient.privacyLedger() }.getOrNull()
 
                 withContext(Dispatchers.Main) {
+                    if (opGenerationCounter.get() != turnGeneration) {
+                        isMorphing = false
+                        return@withContext
+                    }
                     healthWipePendingReinit = activeClient.vaultWipedPendingReinit
                     strongBoxBacked = activeClient.strongBoxBacked
                     if (wasPendingReinit && !healthWipePendingReinit) {
                         loadLocalModels()
                     }
                     isMorphing = false
-                    inferenceMode = result.inferenceMode
+                    inferenceMode = if (result.inferenceMode == InferenceMode.NEURAL_LIVE &&
+                        modelsReport?.hasVerifiedRouter == false
+                    ) {
+                        InferenceMode.OFFLINE_DETERMINISTIC
+                    } else {
+                        result.inferenceMode
+                    }
                     lastTimingsMs = result.timingsMs
                     if (result.generatedTokens > 0) {
                         streamedTokenCount = max(streamedTokenCount, result.generatedTokens)
@@ -4222,6 +4707,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     triggerKvReusePulse(result.reusedPrefixTokens)
                     if (updatedLedger != null) {
                         ledger = updatedLedger
+                        ledgerMeasuredFromCore = true
                     }
 
                     // 1. Fail-closed safety abstention (OCR phishing / airlock violation / layout lock)
@@ -4314,17 +4800,20 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     }
 
                     val spoken = result.spokenReply.ifEmpty { "Ready." }
+                    refreshJepaSuggestions(trimmed)
                     voiceGuide.speakLocalReply(spoken)
                 }
             } catch (err: Exception) {
                 withContext(Dispatchers.Main) {
-                    healthWipePendingReinit = activeClient.vaultWipedPendingReinit
-                    strongBoxBacked = activeClient.strongBoxBacked
-                    isMorphing = false
-                    lastOperationSucceeded = false
-                    lastOperationFailed = true
-                    statusMessage = err.message
-                    voiceGuide.cancel()
+                    if (opGenerationCounter.get() == turnGeneration) {
+                        healthWipePendingReinit = activeClient.vaultWipedPendingReinit
+                        strongBoxBacked = activeClient.strongBoxBacked
+                        isMorphing = false
+                        lastOperationSucceeded = false
+                        lastOperationFailed = true
+                        statusMessage = err.message
+                        voiceGuide.cancel()
+                    }
                 }
             }
         }
@@ -4372,6 +4861,10 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         searchQuery: String?,
         activeTab: String?
     ) {
+        if (appId == SEED_27_WIDGETS_APP_ID) {
+            handleSeed27WidgetAction(actionId, inputs, activeTab)
+            return
+        }
         val activeClient = client ?: run {
             lastOperationFailed = true
             statusMessage = resolveSubstrateUnavailableMessage(
@@ -4379,8 +4872,15 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 jniLoadError = SelfwareCoreJni.loadError,
                 clientInitError = clientInitError
             )
+            widgetRollbackSignal += 1
             return
         }
+        val currentBundle = activeApp
+        val fence = WidgetOperationFence(
+            opGeneration = opGenerationCounter.get(),
+            appId = appId,
+            expectedVersion = currentBundle?.takeIf { it.appId == appId }?.version ?: 1
+        )
         val classifiedPhase = SovereignLoadingRouter.classifyPhase(actionId)
         if (classifiedPhase == SovereignRuntimeWaitingPhase.PQ_SIGNING_ATTESTATION) {
             isPqSigningOrExporting = true
@@ -4392,8 +4892,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         val wasPendingReinit = healthWipePendingReinit
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val result = activeClient.dispatchAction(
-                    appId = appId,
+                val result = activeClient.dispatchFencedWidgetAction(
+                    fence = fence,
                     actionId = actionId,
                     inputs = inputs,
                     searchQuery = searchQuery,
@@ -4406,6 +4906,15 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     } else if (classifiedPhase == SovereignRuntimeWaitingPhase.VISION_OCR_SENSOR_CAPTURE) {
                         isVisionOrSensorCapturing = false
                         activeWaitingDetail = null
+                    }
+                    val accepted = fence.acceptsCompletion(
+                        currentGeneration = opGenerationCounter.get(),
+                        activeAppId = activeApp?.appId,
+                        currentVersion = activeApp?.version
+                    )
+                    if (!accepted) {
+                        widgetRollbackSignal += 1
+                        return@withContext
                     }
                     healthWipePendingReinit = activeClient.vaultWipedPendingReinit
                     strongBoxBacked = activeClient.strongBoxBacked
@@ -4432,6 +4941,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         isVisionOrSensorCapturing = false
                         activeWaitingDetail = null
                     }
+                    widgetRollbackSignal += 1
                     healthWipePendingReinit = activeClient.vaultWipedPendingReinit
                     strongBoxBacked = activeClient.strongBoxBacked
                     lastOperationSucceeded = false
@@ -4471,6 +4981,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
 
     private fun rollbackApp(appId: String) {
         val activeClient = client ?: return
+        val turnGeneration = bumpOpGeneration()
         val wasPendingReinit = healthWipePendingReinit
         isAppBuildingOrMigrating = true
         activeWaitingDetail = "Unfolding previous verified micro-app snapshot..."
@@ -4481,6 +4992,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 withContext(Dispatchers.Main) {
                     isAppBuildingOrMigrating = false
                     activeWaitingDetail = null
+                    if (opGenerationCounter.get() != turnGeneration) return@withContext
                     healthWipePendingReinit = activeClient.vaultWipedPendingReinit
                     strongBoxBacked = activeClient.strongBoxBacked
                     if (wasPendingReinit && !healthWipePendingReinit) {
@@ -4489,7 +5001,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     lastOperationSucceeded = true
                     lastOperationFailed = false
                     apps = updatedList
-                    selectApp(reverted)
+                    selectApp(reverted, bumpGeneration = false)
                     voiceGuide.speakLocalReply("Rolled back ${reverted.name} to version ${reverted.version}.")
                 }
             } catch (err: Exception) {
@@ -4506,6 +5018,126 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         }
     }
 
+    private fun applyControlPreviewIntent(intent: Intent?) {
+        val flags = runCatching { applicationInfo?.flags ?: 0 }.getOrDefault(0)
+        @Suppress("DEPRECATION")
+        val rawExtra = intent?.extras?.get(EXTRA_CONTROL_PREVIEW_MODE)
+        if (rawExtra != null) {
+            controlPreviewSandboxMode = resolveControlPreviewIntentFlag(
+                rawValue = rawExtra,
+                applicationFlags = flags
+            )
+        }
+    }
+
+    private fun buildLiveVaultCheckpoints(bundles: List<MicroAppBundle>): List<FrostCheckpointEntry> =
+        bundles.filter { it.canRollback && it.appId != SEED_27_WIDGETS_APP_ID }.map { app ->
+            val targetVer = app.previousVersions.lastOrNull() ?: max(1, app.version - 1)
+            FrostCheckpointEntry(
+                id = "${app.appId}-v$targetVer",
+                label = "${app.name} · rollback to v$targetVer",
+                timestamp = "current v${app.version}",
+                state = TraceStepState.VERIFIED,
+                appId = app.appId,
+                targetVersion = targetVer.toLong()
+            )
+        }
+
+    private fun applyTestSeedIntent(intent: Intent?) {
+        if (!DeviceConditionBridge.isContextDebuggable(this)) return
+        val rawSeed = intent?.getStringExtra(DeviceConditionBridge.EXTRA_TEST_SEED)
+        val seed = resolveDebuggableTestSeed(
+            seed = rawSeed,
+            applicationFlags = runCatching { applicationInfo?.flags ?: 0 }.getOrDefault(0)
+        )
+        if (seed != null) {
+            loadTestSeed(seed)
+        }
+    }
+
+    internal fun loadTestSeed(seed: String) {
+        if (seed == DeviceConditionBridge.TEST_SEED_27_WIDGETS) {
+            val bundle = build27WidgetSeedBundle()
+            apps = listOf(bundle) + apps.filterNot { it.appId == bundle.appId }
+            selectApp(bundle)
+            lastOperationSucceeded = true
+            lastOperationFailed = false
+            statusMessage = "Seeded 28-widget substrate bundle."
+        }
+    }
+
+    private fun handleSeed27WidgetAction(
+        actionId: String,
+        inputs: Map<String, Any?>,
+        activeTab: String?
+    ) {
+        val current = activeRenderedState ?: build27WidgetSeedState()
+        val collections = current.collections.mapValues { it.value.toMutableList() }.toMutableMap()
+        val stateValues = current.stateValues.toMutableMap()
+
+        when (actionId) {
+            "apply_chip" -> {
+                val chip = inputs["chip"]?.toString().orEmpty()
+                if (chip.isNotEmpty()) {
+                    stateValues["selected_chip"] = chip
+                }
+            }
+            "move_task" -> {
+                val cardId = inputs["id"]?.toString()
+                val nextStatus = inputs["status"]?.toString()
+                if (cardId != null && nextStatus != null) {
+                    val tasks = collections["tasks"] ?: mutableListOf()
+                    for (i in tasks.indices) {
+                        if (tasks[i]["id"]?.toString() == cardId) {
+                            tasks[i] = tasks[i] + ("status" to nextStatus)
+                        }
+                    }
+                    collections["tasks"] = tasks
+                }
+            }
+            "add_task" -> {
+                val title = inputs["title"]?.toString()?.trim().orEmpty()
+                val status = inputs["status"]?.toString() ?: "To Do"
+                if (title.isNotEmpty()) {
+                    val tasks = collections["tasks"] ?: mutableListOf()
+                    tasks.add(mapOf("id" to "task-${tasks.size + 1}", "title" to title, "status" to status))
+                    collections["tasks"] = tasks
+                }
+            }
+            "review_card" -> {
+                val cardId = inputs["id"]?.toString()
+                val grade = (inputs["fsrs_grade"] as? Number)?.toInt() ?: 3
+                val cards = collections["cards"] ?: mutableListOf()
+                for (i in cards.indices) {
+                    if (cards[i]["id"]?.toString() == cardId) {
+                        val prevS = (cards[i]["stability_days"] as? Number)?.toDouble() ?: 1.0
+                        val nextS = if (grade == 1) 0.5 else prevS * (1.0 + grade * 0.4)
+                        cards[i] = cards[i] + mapOf(
+                            "stability_days" to nextS,
+                            "due_day" to "in ${nextS.toInt().coerceAtLeast(1)}d"
+                        )
+                    }
+                }
+                collections["cards"] = cards
+            }
+            else -> {
+                inputs.forEach { (k, v) -> stateValues[k] = v }
+            }
+        }
+
+        val updated = current.copy(
+            activeTabId = activeTab ?: current.activeTabId,
+            collections = collections,
+            stateValues = stateValues,
+            recordCounts = collections.mapValues { it.value.size }
+        )
+        activeRenderedState = updated
+        activeAppState = activeAppState + updated.stringStateValues
+        lastOperationSucceeded = true
+        lastOperationFailed = false
+        statusMessage = "Seed action '$actionId' applied locally."
+    }
+
     private fun handleHealthCryptographicWipeCompleted() {
         healthWipePendingReinit = true
         apps = emptyList()
@@ -4513,6 +5145,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         activeAppState = emptyMap()
         activeRenderedState = null
         ledger = defaultEmptyLedger()
+        ledgerMeasuredFromCore = false
         statusMessage = "Cryptographic panic-wipe complete (vault & hardware key erased)."
     }
 
@@ -4538,6 +5171,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     }
 
     companion object {
+        const val SEED_27_WIDGETS_APP_ID = "seed-27-widgets"
         const val EXTRA_OPEN_HEALTH_DIAGNOSTICS = "open_health_diagnostics"
         const val EXTRA_OPEN_INVISIBLE_FORCES = "design.selfware.substrate.EXTRA_OPEN_INVISIBLE_FORCES"
         const val EXTRA_OPEN_SINGULARITY_JOURNEY = "open_singularity_journey"
@@ -4675,11 +5309,273 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             isEureka = isEureka
         ).toExpressionState(isListening = voiceState is VoiceGuideState.Listening)
 
-        internal fun mapAndroidThermalStatus(status: Int): MobileThermalLevel = when (status) {
-            PowerManager.THERMAL_STATUS_NONE,
-            PowerManager.THERMAL_STATUS_LIGHT -> MobileThermalLevel.NOMINAL
-            PowerManager.THERMAL_STATUS_MODERATE -> MobileThermalLevel.FAIR
-            PowerManager.THERMAL_STATUS_SEVERE -> MobileThermalLevel.SERIOUS
+        internal fun resolveDebuggableTestSeed(seed: String?, applicationFlags: Int): String? {
+            if (!DeviceConditionBridge.isDebuggableFlags(applicationFlags)) return null
+            return seed?.trim()?.takeIf { it.isNotEmpty() }
+        }
+
+        internal fun resolveControlPreviewIntentFlag(rawValue: Any?, applicationFlags: Int): Boolean {
+            if (!DeviceConditionBridge.isDebuggableFlags(applicationFlags)) return false
+            return when (rawValue) {
+                is Boolean -> rawValue
+                is String -> rawValue.trim().lowercase(Locale.US) in setOf("true", "1", "yes", "preview")
+                is Number -> rawValue.toInt() != 0
+                else -> false
+            }
+        }
+
+        /**
+         * Routes inbound `Intent.ACTION_SEND` (`text/plain`) share payloads through the local
+         * `sw_mobile_airlock_sanitize_outbound_share` privacy airlock (`0 B` network egress).
+         */
+        internal fun sanitizeInboundSendPayload(
+            action: String?,
+            mimeType: String?,
+            sharedText: String?,
+            sharedSubject: String? = null
+        ): AirlockShareReport? {
+            if (action != Intent.ACTION_SEND) return null
+            val normalizedMime = mimeType?.trim()?.lowercase(Locale.US).orEmpty()
+            if (normalizedMime != "text/plain" && !normalizedMime.startsWith("text/plain;")) {
+                return null
+            }
+            val body = sharedText?.trim().orEmpty()
+            val subject = sharedSubject?.trim().orEmpty()
+            val combined = when {
+                subject.isNotEmpty() && body.isNotEmpty() -> "$subject — $body"
+                body.isNotEmpty() -> body
+                subject.isNotEmpty() -> subject
+                else -> return null
+            }
+            return SelfwareCoreJni.sanitizeOutboundShare(
+                text = combined,
+                stripExif = true,
+                stripUrlTrackers = true,
+                scrubPii = true,
+                blockOnSecrets = true
+            )
+        }
+
+        internal fun build27WidgetSeedBundle(): MicroAppBundle {
+            val json = """
+                {
+                  "app_id": "$SEED_27_WIDGETS_APP_ID",
+                  "name": "28-Widget Parity Lab",
+                  "version": 1,
+                  "accent_hex": "#7C3AED",
+                  "summary": "Deterministic 28-widget substrate fixture",
+                  "state": { "notes": "Seeded local note", "audio_cues": "true", "severity": "6" },
+                  "ui_tree": {
+                    "id": "root",
+                    "type": "VStack",
+                    "children": [
+                      {
+                        "id": "sb1",
+                        "type": "SearchBar",
+                        "placeholder": "Search 28 widgets...",
+                        "target_collection": "entries",
+                        "filter_fields": ["title", "notes"]
+                      },
+                      {
+                        "id": "chips1",
+                        "type": "SuggestionChips",
+                        "title": "Proactive Suggestions",
+                        "source_key": "proactive_chips",
+                        "max_chips": 3,
+                        "action_id": "apply_chip"
+                      },
+                      {
+                        "id": "tab1",
+                        "type": "TabGroup",
+                        "active_tab_id": "overview",
+                        "tabs": [
+                          {
+                            "id": "overview",
+                            "title": "Overview",
+                            "icon": "dashboard",
+                            "content": {
+                              "id": "ov-stack",
+                              "type": "VStack",
+                              "children": [
+                                {
+                                  "id": "c1",
+                                  "type": "Card",
+                                  "title": "Telemetry Card",
+                                  "children": [
+                                    {
+                                      "id": "gr1",
+                                      "type": "Grid",
+                                      "columns": 2,
+                                      "children": [
+                                        { "id": "txt1", "type": "Text", "text": "Zero-egress native substrate" },
+                                        { "id": "md1", "type": "Markdown", "text": "**KV:** `RotatedQ4_0`" }
+                                      ]
+                                    },
+                                    {
+                                      "id": "h1",
+                                      "type": "HStack",
+                                      "children": [
+                                        { "id": "m1", "type": "Metric", "title": "Focus Score", "value_key": "focus_score", "value": "94", "unit": "%" }
+                                      ]
+                                    },
+                                    { "id": "pb1", "type": "ProgressBar", "label": "Daily Goal", "value_key": "daily_goal", "goal": 100, "value": "75", "unit": "%" }
+                                  ]
+                                },
+                                {
+                                  "id": "lc1",
+                                  "type": "LineChart",
+                                  "title": "Latency",
+                                  "unit": "ms",
+                                  "points": [
+                                    { "label": "T1", "value": 18.0 },
+                                    { "label": "T2", "value": 14.0 }
+                                  ]
+                                },
+                                {
+                                  "id": "bc1",
+                                  "type": "BarChart",
+                                  "title": "Daily Sessions",
+                                  "collection": "entries",
+                                  "x_field": "date",
+                                  "y_field": "severity",
+                                  "max_bars": 7
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "id": "alt",
+                            "title": "Notes",
+                            "icon": "history",
+                            "content": { "id": "alt-txt", "type": "Text", "text": "Secondary tab content" }
+                          }
+                        ]
+                      },
+                      {
+                        "id": "fm1",
+                        "type": "Form",
+                        "title": "Quick Log",
+                        "action_id": "commit",
+                        "children": [
+                          { "id": "sl1", "type": "Slider", "label": "Severity", "field": "severity", "min": 1, "max": 10, "step": 1, "value": 6, "unit": "/10" },
+                          { "id": "ni1", "type": "NumberInput", "label": "Dose", "field": "dose_mg", "placeholder": "200", "min": 0, "max": 2000, "step": 50, "unit": "mg" },
+                          { "id": "sc1", "type": "SegmentedControl", "label": "Mode", "field": "mode", "options": ["Low", "Med", "High"], "selected": "Med" },
+                          { "id": "dp1", "type": "DatePicker", "label": "Timestamp", "field": "logged_at", "include_time": true },
+                          { "id": "ti1", "type": "TextInput", "title": "Notes", "state_key": "notes" },
+                          { "id": "tg1", "type": "Toggle", "title": "Voice Cues", "state_key": "audio_cues" },
+                          { "id": "bt1", "type": "Button", "title": "Save Entry", "action_id": "save" }
+                        ]
+                      },
+                      {
+                        "id": "chk1",
+                        "type": "Checklist",
+                        "title": "Daily Habits",
+                        "collection": "habits",
+                        "label_field": "label",
+                        "checked_field": "done",
+                        "toggle_action_id": "toggle_habit",
+                        "add_action_id": "add_habit"
+                      },
+                      {
+                        "id": "kb1",
+                        "type": "KanbanBoard",
+                        "title": "Sprint Board",
+                        "collection": "tasks",
+                        "title_field": "title",
+                        "status_field": "status",
+                        "columns": ["To Do", "In Progress", "Done"],
+                        "move_action_id": "move_task",
+                        "add_action_id": "add_task"
+                      },
+                      {
+                        "id": "fc1",
+                        "type": "FlashcardDeck",
+                        "title": "FSRS-5 Review Deck",
+                        "collection": "cards",
+                        "front_field": "front",
+                        "back_field": "back",
+                        "stability_field": "stability_days",
+                        "difficulty_field": "difficulty",
+                        "due_field": "due_day",
+                        "review_action_id": "review_card"
+                      },
+                      {
+                        "id": "ls1",
+                        "type": "List",
+                        "title": "Recent Logs",
+                        "items": [{ "id": "i1", "title": "Morning Check-In", "badge": "DONE" }]
+                      },
+                      {
+                        "id": "tb1",
+                        "type": "Table",
+                        "title": "Metrics Table",
+                        "columns": ["Metric", "Value"],
+                        "rows": [["KV Cache", "RotatedQ4_0"]]
+                      },
+                      { "id": "tm1", "type": "Timer", "title": "Focus Timer", "duration_seconds": 60 },
+                      { "id": "vp1", "type": "VoicePromptButton", "title": "Speak to Morph", "prompt": "Add hydration reminder" }
+                    ]
+                  }
+                }
+            """.trimIndent()
+            val bundle = SelfwareJsonParser.parseMicroAppBundle(json)
+            return bundle.copy(renderedState = build27WidgetSeedState())
+        }
+
+        internal fun build27WidgetSeedState(): RenderedAppState = RenderedAppState(
+            appId = SEED_27_WIDGETS_APP_ID,
+            version = 1,
+            accentHex = "#7C3AED",
+            activeTabId = "overview",
+            metrics = mapOf("focus_score" to "94"),
+            progress = mapOf("pb1" to 0.75, "daily_goal" to 0.75),
+            collections = mapOf(
+                "entries" to listOf(
+                    mapOf("id" to "e1", "date" to "Mon", "severity" to 4, "title" to "Warmup"),
+                    mapOf("id" to "e2", "date" to "Tue", "severity" to 7, "title" to "Deep Work")
+                ),
+                "habits" to listOf(
+                    mapOf("id" to "h1", "label" to "Hydrate 2L", "done" to true),
+                    mapOf("id" to "h2", "label" to "Evening Walk", "done" to false)
+                ),
+                "tasks" to listOf(
+                    mapOf("id" to "t1", "title" to "Verify 28 Widgets", "status" to "To Do"),
+                    mapOf("id" to "t2", "title" to "Audit Air-Gap", "status" to "In Progress")
+                ),
+                "cards" to listOf(
+                    mapOf(
+                        "id" to "c1",
+                        "front" to "What is FWHT KV compression ratio?",
+                        "back" to "3.56x with RotatedQ4_0",
+                        "stability_days" to 2.5,
+                        "difficulty" to 4.2,
+                        "due_day" to "today"
+                    ),
+                    mapOf(
+                        "id" to "c2",
+                        "front" to "What does Air-Gap Hard Lock enforce?",
+                        "back" to "0 B cloud egress verified by TrafficStats",
+                        "stability_days" to 4.0,
+                        "difficulty" to 3.8,
+                        "due_day" to "tomorrow"
+                    )
+                )
+            ),
+            stateValues = mapOf(
+                "proactive_chips" to listOf("Log Focus", "Review Cards", "Export Vault"),
+                "notes" to "Seeded local note",
+                "audio_cues" to true,
+                "severity" to 6
+            ),
+            recordCounts = mapOf("entries" to 2, "habits" to 2, "tasks" to 2, "cards" to 2)
+        )
+
+        internal fun mapAndroidThermalStatus(status: Int): MobileThermalLevel = when {
+            status < PowerManager.THERMAL_STATUS_NONE -> MobileThermalLevel.UNMEASURED
+            status == PowerManager.THERMAL_STATUS_NONE ||
+                status == PowerManager.THERMAL_STATUS_LIGHT -> MobileThermalLevel.NOMINAL
+            status == PowerManager.THERMAL_STATUS_MODERATE -> MobileThermalLevel.FAIR
+            status == PowerManager.THERMAL_STATUS_SEVERE -> MobileThermalLevel.SERIOUS
             else -> MobileThermalLevel.CRITICAL
         }
 
@@ -4703,10 +5599,10 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             airGapLocked = true,
             cloudBytesSent = 0L,
             lanBytesSent = 0L,
-            kvPrecision = KvPrecision.ROTATED_Q4_0,
-            kvCacheBytes = 0L,
-            kvCompressionRatio = 3.56,
-            vaultEncrypted = true,
+            kvPrecision = null,
+            kvCacheBytes = null,
+            kvCompressionRatio = null,
+            vaultEncrypted = null,
             activeModels = emptyList()
         )
     }

@@ -677,7 +677,7 @@ unsafe fn vec_dot_iq2_xxs_f32_neon(w_raw: &[u8], x: &[f32], n_blocks: usize) -> 
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_iq2_xxs_f32_avx512(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f32 {
     use std::arch::x86_64::*;
     let mut vtotal = _mm512_setzero_ps();
@@ -906,7 +906,7 @@ unsafe fn vec_dot_iq2_xs_f32_neon(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_iq2_xs_f32_avx512(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f32 {
     use std::arch::x86_64::*;
     let mut vtotal = _mm512_setzero_ps();
@@ -1163,7 +1163,7 @@ unsafe fn vec_dot_iq2_s_f32_neon(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f3
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_iq2_s_f32_avx512(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f32 {
     use std::arch::x86_64::*;
     let mut vtotal = _mm512_setzero_ps();
@@ -1418,7 +1418,7 @@ unsafe fn vec_dot_iq3_xxs_f32_neon(w_raw: &[u8], x: &[f32], n_blocks: usize) -> 
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_iq3_xxs_f32_avx512(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f32 {
     use std::arch::x86_64::*;
     let mut vtotal = _mm512_setzero_ps();
@@ -1646,7 +1646,7 @@ unsafe fn vec_dot_iq1_s_f32_neon(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f3
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_iq1_s_f32_avx512(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f32 {
     use std::arch::x86_64::*;
     let mut vtotal = _mm512_setzero_ps();
@@ -1987,7 +1987,7 @@ unsafe fn vec_dot_iq1_m_f32_neon(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f3
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 unsafe fn vec_dot_iq1_m_f32_avx512(w_raw: &[u8], x: &[f32], n_blocks: usize) -> f32 {
     use std::arch::x86_64::*;
     let mut vtotal = _mm512_setzero_ps();

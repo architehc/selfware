@@ -508,9 +508,41 @@ fn resolve_missing_path(path: &Path) -> Result<PathBuf> {
     ))
 }
 
+fn is_forbidden_credential_component_name(name: &std::ffi::OsStr) -> bool {
+    let Some(s) = name.to_str() else {
+        return false;
+    };
+    let lower = s.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        ".ssh"
+            | ".aws"
+            | ".gnupg"
+            | ".kube"
+            | ".docker"
+            | ".azure"
+            | ".netrc"
+            | ".npmrc"
+            | ".pypirc"
+    ) || crate::tools::container::validation::is_host_bind_env_or_secrets_segment(&lower)
+}
+
+fn has_forbidden_multi_segment_credential_components(normals: &[&std::ffi::OsStr]) -> bool {
+    normals.windows(2).any(|w| {
+        let (Some(a), Some(b)) = (w[0].to_str(), w[1].to_str()) else {
+            return false;
+        };
+        (a.eq_ignore_ascii_case(".config") && b.eq_ignore_ascii_case("gcloud"))
+            || (a.eq_ignore_ascii_case("library") && b.eq_ignore_ascii_case("keychains"))
+    })
+}
+
 /// Return `true` when `path` contains any `Component::Normal` matching a
 /// private discovery directory name (`.claude`, `.codex`, `.agents`, `.qwen`,
-/// `.superpowers`, `.git`, `.selfware`, case-insensitively), except for:
+/// `.superpowers`, `.git`, `.selfware`) or a credential/secret segment (`.ssh`,
+/// `.aws`, `.gnupg`, `.kube`, `.docker`, `.azure`, `.netrc`, `.npmrc`, `.pypirc`,
+/// `.env`, `.env.*`, `*.env`, `secrets`, plus adjacent `.config/gcloud` and
+/// `Library/Keychains`), case-insensitively, except for:
 /// - `allow_tool_results_read`: exact lowercase `.selfware/tool_results/...`
 /// - `allow_new_git_dir`: exact lowercase `.git` as the final component
 pub(crate) fn path_has_forbidden_private_discovery_component(
@@ -526,7 +558,14 @@ pub(crate) fn path_has_forbidden_private_discovery_component(
         })
         .collect();
 
+    if has_forbidden_multi_segment_credential_components(&normals) {
+        return true;
+    }
+
     for (idx, &name) in normals.iter().enumerate() {
+        if is_forbidden_credential_component_name(name) {
+            return true;
+        }
         if !crate::safety::source_context::is_private_discovery_dir_name(name) {
             continue;
         }
@@ -565,7 +604,7 @@ impl PathValidator {
     /// Canonicalize and check a file path for safety (read/inspect policy;
     /// allows reading spilled tool outputs under `<workspace>/.selfware/tool_results/**`).
     pub fn validate(&self, path: &str) -> Result<()> {
-        self.validate_impl(path, false, true)
+        self.validate_impl(path, false, true, false)
     }
 
     /// Canonicalize and check a mutation target path (write/edit/delete/patch/worktree).
@@ -574,7 +613,14 @@ impl PathValidator {
     /// is refused so model-facing mutating tools cannot forge or overwrite spilled
     /// tool outputs.
     pub fn validate_for_write(&self, path: &str) -> Result<()> {
-        self.validate_impl(path, false, false)
+        self.validate_impl(path, false, false, false)
+    }
+
+    /// Canonicalize and check a file/symlink unlink target without following a final
+    /// symlink (so dangling symlinks inside allowed workspace directories can be
+    /// unlinked while intermediate symlinks and denied/protected paths stay enforced).
+    pub fn validate_for_unlink(&self, path: &str) -> Result<()> {
+        self.validate_impl(path, false, false, true)
     }
 
     /// Canonicalize and check a directory-creation path (e.g. `mkdir .git`).
@@ -585,7 +631,7 @@ impl PathValidator {
     /// or symlinks), nested `.git/...` paths, and alternate-case `.GIT` spellings
     /// remain refused.
     pub(crate) fn validate_for_dir_create(&self, path: &str) -> Result<()> {
-        self.validate_impl(path, true, false)
+        self.validate_impl(path, true, false, false)
     }
 
     fn validate_impl(
@@ -593,6 +639,7 @@ impl PathValidator {
         path: &str,
         allow_new_git_dir: bool,
         allow_tool_results_read: bool,
+        for_unlink: bool,
     ) -> Result<()> {
         // SECURITY: Reject null bytes early — they can truncate paths at the OS/C-library
         // boundary, allowing an attacker to bypass later validation checks.
@@ -695,53 +742,100 @@ impl PathValidator {
         // Try to open with O_NOFOLLOW and resolve from the fd directly.
         // This prevents attackers from swapping a file with a symlink between
         // the time we check the path and the time we open it.
-        let canonical = match open_nofollow_and_resolve(&resolved) {
-            Ok(real_path) => real_path,
-            Err(e) if e.raw_os_error() == Some(ELOOP) => {
-                // O_NOFOLLOW returns ELOOP for symlinks
-                let safe_target = self.check_symlink_safety(&resolved)?;
-                canonicalize_or_fail(&safe_target)?
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // If it doesn't exist, check parent atomically
-                if let Some(parent) = resolved.parent() {
-                    match open_nofollow_and_resolve(parent) {
-                        Ok(real_parent) => {
-                            real_parent.join(resolved.file_name().unwrap_or_default())
-                        }
-                        Err(e) if e.raw_os_error() == Some(ELOOP) => {
-                            let safe_parent = self.check_symlink_safety(parent)?;
-                            canonicalize_or_fail(&safe_parent)?
-                                .join(resolved.file_name().unwrap_or_default())
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            // Parent (and possibly higher ancestors) don't exist yet.
-                            // Resolve from the deepest existing ancestor so tools that
-                            // create nested directories can still be validated safely.
-                            resolve_missing_path(&resolved)?
-                        }
-                        Err(_) => {
-                            return Err(SelfwareError::Safety(
-                                SafetyError::PathCanonicalizationFailed {
-                                    path: resolved.display().to_string(),
-                                },
-                            ))
-                        }
-                    }
-                } else {
+        // For `for_unlink` on a final symlink component (including a dangling
+        // symlink), resolve the parent directory without following the final link.
+        let resolve_unlink_symlink_parent = || -> Result<PathBuf> {
+            let Some(parent) = resolved.parent() else {
+                return Err(SelfwareError::Safety(
+                    SafetyError::PathCanonicalizationFailed {
+                        path: resolved.display().to_string(),
+                    },
+                ));
+            };
+            let parent_probe = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            let real_parent = match open_nofollow_and_resolve(parent_probe) {
+                Ok(rp) => rp,
+                Err(pe) if pe.raw_os_error() == Some(ELOOP) => {
+                    let safe_parent = self.check_symlink_safety(parent_probe)?;
+                    canonicalize_or_fail(&safe_parent)?
+                }
+                Err(_) => {
                     return Err(SelfwareError::Safety(
                         SafetyError::PathCanonicalizationFailed {
                             path: resolved.display().to_string(),
                         },
                     ));
                 }
-            }
-            Err(_) => {
-                return Err(SelfwareError::Safety(
-                    SafetyError::PathCanonicalizationFailed {
-                        path: resolved.display().to_string(),
-                    },
-                ))
+            };
+            Ok(real_parent.join(resolved.file_name().unwrap_or_default()))
+        };
+
+        let canonical = if for_unlink
+            && std::fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            resolve_unlink_symlink_parent()?
+        } else {
+            match open_nofollow_and_resolve(&resolved) {
+                Ok(real_path) => real_path,
+                Err(e) if e.raw_os_error() == Some(ELOOP) => {
+                    // O_NOFOLLOW returns ELOOP for symlinks. For unlink of a final symlink
+                    // component (including a dangling symlink), validate its parent directory
+                    // without following the final symlink target.
+                    let final_is_symlink = for_unlink
+                        && std::fs::symlink_metadata(&resolved)
+                            .is_ok_and(|m| m.file_type().is_symlink());
+                    if final_is_symlink {
+                        resolve_unlink_symlink_parent()?
+                    } else {
+                        let safe_target = self.check_symlink_safety(&resolved)?;
+                        canonicalize_or_fail(&safe_target)?
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // If it doesn't exist, check parent atomically
+                    if let Some(parent) = resolved.parent() {
+                        match open_nofollow_and_resolve(parent) {
+                            Ok(real_parent) => {
+                                real_parent.join(resolved.file_name().unwrap_or_default())
+                            }
+                            Err(e) if e.raw_os_error() == Some(ELOOP) => {
+                                let safe_parent = self.check_symlink_safety(parent)?;
+                                canonicalize_or_fail(&safe_parent)?
+                                    .join(resolved.file_name().unwrap_or_default())
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                // Parent (and possibly higher ancestors) don't exist yet.
+                                // Resolve from the deepest existing ancestor so tools that
+                                // create nested directories can still be validated safely.
+                                resolve_missing_path(&resolved)?
+                            }
+                            Err(_) => {
+                                return Err(SelfwareError::Safety(
+                                    SafetyError::PathCanonicalizationFailed {
+                                        path: resolved.display().to_string(),
+                                    },
+                                ))
+                            }
+                        }
+                    } else {
+                        return Err(SelfwareError::Safety(
+                            SafetyError::PathCanonicalizationFailed {
+                                path: resolved.display().to_string(),
+                            },
+                        ));
+                    }
+                }
+                Err(_) => {
+                    return Err(SelfwareError::Safety(
+                        SafetyError::PathCanonicalizationFailed {
+                            path: resolved.display().to_string(),
+                        },
+                    ))
+                }
             }
         };
         let canonical_str = strip_unc_prefix(&canonical.to_string_lossy());
@@ -1214,6 +1308,116 @@ impl PathValidator {
     /// cannot see. File tools never create, replace or unlink a `.git`
     /// entry; git does (worktree / submodule commands via the git tools).
     #[cfg(unix)]
+    pub fn open_parent_dir_for_unlink(
+        &self,
+        path: &str,
+    ) -> Result<(std::fs::File, std::ffi::OsString)> {
+        use std::path::Component;
+
+        self.validate_for_unlink(path)?;
+        let target = self.absolute(path);
+        let name = match target.components().next_back() {
+            Some(Component::Normal(n)) => n.to_os_string(),
+            _ => {
+                return Err(SelfwareError::Safety(
+                    SafetyError::PathCanonicalizationFailed {
+                        path: target.display().to_string(),
+                    },
+                ));
+            }
+        };
+        if name
+            .to_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case(".git"))
+        {
+            return Err(SelfwareError::Safety(SafetyError::BlockedPath {
+                path: path.to_string(),
+            }));
+        }
+        #[cfg(test)]
+        run_after_lexical_validate_hook();
+
+        let parent = match target.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+
+        // Walk relative ancestor components beneath the workspace or concrete
+        // allowed root using `openat(O_DIRECTORY | O_NOFOLLOW)` so intermediate
+        // symlinked directories inside the root fail closed, while system root
+        // firmlinks/symlinks above the root (e.g. macOS `/var -> /private/var`)
+        // continue to resolve cleanly.
+        let mut candidate_roots: Vec<PathBuf> = vec![self.working_dir.clone()];
+        if let Ok(canon_wd) = self.working_dir.canonicalize() {
+            if canon_wd != self.working_dir {
+                candidate_roots.push(canon_wd);
+            }
+        }
+        for pat in &self.config.allowed_paths {
+            let stripped = pat
+                .strip_suffix("/**")
+                .or_else(|| pat.strip_suffix("\\**"))
+                .unwrap_or(pat.as_str());
+            if !stripped.is_empty()
+                && stripped != "/"
+                && !stripped.contains(['*', '?', '['])
+                && Path::new(stripped).is_absolute()
+            {
+                let pb = PathBuf::from(stripped);
+                if let Ok(canon_pb) = pb.canonicalize() {
+                    if !candidate_roots.contains(&canon_pb) {
+                        candidate_roots.push(canon_pb);
+                    }
+                }
+                if !candidate_roots.contains(&pb) {
+                    candidate_roots.push(pb);
+                }
+            }
+        }
+        let best_anchor = candidate_roots
+            .into_iter()
+            .filter_map(|root| {
+                let rel = parent.strip_prefix(&root).ok()?;
+                if rel
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+                {
+                    Some((root.components().count(), root, rel.to_path_buf()))
+                } else {
+                    None
+                }
+            })
+            .max_by_key(|(depth, _, _)| *depth);
+
+        if let Some((_, anchor_root, rel_tail)) = best_anchor {
+            let mut dir = open_dir(&anchor_root)?;
+            for comp in rel_tail.components() {
+                if let Component::Normal(seg) = comp {
+                    dir = openat_dir_nofollow(&dir, seg).map_err(|e| {
+                        if e.raw_os_error() == Some(ELOOP) {
+                            SelfwareError::Safety(SafetyError::BlockedPath {
+                                path: format!(
+                                    "{} (refusing symlinked intermediate directory '{}')",
+                                    target.display(),
+                                    Path::new(seg).display()
+                                ),
+                            })
+                        } else {
+                            e.into()
+                        }
+                    })?;
+                }
+            }
+            let real_parent = fd_real_path(&dir, &parent)?;
+            self.validate_for_unlink(&real_parent.join(&name).to_string_lossy())?;
+            return Ok((dir, name));
+        }
+
+        open_parent_dir_fd(&target, false, &|real: &Path| {
+            self.validate_for_unlink(&real.to_string_lossy())
+        })
+    }
+
     pub fn open_parent_dir(
         &self,
         path: &str,
@@ -1278,6 +1482,7 @@ impl PathValidator {
                 "/etc/passwd",
                 "/etc/shadow",
                 "/etc/sudoers",
+                "/etc/ssh/",
                 "/root/",
                 "/proc/",
                 "/sys/",
@@ -1292,12 +1497,33 @@ impl PathValidator {
                 }
             }
 
+            let lexical_target = lexical_normalize_path(&resolved_target);
+            if path_has_forbidden_private_discovery_component(&resolved_target, false, false)
+                || path_has_forbidden_private_discovery_component(&lexical_target, false, false)
+            {
+                return Err(SelfwareError::Safety(SafetyError::SymlinkProtectedTarget {
+                    symlink: path.display().to_string(),
+                    target: target_str.to_string(),
+                }));
+            }
+
             current = resolved_target;
         }
 
         if visited.len() >= max_depth {
             return Err(SelfwareError::Safety(SafetyError::SymlinkChainTooDeep {
                 path: path.display().to_string(),
+            }));
+        }
+
+        if path_has_forbidden_private_discovery_component(&current, false, false)
+            || current.canonicalize().ok().is_some_and(|canon| {
+                path_has_forbidden_private_discovery_component(&canon, false, false)
+            })
+        {
+            return Err(SelfwareError::Safety(SafetyError::SymlinkProtectedTarget {
+                symlink: path.display().to_string(),
+                target: current.display().to_string(),
             }));
         }
 

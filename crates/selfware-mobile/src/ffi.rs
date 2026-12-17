@@ -16,6 +16,7 @@ use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -27,6 +28,14 @@ use crate::assistant::{
     AssistantTurnRequest, DEFAULT_BURNABLE_THREAD_TTL_SECS,
 };
 use crate::clarification::{apply_clarification_choice, detect_ambiguity, AmbiguityDomain};
+use crate::ed25519_mesh::{
+    build_approval_decision_transcript, build_pair_transcript, build_paired_ack_transcript,
+    build_poll_approvals_transcript, canonicalize_hardware_key_provenance, ct_eq,
+    ed25519_fingerprint_hex, ed25519_public_key, ed25519_sign, ed25519_verify, hex_decode,
+    hex_decode_exact, hex_encode, hmac_sha256, p256_normalize_uncompressed_pubkey,
+    p256_verify_sha256, totp_6digit, HardwareBiometricAttestationProof, MeshPairingUri,
+    BIOMETRIC_ALG_P256_ECDSA_SHA256, DEFAULT_TOTP_STEP_SECS,
+};
 use crate::endpoint_local_stack_enablement::{
     evaluate_bind_workload_routing_matrix, evaluate_configure_and_register_endpoint,
     evaluate_connect_openrouter_catalog, evaluate_discover_and_probe_endpoints,
@@ -69,7 +78,8 @@ use crate::medical_templates::{
     ClinicalTierProbeInput, MedicalTemplateError, MedicalTemplateId, PediatricFeverMedication,
 };
 use crate::micro_app::{
-    validate_app_id, validate_micro_app_bundle, AmbientCurveBackdrop, MicroAppBundle, SwlAction,
+    build_widget_action_payload, validate_app_id, validate_micro_app_bundle, AmbientCurveBackdrop,
+    MicroAppBundle, SwlAction, WidgetActionBuildRequest,
 };
 use crate::migrations::{
     MigrationEngine, MigrationOptions, VaultHealthStatus, VaultMigrationReport,
@@ -100,21 +110,24 @@ use crate::pq_identity::{
     PqPortableBackupEnvelope,
 };
 use crate::privacy::{
-    check_ssrf_metadata_url, contains_disallowed_secret_or_config_export,
-    evaluate_sacred_space_policy_for_turn, find_pinned_model, is_desktop_only_model,
-    permission_guide_plain_language_with_mode, plain_language_cards_for_device,
-    sacred_space_disclaimer_payload, scan_json_value_for_ssrf_metadata, EgressPurpose,
-    PrivacyLedger, PrivacyMode, SafePolicyDecision, HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER,
+    airlock_sanitize_outbound_share, check_ssrf_metadata_url, classify_endpoint_privacy_tier,
+    contains_disallowed_secret_or_config_export, evaluate_sacred_space_policy_for_turn,
+    find_pinned_model, is_desktop_only_model, permission_guide_plain_language_with_mode,
+    plain_language_cards_for_device, sacred_space_disclaimer_payload,
+    scan_json_value_for_ssrf_metadata, AirGapPolicyController, AirlockShareRequest, EgressPurpose,
+    EndpointPrivacyTier, NetworkSocketOutcome, PrivacyLedger, PrivacyMode, SafePolicyDecision,
+    StrictPrivacySnapshot, HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER,
 };
 use crate::runtime::{
-    current_unix_ms, execute_action_with_peripherals, render_app_state, ActionDispatchRequest,
-    RuntimeError,
+    current_unix_ms, execute_action_with_peripherals, execute_fenced_action_with_peripherals,
+    render_app_state, ActionDispatchRequest, FencedActionDispatchRequest, RuntimeError,
 };
+use crate::seeker_preflight::{seeker_tx_preflight, SeekerTxPreflightRequest};
 use crate::social_airlock::{
     prepare_outbound_share, strip_image_metadata_bytes, OutboundShareRequest, SocialAirlockEngine,
     SocialChannel, SocialFetchRequest, SocialReadOnlyGrant, DEFAULT_MAX_ITEMS_PER_PULL,
 };
-use crate::vault::EncryptedVault;
+use crate::vault::{EncryptedVault, EnrolledHardwareBiometricRecord, VaultPairedMeshSession};
 use crate::voice_router::{
     build_phone_tooling_prompt_with_policy_and_metadata_at, classify_device_group_id_with_hints,
     default_mapped_tools_for_interface, functiongemma_tool_request_payload,
@@ -337,6 +350,8 @@ struct SwMobileHandleInner {
     drain_cv: Condvar,
     cancel_epoch: AtomicU64,
     cancel_flag: Arc<AtomicBool>,
+    app_in_foreground_atomic: AtomicBool,
+    air_gap_controller: AirGapPolicyController,
     urgent_lifecycle_state: AtomicU8,
     urgent_thermal_code: AtomicU8,
     pending_urgent_sync: AtomicBool,
@@ -352,6 +367,8 @@ impl SwMobileHandleInner {
             ThermalState::Serious => 2,
             ThermalState::Critical => 3,
         };
+        let air_gap_controller =
+            AirGapPolicyController::for_mode(runtime_state.ledger.privacy_mode);
         let cancel_flag = Arc::new(AtomicBool::new(false));
         runtime_state
             .neural
@@ -364,6 +381,8 @@ impl SwMobileHandleInner {
             drain_cv: Condvar::new(),
             cancel_epoch: AtomicU64::new(0),
             cancel_flag,
+            app_in_foreground_atomic: AtomicBool::new(true),
+            air_gap_controller,
             urgent_lifecycle_state: AtomicU8::new(0),
             urgent_thermal_code: AtomicU8::new(initial_thermal_code),
             pending_urgent_sync: AtomicBool::new(false),
@@ -545,6 +564,7 @@ fn apply_urgent_posture_to_state(inner: &SwMobileHandleInner, state: &mut Mobile
         _ => ThermalState::Critical,
     };
     state.device_profile.thermal_state = new_thermal;
+    state.device_profile.thermal_measured = true;
     if new_thermal == ThermalState::Critical {
         let _ = state.neural.on_memory_warning();
         state.active_tier = ModelTier::Tier1RouterOnly;
@@ -553,6 +573,9 @@ fn apply_urgent_posture_to_state(inner: &SwMobileHandleInner, state: &mut Mobile
     }
 
     if lc >= 2 {
+        inner
+            .app_in_foreground_atomic
+            .store(false, Ordering::Release);
         state.last_event = LifecycleEvent::Background;
         state.app_in_foreground = false;
         let MobileRuntimeState {
@@ -588,6 +611,9 @@ fn apply_urgent_posture_to_state(inner: &SwMobileHandleInner, state: &mut Mobile
             state.active_model_loaded = false;
         }
     } else if lc == 0 && state.last_event == LifecycleEvent::Background {
+        inner
+            .app_in_foreground_atomic
+            .store(true, Ordering::Release);
         state.last_event = LifecycleEvent::Foreground;
         state.app_in_foreground = true;
         let _ = state.neural.on_foreground();
@@ -1764,6 +1790,7 @@ fn execute_voice_command_ffi(
 
                 Ok(json!({
                     "ok": true,
+                    "op_generation": committed.op_generation,
                     "tool": tool,
                     "inference_mode": overall_mode,
                     "command": route_outcome.command,
@@ -1850,6 +1877,7 @@ fn execute_voice_command_ffi(
 
                 Ok(json!({
                     "ok": true,
+                    "op_generation": committed.op_generation,
                     "tool": tool,
                     "inference_mode": overall_mode,
                     "command": route_outcome.command,
@@ -2136,6 +2164,8 @@ fn execute_voice_command_ffi(
                     "command": route_outcome.command,
                     "router_telemetry": route_outcome.telemetry,
                     "airgapped": is_airgapped,
+                    "whole_app_zero_egress_verified": state.ledger.whole_app_zero_egress_verified,
+                    "strict_snapshot": StrictPrivacySnapshot::from_ledger(&state.ledger),
                     "ledger": state.ledger,
                     "persona_id": persona_out.persona_id,
                     "persona_caption": persona_out.caption,
@@ -2309,6 +2339,10 @@ fn execute_voice_command_ffi(
             }
             MobileToolName::DiagnoseEnvironment => {
                 let scope = args.get("scope").and_then(Value::as_str).unwrap_or("all");
+                let hw = probe_host_device_profile(state.ledger.privacy_mode);
+                apply_foreground_profile_refresh(&mut state.device_profile, &hw);
+                let (thermal_measured, thermal_state) =
+                    diagnose_environment_thermal_fields(hw.thermal_measured, hw.thermal_state);
                 Ok(json!({
                     "ok": true,
                     "tool": tool,
@@ -2318,7 +2352,9 @@ fn execute_voice_command_ffi(
                     "scope": scope,
                     "airgapped": state.ledger.is_airgapped(),
                     "app_in_foreground": state.app_in_foreground,
-                    "thermal_state": state.device_profile.thermal_state,
+                    "thermal_measured": thermal_measured,
+                    "thermal_state": thermal_state,
+                    "ram_measured": state.device_profile.ram_measured,
                     "available_ram_mb": state.device_profile.available_ram_mb,
                     "verified_models": state.ledger.verified_models,
                     "installed_micro_apps": existing_ids.len(),
@@ -2370,11 +2406,8 @@ fn execute_voice_command_ffi(
                 }))
             }
             MobileToolName::RecommendModel => {
-                let mut profile = state.device_profile.clone();
-                if let Some(ram_mb) = args.get("ram_mb").and_then(Value::as_u64) {
-                    profile.available_ram_mb = ram_mb;
-                }
-                let plan = plan_mobile_runtime(&profile);
+                let refreshed = probe_host_device_profile(state.ledger.privacy_mode);
+                let plan = build_recommend_model_plan(&state.device_profile, &refreshed, &args);
                 Ok(json!({
                     "ok": true,
                     "tool": tool,
@@ -2691,8 +2724,15 @@ pub unsafe extern "C" fn sw_mobile_dispatch_action(
                 false,
             ));
         }
-        let req: ActionDispatchRequest = serde_json::from_value(payload_val.clone())
-            .map_err(|e| format!("invalid action payload JSON: {e}"))?;
+        let mut fenced: FencedActionDispatchRequest =
+            serde_json::from_value(payload_val.clone())
+                .map_err(|e| format!("invalid action payload JSON: {e}"))?;
+        if fenced.app_id.is_none() {
+            if let Some(exp_app) = payload_val.get("expected_app_id").and_then(Value::as_str) {
+                fenced.app_id = Some(exp_app.to_string());
+            }
+        }
+        let req = &fenced.request;
         if is_elder_shield {
             if let Err(crate::medical_templates::MedicalTemplateError::HalFirewallBlocked {
                 target,
@@ -2736,23 +2776,14 @@ pub unsafe extern "C" fn sw_mobile_dispatch_action(
         let bundle = state.vault.load_bundle(app_id).map_err(|e| e.to_string())?;
         let is_foreground = state.last_event != LifecycleEvent::Background;
         let privacy_mode = state.ledger.privacy_mode;
-        if payload_val.get("expected_app_id").is_some()
-            || payload_val.get("expected_version").is_some()
-            || payload_val.get("op_generation").is_some()
+        if fenced.app_id.is_some()
+            || fenced.expected_version.is_some()
+            || fenced.op_generation.is_some()
         {
-            let target_app = payload_val
-                .get("expected_app_id")
-                .and_then(Value::as_str)
-                .unwrap_or(app_id);
-            let req_ver = payload_val
-                .get("expected_version")
-                .and_then(Value::as_u64)
-                .unwrap_or(bundle.version);
-            let req_gen = payload_val
-                .get("op_generation")
-                .and_then(Value::as_u64)
-                .unwrap_or(current_op_gen);
-            let env = match crate::micro_app::ValidatedActionEnvelope::new(
+            let target_app = fenced.app_id.as_deref().unwrap_or(app_id);
+            let req_ver = fenced.expected_version.unwrap_or(bundle.version);
+            let req_gen = fenced.op_generation.unwrap_or(current_op_gen);
+            if let Err(err) = crate::micro_app::ValidatedActionEnvelope::new(
                 req_gen,
                 target_app,
                 req_ver,
@@ -2760,22 +2791,9 @@ pub unsafe extern "C" fn sw_mobile_dispatch_action(
                 req.inputs.clone(),
                 privacy_mode,
             ) {
-                Ok(e) => e,
-                Err(err) => {
-                    return Ok(json!({
-                        "ok": false,
-                        "error": err.to_string(),
-                        "error_code": "action_completion_mismatch",
-                        "op_generation": current_op_gen,
-                        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
-                    }));
-                }
-            };
-            if let Err(err) = env.validate_completion_target(app_id, bundle.version, current_op_gen)
-            {
                 return Ok(json!({
                     "ok": false,
-                    "error": err.to_string(),
+                    "error": format!("action fence mismatch: {err}"),
                     "error_code": "action_completion_mismatch",
                     "op_generation": current_op_gen,
                     "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
@@ -2788,10 +2806,11 @@ pub unsafe extern "C" fn sw_mobile_dispatch_action(
                 ref mut peripherals,
                 ..
             } = *state;
-            execute_action_with_peripherals(
+            execute_fenced_action_with_peripherals(
                 vault,
                 &bundle,
-                &req,
+                &fenced,
+                Some(current_op_gen),
                 Some(peripherals),
                 current_unix_ms(),
                 is_foreground,
@@ -2805,6 +2824,13 @@ pub unsafe extern "C" fn sw_mobile_dispatch_action(
                 "rendered_state": result.rendered_state,
                 "spoken_reply": result.spoken_reply,
                 "export_path": result.export_path,
+                "op_generation": current_op_gen,
+                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            })),
+            Err(RuntimeError::StaleActionFence { reason }) => Ok(json!({
+                "ok": false,
+                "error": format!("stale or mismatched action completion fence rejected: {reason}"),
+                "error_code": "action_completion_mismatch",
                 "op_generation": current_op_gen,
                 "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
             })),
@@ -2826,6 +2852,30 @@ pub unsafe extern "C" fn sw_mobile_dispatch_action(
             })),
             Err(err) => Err(err.to_string()),
         }
+    })
+}
+
+/// Deterministically construct and validate canonical `ActionDispatchRequest` JSON for interactive
+/// UI widgets (`KanbanBoard`, `FlashcardDeck`, `Checklist`, `Form`, `Slider`, `Toggle`,
+/// `SegmentedControl`, `Button`, etc.) with `(op_generation, app_id, expected_version)` fencing (`P1 #7`).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON C string (or `NULL`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_build_widget_action_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str_capped(request_json_utf8, MAX_MESH_FFI_JSON_BYTES)?;
+        let req: WidgetActionBuildRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid widget action build request JSON: {e}"))?;
+        for (k, v) in &req.inputs {
+            screen_text_input(k)?;
+            screen_json_input(v)?;
+        }
+        let built = build_widget_action_payload(&req).map_err(|e| e.to_string())?;
+        serde_json::to_value(built).map_err(|e| e.to_string())
     })
 }
 
@@ -3022,6 +3072,7 @@ fn execute_build_or_edit_micro_app_ffi(
 
         Ok(json!({
             "ok": true,
+            "op_generation": committed.op_generation,
             "inference_mode": committed.inference_mode,
             "builder_telemetry": committed.builder_telemetry,
             "bundle": committed.envelope.bundle,
@@ -3030,6 +3081,31 @@ fn execute_build_or_edit_micro_app_ffi(
             "rendered_state": rendered_state
         }))
     })
+}
+
+/// Atomically cancel an in-flight operation (`operation_id == 0` cancels all active operations on `handle`).
+///
+/// Lock-free on `MobileRuntimeState`: never blocks even when neural prefill/decode is running.
+/// Returns `0` on success, `-1` on invalid/null/destroying handle.
+///
+/// # Safety
+/// - `handle` must be `NULL` or a pointer previously returned by [`sw_mobile_init`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_cancel_operation(
+    handle: *mut SwMobileHandle,
+    operation_id: u64,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let Ok(op_guard) = ScopedFfiOpGuard::from_mut_handle(handle) else {
+            return -1;
+        };
+        let _ = operation_id;
+        op_guard.inner.op_generation.fetch_add(1, Ordering::SeqCst);
+        op_guard.inner.cancel_epoch.fetch_add(1, Ordering::SeqCst);
+        op_guard.inner.cancel_flag.store(true, Ordering::SeqCst);
+        0
+    }));
+    result.unwrap_or(-1)
 }
 
 /// List all Micro-Apps persisted in the encrypted vault as JSON.
@@ -3151,10 +3227,391 @@ pub unsafe extern "C" fn sw_mobile_rollback_micro_app(
 pub unsafe extern "C" fn sw_mobile_privacy_ledger_json(handle: *mut SwMobileHandle) -> *mut c_char {
     json_ffi_boundary(|| {
         let state = lock_handle(handle)?;
+        let strict_snapshot = StrictPrivacySnapshot::from_ledger(&state.ledger);
         Ok(json!({
             "ok": true,
             "airgapped": state.ledger.is_airgapped(),
+            "hard_locked": state._op_guard.inner.air_gap_controller.is_hard_locked(),
+            "active_transfers": state._op_guard.inner.air_gap_controller.active_transfers(),
+            "whole_app_zero_egress_verified": state.ledger.whole_app_zero_egress_verified,
+            "strict_snapshot": strict_snapshot,
             "ledger": state.ledger
+        }))
+    })
+}
+
+/// Record actual network socket outcomes (TX/RX bytes, HTTP status, blocked redirect/DNS rebind,
+/// Air-Gap Hard Lock quiescence transitions, and verified `POST /api/mesh/pair` `desktop_signature_hex`
+/// ack over `selfware-mesh-paired-ack:v1:{device_id}:{pk_lower}:{timestamp_ms}`) into the Privacy Ledger
+/// and encrypted paired-session store (`P0 #3` & `P0 #4`).
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `outcome_json_utf8` must be a valid NUL-terminated UTF-8 JSON C string (or `NULL`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_record_network_outcome(
+    handle: *mut SwMobileHandle,
+    outcome_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let op_guard = ScopedFfiOpGuard::from_mut_handle(handle)?;
+        let raw = read_c_str_capped(outcome_json_utf8, MAX_MESH_FFI_JSON_BYTES)?;
+        let input: FfiNetworkOutcomeInput =
+            serde_json::from_str(raw).map_err(|e| format!("invalid network outcome JSON: {e}"))?;
+
+        if input.hard_locked {
+            op_guard.inner.air_gap_controller.engage_hard_lock();
+        }
+
+        let mut state = op_guard.lock_state()?;
+        if input.hard_locked {
+            state.ledger.lock_air_gap();
+            state
+                .neural
+                .set_privacy_mode(PrivacyMode::SovereignDeviceOnly);
+        }
+
+        let url = input
+            .url
+            .as_deref()
+            .or(input.endpoint.as_deref())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let purpose = classify_outcome_purpose(input.purpose.as_deref());
+        let tx_bytes = input.tx_bytes.or(input.lan_bytes_sent).unwrap_or(0);
+        let rx_bytes = input.rx_bytes.or(input.lan_bytes_received).unwrap_or(0);
+        let blocked = input.blocked || input.egress_blocked;
+        let redirect_blocked = input.redirect_blocked
+            || input
+                .block_reason
+                .as_deref()
+                .is_some_and(|r| r.to_ascii_lowercase().contains("redirect"));
+        let dns_rebind_blocked = input.dns_rebind_blocked
+            || input
+                .block_reason
+                .as_deref()
+                .is_some_and(|r| r.to_ascii_lowercase().contains("rebind"));
+        if blocked && !redirect_blocked && !dns_rebind_blocked {
+            state.ledger.egress_blocks = state.ledger.egress_blocks.saturating_add(1);
+        }
+
+        let measured_zero = input.os_socket_measured_zero.or_else(|| {
+            if input.os_socket_measured == Some(true)
+                && tx_bytes == 0
+                && rx_bytes == 0
+                && url.is_empty()
+            {
+                Some(true)
+            } else {
+                None
+            }
+        });
+
+        let socket_outcome = NetworkSocketOutcome {
+            endpoint_url: if url.is_empty() {
+                None
+            } else {
+                Some(url.clone())
+            },
+            purpose: Some(purpose),
+            tx_bytes,
+            rx_bytes,
+            http_status: input.status_code,
+            resolved_ip: input.resolved_ip.clone(),
+            blocked_redirect: redirect_blocked,
+            blocked_dns_rebind: dns_rebind_blocked,
+            os_socket_measured_zero: measured_zero,
+            active_transfers: input.active_transfers,
+            air_gap_hard_lock_transition: if input.hard_locked { Some(true) } else { None },
+            unlock_verified_download_window: input.unlock_verified_download_window,
+        };
+        let socket_res = state.ledger.record_socket_outcome(&socket_outcome);
+
+        // If `desktop_signature_hex` is supplied, cryptographically verify the desktop's
+        // `POST /api/mesh/pair` ack signature over `selfware-mesh-paired-ack:v1:{device_id}:{pk_lower}:{timestamp_ms}`
+        // BEFORE marking the paired mesh session active in the encrypted vault (`P0 #3`)!
+        let mut paired_ack_verified = false;
+        if let Some(raw_desktop_sig) = input
+            .desktop_signature_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let existing_sess = state
+                .vault
+                .load_paired_mesh_session()
+                .map_err(|e| e.to_string())?;
+            let device_id = input
+                .device_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| existing_sess.as_ref().map(|s| s.device_id.as_str()))
+                .ok_or_else(|| {
+                    "desktop_signature_hex verification requires device_id".to_string()
+                })?;
+            let device_pk_hex = input
+                .device_public_key_hex
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    existing_sess
+                        .as_ref()
+                        .map(|s| s.device_public_key_hex.as_str())
+                })
+                .ok_or_else(|| {
+                    "desktop_signature_hex verification requires device_public_key_hex".to_string()
+                })?;
+            let ts_ms = input
+                .timestamp_ms
+                .filter(|&v| v > 0)
+                .or_else(|| existing_sess.as_ref().map(|s| s.paired_timestamp_ms))
+                .ok_or_else(|| {
+                    "desktop_signature_hex verification requires pairing timestamp_ms".to_string()
+                })?;
+
+            // Pin desktop public key to the QR-verified `VaultPairedMeshSession` when present!
+            let pinned_desktop_pk_hex = if let Some(ref sess) = existing_sess {
+                if sess.device_id != device_id {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": "desktop_paired_ack_unverified",
+                        "detail": format!("paired ack device_id '{}' mismatches vaulted session '{}'", device_id, sess.device_id),
+                    }));
+                }
+                if let Some(supplied_dpk) = input
+                    .desktop_public_key_hex
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !supplied_dpk.eq_ignore_ascii_case(&sess.desktop_public_key_hex) {
+                        return Ok(json!({
+                            "ok": false,
+                            "error": "desktop_paired_ack_unverified",
+                            "detail": "desktop_public_key_hex mismatches QR-pinned desktop public key",
+                        }));
+                    }
+                }
+                sess.desktop_public_key_hex.clone()
+            } else {
+                input
+                    .desktop_public_key_hex
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "desktop_signature_hex verification requires desktop_public_key_hex"
+                            .to_string()
+                    })?
+                    .to_ascii_lowercase()
+            };
+
+            let desktop_pk = hex_decode_exact::<32>(&pinned_desktop_pk_hex)
+                .map_err(|e| format!("invalid desktop_public_key_hex: {e}"))?;
+            let computed_fp = ed25519_fingerprint_hex(&desktop_pk);
+            if let Some(supplied_fp) = input
+                .desktop_fingerprint_hex
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+            {
+                if !computed_fp.starts_with(&supplied_fp)
+                    && !supplied_fp.starts_with(&computed_fp[..16])
+                {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": "desktop_paired_ack_unverified",
+                        "detail": "desktop_fingerprint_hex mismatches pinned desktop public key SHA-256 fingerprint",
+                    }));
+                }
+            }
+
+            let desktop_sig = match hex_decode_exact::<64>(raw_desktop_sig) {
+                Ok(sig) => sig,
+                Err(e) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": "desktop_paired_ack_unverified",
+                        "detail": format!("invalid 64-byte desktop_signature_hex: {e}"),
+                    }));
+                }
+            };
+            let ack_transcript = build_paired_ack_transcript(device_id, device_pk_hex, ts_ms);
+            if !ed25519_verify(&desktop_pk, ack_transcript.as_bytes(), &desktop_sig) {
+                state.ledger.egress_blocks = state.ledger.egress_blocks.saturating_add(1);
+                return Ok(json!({
+                    "ok": false,
+                    "error": "desktop_paired_ack_unverified",
+                    "detail": "Ed25519 signature verification failed on desktop_signature_hex over selfware-mesh-paired-ack:v1",
+                }));
+            }
+
+            let updated_session = VaultPairedMeshSession {
+                device_id: device_id.to_string(),
+                device_public_key_hex: device_pk_hex.to_ascii_lowercase(),
+                desktop_endpoint: existing_sess
+                    .as_ref()
+                    .map(|s| s.desktop_endpoint.clone())
+                    .unwrap_or_else(|| {
+                        url.strip_suffix("/api/mesh/pair")
+                            .unwrap_or(&url)
+                            .trim_end_matches('/')
+                            .to_string()
+                    }),
+                desktop_public_key_hex: pinned_desktop_pk_hex,
+                desktop_fingerprint_hex: existing_sess
+                    .as_ref()
+                    .map(|s| s.desktop_fingerprint_hex.clone())
+                    .unwrap_or(computed_fp),
+                paired_timestamp_ms: ts_ms,
+                desktop_ack_signature_hex: hex_encode(&desktop_sig),
+                desktop_ack_verified: true,
+                biometric_hardware_attested: existing_sess
+                    .as_ref()
+                    .is_some_and(|s| s.biometric_hardware_attested),
+            };
+            state
+                .vault
+                .save_paired_mesh_session(&updated_session)
+                .map_err(|e| e.to_string())?;
+            paired_ack_verified = true;
+        }
+
+        if let Err(err) = socket_res {
+            return Ok(json!({
+                "ok": false,
+                "error": err.to_string(),
+                "paired_ack_verified": paired_ack_verified,
+                "airgapped": state.ledger.is_airgapped(),
+                "ledger": state.ledger,
+            }));
+        }
+
+        let strict_snapshot = StrictPrivacySnapshot::from_ledger(&state.ledger);
+        Ok(json!({
+            "ok": true,
+            "paired_ack_verified": paired_ack_verified,
+            "airgapped": state.ledger.is_airgapped(),
+            "whole_app_zero_egress_verified": state.ledger.whole_app_zero_egress_verified,
+            "os_socket_measurement_state": state.ledger.os_socket_measurement_state,
+            "strict_snapshot": strict_snapshot,
+            "ledger": state.ledger,
+        }))
+    })
+}
+
+/// Authorize and sign authenticated `GET /api/mesh/approvals` polling headers
+/// (`x-selfware-mesh-device`, `x-selfware-mesh-ts`, `x-selfware-mesh-sig` over
+/// `selfware-mesh-poll-approvals:v1:{device_id}:{timestamp_ms}`) using the vaulted paired mesh identity (`P0 #3`).
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `poll_request_json_utf8` must be a valid NUL-terminated UTF-8 JSON C string (or `NULL`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_sign_mesh_poll_headers(
+    handle: *mut SwMobileHandle,
+    poll_request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let op_guard = ScopedFfiOpGuard::from_mut_handle(handle)?;
+        if op_guard.inner.air_gap_controller.is_hard_locked() {
+            let mut state = op_guard.lock_state()?;
+            state.ledger.egress_blocks = state.ledger.egress_blocks.saturating_add(1);
+            return Ok(json!({
+                "ok": false,
+                "error": "air_gap_hard_locked",
+                "detail": "Air-Gap Hard Lock blocks mesh approval polling",
+            }));
+        }
+        let raw = read_c_str_capped(poll_request_json_utf8, MAX_MESH_FFI_JSON_BYTES)?;
+        let input: FfiMeshPollHeadersInput = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid mesh poll headers request JSON: {e}"))?;
+
+        let mut state = op_guard.lock_state()?;
+        let paired_sess = state
+            .vault
+            .load_paired_mesh_session()
+            .map_err(|e| e.to_string())?;
+
+        let device_id = input
+            .device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| paired_sess.as_ref().map(|s| s.device_id.as_str()))
+            .ok_or_else(|| "missing device_id for mesh poll headers".to_string())?
+            .to_string();
+        if !is_valid_mesh_slug(&device_id, 2, 64) || device_id.contains(':') {
+            return Err("invalid device_id slug".to_string());
+        }
+
+        if let Some(ref sess) = paired_sess {
+            if sess.device_id != device_id {
+                return Ok(json!({
+                    "ok": false,
+                    "error": "mesh_device_mismatch",
+                    "detail": format!("requested device_id '{}' does not match vaulted paired device '{}'", device_id, sess.device_id),
+                }));
+            }
+            if !sess.desktop_ack_verified {
+                return Ok(json!({
+                    "ok": false,
+                    "error": "desktop_paired_ack_unverified",
+                    "detail": "refusing to poll approvals before POST /api/mesh/pair desktop_signature_hex is verified via sw_mobile_record_network_outcome",
+                }));
+            }
+        }
+
+        let endpoint = input
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| paired_sess.as_ref().map(|s| s.desktop_endpoint.as_str()));
+        if let Some(ep) = endpoint {
+            let poll_url = format!("{}/api/mesh/approvals", ep.trim_end_matches('/'));
+            state
+                .ledger
+                .authorize_network_egress(&poll_url, EgressPurpose::LanPairing)
+                .map_err(|e| e.to_string())?;
+        } else if state.ledger.privacy_mode != PrivacyMode::AllowPrivateLanPairing {
+            state.ledger.egress_blocks = state.ledger.egress_blocks.saturating_add(1);
+            return Err(
+                "air-gap hard lock blocked LanPairing poll headers in SovereignDeviceOnly mode"
+                    .to_string(),
+            );
+        }
+
+        let seed = state
+            .vault
+            .load_or_create_mesh_identity_seed()
+            .map_err(|e| e.to_string())?;
+        let ts_ms = input
+            .timestamp_ms
+            .filter(|&v| v > 0)
+            .unwrap_or_else(now_ffi_unix_ms);
+        let transcript = build_poll_approvals_transcript(&device_id, ts_ms);
+        let sig_hex = hex_encode(&ed25519_sign(&seed, transcript.as_bytes()));
+        let ts_str = ts_ms.to_string();
+
+        Ok(json!({
+            "ok": true,
+            "device_id": device_id,
+            "timestamp_ms": ts_ms,
+            "signature_hex": sig_hex,
+            "x-selfware-mesh-device": device_id,
+            "x-selfware-mesh-ts": ts_str,
+            "x-selfware-mesh-sig": sig_hex,
+            "headers": {
+                "x-selfware-mesh-device": device_id,
+                "x-selfware-mesh-ts": ts_str,
+                "x-selfware-mesh-sig": sig_hex,
+            }
         }))
     })
 }
@@ -3185,17 +3642,29 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
         state.last_event = event;
         match event {
             LifecycleEvent::Foreground => {
+                state
+                    ._op_guard
+                    .inner
+                    .app_in_foreground_atomic
+                    .store(true, Ordering::Release);
                 state.app_in_foreground = true;
                 let _ = state.neural.on_foreground();
                 state.active_model_loaded =
                     state.neural.is_router_loaded() || state.neural.is_builder_loaded();
                 let refreshed = probe_host_device_profile(state.ledger.privacy_mode);
-                state.device_profile.available_ram_mb = refreshed.available_ram_mb;
-                if state.device_profile.thermal_state == ThermalState::Fair {
+                apply_foreground_profile_refresh(&mut state.device_profile, &refreshed);
+                if !state.device_profile.thermal_measured
+                    && state.device_profile.thermal_state == ThermalState::Fair
+                {
                     state.device_profile.thermal_state = ThermalState::Nominal;
                 }
             }
             LifecycleEvent::Background => {
+                state
+                    ._op_guard
+                    .inner
+                    .app_in_foreground_atomic
+                    .store(false, Ordering::Release);
                 state.app_in_foreground = false;
                 let MobileRuntimeState {
                     ref vault,
@@ -3247,20 +3716,23 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
                 state.active_tier = ModelTier::Tier1RouterOnly;
                 state.kv_cache_warm = false;
                 state.active_model_loaded = false;
-                state.device_profile.available_ram_mb =
-                    state.device_profile.available_ram_mb.min(1_536);
+                let fresh = probe_host_device_profile(state.ledger.privacy_mode);
+                apply_memory_warning_profile_refresh(&mut state.device_profile, &fresh);
             }
             LifecycleEvent::ThermalChange => {
-                state.device_profile.thermal_state = match state.device_profile.thermal_state {
-                    ThermalState::Nominal | ThermalState::Fair => ThermalState::Serious,
-                    ThermalState::Serious | ThermalState::Critical => ThermalState::Critical,
-                };
-                let thermal = state.device_profile.thermal_state;
-                let _ = state.neural.on_thermal_change(thermal);
-                state.active_tier = state.neural.active_tier();
-                if state.device_profile.thermal_state == ThermalState::Critical {
-                    state.kv_cache_warm = false;
-                    state.active_model_loaded = false;
+                let refreshed = probe_host_device_profile(state.ledger.privacy_mode);
+                if refreshed.thermal_measured {
+                    state.device_profile.thermal_state = refreshed.thermal_state;
+                    state.device_profile.thermal_measured = true;
+                    let thermal = state.device_profile.thermal_state;
+                    let _ = state.neural.on_thermal_change(thermal);
+                    state.active_tier = state.neural.active_tier();
+                    if thermal == ThermalState::Critical {
+                        state.kv_cache_warm = false;
+                        state.active_model_loaded = false;
+                    }
+                } else {
+                    state.device_profile.thermal_measured = false;
                 }
             }
         }
@@ -3279,6 +3751,1201 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
     }));
 
     result.unwrap_or(-1)
+}
+
+/// Hard 16 MiB payload ceiling for outbound/inbound share airlock text and binary attachments.
+pub const MAX_AIRLOCK_SHARE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum JSON envelope byte length accepted by [`sw_mobile_airlock_sanitize_outbound_share`]
+/// (accommodates a 16 MiB binary attachment encoded in Base64 plus JSON fields).
+const MAX_AIRLOCK_FFI_JSON_BYTES: usize = 24 * 1024 * 1024;
+
+/// Maximum JSON byte length accepted by [`sw_mobile_seeker_tx_preflight`].
+const MAX_SEEKER_PREFLIGHT_JSON_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum JSON/URI byte length accepted by mesh pairing and remote-approval FFI calls.
+const MAX_MESH_FFI_JSON_BYTES: usize = 64 * 1024;
+
+const ALLOWED_MESH_BIOMETRIC_MODALITIES: &[&str] = &[
+    "face_id",
+    "touch_id",
+    "optic_id",
+    "biometric_strong",
+    "fingerprint",
+    "fingerprint_strongbox",
+    "seed_vault_biometric",
+];
+
+fn default_ffi_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct FfiAirlockShareInput {
+    #[serde(default)]
+    text: String,
+    #[serde(default = "default_ffi_true")]
+    strip_exif: bool,
+    #[serde(default = "default_ffi_true")]
+    strip_url_trackers: bool,
+    #[serde(default = "default_ffi_true")]
+    scrub_pii: bool,
+    #[serde(default = "default_ffi_true")]
+    block_on_secrets: bool,
+    #[serde(default)]
+    attachment_base64: Option<String>,
+    #[serde(default)]
+    attachment_bytes: Option<Vec<u8>>,
+}
+
+#[derive(Deserialize)]
+struct FfiMeshPairInput {
+    pairing_uri: String,
+    device_id: String,
+    #[serde(default)]
+    device_name: Option<String>,
+    #[serde(default)]
+    platform: Option<String>,
+    /// Forbidden caller-supplied software transport seed (`P0 #1`: rejected fail-closed!).
+    #[serde(default)]
+    device_seed_hex: Option<String>,
+    /// Forbidden caller-supplied software biometric seed (`P0 #1`: rejected fail-closed!).
+    #[serde(default)]
+    biometric_seed_hex: Option<String>,
+    /// Optional biometric public key (rejected unless accompanied by verified `hardware_attestation`!).
+    #[serde(default)]
+    biometric_pubkey_hex: Option<String>,
+    #[serde(default, alias = "p256_public_key_hex")]
+    biometric_p256_pubkey_hex: Option<String>,
+    #[serde(default)]
+    biometric_p256_spki_hex: Option<String>,
+    #[serde(default)]
+    biometric_key_algorithm: Option<String>,
+    #[serde(default)]
+    key_provenance: Option<String>,
+    #[serde(default)]
+    hardware_backed: Option<bool>,
+    #[serde(default, alias = "hardware_attestation_root_pubkey_hex")]
+    attestation_root_pubkey_hex: Option<String>,
+    #[serde(
+        default,
+        alias = "hardware_attestation_cert_signature_hex",
+        alias = "attestation_signature_hex"
+    )]
+    attestation_cert_signature_hex: Option<String>,
+    #[serde(default, alias = "biometric_attestation_proof_hex")]
+    hardware_attestation_proof_hex: Option<String>,
+    /// Canonical cryptographic hardware biometric attestation envelope (`P0 #1`).
+    #[serde(default, alias = "biometric_hardware_attestation")]
+    hardware_attestation: Option<HardwareBiometricAttestationProof>,
+    #[serde(default)]
+    timestamp_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct FfiMeshApprovalDecisionInput {
+    approval_id: String,
+    payload_sha256: String,
+    decision: String,
+    biometric_modality: String,
+    device_id: String,
+    #[serde(default)]
+    endpoint: Option<String>,
+    /// Forbidden caller-supplied software transport seed (`P0 #1`: rejected fail-closed!).
+    #[serde(default)]
+    device_seed_hex: Option<String>,
+    #[serde(default)]
+    timestamp_ms: Option<u64>,
+    #[serde(default)]
+    biometric_challenge_nonce: Option<String>,
+    /// Forbidden caller-supplied software biometric seed (`P0 #1`: rejected fail-closed!).
+    #[serde(default)]
+    biometric_seed_hex: Option<String>,
+    #[serde(default)]
+    biometric_pubkey_hex: Option<String>,
+    #[serde(default, alias = "p256_public_key_hex")]
+    biometric_p256_pubkey_hex: Option<String>,
+    #[serde(default)]
+    biometric_p256_spki_hex: Option<String>,
+    #[serde(default)]
+    key_provenance: Option<String>,
+    #[serde(default)]
+    hardware_backed: Option<bool>,
+    /// Fresh P-256 `ECDSA-SHA256` signature (ASN.1 DER or 64-byte raw `r||s`) over [`build_biometric_assertion_transcript`].
+    #[serde(default)]
+    biometric_assertion_sig_hex: Option<String>,
+    #[serde(default)]
+    biometric_assertion_p256_sig_hex: Option<String>,
+    #[serde(default)]
+    biometric_p256_sig_der_hex: Option<String>,
+    #[serde(default)]
+    biometric_p256_sig_raw_hex: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FfiMeshPollHeadersInput {
+    #[serde(default)]
+    endpoint: Option<String>,
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    timestamp_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct FfiNetworkOutcomeInput {
+    #[serde(default)]
+    purpose: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    endpoint: Option<String>,
+    #[serde(default)]
+    resolved_ip: Option<String>,
+    #[serde(default)]
+    status_code: Option<u16>,
+    #[serde(default)]
+    tx_bytes: Option<u64>,
+    #[serde(default)]
+    rx_bytes: Option<u64>,
+    #[serde(default)]
+    lan_bytes_sent: Option<u64>,
+    #[serde(default)]
+    lan_bytes_received: Option<u64>,
+    #[serde(default)]
+    blocked: bool,
+    #[serde(default)]
+    egress_blocked: bool,
+    #[serde(default)]
+    redirect_blocked: bool,
+    #[serde(default, alias = "blocked_dns_rebind")]
+    dns_rebind_blocked: bool,
+    #[serde(default)]
+    block_reason: Option<String>,
+    #[serde(default)]
+    hard_locked: bool,
+    #[serde(default)]
+    os_socket_measured: Option<bool>,
+    #[serde(default, alias = "zero_egress_measured")]
+    os_socket_measured_zero: Option<bool>,
+    #[serde(default, alias = "in_flight_transfers")]
+    active_transfers: Option<u64>,
+    #[serde(default)]
+    unlock_verified_download_window: Option<bool>,
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    device_public_key_hex: Option<String>,
+    #[serde(default)]
+    timestamp_ms: Option<u64>,
+    #[serde(default)]
+    desktop_public_key_hex: Option<String>,
+    #[serde(default)]
+    desktop_fingerprint_hex: Option<String>,
+    #[serde(default)]
+    desktop_signature_hex: Option<String>,
+}
+
+fn classify_outcome_purpose(raw: Option<&str>) -> EgressPurpose {
+    let lower = raw.unwrap_or("").trim().to_ascii_lowercase();
+    if lower.contains("download") || lower.contains("gguf") || lower.contains("model") {
+        EgressPurpose::VerifiedModelDownload
+    } else if lower.contains("micro_app") || lower.contains("bundle_fetch") {
+        EgressPurpose::MicroAppFetch
+    } else if lower.contains("inference") || lower.contains("cloud") || lower.contains("telemetry")
+    {
+        EgressPurpose::Inference
+    } else {
+        EgressPurpose::LanPairing
+    }
+}
+
+/// Build the canonical transcript signed by a paired device's transport Ed25519 key
+/// during `POST /api/mesh/pair` to enroll its dedicated hardware-biometric public key.
+pub fn build_biometric_key_bind_transcript(
+    device_id: &str,
+    device_public_key_hex: &str,
+    biometric_pubkey_hex: &str,
+    timestamp_ms: u64,
+) -> String {
+    let dev = device_id.trim();
+    let pk = device_public_key_hex.trim().to_ascii_lowercase();
+    let bio_pk = biometric_pubkey_hex.trim().to_ascii_lowercase();
+    format!("selfware-mesh-biometric-bind:v1:{dev}:{pk}:{bio_pk}:{timestamp_ms}")
+}
+
+/// Build the canonical transcript signed by the paired device's dedicated hardware-biometric
+/// P-256 key (Secure Enclave / StrongBox / Hardware TEE) over the server-issued `biometric_challenge_nonce`
+/// for `POST /api/mesh/approvals/:id/decide`.
+pub fn build_biometric_assertion_transcript(
+    device_id: &str,
+    approval_id: &str,
+    biometric_challenge_nonce: &str,
+    payload_sha256: &str,
+    decision: &str,
+    timestamp_ms: u64,
+    biometric_modality: &str,
+) -> String {
+    let dev = device_id.trim();
+    let appr = approval_id.trim();
+    let nonce = biometric_challenge_nonce.trim().to_ascii_lowercase();
+    let digest = payload_sha256.trim().to_ascii_lowercase();
+    let dec = decision.trim().to_ascii_lowercase();
+    let modality = biometric_modality.trim().to_ascii_lowercase();
+    format!(
+        "selfware-mesh-biometric-assertion:v1:{dev}:{appr}:{nonce}:{digest}:{dec}:{timestamp_ms}:{modality}"
+    )
+}
+
+fn now_ffi_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+fn is_valid_mesh_slug(raw: &str, min_len: usize, max_len: usize) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() < min_len || bytes.len() > max_len {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && !raw.contains("..")
+}
+
+fn encode_base64_standard(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let triple = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn decode_base64_capped(raw: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let filtered: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if filtered.is_empty() {
+        return Ok(Vec::new());
+    }
+    let upper_bound = (filtered.len() / 4).saturating_add(1).saturating_mul(3);
+    if upper_bound > max_bytes.saturating_add(3) {
+        return Err(format!(
+            "base64 attachment exceeds maximum allowed size ({max_bytes} bytes)"
+        ));
+    }
+    let map_sextet = |b: u8| -> Result<u8, String> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' | b'-' => Ok(62),
+            b'/' | b'_' => Ok(63),
+            _ => Err("invalid character in base64 payload".to_string()),
+        }
+    };
+
+    let mut out = Vec::with_capacity((filtered.len() / 4) * 3);
+    let mut idx = 0usize;
+    while idx < filtered.len() {
+        let rem = filtered.len() - idx;
+        if rem == 1 {
+            return Err("truncated base64 quartet".to_string());
+        }
+        let c0 = map_sextet(filtered[idx])?;
+        let c1 = map_sextet(filtered[idx + 1])?;
+        let pad2 = rem == 2 || filtered[idx + 2] == b'=';
+        let pad3 = rem <= 3 || filtered[idx + 3] == b'=';
+        if pad2 && !pad3 {
+            return Err("malformed base64 padding".to_string());
+        }
+        if (pad2 || pad3) && idx + 4 < filtered.len() {
+            return Err("unexpected trailing bytes after base64 padding".to_string());
+        }
+        let c2 = if pad2 {
+            0
+        } else {
+            map_sextet(filtered[idx + 2])?
+        };
+        let c3 = if pad3 {
+            0
+        } else {
+            map_sextet(filtered[idx + 3])?
+        };
+        let triple =
+            (u32::from(c0) << 18) | (u32::from(c1) << 12) | (u32::from(c2) << 6) | u32::from(c3);
+        out.push(((triple >> 16) & 0xff) as u8);
+        if !pad2 {
+            out.push(((triple >> 8) & 0xff) as u8);
+        }
+        if !pad3 {
+            out.push((triple & 0xff) as u8);
+        }
+        if out.len() > max_bytes {
+            return Err(format!(
+                "decoded attachment exceeds maximum allowed size ({max_bytes} bytes)"
+            ));
+        }
+        idx += rem.min(4);
+    }
+    Ok(out)
+}
+
+/// Inspect and scrub an outbound or inbound share-sheet payload offline (`0 B` network egress)
+/// with a strict 16 MiB cap on text and binary JPEG/PNG attachments.
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON C string (or `NULL`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_airlock_sanitize_outbound_share(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str_capped(request_json_utf8, MAX_AIRLOCK_FFI_JSON_BYTES)?;
+        let parsed: FfiAirlockShareInput =
+            serde_json::from_str(raw).map_err(|e| format!("invalid airlock request JSON: {e}"))?;
+        if parsed.text.len() > MAX_AIRLOCK_SHARE_BYTES {
+            return Err(format!(
+                "airlock text exceeds 16 MiB cap ({} > {MAX_AIRLOCK_SHARE_BYTES} bytes)",
+                parsed.text.len()
+            ));
+        }
+        let attachment_bytes = if let Some(ref b64) = parsed.attachment_base64 {
+            let trimmed = b64.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(decode_base64_capped(trimmed, MAX_AIRLOCK_SHARE_BYTES)?)
+            }
+        } else if let Some(bytes) = parsed.attachment_bytes {
+            if bytes.len() > MAX_AIRLOCK_SHARE_BYTES {
+                return Err(format!(
+                    "airlock attachment exceeds 16 MiB cap ({} > {MAX_AIRLOCK_SHARE_BYTES} bytes)",
+                    bytes.len()
+                ));
+            }
+            if bytes.is_empty() {
+                None
+            } else {
+                Some(bytes)
+            }
+        } else {
+            None
+        };
+
+        let req = AirlockShareRequest {
+            text: parsed.text,
+            strip_exif: parsed.strip_exif,
+            strip_url_trackers: parsed.strip_url_trackers,
+            scrub_pii: parsed.scrub_pii,
+            block_on_secrets: parsed.block_on_secrets,
+            attachment_bytes,
+        };
+        let report = airlock_sanitize_outbound_share(&req);
+        let sanitized_b64 = report
+            .sanitized_attachment_bytes
+            .as_deref()
+            .map(encode_base64_standard);
+        Ok(json!({
+            "ok": true,
+            "sanitized_text": report.sanitized_text,
+            "blocked": report.blocked,
+            "modified": report.modified,
+            "secrets_redacted": report.secrets_redacted,
+            "pii_redacted": report.pii_redacted,
+            "url_trackers_stripped": report.url_trackers_stripped,
+            "exif_tags_stripped": report.exif_tags_stripped,
+            "gps_tags_remaining": report.gps_tags_remaining,
+            "findings": report.findings,
+            "sanitized_attachment_base64": sanitized_b64,
+            "haptic_trigger": report.haptic_trigger,
+        }))
+    })
+}
+
+/// Inspect a Solana MWA 2.0 transaction offline before Seed Vault signing (`0 B` network egress),
+/// rejecting unknown program IDs, unrecognized instruction opcodes, `SetAuthority` / `Assign`
+/// ownership hijacks, unlimited `Approve` token drainers, and lookalike address poisoning (`P1 #7`).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON C string (or `NULL`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_seeker_tx_preflight(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str_capped(request_json_utf8, MAX_SEEKER_PREFLIGHT_JSON_BYTES)?;
+        let req: SeekerTxPreflightRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid seeker_tx_preflight request JSON: {e}"))?;
+        let report = seeker_tx_preflight(&req);
+        Ok(json!({
+            "ok": true,
+            "risk_level": report.risk_level,
+            "verdict": report.verdict,
+            "requires_explicit_block": report.requires_explicit_block,
+            "findings": report.findings,
+            "explanation": report.explanation,
+            "haptic_trigger": report.haptic_trigger,
+            "decoded_instruction_count": report.decoded_instruction_count,
+        }))
+    })
+}
+
+/// Parse and cryptographically validate a `selfware://mesh/pair?v=1&ep=...&pk=...&sec=...&fp=...`
+/// QR/URI pairing link, enforcing sovereign loopback/private-LAN SSRF boundaries and computing
+/// the current 6-digit RFC 6238 `TOTP-SHA256` code.
+///
+/// # Safety
+/// - `uri_utf8` must be a valid NUL-terminated UTF-8 C string (or `NULL`).
+/// - `unix_ms` specifies the evaluation timestamp in Unix milliseconds (`0` uses system clock).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_mesh_parse_pairing_uri(
+    uri_utf8: *const c_char,
+    unix_ms: u64,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw_uri = read_c_str_capped(uri_utf8, MAX_MESH_FFI_JSON_BYTES)?;
+        let parsed = MeshPairingUri::parse(raw_uri).map_err(|e| e.to_string())?;
+        if !parsed.verify_pubkey_fingerprint() {
+            return Err(
+                "desktop Ed25519 public key does not match pairing URI SHA-256 fingerprint"
+                    .to_string(),
+            );
+        }
+        if let Some(reason) = check_ssrf_metadata_url(&parsed.endpoint) {
+            return Err(format!("mesh pairing endpoint failed SSRF guard: {reason}"));
+        }
+        let tier = classify_endpoint_privacy_tier(&parsed.endpoint);
+        if !matches!(
+            tier,
+            EndpointPrivacyTier::SovereignLoopback | EndpointPrivacyTier::PrivateLanCompute
+        ) {
+            return Err(format!(
+                "mesh pairing endpoint must be SovereignLoopback or PrivateLanCompute, got {tier:?}"
+            ));
+        }
+        let effective_ms = if unix_ms == 0 {
+            now_ffi_unix_ms()
+        } else {
+            unix_ms
+        };
+        let totp = totp_6digit(parsed.secret(), effective_ms, DEFAULT_TOTP_STEP_SECS);
+        Ok(json!({
+            "ok": true,
+            "version": parsed.version,
+            "endpoint": parsed.endpoint,
+            "desktop_public_key_hex": parsed.public_key_hex(),
+            "fingerprint": parsed.fingerprint,
+            "fingerprint_verified": true,
+            "privacy_tier": tier,
+            "totp_code": totp,
+            "timestamp_ms": effective_ms,
+        }))
+    })
+}
+
+/// Build and sign a zero-cloud Sovereign Device Mesh pairing handshake (`POST /api/mesh/pair`)
+/// using RFC 2104 `HMAC-SHA256`, RFC 6238 6-digit `TOTP-SHA256`, an AES-256-GCM vaulted
+/// RFC 8032 `Ed25519` transport keypair, and optional cryptographically attested NIST P-256
+/// hardware biometric key enrollment (`P0 #1`).
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `pairing_request_json_utf8` must be a valid NUL-terminated UTF-8 JSON C string (or `NULL`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_pair_lan_node(
+    handle: *mut SwMobileHandle,
+    pairing_request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let op_guard = ScopedFfiOpGuard::from_mut_handle(handle)?;
+        let raw = read_c_str_capped(pairing_request_json_utf8, MAX_MESH_FFI_JSON_BYTES)?;
+        let input: FfiMeshPairInput = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid mesh pairing request JSON: {e}"))?;
+
+        let mut state = op_guard.lock_state()?;
+
+        // P0 #1 Gate 1: Permanently reject software `biometric_seed_hex` and caller-supplied `device_seed_hex`!
+        if input
+            .biometric_seed_hex
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            return Ok(json!({
+                "ok": false,
+                "error": "software_biometric_seed_forbidden",
+                "detail": "software biometric_seed_hex is forbidden; remote approval requires hardware-attested NIST P-256 biometric key",
+            }));
+        }
+        if input
+            .device_seed_hex
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            return Ok(json!({
+                "ok": false,
+                "error": "software_biometric_seed_forbidden",
+                "detail": "caller-supplied software device_seed_hex is forbidden; transport Ed25519 key is strictly vault-managed",
+            }));
+        }
+
+        let device_id = input.device_id.trim();
+        if !is_valid_mesh_slug(device_id, 2, 64) || device_id.contains(':') {
+            return Err("invalid device_id slug".to_string());
+        }
+        let parsed_uri = MeshPairingUri::parse(&input.pairing_uri).map_err(|e| e.to_string())?;
+        if !parsed_uri.verify_pubkey_fingerprint() {
+            return Err(
+                "desktop Ed25519 public key does not match pairing URI SHA-256 fingerprint"
+                    .to_string(),
+            );
+        }
+        let pair_url = format!("{}/api/mesh/pair", parsed_uri.endpoint);
+        state
+            .ledger
+            .authorize_network_egress(&pair_url, EgressPurpose::LanPairing)
+            .map_err(|e| e.to_string())?;
+
+        let seed = state
+            .vault
+            .load_or_create_mesh_identity_seed()
+            .map_err(|e| e.to_string())?;
+
+        let ts_ms = input
+            .timestamp_ms
+            .filter(|&v| v > 0)
+            .unwrap_or_else(now_ffi_unix_ms);
+        let device_pk = ed25519_public_key(&seed);
+        let device_pk_hex = hex_encode(&device_pk);
+        let device_fp_hex = ed25519_fingerprint_hex(&device_pk);
+        let totp = totp_6digit(parsed_uri.secret(), ts_ms, DEFAULT_TOTP_STEP_SECS);
+        let transcript = build_pair_transcript(device_id, &device_pk_hex, &totp, ts_ms);
+        let mac_hex = hex_encode(&hmac_sha256(parsed_uri.secret(), transcript.as_bytes()));
+        let sig_hex = hex_encode(&ed25519_sign(&seed, transcript.as_bytes()));
+
+        let device_name = input
+            .device_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Selfware Mobile");
+        let platform = input
+            .platform
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("mobile");
+
+        // P0 #1 Gate 2: Resolve & verify cryptographic P-256 hardware biometric attestation if ANY biometric fields were supplied!
+        let any_biometric_field_supplied = input.hardware_attestation.is_some()
+            || input
+                .biometric_pubkey_hex
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || input
+                .biometric_p256_pubkey_hex
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || input
+                .biometric_p256_spki_hex
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || input
+                .key_provenance
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || input
+                .attestation_root_pubkey_hex
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || input
+                .attestation_cert_signature_hex
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || input
+                .hardware_attestation_proof_hex
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+
+        let verified_hw_proof: Option<(HardwareBiometricAttestationProof, String, String)> =
+            if any_biometric_field_supplied {
+                let candidate_proof = if let Some(proof) = input.hardware_attestation.clone() {
+                    proof
+                } else {
+                    let bio_pk_str = input
+                        .biometric_p256_pubkey_hex
+                        .as_deref()
+                        .or(input.biometric_pubkey_hex.as_deref())
+                        .or(input.biometric_p256_spki_hex.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let root_pk_str = input
+                        .attestation_root_pubkey_hex
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let cert_sig_str = input
+                        .attestation_cert_signature_hex
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let prov_str = input
+                        .key_provenance
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+
+                    let (Some(bpk), Some(rpk), Some(csig), Some(prov)) =
+                        (bio_pk_str, root_pk_str, cert_sig_str, prov_str)
+                    else {
+                        state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                        return Ok(json!({
+                            "ok": false,
+                            "error": "biometric_hardware_attestation_required",
+                            "detail": "unattested raw biometric_pubkey_hex rejected: hardware_attestation with attestation_root_pubkey_hex, attestation_cert_signature_hex, and hardware key_provenance is required",
+                        }));
+                    };
+
+                    HardwareBiometricAttestationProof {
+                        algorithm: input
+                            .biometric_key_algorithm
+                            .clone()
+                            .unwrap_or_else(|| BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string()),
+                        biometric_pubkey_hex: bpk.to_string(),
+                        attestation_root_pubkey_hex: rpk.to_string(),
+                        attestation_cert_signature_hex: csig.to_string(),
+                        key_provenance: prov.to_string(),
+                        hardware_backed: input.hardware_backed.unwrap_or(true),
+                    }
+                };
+
+                let (bio_uncompressed, root_uncompressed) = match candidate_proof
+                    .verify_for_device(device_id, platform)
+                {
+                    Ok(pair) => pair,
+                    Err(reason) => {
+                        state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                        return Ok(json!({
+                            "ok": false,
+                            "error": "biometric_hardware_attestation_required",
+                            "detail": reason,
+                        }));
+                    }
+                };
+
+                // If caller also passed a separate top-level `biometric_pubkey_hex`, ensure it matches!
+                if let Some(top_bpk) = input
+                    .biometric_p256_pubkey_hex
+                    .as_deref()
+                    .or(input.biometric_pubkey_hex.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let Ok(top_bytes) = hex_decode(top_bpk) else {
+                        state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                        return Ok(json!({
+                            "ok": false,
+                            "error": "biometric_hardware_attestation_required",
+                            "detail": "invalid top-level biometric_pubkey_hex",
+                        }));
+                    };
+                    let Some(top_norm) = p256_normalize_uncompressed_pubkey(&top_bytes) else {
+                        state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                        return Ok(json!({
+                            "ok": false,
+                            "error": "biometric_hardware_attestation_required",
+                            "detail": "top-level biometric_pubkey_hex is not a valid NIST P-256 public key",
+                        }));
+                    };
+                    if !ct_eq(&top_norm, &bio_uncompressed) {
+                        state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                        return Ok(json!({
+                            "ok": false,
+                            "error": "biometric_hardware_attestation_required",
+                            "detail": "top-level biometric_pubkey_hex disagrees with attested hardware P-256 public key",
+                        }));
+                    }
+                }
+
+                let canonical_prov = candidate_proof
+                    .canonical_provenance()
+                    .unwrap_or("secure_enclave")
+                    .to_string();
+                let canonical_bio_hex = hex_encode(&bio_uncompressed);
+                let canonical_root_hex = hex_encode(&root_uncompressed);
+                let canonical_proof = HardwareBiometricAttestationProof {
+                    algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+                    biometric_pubkey_hex: candidate_proof.biometric_pubkey_hex.clone(),
+                    attestation_root_pubkey_hex: canonical_root_hex.clone(),
+                    attestation_cert_signature_hex: candidate_proof
+                        .attestation_cert_signature_hex
+                        .trim()
+                        .to_ascii_lowercase(),
+                    key_provenance: canonical_prov.clone(),
+                    hardware_backed: true,
+                };
+
+                // Persist hardware-attested biometric enrollment inside the AES-256-GCM vault!
+                let record = EnrolledHardwareBiometricRecord {
+                    device_id: device_id.to_string(),
+                    platform: platform.to_ascii_lowercase(),
+                    algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+                    key_provenance: canonical_prov,
+                    biometric_pubkey_uncompressed_hex: canonical_bio_hex.clone(),
+                    attestation_root_pubkey_uncompressed_hex: canonical_root_hex.clone(),
+                    enrolled_at_ms: ts_ms,
+                };
+                state
+                    .vault
+                    .save_enrolled_hardware_biometric(&record)
+                    .map_err(|e| e.to_string())?;
+
+                Some((canonical_proof, canonical_bio_hex, canonical_root_hex))
+            } else {
+                None
+            };
+
+        // Persist pending paired mesh session (`desktop_ack_verified: false` until `sw_mobile_record_network_outcome` verifies desktop signature!).
+        let pending_session = VaultPairedMeshSession {
+            device_id: device_id.to_string(),
+            device_public_key_hex: device_pk_hex.clone(),
+            desktop_endpoint: parsed_uri.endpoint.clone(),
+            desktop_public_key_hex: parsed_uri.public_key_hex(),
+            desktop_fingerprint_hex: parsed_uri.fingerprint.clone(),
+            paired_timestamp_ms: ts_ms,
+            desktop_ack_signature_hex: String::new(),
+            desktop_ack_verified: false,
+            biometric_hardware_attested: verified_hw_proof.is_some(),
+        };
+        state
+            .vault
+            .save_paired_mesh_session(&pending_session)
+            .map_err(|e| e.to_string())?;
+
+        let mut request_body = json!({
+            "device_id": device_id,
+            "device_name": device_name,
+            "platform": platform,
+            "device_public_key_hex": device_pk_hex,
+            "totp_code": totp,
+            "timestamp_ms": ts_ms,
+            "hmac_hex": mac_hex,
+            "device_signature_hex": sig_hex,
+        });
+        if let Some((ref proof, ref bio_pk_hex, _)) = verified_hw_proof {
+            let bind_tx =
+                build_biometric_key_bind_transcript(device_id, &device_pk_hex, bio_pk_hex, ts_ms);
+            let bind_sig_hex = hex_encode(&ed25519_sign(&seed, bind_tx.as_bytes()));
+            if let Some(obj) = request_body.as_object_mut() {
+                obj.insert("biometric_pubkey_hex".to_string(), json!(bio_pk_hex));
+                obj.insert(
+                    "biometric_key_algorithm".to_string(),
+                    json!(BIOMETRIC_ALG_P256_ECDSA_SHA256),
+                );
+                obj.insert(
+                    "biometric_key_bind_sig_hex".to_string(),
+                    json!(bind_sig_hex),
+                );
+                obj.insert("biometric_hardware_attestation".to_string(), json!(proof));
+            }
+        }
+        let lan_bytes = serde_json::to_vec(&request_body)
+            .map(|v| v.len() as u64)
+            .unwrap_or(0);
+        state
+            .ledger
+            .record_lan_egress(lan_bytes)
+            .map_err(|e| e.to_string())?;
+
+        let mut out = json!({
+            "ok": true,
+            "endpoint": parsed_uri.endpoint,
+            "pair_url": pair_url,
+            "desktop_public_key_hex": parsed_uri.public_key_hex(),
+            "desktop_fingerprint_hex": parsed_uri.fingerprint,
+            "device_id": device_id,
+            "device_public_key_hex": device_pk_hex,
+            "device_fingerprint_hex": device_fp_hex,
+            "totp_code": totp,
+            "timestamp_ms": ts_ms,
+            "biometric_hardware_attested": verified_hw_proof.is_some(),
+            "request_body": request_body,
+            "cloud_bytes_sent": 0,
+        });
+        if let Some((ref proof, ref bio_pk_hex, ref root_pk_hex)) = verified_hw_proof {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("biometric_pubkey_hex".to_string(), json!(bio_pk_hex));
+                obj.insert(
+                    "attestation_root_pubkey_hex".to_string(),
+                    json!(root_pk_hex),
+                );
+                obj.insert("key_provenance".to_string(), json!(proof.key_provenance));
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// Sign a TOCTOU-bound remote tool approval decision (`POST /api/mesh/approvals/:id/decide`)
+/// over `approval_id:payload_sha256:decision:ts:biometric_modality` using vaulted transport `Ed25519`
+/// AND verifying a fresh hardware-backed NIST P-256 `ECDSA-SHA256` biometric signature over
+/// [`build_biometric_assertion_transcript`] against the vaulted enrolled hardware biometric key (`P0 #1`).
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `decision_request_json_utf8` must be a valid NUL-terminated UTF-8 JSON C string (or `NULL`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_decide_remote_approval(
+    handle: *mut SwMobileHandle,
+    decision_request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let op_guard = ScopedFfiOpGuard::from_mut_handle(handle)?;
+        let raw = read_c_str_capped(decision_request_json_utf8, MAX_MESH_FFI_JSON_BYTES)?;
+        let input: FfiMeshApprovalDecisionInput = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid remote approval decision JSON: {e}"))?;
+
+        let mut state = op_guard.lock_state()?;
+        if !state.app_in_foreground
+            || !op_guard
+                .inner
+                .app_in_foreground_atomic
+                .load(Ordering::Acquire)
+        {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            return Err(
+                "remote biometric approval requires foreground interaction (app_in_foreground == false)"
+                    .to_string(),
+            );
+        }
+
+        // P0 #1 Gate 1: Reject software `biometric_seed_hex` and caller-supplied `device_seed_hex` fail-closed!
+        if input
+            .biometric_seed_hex
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            return Ok(json!({
+                "ok": false,
+                "error": "software_biometric_seed_forbidden",
+                "detail": "software biometric_seed_hex is forbidden; remote approval requires a fresh hardware P-256 ECDSA-SHA256 assertion",
+            }));
+        }
+        if input
+            .device_seed_hex
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            return Ok(json!({
+                "ok": false,
+                "error": "software_biometric_seed_forbidden",
+                "detail": "caller-supplied software device_seed_hex is forbidden",
+            }));
+        }
+        if let Some(ref prov) = input.key_provenance {
+            if canonicalize_hardware_key_provenance(prov).is_none() {
+                state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                return Ok(json!({
+                    "ok": false,
+                    "error": "biometric_hardware_attestation_required",
+                    "detail": format!("disallowed non-hardware key_provenance '{prov}'"),
+                }));
+            }
+        }
+        if input.hardware_backed == Some(false) {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            return Ok(json!({
+                "ok": false,
+                "error": "biometric_hardware_attestation_required",
+                "detail": "hardware_backed == false rejected for remote approval",
+            }));
+        }
+
+        let approval_id = input.approval_id.trim();
+        if !is_valid_mesh_slug(approval_id, 4, 64) || approval_id.contains(':') {
+            return Err("invalid approval_id slug".to_string());
+        }
+        let device_id = input.device_id.trim();
+        if !is_valid_mesh_slug(device_id, 2, 64) || device_id.contains(':') {
+            return Err("invalid device_id slug".to_string());
+        }
+        let payload_bytes =
+            hex_decode_exact::<32>(&input.payload_sha256).map_err(|e| e.to_string())?;
+        let payload_sha256 = hex_encode(&payload_bytes);
+
+        let canonical_decision = match input.decision.trim().to_ascii_lowercase().as_str() {
+            "deny" | "reject" => "deny",
+            "once" | "approve_once" => "once",
+            "enable_yolo" | "yolo" | "always" | "always_tool" | "shell_rule" => {
+                return Err(
+                    "remote approvals map strictly to 'deny' or 'once'; YOLO/session grants are forbidden"
+                        .to_string(),
+                );
+            }
+            _ => return Err("decision must be 'deny' or 'once'".to_string()),
+        };
+
+        let modality = input.biometric_modality.trim().to_ascii_lowercase();
+        if !ALLOWED_MESH_BIOMETRIC_MODALITIES.contains(&modality.as_str()) {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            return Err(
+                "remote approval requires a hardware biometric modality (FaceID/TouchID/StrongBox)"
+                    .to_string(),
+            );
+        }
+
+        if let Some(ep) = input
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let decide_url = format!(
+                "{}/api/mesh/approvals/{approval_id}/decide",
+                ep.trim_end_matches('/')
+            );
+            state
+                .ledger
+                .authorize_network_egress(&decide_url, EgressPurpose::LanPairing)
+                .map_err(|e| e.to_string())?;
+        } else if state.ledger.privacy_mode != PrivacyMode::AllowPrivateLanPairing {
+            state.ledger.egress_blocks = state.ledger.egress_blocks.saturating_add(1);
+            return Err(
+                "air-gap hard lock blocked LanPairing remote approval in SovereignDeviceOnly mode"
+                    .to_string(),
+            );
+        }
+
+        // P0 #1 Gate 2: Require vaulted enrolled hardware-attested P-256 biometric key!
+        let Some(enrolled_hw) = state
+            .vault
+            .load_enrolled_hardware_biometric()
+            .map_err(|e| e.to_string())?
+        else {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            return Ok(json!({
+                "ok": false,
+                "error": "biometric_hardware_attestation_required",
+                "detail": "no hardware-attested P-256 biometric key is enrolled in the encrypted vault for this handle",
+            }));
+        };
+        if enrolled_hw.device_id != device_id {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            return Ok(json!({
+                "ok": false,
+                "error": "biometric_hardware_attestation_required",
+                "detail": format!(
+                    "decision device_id '{}' mismatches vaulted hardware biometric enrollment '{}'",
+                    device_id, enrolled_hw.device_id
+                ),
+            }));
+        }
+        if canonicalize_hardware_key_provenance(&enrolled_hw.key_provenance).is_none() {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            return Ok(json!({
+                "ok": false,
+                "error": "biometric_hardware_attestation_required",
+                "detail": "vaulted biometric record lacks valid hardware key provenance",
+            }));
+        }
+
+        let enrolled_p256_bytes = hex_decode(&enrolled_hw.biometric_pubkey_uncompressed_hex)
+            .map_err(|e| format!("corrupt vaulted biometric_pubkey_uncompressed_hex: {e}"))?;
+        let enrolled_p256_uncompressed =
+            p256_normalize_uncompressed_pubkey(&enrolled_p256_bytes)
+                .ok_or_else(|| "corrupt vaulted P-256 public key".to_string())?;
+
+        // If caller passed a biometric public key field, verify it matches the vaulted enrolled P-256 key!
+        if let Some(supplied_pk_hex) = input
+            .biometric_p256_pubkey_hex
+            .as_deref()
+            .or(input.biometric_pubkey_hex.as_deref())
+            .or(input.biometric_p256_spki_hex.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let Ok(supplied_bytes) = hex_decode(supplied_pk_hex) else {
+                state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                return Ok(json!({
+                    "ok": false,
+                    "error": "biometric_hardware_attestation_required",
+                    "detail": "invalid biometric_pubkey_hex",
+                }));
+            };
+            let Some(supplied_norm) = p256_normalize_uncompressed_pubkey(&supplied_bytes) else {
+                state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                return Ok(json!({
+                    "ok": false,
+                    "error": "biometric_hardware_attestation_required",
+                    "detail": "supplied biometric_pubkey_hex is not a valid NIST P-256 public key",
+                }));
+            };
+            if !ct_eq(&supplied_norm, &enrolled_p256_uncompressed) {
+                state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                return Ok(json!({
+                    "ok": false,
+                    "error": "biometric_hardware_attestation_required",
+                    "detail": "supplied biometric_pubkey_hex does not match enrolled hardware-attested P-256 key",
+                }));
+            }
+        }
+
+        let Some(challenge_nonce) = input
+            .biometric_challenge_nonce
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| is_valid_mesh_slug(s, 8, 128) && !s.contains(':'))
+        else {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            return Ok(json!({
+                "ok": false,
+                "error": "biometric_hardware_attestation_required",
+                "detail": "missing or invalid server-issued biometric_challenge_nonce",
+            }));
+        };
+
+        let ts_ms = input
+            .timestamp_ms
+            .filter(|&v| v > 0)
+            .unwrap_or_else(now_ffi_unix_ms);
+
+        let bio_transcript = build_biometric_assertion_transcript(
+            device_id,
+            approval_id,
+            &challenge_nonce,
+            &payload_sha256,
+            canonical_decision,
+            ts_ms,
+            &modality,
+        );
+
+        let Some(raw_p256_sig_hex) = input
+            .biometric_assertion_sig_hex
+            .as_deref()
+            .or(input.biometric_assertion_p256_sig_hex.as_deref())
+            .or(input.biometric_p256_sig_der_hex.as_deref())
+            .or(input.biometric_p256_sig_raw_hex.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            return Ok(json!({
+                "ok": false,
+                "error": "biometric_hardware_attestation_required",
+                "detail": "missing fresh P-256 ECDSA-SHA256 biometric_assertion_sig_hex",
+            }));
+        };
+
+        let Ok(p256_sig_bytes) = hex_decode(raw_p256_sig_hex) else {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            return Ok(json!({
+                "ok": false,
+                "error": "biometric_hardware_attestation_required",
+                "detail": "malformed hex in biometric_assertion_sig_hex",
+            }));
+        };
+
+        if !p256_verify_sha256(
+            &enrolled_p256_uncompressed,
+            bio_transcript.as_bytes(),
+            &p256_sig_bytes,
+        ) {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            return Ok(json!({
+                "ok": false,
+                "error": "biometric_hardware_attestation_required",
+                "detail": "NIST P-256 ECDSA-SHA256 signature verification failed over biometric_assertion_transcript",
+            }));
+        }
+
+        let seed = state
+            .vault
+            .load_or_create_mesh_identity_seed()
+            .map_err(|e| e.to_string())?;
+        let transport_pk = ed25519_public_key(&seed);
+        let transcript = build_approval_decision_transcript(
+            approval_id,
+            &payload_sha256,
+            canonical_decision,
+            ts_ms,
+            &modality,
+        );
+        let sig_hex = hex_encode(&ed25519_sign(&seed, transcript.as_bytes()));
+        let bio_pk_hex = hex_encode(&enrolled_p256_uncompressed);
+        let bio_sig_hex = hex_encode(&p256_sig_bytes);
+
+        let request_body = json!({
+            "device_id": device_id,
+            "payload_sha256": payload_sha256,
+            "decision": canonical_decision,
+            "timestamp_ms": ts_ms,
+            "biometric_modality": modality,
+            "signature_hex": sig_hex,
+            "biometric_key_algorithm": BIOMETRIC_ALG_P256_ECDSA_SHA256,
+            "biometric_pubkey_hex": bio_pk_hex,
+            "biometric_p256_pubkey_hex": bio_pk_hex,
+            "biometric_challenge_nonce": challenge_nonce,
+            "biometric_assertion_sig_hex": bio_sig_hex,
+            "biometric_p256_sig_der_hex": bio_sig_hex,
+            "key_provenance": enrolled_hw.key_provenance,
+        });
+        let lan_bytes = serde_json::to_vec(&request_body)
+            .map(|v| v.len() as u64)
+            .unwrap_or(0);
+        state
+            .ledger
+            .record_lan_egress(lan_bytes)
+            .map_err(|e| e.to_string())?;
+
+        Ok(json!({
+            "ok": true,
+            "approval_id": approval_id,
+            "decision": canonical_decision,
+            "biometric_modality": modality,
+            "biometric_key_algorithm": BIOMETRIC_ALG_P256_ECDSA_SHA256,
+            "key_provenance": enrolled_hw.key_provenance,
+            "biometric_key_signature_valid": true,
+            "hardware_attestation_verified": true,
+            "biometric_verified": true,
+            "biometric_pubkey_hex": bio_pk_hex,
+            "biometric_challenge_nonce": challenge_nonce,
+            "biometric_assertion_sig_hex": bio_sig_hex,
+            "device_id": device_id,
+            "device_public_key_hex": hex_encode(&transport_pk),
+            "timestamp_ms": ts_ms,
+            "request_body": request_body,
+            "cloud_bytes_sent": 0,
+        }))
+    })
 }
 
 /// Lock-free atomic cancellation of any active streaming synthesis or voice command on `handle`.
@@ -6185,10 +7852,7 @@ impl<'a> OpCancelTracker<'a> {
             inner.cancel_flag.store(true, Ordering::SeqCst);
             return Err(SynthesisError::CancelledByFlag);
         }
-        let op_generation = inner
-            .op_generation
-            .fetch_add(1, Ordering::SeqCst)
-            .saturating_add(1);
+        let op_generation = inner.op_generation.load(Ordering::SeqCst);
         Ok(Self {
             inner,
             start_epoch,
@@ -6217,6 +7881,7 @@ struct CommittedSynthesis {
     builder_telemetry: Option<NeuralTelemetry>,
     active_persona: PersonaId,
     is_airgapped: bool,
+    op_generation: u64,
 }
 
 fn build_deterministic_streaming_chunks(bundle: &MicroAppBundle) -> Vec<String> {
@@ -6517,6 +8182,11 @@ fn synthesize_and_persist_via_handle(
         .map_err(|e| SynthesisError::Other(e.to_string()))?;
     let active_persona = state.active_persona;
     let is_airgapped = state.ledger.is_airgapped();
+    let committed_op_generation = if envelope.bundle.version > 1 {
+        op_guard.inner.op_generation.fetch_add(1, Ordering::AcqRel) + 1
+    } else {
+        op_guard.inner.op_generation.load(Ordering::Acquire)
+    };
 
     Ok(CommittedSynthesis {
         envelope,
@@ -6526,6 +8196,7 @@ fn synthesize_and_persist_via_handle(
         builder_telemetry,
         active_persona,
         is_airgapped,
+        op_generation: committed_op_generation,
     })
 }
 
@@ -6774,6 +8445,30 @@ fn read_c_str<'a>(ptr: *const c_char) -> Result<&'a str, String> {
     let cstr = unsafe { CStr::from_ptr(ptr) };
     cstr.to_str()
         .map_err(|_| "invalid UTF-8 in C string argument".to_string())
+}
+
+fn read_c_str_capped<'a>(ptr: *const c_char, max_bytes: usize) -> Result<&'a str, String> {
+    if ptr.is_null() {
+        return Err("null C string pointer".to_string());
+    }
+    // SAFETY: Scan up to `max_bytes + 1` bytes for NUL terminator before constructing slice.
+    unsafe {
+        let base = ptr.cast::<u8>();
+        let mut len = 0usize;
+        while len <= max_bytes {
+            if *base.add(len) == 0 {
+                break;
+            }
+            len += 1;
+        }
+        if len > max_bytes {
+            return Err(format!(
+                "C string argument exceeds maximum size ({max_bytes} bytes)"
+            ));
+        }
+        let slice = std::slice::from_raw_parts(base, len);
+        std::str::from_utf8(slice).map_err(|_| "invalid UTF-8 in C string argument".to_string())
+    }
 }
 
 fn policy_gate_rejection_json(
@@ -12539,6 +14234,78 @@ pub(crate) fn clean_model_target_matches_active(
         }
     };
     matches_one(active_router) || matches_one(active_builder)
+}
+
+pub(crate) fn apply_memory_warning_profile_refresh(
+    profile: &mut MobileDeviceProfile,
+    fresh: &MobileDeviceProfile,
+) {
+    profile.total_ram_mb = fresh.total_ram_mb;
+    if fresh.ram_measured {
+        profile.available_ram_mb = fresh.available_ram_mb;
+        profile.ram_measured = true;
+    } else {
+        profile.ram_measured = false;
+        profile.available_ram_mb = 0;
+    }
+}
+
+pub(crate) fn apply_foreground_profile_refresh(
+    profile: &mut MobileDeviceProfile,
+    fresh: &MobileDeviceProfile,
+) {
+    apply_memory_warning_profile_refresh(profile, fresh);
+    if fresh.thermal_measured {
+        profile.thermal_state = fresh.thermal_state;
+        profile.thermal_measured = true;
+    } else {
+        profile.thermal_measured = false;
+    }
+}
+
+pub(crate) fn diagnose_environment_thermal_fields(
+    thermal_measured: bool,
+    thermal_state: ThermalState,
+) -> (bool, Value) {
+    let state_val = if thermal_measured {
+        serde_json::to_value(thermal_state).unwrap_or_else(|_| json!("unmeasured"))
+    } else {
+        json!("unmeasured")
+    };
+    (thermal_measured, state_val)
+}
+
+pub(crate) fn build_recommend_model_plan(
+    state_profile: &MobileDeviceProfile,
+    refreshed: &MobileDeviceProfile,
+    _caller_args: &Value,
+) -> crate::voice_router::MobileRuntimePlan {
+    let mut profile = state_profile.clone();
+    profile.total_ram_mb = refreshed.total_ram_mb;
+    profile.ram_measured = refreshed.ram_measured;
+    profile.available_ram_mb = if refreshed.ram_measured {
+        refreshed.available_ram_mb
+    } else {
+        0
+    };
+    plan_mobile_runtime(&profile)
+}
+
+#[cfg(test)]
+pub(crate) unsafe fn sw_mobile_seed_device_profile_for_test(
+    handle: *mut SwMobileHandle,
+    available_ram_mb: u64,
+    ram_measured: bool,
+    thermal_state: ThermalState,
+    thermal_measured: bool,
+) {
+    if let Ok(mut state) = lock_handle(handle) {
+        state.device_profile.available_ram_mb = available_ram_mb;
+        state.device_profile.ram_measured = ram_measured;
+        state.device_profile.thermal_state = thermal_state;
+        state.device_profile.thermal_measured = thermal_measured;
+        state.runtime_plan = plan_mobile_runtime(&state.device_profile);
+    }
 }
 
 #[cfg(test)]

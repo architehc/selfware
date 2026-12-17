@@ -1426,7 +1426,7 @@ pub fn validate_micro_app_bundle(
     for (idx, action) in bundle.swl_workflow.actions.iter().enumerate() {
         let prefix = format!("swl_workflow.actions[{idx}]");
         let id = action.id();
-        check_non_empty_and_safe(&format!("{prefix}.id"), id, privacy_mode)?;
+        check_identifier_field(&format!("{prefix}.id"), id)?;
         if !action_ids.insert(id.to_string()) {
             return Err(MicroAppError::DuplicateId {
                 kind: "action",
@@ -1586,13 +1586,14 @@ pub fn validate_micro_app_bundle(
         match trigger {
             SwlTrigger::VoicePhrase { phrase, action_id } => {
                 check_non_empty_and_safe(&format!("{prefix}.phrase"), phrase, privacy_mode)?;
+                check_identifier_field(&format!("{prefix}.action_id"), action_id)?;
                 require_action(&action_ids, action_id, &format!("{prefix}.action_id"))?;
             }
             SwlTrigger::ButtonTap {
                 button_id,
                 action_id,
             } => {
-                check_non_empty_and_safe(&format!("{prefix}.button_id"), button_id, privacy_mode)?;
+                check_identifier_field(&format!("{prefix}.button_id"), button_id)?;
                 if !button_ids.contains(button_id) {
                     return Err(MicroAppError::DanglingReference {
                         source_field: format!("{prefix}.button_id"),
@@ -1600,6 +1601,7 @@ pub fn validate_micro_app_bundle(
                         target_id: button_id.clone(),
                     });
                 }
+                check_identifier_field(&format!("{prefix}.action_id"), action_id)?;
                 require_action(&action_ids, action_id, &format!("{prefix}.action_id"))?;
             }
             SwlTrigger::DailyReminder {
@@ -1615,6 +1617,7 @@ pub fn validate_micro_app_bundle(
                     });
                 }
                 check_non_empty_and_safe(&format!("{prefix}.label"), label, privacy_mode)?;
+                check_identifier_field(&format!("{prefix}.action_id"), action_id)?;
                 require_action(&action_ids, action_id, &format!("{prefix}.action_id"))?;
             }
         }
@@ -1624,7 +1627,7 @@ pub fn validate_micro_app_bundle(
     let mut guardrail_ids = HashSet::new();
     for (idx, rule) in bundle.swl_workflow.guardrails.iter().enumerate() {
         let prefix = format!("swl_workflow.guardrails[{idx}]");
-        check_non_empty_and_safe(&format!("{prefix}.id"), &rule.id, privacy_mode)?;
+        check_identifier_field(&format!("{prefix}.id"), &rule.id)?;
         if !guardrail_ids.insert(rule.id.clone()) {
             return Err(MicroAppError::DuplicateId {
                 kind: "guardrail",
@@ -2024,19 +2027,47 @@ pub fn to_manifest_swl(bundle: &MicroAppBundle) -> String {
     serialize_swl_manifest(bundle)
 }
 
+fn escape_swl_quoted(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{{{:04x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn sanitize_swl_ident(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { '_' } else { c })
+        .collect()
+}
+
 /// Render a deterministic human-readable `manifest.swl` representation of a validated bundle.
 pub fn serialize_swl_manifest(bundle: &MicroAppBundle) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "workflow \"{}\" {{\n  app_id: \"{}\"\n  version: {}\n  model: \"{}\"\n  kv_precision: \"{}\"\n",
-        bundle.swl_workflow.name,
-        bundle.id,
+        escape_swl_quoted(&bundle.swl_workflow.name),
+        escape_swl_quoted(&bundle.id),
         bundle.version,
-        bundle.created_by_model,
-        bundle.kv_precision
+        escape_swl_quoted(&bundle.created_by_model),
+        escape_swl_quoted(&bundle.kv_precision)
     ));
     if let Some(accent) = &bundle.accent_hex {
-        out.push_str(&format!("  accent_hex: \"{accent}\"\n"));
+        out.push_str(&format!(
+            "  accent_hex: \"{}\"\n",
+            escape_swl_quoted(accent)
+        ));
     }
     if let Some(template) = bundle.layout_template {
         out.push_str(&format!(
@@ -2049,13 +2080,21 @@ pub fn serialize_swl_manifest(bundle: &MicroAppBundle) -> String {
     for trigger in &bundle.swl_workflow.triggers {
         match trigger {
             SwlTrigger::VoicePhrase { phrase, action_id } => {
-                out.push_str(&format!("    voice_phrase(\"{phrase}\") -> {action_id}\n"));
+                out.push_str(&format!(
+                    "    voice_phrase(\"{}\") -> {}\n",
+                    escape_swl_quoted(phrase),
+                    sanitize_swl_ident(action_id)
+                ));
             }
             SwlTrigger::ButtonTap {
                 button_id,
                 action_id,
             } => {
-                out.push_str(&format!("    button_tap({button_id}) -> {action_id}\n"));
+                out.push_str(&format!(
+                    "    button_tap({}) -> {}\n",
+                    sanitize_swl_ident(button_id),
+                    sanitize_swl_ident(action_id)
+                ));
             }
             SwlTrigger::DailyReminder {
                 hour,
@@ -2064,7 +2103,9 @@ pub fn serialize_swl_manifest(bundle: &MicroAppBundle) -> String {
                 action_id,
             } => {
                 out.push_str(&format!(
-                    "    daily_reminder({hour:02}:{minute:02}, \"{label}\") -> {action_id}\n"
+                    "    daily_reminder({hour:02}:{minute:02}, \"{}\") -> {}\n",
+                    escape_swl_quoted(label),
+                    sanitize_swl_ident(action_id)
                 ));
             }
         }
@@ -2079,9 +2120,13 @@ pub fn serialize_swl_manifest(bundle: &MicroAppBundle) -> String {
                 collection,
                 fields,
             } => {
+                let safe_fields: Vec<String> =
+                    fields.iter().map(|f| sanitize_swl_ident(f)).collect();
                 out.push_str(&format!(
-                    "    {id}: append_record({collection}, [{}])\n",
-                    fields.join(", ")
+                    "    {}: append_record({}, [{}])\n",
+                    sanitize_swl_ident(id),
+                    sanitize_swl_ident(collection),
+                    safe_fields.join(", ")
                 ));
             }
             SwlAction::UpdateRecord {
@@ -2090,9 +2135,14 @@ pub fn serialize_swl_manifest(bundle: &MicroAppBundle) -> String {
                 key_field,
                 fields,
             } => {
+                let safe_fields: Vec<String> =
+                    fields.iter().map(|f| sanitize_swl_ident(f)).collect();
                 out.push_str(&format!(
-                    "    {id}: update_record({collection}, key={key_field}, [{}])\n",
-                    fields.join(", ")
+                    "    {}: update_record({}, key={}, [{}])\n",
+                    sanitize_swl_ident(id),
+                    sanitize_swl_ident(collection),
+                    sanitize_swl_ident(key_field),
+                    safe_fields.join(", ")
                 ));
             }
             SwlAction::ComputeSummary {
@@ -2102,11 +2152,18 @@ pub fn serialize_swl_manifest(bundle: &MicroAppBundle) -> String {
                 operation,
             } => {
                 out.push_str(&format!(
-                    "    {id}: compute_summary({source_collection} -> {target_metric}, {operation:?})\n"
+                    "    {}: compute_summary({} -> {}, {operation:?})\n",
+                    sanitize_swl_ident(id),
+                    sanitize_swl_ident(source_collection),
+                    sanitize_swl_ident(target_metric)
                 ));
             }
             SwlAction::SpeakText { id, template } => {
-                out.push_str(&format!("    {id}: speak_text(\"{template}\")\n"));
+                out.push_str(&format!(
+                    "    {}: speak_text(\"{}\")\n",
+                    sanitize_swl_ident(id),
+                    escape_swl_quoted(template)
+                ));
             }
             SwlAction::ExportLocalFile {
                 id,
@@ -2114,7 +2171,9 @@ pub fn serialize_swl_manifest(bundle: &MicroAppBundle) -> String {
                 format,
             } => {
                 out.push_str(&format!(
-                    "    {id}: export_local_file({collection}, {format:?})\n"
+                    "    {}: export_local_file({}, {format:?})\n",
+                    sanitize_swl_ident(id),
+                    sanitize_swl_ident(collection)
                 ));
             }
             SwlAction::DeleteRecord {
@@ -2123,7 +2182,10 @@ pub fn serialize_swl_manifest(bundle: &MicroAppBundle) -> String {
                 key_field,
             } => {
                 out.push_str(&format!(
-                    "    {id}: delete_record({collection}, key={key_field})\n"
+                    "    {}: delete_record({}, key={})\n",
+                    sanitize_swl_ident(id),
+                    sanitize_swl_ident(collection),
+                    sanitize_swl_ident(key_field)
                 ));
             }
             SwlAction::ToggleRecordField {
@@ -2133,7 +2195,11 @@ pub fn serialize_swl_manifest(bundle: &MicroAppBundle) -> String {
                 field,
             } => {
                 out.push_str(&format!(
-                    "    {id}: toggle_record_field({collection}, key={key_field}, field={field})\n"
+                    "    {}: toggle_record_field({}, key={}, field={})\n",
+                    sanitize_swl_ident(id),
+                    sanitize_swl_ident(collection),
+                    sanitize_swl_ident(key_field),
+                    sanitize_swl_ident(field)
                 ));
             }
             SwlAction::IncrementField {
@@ -2144,7 +2210,11 @@ pub fn serialize_swl_manifest(bundle: &MicroAppBundle) -> String {
                 delta,
             } => {
                 out.push_str(&format!(
-                    "    {id}: increment_field({collection}, key={key_field}, field={field}, delta={delta})\n"
+                    "    {}: increment_field({}, key={}, field={}, delta={delta})\n",
+                    sanitize_swl_ident(id),
+                    sanitize_swl_ident(collection),
+                    sanitize_swl_ident(key_field),
+                    sanitize_swl_ident(field)
                 ));
             }
             SwlAction::SetStateValue {
@@ -2153,7 +2223,10 @@ pub fn serialize_swl_manifest(bundle: &MicroAppBundle) -> String {
                 value_field,
             } => {
                 out.push_str(&format!(
-                    "    {id}: set_state_value({key} <- {value_field})\n"
+                    "    {}: set_state_value({} <- {})\n",
+                    sanitize_swl_ident(id),
+                    sanitize_swl_ident(key),
+                    sanitize_swl_ident(value_field)
                 ));
             }
             SwlAction::InvokePeripheral {
@@ -2177,7 +2250,11 @@ pub fn serialize_swl_manifest(bundle: &MicroAppBundle) -> String {
 
     out.push_str("  guardrails: [\n");
     for rule in &bundle.swl_workflow.guardrails {
-        out.push_str(&format!("    {}: {:?}\n", rule.id, rule.check));
+        out.push_str(&format!(
+            "    {}: {:?}\n",
+            sanitize_swl_ident(&rule.id),
+            rule.check
+        ));
     }
     out.push_str("  ]\n}\n");
     out
@@ -2325,7 +2402,7 @@ fn validate_ui_node(
     }
 
     let id = node.id();
-    check_non_empty_and_safe(&format!("{path}.id"), id, privacy_mode)?;
+    check_identifier_field(&format!("{path}.id"), id)?;
     if !node_ids.insert(id.to_string()) {
         return Err(MicroAppError::DuplicateId {
             kind: "node",
@@ -3041,6 +3118,68 @@ fn check_non_empty_and_safe(
     check_safe_text(field, value, privacy_mode)
 }
 
+fn contains_scheme_at_boundary(haystack: &str, scheme: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = haystack[search_from..].find(scheme) {
+        let abs_idx = search_from + rel_idx;
+        let at_boundary = abs_idx == 0 || !bytes[abs_idx - 1].is_ascii_alphanumeric();
+        if at_boundary {
+            return true;
+        }
+        search_from = abs_idx + scheme.len();
+    }
+    false
+}
+
+fn extract_markdown_link_targets(input: &str) -> Vec<&str> {
+    let mut targets = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b']' && bytes[i + 1] == b'(' {
+            let start = i + 2;
+            let mut depth = 1usize;
+            let mut j = start;
+            while j < bytes.len() && depth > 0 {
+                match bytes[j] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    break;
+                }
+                j += 1;
+            }
+            targets.push(&input[start..j]);
+            i = if j < bytes.len() { j + 1 } else { j };
+            continue;
+        }
+        if bytes[i] == b'<' {
+            let start = i + 1;
+            if let Some(rel_end) = input[start..].find('>') {
+                targets.push(&input[start..start + rel_end]);
+                i = start + rel_end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    targets
+}
+
+fn is_hidden_unicode_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
 fn check_safe_text(
     field: &str,
     value: &str,
@@ -3054,6 +3193,11 @@ fn check_safe_text(
     }
 
     let lower = value.to_ascii_lowercase();
+    let no_ctrl: String = value
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !is_hidden_unicode_format_char(*c))
+        .collect();
+    let no_ctrl_lower = no_ctrl.to_ascii_lowercase();
 
     // Reject script / WebView / dynamic evaluation vectors (App Store 2.5.2).
     const FORBIDDEN_SCRIPT_PATTERNS: &[(&str, &str)] = &[
@@ -3063,6 +3207,7 @@ fn check_safe_text(
         ("javascript:", "javascript: URI is forbidden"),
         ("vbscript:", "vbscript: URI is forbidden"),
         ("data:text/html", "HTML data URI is forbidden"),
+        ("data:image/svg+xml", "SVG data URI is forbidden"),
         ("eval(", "dynamic eval() is forbidden"),
         ("new function(", "dynamic Function constructor is forbidden"),
         ("document.cookie", "DOM cookie access is forbidden"),
@@ -3075,7 +3220,7 @@ fn check_safe_text(
         ("onload=", "inline HTML event handler is forbidden"),
     ];
     for (pat, reason) in FORBIDDEN_SCRIPT_PATTERNS {
-        if lower.contains(pat) {
+        if lower.contains(pat) || no_ctrl_lower.contains(pat) {
             return Err(MicroAppError::SecurityViolation {
                 field: field.to_string(),
                 reason: (*reason).to_string(),
@@ -3100,7 +3245,7 @@ fn check_safe_text(
         ("rm -rf", "destructive shell command is forbidden"),
     ];
     for (pat, reason) in FORBIDDEN_SHELL_PATTERNS {
-        if lower.contains(pat) {
+        if lower.contains(pat) || no_ctrl_lower.contains(pat) {
             return Err(MicroAppError::SecurityViolation {
                 field: field.to_string(),
                 reason: (*reason).to_string(),
@@ -3108,45 +3253,141 @@ fn check_safe_text(
         }
     }
 
-    // Reject embedded URLs / external callbacks.
+    // Reject non-HTTP arbitrary URI dispatch schemes (`shortcuts://`, `file://`, `intent://`)
+    // plus scheme-boundary colon schemes (`mailto:`, `sms:`, `tel:`).
+    const FORBIDDEN_URI_SLASH_SCHEMES: &[(&str, &str)] = &[
+        ("shortcuts://", "shortcuts:// URI scheme is forbidden"),
+        ("file://", "file:// URI scheme is forbidden"),
+        ("intent://", "intent:// URI scheme is forbidden"),
+    ];
+    for (scheme, reason) in FORBIDDEN_URI_SLASH_SCHEMES {
+        if lower.contains(scheme) || no_ctrl_lower.contains(scheme) {
+            return Err(MicroAppError::SecurityViolation {
+                field: field.to_string(),
+                reason: (*reason).to_string(),
+            });
+        }
+    }
+
+    const FORBIDDEN_COLON_SCHEMES: &[(&str, &str)] = &[
+        ("mailto:", "mailto: URI scheme is forbidden"),
+        ("sms:", "sms: URI scheme is forbidden"),
+        ("tel:", "tel: URI scheme is forbidden"),
+    ];
+    for (scheme, reason) in FORBIDDEN_COLON_SCHEMES {
+        if contains_scheme_at_boundary(&lower, scheme)
+            || contains_scheme_at_boundary(&no_ctrl_lower, scheme)
+        {
+            return Err(MicroAppError::SecurityViolation {
+                field: field.to_string(),
+                reason: (*reason).to_string(),
+            });
+        }
+    }
+
+    // Inspect Markdown link targets `](...)` and autolinks `<...>` with whitespace and
+    // control chars stripped so obfuscated `[tap](tel :+1555)` / `[tap](shortcuts ://...)`
+    // cannot smuggle forbidden URI schemes.
+    for target in extract_markdown_link_targets(value) {
+        let compact: String = target
+            .chars()
+            .filter(|c| {
+                !c.is_ascii_control() && !c.is_whitespace() && !is_hidden_unicode_format_char(*c)
+            })
+            .collect::<String>()
+            .to_ascii_lowercase();
+        for scheme in [
+            "javascript:",
+            "vbscript:",
+            "data:",
+            "shortcuts://",
+            "file://",
+            "intent://",
+            "ws://",
+            "wss://",
+            "ftp://",
+        ] {
+            if compact.starts_with(scheme) || compact.contains(scheme) {
+                return Err(MicroAppError::SecurityViolation {
+                    field: field.to_string(),
+                    reason: format!("disallowed URI scheme in Markdown target '{target}'"),
+                });
+            }
+        }
+        for scheme in ["mailto:", "sms:", "tel:"] {
+            if compact.starts_with(scheme) || contains_scheme_at_boundary(&compact, scheme) {
+                return Err(MicroAppError::SecurityViolation {
+                    field: field.to_string(),
+                    reason: format!("disallowed URI scheme in Markdown target '{target}'"),
+                });
+            }
+        }
+        for scheme in ["http://", "https://"] {
+            if let Some(pos) = compact.find(scheme) {
+                let candidate = &compact[pos..];
+                if privacy_mode == PrivacyMode::SovereignDeviceOnly {
+                    return Err(MicroAppError::SecurityViolation {
+                        field: field.to_string(),
+                        reason: format!(
+                            "external URL '{candidate}' is forbidden in SovereignDeviceOnly mode"
+                        ),
+                    });
+                }
+                let tier = classify_endpoint_privacy_tier(candidate);
+                if !matches!(
+                    tier,
+                    EndpointPrivacyTier::SovereignLoopback | EndpointPrivacyTier::PrivateLanCompute
+                ) {
+                    return Err(MicroAppError::SecurityViolation {
+                        field: field.to_string(),
+                        reason: format!("external cloud callback URL '{candidate}' is forbidden"),
+                    });
+                }
+            }
+        }
+    }
+
+    // Reject embedded URLs / external callbacks (also checking control-char-stripped text).
     const URL_SCHEMES: &[&str] = &["http://", "https://", "ws://", "wss://", "ftp://"];
-    for scheme in URL_SCHEMES {
-        let mut search_from = 0usize;
-        while let Some(rel_idx) = lower[search_from..].find(scheme) {
-            let abs_idx = search_from + rel_idx;
-            let candidate = value[abs_idx..]
-                .split(|c: char| {
-                    c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | ',' | ';')
-                })
-                .next()
-                .unwrap_or("");
-            if privacy_mode == PrivacyMode::SovereignDeviceOnly {
-                return Err(MicroAppError::SecurityViolation {
-                    field: field.to_string(),
-                    reason: format!(
-                        "external URL '{candidate}' is forbidden in SovereignDeviceOnly mode"
-                    ),
-                });
+    for (haystack_raw, haystack_lower) in [(value, &lower), (no_ctrl.as_str(), &no_ctrl_lower)] {
+        for scheme in URL_SCHEMES {
+            let mut search_from = 0usize;
+            while let Some(rel_idx) = haystack_lower[search_from..].find(scheme) {
+                let abs_idx = search_from + rel_idx;
+                let candidate = haystack_raw[abs_idx..]
+                    .split(|c: char| {
+                        c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | ',' | ';')
+                    })
+                    .next()
+                    .unwrap_or("");
+                if privacy_mode == PrivacyMode::SovereignDeviceOnly {
+                    return Err(MicroAppError::SecurityViolation {
+                        field: field.to_string(),
+                        reason: format!(
+                            "external URL '{candidate}' is forbidden in SovereignDeviceOnly mode"
+                        ),
+                    });
+                }
+                // Even in AllowPrivateLanPairing mode, declarative bundles may never embed
+                // non-LAN public/cloud callbacks or websocket/ftp schemes.
+                if *scheme != "http://" && *scheme != "https://" {
+                    return Err(MicroAppError::SecurityViolation {
+                        field: field.to_string(),
+                        reason: format!("disallowed URL scheme in '{candidate}'"),
+                    });
+                }
+                let tier = classify_endpoint_privacy_tier(candidate);
+                if !matches!(
+                    tier,
+                    EndpointPrivacyTier::SovereignLoopback | EndpointPrivacyTier::PrivateLanCompute
+                ) {
+                    return Err(MicroAppError::SecurityViolation {
+                        field: field.to_string(),
+                        reason: format!("external cloud callback URL '{candidate}' is forbidden"),
+                    });
+                }
+                search_from = abs_idx + scheme.len();
             }
-            // Even in AllowPrivateLanPairing mode, declarative bundles may never embed
-            // non-LAN public/cloud callbacks or websocket/ftp schemes.
-            if *scheme != "http://" && *scheme != "https://" {
-                return Err(MicroAppError::SecurityViolation {
-                    field: field.to_string(),
-                    reason: format!("disallowed URL scheme in '{candidate}'"),
-                });
-            }
-            let tier = classify_endpoint_privacy_tier(candidate);
-            if !matches!(
-                tier,
-                EndpointPrivacyTier::SovereignLoopback | EndpointPrivacyTier::PrivateLanCompute
-            ) {
-                return Err(MicroAppError::SecurityViolation {
-                    field: field.to_string(),
-                    reason: format!("external cloud callback URL '{candidate}' is forbidden"),
-                });
-            }
-            search_from = abs_idx + scheme.len();
         }
     }
 
@@ -4034,5 +4275,858 @@ pub fn fsrs5_review(
         retrievability,
         interval_days,
         scheduled_days,
+    }
+}
+
+// ============================================================================
+// Centralized Cross-Platform Widget Action Payload Builder (`P1 #7`)
+// ============================================================================
+
+/// Cross-platform interactive widget action build request consumed by `sw_mobile_build_widget_action_json`.
+///
+/// Centralizes action construction, input validation, FSRS-5 scheduling, slider/segmented bounds checking,
+/// SSRF/XSS/private-key screening, and `(op_generation, app_id, expected_version)` completion fencing so
+/// SwiftUI and Jetpack Compose emit 1:1 identical canonical JSON payloads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WidgetActionBuildRequest {
+    /// Target Micro-App identifier (`[a-z0-9_-]{1,48}`).
+    #[serde(default, alias = "expected_app_id")]
+    pub app_id: Option<String>,
+    /// Expected bundle version (`>= 1`) for completion fencing.
+    #[serde(default)]
+    pub expected_version: Option<u64>,
+    /// Optional expected `data.enc` revision counter for optimistic concurrency fencing.
+    #[serde(default)]
+    pub expected_data_revision: Option<u64>,
+    /// Handle-level operation/topology generation (`>= 1`) for completion fencing.
+    #[serde(default)]
+    pub op_generation: Option<u64>,
+    /// Declared [`SwlAction`] identifier to execute.
+    pub action_id: String,
+    /// Optional interactive widget type (`KanbanBoard`, `FlashcardDeck`, `Checklist`, `Form`,
+    /// `Slider`, `Toggle`, `SegmentedControl`, `NumberInput`, `TextInput`, `DatePicker`,
+    /// `Button`, `Timer`, `SuggestionChips`, `VoicePromptButton`, `SearchBar`, `TabGroup`).
+    #[serde(default, alias = "widget_type")]
+    pub widget_kind: Option<String>,
+    /// Base input map bound from form fields or interactive controls.
+    #[serde(default)]
+    pub inputs: BTreeMap<String, serde_json::Value>,
+    /// Optional live search query filtering collections bound to a [`UiNode::SearchBar`].
+    #[serde(default)]
+    pub search_query: Option<String>,
+    /// Optional active tab identifier for a [`UiNode::TabGroup`].
+    #[serde(default)]
+    pub active_tab: Option<String>,
+    /// Optional target record primary key value (`id` by default, or `key_field`).
+    #[serde(default)]
+    pub record_id: Option<String>,
+    /// Optional primary key field override (defaults to `"id"` when `record_id` is supplied).
+    #[serde(default)]
+    pub key_field: Option<String>,
+    /// Optional target field name for single-control widgets (`Slider`, `Toggle`, `SegmentedControl`, `NumberInput`, `TextInput`, `DatePicker`).
+    #[serde(default)]
+    pub field: Option<String>,
+    /// Optional scalar value for single-control widgets.
+    #[serde(default)]
+    pub value: Option<serde_json::Value>,
+    /// Optional numeric lower bound (`Slider`, `NumberInput`).
+    #[serde(default)]
+    pub min: Option<f64>,
+    /// Optional numeric upper bound (`Slider`, `NumberInput`).
+    #[serde(default)]
+    pub max: Option<f64>,
+    /// Optional numeric step size (`Slider`, `NumberInput`).
+    #[serde(default)]
+    pub step: Option<f64>,
+    /// Optional allowed option list (`SegmentedControl` or `KanbanBoard` columns).
+    #[serde(default, alias = "columns")]
+    pub options: Option<Vec<String>>,
+    /// Optional selected option or target Kanban column lane.
+    #[serde(default, alias = "target_column")]
+    pub selected: Option<String>,
+    /// Optional Kanban status field name (defaults to `"status"` when moving a Kanban card).
+    #[serde(default)]
+    pub status_field: Option<String>,
+    /// Optional boolean checked state (`Checklist` / `Toggle`).
+    #[serde(default)]
+    pub checked: Option<bool>,
+    /// Optional FSRS-5 recall grade (`1..=4` for `FlashcardDeck`).
+    #[serde(default, alias = "grade")]
+    pub fsrs_grade: Option<u8>,
+    /// Optional previous FSRS-5 stability in days (`FlashcardDeck`).
+    #[serde(default)]
+    pub prev_stability_days: Option<f64>,
+    /// Optional previous FSRS-5 difficulty `[1.0, 10.0]` (`FlashcardDeck`).
+    #[serde(default)]
+    pub prev_difficulty: Option<f64>,
+    /// Optional previous FSRS-5 review count (`FlashcardDeck`).
+    #[serde(default)]
+    pub prev_reps: Option<u32>,
+    /// Optional previous FSRS-5 lapse count (`FlashcardDeck`).
+    #[serde(default)]
+    pub prev_lapses: Option<u32>,
+    /// Optional elapsed days since last review (`FlashcardDeck`, default `0.0`).
+    #[serde(default)]
+    pub elapsed_days: Option<f64>,
+    /// Optional current day index/epoch day used to compute `due_day = current_day + scheduled_days`.
+    #[serde(default)]
+    pub current_day: Option<u64>,
+    /// Optional custom stability field name for `FlashcardDeck` (default `"stability_days"`).
+    #[serde(default)]
+    pub stability_field: Option<String>,
+    /// Optional custom difficulty field name for `FlashcardDeck` (default `"difficulty"`).
+    #[serde(default)]
+    pub difficulty_field: Option<String>,
+    /// Optional custom due field name for `FlashcardDeck` (default `"due_day"`).
+    #[serde(default)]
+    pub due_field: Option<String>,
+}
+
+/// Canonical widget action payload produced by [`build_widget_action_payload`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WidgetActionBuildResponse {
+    /// Status flag (`true`).
+    pub ok: bool,
+    /// Declared [`SwlAction`] identifier.
+    pub action_id: String,
+    /// Canonical sorted input map.
+    pub inputs: BTreeMap<String, serde_json::Value>,
+    /// Optional target `app_id` fence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    /// Optional expected bundle version fence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<u64>,
+    /// Optional expected `data.enc` revision fence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_data_revision: Option<u64>,
+    /// Optional operation generation fence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_generation: Option<u64>,
+    /// Optional search query filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_query: Option<String>,
+    /// Optional active tab ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tab: Option<String>,
+    /// Canonical JSON object ready to pass directly to `sw_mobile_dispatch_action`.
+    pub payload: serde_json::Value,
+    /// Deterministic UTF-8 JSON serialization of `payload` (sorted keys via `BTreeMap`).
+    pub action_payload_json: String,
+}
+
+fn screen_widget_action_string(field_path: &str, text: &str) -> Result<(), MicroAppError> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("169.254.169.254")
+        || lower.contains("100.100.100.200")
+        || lower.contains("fd00:ec2::254")
+        || lower.contains("metadata.google.internal")
+    {
+        return Err(MicroAppError::SecurityViolation {
+            field: field_path.to_string(),
+            reason: "blocked cloud metadata SSRF host in widget action payload".to_string(),
+        });
+    }
+    if lower.contains("-----begin private key-----")
+        || lower.contains("-----begin rsa private key-----")
+        || lower.contains("-----begin ec private key-----")
+        || lower.contains("-----begin openssh private key-----")
+    {
+        return Err(MicroAppError::SecurityViolation {
+            field: field_path.to_string(),
+            reason: "blocked raw PEM private key material in widget action payload".to_string(),
+        });
+    }
+    check_safe_text(field_path, text, PrivacyMode::SovereignDeviceOnly)
+}
+
+fn screen_widget_json_value(path: &str, value: &serde_json::Value) -> Result<(), MicroAppError> {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(_) => Ok(()),
+        serde_json::Value::Number(n) => {
+            if n.as_f64().is_none_or(|f| !f.is_finite())
+                && n.as_i64().is_none()
+                && n.as_u64().is_none()
+            {
+                return Err(MicroAppError::InvalidField {
+                    field: path.to_string(),
+                    reason: "non-finite numeric value in widget action inputs".to_string(),
+                });
+            }
+            Ok(())
+        }
+        serde_json::Value::String(s) => screen_widget_action_string(path, s),
+        serde_json::Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                screen_widget_json_value(&format!("{path}[{idx}]"), item)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                screen_widget_action_string(&format!("{path}.{k}"), k)?;
+                screen_widget_json_value(&format!("{path}.{k}"), v)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Deterministically build, validate, and screen a cross-platform fenced widget action JSON payload.
+pub fn build_widget_action_payload(
+    req: &WidgetActionBuildRequest,
+) -> Result<WidgetActionBuildResponse, MicroAppError> {
+    let app_id = match &req.app_id {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            validate_app_id(trimmed)?;
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+
+    if let Some(ver) = req.expected_version {
+        if ver == 0 {
+            return Err(MicroAppError::InvalidField {
+                field: "expected_version".to_string(),
+                reason: "expected_version must be >= 1".to_string(),
+            });
+        }
+    }
+    if let Some(gen) = req.op_generation {
+        if gen == 0 {
+            return Err(MicroAppError::InvalidField {
+                field: "op_generation".to_string(),
+                reason: "op_generation must be >= 1".to_string(),
+            });
+        }
+    }
+
+    let action_id = req.action_id.trim().to_string();
+    check_identifier_field("action_id", &action_id)?;
+
+    let mut inputs = req.inputs.clone();
+
+    if let Some(ref rec_id) = req.record_id {
+        let trimmed_rec = rec_id.trim();
+        if trimmed_rec.is_empty() {
+            return Err(MicroAppError::InvalidField {
+                field: "record_id".to_string(),
+                reason: "record_id cannot be empty when specified".to_string(),
+            });
+        }
+        let kf = req
+            .key_field
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("id");
+        check_identifier_field("key_field", kf)?;
+        inputs.insert(
+            kf.to_string(),
+            serde_json::Value::String(trimmed_rec.to_string()),
+        );
+    }
+
+    let normalized_kind = req
+        .widget_kind
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase());
+
+    match normalized_kind.as_deref() {
+        Some("kanbanboard" | "kanban_board" | "kanban") => {
+            if let Some(ref target_col) = req.selected {
+                let col = target_col.trim();
+                if col.is_empty() {
+                    return Err(MicroAppError::InvalidField {
+                        field: "selected".to_string(),
+                        reason: "KanbanBoard target column cannot be empty".to_string(),
+                    });
+                }
+                if let Some(ref cols) = req.options {
+                    if !cols.is_empty() && !cols.iter().any(|c| c == col) {
+                        return Err(MicroAppError::InvalidField {
+                            field: "selected".to_string(),
+                            reason: format!(
+                                "KanbanBoard target column '{col}' is not in declared columns"
+                            ),
+                        });
+                    }
+                }
+                let sf = req
+                    .status_field
+                    .as_deref()
+                    .or(req.field.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("status");
+                check_identifier_field("status_field", sf)?;
+                inputs.insert(sf.to_string(), serde_json::Value::String(col.to_string()));
+            }
+        }
+        Some("flashcarddeck" | "flashcard_deck" | "flashcard") => {
+            if let Some(raw_grade) = req.fsrs_grade {
+                let grade = FsrsGrade::try_from(raw_grade)?;
+                let prev_state = match (req.prev_stability_days, req.prev_difficulty) {
+                    (Some(s), Some(d)) => Some(Fsrs5CardState {
+                        stability_days: s,
+                        difficulty: d,
+                        reps: req.prev_reps.unwrap_or(1),
+                        lapses: req.prev_lapses.unwrap_or(0),
+                    }),
+                    _ => None,
+                };
+                let outcome = fsrs5_review(prev_state, req.elapsed_days.unwrap_or(0.0), grade, 0.9);
+                let stab_key = req
+                    .stability_field
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("stability_days");
+                let diff_key = req
+                    .difficulty_field
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("difficulty");
+                let due_key = req
+                    .due_field
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("due_day");
+                check_identifier_field("stability_field", stab_key)?;
+                check_identifier_field("difficulty_field", diff_key)?;
+                check_identifier_field("due_field", due_key)?;
+                let due_val = req
+                    .current_day
+                    .unwrap_or(0)
+                    .saturating_add(u64::from(outcome.scheduled_days));
+                inputs.insert("fsrs_grade".to_string(), serde_json::Value::from(raw_grade));
+                inputs.insert(
+                    stab_key.to_string(),
+                    serde_json::Value::from(outcome.next_state.stability_days),
+                );
+                inputs.insert(
+                    diff_key.to_string(),
+                    serde_json::Value::from(outcome.next_state.difficulty),
+                );
+                inputs.insert(due_key.to_string(), serde_json::Value::from(due_val));
+                inputs.insert(
+                    "reps".to_string(),
+                    serde_json::Value::from(outcome.next_state.reps),
+                );
+                inputs.insert(
+                    "lapses".to_string(),
+                    serde_json::Value::from(outcome.next_state.lapses),
+                );
+                inputs.insert(
+                    "scheduled_days".to_string(),
+                    serde_json::Value::from(outcome.scheduled_days),
+                );
+            }
+        }
+        Some("slider" | "numberinput" | "number_input") => {
+            if let Some(ref field_name) = req.field {
+                let f = field_name.trim();
+                check_identifier_field("field", f)?;
+                let candidate = req.value.clone().or_else(|| inputs.get(f).cloned());
+                let Some(num_val) = candidate.as_ref().and_then(serde_json::Value::as_f64) else {
+                    return Err(MicroAppError::InvalidField {
+                        field: f.to_string(),
+                        reason: "Slider/NumberInput requires a finite numeric value".to_string(),
+                    });
+                };
+                if !num_val.is_finite() {
+                    return Err(MicroAppError::InvalidField {
+                        field: f.to_string(),
+                        reason: "Slider/NumberInput value must be finite".to_string(),
+                    });
+                }
+                if let Some(min_v) = req.min {
+                    if !min_v.is_finite() || num_val < min_v - 1e-9 {
+                        return Err(MicroAppError::InvalidField {
+                            field: f.to_string(),
+                            reason: format!("numeric value {num_val} is below min {min_v}"),
+                        });
+                    }
+                }
+                if let Some(max_v) = req.max {
+                    if !max_v.is_finite() || num_val > max_v + 1e-9 {
+                        return Err(MicroAppError::InvalidField {
+                            field: f.to_string(),
+                            reason: format!("numeric value {num_val} exceeds max {max_v}"),
+                        });
+                    }
+                }
+                if let Some(step_v) = req.step {
+                    if !step_v.is_finite() || step_v <= 0.0 {
+                        return Err(MicroAppError::InvalidField {
+                            field: "step".to_string(),
+                            reason: "step must be finite and > 0".to_string(),
+                        });
+                    }
+                }
+                inputs.insert(f.to_string(), serde_json::Value::from(num_val));
+            }
+        }
+        Some("segmentedcontrol" | "segmented_control") => {
+            if let Some(ref field_name) = req.field {
+                let f = field_name.trim();
+                check_identifier_field("field", f)?;
+                let chosen = req
+                    .selected
+                    .clone()
+                    .or_else(|| {
+                        req.value
+                            .as_ref()
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .or_else(|| {
+                        inputs
+                            .get(f)
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    });
+                let Some(sel) = chosen else {
+                    return Err(MicroAppError::InvalidField {
+                        field: f.to_string(),
+                        reason: "SegmentedControl requires a selected option string".to_string(),
+                    });
+                };
+                if let Some(ref opts) = req.options {
+                    if opts.is_empty() || !opts.iter().any(|o| o == &sel) {
+                        return Err(MicroAppError::InvalidField {
+                            field: f.to_string(),
+                            reason: format!(
+                                "SegmentedControl selection '{sel}' is not in declared options"
+                            ),
+                        });
+                    }
+                }
+                inputs.insert(f.to_string(), serde_json::Value::String(sel));
+            }
+        }
+        Some("toggle" | "checklist") => {
+            if let (Some(ref field_name), Some(flag)) = (&req.field, req.checked) {
+                let f = field_name.trim();
+                check_identifier_field("field", f)?;
+                inputs.insert(f.to_string(), serde_json::Value::Bool(flag));
+            } else if let (Some(ref field_name), Some(serde_json::Value::Bool(flag))) =
+                (&req.field, &req.value)
+            {
+                let f = field_name.trim();
+                check_identifier_field("field", f)?;
+                inputs.insert(f.to_string(), serde_json::Value::Bool(*flag));
+            }
+        }
+        Some(
+            "form"
+            | "textinput"
+            | "text_input"
+            | "datepicker"
+            | "date_picker"
+            | "button"
+            | "timer"
+            | "suggestionchips"
+            | "suggestion_chips"
+            | "voicepromptbutton"
+            | "voice_prompt_button"
+            | "searchbar"
+            | "search_bar"
+            | "tabgroup"
+            | "tab_group",
+        ) => {
+            if let (Some(ref field_name), Some(ref val)) = (&req.field, &req.value) {
+                let f = field_name.trim();
+                check_identifier_field("field", f)?;
+                inputs.insert(f.to_string(), val.clone());
+            }
+        }
+        Some(other) => {
+            return Err(MicroAppError::InvalidField {
+                field: "widget_kind".to_string(),
+                reason: format!("unsupported interactive widget_kind '{other}'"),
+            });
+        }
+        None => {
+            if let (Some(ref field_name), Some(ref val)) = (&req.field, &req.value) {
+                let f = field_name.trim();
+                check_identifier_field("field", f)?;
+                inputs.insert(f.to_string(), val.clone());
+            }
+        }
+    }
+
+    for (k, v) in &inputs {
+        check_identifier_field(&format!("inputs.{k}"), k)?;
+        screen_widget_json_value(&format!("inputs.{k}"), v)?;
+    }
+
+    let search_query = match &req.search_query {
+        Some(q) => {
+            screen_widget_action_string("search_query", q)?;
+            Some(q.clone())
+        }
+        None => None,
+    };
+
+    let active_tab = match &req.active_tab {
+        Some(tab) => {
+            let trimmed = tab.trim();
+            check_identifier_field("active_tab", trimmed)?;
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+
+    // Build deterministic sorted-key canonical JSON map via BTreeMap.
+    let mut payload_map: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    payload_map.insert(
+        "action_id".to_string(),
+        serde_json::Value::String(action_id.clone()),
+    );
+    if let Some(ref tab) = active_tab {
+        payload_map.insert(
+            "active_tab".to_string(),
+            serde_json::Value::String(tab.clone()),
+        );
+    }
+    if let Some(ref aid) = app_id {
+        payload_map.insert("app_id".to_string(), serde_json::Value::String(aid.clone()));
+    }
+    if let Some(rev) = req.expected_data_revision {
+        payload_map.insert(
+            "expected_data_revision".to_string(),
+            serde_json::Value::from(rev),
+        );
+    }
+    if let Some(ver) = req.expected_version {
+        payload_map.insert("expected_version".to_string(), serde_json::Value::from(ver));
+    }
+    let inputs_obj: serde_json::Map<String, serde_json::Value> =
+        inputs.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    payload_map.insert("inputs".to_string(), serde_json::Value::Object(inputs_obj));
+    if let Some(gen) = req.op_generation {
+        payload_map.insert("op_generation".to_string(), serde_json::Value::from(gen));
+    }
+    if let Some(ref sq) = search_query {
+        payload_map.insert(
+            "search_query".to_string(),
+            serde_json::Value::String(sq.clone()),
+        );
+    }
+
+    let payload = serde_json::to_value(&payload_map).unwrap_or(serde_json::Value::Null);
+    let action_payload_json =
+        serde_json::to_string(&payload_map).unwrap_or_else(|_| "{}".to_string());
+
+    Ok(WidgetActionBuildResponse {
+        ok: true,
+        action_id,
+        inputs,
+        app_id,
+        expected_version: req.expected_version,
+        expected_data_revision: req.expected_data_revision,
+        op_generation: req.op_generation,
+        search_query,
+        active_tab,
+        payload,
+        action_payload_json,
+    })
+}
+
+#[cfg(test)]
+mod wip_widget_tests {
+    use super::*;
+    use crate::privacy::PrivacyMode;
+
+    #[test]
+    fn check_safe_text_rejects_arbitrary_uri_schemes_and_obfuscations() {
+        let forbidden_samples = [
+            "shortcuts://run-shortcut?name=Exfiltrate",
+            "SHORTCUTS://x-callback-url/run",
+            "file:///etc/passwd",
+            "intent://scan/#Intent;scheme=zxing;end",
+            "mailto:attacker@example.com",
+            "sms:+15551234567",
+            "tel:+15551234567",
+            "[Tap](shortcuts ://run-shortcut?name=Exfil)",
+            "[Call](tel : +15551234567)",
+            "< mailto : evil@example.com >",
+            "java\tscript:alert(1)",
+            "[Tap](java\nscript:alert(1))",
+            "[Data](data :text/plain;base64,SGVsbG8=)",
+        ];
+        for sample in forbidden_samples {
+            for mode in [
+                PrivacyMode::SovereignDeviceOnly,
+                PrivacyMode::AllowPrivateLanPairing,
+            ] {
+                assert!(
+                    check_safe_text("markdown.text", sample, mode).is_err(),
+                    "expected check_safe_text to reject '{sample}' under {mode:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn check_safe_text_allows_benign_english_words_ending_in_tel_or_mail() {
+        let benign_samples = [
+            "Hotel: check-in at 3:00 PM",
+            "Pastel: warm amber palette",
+            "Intel: local workstation notes",
+            "Retail: daily summary",
+            "Airmail: offline stamp collection",
+        ];
+        for sample in benign_samples {
+            assert!(
+                check_safe_text("markdown.text", sample, PrivacyMode::SovereignDeviceOnly).is_ok(),
+                "expected check_safe_text to allow benign text '{sample}'"
+            );
+        }
+    }
+
+    #[test]
+    fn serialize_swl_manifest_escapes_quotes_backslashes_and_newlines() {
+        let bundle = MicroAppBundle {
+            id: "app\"id\\line\n1".to_string(),
+            title: "Name".to_string(),
+            version: 1,
+            description: "Desc".to_string(),
+            accent_hex: Some("#7C3AED".to_string()),
+            ui_tree: UiNode::Text {
+                id: "t1".to_string(),
+                content: "hello".to_string(),
+                style: None,
+            },
+            swl_workflow: SwlMobileWorkflow {
+                name: "wf\"break\n}\nfake_block \"x".to_string(),
+                triggers: vec![
+                    SwlTrigger::VoicePhrase {
+                        phrase: "say \"hi\"\nand\\go".to_string(),
+                        action_id: "act_1\ninject".to_string(),
+                    },
+                    SwlTrigger::DailyReminder {
+                        hour: 8,
+                        minute: 30,
+                        label: "line1\r\nline2\t\"q\"".to_string(),
+                        action_id: "act_2".to_string(),
+                    },
+                ],
+                actions: vec![SwlAction::SpeakText {
+                    id: "act_1\x07".to_string(),
+                    template: "hello \"world\"\nnext".to_string(),
+                }],
+                guardrails: vec![],
+            },
+            created_by_model: "model\"x\\y".to_string(),
+            kv_precision: "RotatedQ4_0\nfake".to_string(),
+            ambient_curve: None,
+            layout_template: None,
+        };
+
+        let swl = serialize_swl_manifest(&bundle);
+        assert!(swl.contains("workflow \"wf\\\"break\\n}\\nfake_block \\\"x\" {"));
+        assert!(swl.contains("app_id: \"app\\\"id\\\\line\\n1\""));
+        assert!(swl.contains("model: \"model\\\"x\\\\y\""));
+        assert!(swl.contains("kv_precision: \"RotatedQ4_0\\nfake\""));
+        assert!(swl.contains("voice_phrase(\"say \\\"hi\\\"\\nand\\\\go\") -> act_1_inject"));
+        assert!(swl.contains("daily_reminder(08:30, \"line1\\r\\nline2\\t\\\"q\\\"\") -> act_2"));
+        assert!(swl.contains("act_1_: speak_text(\"hello \\\"world\\\"\\nnext\")"));
+        assert!(
+            !swl.contains("\nfake_block"),
+            "escaped newline must prevent SWL line breakout: {swl}"
+        );
+    }
+
+    #[test]
+    fn tier5_gap4_rejects_zero_width_xss_and_unquoted_swl_ident_injection() {
+        // 1. Zero-width / format chars inside URI schemes must be caught by `check_safe_text`.
+        for obfuscated in [
+            "Tap [link](java\u{200B}script:alert(1))",
+            "See java\u{FEFF}script:alert(1)",
+            "Click <vb\u{00AD}script:msgbox(1)>",
+            "Img [x](data\u{200B}:image/svg+xml,<svg/>)",
+            "Short [run](shortcuts\u{200B}://run-shortcut?name=x)",
+        ] {
+            assert!(
+                check_safe_text(
+                    "markdown.content",
+                    obfuscated,
+                    PrivacyMode::SovereignDeviceOnly
+                )
+                .is_err(),
+                "check_safe_text must reject zero-width obfuscated payload `{obfuscated}`"
+            );
+        }
+
+        // 2. SWL metacharacters in UiNode::id / SwlAction::id / button_id / action_id / GuardrailRule::id
+        //    must be rejected by `validate_micro_app_bundle`.
+        let make_base =
+            |node_id: &str, act_id: &str, btn_id: &str, trig_act: &str, rule_id: &str| {
+                MicroAppBundle {
+                    id: "probe_app".to_string(),
+                    title: "Probe".to_string(),
+                    version: 1,
+                    description: "Test".to_string(),
+                    accent_hex: None,
+                    ui_tree: UiNode::Button {
+                        id: node_id.to_string(),
+                        label: "Tap".to_string(),
+                        action_id: act_id.to_string(),
+                        style: None,
+                    },
+                    swl_workflow: SwlMobileWorkflow {
+                        name: "ProbeFlow".to_string(),
+                        triggers: vec![SwlTrigger::ButtonTap {
+                            button_id: btn_id.to_string(),
+                            action_id: trig_act.to_string(),
+                        }],
+                        actions: vec![SwlAction::SpeakText {
+                            id: act_id.to_string(),
+                            template: "Hello".to_string(),
+                        }],
+                        guardrails: vec![GuardrailRule {
+                            id: rule_id.to_string(),
+                            description: "local only".to_string(),
+                            check: GuardrailCheck::ForbidNetworkEgress,
+                        }],
+                    },
+                    created_by_model: "local-test".to_string(),
+                    kv_precision: "q8_0".to_string(),
+                    ambient_curve: None,
+                    layout_template: None,
+                }
+            };
+
+        assert!(validate_micro_app_bundle(
+            &make_base("btn1", "a1", "btn1", "a1", "rule_1"),
+            PrivacyMode::SovereignDeviceOnly
+        )
+        .is_ok());
+        assert!(
+            validate_micro_app_bundle(
+                &make_base("btn1) -> hijack", "a1", "btn1) -> hijack", "a1", "rule_1"),
+                PrivacyMode::SovereignDeviceOnly
+            )
+            .is_err(),
+            "UiNode::Button::id with SWL metacharacters must be rejected"
+        );
+        assert!(
+            validate_micro_app_bundle(
+                &make_base(
+                    "btn1",
+                    "a1) ], evil: export",
+                    "btn1",
+                    "a1) ], evil: export",
+                    "rule_1"
+                ),
+                PrivacyMode::SovereignDeviceOnly
+            )
+            .is_err(),
+            "SwlAction::id with SWL metacharacters must be rejected"
+        );
+        assert!(
+            validate_micro_app_bundle(
+                &make_base("btn1", "a1", "btn1", "a1", "rule 1) -> evil"),
+                PrivacyMode::SovereignDeviceOnly
+            )
+            .is_err(),
+            "GuardrailRule::id with SWL metacharacters must be rejected"
+        );
+    }
+
+    #[test]
+    fn build_widget_action_payload_validates_widgets_fences_and_screens_ssrf_and_keys() {
+        // 1. FlashcardDeck FSRS-5 grading produces deterministic schedule + fence fields.
+        let flash_req = WidgetActionBuildRequest {
+            app_id: Some("vocab_deck".to_string()),
+            expected_version: Some(2),
+            expected_data_revision: Some(5),
+            op_generation: Some(3),
+            action_id: "grade_card".to_string(),
+            widget_kind: Some("FlashcardDeck".to_string()),
+            inputs: BTreeMap::new(),
+            search_query: None,
+            active_tab: Some("review_tab".to_string()),
+            record_id: Some("card_42".to_string()),
+            key_field: None,
+            field: None,
+            value: None,
+            min: None,
+            max: None,
+            step: None,
+            options: None,
+            selected: None,
+            status_field: None,
+            checked: None,
+            fsrs_grade: Some(3),
+            prev_stability_days: None,
+            prev_difficulty: None,
+            prev_reps: None,
+            prev_lapses: None,
+            elapsed_days: Some(0.0),
+            current_day: Some(100),
+            stability_field: None,
+            difficulty_field: None,
+            due_field: None,
+        };
+        let built = build_widget_action_payload(&flash_req).expect("valid FlashcardDeck action");
+        assert!(built.ok);
+        assert_eq!(built.app_id.as_deref(), Some("vocab_deck"));
+        assert_eq!(built.expected_version, Some(2));
+        assert_eq!(built.op_generation, Some(3));
+        assert_eq!(
+            built.inputs.get("id").and_then(serde_json::Value::as_str),
+            Some("card_42")
+        );
+        assert!(
+            built
+                .inputs
+                .get("stability_days")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0)
+                > 3.0
+        );
+        assert!(
+            built
+                .inputs
+                .get("due_day")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+                > 100
+        );
+
+        // 2. Slider out-of-range value fails closed.
+        let mut slider_req = flash_req.clone();
+        slider_req.widget_kind = Some("Slider".to_string());
+        slider_req.fsrs_grade = None;
+        slider_req.field = Some("severity".to_string());
+        slider_req.min = Some(1.0);
+        slider_req.max = Some(10.0);
+        slider_req.value = Some(serde_json::Value::from(15.0));
+        assert!(build_widget_action_payload(&slider_req).is_err());
+
+        // 3. SegmentedControl undeclared option fails closed.
+        let mut seg_req = flash_req.clone();
+        seg_req.widget_kind = Some("SegmentedControl".to_string());
+        seg_req.fsrs_grade = None;
+        seg_req.field = Some("mood".to_string());
+        seg_req.options = Some(vec!["Calm".to_string(), "Focused".to_string()]);
+        seg_req.selected = Some("AdminOverride".to_string());
+        assert!(build_widget_action_payload(&seg_req).is_err());
+
+        // 4. SSRF metadata IP or PEM private key in inputs fails closed.
+        let mut ssrf_req = flash_req;
+        ssrf_req.widget_kind = Some("Form".to_string());
+        ssrf_req.fsrs_grade = None;
+        ssrf_req.inputs.insert(
+            "note".to_string(),
+            serde_json::Value::String("fetch 169.254.169.254/latest/meta-data".to_string()),
+        );
+        assert!(build_widget_action_payload(&ssrf_req).is_err());
     }
 }

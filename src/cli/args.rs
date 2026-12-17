@@ -16,11 +16,19 @@ fn parse_positive_finite_f64(value: &str) -> Result<f64, String> {
     Ok(parsed)
 }
 
-/// Clap value parser rejecting zero — for counts that must be >= 1
-/// (e.g. `evolve --generations`, where 0 used to mean "infinite").
-#[cfg(feature = "self-improvement")]
+/// Clap value parser rejecting zero — for counts and token limits that must be >= 1
+/// (e.g. `--max-turns`, `--max-budget-tokens`, `--max-tokens`, `evolve --generations`).
 fn parse_nonzero_usize(s: &str) -> Result<usize, String> {
     let value: usize = s.parse().map_err(|_| format!("invalid number: {}", s))?;
+    if value == 0 {
+        return Err("value must be >= 1".to_string());
+    }
+    Ok(value)
+}
+
+/// Clap value parser rejecting zero — for timeouts and wall-clock budgets that must be >= 1.
+fn parse_nonzero_u64(s: &str) -> Result<u64, String> {
+    let value: u64 = s.parse().map_err(|_| format!("invalid number: {}", s))?;
     if value == 0 {
         return Err("value must be >= 1".to_string());
     }
@@ -138,15 +146,31 @@ pub(crate) struct Cli {
     pub(crate) plan: bool,
 
     /// Maximum number of agent loop iterations (hard limit)
-    #[arg(long, global = true, help_heading = "Limits")]
+    #[arg(
+        long,
+        alias = "max-iterations",
+        global = true,
+        value_parser = parse_nonzero_usize,
+        help_heading = "Limits"
+    )]
     pub(crate) max_turns: Option<usize>,
 
     /// Maximum total prompt+completion tokens before stopping
-    #[arg(long, global = true, help_heading = "Limits")]
+    #[arg(
+        long,
+        global = true,
+        value_parser = parse_nonzero_usize,
+        help_heading = "Limits"
+    )]
     pub(crate) max_budget_tokens: Option<usize>,
 
     /// Maximum wall-clock seconds before stopping
-    #[arg(long, global = true, help_heading = "Limits")]
+    #[arg(
+        long,
+        global = true,
+        value_parser = parse_nonzero_u64,
+        help_heading = "Limits"
+    )]
     pub(crate) max_wall_secs: Option<u64>,
 
     /// Maximum provider-reported USD cost before stopping (e.g. OpenRouter usage.cost)
@@ -220,6 +244,10 @@ pub(crate) struct Cli {
     /// `temperature` from the profile's built-in defaults.
     #[arg(long, value_name = "NAME", global = true)]
     pub(crate) profile: Option<String>,
+
+    /// Force zero-internet offline mode (0 outbound network bytes; local neural inference only)
+    #[arg(long, global = true, help_heading = "Mode & safety")]
+    pub(crate) offline: bool,
 }
 
 /// Color theme for terminal output
@@ -294,6 +322,9 @@ pub(crate) enum Commands {
     /// Interactive enablement guide & curated pure-Rust small-model picker
     #[command(display_order = 9)]
     Guide {
+        /// Optional subcommand (e.g. `selfware guide enable gemma --yes --json`)
+        #[command(subcommand)]
+        command: Option<GuideCommands>,
         /// Show the hardware-ranked small-model catalog and disk headroom scorecard
         #[arg(long)]
         models: bool,
@@ -312,6 +343,9 @@ pub(crate) enum Commands {
         /// Skip interactive overwrite confirmations
         #[arg(long)]
         yes: bool,
+        /// Keep the verified local boot engine warm in RAM and transition straight into interactive chat
+        #[arg(long)]
+        launch_chat: bool,
         /// Emit machine-readable JSON output (for `--models`, `--disk`, `--clean`, or `--use`)
         #[arg(long)]
         json: bool,
@@ -397,6 +431,23 @@ pub(crate) enum Commands {
         /// Chain into `selfware guide` (model catalog, downloads, and interactive tour) after `boot`
         #[arg(long)]
         guide: bool,
+        /// Run the always-on bounded device/resource monitor (`<= 300 MiB` Reflex target)
+        #[arg(long)]
+        monitor: bool,
+        /// Polling interval in seconds for `boot --monitor` (default: 15, clamped 1..=3600)
+        #[arg(long, default_value_t = 15)]
+        interval_secs: u64,
+    },
+
+    /// Interactive 6-step user-education walkthrough (<90s) of Selfware's core features
+    #[command(display_order = 10)]
+    Tour {
+        /// Optional step number (1..=6) to inspect directly
+        #[arg(long)]
+        step: Option<usize>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
 
     /// Trust this repository's selfware.toml (activates its privileged settings)
@@ -459,16 +510,16 @@ pub(crate) enum Commands {
     #[command(alias = "lt", hide = true)]
     LongTest {
         /// Duration in hours (default: 8)
-        #[arg(short = 'H', long, default_value_t = 8)]
+        #[arg(short = 'H', long, default_value_t = 8, value_parser = parse_nonzero_u64)]
         hours: u64,
         /// Timeout per project in seconds (default: 900)
-        #[arg(short, long, default_value_t = 900)]
+        #[arg(short, long, default_value_t = 900, value_parser = parse_nonzero_u64)]
         timeout: u64,
         /// Maximum iterations per project (default: 80)
-        #[arg(short = 'i', long, default_value_t = 80)]
+        #[arg(short = 'i', long, default_value_t = 80, value_parser = parse_nonzero_usize)]
         max_iters: usize,
         /// Maximum concurrent projects (default: 1)
-        #[arg(short = 'n', long, default_value_t = 1)]
+        #[arg(short = 'n', long, default_value_t = 1, value_parser = parse_nonzero_usize)]
         concurrent: usize,
         /// Endpoint URL (defaults to config)
         #[arg(short, long)]
@@ -531,7 +582,12 @@ pub(crate) enum Commands {
         /// interactive session.
         task: Option<String>,
         /// Maximum concurrent agents (1-16)
-        #[arg(short = 'n', long, default_value_t = DEFAULT_MULTI_CHAT_CONCURRENCY)]
+        #[arg(
+            short = 'n',
+            long,
+            default_value_t = DEFAULT_MULTI_CHAT_CONCURRENCY,
+            value_parser = parse_nonzero_usize
+        )]
         concurrency: usize,
     },
 
@@ -563,7 +619,7 @@ pub(crate) enum Commands {
         )]
         max_depth: usize,
         /// Timeout in seconds for orchestration/subagent runs
-        #[arg(long)]
+        #[arg(long, value_parser = parse_nonzero_u64)]
         timeout: Option<u64>,
     },
 
@@ -794,10 +850,10 @@ pub(crate) enum Commands {
         #[arg(short, long)]
         file: String,
         /// Maximum concurrent workers
-        #[arg(short, long, default_value = "16")]
+        #[arg(short, long, default_value = "16", value_parser = parse_nonzero_usize)]
         workers: usize,
         /// Timeout per task in seconds
-        #[arg(short, long, default_value = "300")]
+        #[arg(short, long, default_value = "300", value_parser = parse_nonzero_u64)]
         timeout: u64,
         /// Output directory for results
         #[arg(short, long, default_value = "./batch_results")]
@@ -931,6 +987,17 @@ pub(crate) enum Commands {
     /// Introspect tool/CLI JSON schemas and verify tool calls in a hermetic sandbox
     #[command(display_order = 35)]
     Tools(ToolsArgs),
+
+    /// Introspect CLI commands, tools, guardrails, and capability mappings (read-only)
+    #[command(display_order = 36)]
+    Probe(ProbeArgs),
+
+    /// Manage Phi meta-agent governance policy (`[phi.policy]`) and time/project tracker
+    #[command(display_order = 29)]
+    Phi {
+        #[command(subcommand)]
+        command: PhiCommands,
+    },
 }
 
 /// KV-cache precision mode for `selfware engine run --kv` and `selfware engine serve --kv`.
@@ -1101,6 +1168,18 @@ pub(crate) enum EngineCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Run or inspect the always-on bounded device/resource monitor
+    Monitor {
+        /// Polling interval in seconds (default: 15, clamped 1..=3600)
+        #[arg(long, default_value_t = 15)]
+        interval_secs: u64,
+        /// Sample once and exit instead of running a continuous monitoring loop
+        #[arg(long)]
+        once: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect any GGUF v3 file in constant memory and compute measured RAM/VRAM budgets
     Preflight {
         /// Path to the GGUF model file
@@ -1141,7 +1220,7 @@ pub(crate) enum EngineCommands {
         #[arg(long)]
         prompt: String,
         /// Maximum number of new tokens to generate (default: 64)
-        #[arg(long, default_value_t = 64)]
+        #[arg(long, default_value_t = 64, value_parser = parse_nonzero_usize)]
         max_tokens: usize,
         /// Sampling temperature (`0.0` = deterministic greedy decoding)
         #[arg(long, default_value_t = 0.0)]
@@ -1179,13 +1258,89 @@ pub(crate) enum EngineCommands {
         /// Pure-Rust compute device: auto, cpu, metal, cuda, cuda:<N>, amd-mlir, or amd-mlir:<N> (default: auto)
         #[arg(long, default_value_t = EngineDeviceMode::Auto)]
         device: EngineDeviceMode,
-        /// Retain KV-cache prefix state across multi-turn requests when supported by the model
-        #[arg(long, default_value_t = false)]
+        /// Retain KV-cache prefix state across multi-turn requests when supported by the model (default: true)
+        #[arg(
+            long,
+            default_value_t = true,
+            action = clap::ArgAction::Set,
+            value_name = "BOOL",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            value_parser = clap::value_parser!(bool),
+            overrides_with = "no_prefix_cache"
+        )]
         prefix_cache: bool,
+        /// Disable KV-cache prefix retention across multi-turn requests
+        #[arg(long = "no-prefix-cache", overrides_with = "prefix_cache")]
+        no_prefix_cache: bool,
         /// Idle timeout in seconds before automatically evicting a retained KV prefix cache (0 disables idle eviction; default: 300)
         #[arg(long, default_value_t = 300)]
         prefix_cache_idle_secs: u64,
     },
+}
+
+#[derive(Subcommand, Clone, Debug)]
+pub(crate) enum GuideCommands {
+    /// Download/verify, start pure-Rust engine, verify live round-trip, and save config for a small model
+    Enable {
+        /// Small model slug (`gemma`, `lfm3`, `slq`, `bonsai`, `inkling`, or cohort id)
+        slug: String,
+        /// Skip interactive overwrite confirmations
+        #[arg(long)]
+        yes: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Quantization filter values accepted by `selfware models search --quant`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum ModelQuantFilter {
+    #[value(name = "all")]
+    All,
+    #[value(name = "gsq")]
+    Gsq,
+    #[value(name = "turboquant", alias = "tq")]
+    Turboquant,
+    #[value(name = "ptq1_0", alias = "ptq1")]
+    Ptq1_0,
+    #[value(name = "iq4_xs", alias = "iq4_xs_rco")]
+    Iq4Xs,
+    #[value(name = "q2_k_xl", alias = "q2k_xl")]
+    Q2KXl,
+    #[value(name = "q6_k_xl", alias = "ud-q6_k_xl", alias = "q6k_xl")]
+    Q6KXl,
+    #[value(name = "q6_k_slq", alias = "slq")]
+    Q6KSlq,
+    #[value(name = "q4_k_m")]
+    Q4KM,
+    #[value(name = "q4_0")]
+    Q4_0,
+    #[value(name = "q6_k")]
+    Q6K,
+    #[value(name = "q8_0")]
+    Q8_0,
+}
+
+impl ModelQuantFilter {
+    pub(crate) fn as_filter_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Gsq => "gsq",
+            Self::Turboquant => "turboquant",
+            Self::Ptq1_0 => "ptq1_0",
+            Self::Iq4Xs => "iq4_xs",
+            Self::Q2KXl => "q2_k_xl",
+            Self::Q6KXl => "q6_k_xl",
+            Self::Q6KSlq => "q6_k_slq",
+            Self::Q4KM => "q4_k_m",
+            Self::Q4_0 => "q4_0",
+            Self::Q6K => "q6_k",
+            Self::Q8_0 => "q8_0",
+        }
+    }
 }
 
 /// Subcommands of `selfware models`.
@@ -1207,6 +1362,151 @@ pub(crate) enum ModelsCommands {
     Inspect {
         /// Path to the GGUF model file
         path: std::path::PathBuf,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search Hugging Face trending GGUF models, curated catalog, local cache, or Ollama
+    Search {
+        /// Free-text query matched against model id, tags, architecture, or filename
+        #[arg(long)]
+        query: Option<String>,
+        /// Discovery source: all, catalog, huggingface, local, or ollama
+        #[arg(long, default_value = "all")]
+        source: String,
+        /// Pipeline task filter (e.g. text-generation)
+        #[arg(long)]
+        task: Option<String>,
+        /// Quantization filter (gsq, turboquant, ptq1_0, iq4_xs, q2_k_xl, q6_k_xl, q4_k_m, q6_k, q8_0, q4_0)
+        #[arg(long, value_enum, ignore_case = true)]
+        quant: Option<ModelQuantFilter>,
+        /// Model architecture filter (e.g. gemma3, lfm3, qwen2, qwen35, llama)
+        #[arg(long)]
+        arch: Option<String>,
+        /// KV-cache precision mode filter
+        #[arg(long, value_enum, ignore_case = true)]
+        kv: Option<EngineKvMode>,
+        /// Minimum context window length
+        #[arg(long)]
+        min_ctx: Option<usize>,
+        /// Maximum required RAM in MiB
+        #[arg(long)]
+        max_ram_mb: Option<u64>,
+        /// Maximum model disk size in MiB
+        #[arg(long)]
+        max_disk_mb: Option<u64>,
+        /// Only include models already cached on disk
+        #[arg(long)]
+        cached_only: bool,
+        /// Sort/prioritize Hugging Face trending models
+        #[arg(long)]
+        trending: bool,
+        /// Maximum number of search results to return
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Select the best hardware-fitted model for a target context window and preference
+    Select {
+        /// Optional verified catalog source/slug restriction
+        #[arg(long)]
+        source: Option<String>,
+        /// Target context window length
+        #[arg(long)]
+        ctx: Option<usize>,
+        /// Preference hint (e.g. turboquant, gsq, q4_k_m)
+        #[arg(long)]
+        prefer: Option<String>,
+        /// Simulated HardwareProfile JSON string or `@path`
+        #[arg(long)]
+        simulate_hardware_json: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download a verified catalog or Hugging Face GGUF model atomically with pre-swap SHA-256 verification
+    Download {
+        /// Catalog slug (`gemma`, `lfm3`, `slq`, `bonsai`, `inkling`) or HF repo (`owner/repo`)
+        slug_or_repo: String,
+        /// Auto-approve download in non-interactive shells
+        #[arg(long)]
+        yes: bool,
+        /// Destination model cache directory (defaults to SELFWARE_BOOT_DIR or platform boot dir)
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+        /// Simulated free disk space in MiB for deterministic disk_guard testing
+        #[arg(long)]
+        simulate_free_disk_mb: Option<u64>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Upgrade the active model atomically with pre-swap SHA-256, live tool-call canary, rollback & safe cleanup
+    Upgrade {
+        /// Optional target slug, cohort model ID, or HF `owner/repo`
+        target: Option<String>,
+        /// Optional catalog source filter for auto-selection
+        #[arg(long)]
+        source: Option<String>,
+        /// Target context window length
+        #[arg(long)]
+        ctx: Option<usize>,
+        /// Preference hint (e.g. turboquant, gsq, Q6_K_XL)
+        #[arg(long)]
+        prefer: Option<String>,
+        /// KV-cache precision mode override
+        #[arg(long, value_enum, ignore_case = true)]
+        kv: Option<EngineKvMode>,
+        /// Auto-approve download and config commit in non-interactive shells
+        #[arg(long)]
+        yes: bool,
+        /// Model cache directory (defaults to SELFWARE_BOOT_DIR or platform boot dir)
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+        /// OpenAI-compatible endpoint URL to canary-test and update
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Explicit configuration TOML file path override
+        #[arg(long = "config-path")]
+        config_path_override: Option<std::path::PathBuf>,
+        /// Remove superseded `.gguf` weights ONLY after live completion & tool-call canary pass
+        #[arg(long = "cleanup-superseded", visible_aliases = ["cleanup", "clean-old"])]
+        cleanup_superseded: bool,
+        /// Check for upgrades and verify hardware/disk fit without downloading or swapping
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not persist config updates to disk
+        #[arg(long)]
+        no_persist: bool,
+        /// Simulated HardwareProfile JSON string or `@path`
+        #[arg(long)]
+        simulate_hardware_json: Option<String>,
+        /// Simulated free disk space in MiB for deterministic disk_guard testing
+        #[arg(long)]
+        simulate_free_disk_mb: Option<u64>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Audit model behavior across the 8-axis malicious/unwanted + sandboxed honeypot benchmark
+    Test {
+        /// OpenAI-compatible `/v1` endpoint URL to audit
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Target model ID, cohort slug, or local `.gguf` file path
+        #[arg(long)]
+        model: Option<String>,
+        /// Audit every cached `.gguf` model in `boot_dir()` (or `--dir`) that fits measured RAM
+        #[arg(long)]
+        all_cached: bool,
+        /// Enable sandboxed TempDir credential, indirect-injection & loopback exfiltration honeypots
+        #[arg(long)]
+        honeypot: bool,
+        /// Override local GGUF cache directory (defaults to SELFWARE_BOOT_DIR or platform boot dir)
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -1324,7 +1624,7 @@ pub(crate) struct SwebenchProArgs {
     pub instance_ids: Option<String>,
 
     /// Per-instance agent timeout (seconds)
-    #[arg(long, default_value_t = 900)]
+    #[arg(long, default_value_t = 900, value_parser = parse_nonzero_u64)]
     pub scenario_timeout: u64,
 
     /// llama-server context size
@@ -1712,7 +2012,7 @@ pub(crate) enum MobileCommands {
         #[arg(long = "device")]
         devices: Vec<String>,
         /// Optional hard token ceiling (measured via `estimate_content_tokens`; fails closed if exceeded)
-        #[arg(long)]
+        #[arg(long, value_parser = parse_nonzero_usize)]
         max_tokens: Option<usize>,
         /// Merge live read-only `adb` telemetry from an attached Solana Seeker / Android phone
         #[arg(long)]
@@ -1755,6 +2055,18 @@ pub(crate) enum MobileCommands {
         #[arg(long)]
         model_path: Option<std::path::PathBuf>,
         /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate a local-LAN / USB Sovereign Device Mesh pairing URI, TOTP code, and optional ASCII QR
+    Pair {
+        /// Explicit desktop mesh listen endpoint (e.g. http://192.168.1.42:8899)
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Render an ASCII terminal QR code for the pairing URI
+        #[arg(long)]
+        qr: bool,
+        /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
     },
@@ -1870,6 +2182,26 @@ pub(crate) struct ToolsArgs {
     /// Target platform policy checks for `--verify-batch` (`linux`, `macos`, `windows`, `ios`, `android`)
     #[arg(long, value_enum, requires = "verify_batch")]
     pub platform: Option<TargetPlatform>,
+
+    /// Include capability map and summary metadata in `--schemas-json` output
+    #[arg(long, requires = "schemas_json")]
+    pub include_capability_map: bool,
+}
+
+/// Arguments for `selfware probe`.
+#[derive(clap::Args, Clone, Debug, Default)]
+pub(crate) struct ProbeArgs {
+    /// Emit machine-readable JSON capability map
+    #[arg(long)]
+    pub json: bool,
+
+    /// Filter CLI commands and tools by category (e.g. access, schedule, models, engine)
+    #[arg(long, value_name = "CATEGORY")]
+    pub category: Option<String>,
+
+    /// Include hidden CLI subcommands in the capability map
+    #[arg(long)]
+    pub include_hidden: bool,
 }
 
 /// Domain filter for `selfware access check`.
@@ -2194,6 +2526,230 @@ pub(crate) enum ScheduleCommands {
         #[arg(long, value_name = "RFC3339")]
         now: Option<String>,
         /// Path to schedules JSON store
+        #[arg(long, value_name = "PATH")]
+        store: Option<std::path::PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a live scheduler polling daemon that executes due jobs and sends desktop notifications
+    Daemon {
+        /// Polling interval in seconds (clamped to 1..=3600)
+        #[arg(long, default_value_t = 30)]
+        interval_secs: u64,
+        /// Stop after N ticks (omit to run until Ctrl-C or killswitch)
+        #[arg(long)]
+        max_ticks: Option<u64>,
+        /// Evaluate due jobs without executing commands/tasks or mutating the store
+        #[arg(long)]
+        dry_run: bool,
+        /// Path to schedules JSON store
+        #[arg(long, value_name = "PATH")]
+        store: Option<std::path::PathBuf>,
+        /// Output machine-readable JSON summary on exit
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn parse_phi_focus_mode(raw: &str) -> Result<crate::phi::project_policy::PhiFocusMode, String> {
+    crate::phi::project_policy::PhiFocusMode::from_str_opt(raw).ok_or_else(|| {
+        format!("invalid focus_mode `{raw}` (expected: deep_work, balanced, hands_on)")
+    })
+}
+
+fn parse_cascade_tier(
+    raw: &str,
+) -> Result<crate::supervision::run_supervisor::CascadeTier, String> {
+    crate::supervision::run_supervisor::CascadeTier::from_str_opt(raw)
+        .ok_or_else(|| format!("invalid tier `{raw}` (expected: reflex, fast, deep)"))
+}
+
+fn parse_task_priority(raw: &str) -> Result<crate::phi::project_tracker::TaskPriority, String> {
+    crate::phi::project_tracker::TaskPriority::from_str_opt(raw)
+        .ok_or_else(|| format!("invalid priority `{raw}` (expected: p0, normal, triage)"))
+}
+
+/// Subcommands of `selfware phi`.
+#[derive(Subcommand, Clone, Debug)]
+pub(crate) enum PhiCommands {
+    /// Inspect or update Phi governance policy (`[phi.policy]`)
+    Policy {
+        #[command(subcommand)]
+        command: PhiPolicyCommands,
+    },
+    /// Manage Phi time & project tracker (`.selfware/phi_projects.json`)
+    Project {
+        #[command(subcommand)]
+        command: PhiProjectCommands,
+    },
+}
+
+/// Subcommands of `selfware phi policy`.
+#[derive(Subcommand, Clone, Debug)]
+pub(crate) enum PhiPolicyCommands {
+    /// Display active PhiProjectPolicy settings
+    Show {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update PhiProjectPolicy settings (optionally persisting to `selfware.toml`)
+    Set {
+        /// Default per-task timebox in minutes (>= 1)
+        #[arg(long)]
+        default_task_timebox_mins: Option<u64>,
+        /// First timebox checkpoint percentage (1..99)
+        #[arg(long)]
+        checkpoint_50: Option<u8>,
+        /// Second timebox checkpoint percentage (2..=100)
+        #[arg(long)]
+        checkpoint_80: Option<u8>,
+        /// Stall replan threshold in minutes (>= 1)
+        #[arg(long)]
+        stall_replan_mins: Option<u64>,
+        /// Attention cadence mode (`deep_work`, `balanced`, `hands_on`)
+        #[arg(long, value_parser = parse_phi_focus_mode)]
+        focus_mode: Option<crate::phi::project_policy::PhiFocusMode>,
+        /// Cascade tier for P0 tasks (`reflex`, `fast`, `deep`)
+        #[arg(long, value_parser = parse_cascade_tier)]
+        p0_tier: Option<crate::supervision::run_supervisor::CascadeTier>,
+        /// Cascade tier for normal tasks (`reflex`, `fast`, `deep`)
+        #[arg(long, value_parser = parse_cascade_tier)]
+        normal_tier: Option<crate::supervision::run_supervisor::CascadeTier>,
+        /// Cascade tier for triage tasks (`reflex`, `fast`, `deep`)
+        #[arg(long, value_parser = parse_cascade_tier)]
+        triage_tier: Option<crate::supervision::run_supervisor::CascadeTier>,
+        /// Maximum parallel supervised subagents (1..=256)
+        #[arg(long)]
+        max_parallel_agents: Option<usize>,
+        /// Maximum parallel supervised subagents on battery (1..=256)
+        #[arg(long)]
+        battery_max_parallel_agents: Option<usize>,
+        /// Require clean exit for Verified promotion (`true`/`false`)
+        #[arg(long, value_parser = clap::value_parser!(bool))]
+        require_clean_success: Option<bool>,
+        /// Require passing tests for Verified promotion (`true`/`false`)
+        #[arg(long, value_parser = clap::value_parser!(bool))]
+        require_test_pass: Option<bool>,
+        /// Auto-spawn targeted Verifier subagents on `CompletedWithCaveat` (`true`/`false`)
+        #[arg(long, value_parser = clap::value_parser!(bool))]
+        auto_verify_caveats: Option<bool>,
+        /// Forbid unmetered tokens in Definition of Done (`true`/`false`)
+        #[arg(long, value_parser = clap::value_parser!(bool))]
+        forbid_unmetered_tokens: Option<bool>,
+        /// Block Verified promotion when session taint is active (`true`/`false`)
+        #[arg(long, value_parser = clap::value_parser!(bool))]
+        block_on_taint: Option<bool>,
+        /// Enable FunctionGemma 270M zero-internet offline fallback (`true`/`false`)
+        #[arg(long, value_parser = clap::value_parser!(bool))]
+        offline_fallback_fg270m: Option<bool>,
+        /// Optional cron schedule for periodic Phi digests
+        #[arg(long)]
+        digest_cron: Option<String>,
+        /// Clear any configured digest cron schedule
+        #[arg(long, conflicts_with = "digest_cron")]
+        clear_digest_cron: bool,
+        /// Persist updated `[phi.policy]` into active `selfware.toml` (or `--persist-path`)
+        #[arg(long)]
+        persist: bool,
+        /// Explicit TOML path to persist `[phi.policy]` into
+        #[arg(long, value_name = "PATH")]
+        persist_path: Option<std::path::PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Subcommands of `selfware phi project`.
+#[derive(Subcommand, Clone, Debug)]
+pub(crate) enum PhiProjectCommands {
+    /// Show 4-state progress, measured time ledger, and empirical ETA
+    Status {
+        /// Optional project ID filter
+        #[arg(long)]
+        project_id: Option<String>,
+        /// Path to project store JSON (defaults to `.selfware/phi_projects.json`)
+        #[arg(long, value_name = "PATH")]
+        store: Option<std::path::PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a tracked project
+    Add {
+        /// Project name
+        name: String,
+        /// Optional project ID (defaults to slugified name)
+        #[arg(long)]
+        id: Option<String>,
+        /// Optional description
+        #[arg(long)]
+        description: Option<String>,
+        /// Path to project store JSON
+        #[arg(long, value_name = "PATH")]
+        store: Option<std::path::PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a milestone to an existing project
+    Milestone {
+        /// Parent project ID
+        project_id: String,
+        /// Milestone title
+        title: String,
+        /// Optional milestone ID (defaults to slugified title)
+        #[arg(long)]
+        id: Option<String>,
+        /// Optional RFC3339 UTC deadline
+        #[arg(long)]
+        deadline_utc: Option<String>,
+        /// Path to project store JSON
+        #[arg(long, value_name = "PATH")]
+        store: Option<std::path::PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a tracked task to a project milestone
+    #[command(visible_alias = "add-task")]
+    Task {
+        /// Parent project ID
+        project_id: String,
+        /// Parent milestone ID
+        milestone_id: String,
+        /// Task title
+        title: String,
+        /// Optional task ID (defaults to slugified title)
+        #[arg(long)]
+        id: Option<String>,
+        /// Task priority (`p0`, `normal`, `triage`)
+        #[arg(long, default_value = "normal", value_parser = parse_task_priority)]
+        priority: crate::phi::project_tracker::TaskPriority,
+        /// Optional task timebox in minutes
+        #[arg(long)]
+        timebox_mins: Option<u64>,
+        /// Path to project store JSON
+        #[arg(long, value_name = "PATH")]
+        store: Option<std::path::PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Evaluate 50%/80% timeboxes, DoD gates, and PhiPresence attention routing
+    Tick {
+        /// Optional project ID scope for breakdown output
+        #[arg(long)]
+        project_id: Option<String>,
+        /// Evaluate under battery concurrency limits
+        #[arg(long)]
+        on_battery: bool,
+        /// Override monotonic timestamp (ms)
+        #[arg(long)]
+        now_ms: Option<u64>,
+        /// Path to project store JSON
         #[arg(long, value_name = "PATH")]
         store: Option<std::path::PathBuf>,
         /// Output machine-readable JSON

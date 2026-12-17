@@ -138,37 +138,27 @@ pub fn validate_url_target(url: &url::Url, allow_private: bool) -> Result<Networ
     })
 }
 
-fn is_cloud_metadata_ipv4(v4: std::net::Ipv4Addr) -> bool {
-    matches!(
-        v4.octets(),
-        [169, 254, 169, 254] | [169, 254, 170, 2] | [100, 100, 100, 200] | [168, 63, 129, 16]
-    )
-}
-
-fn embedded_ipv4_in_v6(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
-    match v6.segments() {
-        [0, 0, 0, 0, 0, 0xffff, hi, lo]
-        | [0, 0, 0, 0, 0xffff, 0, hi, lo]
-        | [0x64, 0xff9b, 0, 0, 0, 0, hi, lo]
-        | [0x64, 0xff9b, 1, 0, 0, 0, hi, lo]
-        | [0x2002, hi, lo, ..] => Some(std::net::Ipv4Addr::from(
-            (u32::from(hi) << 16) | u32::from(lo),
-        )),
-        [0, 0, 0, 0, 0, 0, hi, lo] if (hi, lo) != (0, 0) && (hi, lo) != (0, 1) => Some(
-            std::net::Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)),
-        ),
-        _ => None,
-    }
+fn is_cloud_metadata_or_link_local_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    (o[0] == 169 && o[1] == 254)
+        || matches!(
+            o,
+            [169, 254, 169, 254] | [169, 254, 170, 2] | [100, 100, 100, 200] | [168, 63, 129, 16]
+        )
 }
 
 /// Returns `true` when `ip` is a cloud-provider instance/task metadata service
-/// IP (IPv4, AWS IPv6 IMDS `fd00:ec2::254`, or any IPv6-embedded equivalent).
+/// or link-local IP (IPv4, AWS IPv6 IMDS `fd00:ec2::254`, or any IPv6-embedded
+/// equivalent including Teredo client/server halves and RFC 6052 / RFC 8215 NAT64).
 pub fn is_cloud_metadata_ip(ip: &IpAddr) -> bool {
     match *ip {
-        IpAddr::V4(v4) => is_cloud_metadata_ipv4(v4),
+        IpAddr::V4(v4) => is_cloud_metadata_or_link_local_ipv4(v4),
         IpAddr::V6(v6) => {
             v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
-                || embedded_ipv4_in_v6(v6).is_some_and(is_cloud_metadata_ipv4)
+                || crate::safety::checker::validation::embedded_ipv4_addrs(v6)
+                    .into_iter()
+                    .flatten()
+                    .any(is_cloud_metadata_or_link_local_ipv4)
         }
     }
 }

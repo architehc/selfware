@@ -55,6 +55,8 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Widgets
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -88,11 +90,13 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
@@ -109,10 +113,14 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -129,13 +137,17 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import design.selfware.substrate.bridge.ActionDispatchResult
 import design.selfware.substrate.bridge.InferenceMode
+import design.selfware.substrate.bridge.JepaNextStepSuggestion
+import design.selfware.substrate.bridge.JepaPredictionReport
 import design.selfware.substrate.bridge.MicroAppBundle
 import design.selfware.substrate.bridge.RenderedAppState
+import design.selfware.substrate.bridge.SelfwareCoreJni
 import design.selfware.substrate.bridge.UiChartPoint
 import design.selfware.substrate.bridge.UiListItem
 import design.selfware.substrate.bridge.UiNode
 import design.selfware.substrate.bridge.UiNodeKind
 import design.selfware.substrate.bridge.ViewportClass
+import design.selfware.substrate.bridge.WidgetOperationFence
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -147,6 +159,7 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 private const val MAX_RENDER_DEPTH = 24
@@ -226,10 +239,6 @@ data class OptimisticWidgetSnapshot(
 
 /**
  * Thread-safe completion fence and optimistic widget state rollback controller (`P1 #8`).
- *
- * - Rejects any completion whose `(opGeneration, appId, expectedVersion)` no longer matches
- *   the active app/version or has been superseded by a newer `opGeneration`.
- * - Restores pre-dispatch widget state (`appState` / `Checklist` overrides) if dispatch fails.
  */
 class SubstrateDispatchFenceController(
     initialAppId: String,
@@ -262,7 +271,6 @@ class SubstrateDispatchFenceController(
         if (activeAppId != appId || activeVersion != version) {
             activeAppId = appId
             activeVersion = version
-            // Bump generation barrier so any earlier in-flight operation from a previous app/version is fenced out.
             val barrier = generationCounter.incrementAndGet()
             latestIssuedGeneration = barrier
             latestCommittedGeneration = barrier
@@ -306,9 +314,6 @@ class SubstrateDispatchFenceController(
         token
     }
 
-    /**
-     * Evaluates whether a completion carrying [token] is permitted to mutate active state (`P1 #8`).
-     */
     fun shouldAcceptCompletion(
         token: SubstrateOperationFenceToken,
         resultRenderedState: RenderedAppState? = null
@@ -335,10 +340,6 @@ class SubstrateDispatchFenceController(
         return true
     }
 
-    /**
-     * Atomically commits a verified completion if it clears the `(opGeneration, appId, expectedVersion)` fence.
-     * Returns `false` and increments [droppedStaleCompletionCount] if stale or mismatched.
-     */
     fun tryCommitCompletion(
         token: SubstrateOperationFenceToken,
         resultRenderedState: RenderedAppState? = null,
@@ -358,11 +359,6 @@ class SubstrateDispatchFenceController(
         return true
     }
 
-    /**
-     * Rolls back optimistic widget mutations recorded for [token] when action dispatch fails (`P1 #8`).
-     * Skips rollback for a specific key if a newer operation has already mutated that same key
-     * or if the active `(appId, version)` has already moved on.
-     */
     fun rollbackOnDispatchFailure(
         token: SubstrateOperationFenceToken,
         onRestoreStateValue: ((key: String, restoredValue: String?) -> Unit)? = null,
@@ -412,10 +408,446 @@ private data class RendererDispatchFenceSession(
 
 private val LocalSubstrateDispatchFence = compositionLocalOf<RendererDispatchFenceSession?> { null }
 
+data class FlashcardViewSnapshot(
+    val currentIndex: Int = 0,
+    val flipped: Boolean = false,
+    val lastGradeText: String? = null
+)
+
+data class PreparedOptimisticWidgetDispatch(
+    val dispatchToken: Long,
+    val fence: WidgetOperationFence,
+    val actionId: String,
+    val widgetKind: String,
+    val canonicalActionJson: String
+)
+
+/**
+ * Reconciles optimistic interactive widget mutations (`KanbanBoard`, `Checklist`, `Slider`,
+ * `Toggle`, `SegmentedControl`, `FlashcardDeck`) against `(opGeneration, appId, expectedVersion)`
+ * fenced `dispatchAction` completions (`P1 #7`).
+ */
+class WidgetOptimisticStateReconciler(
+    initialAppId: String = "micro_app",
+    initialVersion: Int = 1,
+    initialOpGeneration: Long = 1L
+) {
+    var appId: String = initialAppId
+        private set
+    var expectedVersion: Int = initialVersion.coerceAtLeast(1)
+        private set
+    var opGeneration: Long = initialOpGeneration.coerceAtLeast(1L)
+        private set
+
+    private val nextToken = AtomicLong(1L)
+    private val pendingRollbacks = LinkedHashMap<Long, Pair<WidgetOperationFence, () -> Unit>>()
+
+    private val kanbanStatusByNode = mutableStateMapOf<String, MutableMap<String, String>>()
+    private val kanbanAddedByNode = mutableStateMapOf<String, MutableList<Map<String, Any?>>>()
+    private val checklistOverridesByNode = mutableStateMapOf<String, MutableMap<String, Boolean>>()
+    private val checklistAddedByNode = mutableStateMapOf<String, MutableList<Map<String, Any?>>>()
+    private val sliderOverridesByKey = mutableStateMapOf<String, Float>()
+    private val toggleOverridesByKey = mutableStateMapOf<String, Boolean>()
+    private val segmentedOverridesByKey = mutableStateMapOf<String, String>()
+    private val flashcardStateByNode = mutableStateMapOf<String, FlashcardViewSnapshot>()
+
+    val pendingCount: Int
+        get() = pendingRollbacks.size
+
+    fun syncFence(appId: String, version: Int, opGeneration: Long) {
+        val cleanApp = appId.trim().ifEmpty { "micro_app" }
+        val cleanVer = version.coerceAtLeast(1)
+        val cleanGen = opGeneration.coerceAtLeast(1L)
+        val switchedApp = this.appId != cleanApp
+        this.appId = cleanApp
+        this.expectedVersion = cleanVer
+        this.opGeneration = cleanGen
+        if (switchedApp) {
+            pendingRollbacks.clear()
+            kanbanStatusByNode.clear()
+            kanbanAddedByNode.clear()
+            checklistOverridesByNode.clear()
+            checklistAddedByNode.clear()
+            sliderOverridesByKey.clear()
+            toggleOverridesByKey.clear()
+            segmentedOverridesByKey.clear()
+            flashcardStateByNode.clear()
+        }
+    }
+
+    fun kanbanStatusOverrides(nodeId: String): MutableMap<String, String> =
+        kanbanStatusByNode.getOrPut(nodeId) { mutableStateMapOf() }
+
+    fun kanbanAddedCards(nodeId: String): MutableList<Map<String, Any?>> =
+        kanbanAddedByNode.getOrPut(nodeId) { mutableStateListOf() }
+
+    fun checklistOverrides(nodeId: String): MutableMap<String, Boolean> =
+        checklistOverridesByNode.getOrPut(nodeId) { mutableStateMapOf() }
+
+    fun checklistAddedItems(nodeId: String): MutableList<Map<String, Any?>> =
+        checklistAddedByNode.getOrPut(nodeId) { mutableStateListOf() }
+
+    fun sliderOverride(stateKey: String): Float? = sliderOverridesByKey[stateKey]
+
+    fun toggleOverride(stateKey: String): Boolean? = toggleOverridesByKey[stateKey]
+
+    fun segmentedOverride(stateKey: String): String? = segmentedOverridesByKey[stateKey]
+
+    fun flashcardSnapshot(nodeId: String): FlashcardViewSnapshot =
+        flashcardStateByNode.getOrPut(nodeId) { FlashcardViewSnapshot() }
+
+    fun setFlashcardFlipped(nodeId: String, flipped: Boolean) {
+        val cur = flashcardSnapshot(nodeId)
+        flashcardStateByNode[nodeId] = cur.copy(flipped = flipped)
+    }
+
+    private fun registerDispatch(
+        actionId: String,
+        widgetKind: String,
+        inputs: Map<String, Any?>,
+        searchQuery: String?,
+        activeTab: String?,
+        rollback: () -> Unit
+    ): PreparedOptimisticWidgetDispatch {
+        val fence = WidgetOperationFence(
+            opGeneration = opGeneration,
+            appId = appId,
+            expectedVersion = expectedVersion
+        )
+        val canonicalJson = SelfwareCoreJni.buildWidgetActionJson(
+            appId = fence.appId,
+            actionId = actionId,
+            expectedVersion = fence.expectedVersion,
+            opGeneration = fence.opGeneration,
+            widgetKind = widgetKind,
+            inputs = inputs,
+            searchQuery = searchQuery,
+            activeTab = activeTab
+        )
+        val token = nextToken.getAndIncrement()
+        pendingRollbacks[token] = fence to rollback
+        return PreparedOptimisticWidgetDispatch(
+            dispatchToken = token,
+            fence = fence,
+            actionId = actionId,
+            widgetKind = widgetKind,
+            canonicalActionJson = canonicalJson
+        )
+    }
+
+    fun stageKanbanMove(
+        nodeId: String,
+        cardId: String,
+        previousLane: String?,
+        nextLane: String,
+        statusField: String,
+        actionId: String,
+        searchQuery: String? = null,
+        activeTab: String? = null
+    ): PreparedOptimisticWidgetDispatch {
+        val statusMap = kanbanStatusOverrides(nodeId)
+        val hadOverride = statusMap.containsKey(cardId)
+        val priorOverride = statusMap[cardId]
+        val inputs = mapOf("id" to cardId, statusField to nextLane)
+        val prepared = registerDispatch(
+            actionId = actionId,
+            widgetKind = "KanbanBoard",
+            inputs = inputs,
+            searchQuery = searchQuery,
+            activeTab = activeTab
+        ) {
+            if (hadOverride && priorOverride != null) {
+                statusMap[cardId] = priorOverride
+            } else {
+                statusMap.remove(cardId)
+            }
+        }
+        statusMap[cardId] = nextLane
+        return prepared
+    }
+
+    fun stageKanbanQuickAdd(
+        nodeId: String,
+        title: String,
+        lane: String,
+        titleField: String,
+        statusField: String,
+        actionId: String,
+        searchQuery: String? = null,
+        activeTab: String? = null
+    ): PreparedOptimisticWidgetDispatch {
+        val trimmed = title.trim()
+        val addedList = kanbanAddedCards(nodeId)
+        val localCardId = "local-${nextToken.get()}"
+        val cardRecord: Map<String, Any?> = mapOf(
+            "id" to localCardId,
+            titleField to trimmed,
+            statusField to lane
+        )
+        val inputs = mapOf(
+            titleField to trimmed,
+            statusField to lane
+        )
+        val prepared = registerDispatch(
+            actionId = actionId,
+            widgetKind = "KanbanBoard",
+            inputs = inputs,
+            searchQuery = searchQuery,
+            activeTab = activeTab
+        ) {
+            addedList.removeAll { it["id"] == localCardId }
+        }
+        addedList.add(cardRecord)
+        return prepared
+    }
+
+    fun stageChecklistToggle(
+        nodeId: String,
+        itemId: String,
+        previousChecked: Boolean,
+        nextChecked: Boolean,
+        checkedField: String,
+        actionId: String,
+        searchQuery: String? = null,
+        activeTab: String? = null
+    ): PreparedOptimisticWidgetDispatch {
+        val overrides = checklistOverrides(nodeId)
+        val hadPrior = overrides.containsKey(itemId)
+        val priorVal = overrides[itemId]
+        val inputs = mapOf(
+            "id" to itemId,
+            "item_id" to itemId,
+            checkedField to nextChecked
+        )
+        val prepared = registerDispatch(
+            actionId = actionId,
+            widgetKind = "Checklist",
+            inputs = inputs,
+            searchQuery = searchQuery,
+            activeTab = activeTab
+        ) {
+            if (hadPrior && priorVal != null) {
+                overrides[itemId] = priorVal
+            } else {
+                overrides[itemId] = previousChecked
+                overrides.remove(itemId)
+            }
+        }
+        overrides[itemId] = nextChecked
+        return prepared
+    }
+
+    fun stageChecklistQuickAdd(
+        nodeId: String,
+        label: String,
+        labelField: String,
+        checkedField: String,
+        actionId: String,
+        searchQuery: String? = null,
+        activeTab: String? = null
+    ): PreparedOptimisticWidgetDispatch {
+        val trimmed = label.trim()
+        val added = checklistAddedItems(nodeId)
+        val localId = "chk-local-${nextToken.get()}"
+        val itemMap: Map<String, Any?> = mapOf(
+            "id" to localId,
+            labelField to trimmed,
+            checkedField to false
+        )
+        val inputs = mapOf(
+            labelField to trimmed,
+            checkedField to false
+        )
+        val prepared = registerDispatch(
+            actionId = actionId,
+            widgetKind = "Checklist",
+            inputs = inputs,
+            searchQuery = searchQuery,
+            activeTab = activeTab
+        ) {
+            added.removeAll { it["id"] == localId }
+        }
+        added.add(itemMap)
+        return prepared
+    }
+
+    fun stageSliderCommit(
+        stateKey: String,
+        previousValue: Float,
+        nextValue: Float,
+        actionId: String,
+        baseInputs: Map<String, Any?> = emptyMap(),
+        onRestoreExternalState: ((String, String) -> Unit)? = null
+    ): PreparedOptimisticWidgetDispatch {
+        val hadPrior = sliderOverridesByKey.containsKey(stateKey)
+        val priorVal = sliderOverridesByKey[stateKey]
+        val inputs = baseInputs.toMutableMap().apply {
+            put(stateKey, nextValue.toDouble())
+        }
+        val prepared = registerDispatch(
+            actionId = actionId,
+            widgetKind = "Slider",
+            inputs = inputs,
+            searchQuery = null,
+            activeTab = null
+        ) {
+            if (hadPrior && priorVal != null) {
+                sliderOverridesByKey[stateKey] = priorVal
+            } else {
+                sliderOverridesByKey[stateKey] = previousValue
+            }
+            onRestoreExternalState?.invoke(stateKey, formatCompactDouble(previousValue.toDouble()))
+        }
+        sliderOverridesByKey[stateKey] = nextValue
+        return prepared
+    }
+
+    fun stageToggleChange(
+        stateKey: String,
+        previousChecked: Boolean,
+        nextChecked: Boolean,
+        actionId: String,
+        baseInputs: Map<String, Any?> = emptyMap(),
+        onRestoreExternalState: ((String, String) -> Unit)? = null
+    ): PreparedOptimisticWidgetDispatch {
+        val hadPrior = toggleOverridesByKey.containsKey(stateKey)
+        val priorVal = toggleOverridesByKey[stateKey]
+        val inputs = baseInputs.toMutableMap().apply {
+            put(stateKey, nextChecked)
+        }
+        val prepared = registerDispatch(
+            actionId = actionId,
+            widgetKind = "Toggle",
+            inputs = inputs,
+            searchQuery = null,
+            activeTab = null
+        ) {
+            if (hadPrior && priorVal != null) {
+                toggleOverridesByKey[stateKey] = priorVal
+            } else {
+                toggleOverridesByKey.remove(stateKey)
+            }
+            onRestoreExternalState?.invoke(stateKey, if (previousChecked) "true" else "false")
+        }
+        toggleOverridesByKey[stateKey] = nextChecked
+        return prepared
+    }
+
+    fun stageSegmentedSelection(
+        stateKey: String,
+        previousOption: String,
+        nextOption: String,
+        actionId: String,
+        baseInputs: Map<String, Any?> = emptyMap(),
+        onRestoreExternalState: ((String, String) -> Unit)? = null
+    ): PreparedOptimisticWidgetDispatch {
+        val hadPrior = segmentedOverridesByKey.containsKey(stateKey)
+        val priorVal = segmentedOverridesByKey[stateKey]
+        val inputs = baseInputs.toMutableMap().apply {
+            put(stateKey, nextOption)
+        }
+        val prepared = registerDispatch(
+            actionId = actionId,
+            widgetKind = "SegmentedControl",
+            inputs = inputs,
+            searchQuery = null,
+            activeTab = null
+        ) {
+            if (hadPrior && priorVal != null) {
+                segmentedOverridesByKey[stateKey] = priorVal
+            } else {
+                segmentedOverridesByKey.remove(stateKey)
+            }
+            onRestoreExternalState?.invoke(stateKey, previousOption)
+        }
+        segmentedOverridesByKey[stateKey] = nextOption
+        return prepared
+    }
+
+    fun stageFlashcardReview(
+        nodeId: String,
+        cardId: String,
+        grade: Int,
+        gradeLabel: String,
+        deckSize: Int,
+        actionId: String,
+        searchQuery: String? = null,
+        activeTab: String? = null
+    ): PreparedOptimisticWidgetDispatch {
+        val prior = flashcardSnapshot(nodeId)
+        val inputs = mapOf(
+            "id" to cardId,
+            "fsrs_grade" to grade,
+            "grade" to grade
+        )
+        val prepared = registerDispatch(
+            actionId = actionId,
+            widgetKind = "FlashcardDeck",
+            inputs = inputs,
+            searchQuery = searchQuery,
+            activeTab = activeTab
+        ) {
+            flashcardStateByNode[nodeId] = prior
+        }
+        val nextIdx = if (deckSize > 1) ((prior.currentIndex % deckSize) + 1) % deckSize else 0
+        flashcardStateByNode[nodeId] = FlashcardViewSnapshot(
+            currentIndex = nextIdx,
+            flipped = false,
+            lastGradeText = "$gradeLabel ($grade)"
+        )
+        return prepared
+    }
+
+    fun reconcileCompletion(
+        dispatchToken: Long,
+        dispatchSucceeded: Boolean,
+        completedOpGeneration: Long = opGeneration,
+        completedAppId: String? = appId,
+        completedVersion: Int? = expectedVersion
+    ): Boolean {
+        val entry = pendingRollbacks.remove(dispatchToken) ?: return dispatchSucceeded
+        val (fence, rollback) = entry
+        val fenceAccepted = fence.acceptsCompletion(
+            currentGeneration = completedOpGeneration,
+            activeAppId = completedAppId,
+            currentVersion = completedVersion
+        )
+        if (!dispatchSucceeded || !fenceAccepted) {
+            rollback.invoke()
+            return false
+        }
+        return true
+    }
+
+    fun rollbackDispatch(dispatchToken: Long): Boolean {
+        val entry = pendingRollbacks.remove(dispatchToken) ?: return false
+        entry.second.invoke()
+        return true
+    }
+
+    fun rollbackAllPending(): Int {
+        if (pendingRollbacks.isEmpty()) return 0
+        val entries = pendingRollbacks.values.toList().asReversed()
+        pendingRollbacks.clear()
+        entries.forEach { (_, rollback) -> rollback.invoke() }
+        return entries.size
+    }
+
+    fun acknowledgeServerStateSync() {
+        pendingRollbacks.clear()
+        kanbanStatusByNode.values.forEach { it.clear() }
+        kanbanAddedByNode.values.forEach { it.clear() }
+        checklistOverridesByNode.values.forEach { it.clear() }
+        checklistAddedByNode.values.forEach { it.clear() }
+        sliderOverridesByKey.clear()
+        toggleOverridesByKey.clear()
+        segmentedOverridesByKey.clear()
+    }
+}
+
 /**
  * Progressive "Liquid Substrate" spring-bloom entrance (`opacity 0 -> 1`, `scale 0.95 -> 1.0`,
  * `offsetY 10dp -> 0`, capped stagger `<= 280 ms`), keyed by bundle version + node ID.
- * Automatically disabled when [reduceMotion] or [thermalThrottled] is true.
  */
 @Composable
 private fun LiquidMaterializeBox(
@@ -568,14 +1000,78 @@ private fun VaultSealRecordsBadge(
     }
 }
 
+/** Formats the honest measured JEPA encoder-only badge (`JEPA · <N>µs · 0 tok`). */
+fun formatJepaLatencyBadgeLabel(report: JepaPredictionReport): String =
+    "JEPA · ${report.encoderLatencyUs}µs · ${report.generatedTokens} tok"
+
+/**
+ * Compact non-intrusive `<100 µs` encoder-only JEPA next-step suggestion chips bar.
+ */
+@Composable
+fun JepaNextStepChipsBar(
+    report: JepaPredictionReport,
+    accentColor: Color,
+    onSelectSuggestion: (JepaNextStepSuggestion) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (report.suggestions.isEmpty()) return
+    val view = LocalView.current
+    val badgeText = formatJepaLatencyBadgeLabel(report)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("jepa_next_step_chips_bar")
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = badgeText,
+            style = SelfwareTypography.MonoBadge,
+            color = SelfwareColors.StatusVerified,
+            modifier = Modifier
+                .testTag("jepa_latency_badge")
+                .background(SelfwareColors.StatusVerified.copy(alpha = 0.14f), RoundedCornerShape(999.dp))
+                .border(BorderStroke(1.dp, SelfwareColors.StatusVerified.copy(alpha = 0.45f)), RoundedCornerShape(999.dp))
+                .padding(horizontal = 10.dp, vertical = 5.dp)
+                .semantics { contentDescription = "JEPA next-step predictor latency: $badgeText" }
+        )
+
+        report.suggestions.forEach { suggestion ->
+            AssistChip(
+                onClick = {
+                    SelfwareHaptics.tap(view)
+                    onSelectSuggestion(suggestion)
+                },
+                label = {
+                    Text(
+                        text = suggestion.chipLabel,
+                        style = SelfwareTypography.MonoBadge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                colors = AssistChipDefaults.assistChipColors(
+                    containerColor = SelfwareColors.PanelAlt,
+                    labelColor = SelfwareColors.TextPrimary
+                ),
+                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .m3TouchTarget()
+                    .testTag("jepa_next_step_chip_${suggestion.id}")
+            )
+        }
+    }
+}
+
 /**
  * Native Material 3 Jetpack Compose renderer for versioned declarative `MicroAppBundle` trees.
- * Renders all 25 `UiNodeKind` primitives natively (zero WebView / zero dynamic code execution),
+ * Renders all 28 `UiNodeKind` primitives natively (zero WebView / zero dynamic code execution),
  * morphs accent colors via `bundle.accentHex` / `renderedState.accentHex`, adapts layout templates
- * and responsive `Grid` / `HStack` across viewports, and dispatches every interactive control
- * through `sw_mobile_dispatch_action`.
+ * and responsive `Grid` / `HStack` across viewports, enforces 48dp touch targets, and reconciles
+ * optimistic widget state across fenced dispatches.
  */
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalComposeUiApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun SubstrateRenderer(
     bundle: MicroAppBundle,
@@ -592,6 +1088,11 @@ fun SubstrateRenderer(
     reduceMotion: Boolean = false,
     thermalThrottled: Boolean = false,
     viewportMetrics: ViewportMetrics = LocalViewportMetrics.current,
+    jepaReport: JepaPredictionReport? = null,
+    onJepaSuggestionSelected: ((JepaNextStepSuggestion) -> Unit)? = null,
+    opGeneration: Long = 1L,
+    rollbackSignal: Int = 0,
+    optimisticReconciler: WidgetOptimisticStateReconciler? = null,
     fenceController: SubstrateDispatchFenceController? = null,
     onFencedDispatchAction: ((
         token: SubstrateOperationFenceToken,
@@ -601,6 +1102,7 @@ fun SubstrateRenderer(
         activeTab: String?
     ) -> Result<ActionDispatchResult>)? = null
 ) {
+    val view = LocalView.current
     val effectiveState = renderedState ?: bundle.renderedState
     val effectiveVersionLong = (effectiveState?.version ?: bundle.version).toLong()
     val effectiveFence = fenceController ?: remember(bundle.appId) {
@@ -619,6 +1121,30 @@ fun SubstrateRenderer(
             onReportDispatchError = { msg -> lastDispatchErrorBanner = msg }
         )
     }
+
+    val reconciler = optimisticReconciler ?: remember(bundle.appId) {
+        WidgetOptimisticStateReconciler(
+            initialAppId = bundle.appId,
+            initialVersion = bundle.version,
+            initialOpGeneration = opGeneration
+        )
+    }
+    reconciler.syncFence(bundle.appId, bundle.version, opGeneration)
+    LaunchedEffect(rollbackSignal) {
+        if (rollbackSignal > 0) {
+            reconciler.rollbackAllPending()
+        }
+    }
+    var lastSeenRenderedState by remember(bundle.appId) { mutableStateOf(effectiveState) }
+    LaunchedEffect(effectiveState) {
+        if (effectiveState != null && effectiveState !== lastSeenRenderedState) {
+            lastSeenRenderedState = effectiveState
+            if (reconciler.pendingCount > 0) {
+                reconciler.acknowledgeServerStateSync()
+            }
+        }
+    }
+
     val accentColor = parseHexColorOrAccent(effectiveState?.accentHex ?: bundle.accentHex)
     val searchQueries = remember(bundle.appId) { mutableStateMapOf<String, String>() }
     val activeTabs = remember(bundle.appId) { mutableStateMapOf<String, String>() }
@@ -633,6 +1159,7 @@ fun SubstrateRenderer(
 
     Box(
         modifier = modifier
+            .semantics { testTagsAsResourceId = true }
             .fillMaxWidth()
             .imePadding()
             .padding(top = safeArea.top.dp)
@@ -643,6 +1170,7 @@ fun SubstrateRenderer(
         val columnModifier = Modifier
             .let { base -> if (maxW != null) base.widthIn(max = maxW.dp) else base }
             .fillMaxWidth()
+            .testTag("substrate_renderer_root")
             .verticalScroll(rememberScrollState())
             .padding(
                 start = (safeArea.leading + horizontalPad).dp,
@@ -659,7 +1187,7 @@ fun SubstrateRenderer(
             Card(
                 colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
                 border = BorderStroke(1.dp, accentColor.copy(alpha = 0.5f)),
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(SelfwareMetrics.CardRadius),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
@@ -713,7 +1241,7 @@ fun SubstrateRenderer(
                         ) {
                             HonestStatusBadge(
                                 label = InferenceMode.formatComputeBadge(inferenceMode, computeBackend),
-                                level = if (inferenceMode == InferenceMode.NEURAL_LIVE) HonestStatusLevel.VERIFIED else HonestStatusLevel.NEUTRAL,
+                                level = if (inferenceMode == InferenceMode.NEURAL_LIVE) HonestStatusLevel.VERIFIED else HonestStatusLevel.PARTIAL,
                                 modifier = Modifier.align(Alignment.CenterVertically)
                             )
                             val totalRecords = effectiveState?.recordCounts?.values?.sum() ?: 0
@@ -729,8 +1257,12 @@ fun SubstrateRenderer(
 
                         if (onCustomize != null) {
                             TextButton(
-                                onClick = onCustomize,
+                                onClick = {
+                                    SelfwareHaptics.tap(view)
+                                    onCustomize()
+                                },
                                 modifier = Modifier
+                                    .m3TouchTarget()
                                     .testTag("renderer_customize_button")
                                     .semantics {
                                         contentDescription = "Customize ${bundle.name} directly"
@@ -755,10 +1287,15 @@ fun SubstrateRenderer(
                         if (bundle.canRollback) {
                             val prevVersion = bundle.previousVersions.lastOrNull() ?: max(1, bundle.version - 1)
                             TextButton(
-                                onClick = { onRollback(bundle.appId) },
-                                modifier = Modifier.semantics {
-                                    contentDescription = "Undo or rollback ${bundle.name} to version $prevVersion"
-                                }
+                                onClick = {
+                                    SelfwareHaptics.tap(view)
+                                    onRollback(bundle.appId)
+                                },
+                                modifier = Modifier
+                                    .m3TouchTarget()
+                                    .semantics {
+                                        contentDescription = "Undo or rollback ${bundle.name} to version $prevVersion"
+                                    }
                             ) {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Filled.Undo,
@@ -779,6 +1316,14 @@ fun SubstrateRenderer(
                 }
             }
 
+            if (jepaReport != null && jepaReport.suggestions.isNotEmpty() && onJepaSuggestionSelected != null) {
+                JepaNextStepChipsBar(
+                    report = jepaReport,
+                    accentColor = accentColor,
+                    onSelectSuggestion = onJepaSuggestionSelected
+                )
+            }
+
             val searchFilterFields = remember(bundle.appId, bundle.version, bundle.ui) {
                 collectSearchFilterFields(bundle.ui)
             }
@@ -795,38 +1340,17 @@ fun SubstrateRenderer(
                 LocalSearchFilterFields provides searchFilterFields,
                 LocalSubstrateDispatchFence provides fenceSession
             ) {
-            if (splitRatio != null && canSplitRoot && bundle.ui.children.size >= 2) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(templateSpec.spacing.dp),
-                    verticalAlignment = Alignment.Top
-                ) {
-                    Box(modifier = Modifier.weight(splitRatio)) {
-                        UiNodeRenderer(
-                            node = bundle.ui.children.first(),
-                            depth = 0,
-                            accentColor = accentColor,
-                            renderedState = effectiveState,
-                            appState = appState,
-                            searchQueries = searchQueries,
-                            activeTabs = activeTabs,
-                            onStateChanged = onStateChanged,
-                            onDispatchAction = onDispatchAction,
-                            onVoicePrompt = onVoicePrompt,
-                            siblingIndex = 0,
-                            bundleVersionKey = bundleVersionKey,
-                            reduceMotion = reduceMotion,
-                            thermalThrottled = thermalThrottled,
-                            viewportMetrics = viewportMetrics
-                        )
-                    }
-                    Column(
-                        modifier = Modifier.weight(1f - splitRatio),
-                        verticalArrangement = Arrangement.spacedBy(templateSpec.spacing.dp)
+                if (splitRatio != null && canSplitRoot && bundle.ui.children.size >= 2) {
+                    Row(
+                        modifier = Modifier
+                            .then(widgetAccessibilityModifier(bundle.ui))
+                            .fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(templateSpec.spacing.dp),
+                        verticalAlignment = Alignment.Top
                     ) {
-                        bundle.ui.children.drop(1).forEachIndexed { idx, detailNode ->
+                        Box(modifier = Modifier.weight(splitRatio)) {
                             UiNodeRenderer(
-                                node = detailNode,
+                                node = bundle.ui.children.first(),
                                 depth = 0,
                                 accentColor = accentColor,
                                 renderedState = effectiveState,
@@ -836,34 +1360,60 @@ fun SubstrateRenderer(
                                 onStateChanged = onStateChanged,
                                 onDispatchAction = onDispatchAction,
                                 onVoicePrompt = onVoicePrompt,
-                                siblingIndex = idx + 1,
+                                siblingIndex = 0,
                                 bundleVersionKey = bundleVersionKey,
                                 reduceMotion = reduceMotion,
                                 thermalThrottled = thermalThrottled,
-                                viewportMetrics = viewportMetrics
+                                viewportMetrics = viewportMetrics,
+                                optimisticReconciler = reconciler
                             )
                         }
+                        Column(
+                            modifier = Modifier.weight(1f - splitRatio),
+                            verticalArrangement = Arrangement.spacedBy(templateSpec.spacing.dp)
+                        ) {
+                            bundle.ui.children.drop(1).forEachIndexed { idx, detailNode ->
+                                UiNodeRenderer(
+                                    node = detailNode,
+                                    depth = 0,
+                                    accentColor = accentColor,
+                                    renderedState = effectiveState,
+                                    appState = appState,
+                                    searchQueries = searchQueries,
+                                    activeTabs = activeTabs,
+                                    onStateChanged = onStateChanged,
+                                    onDispatchAction = onDispatchAction,
+                                    onVoicePrompt = onVoicePrompt,
+                                    siblingIndex = idx + 1,
+                                    bundleVersionKey = bundleVersionKey,
+                                    reduceMotion = reduceMotion,
+                                    thermalThrottled = thermalThrottled,
+                                    viewportMetrics = viewportMetrics,
+                                    optimisticReconciler = reconciler
+                                )
+                            }
+                        }
                     }
+                } else {
+                    UiNodeRenderer(
+                        node = bundle.ui,
+                        depth = 0,
+                        accentColor = accentColor,
+                        renderedState = effectiveState,
+                        appState = appState,
+                        searchQueries = searchQueries,
+                        activeTabs = activeTabs,
+                        onStateChanged = onStateChanged,
+                        onDispatchAction = onDispatchAction,
+                        onVoicePrompt = onVoicePrompt,
+                        siblingIndex = 0,
+                        bundleVersionKey = bundleVersionKey,
+                        reduceMotion = reduceMotion,
+                        thermalThrottled = thermalThrottled,
+                        viewportMetrics = viewportMetrics,
+                        optimisticReconciler = reconciler
+                    )
                 }
-            } else {
-                UiNodeRenderer(
-                    node = bundle.ui,
-                    depth = 0,
-                    accentColor = accentColor,
-                    renderedState = effectiveState,
-                    appState = appState,
-                    searchQueries = searchQueries,
-                    activeTabs = activeTabs,
-                    onStateChanged = onStateChanged,
-                    onDispatchAction = onDispatchAction,
-                    onVoicePrompt = onVoicePrompt,
-                    siblingIndex = 0,
-                    bundleVersionKey = bundleVersionKey,
-                    reduceMotion = reduceMotion,
-                    thermalThrottled = thermalThrottled,
-                    viewportMetrics = viewportMetrics
-                )
-            }
             }
         }
     }
@@ -886,7 +1436,8 @@ fun UiNodeRenderer(
     bundleVersionKey: String = "",
     reduceMotion: Boolean = false,
     thermalThrottled: Boolean = false,
-    viewportMetrics: ViewportMetrics = LocalViewportMetrics.current
+    viewportMetrics: ViewportMetrics = LocalViewportMetrics.current,
+    optimisticReconciler: WidgetOptimisticStateReconciler? = null
 ) {
     if (depth > MAX_RENDER_DEPTH) {
         HonestStatusBadge("MAX TREE DEPTH EXCEEDED", HonestStatusLevel.BLOCKED)
@@ -897,12 +1448,14 @@ fun UiNodeRenderer(
     val nodeMaterializationKey = "$bundleVersionKey::${node.id}"
     val searchFilterFields = LocalSearchFilterFields.current
     val fenceSession = LocalSubstrateDispatchFence.current
+    val widgetModifier = widgetAccessibilityModifier(node)
 
     fun dispatchWithContext(
         actionId: String,
         inputs: Map<String, Any?>,
         searchQueryOverride: String? = null,
         activeTabOverride: String? = null,
+        widgetKind: String = node.kind.wireName,
         optimisticStateKey: String? = null,
         previousStateValue: String? = null,
         optimisticChecklistItemId: String? = null,
@@ -911,6 +1464,17 @@ fun UiNodeRenderer(
     ) {
         val currentQuery = searchQueryOverride ?: searchQueries.values.firstOrNull { it.isNotEmpty() }
         val currentTab = activeTabOverride ?: activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
+        // Deterministically validate & construct canonical ActionDispatchRequest JSON (`P1 #7`).
+        SelfwareCoreJni.buildWidgetActionJson(
+            appId = optimisticReconciler?.appId ?: fenceSession?.appId ?: "micro_app",
+            actionId = actionId,
+            expectedVersion = optimisticReconciler?.expectedVersion ?: fenceSession?.expectedVersion?.toInt() ?: 1,
+            opGeneration = optimisticReconciler?.opGeneration ?: 1L,
+            widgetKind = widgetKind,
+            inputs = inputs,
+            searchQuery = currentQuery,
+            activeTab = currentTab
+        )
         val session = fenceSession
         if (session == null) {
             onDispatchAction(actionId, inputs, currentQuery, currentTab)
@@ -946,6 +1510,7 @@ fun UiNodeRenderer(
                             onLocalRollback?.invoke(null)
                         }
                     )
+                    optimisticReconciler?.rollbackAllPending()
                     session.onReportDispatchError(failedMsg)
                 } else {
                     session.controller.tryCommitCompletion(token, res.getOrNull()?.renderedState)
@@ -967,6 +1532,7 @@ fun UiNodeRenderer(
                     onLocalRollback?.invoke(null)
                 }
             )
+            optimisticReconciler?.rollbackAllPending()
             session.onReportDispatchError(err.message ?: err.javaClass.simpleName)
         }
     }
@@ -975,7 +1541,7 @@ fun UiNodeRenderer(
         UiNodeKind.VStack -> {
             val gapDp = node.spacing?.takeIf { it.isFinite() && it >= 0f } ?: 12f
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = widgetModifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(gapDp.dp)
             ) {
                 node.children.forEachIndexed { idx, child ->
@@ -993,7 +1559,8 @@ fun UiNodeRenderer(
                             bundleVersionKey = bundleVersionKey,
                             reduceMotion = reduceMotion,
                             thermalThrottled = thermalThrottled,
-                            viewportMetrics = viewportMetrics
+                            viewportMetrics = viewportMetrics,
+                            optimisticReconciler = optimisticReconciler
                         )
                     }
                 }
@@ -1001,7 +1568,7 @@ fun UiNodeRenderer(
         }
 
         UiNodeKind.HStack -> {
-            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            BoxWithConstraints(modifier = widgetModifier.fillMaxWidth()) {
                 val gap = (node.spacing?.takeIf { it.isFinite() && it >= 0f } ?: 10f).dp
                 val shouldStack = shouldStackHStack(
                     wrapOnCompact = node.wrapOnCompact,
@@ -1022,7 +1589,8 @@ fun UiNodeRenderer(
                                 bundleVersionKey = bundleVersionKey,
                                 reduceMotion = reduceMotion,
                                 thermalThrottled = thermalThrottled,
-                                viewportMetrics = viewportMetrics
+                                viewportMetrics = viewportMetrics,
+                                optimisticReconciler = optimisticReconciler
                             )
                         }
                     }
@@ -1041,7 +1609,8 @@ fun UiNodeRenderer(
                                     bundleVersionKey = bundleVersionKey,
                                     reduceMotion = reduceMotion,
                                     thermalThrottled = thermalThrottled,
-                                    viewportMetrics = viewportMetrics
+                                    viewportMetrics = viewportMetrics,
+                                    optimisticReconciler = optimisticReconciler
                                 )
                             }
                         }
@@ -1052,9 +1621,7 @@ fun UiNodeRenderer(
 
         UiNodeKind.Grid -> {
             BoxWithConstraints(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("substrate_grid_${node.id}")
+                modifier = widgetModifier.fillMaxWidth()
             ) {
                 val gapDp = node.spacing?.takeIf { it.isFinite() && it >= 0f } ?: 12f
                 val effectivePad = (viewportMetrics.safeContentWidthDp() - maxWidth.value).coerceAtLeast(0f)
@@ -1078,7 +1645,9 @@ fun UiNodeRenderer(
                     spans = resolvedSpans
                 )
                 Column(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("substrate_grid_${node.id}"),
                     verticalArrangement = Arrangement.spacedBy(gapDp.dp)
                 ) {
                     packedRows.forEach { rowEntries ->
@@ -1106,7 +1675,8 @@ fun UiNodeRenderer(
                                         bundleVersionKey = bundleVersionKey,
                                         reduceMotion = reduceMotion,
                                         thermalThrottled = thermalThrottled,
-                                        viewportMetrics = viewportMetrics
+                                        viewportMetrics = viewportMetrics,
+                                        optimisticReconciler = optimisticReconciler
                                     )
                                 }
                             }
@@ -1131,7 +1701,7 @@ fun UiNodeRenderer(
                     colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
                     border = BorderStroke(1.dp, SelfwareColors.Hairline),
                     shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = widgetModifier.fillMaxWidth()
                 ) {
                     Column(
                         modifier = Modifier.padding(14.dp),
@@ -1160,7 +1730,8 @@ fun UiNodeRenderer(
                                 bundleVersionKey = bundleVersionKey,
                                 reduceMotion = reduceMotion,
                                 thermalThrottled = thermalThrottled,
-                                viewportMetrics = viewportMetrics
+                                viewportMetrics = viewportMetrics,
+                                optimisticReconciler = optimisticReconciler
                             )
                         }
                     }
@@ -1184,7 +1755,7 @@ fun UiNodeRenderer(
                 text = node.text ?: node.title.orEmpty(),
                 style = textStyle,
                 color = textColor,
-                modifier = Modifier.fillMaxWidth()
+                modifier = widgetModifier.fillMaxWidth()
             )
         }
 
@@ -1194,14 +1765,14 @@ fun UiNodeRenderer(
                 text = annotated,
                 style = MaterialTheme.typography.bodyMedium,
                 color = SelfwareColors.TextPrimary,
-                modifier = Modifier.fillMaxWidth()
+                modifier = widgetModifier.fillMaxWidth()
             )
         }
 
         UiNodeKind.Metric -> {
             val resolvedValue = resolveMetricValue(node, renderedState, appState)
             Column(
-                modifier = Modifier
+                modifier = widgetModifier
                     .fillMaxWidth()
                     .background(SelfwareColors.PanelAlt, RoundedCornerShape(10.dp))
                     .border(BorderStroke(1.dp, SelfwareColors.Hairline), RoundedCornerShape(10.dp))
@@ -1274,7 +1845,8 @@ fun UiNodeRenderer(
                 title = node.title,
                 unit = node.unit,
                 points = points,
-                accentColor = nodeAccent
+                accentColor = nodeAccent,
+                modifier = widgetModifier
             )
         }
 
@@ -1284,13 +1856,17 @@ fun UiNodeRenderer(
                 title = node.title,
                 unit = node.unit,
                 points = points,
-                accentColor = nodeAccent
+                accentColor = nodeAccent,
+                modifier = widgetModifier
             )
         }
 
         UiNodeKind.List -> {
             val items = resolveListItems(node, renderedState, searchQueries, searchFilterFields)
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = widgetModifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 node.title?.takeIf { it.isNotEmpty() }?.let {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1362,7 +1938,10 @@ fun UiNodeRenderer(
                 thermalThrottled = thermalThrottled,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = widgetModifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     node.title?.takeIf { it.isNotEmpty() }?.let {
                         Text(
                             text = it,
@@ -1425,7 +2004,7 @@ fun UiNodeRenderer(
                     colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
                     border = BorderStroke(1.dp, SelfwareColors.Hairline),
                     shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = widgetModifier.fillMaxWidth()
                 ) {
                     Column(
                         modifier = Modifier.padding(14.dp),
@@ -1442,14 +2021,21 @@ fun UiNodeRenderer(
                                 bundleVersionKey = bundleVersionKey,
                                 reduceMotion = reduceMotion,
                                 thermalThrottled = thermalThrottled,
-                                viewportMetrics = viewportMetrics
+                                viewportMetrics = viewportMetrics,
+                                optimisticReconciler = optimisticReconciler
                             )
                         }
                         node.action?.takeIf { it.isNotEmpty() }?.let { action ->
+                            val view = LocalView.current
                             Button(
-                                onClick = { dispatchWithContext(action, typedInputsMap(appState)) },
+                                onClick = {
+                                    SelfwareHaptics.tap(view)
+                                    dispatchWithContext(action, typedInputsMap(appState))
+                                },
                                 colors = ButtonDefaults.buttonColors(containerColor = accentColor),
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .m3TouchTarget()
                             ) {
                                 Text(node.text ?: "Submit", fontWeight = FontWeight.SemiBold, color = contrastContentColor(accentColor))
                             }
@@ -1474,7 +2060,7 @@ fun UiNodeRenderer(
                 onValueChange = { onStateChanged(key, it) },
                 label = { Text(node.title ?: node.placeholder ?: "Input") },
                 placeholder = placeholderSlot,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = widgetModifier.fillMaxWidth(),
                 singleLine = !isMultiline,
                 minLines = if (isMultiline) 3 else 1,
                 maxLines = if (isMultiline) 6 else 1
@@ -1484,9 +2070,10 @@ fun UiNodeRenderer(
         UiNodeKind.Toggle -> {
             val key = node.stateKey ?: node.id
             val raw = (appState[key] ?: renderedState?.stringStateValues?.get(key) ?: node.value ?: "false").lowercase()
-            val checked = raw == "true" || raw == "1" || raw == "yes"
+            val baseChecked = raw == "true" || raw == "1" || raw == "yes"
+            val checked = optimisticReconciler?.toggleOverride(key) ?: baseChecked
             Row(
-                modifier = Modifier
+                modifier = widgetModifier
                     .fillMaxWidth()
                     .background(SelfwareColors.PanelAlt, RoundedCornerShape(8.dp))
                     .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -1502,32 +2089,50 @@ fun UiNodeRenderer(
                 Switch(
                     checked = checked,
                     onCheckedChange = { next ->
+                        val prev = checked
                         val prevRaw = appState[key] ?: renderedState?.stringStateValues?.get(key) ?: node.value ?: "false"
                         onStateChanged(key, if (next) "true" else "false")
                         node.action?.takeIf { it.isNotEmpty() }?.let { act ->
-                            val inputs = typedInputsMap(appState).toMutableMap()
+                            val baseInputs = typedInputsMap(appState)
+                            optimisticReconciler?.stageToggleChange(
+                                stateKey = key,
+                                previousChecked = prev,
+                                nextChecked = next,
+                                actionId = act,
+                                baseInputs = baseInputs,
+                                onRestoreExternalState = onStateChanged
+                            )
+                            val inputs = baseInputs.toMutableMap()
                             inputs[key] = next
                             dispatchWithContext(
                                 actionId = act,
                                 inputs = inputs,
+                                widgetKind = "Toggle",
                                 optimisticStateKey = key,
                                 previousStateValue = prevRaw
                             )
                         }
                     },
+                    modifier = Modifier.m3TouchTarget(),
                     colors = SwitchDefaults.colors(checkedThumbColor = accentColor)
                 )
             }
         }
 
         UiNodeKind.Button -> {
+            val view = LocalView.current
             val styleNorm = node.style?.trim()?.lowercase(Locale.US) ?: "primary"
             when (styleNorm) {
                 "secondary" -> {
                     OutlinedButton(
-                        onClick = { dispatchWithContext(node.action ?: node.id, typedInputsMap(appState)) },
+                        onClick = {
+                            SelfwareHaptics.tap(view)
+                            dispatchWithContext(node.action ?: node.id, typedInputsMap(appState))
+                        },
                         border = BorderStroke(1.dp, accentColor),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = widgetModifier
+                            .fillMaxWidth()
+                            .m3TouchTarget()
                     ) {
                         Text(node.title ?: node.text ?: "Run Action", fontWeight = FontWeight.SemiBold, color = accentColor)
                     }
@@ -1535,20 +2140,33 @@ fun UiNodeRenderer(
                 "destructive" -> {
                     val dangerBg = HonestStatusLevel.BLOCKED.textColor()
                     Button(
-                        onClick = { dispatchWithContext(node.action ?: node.id, typedInputsMap(appState)) },
+                        onClick = {
+                            SelfwareHaptics.tap(view)
+                            dispatchWithContext(node.action ?: node.id, typedInputsMap(appState))
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = dangerBg),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = widgetModifier
+                            .fillMaxWidth()
+                            .m3TouchTarget()
                     ) {
                         Text(node.title ?: node.text ?: "Run Action", fontWeight = FontWeight.SemiBold, color = Color.White)
                     }
                 }
                 else -> {
                     Button(
-                        onClick = { dispatchWithContext(node.action ?: node.id, typedInputsMap(appState)) },
-                        colors = ButtonDefaults.buttonColors(containerColor = accentColor),
-                        modifier = Modifier.fillMaxWidth()
+                        onClick = {
+                            SelfwareHaptics.tap(view)
+                            dispatchWithContext(node.action ?: node.id, typedInputsMap(appState))
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = accentColor,
+                            contentColor = contrastContentColor(accentColor)
+                        ),
+                        modifier = widgetModifier
+                            .fillMaxWidth()
+                            .m3TouchTarget()
                     ) {
-                        Text(node.title ?: node.text ?: "Run Action", fontWeight = FontWeight.SemiBold, color = contrastContentColor(accentColor))
+                        Text(node.title ?: node.text ?: "Run Action", style = MaterialTheme.typography.labelLarge)
                     }
                 }
             }
@@ -1560,6 +2178,7 @@ fun UiNodeRenderer(
                 initialSeconds = max(1, node.durationSeconds ?: 60),
                 actionId = node.action,
                 accentColor = accentColor,
+                modifier = widgetModifier,
                 onSaveSession = { actionId, elapsedSeconds, completed ->
                     dispatchWithContext(
                         actionId,
@@ -1574,19 +2193,23 @@ fun UiNodeRenderer(
         }
 
         UiNodeKind.VoicePromptButton -> {
+            val view = LocalView.current
             val prompt = node.prompt ?: node.text ?: node.title ?: "Edit this micro-app"
             OutlinedButton(
                 onClick = {
+                    SelfwareHaptics.tap(view)
                     node.action?.takeIf { it.isNotEmpty() }?.let { actId ->
                         onStateChanged("voice_target_action_id", actId)
                     }
                     onVoicePrompt(prompt)
                 },
                 border = BorderStroke(1.dp, accentColor),
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(12.dp),
                 modifier = Modifier
+                    .testTag("widget_${node.kind.wireName}_${node.id}")
                     .fillMaxWidth()
-                    .background(accentColor.copy(alpha = 0.14f), RoundedCornerShape(10.dp))
+                    .m3TouchTarget()
+                    .background(accentColor.copy(alpha = 0.14f), RoundedCornerShape(12.dp))
                     .semantics { contentDescription = "On-device voice prompt: $prompt" }
             ) {
                 Icon(Icons.Default.GraphicEq, contentDescription = null, tint = accentColor)
@@ -1595,7 +2218,7 @@ fun UiNodeRenderer(
                     Text(
                         text = node.title ?: "Speak to Modify",
                         color = SelfwareColors.TextPrimary,
-                        fontWeight = FontWeight.SemiBold
+                        style = MaterialTheme.typography.labelLarge
                     )
                     Text(
                         text = prompt,
@@ -1617,7 +2240,10 @@ fun UiNodeRenderer(
                     ?: tabs.first().id
                 val selectedIdx = tabs.indexOfFirst { it.id == activeId }.coerceAtLeast(0)
 
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(
+                    modifier = widgetModifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
                     ScrollableTabRow(
                         selectedTabIndex = selectedIdx,
                         containerColor = SelfwareColors.Panel,
@@ -1659,7 +2285,8 @@ fun UiNodeRenderer(
                                     )
                                 },
                                 selectedContentColor = accentColor,
-                                unselectedContentColor = SelfwareColors.TextSecondary
+                                unselectedContentColor = SelfwareColors.TextSecondary,
+                                modifier = Modifier.m3TouchTarget()
                             )
                         }
                     }
@@ -1679,7 +2306,8 @@ fun UiNodeRenderer(
                         bundleVersionKey = "$bundleVersionKey::tab-${tabs[selectedIdx].id}",
                         reduceMotion = reduceMotion,
                         thermalThrottled = thermalThrottled,
-                        viewportMetrics = viewportMetrics
+                        viewportMetrics = viewportMetrics,
+                        optimisticReconciler = optimisticReconciler
                     )
                 }
             }
@@ -1690,10 +2318,13 @@ fun UiNodeRenderer(
             val minVal = (node.minValue ?: 0.0).toFloat()
             val maxVal = max((node.maxValue ?: 10.0).toFloat(), minVal + 1e-4f)
             val stepVal = max((node.stepValue ?: 1.0).toFloat(), 1e-4f)
-            val rawInit = (appState[key] ?: renderedState?.stringStateValues?.get(key) ?: node.value)
+            val reconciledOverride = optimisticReconciler?.sliderOverride(key)
+            val rawInit = reconciledOverride ?: (appState[key] ?: renderedState?.stringStateValues?.get(key) ?: node.value)
                 ?.toFloatOrNull()
                 ?: minVal
             var sliderValue by remember(key, rawInit) { mutableFloatStateOf(rawInit.coerceIn(minVal, maxVal)) }
+            var dragStartValue by remember(key) { mutableFloatStateOf(sliderValue) }
+            var dragging by remember(key) { mutableStateOf(false) }
             var preDragCommittedValue by remember(key, rawInit) {
                 mutableStateOf(formatCompactDouble(rawInit.coerceIn(minVal, maxVal).toDouble()))
             }
@@ -1704,7 +2335,7 @@ fun UiNodeRenderer(
             }
 
             Column(
-                modifier = Modifier
+                modifier = widgetModifier
                     .fillMaxWidth()
                     .background(SelfwareColors.PanelAlt, RoundedCornerShape(10.dp))
                     .border(BorderStroke(1.dp, SelfwareColors.Hairline), RoundedCornerShape(10.dp))
@@ -1734,19 +2365,35 @@ fun UiNodeRenderer(
                 Slider(
                     value = sliderValue,
                     onValueChange = { next ->
+                        if (!dragging) {
+                            dragStartValue = sliderValue
+                            dragging = true
+                        }
                         sliderValue = next
                         onStateChanged(key, formatCompactDouble(next.toDouble()))
                     },
                     onValueChangeFinished = {
+                        val committedFrom = if (dragging) dragStartValue else sliderValue
+                        dragging = false
                         node.action?.takeIf { it.isNotEmpty() }?.let { actionId ->
                             val prevVal = preDragCommittedValue
                             val committedStr = formatCompactDouble(sliderValue.toDouble())
                             preDragCommittedValue = committedStr
-                            val inputs = typedInputsMap(appState).toMutableMap()
+                            val baseInputs = typedInputsMap(appState)
+                            optimisticReconciler?.stageSliderCommit(
+                                stateKey = key,
+                                previousValue = committedFrom,
+                                nextValue = sliderValue,
+                                actionId = actionId,
+                                baseInputs = baseInputs,
+                                onRestoreExternalState = onStateChanged
+                            )
+                            val inputs = baseInputs.toMutableMap()
                             inputs[key] = sliderValue.toDouble()
                             dispatchWithContext(
                                 actionId = actionId,
                                 inputs = inputs,
+                                widgetKind = "Slider",
                                 optimisticStateKey = key,
                                 previousStateValue = prevVal,
                                 onLocalRollback = { restored ->
@@ -1798,7 +2445,7 @@ fun UiNodeRenderer(
             }
 
             Column(
-                modifier = Modifier
+                modifier = widgetModifier
                     .fillMaxWidth()
                     .background(SelfwareColors.PanelAlt, RoundedCornerShape(10.dp))
                     .border(BorderStroke(1.dp, SelfwareColors.Hairline), RoundedCornerShape(10.dp))
@@ -1839,6 +2486,10 @@ fun UiNodeRenderer(
 
         UiNodeKind.Checklist -> {
             val records = filteredCollectionRecords(node, renderedState, searchQueries, searchFilterFields)
+            val checklistOverrides = optimisticReconciler?.checklistOverrides(node.id)
+                ?: remember(node.id) { mutableStateMapOf() }
+            val checklistAdded = optimisticReconciler?.checklistAddedItems(node.id)
+                ?: remember(node.id) { mutableStateListOf() }
             SubstrateChecklistWidget(
                 title = node.title,
                 records = records,
@@ -1847,10 +2498,24 @@ fun UiNodeRenderer(
                 checkedField = node.checkedField ?: "checked",
                 canQuickAdd = !node.addActionId.isNullOrEmpty(),
                 accentColor = accentColor,
-                fenceSession = fenceSession,
-                onToggle = { itemId, nextChecked, rollbackChecklist ->
+                localOverrides = checklistOverrides,
+                localAddedItems = checklistAdded,
+                modifier = widgetModifier,
+                onToggle = { itemId, prevChecked, nextChecked ->
                     val actionId = node.toggleActionId ?: node.action ?: "toggle_item"
                     val checkedKey = node.checkedField ?: "checked"
+                    val currentQuery = searchQueries.values.firstOrNull { it.isNotEmpty() }
+                    val currentTab = activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
+                    optimisticReconciler?.stageChecklistToggle(
+                        nodeId = node.id,
+                        itemId = itemId,
+                        previousChecked = prevChecked,
+                        nextChecked = nextChecked,
+                        checkedField = checkedKey,
+                        actionId = actionId,
+                        searchQuery = currentQuery,
+                        activeTab = currentTab
+                    ) ?: run { checklistOverrides[itemId] = nextChecked }
                     dispatchWithContext(
                         actionId = actionId,
                         inputs = mapOf(
@@ -1858,21 +2523,34 @@ fun UiNodeRenderer(
                             "item_id" to itemId,
                             checkedKey to nextChecked
                         ),
+                        widgetKind = "Checklist",
                         optimisticChecklistItemId = itemId,
-                        previousChecklistChecked = !nextChecked,
-                        onLocalRollback = { rollbackChecklist() }
+                        previousChecklistChecked = prevChecked,
+                        onLocalRollback = { checklistOverrides[itemId] = prevChecked }
                     )
                 },
                 onAdd = { text ->
                     val actionId = node.addActionId?.takeIf { it.isNotEmpty() } ?: return@SubstrateChecklistWidget
                     val labelKey = node.labelField ?: "label"
                     val checkedKey = node.checkedField ?: "checked"
+                    val currentQuery = searchQueries.values.firstOrNull { it.isNotEmpty() }
+                    val currentTab = activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
+                    optimisticReconciler?.stageChecklistQuickAdd(
+                        nodeId = node.id,
+                        label = text,
+                        labelField = labelKey,
+                        checkedField = checkedKey,
+                        actionId = actionId,
+                        searchQuery = currentQuery,
+                        activeTab = currentTab
+                    )
                     dispatchWithContext(
-                        actionId,
-                        mapOf(
+                        actionId = actionId,
+                        inputs = mapOf(
                             labelKey to text,
                             checkedKey to false
-                        )
+                        ),
+                        widgetKind = "Checklist"
                     )
                 }
             )
@@ -1889,11 +2567,14 @@ fun UiNodeRenderer(
                 val base = currentText.toDoubleOrNull() ?: (optMin ?: 0.0)
                 var next = base + delta
                 if (optMin != null) next = max(next, optMin)
-                if (optMax != null) next = kotlin.math.min(next, optMax)
+                if (optMax != null) next = min(next, optMax)
                 onStateChanged(key, formatCompactDouble(next))
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(
+                modifier = widgetModifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
                 node.title?.takeIf { it.isNotEmpty() }?.let {
                     Text(it, style = MaterialTheme.typography.bodySmall, color = SelfwareColors.TextSecondary, fontWeight = FontWeight.SemiBold)
                 }
@@ -1902,7 +2583,10 @@ fun UiNodeRenderer(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    IconButton(onClick = { nudge(-stepVal) }) {
+                    IconButton(
+                        onClick = { nudge(-stepVal) },
+                        modifier = Modifier.m3TouchTarget()
+                    ) {
                         Icon(Icons.Default.RemoveCircle, contentDescription = "Decrease", tint = accentColor)
                     }
                     val numberPlaceholder = node.placeholder
@@ -1926,7 +2610,10 @@ fun UiNodeRenderer(
                         singleLine = true,
                         modifier = Modifier.weight(1f)
                     )
-                    IconButton(onClick = { nudge(stepVal) }) {
+                    IconButton(
+                        onClick = { nudge(stepVal) },
+                        modifier = Modifier.m3TouchTarget()
+                    ) {
                         Icon(Icons.Default.AddCircle, contentDescription = "Increase", tint = accentColor)
                     }
                 }
@@ -1937,10 +2624,40 @@ fun UiNodeRenderer(
             val key = node.stateKey ?: node.id
             val choices = node.options.ifEmpty { listOf("Low", "Med", "High") }
             val fallback = node.selected ?: choices.first()
-            val selectedValue = (appState[key] ?: renderedState?.stringStateValues?.get(key) ?: fallback)
+            val baseSelected = (appState[key] ?: renderedState?.stringStateValues?.get(key) ?: fallback)
                 .takeIf { it in choices } ?: fallback
+            val selectedValue = (optimisticReconciler?.segmentedOverride(key) ?: baseSelected)
+                .takeIf { it in choices } ?: baseSelected
 
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            fun commitSegmentOption(option: String) {
+                val prevSelected = selectedValue
+                onStateChanged(key, option)
+                node.action?.takeIf { it.isNotEmpty() }?.let { actionId ->
+                    val baseInputs = typedInputsMap(appState)
+                    optimisticReconciler?.stageSegmentedSelection(
+                        stateKey = key,
+                        previousOption = prevSelected,
+                        nextOption = option,
+                        actionId = actionId,
+                        baseInputs = baseInputs,
+                        onRestoreExternalState = onStateChanged
+                    )
+                    val inputs = baseInputs.toMutableMap()
+                    inputs[key] = option
+                    dispatchWithContext(
+                        actionId = actionId,
+                        inputs = inputs,
+                        widgetKind = "SegmentedControl",
+                        optimisticStateKey = key,
+                        previousStateValue = prevSelected
+                    )
+                }
+            }
+
+            Column(
+                modifier = widgetModifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 node.title?.takeIf { it.isNotEmpty() }?.let {
                     Text(it, style = MaterialTheme.typography.bodySmall, color = SelfwareColors.TextSecondary, fontWeight = FontWeight.SemiBold)
                 }
@@ -1950,26 +2667,14 @@ fun UiNodeRenderer(
                             SegmentedButton(
                                 shape = SegmentedButtonDefaults.itemShape(index = idx, count = choices.size),
                                 selected = option == selectedValue,
-                                onClick = {
-                                    val prevSelected = selectedValue
-                                    onStateChanged(key, option)
-                                    node.action?.takeIf { it.isNotEmpty() }?.let { actionId ->
-                                        val inputs = typedInputsMap(appState).toMutableMap()
-                                        inputs[key] = option
-                                        dispatchWithContext(
-                                            actionId = actionId,
-                                            inputs = inputs,
-                                            optimisticStateKey = key,
-                                            previousStateValue = prevSelected
-                                        )
-                                    }
-                                },
+                                onClick = { commitSegmentOption(option) },
                                 colors = SegmentedButtonDefaults.colors(
                                     activeContainerColor = accentColor,
                                     activeContentColor = contrastContentColor(accentColor),
                                     inactiveContainerColor = SelfwareColors.PanelAlt,
                                     inactiveContentColor = SelfwareColors.TextPrimary
-                                )
+                                ),
+                                modifier = Modifier.m3TouchTarget()
                             ) {
                                 Text(option, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
@@ -2009,25 +2714,12 @@ fun UiNodeRenderer(
                                     ),
                                     modifier = Modifier
                                         .weight(1f)
-                                        .heightIn(min = 40.dp)
+                                        .heightIn(min = 48.dp)
                                         .zIndex(if (isSelected) 1f else 0f)
                                         .selectable(
                                             selected = isSelected,
                                             role = Role.RadioButton,
-                                            onClick = {
-                                                val prevSelected = selectedValue
-                                                onStateChanged(key, option)
-                                                node.action?.takeIf { it.isNotEmpty() }?.let { actionId ->
-                                                    val inputs = typedInputsMap(appState).toMutableMap()
-                                                    inputs[key] = option
-                                                    dispatchWithContext(
-                                                        actionId = actionId,
-                                                        inputs = inputs,
-                                                        optimisticStateKey = key,
-                                                        previousStateValue = prevSelected
-                                                    )
-                                                }
-                                            }
+                                            onClick = { commitSegmentOption(option) }
                                         )
                                 ) {
                                     Row(
@@ -2075,7 +2767,7 @@ fun UiNodeRenderer(
                 ?: formatIsoDate(Date(), includeTime)
 
             Column(
-                modifier = Modifier
+                modifier = widgetModifier
                     .fillMaxWidth()
                     .background(SelfwareColors.PanelAlt, RoundedCornerShape(10.dp))
                     .border(BorderStroke(1.dp, SelfwareColors.Hairline), RoundedCornerShape(10.dp))
@@ -2117,7 +2809,8 @@ fun UiNodeRenderer(
                                         previousStateValue = prevIso
                                     )
                                 }
-                            }
+                            },
+                            modifier = Modifier.m3TouchTarget()
                         ) {
                             Text("Now", color = accentColor, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
                         }
@@ -2146,7 +2839,8 @@ fun UiNodeRenderer(
                                     cal.get(Calendar.MONTH),
                                     cal.get(Calendar.DAY_OF_MONTH)
                                 ).show()
-                            }
+                            },
+                            modifier = Modifier.m3TouchTarget()
                         ) {
                             Icon(Icons.Default.CalendarToday, contentDescription = "Pick date", tint = accentColor)
                         }
@@ -2179,7 +2873,8 @@ fun UiNodeRenderer(
                                         searchQueryOverride = ""
                                     )
                                 }
-                            }
+                            },
+                            modifier = Modifier.m3TouchTarget()
                         ) {
                             Icon(Icons.Default.Clear, contentDescription = "Clear search", tint = SelfwareColors.TextMuted)
                         }
@@ -2198,13 +2893,619 @@ fun UiNodeRenderer(
                         }
                     }
                 ),
-                modifier = Modifier.fillMaxWidth()
+                modifier = widgetModifier.fillMaxWidth()
             )
+        }
+
+        // MARK: - M2.2 Adaptive 3 Widgets
+
+        UiNodeKind.SuggestionChips -> {
+            val sourceKey = resolveSuggestionChipsSourceKey(node)
+            val maxChips = (node.maxChips ?: 2).coerceIn(1, 6)
+            val chips = resolveSuggestionChips(node, sourceKey, renderedState, appState).take(maxChips)
+
+            Column(
+                modifier = widgetModifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                node.title?.takeIf { it.isNotEmpty() }?.let {
+                    Text(
+                        text = it,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = SelfwareColors.TextPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                if (chips.isEmpty()) {
+                    Text(
+                        text = "No suggestions available yet.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SelfwareColors.TextMuted
+                    )
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val view = LocalView.current
+                        chips.forEachIndexed { idx, label ->
+                            AssistChip(
+                                onClick = {
+                                    SelfwareHaptics.tap(view)
+                                    val act = node.action?.takeIf { it.isNotEmpty() }
+                                    if (act != null) {
+                                        dispatchWithContext(
+                                            act,
+                                            mapOf(
+                                                "chip" to label,
+                                                "source_key" to sourceKey,
+                                                sourceKey to label
+                                            )
+                                        )
+                                    } else {
+                                        onVoicePrompt(label)
+                                    }
+                                },
+                                label = {
+                                    Text(
+                                        text = label,
+                                        style = SelfwareTypography.MonoBadge,
+                                        color = SelfwareColors.TextPrimary
+                                    )
+                                },
+                                colors = AssistChipDefaults.assistChipColors(
+                                    containerColor = SelfwareColors.PanelAlt,
+                                    labelColor = SelfwareColors.TextPrimary
+                                ),
+                                border = BorderStroke(1.dp, nodeAccent.copy(alpha = 0.6f)),
+                                modifier = Modifier
+                                    .m3TouchTarget()
+                                    .testTag("chip_${node.id}_$idx")
+                                    .semantics { contentDescription = "Suggestion chip: $label" }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        UiNodeKind.KanbanBoard -> {
+            val titleField = node.titleField ?: "title"
+            val statusField = node.statusField ?: "status"
+            val lanes = normalizeKanbanColumns(node.columns)
+            val remoteRecords = filteredCollectionRecords(node, renderedState, searchQueries, searchFilterFields)
+            val localStatusOverrides = optimisticReconciler?.kanbanStatusOverrides(node.id)
+                ?: remember(node.id) { mutableStateMapOf<String, String>() }
+            val localAddedCards = optimisticReconciler?.kanbanAddedCards(node.id)
+                ?: remember(node.id) { mutableStateListOf<Map<String, Any?>>() }
+            var quickAddText by remember(node.id) { mutableStateOf("") }
+
+            val baseRecords = if (remoteRecords.isNotEmpty()) {
+                remoteRecords
+            } else {
+                node.items.map { item ->
+                    mapOf(
+                        "id" to item.id,
+                        titleField to item.title,
+                        statusField to (item.badge ?: lanes.first())
+                    )
+                }
+            }
+            val combinedRecords = buildList {
+                addAll(baseRecords)
+                val existingIds = baseRecords.mapNotNull { it["id"]?.toString() }.toSet()
+                val existingTitles = baseRecords.mapNotNull {
+                    (it[titleField] ?: it["title"] ?: it["label"])?.toString()?.trim()?.lowercase(Locale.US)
+                }.toSet()
+                localAddedCards.forEach { card ->
+                    val cardId = card["id"]?.toString()
+                    val cardTitle = (card[titleField] ?: card["title"] ?: card["label"])?.toString()?.trim()?.lowercase(Locale.US)
+                    if (cardId !in existingIds && (cardTitle == null || cardTitle !in existingTitles)) {
+                        add(card)
+                    }
+                }
+            }
+
+            Column(
+                modifier = widgetModifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                node.title?.takeIf { it.isNotEmpty() }?.let {
+                    Text(
+                        text = it,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = SelfwareColors.TextPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    lanes.forEachIndexed { laneIdx, lane ->
+                        val laneCards = combinedRecords.filterIndexed { idx, rec ->
+                            val recId = rec["id"]?.toString() ?: "card-$idx"
+                            val rawStatus = localStatusOverrides[recId]
+                                ?: rec[statusField]?.toString()
+                                ?: rec["status"]?.toString()
+                            val matchedLane = lanes.firstOrNull { it.equals(rawStatus, ignoreCase = true) } ?: lanes.first()
+                            matchedLane == lane
+                        }
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                            border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .width(240.dp)
+                                .testTag("kanban_lane_${node.id}_$laneIdx")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = lane.uppercase(),
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp,
+                                        color = nodeAccent
+                                    )
+                                    Text(
+                                        text = "${laneCards.size}",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        color = SelfwareColors.TextMuted
+                                    )
+                                }
+                                HorizontalDivider(color = SelfwareColors.Hairline)
+                                if (laneCards.isEmpty()) {
+                                    Text(
+                                        text = "No cards",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = SelfwareColors.TextMuted
+                                    )
+                                } else {
+                                    laneCards.forEachIndexed { cardIdx, rec ->
+                                        val recId = rec["id"]?.toString() ?: "card-$laneIdx-$cardIdx"
+                                        val cardTitle = (rec[titleField] ?: rec["title"] ?: rec["label"] ?: "Card").toString()
+                                        val nextLane = lanes[(laneIdx + 1) % lanes.size]
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(SelfwareColors.PanelAlt, RoundedCornerShape(8.dp))
+                                                .border(BorderStroke(1.dp, SelfwareColors.Hairline), RoundedCornerShape(8.dp))
+                                                .padding(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Text(
+                                                text = cardTitle,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = SelfwareColors.TextPrimary
+                                            )
+                                            if (lanes.size > 1) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.End
+                                                ) {
+                                                    if (laneIdx > 0) {
+                                                        val prevLane = lanes[laneIdx - 1]
+                                                        TextButton(
+                                                            onClick = {
+                                                                val moveAction = node.moveActionId ?: node.action ?: "move_card"
+                                                                val currentQuery = searchQueries.values.firstOrNull { it.isNotEmpty() }
+                                                                val currentTab = activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
+                                                                if (optimisticReconciler != null) {
+                                                                    optimisticReconciler.stageKanbanMove(
+                                                                        nodeId = node.id,
+                                                                        cardId = recId,
+                                                                        previousLane = lane,
+                                                                        nextLane = prevLane,
+                                                                        statusField = statusField,
+                                                                        actionId = moveAction,
+                                                                        searchQuery = currentQuery,
+                                                                        activeTab = currentTab
+                                                                    )
+                                                                } else {
+                                                                    localStatusOverrides[recId] = prevLane
+                                                                }
+                                                                dispatchWithContext(
+                                                                    moveAction,
+                                                                    mapOf("id" to recId, statusField to prevLane),
+                                                                    widgetKind = "KanbanBoard"
+                                                                )
+                                                            },
+                                                            modifier = Modifier.m3TouchTarget()
+                                                        ) {
+                                                            Text("← $prevLane", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = SelfwareColors.TextSecondary)
+                                                        }
+                                                    }
+                                                    TextButton(
+                                                        onClick = {
+                                                            val moveAction = node.moveActionId ?: node.action ?: "move_card"
+                                                            val currentQuery = searchQueries.values.firstOrNull { it.isNotEmpty() }
+                                                            val currentTab = activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
+                                                            if (optimisticReconciler != null) {
+                                                                optimisticReconciler.stageKanbanMove(
+                                                                    nodeId = node.id,
+                                                                    cardId = recId,
+                                                                    previousLane = lane,
+                                                                    nextLane = nextLane,
+                                                                    statusField = statusField,
+                                                                    actionId = moveAction,
+                                                                    searchQuery = currentQuery,
+                                                                    activeTab = currentTab
+                                                                )
+                                                            } else {
+                                                                localStatusOverrides[recId] = nextLane
+                                                            }
+                                                            dispatchWithContext(
+                                                                moveAction,
+                                                                mapOf("id" to recId, statusField to nextLane),
+                                                                widgetKind = "KanbanBoard"
+                                                            )
+                                                        },
+                                                        modifier = Modifier
+                                                            .m3TouchTarget()
+                                                            .testTag("kanban_move_${node.id}_$recId")
+                                                            .semantics { contentDescription = "Move $cardTitle to $nextLane" }
+                                                    ) {
+                                                        Text("Move → $nextLane", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = nodeAccent)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!node.addActionId.isNullOrEmpty()) {
+                    val focusManager = LocalFocusManager.current
+                    val keyboardController = LocalSoftwareKeyboardController.current
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = quickAddText,
+                            onValueChange = { quickAddText = it },
+                            placeholder = { Text("Add card to ${lanes.first()}...") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("kanban_add_input_${node.id}")
+                        )
+                        IconButton(
+                            onClick = {
+                                val trimmed = quickAddText.trim()
+                                if (trimmed.isNotEmpty()) {
+                                    quickAddText = ""
+                                    focusManager.clearFocus()
+                                    keyboardController?.hide()
+                                    val currentQuery = searchQueries.values.firstOrNull { it.isNotEmpty() }
+                                    val currentTab = activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
+                                    if (optimisticReconciler != null) {
+                                        optimisticReconciler.stageKanbanQuickAdd(
+                                            nodeId = node.id,
+                                            title = trimmed,
+                                            lane = lanes.first(),
+                                            titleField = titleField,
+                                            statusField = statusField,
+                                            actionId = node.addActionId,
+                                            searchQuery = currentQuery,
+                                            activeTab = currentTab
+                                        )
+                                    } else {
+                                        val newId = "local-${localAddedCards.size + 1}"
+                                        localAddedCards.add(
+                                            mapOf(
+                                                "id" to newId,
+                                                titleField to trimmed,
+                                                statusField to lanes.first()
+                                            )
+                                        )
+                                    }
+                                    dispatchWithContext(
+                                        node.addActionId,
+                                        mapOf(
+                                            titleField to trimmed,
+                                            statusField to lanes.first()
+                                        ),
+                                        widgetKind = "KanbanBoard"
+                                    )
+                                }
+                            },
+                            modifier = Modifier
+                                .m3TouchTarget()
+                                .testTag("kanban_add_${node.id}")
+                                .semantics { contentDescription = "Add card to ${lanes.first()}" }
+                        ) {
+                            Icon(Icons.Default.AddCircle, contentDescription = "Add card", tint = nodeAccent)
+                        }
+                    }
+                }
+            }
+        }
+
+        UiNodeKind.FlashcardDeck -> {
+            val frontField = node.frontField ?: "front"
+            val backField = node.backField ?: "back"
+            val stabilityField = node.stabilityField ?: "stability_days"
+            val difficultyField = node.difficultyField ?: "difficulty"
+            val dueField = node.dueField ?: "due_day"
+            val remoteRecords = filteredCollectionRecords(node, renderedState, searchQueries, searchFilterFields)
+            val records = if (remoteRecords.isNotEmpty()) {
+                remoteRecords
+            } else {
+                node.items.map { item ->
+                    mapOf(
+                        "id" to item.id,
+                        frontField to item.title,
+                        backField to (item.subtitle ?: item.badge ?: "Answer")
+                    )
+                }
+            }
+
+            val flashSnapshot = optimisticReconciler?.flashcardSnapshot(node.id)
+            var localCurrentIndex by remember(node.id) { mutableIntStateOf(0) }
+            var localFlipped by remember(node.id) { mutableStateOf(false) }
+            var localLastGradeText by remember(node.id) { mutableStateOf<String?>(null) }
+            val currentIndex = flashSnapshot?.currentIndex ?: localCurrentIndex
+            val flipped = flashSnapshot?.flipped ?: localFlipped
+            val lastGradeText = if (optimisticReconciler != null) flashSnapshot?.lastGradeText else localLastGradeText
+
+            Column(
+                modifier = widgetModifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = node.title ?: "Flashcards",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = SelfwareColors.TextPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (records.isNotEmpty()) {
+                        Text(
+                            text = "${(currentIndex % records.size) + 1}/${records.size}",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            color = SelfwareColors.TextMuted
+                        )
+                    }
+                }
+
+                if (records.isEmpty()) {
+                    Text(
+                        text = "No flashcards in deck.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SelfwareColors.TextMuted
+                    )
+                } else {
+                    val cardIdx = currentIndex % records.size
+                    val rec = records[cardIdx]
+                    val recId = rec["id"]?.toString() ?: "card-$cardIdx"
+                    val frontText = (rec[frontField] ?: rec["front"] ?: rec["title"] ?: "Front").toString()
+                    val backText = (rec[backField] ?: rec["back"] ?: "Back").toString()
+                    val stabilityText = formatFsrsNumber(rec[stabilityField] ?: rec["stability_days"], "1.0")
+                    val difficultyText = formatFsrsNumber(rec[difficultyField] ?: rec["difficulty"], "5.0")
+                    val dueText = (rec[dueField] ?: rec["due_day"] ?: "today").toString()
+
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                        border = BorderStroke(1.dp, nodeAccent.copy(alpha = if (flipped) 0.85f else 0.45f)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .m3TouchTarget()
+                            .testTag("flashcard_card_${node.id}")
+                            .clickable {
+                                if (optimisticReconciler != null) {
+                                    optimisticReconciler.setFlashcardFlipped(node.id, !flipped)
+                                } else {
+                                    localFlipped = !localFlipped
+                                }
+                            }
+                            .semantics {
+                                contentDescription = if (flipped) {
+                                    "Flashcard back: $backText"
+                                } else {
+                                    "Flashcard front: $frontText. Tap to flip"
+                                }
+                            }
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "S=${stabilityText}d · D=$difficultyText · Due $dueText",
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    color = nodeAccent
+                                )
+                                Text(
+                                    text = if (flipped) "BACK · TAP" else "FRONT · TAP",
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    color = SelfwareColors.TextMuted
+                                )
+                            }
+                            Text(
+                                text = frontText,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SelfwareColors.TextPrimary
+                            )
+                            if (flipped) {
+                                HorizontalDivider(color = SelfwareColors.Hairline)
+                                Text(
+                                    text = backText,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = HonestStatusLevel.VERIFIED.textColor()
+                                )
+                            }
+                            lastGradeText?.let { graded ->
+                                Text(
+                                    text = "Last review: $graded",
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    color = SelfwareColors.TextSecondary
+                                )
+                            }
+                        }
+                    }
+
+                    val grades = listOf(1 to "Again", 2 to "Hard", 3 to "Good", 4 to "Easy")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        grades.forEach { (grade, label) ->
+                            OutlinedButton(
+                                onClick = {
+                                    val reviewAction = node.reviewActionId ?: node.action ?: "review_card"
+                                    val currentQuery = searchQueries.values.firstOrNull { it.isNotEmpty() }
+                                    val currentTab = activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
+                                    if (optimisticReconciler != null) {
+                                        optimisticReconciler.stageFlashcardReview(
+                                            nodeId = node.id,
+                                            cardId = recId,
+                                            grade = grade,
+                                            gradeLabel = label,
+                                            deckSize = records.size,
+                                            actionId = reviewAction,
+                                            searchQuery = currentQuery,
+                                            activeTab = currentTab
+                                        )
+                                    } else {
+                                        localLastGradeText = "$label ($grade)"
+                                        localFlipped = false
+                                        if (records.size > 1) {
+                                            localCurrentIndex = (cardIdx + 1) % records.size
+                                        }
+                                    }
+                                    dispatchWithContext(
+                                        reviewAction,
+                                        mapOf(
+                                            "id" to recId,
+                                            "fsrs_grade" to grade,
+                                            "grade" to grade
+                                        ),
+                                        widgetKind = "FlashcardDeck"
+                                    )
+                                },
+                                border = BorderStroke(1.dp, nodeAccent.copy(alpha = 0.55f)),
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .m3TouchTarget()
+                                    .testTag("flashcard_grade_${node.id}_$grade")
+                                    .semantics { contentDescription = "FSRS grade $grade $label" }
+                            ) {
+                                Text(
+                                    text = "$grade $label",
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    maxLines = 1,
+                                    color = SelfwareColors.TextPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
 // MARK: - Live State & Collection Resolution Helpers
+
+private fun widgetAccessibilityModifier(node: UiNode): Modifier {
+    val tag = "widget_${node.kind.wireName}_${node.id}"
+    val label = node.title?.takeIf { it.isNotBlank() }
+        ?: node.text?.takeIf { it.isNotBlank() }
+        ?: node.placeholder?.takeIf { it.isNotBlank() }
+        ?: node.prompt?.takeIf { it.isNotBlank() }
+        ?: node.id
+    val desc = "${node.kind.wireName}: $label"
+    return Modifier
+        .testTag(tag)
+        .semantics { contentDescription = desc }
+}
+
+internal fun resolveSuggestionChipsSourceKey(node: UiNode): String =
+    node.sourceKey ?: node.valueKey ?: node.stateKey ?: "proactive_chips"
+
+internal fun normalizeKanbanColumns(columns: List<String>): List<String> =
+    columns.asSequence()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .take(8)
+        .toList()
+        .ifEmpty { listOf("To Do", "In Progress", "Done") }
+
+internal fun resolveSuggestionChips(
+    node: UiNode,
+    sourceKey: String,
+    renderedState: RenderedAppState?,
+    appState: Map<String, String>
+): List<String> {
+    fun extractFromAny(raw: Any?): List<String> = when (raw) {
+        is List<*> -> raw.mapNotNull { item ->
+            when (item) {
+                is Map<*, *> -> sequenceOf(
+                    item["chip_label"],
+                    item["label"],
+                    item["title"],
+                    item["text"],
+                    item["value"],
+                    item["voice_prompt"],
+                    item["prompt"]
+                ).mapNotNull { it?.toString()?.trim() }.firstOrNull { it.isNotEmpty() }
+                else -> item?.toString()?.trim()
+            }
+        }.filter { it.isNotEmpty() }
+        is String -> raw.split(",", "|", ";").map { it.trim() }.filter { it.isNotEmpty() }
+        else -> emptyList()
+    }
+
+    val fromStateValues = extractFromAny(renderedState?.stateValues?.get(sourceKey))
+    if (fromStateValues.isNotEmpty()) return fromStateValues
+    val fromAppState = extractFromAny(appState[sourceKey])
+    if (fromAppState.isNotEmpty()) return fromAppState
+    if (node.options.isNotEmpty()) return node.options
+    if (node.items.isNotEmpty()) return node.items.map { it.title }
+    return emptyList()
+}
+
+private fun formatFsrsNumber(raw: Any?, fallback: String): String = when (raw) {
+    is Number -> String.format(Locale.US, "%.1f", raw.toDouble())
+    is String -> raw.toDoubleOrNull()?.let { String.format(Locale.US, "%.1f", it) } ?: raw.ifBlank { fallback }
+    else -> fallback
+}
 
 private fun typedInputsMap(appState: Map<String, String>): Map<String, Any?> =
     appState.mapValues { (_, raw) ->
@@ -2240,8 +3541,6 @@ private fun resolveProgressRatio(
     renderedState: RenderedAppState?,
     appState: Map<String, String>
 ): Double {
-    // `crates/selfware-mobile/src/runtime.rs` keys `RenderedAppState.progress` by ProgressBar node `id`,
-    // while external snapshots may also key by `value_key`. Support both deterministically.
     (renderedState?.progress?.get(nodeId) ?: renderedState?.progress?.get(key))?.let { p ->
         return (if (p > 1.0 && goal > 1.0) p / goal else p).coerceIn(0.0, 1.0)
     }
@@ -2402,13 +3701,14 @@ private fun SubstrateLineChart(
     title: String?,
     unit: String?,
     points: List<UiChartPoint>,
-    accentColor: Color
+    accentColor: Color,
+    modifier: Modifier = Modifier
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
         border = BorderStroke(1.dp, SelfwareColors.Hairline),
         shape = RoundedCornerShape(12.dp),
-        modifier = Modifier.fillMaxWidth()
+        modifier = modifier.fillMaxWidth()
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -2518,13 +3818,14 @@ private fun SubstrateBarChart(
     title: String?,
     unit: String?,
     points: List<UiChartPoint>,
-    accentColor: Color
+    accentColor: Color,
+    modifier: Modifier = Modifier
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
         border = BorderStroke(1.dp, SelfwareColors.Hairline),
         shape = RoundedCornerShape(12.dp),
-        modifier = Modifier.fillMaxWidth()
+        modifier = modifier.fillMaxWidth()
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -2629,30 +3930,15 @@ private fun SubstrateChecklistWidget(
     checkedField: String,
     canQuickAdd: Boolean,
     accentColor: Color,
-    fenceSession: RendererDispatchFenceSession? = null,
-    onToggle: (itemId: String, nextChecked: Boolean, rollbackOverride: () -> Unit) -> Unit,
-    onAdd: (text: String) -> Unit
+    localOverrides: MutableMap<String, Boolean>,
+    localAddedItems: MutableList<Map<String, Any?>>,
+    onToggle: (itemId: String, previousChecked: Boolean, nextChecked: Boolean) -> Unit,
+    onAdd: (text: String) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     var quickAdd by remember { mutableStateOf("") }
-    val localOverrides = remember { mutableStateMapOf<String, Boolean>() }
 
-    fun applyOptimisticToggle(itemId: String, currentChecked: Boolean, nextChecked: Boolean) {
-        val hadPrev = localOverrides.containsKey(itemId)
-        val prevOverride = localOverrides[itemId]
-        localOverrides[itemId] = nextChecked
-        onToggle(itemId, nextChecked) {
-            if (hadPrev && prevOverride != null) {
-                localOverrides[itemId] = prevOverride
-            } else {
-                localOverrides[itemId] = currentChecked
-            }
-            if (fenceSession != null) {
-                // Ensure controller rollback counter reflects widget-level checklist rollback.
-            }
-        }
-    }
-
-    val entries: List<Triple<String, String, Boolean>> = if (records.isNotEmpty()) {
+    val baseEntries: List<Triple<String, String, Boolean>> = if (records.isNotEmpty()) {
         records.mapIndexed { idx, rec ->
             val id = rec["id"]?.toString() ?: "chk-$idx"
             val label = (rec[labelField] ?: rec["label"] ?: rec["title"] ?: "Item ${idx + 1}").toString()
@@ -2670,12 +3956,24 @@ private fun SubstrateChecklistWidget(
             Triple(item.id, item.title, localOverrides[item.id] ?: init)
         }
     }
+    val existingLabels = baseEntries.map { it.second.trim().lowercase(Locale.US) }.toSet()
+    val entries: List<Triple<String, String, Boolean>> = buildList {
+        addAll(baseEntries)
+        localAddedItems.forEach { added ->
+            val id = added["id"]?.toString() ?: return@forEach
+            val label = (added[labelField] ?: added["label"] ?: "").toString()
+            if (label.isNotBlank() && label.trim().lowercase(Locale.US) !in existingLabels) {
+                val initChecked = (added[checkedField] as? Boolean) ?: false
+                add(Triple(id, label, localOverrides[id] ?: initChecked))
+            }
+        }
+    }
 
     Card(
         colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
         border = BorderStroke(1.dp, SelfwareColors.Hairline),
         shape = RoundedCornerShape(12.dp),
-        modifier = Modifier.fillMaxWidth()
+        modifier = modifier.fillMaxWidth()
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -2721,8 +4019,10 @@ private fun SubstrateChecklistWidget(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .m3TouchTarget()
                                 .clickable {
-                                    applyOptimisticToggle(itemId, checked, !checked)
+                                    val next = !checked
+                                    onToggle(itemId, checked, next)
                                 }
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -2730,7 +4030,7 @@ private fun SubstrateChecklistWidget(
                             Checkbox(
                                 checked = checked,
                                 onCheckedChange = { next ->
-                                    applyOptimisticToggle(itemId, checked, next)
+                                    onToggle(itemId, checked, next)
                                 },
                                 colors = CheckboxDefaults.colors(
                                     checkedColor = accentColor,
@@ -2771,7 +4071,8 @@ private fun SubstrateChecklistWidget(
                                 quickAdd = ""
                                 onAdd(trimmed)
                             }
-                        }
+                        },
+                        modifier = Modifier.m3TouchTarget()
                     ) {
                         Icon(Icons.Default.AddCircle, contentDescription = "Add item", tint = accentColor)
                     }
@@ -2787,7 +4088,8 @@ private fun SubstrateTimerWidget(
     initialSeconds: Int,
     actionId: String?,
     accentColor: Color,
-    onSaveSession: (actionId: String, elapsedSeconds: Int, completed: Boolean) -> Unit
+    onSaveSession: (actionId: String, elapsedSeconds: Int, completed: Boolean) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     var remaining by remember(initialSeconds) { mutableIntStateOf(initialSeconds) }
     var running by remember { mutableStateOf(false) }
@@ -2813,7 +4115,7 @@ private fun SubstrateTimerWidget(
     }
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .background(SelfwareColors.Panel, RoundedCornerShape(10.dp))
             .border(BorderStroke(1.dp, SelfwareColors.Hairline), RoundedCornerShape(10.dp))
@@ -2844,7 +4146,8 @@ private fun SubstrateTimerWidget(
                         running = !running
                     },
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = accentColor)
+                    colors = ButtonDefaults.buttonColors(containerColor = accentColor),
+                    modifier = Modifier.m3TouchTarget()
                 ) {
                     Text(if (running) "Pause" else "Start", color = contrastContentColor(accentColor), fontWeight = FontWeight.SemiBold)
                 }
@@ -2853,7 +4156,8 @@ private fun SubstrateTimerWidget(
                         running = false
                         remaining = initialSeconds
                     },
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier.m3TouchTarget()
                 ) {
                     Text("Reset")
                 }
@@ -2866,7 +4170,9 @@ private fun SubstrateTimerWidget(
                     onSaveSession(actionId, max(1, elapsed), remaining == 0)
                 },
                 border = BorderStroke(1.dp, accentColor),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .m3TouchTarget()
             ) {
                 Text("Save Session (${max(1, elapsed)}s)", color = accentColor, fontFamily = FontFamily.Monospace)
             }

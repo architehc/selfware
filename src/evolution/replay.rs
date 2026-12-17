@@ -61,6 +61,13 @@ pub struct ReplayReport {
     pub total_wall_time_ms: u64,
     /// Total tokens consumed across probed attempts.
     pub total_tokens: u64,
+    /// True iff at least one revealed node reported `tokens_used: Some(_)`.
+    #[serde(default)]
+    pub tokens_measured: bool,
+    /// True iff at least one revealed candidate `Evaluated` node (not merely the
+    /// shared `Baseline` / `att-baseline` node) had `composite_score: Some(_)`.
+    #[serde(default)]
+    pub terminal_score_measured: bool,
     /// Objective function value: J(π) = V_terminal - β * (probes / total_nodes).
     pub objective_value: f64,
     /// Pareto reward: improvement - λ * parallel_penalty.
@@ -92,6 +99,12 @@ pub struct MultiTreeEvaluation {
     pub mean_pareto_reward: f64,
     /// Cumulative tokens consumed across all trees.
     pub cumulative_tokens: u64,
+    /// True iff at least one revealed node across the evaluated trees had `tokens_used: Some(_)`.
+    #[serde(default)]
+    pub tokens_measured: bool,
+    /// True iff every evaluated tree had a measured terminal composite score.
+    #[serde(default)]
+    pub terminal_score_measured: bool,
     /// Cumulative simulated wall time in ms across all trees.
     pub cumulative_wall_time_ms: u64,
     /// Per-tree replay reports.
@@ -107,15 +120,24 @@ pub struct PolicyValidationSummary {
     pub discovery_probes: usize,
     /// Cumulative tokens expended during discovery.
     pub discovery_tokens: u64,
+    /// True iff at least one revealed node in discovery had `tokens_used: Some(_)`.
+    #[serde(default)]
+    pub discovery_tokens_measured: bool,
     /// Discovery objective value J.
     pub discovery_objective: f64,
     /// Held-out validation mean terminal score.
     pub validation_terminal_score: f64,
     /// Held-out validation objective value J.
     pub validation_objective: f64,
+    /// True iff every validation tree produced a measured terminal composite score.
+    #[serde(default)]
+    pub validation_score_measured: bool,
     /// Whether this policy outperformed the incumbent baseline on held-out validation.
     pub beats_incumbent: bool,
 }
+
+/// Alias for [`PolicyValidationSummary`] policy evaluation summaries.
+pub type PolicyEvaluation = PolicyValidationSummary;
 
 /// Measures the ranking concordance of search policies across multiple attempt trees.
 ///
@@ -256,6 +278,14 @@ impl ReplayValidationOutcome {
 
     /// Explicitly determines whether the top candidate policy qualifies for promotion.
     pub fn promotion_readiness(&self) -> PromotionReadiness {
+        if !self.summaries.is_empty() && self.summaries.iter().all(|s| !s.validation_score_measured)
+        {
+            return PromotionReadiness::InsufficientEvidence {
+                reason: "validation attempt trees lack measured composite scores on revealed Evaluated candidate nodes"
+                    .to_string(),
+            };
+        }
+
         let incumbent_summary = self
             .summaries
             .iter()
@@ -272,6 +302,11 @@ impl ReplayValidationOutcome {
         let top = match top_candidate {
             Some(t) => t,
             None => {
+                if incumbent_summary.is_some_and(|s| !s.validation_score_measured) {
+                    return PromotionReadiness::InsufficientEvidence {
+                        reason: "incumbent validation score is unmeasured".to_string(),
+                    };
+                }
                 return PromotionReadiness::RetainIncumbent {
                     incumbent_objective: incumbent_obj,
                     best_candidate_name: None,
@@ -279,6 +314,15 @@ impl ReplayValidationOutcome {
                 };
             }
         };
+
+        if !top.validation_score_measured
+            || incumbent_summary.is_some_and(|s| !s.validation_score_measured)
+        {
+            return PromotionReadiness::InsufficientEvidence {
+                reason: "validation attempt trees lack measured composite scores on revealed Evaluated candidate nodes"
+                    .to_string(),
+            };
+        }
 
         if !top.beats_incumbent || top.validation_objective <= incumbent_obj {
             return PromotionReadiness::RetainIncumbent {
@@ -321,17 +365,37 @@ impl ReplayValidationOutcome {
 pub struct ReplaySimulator {
     pub tree: AttemptTree,
     pub baseline_score: f64,
+    /// Explicit caller-supplied baseline score (`Some(0.0)` is an explicit zero baseline;
+    /// `None` means unspecified and falls back to the tree's `Baseline` node if measured).
+    pub explicit_baseline_score: Option<f64>,
     pub max_parallelism: usize,
     pub max_rounds: usize,
     pub lambda: f64,
 }
 
 impl ReplaySimulator {
-    /// Create a new replay simulator for an attempt tree and baseline score.
+    /// Create a new replay simulator for an attempt tree and legacy `f64` baseline score
+    /// (`baseline_score <= 0.0` is treated as the legacy "unspecified" sentinel; use
+    /// [`Self::with_explicit_baseline`] to distinguish an explicit `Some(0.0)` measurement
+    /// from `None`).
     pub fn new(tree: AttemptTree, baseline_score: f64) -> Self {
         Self {
             tree,
             baseline_score,
+            explicit_baseline_score: (baseline_score > 0.0).then_some(baseline_score),
+            max_parallelism: 4,
+            max_rounds: 1000,
+            lambda: 0.1,
+        }
+    }
+
+    /// Create a new replay simulator distinguishing an explicit caller-supplied baseline
+    /// (`Some(score)`, including `Some(0.0)`) from an unspecified baseline (`None`).
+    pub fn with_explicit_baseline(tree: AttemptTree, baseline_score: Option<f64>) -> Self {
+        Self {
+            tree,
+            baseline_score: baseline_score.unwrap_or(0.0),
+            explicit_baseline_score: baseline_score,
             max_parallelism: 4,
             max_rounds: 1000,
             lambda: 0.1,
@@ -368,17 +432,17 @@ impl ReplaySimulator {
             )));
         }
 
-        // Pre-discover baseline node if present; treated as already known at round 0
-        let effective_baseline_score = if self.baseline_score > 0.0 {
-            self.baseline_score
-        } else {
-            self.tree
-                .nodes()
-                .iter()
-                .find(|n| n.status == AttemptStatus::Baseline || n.id == "att-baseline")
-                .and_then(|n| n.composite_score)
-                .unwrap_or(self.baseline_score)
-        };
+        // Pre-discover baseline node if present; treated as already known at round 0.
+        // Distinguish an explicit caller baseline (`Option<f64>`) from "unspecified" (`None`).
+        let tree_baseline_score = self
+            .tree
+            .nodes()
+            .iter()
+            .find(|n| n.status == AttemptStatus::Baseline || n.id == "att-baseline")
+            .filter(|n| matches!(n.status, AttemptStatus::Evaluated | AttemptStatus::Baseline))
+            .and_then(|n| n.composite_score);
+        let resolved_baseline_score = self.explicit_baseline_score.or(tree_baseline_score);
+        let effective_baseline_score = resolved_baseline_score.unwrap_or(0.0);
 
         let mut revealed_ids: HashSet<String> = HashSet::new();
         let mut baseline_order: Vec<String> = Vec::new();
@@ -394,6 +458,7 @@ impl ReplaySimulator {
         let mut effective_sequential_rounds = 0;
         let mut total_wall_time_ms: u64 = 0;
         let mut total_tokens: u64 = 0;
+        let mut tokens_measured = false;
         let mut stop_reason = String::from("Exhausted legal actions");
 
         while decision_rounds < self.max_rounds {
@@ -474,6 +539,7 @@ impl ReplaySimulator {
                             batch_max_wall_ms = batch_max_wall_ms.max(node.wall_time_ms);
                             if let Some(tok) = node.tokens_used {
                                 total_tokens += tok;
+                                tokens_measured = true;
                             }
                         }
                     }
@@ -490,15 +556,30 @@ impl ReplaySimulator {
             return Err(ReplayError::PolicyLoopExceeded(self.max_rounds));
         }
 
-        // Calculate outcomes
+        // Calculate outcomes: only revealed candidate `Evaluated` nodes (never the
+        // shared `Baseline` / `att-baseline` root alone) constitute a measured
+        // candidate terminal score.
         let total_probes = revealed_order.len();
-        let terminal_score = revealed_order
+        let measured_candidate_scores: Vec<f64> = revealed_order
             .iter()
             .filter_map(|id| self.tree.get(id))
+            .filter(|n| n.status == AttemptStatus::Evaluated && n.id != "att-baseline")
             .filter_map(|n| n.composite_score)
-            .fold(effective_baseline_score, f64::max);
+            .collect();
+        let terminal_score_measured = !measured_candidate_scores.is_empty();
+        let terminal_score = match (terminal_score_measured, resolved_baseline_score) {
+            (true, Some(base)) => measured_candidate_scores.into_iter().fold(base, f64::max),
+            (true, None) => measured_candidate_scores
+                .into_iter()
+                .fold(f64::NEG_INFINITY, f64::max),
+            (false, _) => 0.0,
+        };
 
-        let score_improvement = terminal_score - effective_baseline_score;
+        let score_improvement = if terminal_score_measured {
+            terminal_score - resolved_baseline_score.unwrap_or(terminal_score)
+        } else {
+            0.0
+        };
         let parallel_penalty = if total_probes > 0 {
             effective_sequential_rounds as f64 / total_probes as f64
         } else {
@@ -521,6 +602,8 @@ impl ReplaySimulator {
             parallel_penalty,
             total_wall_time_ms,
             total_tokens,
+            tokens_measured,
+            terminal_score_measured,
             objective_value,
             pareto_reward,
             stop_reason,
@@ -580,29 +663,53 @@ impl ReplaySimulator {
     where
         F: Fn() -> Box<dyn SearchPolicy>,
     {
+        Self::evaluate_policy_across_trees_with_baseline(
+            trees,
+            (baseline_score > 0.0).then_some(baseline_score),
+            max_parallelism,
+            make_policy,
+            beta,
+        )
+    }
+
+    /// Evaluates a policy across multiple attempt trees with an explicit optional baseline
+    /// (`Some(0.0)` is an explicit zero baseline; `None` means unspecified).
+    pub fn evaluate_policy_across_trees_with_baseline<F>(
+        trees: &[AttemptTree],
+        explicit_baseline_score: Option<f64>,
+        max_parallelism: usize,
+        make_policy: &F,
+        beta: f64,
+    ) -> Result<MultiTreeEvaluation, ReplayError>
+    where
+        F: Fn() -> Box<dyn SearchPolicy>,
+    {
+        if trees.is_empty() {
+            return Err(ReplayError::ValidationSetEmptyOrUnreachable(
+                "attempt tree set is empty".to_string(),
+            ));
+        }
         let mut reports = Vec::new();
         let mut cumulative_tokens = 0;
+        let mut tokens_measured = false;
         let mut cumulative_wall_time_ms = 0;
         let mut policy_name = String::new();
 
         for tree in trees {
-            let sim = ReplaySimulator::new(tree.clone(), baseline_score)
-                .with_max_parallelism(max_parallelism);
+            let sim =
+                ReplaySimulator::with_explicit_baseline(tree.clone(), explicit_baseline_score)
+                    .with_max_parallelism(max_parallelism);
             let mut policy = make_policy();
             policy_name = policy.name().to_string();
-            let report = match sim.evaluate_policy(policy.as_mut(), beta) {
-                Ok(r) => r,
-                Err(ReplayError::ValidationSetEmptyOrUnreachable(msg)) => {
-                    tracing::warn!("Replay tree has no reachable actions ({msg}); skipping tree");
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
+            let report = sim.evaluate_policy(policy.as_mut(), beta)?;
             cumulative_tokens += report.total_tokens;
+            tokens_measured |= report.tokens_measured;
             cumulative_wall_time_ms += report.total_wall_time_ms;
             reports.push(report);
         }
 
+        let terminal_score_measured =
+            !reports.is_empty() && reports.iter().all(|r| r.terminal_score_measured);
         let n = reports.len().max(1) as f64;
         let mean_terminal_score = reports.iter().map(|r| r.terminal_score).sum::<f64>() / n;
         let mean_improvement = reports.iter().map(|r| r.score_improvement).sum::<f64>() / n;
@@ -620,6 +727,8 @@ impl ReplaySimulator {
             mean_objective_value,
             mean_pareto_reward,
             cumulative_tokens,
+            tokens_measured,
+            terminal_score_measured,
             cumulative_wall_time_ms,
             per_tree_reports: reports,
         })
@@ -635,33 +744,67 @@ impl ReplaySimulator {
         candidate_factories: &[(&'static str, SearchPolicyFactory)],
         beta: f64,
     ) -> Result<ReplayValidationOutcome, ReplayError> {
+        Self::evaluate_candidates_full_with_baseline(
+            discovery_trees,
+            validation_trees,
+            (baseline_score > 0.0).then_some(baseline_score),
+            max_parallelism,
+            candidate_factories,
+            beta,
+        )
+    }
+
+    /// Evaluates candidate policies with an explicit optional caller baseline (`Some(0.0)`
+    /// is treated as an explicit measured zero baseline; `None` means unspecified).
+    pub fn evaluate_candidates_full_with_baseline(
+        discovery_trees: &[AttemptTree],
+        validation_trees: &[AttemptTree],
+        explicit_baseline_score: Option<f64>,
+        max_parallelism: usize,
+        candidate_factories: &[(&'static str, SearchPolicyFactory)],
+        beta: f64,
+    ) -> Result<ReplayValidationOutcome, ReplayError> {
         let mut summaries = Vec::new();
         let mut incumbent_validation_obj = 0.0;
+        let mut incumbent_score_measured = false;
         let mut found_incumbent = false;
         let mut disc_evals = Vec::new();
         let mut val_evals = Vec::new();
 
         // First pass: evaluate on discovery and validation
         for (label, make_policy) in candidate_factories {
-            let disc_eval = Self::evaluate_policy_across_trees(
+            let disc_eval = Self::evaluate_policy_across_trees_with_baseline(
                 discovery_trees,
-                baseline_score,
+                explicit_baseline_score,
                 max_parallelism,
                 make_policy,
                 beta,
             )?;
-            let val_eval = Self::evaluate_policy_across_trees(
+            let val_eval = Self::evaluate_policy_across_trees_with_baseline(
                 validation_trees,
-                baseline_score,
+                explicit_baseline_score,
                 max_parallelism,
                 make_policy,
                 beta,
             )?;
 
+            if disc_eval.tree_count != discovery_trees.len()
+                || val_eval.tree_count != validation_trees.len()
+            {
+                return Err(ReplayError::ValidationSetEmptyOrUnreachable(format!(
+                    "evaluated tree count ({}/{}) did not match requested ({}/{})",
+                    disc_eval.tree_count,
+                    val_eval.tree_count,
+                    discovery_trees.len(),
+                    validation_trees.len()
+                )));
+            }
+
             let is_incumbent =
                 label.contains("Incumbent") || disc_eval.policy_name.contains("Incumbent");
             if is_incumbent {
                 incumbent_validation_obj = val_eval.mean_objective_value;
+                incumbent_score_measured = val_eval.terminal_score_measured;
                 found_incumbent = true;
             }
 
@@ -675,9 +818,11 @@ impl ReplaySimulator {
                 policy_name: disc_eval.policy_name.clone(),
                 discovery_probes: disc_probes,
                 discovery_tokens: disc_eval.cumulative_tokens,
+                discovery_tokens_measured: disc_eval.tokens_measured,
                 discovery_objective: disc_eval.mean_objective_value,
                 validation_terminal_score: val_eval.mean_terminal_score,
                 validation_objective: val_eval.mean_objective_value,
+                validation_score_measured: val_eval.terminal_score_measured,
                 beats_incumbent: false,
             });
 
@@ -685,10 +830,25 @@ impl ReplaySimulator {
             val_evals.push(val_eval);
         }
 
-        // Second pass: mark beats_incumbent
-        if found_incumbent {
+        // Second pass: mark beats_incumbent only when both arms have measured validation scores
+        // and not every policy's terminal score merely clamped to the shared baseline
+        // (probe-cost differences alone on non-improving trees cannot beat the incumbent).
+        let every_terminal_equals_shared_baseline = !val_evals.is_empty()
+            && val_evals.iter().all(|e| {
+                e.per_tree_reports.iter().all(|r| {
+                    !r.terminal_score_measured
+                        || (r.score_improvement <= 1e-12
+                            && (r.terminal_score - r.baseline_score).abs() <= 1e-12)
+                })
+            })
+            && summaries.windows(2).all(|w| {
+                (w[0].validation_terminal_score - w[1].validation_terminal_score).abs() <= 1e-12
+            });
+
+        if found_incumbent && incumbent_score_measured && !every_terminal_equals_shared_baseline {
             for summary in &mut summaries {
                 if !summary.policy_name.contains("Incumbent")
+                    && summary.validation_score_measured
                     && summary.validation_objective > incumbent_validation_obj
                 {
                     summary.beats_incumbent = true;
@@ -715,7 +875,12 @@ impl ReplaySimulator {
             None
         };
 
-        let validation_stability = if validation_trees.len() > 1 && candidate_factories.len() > 1 {
+        let validation_stability = if validation_trees.len() > 1
+            && candidate_factories.len() > 1
+            && val_evals
+                .iter()
+                .all(|e| e.tree_count == validation_trees.len())
+        {
             match Self::compute_ranking_stability(&val_evals) {
                 Ok(stab) => Some(stab),
                 Err(err) => {
@@ -943,18 +1108,27 @@ impl ReplaySimulator {
 
         for id in revealed_order {
             if let Some(node) = self.tree.get(id) {
+                let eligible_score = matches!(
+                    node.status,
+                    AttemptStatus::Evaluated | AttemptStatus::Baseline
+                )
+                .then_some(node.composite_score)
+                .flatten();
                 let parent_score = node
                     .parent_id
                     .as_ref()
                     .and_then(|pid| self.tree.get(pid))
+                    .filter(|p| {
+                        matches!(p.status, AttemptStatus::Evaluated | AttemptStatus::Baseline)
+                    })
                     .and_then(|p| p.composite_score);
 
-                let delta_vs_parent = match (node.composite_score, parent_score) {
+                let delta_vs_parent = match (eligible_score, parent_score) {
                     (Some(curr), Some(par)) => Some(curr - par),
                     _ => None,
                 };
 
-                let delta_vs_baseline = node.composite_score.map(|s| s - baseline_score);
+                let delta_vs_baseline = eligible_score.map(|s| s - baseline_score);
 
                 // Depth within the branch, via the shared guarded walker: a cyclic
                 // parent chain must terminate rather than spin.
@@ -967,7 +1141,7 @@ impl ReplaySimulator {
                     branch_id: node.branch_id.clone(),
                     attempt_depth: depth,
                     parent_id: node.parent_id.clone(),
-                    score: node.composite_score,
+                    score: eligible_score,
                     status: node.status,
                     failure_class: node.failure_class,
                     failure_reason: node.failure_reason.clone(),
@@ -986,3 +1160,307 @@ impl ReplaySimulator {
 #[cfg(test)]
 #[path = "../../tests/unit/evolution/replay/replay_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod terminal_score_and_validation_set_tests {
+    use super::*;
+    use crate::evolution::policy::{BreadthFirstPolicy, FixedPopulationPolicy, RefineTop1Policy};
+    use crate::evolution::tree_log::{
+        compute_sha256, ActionType, AttemptNode, AttemptStatus, AttemptTree, FailureClass,
+    };
+
+    fn make_attempt(
+        id: &str,
+        parent_id: Option<&str>,
+        branch_id: &str,
+        status: AttemptStatus,
+        composite_score: Option<f64>,
+    ) -> AttemptNode {
+        AttemptNode {
+            id: id.to_string(),
+            parent_id: parent_id.map(str::to_string),
+            generation: usize::from(parent_id.is_some()),
+            branch_id: branch_id.to_string(),
+            hypothesis_id: format!("hyp-{id}"),
+            description: format!("attempt {id}"),
+            diff_sha256: compute_sha256(id.as_bytes()),
+            patch: None,
+            sab_report_path: None,
+            metrics: None,
+            composite_score,
+            tokens_used: Some(250),
+            wall_time_ms: 100,
+            status,
+            failure_class: (status == AttemptStatus::InternalError)
+                .then_some(FailureClass::EnvironmentError),
+            failure_reason: None,
+            output_tail: None,
+            binary_sha256: None,
+            base_commit: None,
+            committed_commit: None,
+            action_type: parent_id.map(|_| ActionType::OpenRoot),
+            git_tree_id: None,
+            created_at: "2026-12-15T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn replay_excludes_internal_error_scores_and_fails_closed_on_invalid_validation_tree() {
+        let mut tree = AttemptTree::new();
+        tree.add_node(make_attempt(
+            "att-baseline",
+            None,
+            "baseline",
+            AttemptStatus::Baseline,
+            Some(0.70),
+        ))
+        .unwrap();
+        tree.add_node(make_attempt(
+            "att-tree-capture-err",
+            Some("att-baseline"),
+            "branch-err",
+            AttemptStatus::InternalError,
+            Some(0.99),
+        ))
+        .unwrap();
+        tree.add_node(make_attempt(
+            "att-valid-eval",
+            Some("att-baseline"),
+            "branch-ok",
+            AttemptStatus::Evaluated,
+            Some(0.78),
+        ))
+        .unwrap();
+
+        let sim = ReplaySimulator::new(tree.clone(), 0.0).with_max_parallelism(2);
+        let mut policy = BreadthFirstPolicy::new(2);
+        let report = sim.evaluate_policy(&mut policy, 0.05).unwrap();
+        assert!(report
+            .revealed_node_ids
+            .contains(&"att-tree-capture-err".to_string()));
+        assert!((report.terminal_score - 0.78).abs() < 1e-9);
+        assert!((report.score_improvement - 0.08).abs() < 1e-9);
+
+        // Subset of validation trees having 0 reachable actions (empty tree) must fail closed, never skip!
+        let empty_tree = AttemptTree::new();
+        let factories: Vec<(&'static str, SearchPolicyFactory)> = vec![
+            (
+                "FixedPopulation (Incumbent)",
+                Box::new(|| Box::new(FixedPopulationPolicy::new(2))),
+            ),
+            (
+                "RefineTop1Policy",
+                Box::new(|| Box::new(RefineTop1Policy::new(2))),
+            ),
+        ];
+        let res = ReplaySimulator::evaluate_candidates_full(
+            std::slice::from_ref(&tree),
+            &[tree.clone(), tree.clone(), empty_tree],
+            0.0,
+            2,
+            &factories,
+            0.05,
+        );
+        assert!(matches!(
+            res,
+            Err(ReplayError::ValidationSetEmptyOrUnreachable(_))
+        ));
+    }
+
+    #[test]
+    fn replay_refuses_ready_on_all_failed_unmeasured_trees_and_distinguishes_explicit_zero_baseline(
+    ) {
+        // Build two validation trees where every attempt failed before fitness measurement
+        // (`composite_score: None`, `tokens_used: None`) and policies take different probe counts
+        // so probe-cost differences alone would otherwise separate objectives and reach W = 1.0!
+        let build_all_failed_tree = |suffix: &str| {
+            let mut tree = AttemptTree::new();
+            let mut r1 = make_attempt(
+                &format!("root-1-{suffix}"),
+                None,
+                "branch-a",
+                AttemptStatus::CompileFailed,
+                None,
+            );
+            r1.tokens_used = None;
+            let mut r1_child = make_attempt(
+                &format!("child-1-{suffix}"),
+                Some(&format!("root-1-{suffix}")),
+                "branch-a",
+                AttemptStatus::CompileFailed,
+                None,
+            );
+            r1_child.action_type = Some(ActionType::RefineFrontier);
+            r1_child.tokens_used = None;
+            let mut r2 = make_attempt(
+                &format!("root-2-{suffix}"),
+                None,
+                "branch-b",
+                AttemptStatus::TestFailed,
+                None,
+            );
+            r2.tokens_used = None;
+            tree.add_node(r1).unwrap();
+            tree.add_node(r1_child).unwrap();
+            tree.add_node(r2).unwrap();
+            tree
+        };
+
+        let disc1 = build_all_failed_tree("d1");
+        let val1 = build_all_failed_tree("v1");
+        let val2 = build_all_failed_tree("v2");
+
+        let factories: Vec<(&'static str, SearchPolicyFactory)> = vec![
+            (
+                "FixedPopulation (Incumbent)",
+                Box::new(|| Box::new(FixedPopulationPolicy::new(3))),
+            ),
+            (
+                "ParetoAdaptivePolicy",
+                Box::new(|| Box::new(crate::evolution::policy::ParetoAdaptivePolicy::new())),
+            ),
+            (
+                "RefineTop1Policy",
+                Box::new(|| Box::new(RefineTop1Policy::new(1))),
+            ),
+        ];
+
+        // 1. Unspecified baseline (`None` or legacy `0.0` sentinel): no node has `composite_score`,
+        //    so `terminal_score_measured` and `discovery_tokens_measured` must be `false`,
+        //    `beats_incumbent` must be `false`, and `promotion_readiness()` MUST return
+        //    `PromotionReadiness::InsufficientEvidence` (NEVER `Ready`)!
+        let unmeasured_outcome = ReplaySimulator::evaluate_candidates_full_with_baseline(
+            std::slice::from_ref(&disc1),
+            &[val1.clone(), val2.clone()],
+            None,
+            2,
+            &factories,
+            0.2,
+        )
+        .expect("replay succeeds cleanly on all-failed tree");
+
+        for s in &unmeasured_outcome.summaries {
+            assert!(
+                !s.discovery_tokens_measured,
+                "missing tokens_used on every revealed node must leave discovery_tokens_measured=false: {s:?}"
+            );
+            assert!(
+                !s.validation_score_measured,
+                "missing composite_score on every node must leave validation_score_measured=false: {s:?}"
+            );
+            assert!(
+                !s.beats_incumbent,
+                "unmeasured zero score must never claim beats_incumbent: {s:?}"
+            );
+        }
+        assert!(
+            matches!(
+                unmeasured_outcome.promotion_readiness(),
+                PromotionReadiness::InsufficientEvidence { .. }
+            ),
+            "all-unmeasured validation trees must return InsufficientEvidence, never Ready: {:?}",
+            unmeasured_outcome.promotion_readiness()
+        );
+
+        // Legacy `0.0` sentinel via `evaluate_candidates_full` must also return `InsufficientEvidence`.
+        let legacy_sentinel_outcome = ReplaySimulator::evaluate_candidates_full(
+            std::slice::from_ref(&disc1),
+            &[val1.clone(), val2.clone()],
+            0.0,
+            2,
+            &factories,
+            0.2,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_sentinel_outcome.promotion_readiness(),
+            PromotionReadiness::InsufficientEvidence { .. }
+        ));
+
+        // 2. Explicit caller-supplied baselines (`Some(0.0)` and `Some(0.5)`) on trees with zero
+        //    measured `Baseline`/`Evaluated` node composites must STILL keep
+        //    `terminal_score_measured = false`, `validation_score_measured = false`,
+        //    `beats_incumbent = false`, and `PromotionReadiness::InsufficientEvidence`.
+        for explicit_base in [Some(0.0), Some(0.5)] {
+            let sim_unmeasured =
+                ReplaySimulator::with_explicit_baseline(val1.clone(), explicit_base);
+            let mut pol = FixedPopulationPolicy::new(2);
+            let rep = sim_unmeasured.evaluate_policy(&mut pol, 0.2).unwrap();
+            assert!(
+                !rep.terminal_score_measured,
+                "unmeasured tree with explicit baseline {explicit_base:?} must keep terminal_score_measured=false"
+            );
+            assert_eq!(rep.terminal_score, 0.0);
+            assert_eq!(rep.score_improvement, 0.0);
+            assert!(!rep.tokens_measured);
+
+            let explicit_outcome = ReplaySimulator::evaluate_candidates_full_with_baseline(
+                std::slice::from_ref(&disc1),
+                &[val1.clone(), val2.clone()],
+                explicit_base,
+                2,
+                &factories,
+                0.2,
+            )
+            .unwrap();
+            for s in &explicit_outcome.summaries {
+                assert!(
+                    !s.validation_score_measured,
+                    "unmeasured validation tree with {explicit_base:?} must keep validation_score_measured=false: {s:?}"
+                );
+                assert!(
+                    !s.beats_incumbent,
+                    "unmeasured validation tree with {explicit_base:?} must keep beats_incumbent=false: {s:?}"
+                );
+            }
+            assert!(
+                matches!(
+                    explicit_outcome.promotion_readiness(),
+                    PromotionReadiness::InsufficientEvidence { .. }
+                ),
+                "unmeasured validation trees with {explicit_base:?} must return InsufficientEvidence: {:?}",
+                explicit_outcome.promotion_readiness()
+            );
+        }
+
+        // Also check `evaluate_candidates_full` with `baseline_score = 0.5` on unmeasured trees.
+        let positive_baseline_unmeasured = ReplaySimulator::evaluate_candidates_full(
+            std::slice::from_ref(&disc1),
+            &[val1.clone(), val2.clone()],
+            0.5,
+            2,
+            &factories,
+            0.2,
+        )
+        .unwrap();
+        assert!(matches!(
+            positive_baseline_unmeasured.promotion_readiness(),
+            PromotionReadiness::InsufficientEvidence { .. }
+        ));
+
+        // 3. When a revealed `Evaluated` node DOES have a measured `composite_score`,
+        //    explicit `Some(0.0)` IS distinguished from unspecified `None` as the
+        //    subtraction origin for `score_improvement`.
+        let mut measured_tree = AttemptTree::new();
+        measured_tree
+            .add_node(make_attempt(
+                "eval-root",
+                None,
+                "branch-a",
+                AttemptStatus::Evaluated,
+                Some(0.40),
+            ))
+            .unwrap();
+        let rep_explicit_zero =
+            ReplaySimulator::with_explicit_baseline(measured_tree.clone(), Some(0.0))
+                .evaluate_policy(&mut FixedPopulationPolicy::new(1), 0.2)
+                .unwrap();
+        let rep_unspecified = ReplaySimulator::with_explicit_baseline(measured_tree, None)
+            .evaluate_policy(&mut FixedPopulationPolicy::new(1), 0.2)
+            .unwrap();
+        assert!(rep_explicit_zero.terminal_score_measured);
+        assert!((rep_explicit_zero.score_improvement - 0.40).abs() < 1e-9);
+        assert!(rep_unspecified.terminal_score_measured);
+        assert_eq!(rep_unspecified.score_improvement, 0.0);
+    }
+}

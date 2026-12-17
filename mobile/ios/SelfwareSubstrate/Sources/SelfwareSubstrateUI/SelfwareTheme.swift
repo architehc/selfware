@@ -187,16 +187,16 @@ public enum SelfwarePalette {
         }
     }
 
-    public static let canvasRgb = Rgb(0.051, 0.067, 0.090)        // #0D1117
-    public static let panelRgb = Rgb(0.086, 0.106, 0.133)         // #161B22
-    public static let panelAltRgb = Rgb(0.110, 0.137, blueComponent: 0.176)
-    public static let textPrimaryRgb = Rgb(0.941, 0.965, 0.988)   // #F0F6FC
-    public static let textSecondaryRgb = Rgb(0.651, 0.710, 0.776) // #A6B5C6
-    public static let textMutedRgb = Rgb(0.545, 0.596, 0.659)     // #8B98A8 (>= 4.8:1 on #1C232D)
-    public static let statusVerifiedRgb = Rgb(0.247, 0.725, 0.314)// #3FB950
-    public static let statusPartialRgb = Rgb(0.898, 0.663, 0.231) // #E5A93B
-    public static let statusBlockedRgb = Rgb(0.973, 0.318, 0.286) // #F85149
-    public static let statusInfoRgb = Rgb(0.345, 0.651, 1.000)    // #58A6FF
+    public static let canvasRgb = Rgb(0.051, 0.067, 0.090)         // #0D1117
+    public static let panelRgb = Rgb(0.086, 0.106, 0.133)          // #161B22
+    public static let panelAltRgb = Rgb(0.110, 0.137, 0.176)       // #1C232D
+    public static let textPrimaryRgb = Rgb(0.941, 0.965, 0.988)    // #F0F6FC
+    public static let textSecondaryRgb = Rgb(0.651, 0.710, 0.776)  // #A6B5C6
+    public static let textMutedRgb = Rgb(0.545, 0.596, 0.659)      // #8B98A8 (>= 4.8:1 on #1C232D)
+    public static let statusVerifiedRgb = Rgb(0.247, 0.725, 0.314) // #3FB950
+    public static let statusPartialRgb = Rgb(0.898, 0.663, 0.231)  // #E5A93B
+    public static let statusBlockedRgb = Rgb(0.973, 0.318, 0.286)  // #F85149
+    public static let statusInfoRgb = Rgb(0.345, 0.651, 1.000)     // #58A6FF
     public static let stateRunningRgb = statusInfoRgb
     public static let stateApprovalRgb = statusPartialRgb
     public static let stateVerifiedRgb = statusVerifiedRgb
@@ -225,12 +225,6 @@ public enum SelfwarePalette {
     }
 }
 
-private extension SelfwarePalette.Rgb {
-    init(_ r: Double, _ g: Double, blueComponent b: Double) {
-        self.init(r, g, b)
-    }
-}
-
 /// Ergonomic spacing, HIG `44x44 pt` touch-target minimums, and concise `180–240 ms` transition bounds.
 public enum SelfwareMetrics {
     /// Apple HIG minimum touch target (`44x44 pt`).
@@ -242,13 +236,29 @@ public enum SelfwareMetrics {
     public static let cardCornerRadius: CGFloat = 14
     public static let chipCornerRadius: CGFloat = 10
 
-    /// Purposeful motion bounds (`180–240 ms`).
+    /// Purposeful motion bounds (`180–240 ms`, within `150–300 ms`).
     public static let fastTransitionSeconds: Double = 0.18
     public static let standardTransitionSeconds: Double = 0.24
 
     /// Dual-font minimum point floors (`body >= 16pt`, `monospace >= 13pt`).
     public static let minBodyPointSize: CGFloat = 16
     public static let minMonoPointSize: CGFloat = 13
+
+    /// Wide-screen iPad / macOS readable column bounds so hero & sheets stay centered instead of stretched.
+    public static let heroMaxColumnWidth: CGFloat = 680
+    public static let wideContentMaxWidth: CGFloat = 860
+}
+
+/// Idiom helper distinguishing iPadOS vs iPhoneOS at runtime for adaptive RAM tier labels and sheet sizing.
+public enum SelfwareDeviceIdiom {
+    @MainActor
+    public static var isPad: Bool {
+        #if canImport(UIKit) && !os(macOS)
+        return UIDevice.current.userInterfaceIdiom == .pad
+        #else
+        return false
+        #endif
+    }
 }
 
 /// Dual-font Dynamic Type hierarchy: SF Pro (`>= 16pt` body) for reasoning/navigation,
@@ -460,6 +470,12 @@ public extension View {
         )
     }
 
+    /// Centers a column cleanly inside wide iPad / macOS containers while filling compact iPhone widths.
+    func selfwareCenteredColumn(maxWidth: CGFloat = SelfwareMetrics.heroMaxColumnWidth) -> some View {
+        self.frame(maxWidth: maxWidth, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
+    }
+
     /// Real-iPad Visual Fix `Finding B`: Configures modal sheets with `[.large]` + `.presentationSizing(.page)`
     /// on iPad (`.regular` / `.pad`) and thumb-friendly `[.medium, .large]` bottom sheets on iPhone.
     @ViewBuilder
@@ -472,7 +488,32 @@ public extension View {
             isPadIdiom: isPadIdiom
         )
         if policy.isTabletPresentation {
-            #if os(iOS)
+            #if os(iOS) && compiler(>=6.0)
+            if #available(iOS 18.0, *) {
+                self.presentationDetents([.large])
+                    .presentationSizing(.page)
+                    .presentationDragIndicator(.visible)
+            } else {
+                self.presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+            }
+            #else
+            self.presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+            #endif
+        } else {
+            self.presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+    }
+
+    /// Adaptive iPad vs iPhone sheet sizing (`.presentationSizing(.page)` + `.large` detent on iPad;
+    /// `[.medium, .large]` detents on iPhone).
+    @MainActor
+    @ViewBuilder
+    func selfwareAdaptiveSheetPresentation() -> some View {
+        if SelfwareDeviceIdiom.isPad {
+            #if os(iOS) && compiler(>=6.0)
             if #available(iOS 18.0, *) {
                 self.presentationDetents([.large])
                     .presentationSizing(.page)
@@ -683,8 +724,8 @@ public struct HonestStatusBadge: View {
         }
     }
 
-    private let label: String
-    private let level: Level
+    public let label: String
+    public let level: Level
 
     public init(_ label: String, level: Level) {
         self.label = label

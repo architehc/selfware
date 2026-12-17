@@ -26,6 +26,9 @@ fn test_prompt_generation() {
             allocs_per_call: 47,
             total_bytes: 2_400_000,
             peak_live_bytes: 512_000,
+            blocks_measured: Some(47),
+            total_bytes_measured: Some(2_400_000),
+            peak_bytes_measured: Some(512_000),
         }],
         benchmark_deltas: vec![
             BenchmarkDelta {
@@ -33,12 +36,14 @@ fn test_prompt_generation() {
                 baseline_ms: 0.23,
                 current_ms: 0.25,
                 delta_percent: 8.7,
+                delta_percent_measured: true,
             },
             BenchmarkDelta {
                 name: "sab_easy_calc".into(),
                 baseline_ms: 4.32,
                 current_ms: 4.23,
                 delta_percent: -2.1,
+                delta_percent_measured: true,
             },
         ],
         test_summary: Some(TestSummary {
@@ -145,18 +150,21 @@ fn test_prompt_benchmark_thresholds() {
                 baseline_ms: 1.0,
                 current_ms: 1.05,
                 delta_percent: 5.0, // > 2.0 → SLOWER (red)
+                delta_percent_measured: true,
             },
             BenchmarkDelta {
                 name: "fast_bench".into(),
                 baseline_ms: 1.0,
                 current_ms: 0.90,
                 delta_percent: -10.0, // < -2.0 → FASTER (green)
+                delta_percent_measured: true,
             },
             BenchmarkDelta {
                 name: "stable_bench".into(),
                 baseline_ms: 1.0,
                 current_ms: 1.01,
                 delta_percent: 1.0, // between -2 and 2 → STABLE
+                delta_percent_measured: true,
             },
         ],
         test_summary: Some(TestSummary {
@@ -209,6 +217,9 @@ fn test_prompt_many_allocations_truncated() {
             allocs_per_call: 10,
             total_bytes: 1024,
             peak_live_bytes: 512,
+            blocks_measured: Some(10),
+            total_bytes_measured: Some(1024),
+            peak_bytes_measured: Some(512),
         })
         .collect();
     let snapshot = TelemetrySnapshot {

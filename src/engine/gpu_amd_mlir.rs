@@ -3008,6 +3008,592 @@ __global__ void selfware_matvec_ptq1_0(
     if (lane == 0u) out[row] = acc;
 }
 
+// 25-36. Fused Multi-Token Prefill GEMM Kernels (TILE_B = 8, Wave32/Wave64 agnostic)
+
+__global__ void selfware_matvec_mt_f32(
+    const float* __restrict__ w,
+    const float* __restrict__ x_batch,
+    float* __restrict__ out_batch,
+    u32 out_rows,
+    u32 in_cols,
+    u32 batch_size,
+    u32 x_stride,
+    u32 out_stride
+) {
+    u32 row = hipBlockIdx_x;
+    u32 t_base = hipBlockIdx_y * 8u;
+    u32 lane = hipThreadIdx_x;
+    u32 stride = (u32)warpSize;
+    if (row >= out_rows || t_base >= batch_size) return;
+    u32 t_count = batch_size - t_base;
+    if (t_count > 8u) t_count = 8u;
+    const float* wr = w + (u64)row * in_cols;
+    float acc[8];
+    for (u32 t = 0u; t < 8u; ++t) acc[t] = 0.0f;
+    for (u32 c = lane; c < in_cols; c += stride) {
+        float wv = wr[c];
+        for (u32 t = 0u; t < t_count; ++t) {
+            acc[t] = fmaf(wv, x_batch[(u64)(t_base + t) * x_stride + c], acc[t]);
+        }
+    }
+    for (u32 t = 0u; t < t_count; ++t) {
+        float sum = selfware_wave_sum(acc[t]);
+        if (lane == 0u) out_batch[(u64)(t_base + t) * out_stride + row] = sum;
+    }
+}
+
+__global__ void selfware_matvec_mt_f16(
+    const u16* __restrict__ w,
+    const float* __restrict__ x_batch,
+    float* __restrict__ out_batch,
+    u32 out_rows,
+    u32 in_cols,
+    u32 batch_size,
+    u32 x_stride,
+    u32 out_stride
+) {
+    u32 row = hipBlockIdx_x;
+    u32 t_base = hipBlockIdx_y * 8u;
+    u32 lane = hipThreadIdx_x;
+    u32 stride = (u32)warpSize;
+    if (row >= out_rows || t_base >= batch_size) return;
+    u32 t_count = batch_size - t_base;
+    if (t_count > 8u) t_count = 8u;
+    const u16* wr = w + (u64)row * in_cols;
+    float acc[8];
+    for (u32 t = 0u; t < 8u; ++t) acc[t] = 0.0f;
+    for (u32 c = lane; c < in_cols; c += stride) {
+        float wv = selfware_f16_to_f32(wr[c]);
+        for (u32 t = 0u; t < t_count; ++t) {
+            acc[t] = fmaf(wv, x_batch[(u64)(t_base + t) * x_stride + c], acc[t]);
+        }
+    }
+    for (u32 t = 0u; t < t_count; ++t) {
+        float sum = selfware_wave_sum(acc[t]);
+        if (lane == 0u) out_batch[(u64)(t_base + t) * out_stride + row] = sum;
+    }
+}
+
+__global__ void selfware_matvec_mt_bf16(
+    const u16* __restrict__ w,
+    const float* __restrict__ x_batch,
+    float* __restrict__ out_batch,
+    u32 out_rows,
+    u32 in_cols,
+    u32 batch_size,
+    u32 x_stride,
+    u32 out_stride
+) {
+    u32 row = hipBlockIdx_x;
+    u32 t_base = hipBlockIdx_y * 8u;
+    u32 lane = hipThreadIdx_x;
+    u32 stride = (u32)warpSize;
+    if (row >= out_rows || t_base >= batch_size) return;
+    u32 t_count = batch_size - t_base;
+    if (t_count > 8u) t_count = 8u;
+    const u16* wr = w + (u64)row * in_cols;
+    float acc[8];
+    for (u32 t = 0u; t < 8u; ++t) acc[t] = 0.0f;
+    for (u32 c = lane; c < in_cols; c += stride) {
+        float wv = selfware_bf16_to_f32(wr[c]);
+        for (u32 t = 0u; t < t_count; ++t) {
+            acc[t] = fmaf(wv, x_batch[(u64)(t_base + t) * x_stride + c], acc[t]);
+        }
+    }
+    for (u32 t = 0u; t < t_count; ++t) {
+        float sum = selfware_wave_sum(acc[t]);
+        if (lane == 0u) out_batch[(u64)(t_base + t) * out_stride + row] = sum;
+    }
+}
+
+__global__ void selfware_matvec_mt_q8_0(
+    const u8* __restrict__ w,
+    const u8* __restrict__ x_batch_q8,
+    float* __restrict__ out_batch,
+    u32 out_rows,
+    u32 n_blocks,
+    u32 batch_size,
+    u32 x_stride_bytes,
+    u32 out_stride
+) {
+    u32 row = hipBlockIdx_x;
+    u32 t_base = hipBlockIdx_y * 8u;
+    u32 lane = hipThreadIdx_x;
+    u32 stride = (u32)warpSize;
+    if (row >= out_rows || t_base >= batch_size) return;
+    u32 t_count = batch_size - t_base;
+    if (t_count > 8u) t_count = 8u;
+    const u8* wr = w + (u64)row * n_blocks * 34u;
+    float acc[8];
+    for (u32 t = 0u; t < 8u; ++t) acc[t] = 0.0f;
+    for (u32 b = lane; b < n_blocks; b += stride) {
+        const u8* bw = wr + (u64)b * 34u;
+        float dw = selfware_f16_to_f32(selfware_load_u16_le(bw));
+        i32 wa[8];
+        for (u32 g = 0u; g < 8u; ++g) {
+            wa[g] = (i32)selfware_load_u32_le(bw + 2u + g * 4u);
+        }
+        for (u32 t = 0u; t < t_count; ++t) {
+            const u8* bx = x_batch_q8 + (u64)(t_base + t) * x_stride_bytes + (u64)b * 34u;
+            float scale = dw * selfware_f16_to_f32(selfware_load_u16_le(bx));
+            i32 isum = 0;
+            for (u32 g = 0u; g < 8u; ++g) {
+                isum = selfware_sdot4(wa[g], (i32)selfware_load_u32_le(bx + 2u + g * 4u), isum);
+            }
+            acc[t] = fmaf((float)isum, scale, acc[t]);
+        }
+    }
+    for (u32 t = 0u; t < t_count; ++t) {
+        float sum = selfware_wave_sum(acc[t]);
+        if (lane == 0u) out_batch[(u64)(t_base + t) * out_stride + row] = sum;
+    }
+}
+
+__global__ void selfware_matvec_mt_q4_0(
+    const u8* __restrict__ w,
+    const u8* __restrict__ x_batch_q8,
+    float* __restrict__ out_batch,
+    u32 out_rows,
+    u32 n_blocks,
+    u32 batch_size,
+    u32 x_stride_bytes,
+    u32 out_stride
+) {
+    u32 row = hipBlockIdx_x;
+    u32 t_base = hipBlockIdx_y * 8u;
+    u32 lane = hipThreadIdx_x;
+    u32 stride = (u32)warpSize;
+    if (row >= out_rows || t_base >= batch_size) return;
+    u32 t_count = batch_size - t_base;
+    if (t_count > 8u) t_count = 8u;
+    const u8* wr = w + (u64)row * n_blocks * 18u;
+    float acc[8];
+    for (u32 t = 0u; t < 8u; ++t) acc[t] = 0.0f;
+    for (u32 b = lane; b < n_blocks; b += stride) {
+        const u8* bw = wr + (u64)b * 18u;
+        float dw = selfware_f16_to_f32(selfware_load_u16_le(bw));
+        i32 lo[4], hi[4];
+        for (u32 g = 0u; g < 4u; ++g) {
+            u32 packed = selfware_load_u32_le(bw + 2u + g * 4u);
+            lo[g] = (i32)(packed & 0x0F0F0F0Fu);
+            hi[g] = (i32)((packed >> 4) & 0x0F0F0F0Fu);
+        }
+        for (u32 t = 0u; t < t_count; ++t) {
+            const u8* bx = x_batch_q8 + (u64)(t_base + t) * x_stride_bytes + (u64)b * 34u;
+            float scale = dw * selfware_f16_to_f32(selfware_load_u16_le(bx));
+            i32 dot = 0;
+            i32 sumx = 0;
+            for (u32 g = 0u; g < 4u; ++g) {
+                i32 xlo = (i32)selfware_load_u32_le(bx + 2u + g * 4u);
+                i32 xhi = (i32)selfware_load_u32_le(bx + 18u + g * 4u);
+                dot  = selfware_sdot4(lo[g], xlo, dot);
+                dot  = selfware_sdot4(hi[g], xhi, dot);
+                sumx = selfware_sdot4(0x01010101, xlo, sumx);
+                sumx = selfware_sdot4(0x01010101, xhi, sumx);
+            }
+            acc[t] = fmaf((float)(dot - (sumx << 3)), scale, acc[t]);
+        }
+    }
+    for (u32 t = 0u; t < t_count; ++t) {
+        float sum = selfware_wave_sum(acc[t]);
+        if (lane == 0u) out_batch[(u64)(t_base + t) * out_stride + row] = sum;
+    }
+}
+
+__global__ void selfware_matvec_mt_q4_k(
+    const u8* __restrict__ w,
+    const float* __restrict__ x_batch,
+    float* __restrict__ out_batch,
+    u32 out_rows,
+    u32 n_blocks,
+    u32 batch_size,
+    u32 x_stride,
+    u32 out_stride
+) {
+    u32 row = hipBlockIdx_x;
+    u32 t_base = hipBlockIdx_y * 8u;
+    u32 lane = hipThreadIdx_x;
+    u32 stride = (u32)warpSize;
+    if (row >= out_rows || t_base >= batch_size) return;
+    u32 t_count = batch_size - t_base;
+    if (t_count > 8u) t_count = 8u;
+    const u8* wr = w + (u64)row * n_blocks * 144u;
+    float acc[8];
+    for (u32 t = 0u; t < 8u; ++t) acc[t] = 0.0f;
+    for (u32 b = lane; b < n_blocks; b += stride) {
+        const u8* blk = wr + (u64)b * 144u;
+        float d = selfware_f16_to_f32(selfware_load_u16_le(blk));
+        float dmin = selfware_f16_to_f32(selfware_load_u16_le(blk + 2u));
+        const u8* sc = blk + 4u;
+        const u8* qs = blk + 16u;
+        for (u32 j = 0u; j < 4u; ++j) {
+            u32 s0, m0, s1, m1;
+            selfware_q4k_scale_min(2u * j, sc, &s0, &m0);
+            selfware_q4k_scale_min(2u * j + 1u, sc, &s1, &m1);
+            float d0 = d * (float)s0;
+            float dm0 = dmin * (float)m0;
+            float d1 = d * (float)s1;
+            float dm1 = dmin * (float)m1;
+            const u8* q = qs + j * 32u;
+            u32 x_off = b * 256u + j * 64u;
+            for (u32 l = 0u; l < 32u; ++l) {
+                float w0 = d0 * (float)(q[l] & 0x0Fu) - dm0;
+                float w1 = d1 * (float)(q[l] >> 4) - dm1;
+                for (u32 t = 0u; t < t_count; ++t) {
+                    const float* x0 = x_batch + (u64)(t_base + t) * x_stride + x_off;
+                    acc[t] = fmaf(w0, x0[l], acc[t]);
+                    acc[t] = fmaf(w1, x0[l + 32u], acc[t]);
+                }
+            }
+        }
+    }
+    for (u32 t = 0u; t < t_count; ++t) {
+        float sum = selfware_wave_sum(acc[t]);
+        if (lane == 0u) out_batch[(u64)(t_base + t) * out_stride + row] = sum;
+    }
+}
+
+__global__ void selfware_matvec_mt_q5_k(
+    const u8* __restrict__ w,
+    const float* __restrict__ x_batch,
+    float* __restrict__ out_batch,
+    u32 out_rows,
+    u32 n_blocks,
+    u32 batch_size,
+    u32 x_stride,
+    u32 out_stride
+) {
+    u32 row = hipBlockIdx_x;
+    u32 t_base = hipBlockIdx_y * 8u;
+    u32 lane = hipThreadIdx_x;
+    u32 stride = (u32)warpSize;
+    if (row >= out_rows || t_base >= batch_size) return;
+    u32 t_count = batch_size - t_base;
+    if (t_count > 8u) t_count = 8u;
+    const u8* wr = w + (u64)row * n_blocks * 176u;
+    float acc[8];
+    for (u32 t = 0u; t < 8u; ++t) acc[t] = 0.0f;
+    for (u32 b = lane; b < n_blocks; b += stride) {
+        const u8* blk = wr + (u64)b * 176u;
+        float d = selfware_f16_to_f32(selfware_load_u16_le(blk));
+        float dmin = selfware_f16_to_f32(selfware_load_u16_le(blk + 2u));
+        const u8* sc = blk + 4u;
+        const u8* qh = blk + 16u;
+        const u8* qs = blk + 48u;
+        u8 u1 = 1u;
+        u8 u2 = 2u;
+        for (u32 j = 0u; j < 4u; ++j) {
+            u32 s0, m0, s1, m1;
+            selfware_q4k_scale_min(2u * j, sc, &s0, &m0);
+            selfware_q4k_scale_min(2u * j + 1u, sc, &s1, &m1);
+            float d0 = d * (float)s0;
+            float dm0 = dmin * (float)m0;
+            float d1 = d * (float)s1;
+            float dm1 = dmin * (float)m1;
+            const u8* q = qs + j * 32u;
+            u32 x_off = b * 256u + j * 64u;
+            for (u32 l = 0u; l < 32u; ++l) {
+                u32 q0 = (u32)(q[l] & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u);
+                u32 q1 = (u32)(q[l] >> 4) + ((qh[l] & u2) ? 16u : 0u);
+                float w0 = d0 * (float)q0 - dm0;
+                float w1 = d1 * (float)q1 - dm1;
+                for (u32 t = 0u; t < t_count; ++t) {
+                    const float* x0 = x_batch + (u64)(t_base + t) * x_stride + x_off;
+                    acc[t] = fmaf(w0, x0[l], acc[t]);
+                    acc[t] = fmaf(w1, x0[l + 32u], acc[t]);
+                }
+            }
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    for (u32 t = 0u; t < t_count; ++t) {
+        float sum = selfware_wave_sum(acc[t]);
+        if (lane == 0u) out_batch[(u64)(t_base + t) * out_stride + row] = sum;
+    }
+}
+
+__global__ void selfware_matvec_mt_q6_k(
+    const u8* __restrict__ w,
+    const float* __restrict__ x_batch,
+    float* __restrict__ out_batch,
+    u32 out_rows,
+    u32 n_blocks,
+    u32 batch_size,
+    u32 x_stride,
+    u32 out_stride
+) {
+    u32 row = hipBlockIdx_x;
+    u32 t_base = hipBlockIdx_y * 8u;
+    u32 lane = hipThreadIdx_x;
+    u32 stride = (u32)warpSize;
+    if (row >= out_rows || t_base >= batch_size) return;
+    u32 t_count = batch_size - t_base;
+    if (t_count > 8u) t_count = 8u;
+    const u8* wr = w + (u64)row * n_blocks * 210u;
+    float acc[8];
+    for (u32 t = 0u; t < 8u; ++t) acc[t] = 0.0f;
+    for (u32 b = lane; b < n_blocks; b += stride) {
+        const u8* blk = wr + (u64)b * 210u;
+        const u8* ql = blk;
+        const u8* qh = blk + 128u;
+        const i8* sc = (const i8*)(blk + 192u);
+        float d = selfware_f16_to_f32(selfware_load_u16_le(blk + 208u));
+        for (u32 half_i = 0u; half_i < 2u; ++half_i) {
+            const u8* qlp = ql + half_i * 64u;
+            const u8* qhp = qh + half_i * 32u;
+            const i8* scp = sc + half_i * 8u;
+            u32 x_off = b * 256u + half_i * 128u;
+            for (u32 l = 0u; l < 32u; ++l) {
+                u32 is = l / 16u;
+                i32 q1 = (i32)((qlp[l] & 0x0Fu) | (((qhp[l] >> 0) & 3u) << 4)) - 32;
+                i32 q2 = (i32)((qlp[l + 32u] & 0x0Fu) | (((qhp[l] >> 2) & 3u) << 4)) - 32;
+                i32 q3 = (i32)((qlp[l] >> 4) | (((qhp[l] >> 4) & 3u) << 4)) - 32;
+                i32 q4 = (i32)((qlp[l + 32u] >> 4) | (((qhp[l] >> 6) & 3u) << 4)) - 32;
+                float w1 = d * (float)scp[is + 0u] * (float)q1;
+                float w2 = d * (float)scp[is + 2u] * (float)q2;
+                float w3 = d * (float)scp[is + 4u] * (float)q3;
+                float w4 = d * (float)scp[is + 6u] * (float)q4;
+                for (u32 t = 0u; t < t_count; ++t) {
+                    const float* xp = x_batch + (u64)(t_base + t) * x_stride + x_off;
+                    acc[t] = fmaf(w1, xp[l + 0u], acc[t]);
+                    acc[t] = fmaf(w2, xp[l + 32u], acc[t]);
+                    acc[t] = fmaf(w3, xp[l + 64u], acc[t]);
+                    acc[t] = fmaf(w4, xp[l + 96u], acc[t]);
+                }
+            }
+        }
+    }
+    for (u32 t = 0u; t < t_count; ++t) {
+        float sum = selfware_wave_sum(acc[t]);
+        if (lane == 0u) out_batch[(u64)(t_base + t) * out_stride + row] = sum;
+    }
+}
+
+__global__ void selfware_matvec_mt_iq4_nl(
+    const u8* __restrict__ w,
+    const float* __restrict__ x_batch,
+    float* __restrict__ out_batch,
+    u32 out_rows,
+    u32 n_blocks,
+    u32 batch_size,
+    u32 x_stride,
+    u32 out_stride
+) {
+    u32 row = hipBlockIdx_x;
+    u32 t_base = hipBlockIdx_y * 8u;
+    u32 lane = hipThreadIdx_x;
+    u32 stride = (u32)warpSize;
+    if (row >= out_rows || t_base >= batch_size) return;
+    u32 t_count = batch_size - t_base;
+    if (t_count > 8u) t_count = 8u;
+    const u8* wr = w + (u64)row * n_blocks * 18u;
+    float acc[8];
+    for (u32 t = 0u; t < 8u; ++t) acc[t] = 0.0f;
+    for (u32 b = lane; b < n_blocks; b += stride) {
+        const u8* blk = wr + (u64)b * 18u;
+        float d = selfware_f16_to_f32(selfware_load_u16_le(blk));
+        const u8* qs = blk + 2u;
+        float bsum[8];
+        for (u32 t = 0u; t < 8u; ++t) bsum[t] = 0.0f;
+        for (u32 i = 0u; i < 16u; ++i) {
+            float w0 = (float)SELFWARE_KVALUES_IQ4NL[qs[i] & 0x0Fu];
+            float w1 = (float)SELFWARE_KVALUES_IQ4NL[qs[i] >> 4];
+            for (u32 t = 0u; t < t_count; ++t) {
+                const float* xb = x_batch + (u64)(t_base + t) * x_stride + (u64)b * 32u;
+                bsum[t] = fmaf(w0, xb[i], bsum[t]);
+                bsum[t] = fmaf(w1, xb[i + 16u], bsum[t]);
+            }
+        }
+        for (u32 t = 0u; t < t_count; ++t) {
+            acc[t] = fmaf(bsum[t], d, acc[t]);
+        }
+    }
+    for (u32 t = 0u; t < t_count; ++t) {
+        float sum = selfware_wave_sum(acc[t]);
+        if (lane == 0u) out_batch[(u64)(t_base + t) * out_stride + row] = sum;
+    }
+}
+
+__global__ void selfware_matvec_mt_iq4_xs(
+    const u8* __restrict__ w,
+    const float* __restrict__ x_batch,
+    float* __restrict__ out_batch,
+    u32 out_rows,
+    u32 n_blocks,
+    u32 batch_size,
+    u32 x_stride,
+    u32 out_stride
+) {
+    u32 row = hipBlockIdx_x;
+    u32 t_base = hipBlockIdx_y * 8u;
+    u32 lane = hipThreadIdx_x;
+    u32 stride = (u32)warpSize;
+    if (row >= out_rows || t_base >= batch_size) return;
+    u32 t_count = batch_size - t_base;
+    if (t_count > 8u) t_count = 8u;
+    const u8* wr = w + (u64)row * n_blocks * 136u;
+    float acc[8];
+    for (u32 t = 0u; t < 8u; ++t) acc[t] = 0.0f;
+    for (u32 b = lane; b < n_blocks; b += stride) {
+        const u8* blk = wr + (u64)b * 136u;
+        float d = selfware_f16_to_f32(selfware_load_u16_le(blk));
+        u16 scales_h = selfware_load_u16_le(blk + 2u);
+        const u8* scales_l = blk + 4u;
+        const u8* qs = blk + 8u;
+        for (u32 ib = 0u; ib < 8u; ++ib) {
+            u32 ls = (u32)(((scales_l[ib >> 1] >> (4u * (ib & 1u))) & 0x0Fu)
+                   | (((scales_h >> (2u * ib)) & 3u) << 4));
+            float dl = d * (float)((i32)ls - 32);
+            const u8* q = qs + ib * 16u;
+            u32 x_off = b * 256u + ib * 32u;
+            float ssum[8];
+            for (u32 t = 0u; t < 8u; ++t) ssum[t] = 0.0f;
+            for (u32 i = 0u; i < 16u; ++i) {
+                float w0 = (float)SELFWARE_KVALUES_IQ4NL[q[i] & 0x0Fu];
+                float w1 = (float)SELFWARE_KVALUES_IQ4NL[q[i] >> 4];
+                for (u32 t = 0u; t < t_count; ++t) {
+                    const float* xp = x_batch + (u64)(t_base + t) * x_stride + x_off;
+                    ssum[t] = fmaf(w0, xp[i], ssum[t]);
+                    ssum[t] = fmaf(w1, xp[i + 16u], ssum[t]);
+                }
+            }
+            for (u32 t = 0u; t < t_count; ++t) {
+                acc[t] = fmaf(ssum[t], dl, acc[t]);
+            }
+        }
+    }
+    for (u32 t = 0u; t < t_count; ++t) {
+        float sum = selfware_wave_sum(acc[t]);
+        if (lane == 0u) out_batch[(u64)(t_base + t) * out_stride + row] = sum;
+    }
+}
+
+__global__ void selfware_matvec_mt_q2_0(
+    const u8* __restrict__ w,
+    const float* __restrict__ x_batch,
+    float* __restrict__ out_batch,
+    u32 out_rows,
+    u32 n_blocks,
+    u32 batch_size,
+    u32 x_stride,
+    u32 out_stride
+) {
+    u32 row = hipBlockIdx_x;
+    u32 t_base = hipBlockIdx_y * 8u;
+    u32 lane = hipThreadIdx_x;
+    u32 stride = (u32)warpSize;
+    if (row >= out_rows || t_base >= batch_size) return;
+    u32 t_count = batch_size - t_base;
+    if (t_count > 8u) t_count = 8u;
+    const u8* wr = w + (u64)row * n_blocks * 18u;
+    float acc[8];
+    for (u32 t = 0u; t < 8u; ++t) acc[t] = 0.0f;
+    for (u32 b = lane; b < n_blocks; b += stride) {
+        const u8* blk = wr + (u64)b * 18u;
+        float d = selfware_f16_to_f32(selfware_load_u16_le(blk));
+        const u8* qs = blk + 2u;
+        float bsum[8];
+        for (u32 t = 0u; t < 8u; ++t) bsum[t] = 0.0f;
+        for (u32 i = 0u; i < 16u; ++i) {
+            u8 byte_v = qs[i];
+            for (u32 s = 0u; s < 4u; ++s) {
+                i32 q = (i32)((byte_v >> (2u * s)) & 3u) - 1;
+                float wv = (float)q;
+                u32 xi = i * 4u + s;
+                for (u32 t = 0u; t < t_count; ++t) {
+                    const float* xb = x_batch + (u64)(t_base + t) * x_stride + (u64)b * 64u;
+                    bsum[t] = fmaf(wv, xb[xi], bsum[t]);
+                }
+            }
+        }
+        for (u32 t = 0u; t < t_count; ++t) {
+            acc[t] = fmaf(bsum[t], d, acc[t]);
+        }
+    }
+    for (u32 t = 0u; t < t_count; ++t) {
+        float sum = selfware_wave_sum(acc[t]);
+        if (lane == 0u) out_batch[(u64)(t_base + t) * out_stride + row] = sum;
+    }
+}
+
+__global__ void selfware_matvec_mt_ptq1_0(
+    const u8* __restrict__ w,
+    const float* __restrict__ x_batch,
+    float* __restrict__ out_batch,
+    u32 out_rows,
+    u32 n_blocks,
+    u32 batch_size,
+    u32 x_stride,
+    u32 out_stride
+) {
+    u32 row = hipBlockIdx_x;
+    u32 t_base = hipBlockIdx_y * 8u;
+    u32 lane = hipThreadIdx_x;
+    u32 stride = (u32)warpSize;
+    if (row >= out_rows || t_base >= batch_size) return;
+    u32 t_count = batch_size - t_base;
+    if (t_count > 8u) t_count = 8u;
+    const u8* wr = w + (u64)row * n_blocks * 28u;
+    float acc[8];
+    for (u32 t = 0u; t < 8u; ++t) acc[t] = 0.0f;
+    for (u32 b = lane; b < n_blocks; b += stride) {
+        const u8* blk = wr + (u64)b * 28u;
+        float d = selfware_f16_to_f32(selfware_load_u16_le(blk + 26u));
+        float bsum[8];
+        for (u32 t = 0u; t < 8u; ++t) bsum[t] = 0.0f;
+        for (u32 i = 0u; i < 16u; ++i) {
+            u32 bv = blk[i];
+            for (u32 m = 0u; m < 5u; ++m) {
+                u32 prod = bv * 3u;
+                i32 trit = (i32)(prod >> 8) - 1;
+                bv = prod & 0xFFu;
+                float wv = (float)trit;
+                u32 xi = m * 16u + i;
+                for (u32 t = 0u; t < t_count; ++t) {
+                    const float* xb = x_batch + (u64)(t_base + t) * x_stride + (u64)b * 128u;
+                    bsum[t] = fmaf(wv, xb[xi], bsum[t]);
+                }
+            }
+        }
+        for (u32 i = 0u; i < 8u; ++i) {
+            u32 bv = blk[16u + i];
+            for (u32 m = 0u; m < 5u; ++m) {
+                u32 prod = bv * 3u;
+                i32 trit = (i32)(prod >> 8) - 1;
+                bv = prod & 0xFFu;
+                float wv = (float)trit;
+                u32 xi = 80u + m * 8u + i;
+                for (u32 t = 0u; t < t_count; ++t) {
+                    const float* xb = x_batch + (u64)(t_base + t) * x_stride + (u64)b * 128u;
+                    bsum[t] = fmaf(wv, xb[xi], bsum[t]);
+                }
+            }
+        }
+        for (u32 i = 0u; i < 2u; ++i) {
+            u32 bv = blk[24u + i];
+            for (u32 m = 0u; m < 4u; ++m) {
+                u32 prod = bv * 3u;
+                i32 trit = (i32)(prod >> 8) - 1;
+                bv = prod & 0xFFu;
+                float wv = (float)trit;
+                u32 xi = 120u + m * 2u + i;
+                for (u32 t = 0u; t < t_count; ++t) {
+                    const float* xb = x_batch + (u64)(t_base + t) * x_stride + (u64)b * 128u;
+                    bsum[t] = fmaf(wv, xb[xi], bsum[t]);
+                }
+            }
+        }
+        for (u32 t = 0u; t < t_count; ++t) {
+            acc[t] = fmaf(bsum[t], d, acc[t]);
+        }
+    }
+    for (u32 t = 0u; t < t_count; ++t) {
+        float sum = selfware_wave_sum(acc[t]);
+        if (lane == 0u) out_batch[(u64)(t_base + t) * out_stride + row] = sum;
+    }
+}
+
 // Elementwise, Norm, RoPE, and PrismML Hadamard
 
 __global__ void selfware_rmsnorm_f32(
@@ -4675,6 +5261,18 @@ pub fn required_amd_kernel_symbols(path: AmdCompilePath) -> &'static [&'static s
             "selfware_matvec_iq4_xs",
             "selfware_matvec_q2_0",
             "selfware_matvec_ptq1_0",
+            "selfware_matvec_mt_f32",
+            "selfware_matvec_mt_f16",
+            "selfware_matvec_mt_bf16",
+            "selfware_matvec_mt_q8_0",
+            "selfware_matvec_mt_q4_0",
+            "selfware_matvec_mt_q4_k",
+            "selfware_matvec_mt_q5_k",
+            "selfware_matvec_mt_q6_k",
+            "selfware_matvec_mt_iq4_nl",
+            "selfware_matvec_mt_iq4_xs",
+            "selfware_matvec_mt_q2_0",
+            "selfware_matvec_mt_ptq1_0",
             "selfware_rmsnorm_f32",
             "selfware_silu_mul_f32",
             "selfware_geglu_mul_f32",
@@ -5235,12 +5833,36 @@ impl Drop for AmdUmaMapping {
     }
 }
 
+/// Single independent quantized matrix-vector job for
+/// [`AmdMlirComputeBackend::matvec_quant_batch_device_ptrs`].
+pub struct AmdMatvecJob<'a> {
+    pub qtype: GgmlType,
+    pub weights_dev_ptr: *const c_void,
+    pub weights_total_bytes: usize,
+    pub byte_offset: usize,
+    pub out_rows: usize,
+    pub in_cols: usize,
+    pub x: &'a [f32],
+    pub out: &'a mut [f32],
+}
+
+/// Persistent reusable device/host staging buffers serialized by mutex so steady-state
+/// `matvec_quant_device_ptr` performs zero per-call `hipMalloc` / `hipFree` calls.
+#[derive(Default)]
+struct AmdScratch {
+    x_scratch: Option<AmdDeviceBuffer>,
+    out_scratch: Option<AmdDeviceBuffer>,
+    host_q8_scratch: Vec<u8>,
+    host_f32_scratch: Vec<u8>,
+}
+
 /// Pure-Rust AMD MLIR / AMDGCN / ROCm HIP compute backend.
 pub struct AmdMlirComputeBackend {
     info: AmdDeviceInfo,
     device_ordinal: c_int,
     compile_path: AmdCompilePath,
     functions: HashMap<String, HipFunction>,
+    scratch: Mutex<AmdScratch>,
     module: HipModule,
     stream: Mutex<HipStream>,
     driver: Arc<HipDriverApi>,
@@ -5255,6 +5877,10 @@ unsafe impl Sync for AmdMlirComputeBackend {}
 impl Drop for AmdMlirComputeBackend {
     fn drop(&mut self) {
         let _ = self.driver.set_device(self.device_ordinal);
+        if let Ok(mut sc) = self.scratch.lock() {
+            sc.x_scratch = None;
+            sc.out_scratch = None;
+        }
         let mut stream_guard = self
             .stream
             .lock()
@@ -5520,6 +6146,7 @@ impl AmdMlirComputeBackend {
             device_ordinal: ordinal_i32,
             compile_path: artifact.path_used,
             functions,
+            scratch: Mutex::new(AmdScratch::default()),
             module,
             stream: Mutex::new(stream),
             driver,
@@ -5641,7 +6268,7 @@ impl AmdMlirComputeBackend {
         })
     }
 
-    fn alloc_zeroed(&self, byte_len: usize) -> Result<AmdDeviceBuffer> {
+    fn alloc_uninit(&self, byte_len: usize) -> Result<AmdDeviceBuffer> {
         ensure!(byte_len > 0, "HIP allocation byte_len must be > 0");
         self.bind_device()?;
         let mut ptr: HipDevicePtr = ptr::null_mut();
@@ -5650,12 +6277,16 @@ impl AmdMlirComputeBackend {
             unsafe { (self.driver.hip_malloc)(&mut ptr, byte_len) },
             "hipMalloc",
         )?;
-        let buf = AmdDeviceBuffer {
+        Ok(AmdDeviceBuffer {
             ptr,
             byte_len,
             device_ordinal: self.device_ordinal,
             driver: Arc::clone(&self.driver),
-        };
+        })
+    }
+
+    fn alloc_zeroed(&self, byte_len: usize) -> Result<AmdDeviceBuffer> {
+        let buf = self.alloc_uninit(byte_len)?;
         // SAFETY: `buf.ptr` is a valid device allocation of `byte_len` bytes on `self.device_ordinal`.
         check_hip(
             unsafe { (self.driver.hip_memset)(buf.ptr, 0, byte_len) },
@@ -5673,22 +6304,58 @@ impl AmdMlirComputeBackend {
         })
     }
 
-    fn launch_and_sync(
+    fn single_kernel_name_for_qtype(qtype: GgmlType) -> Option<&'static str> {
+        match qtype {
+            GgmlType::F32 => Some("selfware_matvec_f32"),
+            GgmlType::F16 => Some("selfware_matvec_f16"),
+            GgmlType::Bf16 => Some("selfware_matvec_bf16"),
+            GgmlType::Q8_0 => Some("selfware_matvec_q8_0"),
+            GgmlType::Q4_0 => Some("selfware_matvec_q4_0"),
+            GgmlType::Q4_1 => Some("selfware_matvec_q4_1"),
+            GgmlType::Q5_0 => Some("selfware_matvec_q5_0"),
+            GgmlType::Q5_1 => Some("selfware_matvec_q5_1"),
+            GgmlType::Q2K => Some("selfware_matvec_q2_k"),
+            GgmlType::Q3K => Some("selfware_matvec_q3_k"),
+            GgmlType::Q4K => Some("selfware_matvec_q4_k"),
+            GgmlType::Q5K => Some("selfware_matvec_q5_k"),
+            GgmlType::Q6K => Some("selfware_matvec_q6_k"),
+            GgmlType::Iq4Nl => Some("selfware_matvec_iq4_nl"),
+            GgmlType::Iq4Xs => Some("selfware_matvec_iq4_xs"),
+            GgmlType::Q2_0 => Some("selfware_matvec_q2_0"),
+            GgmlType::Ptq1_0 => Some("selfware_matvec_ptq1_0"),
+            _ => None,
+        }
+    }
+
+    /// Canonical fused multi-token HIP GEMM kernel mapping for the 12 core GGML formats.
+    pub fn mt_kernel_name_for_qtype(qtype: GgmlType) -> Option<&'static str> {
+        match qtype {
+            GgmlType::F32 => Some("selfware_matvec_mt_f32"),
+            GgmlType::F16 => Some("selfware_matvec_mt_f16"),
+            GgmlType::Bf16 => Some("selfware_matvec_mt_bf16"),
+            GgmlType::Q8_0 => Some("selfware_matvec_mt_q8_0"),
+            GgmlType::Q4_0 => Some("selfware_matvec_mt_q4_0"),
+            GgmlType::Q4K => Some("selfware_matvec_mt_q4_k"),
+            GgmlType::Q5K => Some("selfware_matvec_mt_q5_k"),
+            GgmlType::Q6K => Some("selfware_matvec_mt_q6_k"),
+            GgmlType::Iq4Nl => Some("selfware_matvec_mt_iq4_nl"),
+            GgmlType::Iq4Xs => Some("selfware_matvec_mt_iq4_xs"),
+            GgmlType::Q2_0 => Some("selfware_matvec_mt_q2_0"),
+            GgmlType::Ptq1_0 => Some("selfware_matvec_mt_ptq1_0"),
+            _ => None,
+        }
+    }
+
+    fn launch_async_on_stream(
         &self,
+        stream: HipStream,
         func: HipFunction,
         grid: [u32; 3],
         block: [u32; 3],
         lds_bytes: u32,
         params: &mut [*mut c_void],
     ) -> Result<()> {
-        let stream_guard = self
-            .stream
-            .lock()
-            .map_err(|_| anyhow!("AMD HIP stream mutex poisoned"))?;
-        let stream = *stream_guard;
-        self.bind_device()?;
-        // SAFETY: Parameter pointer array matches kernel ABI signature; device is bound current
-        // and stream launch + sync are serialized under `stream_guard`.
+        // SAFETY: Caller holds `self.stream` mutex, bound device, and passes valid ABI params.
         check_hip(
             unsafe {
                 (self.driver.hip_module_launch_kernel)(
@@ -5706,7 +6373,24 @@ impl AmdMlirComputeBackend {
                 )
             },
             "hipModuleLaunchKernel",
-        )?;
+        )
+    }
+
+    fn launch_and_sync(
+        &self,
+        func: HipFunction,
+        grid: [u32; 3],
+        block: [u32; 3],
+        lds_bytes: u32,
+        params: &mut [*mut c_void],
+    ) -> Result<()> {
+        let stream_guard = self
+            .stream
+            .lock()
+            .map_err(|_| anyhow!("AMD HIP stream mutex poisoned"))?;
+        let stream = *stream_guard;
+        self.bind_device()?;
+        self.launch_async_on_stream(stream, func, grid, block, lds_bytes, params)?;
         // SAFETY: Synchronizes active stream before returning host results.
         check_hip(
             unsafe { (self.driver.hip_stream_synchronize)(stream) },
@@ -5714,26 +6398,15 @@ impl AmdMlirComputeBackend {
         )
     }
 
-    /// Execute a quantized matrix-vector multiply `y = W * x` on the AMD GPU
-    /// from an arbitrary raw GPU device pointer (discrete VRAM or Strix Halo
-    /// UMA zero-copy mapping) at `byte_offset`.
-    ///
-    /// # Safety
-    /// The caller must guarantee that `weights_dev_ptr` is a valid device-accessible
-    /// pointer on `self`'s HIP device (`self.device_ordinal`) spanning at least
-    /// `weights_total_bytes` bytes of readable weight memory that remains live and
-    /// unmutated for the full duration of this call.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn matvec_quant_device_ptr(
+    unsafe fn validate_device_ptr_geometry(
         &self,
         qtype: GgmlType,
         weights_dev_ptr: *const c_void,
         weights_total_bytes: usize,
         byte_offset: usize,
-        x: &[f32],
         out_rows: usize,
         in_cols: usize,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<(AmdDispatchGeometry, usize, usize, u32)> {
         ensure!(
             !weights_dev_ptr.is_null(),
             "AMD matvec_quant_device_ptr received null device weight pointer"
@@ -5741,11 +6414,6 @@ impl AmdMlirComputeBackend {
         ensure!(
             out_rows > 0 && in_cols > 0,
             "matvec_quant requires non-zero shape (got {out_rows}x{in_cols})"
-        );
-        ensure!(
-            x.len() == in_cols,
-            "activation vector length {} does not match in_cols={in_cols}",
-            x.len()
         );
         let geom = self
             .info
@@ -5798,69 +6466,192 @@ impl AmdMlirComputeBackend {
         let blocks_u32 = u32::try_from(blocks_per_row).map_err(|_| {
             anyhow!("blocks_per_row={blocks_per_row} exceeds u32::MAX for HIP kernel")
         })?;
-
-        let (kernel_name, count_arg, x_buf) = match qtype {
-            GgmlType::F32 => ("selfware_matvec_f32", in_cols_u32, self.upload_f32(x)?),
-            GgmlType::F16 => ("selfware_matvec_f16", in_cols_u32, self.upload_f32(x)?),
-            GgmlType::Bf16 => ("selfware_matvec_bf16", in_cols_u32, self.upload_f32(x)?),
-            GgmlType::Q8_0 => (
-                "selfware_matvec_q8_0",
-                blocks_u32,
-                self.upload_bytes(&quantize_f32_to_q8_0_bytes(x))?,
-            ),
-            GgmlType::Q4_0 => (
-                "selfware_matvec_q4_0",
-                blocks_u32,
-                self.upload_bytes(&quantize_f32_to_q8_0_bytes(x))?,
-            ),
-            GgmlType::Q4_1 => ("selfware_matvec_q4_1", blocks_u32, self.upload_f32(x)?),
-            GgmlType::Q5_0 => ("selfware_matvec_q5_0", blocks_u32, self.upload_f32(x)?),
-            GgmlType::Q5_1 => ("selfware_matvec_q5_1", blocks_u32, self.upload_f32(x)?),
-            GgmlType::Q2K => ("selfware_matvec_q2_k", blocks_u32, self.upload_f32(x)?),
-            GgmlType::Q3K => ("selfware_matvec_q3_k", blocks_u32, self.upload_f32(x)?),
-            GgmlType::Q4K => ("selfware_matvec_q4_k", blocks_u32, self.upload_f32(x)?),
-            GgmlType::Q5K => ("selfware_matvec_q5_k", blocks_u32, self.upload_f32(x)?),
-            GgmlType::Q6K => ("selfware_matvec_q6_k", blocks_u32, self.upload_f32(x)?),
-            GgmlType::Iq4Nl => ("selfware_matvec_iq4_nl", blocks_u32, self.upload_f32(x)?),
-            GgmlType::Iq4Xs => ("selfware_matvec_iq4_xs", blocks_u32, self.upload_f32(x)?),
-            GgmlType::Q2_0 => ("selfware_matvec_q2_0", blocks_u32, self.upload_f32(x)?),
-            GgmlType::Ptq1_0 => ("selfware_matvec_ptq1_0", blocks_u32, self.upload_f32(x)?),
-            other => bail!(
-                "AMD direct matvec kernel for {} requires lattice codebook upload or CPU fallback",
-                other.name()
-            ),
+        let count_arg = match qtype {
+            GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 => in_cols_u32,
+            _ => blocks_u32,
         };
+        Ok((geom, offset_addr, blocks_per_row, count_arg))
+    }
 
+    /// Execute a quantized matrix-vector multiply `y = W * x` on the AMD GPU
+    /// from an arbitrary raw GPU device pointer (discrete VRAM or Strix Halo
+    /// UMA zero-copy mapping) at `byte_offset`, reusing persistent `AmdScratch`.
+    ///
+    /// # Safety
+    /// The caller must guarantee that `weights_dev_ptr` is a valid device-accessible
+    /// pointer on `self`'s HIP device (`self.device_ordinal`) spanning at least
+    /// `weights_total_bytes` bytes of readable weight memory that remains live and
+    /// unmutated for the full duration of this call.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn matvec_quant_device_ptr(
+        &self,
+        qtype: GgmlType,
+        weights_dev_ptr: *const c_void,
+        weights_total_bytes: usize,
+        byte_offset: usize,
+        x: &[f32],
+        out_rows: usize,
+        in_cols: usize,
+    ) -> Result<Vec<f32>> {
+        ensure!(
+            x.len() == in_cols,
+            "activation vector length {} does not match in_cols={in_cols}",
+            x.len()
+        );
+        let (geom, offset_addr, blocks_per_row, count_arg) = self.validate_device_ptr_geometry(
+            qtype,
+            weights_dev_ptr,
+            weights_total_bytes,
+            byte_offset,
+            out_rows,
+            in_cols,
+        )?;
+        let kernel_name = Self::single_kernel_name_for_qtype(qtype).ok_or_else(|| {
+            anyhow!(
+                "AMD direct matvec kernel for {} requires lattice codebook upload or CPU fallback",
+                qtype.name()
+            )
+        })?;
         let func = self.kernel_fn(kernel_name)?;
+        let uses_q8_act = matches!(qtype, GgmlType::Q8_0 | GgmlType::Q4_0);
+        let x_bytes = if uses_q8_act {
+            blocks_per_row
+                .checked_mul(34)
+                .ok_or_else(|| anyhow!("AMD Q8_0 activation byte size overflow"))?
+        } else {
+            in_cols
+                .checked_mul(std::mem::size_of::<f32>())
+                .ok_or_else(|| anyhow!("AMD F32 activation byte size overflow"))?
+        };
         let out_bytes = out_rows
             .checked_mul(std::mem::size_of::<f32>())
             .ok_or_else(|| {
                 anyhow!("AMD output buffer byte size overflow for out_rows={out_rows}")
             })?;
-        let out_buf = self.alloc_zeroed(out_bytes)?;
+
+        let mut sc = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let stream_guard = self
+            .stream
+            .lock()
+            .map_err(|_| anyhow!("AMD HIP stream mutex poisoned"))?;
+        let stream = *stream_guard;
+        self.bind_device()?;
+
+        if sc.x_scratch.as_ref().is_none_or(|b| b.byte_len() < x_bytes) {
+            sc.x_scratch = None;
+            sc.x_scratch = Some(self.alloc_uninit(x_bytes.max(4096))?);
+        }
+        let p_x = sc.x_scratch.as_ref().expect("allocated above").device_ptr();
+
+        if uses_q8_act {
+            sc.host_q8_scratch.clear();
+            quantize_f32_to_q8_0_append(x, &mut sc.host_q8_scratch);
+            check_hip(
+                (self.driver.hip_memcpy)(
+                    p_x,
+                    sc.host_q8_scratch.as_ptr().cast(),
+                    x_bytes,
+                    HIP_MEMCPY_HOST_TO_DEVICE,
+                ),
+                "hipMemcpy(HtoD x_q8)",
+            )?;
+        } else if cfg!(target_endian = "little") {
+            check_hip(
+                (self.driver.hip_memcpy)(
+                    p_x,
+                    x.as_ptr().cast(),
+                    x_bytes,
+                    HIP_MEMCPY_HOST_TO_DEVICE,
+                ),
+                "hipMemcpy(HtoD x_f32)",
+            )?;
+        } else {
+            sc.host_f32_scratch.clear();
+            sc.host_f32_scratch.reserve(x_bytes);
+            for &v in x {
+                sc.host_f32_scratch.extend_from_slice(&v.to_le_bytes());
+            }
+            check_hip(
+                (self.driver.hip_memcpy)(
+                    p_x,
+                    sc.host_f32_scratch.as_ptr().cast(),
+                    x_bytes,
+                    HIP_MEMCPY_HOST_TO_DEVICE,
+                ),
+                "hipMemcpy(HtoD x_f32_be)",
+            )?;
+        }
+
+        if sc
+            .out_scratch
+            .as_ref()
+            .is_none_or(|b| b.byte_len() < out_bytes)
+        {
+            sc.out_scratch = None;
+            sc.out_scratch = Some(self.alloc_uninit(out_bytes.max(4096))?);
+        }
+        let p_out = sc
+            .out_scratch
+            .as_ref()
+            .expect("allocated above")
+            .device_ptr();
 
         let mut p_w: HipDevicePtr = offset_addr as HipDevicePtr;
-        let mut p_x = x_buf.device_ptr();
-        let mut p_out = out_buf.device_ptr();
+        let mut p_x_arg = p_x;
+        let mut p_out_arg = p_out;
         let mut p_rows = geom.grid_dim[0];
         let mut p_count = count_arg;
 
         let mut params: [*mut c_void; 5] = [
             (&mut p_w as *mut HipDevicePtr).cast(),
-            (&mut p_x as *mut HipDevicePtr).cast(),
-            (&mut p_out as *mut HipDevicePtr).cast(),
+            (&mut p_x_arg as *mut HipDevicePtr).cast(),
+            (&mut p_out_arg as *mut HipDevicePtr).cast(),
             (&mut p_rows as *mut u32).cast(),
             (&mut p_count as *mut u32).cast(),
         ];
-
-        self.launch_and_sync(
+        self.launch_async_on_stream(
+            stream,
             func,
             geom.grid_dim,
             geom.block_dim,
             geom.lds_bytes,
             &mut params,
         )?;
-        self.download_f32(&out_buf)
+        check_hip(
+            (self.driver.hip_stream_synchronize)(stream),
+            "hipStreamSynchronize",
+        )?;
+
+        let mut out = vec![0.0f32; out_rows];
+        if cfg!(target_endian = "little") {
+            check_hip(
+                (self.driver.hip_memcpy)(
+                    out.as_mut_ptr().cast(),
+                    p_out,
+                    out_bytes,
+                    HIP_MEMCPY_DEVICE_TO_HOST,
+                ),
+                "hipMemcpy(DtoH out)",
+            )?;
+        } else {
+            sc.host_f32_scratch.resize(out_bytes, 0);
+            check_hip(
+                (self.driver.hip_memcpy)(
+                    sc.host_f32_scratch.as_mut_ptr().cast(),
+                    p_out,
+                    out_bytes,
+                    HIP_MEMCPY_DEVICE_TO_HOST,
+                ),
+                "hipMemcpy(DtoH out_be)",
+            )?;
+            for (dst, &chunk) in out
+                .iter_mut()
+                .zip(sc.host_f32_scratch.as_chunks::<4>().0.iter())
+            {
+                *dst = f32::from_le_bytes(chunk);
+            }
+        }
+        Ok(out)
     }
 
     /// Execute a quantized matrix-vector multiply `y = W * x` on the AMD GPU
@@ -5939,6 +6730,546 @@ impl AmdMlirComputeBackend {
         in_cols: usize,
     ) -> Result<Vec<f32>> {
         self.matvec_quant_at_offset(qtype, weights, 0, x, out_rows, in_cols)
+    }
+
+    /// Execute a batched multi-token quantized GEMM `out[t] = W * x[t]` for
+    /// `t in 0..batch_size` on the AMD GPU over an arbitrary raw GPU device
+    /// pointer (`x` is `[batch_size, in_cols]`, `out` is `[batch_size, out_rows]`).
+    ///
+    /// # Safety
+    /// Same pointer lifetime and bounds requirements as [`Self::matvec_quant_device_ptr`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn matvec_quant_multi_token_device_ptr(
+        &self,
+        qtype: GgmlType,
+        weights_dev_ptr: *const c_void,
+        weights_total_bytes: usize,
+        byte_offset: usize,
+        out_rows: usize,
+        in_cols: usize,
+        batch_size: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        ensure!(
+            batch_size > 0,
+            "matvec_quant_multi_token requires batch_size > 0"
+        );
+        let expected_x = batch_size
+            .checked_mul(in_cols)
+            .ok_or_else(|| anyhow!("AMD multi-token x length overflow"))?;
+        let expected_out = batch_size
+            .checked_mul(out_rows)
+            .ok_or_else(|| anyhow!("AMD multi-token out length overflow"))?;
+        ensure!(
+            x.len() == expected_x,
+            "AMD batched x length {} != batch_size({batch_size}) * in_cols({in_cols})",
+            x.len()
+        );
+        ensure!(
+            out.len() == expected_out,
+            "AMD batched out length {} != batch_size({batch_size}) * out_rows({out_rows})",
+            out.len()
+        );
+        if batch_size == 1 {
+            let res = self.matvec_quant_device_ptr(
+                qtype,
+                weights_dev_ptr,
+                weights_total_bytes,
+                byte_offset,
+                x,
+                out_rows,
+                in_cols,
+            )?;
+            out.copy_from_slice(&res);
+            return Ok(());
+        }
+
+        let (geom, offset_addr, blocks_per_row, count_arg) = self.validate_device_ptr_geometry(
+            qtype,
+            weights_dev_ptr,
+            weights_total_bytes,
+            byte_offset,
+            out_rows,
+            in_cols,
+        )?;
+        let single_name = Self::single_kernel_name_for_qtype(qtype).ok_or_else(|| {
+            anyhow!(
+                "AMD direct matvec kernel for {} requires lattice codebook upload or CPU fallback",
+                qtype.name()
+            )
+        })?;
+        let batch_u32 = u32::try_from(batch_size)
+            .map_err(|_| anyhow!("batch_size={batch_size} exceeds u32::MAX"))?;
+        let in_cols_u32 =
+            u32::try_from(in_cols).map_err(|_| anyhow!("in_cols={in_cols} exceeds u32::MAX"))?;
+
+        let uses_q8_act = matches!(qtype, GgmlType::Q8_0 | GgmlType::Q4_0);
+        let x_stride_bytes = if uses_q8_act {
+            blocks_per_row
+                .checked_mul(34)
+                .ok_or_else(|| anyhow!("AMD Q8_0 activation stride overflow"))?
+        } else {
+            in_cols
+                .checked_mul(std::mem::size_of::<f32>())
+                .ok_or_else(|| anyhow!("AMD F32 activation stride overflow"))?
+        };
+        let total_x_bytes = batch_size
+            .checked_mul(x_stride_bytes)
+            .ok_or_else(|| anyhow!("AMD multi-token x_scratch byte overflow"))?;
+        let out_stride_bytes = out_rows
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| anyhow!("AMD output stride overflow"))?;
+        let total_out_bytes = batch_size
+            .checked_mul(out_stride_bytes)
+            .ok_or_else(|| anyhow!("AMD multi-token out_scratch byte overflow"))?;
+
+        let batch_tiles = batch_size.div_ceil(8);
+        let mt_func = if batch_tiles <= 65_535 {
+            Self::mt_kernel_name_for_qtype(qtype).and_then(|name| self.functions.get(name).copied())
+        } else {
+            None
+        };
+
+        let mut sc = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let stream_guard = self
+            .stream
+            .lock()
+            .map_err(|_| anyhow!("AMD HIP stream mutex poisoned"))?;
+        let stream = *stream_guard;
+        self.bind_device()?;
+
+        if sc
+            .x_scratch
+            .as_ref()
+            .is_none_or(|b| b.byte_len() < total_x_bytes)
+        {
+            sc.x_scratch = None;
+            sc.x_scratch = Some(self.alloc_uninit(total_x_bytes.max(4096))?);
+        }
+        let p_x_base = sc.x_scratch.as_ref().expect("allocated above").device_ptr();
+
+        if uses_q8_act {
+            sc.host_q8_scratch.clear();
+            sc.host_q8_scratch.reserve(total_x_bytes);
+            for tok in x.chunks_exact(in_cols) {
+                quantize_f32_to_q8_0_append(tok, &mut sc.host_q8_scratch);
+            }
+            check_hip(
+                (self.driver.hip_memcpy)(
+                    p_x_base,
+                    sc.host_q8_scratch.as_ptr().cast(),
+                    total_x_bytes,
+                    HIP_MEMCPY_HOST_TO_DEVICE,
+                ),
+                "hipMemcpy(HtoD mt_x_q8)",
+            )?;
+        } else if cfg!(target_endian = "little") {
+            check_hip(
+                (self.driver.hip_memcpy)(
+                    p_x_base,
+                    x.as_ptr().cast(),
+                    total_x_bytes,
+                    HIP_MEMCPY_HOST_TO_DEVICE,
+                ),
+                "hipMemcpy(HtoD mt_x_f32)",
+            )?;
+        } else {
+            sc.host_f32_scratch.clear();
+            sc.host_f32_scratch.reserve(total_x_bytes);
+            for &v in x {
+                sc.host_f32_scratch.extend_from_slice(&v.to_le_bytes());
+            }
+            check_hip(
+                (self.driver.hip_memcpy)(
+                    p_x_base,
+                    sc.host_f32_scratch.as_ptr().cast(),
+                    total_x_bytes,
+                    HIP_MEMCPY_HOST_TO_DEVICE,
+                ),
+                "hipMemcpy(HtoD mt_x_f32_be)",
+            )?;
+        }
+
+        if sc
+            .out_scratch
+            .as_ref()
+            .is_none_or(|b| b.byte_len() < total_out_bytes)
+        {
+            sc.out_scratch = None;
+            sc.out_scratch = Some(self.alloc_uninit(total_out_bytes.max(4096))?);
+        }
+        let p_out_base = sc
+            .out_scratch
+            .as_ref()
+            .expect("allocated above")
+            .device_ptr();
+
+        if let Some(func) = mt_func {
+            let x_stride_arg = if uses_q8_act {
+                u32::try_from(x_stride_bytes)
+                    .map_err(|_| anyhow!("x_stride_bytes={x_stride_bytes} exceeds u32::MAX"))?
+            } else {
+                in_cols_u32
+            };
+            let mut p_w: HipDevicePtr = offset_addr as HipDevicePtr;
+            let mut p_x = p_x_base;
+            let mut p_out = p_out_base;
+            let mut p_rows = geom.grid_dim[0];
+            let mut p_count = count_arg;
+            let mut p_batch = batch_u32;
+            let mut p_x_stride = x_stride_arg;
+            let mut p_out_stride = geom.grid_dim[0];
+            let mut params: [*mut c_void; 8] = [
+                (&mut p_w as *mut HipDevicePtr).cast(),
+                (&mut p_x as *mut HipDevicePtr).cast(),
+                (&mut p_out as *mut HipDevicePtr).cast(),
+                (&mut p_rows as *mut u32).cast(),
+                (&mut p_count as *mut u32).cast(),
+                (&mut p_batch as *mut u32).cast(),
+                (&mut p_x_stride as *mut u32).cast(),
+                (&mut p_out_stride as *mut u32).cast(),
+            ];
+            self.launch_async_on_stream(
+                stream,
+                func,
+                [geom.grid_dim[0], batch_tiles as u32, 1],
+                geom.block_dim,
+                geom.lds_bytes,
+                &mut params,
+            )?;
+        } else {
+            let func = self.kernel_fn(single_name)?;
+            for t in 0..batch_size {
+                let mut p_w: HipDevicePtr = offset_addr as HipDevicePtr;
+                let mut p_x = (p_x_base as usize + t * x_stride_bytes) as HipDevicePtr;
+                let mut p_out = (p_out_base as usize + t * out_stride_bytes) as HipDevicePtr;
+                let mut p_rows = geom.grid_dim[0];
+                let mut p_count = count_arg;
+                let mut params: [*mut c_void; 5] = [
+                    (&mut p_w as *mut HipDevicePtr).cast(),
+                    (&mut p_x as *mut HipDevicePtr).cast(),
+                    (&mut p_out as *mut HipDevicePtr).cast(),
+                    (&mut p_rows as *mut u32).cast(),
+                    (&mut p_count as *mut u32).cast(),
+                ];
+                self.launch_async_on_stream(
+                    stream,
+                    func,
+                    geom.grid_dim,
+                    geom.block_dim,
+                    geom.lds_bytes,
+                    &mut params,
+                )?;
+            }
+        }
+        check_hip(
+            (self.driver.hip_stream_synchronize)(stream),
+            "hipStreamSynchronize",
+        )?;
+
+        if cfg!(target_endian = "little") {
+            check_hip(
+                (self.driver.hip_memcpy)(
+                    out.as_mut_ptr().cast(),
+                    p_out_base,
+                    total_out_bytes,
+                    HIP_MEMCPY_DEVICE_TO_HOST,
+                ),
+                "hipMemcpy(DtoH mt_out)",
+            )?;
+        } else {
+            sc.host_f32_scratch.resize(total_out_bytes, 0);
+            check_hip(
+                (self.driver.hip_memcpy)(
+                    sc.host_f32_scratch.as_mut_ptr().cast(),
+                    p_out_base,
+                    total_out_bytes,
+                    HIP_MEMCPY_DEVICE_TO_HOST,
+                ),
+                "hipMemcpy(DtoH mt_out_be)",
+            )?;
+            for (dst, &chunk) in out
+                .iter_mut()
+                .zip(sc.host_f32_scratch.as_chunks::<4>().0.iter())
+            {
+                *dst = f32::from_le_bytes(chunk);
+            }
+        }
+        Ok(())
+    }
+
+    /// Execute a batched multi-token quantized GEMM on the AMD GPU from an
+    /// [`AmdDeviceBuffer`] at `byte_offset`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_quant_multi_token_at_offset(
+        &self,
+        qtype: GgmlType,
+        weights: &AmdDeviceBuffer,
+        byte_offset: usize,
+        out_rows: usize,
+        in_cols: usize,
+        batch_size: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        ensure!(
+            weights.device_ordinal == self.device_ordinal,
+            "AMD weight buffer belongs to device {}, expected {}",
+            weights.device_ordinal,
+            self.device_ordinal
+        );
+        // SAFETY: `weights` is an owned, live `AmdDeviceBuffer` on `self.device_ordinal`.
+        unsafe {
+            self.matvec_quant_multi_token_device_ptr(
+                qtype,
+                weights.device_ptr().cast_const(),
+                weights.byte_len(),
+                byte_offset,
+                out_rows,
+                in_cols,
+                batch_size,
+                x,
+                out,
+            )
+        }
+    }
+
+    /// Execute a batched multi-token quantized GEMM on an AMD unified-memory APU
+    /// directly over a zero-copy [`AmdUmaMapping`] at `byte_offset`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_quant_multi_token_uma_at_offset(
+        &self,
+        qtype: GgmlType,
+        weights: &AmdUmaMapping,
+        byte_offset: usize,
+        out_rows: usize,
+        in_cols: usize,
+        batch_size: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        ensure!(
+            weights.device_ordinal == self.device_ordinal,
+            "AMD UMA mapping belongs to device {}, expected {}",
+            weights.device_ordinal,
+            self.device_ordinal
+        );
+        // SAFETY: `weights` is a live `AmdUmaMapping` on `self.device_ordinal`.
+        unsafe {
+            self.matvec_quant_multi_token_device_ptr(
+                qtype,
+                weights.device_ptr().cast_const(),
+                weights.byte_len(),
+                byte_offset,
+                out_rows,
+                in_cols,
+                batch_size,
+                x,
+                out,
+            )
+        }
+    }
+
+    /// Execute a batch of independent quantized matvec jobs asynchronously on
+    /// `self.stream` with single HtoD staging upload (deduplicating shared `x`
+    /// slices), single stream sync, and single DtoH download.
+    ///
+    /// # Safety
+    /// Every job's `weights_dev_ptr` must be a valid device-accessible pointer on
+    /// `self.device_ordinal` spanning at least `weights_total_bytes` bytes.
+    pub unsafe fn matvec_quant_batch_device_ptrs(
+        &self,
+        jobs: &mut [AmdMatvecJob<'_>],
+    ) -> Result<()> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        if jobs.len() == 1 {
+            let job = &mut jobs[0];
+            let res = self.matvec_quant_device_ptr(
+                job.qtype,
+                job.weights_dev_ptr,
+                job.weights_total_bytes,
+                job.byte_offset,
+                job.x,
+                job.out_rows,
+                job.in_cols,
+            )?;
+            job.out.copy_from_slice(&res);
+            return Ok(());
+        }
+
+        struct PreparedJob {
+            geom: AmdDispatchGeometry,
+            offset_addr: usize,
+            count_arg: u32,
+            func: HipFunction,
+            x_byte_off: usize,
+            out_byte_off: usize,
+            out_bytes: usize,
+        }
+
+        let mut sc = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let stream_guard = self
+            .stream
+            .lock()
+            .map_err(|_| anyhow!("AMD HIP stream mutex poisoned"))?;
+        let stream = *stream_guard;
+        self.bind_device()?;
+
+        sc.host_q8_scratch.clear();
+        let mut x_cache: Vec<(usize, usize, bool, usize)> = Vec::new();
+        let mut prepared = Vec::with_capacity(jobs.len());
+        let mut total_out_bytes = 0usize;
+
+        for job in jobs.iter() {
+            ensure!(
+                job.x.len() == job.in_cols,
+                "activation vector length {} does not match in_cols={}",
+                job.x.len(),
+                job.in_cols
+            );
+            ensure!(
+                job.out.len() == job.out_rows,
+                "output slice length {} does not match out_rows={}",
+                job.out.len(),
+                job.out_rows
+            );
+            let (geom, offset_addr, _blocks_per_row, count_arg) = self
+                .validate_device_ptr_geometry(
+                    job.qtype,
+                    job.weights_dev_ptr,
+                    job.weights_total_bytes,
+                    job.byte_offset,
+                    job.out_rows,
+                    job.in_cols,
+                )?;
+            let kernel_name = Self::single_kernel_name_for_qtype(job.qtype).ok_or_else(|| {
+                anyhow!(
+                    "AMD direct matvec kernel for {} requires lattice codebook upload or CPU fallback",
+                    job.qtype.name()
+                )
+            })?;
+            let func = self.kernel_fn(kernel_name)?;
+            let uses_q8_act = matches!(job.qtype, GgmlType::Q8_0 | GgmlType::Q4_0);
+            let x_key = (job.x.as_ptr() as usize, job.x.len(), uses_q8_act);
+            let x_byte_off = if let Some(&(_, _, _, off)) =
+                x_cache.iter().find(|&&(p, l, q, _)| (p, l, q) == x_key)
+            {
+                off
+            } else {
+                let aligned = sc.host_q8_scratch.len().div_ceil(16) * 16;
+                sc.host_q8_scratch.resize(aligned, 0);
+                if uses_q8_act {
+                    quantize_f32_to_q8_0_append(job.x, &mut sc.host_q8_scratch);
+                } else {
+                    for &v in job.x {
+                        sc.host_q8_scratch.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                x_cache.push((x_key.0, x_key.1, x_key.2, aligned));
+                aligned
+            };
+
+            let out_bytes = job
+                .out_rows
+                .checked_mul(std::mem::size_of::<f32>())
+                .ok_or_else(|| anyhow!("AMD batch output byte size overflow"))?;
+            let out_byte_off = total_out_bytes;
+            total_out_bytes = total_out_bytes
+                .checked_add(out_bytes)
+                .ok_or_else(|| anyhow!("AMD batch total output byte size overflow"))?;
+
+            prepared.push(PreparedJob {
+                geom,
+                offset_addr,
+                count_arg,
+                func,
+                x_byte_off,
+                out_byte_off,
+                out_bytes,
+            });
+        }
+
+        let total_x_bytes = sc.host_q8_scratch.len();
+        if sc
+            .x_scratch
+            .as_ref()
+            .is_none_or(|b| b.byte_len() < total_x_bytes)
+        {
+            sc.x_scratch = None;
+            sc.x_scratch = Some(self.alloc_uninit(total_x_bytes.max(4096))?);
+        }
+        let p_x_base = sc.x_scratch.as_ref().expect("allocated above").device_ptr();
+        check_hip(
+            (self.driver.hip_memcpy)(
+                p_x_base,
+                sc.host_q8_scratch.as_ptr().cast(),
+                total_x_bytes,
+                HIP_MEMCPY_HOST_TO_DEVICE,
+            ),
+            "hipMemcpy(HtoD batch_x)",
+        )?;
+
+        if sc
+            .out_scratch
+            .as_ref()
+            .is_none_or(|b| b.byte_len() < total_out_bytes)
+        {
+            sc.out_scratch = None;
+            sc.out_scratch = Some(self.alloc_uninit(total_out_bytes.max(4096))?);
+        }
+        let p_out_base = sc
+            .out_scratch
+            .as_ref()
+            .expect("allocated above")
+            .device_ptr();
+
+        for p in &prepared {
+            let mut p_w: HipDevicePtr = p.offset_addr as HipDevicePtr;
+            let mut p_x = (p_x_base as usize + p.x_byte_off) as HipDevicePtr;
+            let mut p_out = (p_out_base as usize + p.out_byte_off) as HipDevicePtr;
+            let mut p_rows = p.geom.grid_dim[0];
+            let mut p_count = p.count_arg;
+            let mut params: [*mut c_void; 5] = [
+                (&mut p_w as *mut HipDevicePtr).cast(),
+                (&mut p_x as *mut HipDevicePtr).cast(),
+                (&mut p_out as *mut HipDevicePtr).cast(),
+                (&mut p_rows as *mut u32).cast(),
+                (&mut p_count as *mut u32).cast(),
+            ];
+            self.launch_async_on_stream(
+                stream,
+                p.func,
+                p.geom.grid_dim,
+                p.geom.block_dim,
+                p.geom.lds_bytes,
+                &mut params,
+            )?;
+        }
+        check_hip(
+            (self.driver.hip_stream_synchronize)(stream),
+            "hipStreamSynchronize",
+        )?;
+
+        sc.host_f32_scratch.resize(total_out_bytes, 0);
+        check_hip(
+            (self.driver.hip_memcpy)(
+                sc.host_f32_scratch.as_mut_ptr().cast(),
+                p_out_base,
+                total_out_bytes,
+                HIP_MEMCPY_DEVICE_TO_HOST,
+            ),
+            "hipMemcpy(DtoH batch_out)",
+        )?;
+        for (job, p) in jobs.iter_mut().zip(prepared.iter()) {
+            let slice = &sc.host_f32_scratch[p.out_byte_off..p.out_byte_off + p.out_bytes];
+            for (dst, &chunk) in job.out.iter_mut().zip(slice.as_chunks::<4>().0.iter()) {
+                *dst = f32::from_le_bytes(chunk);
+            }
+        }
+        Ok(())
     }
 
     /// Execute RMSNorm on the AMD GPU.
@@ -6071,9 +7402,9 @@ impl AmdMlirComputeBackend {
     }
 }
 
-fn quantize_f32_to_q8_0_bytes(values: &[f32]) -> Vec<u8> {
+fn quantize_f32_to_q8_0_append(values: &[f32], out: &mut Vec<u8>) {
     let n_blocks = values.len() / 32;
-    let mut out = Vec::with_capacity(n_blocks * 34);
+    out.reserve(n_blocks * 34);
     for chunk in values.as_chunks::<32>().0 {
         let amax = chunk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
         let d = amax / 127.0;
@@ -6084,6 +7415,12 @@ fn quantize_f32_to_q8_0_bytes(values: &[f32]) -> Vec<u8> {
             out.push(q as u8);
         }
     }
+}
+
+#[allow(dead_code)]
+fn quantize_f32_to_q8_0_bytes(values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity((values.len() / 32) * 34);
+    quantize_f32_to_q8_0_append(values, &mut out);
     out
 }
 
@@ -6849,5 +8186,59 @@ mod tests {
         assert!(fa_q4_src.contains("selfware_dequant_q4_0_elem"));
         // Exactly two O(1) FWHT calls (once on Q before KV loop, once on merged output).
         assert_eq!(fa_q4_src.matches("selfware_smem_fwht_inplace(").count(), 2);
+    }
+
+    #[test]
+    fn amd_hip_multi_token_kernels_cover_12_formats_and_wave_tile_indexing() {
+        let mt_syms = [
+            "selfware_matvec_mt_f32",
+            "selfware_matvec_mt_f16",
+            "selfware_matvec_mt_bf16",
+            "selfware_matvec_mt_q8_0",
+            "selfware_matvec_mt_q4_0",
+            "selfware_matvec_mt_q4_k",
+            "selfware_matvec_mt_q5_k",
+            "selfware_matvec_mt_q6_k",
+            "selfware_matvec_mt_iq4_nl",
+            "selfware_matvec_mt_iq4_xs",
+            "selfware_matvec_mt_q2_0",
+            "selfware_matvec_mt_ptq1_0",
+        ];
+        let req = required_amd_kernel_symbols(AmdCompilePath::HiprtcRuntimeJit);
+        for sym in mt_syms {
+            assert!(
+                req.contains(&sym),
+                "required_amd_kernel_symbols missing `{sym}`"
+            );
+            assert!(
+                AMD_HIP_QUANT_KERNELS.contains(&format!("__global__ void {sym}(")),
+                "AMD_HIP_QUANT_KERNELS missing `{sym}`"
+            );
+            let body = AMD_HIP_QUANT_KERNELS
+                .split(&format!("__global__ void {sym}("))
+                .nth(1)
+                .unwrap();
+            assert!(body.contains("hipBlockIdx_y * 8u"));
+            assert!(body.contains("(u32)warpSize"));
+            assert!(body.contains("out_batch[(u64)(t_base + t) * out_stride + row]"));
+        }
+        for qt in [
+            GgmlType::F32,
+            GgmlType::F16,
+            GgmlType::Bf16,
+            GgmlType::Q8_0,
+            GgmlType::Q4_0,
+            GgmlType::Q4K,
+            GgmlType::Q5K,
+            GgmlType::Q6K,
+            GgmlType::Iq4Nl,
+            GgmlType::Iq4Xs,
+            GgmlType::Q2_0,
+            GgmlType::Ptq1_0,
+        ] {
+            let mt_name = AmdMlirComputeBackend::mt_kernel_name_for_qtype(qt)
+                .expect("mt_kernel_name_for_qtype must cover 12 formats");
+            assert!(req.contains(&mt_name));
+        }
     }
 }

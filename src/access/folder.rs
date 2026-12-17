@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
+
 use crate::boot::chat::{resolve_folder_target_path, resolve_os_path_with_symlinks};
 use crate::config::safety::{
     default_allowed_paths, default_denied_paths, union_with_default_denied_paths,
@@ -9,7 +11,10 @@ use crate::config::trust::{
     add_trusted_config, add_trusted_config_to, inspect_config_trust, inspect_config_trust_in,
     TrustState,
 };
-use crate::config::Config;
+use crate::config::{
+    apply_model_defaults_profile, match_profile, normalize_legacy_model_override, Config,
+    UserExplicitFields, UNKNOWN_MODEL_CONTEXT_LENGTH,
+};
 use crate::safety::checker::{to_glob_form, DENIED_GLOB_MATCH_OPTIONS};
 use crate::safety::functiongemma_guardrail::{
     is_disallowed_allowlist_target, overlaps_default_denied_path,
@@ -25,6 +30,44 @@ fn norm_slash(s: &str) -> String {
         .replace('\\', "/")
         .trim_end_matches('/')
         .to_string()
+}
+
+fn validate_updated_folder_toml(
+    rendered: &str,
+    root_val: &toml::Value,
+    config_exists: bool,
+) -> anyhow::Result<()> {
+    if !config_exists {
+        return Config::validate_generated_toml(rendered);
+    }
+    let mut cfg: Config =
+        toml::from_str(rendered).context("updated config does not match the Config schema")?;
+    normalize_legacy_model_override(&cfg.endpoint, &mut cfg.model);
+    for profile in cfg.models.values_mut() {
+        normalize_legacy_model_override(&profile.endpoint, &mut profile.model);
+    }
+    let user_explicit = UserExplicitFields::from_toml(rendered);
+    if let Some(profile) = match_profile(&cfg.model) {
+        apply_model_defaults_profile(&mut cfg, &profile, &user_explicit);
+    }
+    let context_length_explicit = root_val.get("context_length").is_some()
+        || root_val
+            .get("models")
+            .and_then(|m| m.as_table())
+            .is_some_and(|tbl| tbl.values().any(|v| v.get("context_length").is_some()));
+    let model_lower = cfg.model.to_ascii_lowercase();
+    let local_gguf = model_lower.contains(".gguf") || model_lower.contains("-gguf");
+    if !context_length_explicit && (local_gguf || match_profile(&cfg.model).is_none()) {
+        cfg.context_length = UNKNOWN_MODEL_CONTEXT_LENGTH;
+    }
+    if root_val.get("max_tokens").is_some() {
+        cfg.check_generated_context_fit()
+            .context("updated config failed validation — refusing to write it")?;
+    } else {
+        cfg.derive_context_budget()
+            .context("updated config failed validation — refusing to write it")?;
+    }
+    cfg.validate_generated()
 }
 
 fn is_blanket_wildcard(raw: &str) -> bool {
@@ -862,13 +905,13 @@ fn mutate_safety_list_in_config(
         }
     };
 
-    if let Err(e) = Config::validate_generated_toml(&rendered) {
+    if let Err(e) = validate_updated_folder_toml(&rendered, &root_val, ctx.config_exists) {
         return AccessReport {
             ok: false,
             kind: AccessKind::Folder,
             status: AccessStatus::Misconfigured,
             action_taken: format!("Updated config failed schema validation: {e:#}"),
-            guardrails_triggered: vec!["config_validation_failed".to_string()],
+            guardrails_triggered: Vec::new(),
             remediation: vec![
                 "Verify existing `selfware.toml` fields pass `Config::load` validation."
                     .to_string(),
@@ -1028,5 +1071,25 @@ fn mutate_safety_list_in_config(
             "retrusted": retrusted,
             "persisted": true,
         }),
+    }
+}
+
+#[cfg(test)]
+mod folder_validation_tests {
+    use super::validate_updated_folder_toml;
+
+    #[test]
+    fn existing_minimal_unknown_model_toml_validates_on_folder_patch() {
+        let minimal = "model = \"test-model\"\n\n[safety]\nallowed_paths = [\"./existing/**\", \"./safe_subdir/**\"]\n";
+        let parsed: toml::Value = toml::from_str(minimal).unwrap();
+        validate_updated_folder_toml(minimal, &parsed, true)
+            .expect("patching [safety] on minimal existing selfware.toml should succeed");
+    }
+
+    #[test]
+    fn existing_toml_with_explicit_oversized_max_tokens_still_fails_closed() {
+        let invalid = "model = \"test-model\"\ncontext_length = 8192\nmax_tokens = 16384\n\n[safety]\nallowed_paths = [\"./src/**\"]\n";
+        let parsed: toml::Value = toml::from_str(invalid).unwrap();
+        assert!(validate_updated_folder_toml(invalid, &parsed, true).is_err());
     }
 }

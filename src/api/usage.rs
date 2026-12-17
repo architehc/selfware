@@ -82,7 +82,7 @@ impl UsageCoverage {
         Self {
             prompt: prompt.is_some(),
             completion: completion.is_some(),
-            total: total.is_some(),
+            total: total.is_some_and(|t| t > 0),
         }
     }
     pub fn union(self, other: Self) -> Self {
@@ -109,8 +109,8 @@ pub struct UsageAttempt {
     pub http_status: Option<u16>,
     pub usage: Option<Usage>,
     /// Which token fields the provider actually supplied (an all-zero `0/0/0`
-    /// snapshot is not complete provider coverage, while a zero component beside
-    /// non-zero usage stays valid).
+    /// snapshot or an explicit `"total_tokens": 0` is not complete provider
+    /// total coverage, while a zero component beside a positive total stays valid).
     pub reported_fields: UsageCoverage,
     /// Measured token-count fallback, kept separate from provider claims.
     pub estimated_usage: Option<Usage>,
@@ -204,6 +204,11 @@ impl UsageLedger {
             .unwrap_or_else(|e| e.into_inner())
             .total
             .clone()
+    }
+
+    #[cfg(test)]
+    pub fn budget_charged_tokens(&self) -> usize {
+        self.total().total_tokens
     }
 
     pub fn pending(&self) -> Usage {
@@ -386,6 +391,12 @@ impl UsageReceipt {
         }
         state.attempts.get(self.index)?.usage.clone()
     }
+    pub(crate) fn has_unreported_total(&self) -> bool {
+        self.attempt().is_some_and(|attempt| {
+            (attempt.usage.is_some() || attempt.raw_usage.is_some())
+                && !attempt.reported_fields.total
+        })
+    }
 }
 
 pub(crate) fn accounted_receipts(receipts: &[UsageReceipt]) -> Usage {
@@ -423,22 +434,56 @@ pub(crate) fn receipt_coverage(receipts: &[UsageReceipt]) -> UsageCoverage {
         })
 }
 
+/// Aggregate public wire `Usage` across attempts for `ChatResponse.usage` /
+/// `CompletionResponse.usage`.
+///
 /// A response can claim a total cost only if every contributing request
-/// reported one. Known partial charges remain in the run ledger for caps.
+/// reported one, and preserves `total_tokens == 0` whenever any usage-bearing
+/// attempt did not report a positive `total_tokens` (`!reported_fields.total`).
+/// Known partial charges and derived `max(reported, prompt + completion)` totals
+/// remain in `UsageAttempt::usage` and the run ledger for budget caps.
 pub(crate) fn aggregate_receipts(receipts: &[UsageReceipt]) -> Usage {
     let mut total = Usage {
         cost: Some(0.0),
         ..Usage::default()
     };
+    let mut any_unreported_total = false;
     for receipt in receipts {
-        add_response_usage(&mut total, &receipt.usage().unwrap_or_default());
+        if let Some(attempt) = receipt.attempt() {
+            if (attempt.usage.is_some() || attempt.raw_usage.is_some())
+                && !attempt.reported_fields.total
+            {
+                any_unreported_total = true;
+            }
+            let mut public_usage = attempt.usage.unwrap_or_default();
+            if !attempt.reported_fields.total {
+                public_usage.total_tokens = 0;
+            } else if let Some(raw_max_total) =
+                attempt.raw_snapshots.iter().map(|u| u.total_tokens).max()
+            {
+                public_usage.total_tokens = raw_max_total;
+            }
+            add_response_usage(&mut total, &public_usage);
+        } else {
+            add_response_usage(&mut total, &Usage::default());
+        }
+    }
+    if any_unreported_total {
+        total.total_tokens = 0;
     }
     total
 }
 
 pub(crate) fn add_response_usage(total: &mut Usage, additional: &Usage) {
+    let total_missing_reported_total =
+        total.total_tokens == 0 && (total.prompt_tokens > 0 || total.completion_tokens > 0);
+    let additional_missing_reported_total = additional.total_tokens == 0
+        && (additional.prompt_tokens > 0 || additional.completion_tokens > 0);
     let complete_cost = total.cost.zip(additional.cost).map(|(a, b)| a + b);
     add_usage(total, additional);
+    if total_missing_reported_total || additional_missing_reported_total {
+        total.total_tokens = 0;
+    }
     total.cost = complete_cost;
 }
 
@@ -495,8 +540,11 @@ impl AttemptGuard {
     /// while deriving full budget charges from available token counts
     /// (prompt + completion) in `attempt.usage` and the ledger.
     pub fn record_with_coverage(&self, usage: &Usage, coverage: UsageCoverage) {
-        let effective_coverage = if usage.is_complete_for_budget() {
-            coverage
+        let effective_coverage = if usage.has_any_tokens() {
+            UsageCoverage {
+                total: coverage.total && usage.total_tokens > 0,
+                ..coverage
+            }
         } else {
             UsageCoverage::default()
         };
@@ -555,7 +603,7 @@ impl AttemptGuard {
                     }
                 }
             }
-        } else if !usage.is_complete_for_budget() {
+        } else if !usage.has_any_tokens() {
             if let Some(floor) = attempt.expected_prompt_floor {
                 let ok = effective_coverage.prompt && usage.verifies_prompt_floor(floor);
                 attempt.prompt_floor_verified = Some(ok);
@@ -571,7 +619,7 @@ impl AttemptGuard {
 
         let valid_cost = usage.cost.filter(|c| c.is_finite() && *c >= 0.0);
         if attempt.usage.is_none()
-            && !usage.is_complete_for_budget()
+            && !usage.has_any_tokens()
             && valid_cost.is_none()
             && usage.reasoning_tokens.is_none()
             && usage.estimated_reasoning_tokens.is_none()
@@ -919,6 +967,831 @@ pub(crate) fn add_usage(total: &mut Usage, additional: &Usage) {
             details.cached_tokens = Some(details.cached_tokens.unwrap_or(0).saturating_add(c));
         }
     }
+}
+
+fn percent_decode_ascii_key(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let decoded_byte =
+            if bytes[idx] == b'%' && idx + 2 < bytes.len() && raw.is_char_boundary(idx + 3) {
+                u8::from_str_radix(&raw[idx + 1..idx + 3], 16).ok()
+            } else {
+                None
+            };
+        if let Some(hi_lo) = decoded_byte {
+            out.push(hi_lo);
+            idx += 3;
+            continue;
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn normalize_secret_key_name(raw_name: &str) -> String {
+    let decoded = percent_decode_ascii_key(raw_name);
+    let trimmed = decoded
+        .trim()
+        .trim_start_matches('-')
+        .trim_matches(|c: char| matches!(c, '"' | '\''));
+    trimmed
+        .chars()
+        .map(|c| {
+            if c == '-' || c == '.' {
+                '_'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
+
+fn is_sensitive_param_or_flag_name(raw_name: &str) -> bool {
+    let norm = normalize_secret_key_name(raw_name);
+    if norm.is_empty() {
+        return false;
+    }
+    matches!(
+        norm.as_str(),
+        "api_key"
+            | "apikey"
+            | "x_api_key"
+            | "key"
+            | "token"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "hf_token"
+            | "auth"
+            | "auth_token"
+            | "authorization"
+            | "proxy_authorization"
+            | "proxy_auth"
+            | "secret"
+            | "client_secret"
+            | "app_secret"
+            | "webhook_secret"
+            | "secret_key"
+            | "access_key"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "http_password"
+            | "proxy_password"
+            | "credential"
+            | "credentials"
+            | "bearer"
+            | "oauth2_bearer"
+            | "private_key"
+            | "signing_key"
+            | "hmac_key"
+            | "encryption_key"
+            | "jwt"
+            | "sig"
+            | "signature"
+            | "session"
+            | "session_id"
+            | "session_key"
+            | "cookie"
+            | "cookies"
+            | "set_cookie"
+            | "x_selfware_session"
+            | "pairing_secret"
+            | "pairing_secret_hex"
+            | "hub_ed25519_seed_hex"
+    ) || [
+        "_api_key",
+        "_apikey",
+        "_token",
+        "_secret",
+        "_secret_key",
+        "_access_key",
+        "_password",
+        "_passwd",
+        "_pwd",
+        "_credential",
+        "_credentials",
+        "_private_key",
+        "_signing_key",
+        "_session_key",
+        "_bearer",
+        "_authorization",
+        "_cookie",
+        "_signature",
+    ]
+    .iter()
+    .any(|suffix| norm.ends_with(suffix))
+}
+
+fn is_sensitive_json_field_name(raw_name: &str) -> bool {
+    let norm = normalize_secret_key_name(raw_name);
+    if norm.is_empty() || norm == "key" {
+        return false;
+    }
+    is_sensitive_param_or_flag_name(raw_name)
+}
+
+fn is_non_secret_standard_header(raw_name: &str) -> bool {
+    matches!(
+        normalize_secret_key_name(raw_name).as_str(),
+        "content_type"
+            | "content_length"
+            | "content_encoding"
+            | "accept"
+            | "accept_encoding"
+            | "accept_language"
+            | "user_agent"
+            | "cache_control"
+            | "connection"
+            | "host"
+            | "origin"
+            | "referer"
+    )
+}
+
+fn is_non_secret_standard_env_var(raw_name: &str) -> bool {
+    matches!(
+        raw_name.trim().to_ascii_uppercase().as_str(),
+        "PATH"
+            | "HOME"
+            | "USER"
+            | "SHELL"
+            | "TERM"
+            | "LANG"
+            | "LC_ALL"
+            | "RUST_LOG"
+            | "RUST_BACKTRACE"
+            | "CARGO_HOME"
+            | "CARGO_TARGET_DIR"
+            | "RUSTUP_HOME"
+            | "NODE_ENV"
+            | "NODE_PATH"
+            | "PYTHONPATH"
+            | "TMPDIR"
+    )
+}
+
+fn scrub_query_like_segment(segment: &str) -> String {
+    segment
+        .split('&')
+        .map(|pair| {
+            if let Some((k, v)) = pair.split_once('=') {
+                if is_sensitive_param_or_flag_name(k) && !v.is_empty() && !v.contains("[REDACTED]")
+                {
+                    format!("{k}=[REDACTED]")
+                } else {
+                    pair.to_string()
+                }
+            } else {
+                pair.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Scrub embedded `user[:pass]@` userinfo and sensitive query/fragment parameters
+/// (`?api_key=...&token=...&key=...`) from an endpoint or transport URL before logging.
+pub fn scrub_endpoint_url(endpoint: &str) -> String {
+    let trimmed = endpoint.trim();
+    let Some(scheme_sep) = trimmed.find("://") else {
+        let (before_frag, frag_opt) = match trimmed.split_once('#') {
+            Some((b, f)) => (b, Some(f)),
+            None => (trimmed, None),
+        };
+        let (path_or_host, query_opt) = match before_frag.split_once('?') {
+            Some((ap, q)) => (ap, Some(q)),
+            None => (before_frag, None),
+        };
+        let clean_base = if let Some((_, rest)) = path_or_host.rsplit_once('@') {
+            format!("[REDACTED]@{rest}")
+        } else {
+            path_or_host.to_string()
+        };
+        let mut out = clean_base;
+        if let Some(q) = query_opt {
+            out.push('?');
+            out.push_str(&scrub_query_like_segment(q));
+        }
+        if let Some(f) = frag_opt {
+            out.push('#');
+            if f.contains('=') {
+                out.push_str(&scrub_query_like_segment(f));
+            } else {
+                out.push_str(f);
+            }
+        }
+        return out;
+    };
+    let scheme = &trimmed[..scheme_sep];
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return trimmed.to_string();
+    }
+    let after_scheme = &trimmed[scheme_sep + 3..];
+    let (before_frag, frag_opt) = match after_scheme.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (after_scheme, None),
+    };
+    let (authority_and_path, query_opt) = match before_frag.split_once('?') {
+        Some((ap, q)) => (ap, Some(q)),
+        None => (before_frag, None),
+    };
+    let slash_idx = authority_and_path
+        .find('/')
+        .unwrap_or(authority_and_path.len());
+    let authority = &authority_and_path[..slash_idx];
+    let path = &authority_and_path[slash_idx..];
+
+    let clean_authority = if let Some((_, host_port)) = authority.rsplit_once('@') {
+        format!("[REDACTED]@{host_port}")
+    } else {
+        authority.to_string()
+    };
+
+    let mut out = format!("{scheme}://{clean_authority}{path}");
+    if let Some(q) = query_opt {
+        out.push('?');
+        out.push_str(&scrub_query_like_segment(q));
+    }
+    if let Some(f) = frag_opt {
+        out.push('#');
+        if f.contains('=') {
+            out.push_str(&scrub_query_like_segment(f));
+        } else {
+            out.push_str(f);
+        }
+    }
+    out
+}
+
+fn looks_like_http_basic_credential_token(tok: &str) -> bool {
+    use base64::Engine as _;
+
+    if tok.len() < 4 || tok.contains("REDACTED") {
+        return false;
+    }
+    for engine in [
+        &base64::engine::general_purpose::STANDARD,
+        &base64::engine::general_purpose::STANDARD_NO_PAD,
+        &base64::engine::general_purpose::URL_SAFE,
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+    ] {
+        if engine
+            .decode(tok)
+            .is_ok_and(|decoded| decoded.contains(&b':'))
+        {
+            return true;
+        }
+    }
+    tok.len() >= 8
+        && !tok.chars().all(|c| c.is_ascii_alphabetic())
+        && tok
+            .chars()
+            .any(|c| c.is_ascii_digit() || matches!(c, '+' | '/' | '=' | '_' | '-'))
+}
+
+fn scrub_inline_secrets_for_preview(input: &str) -> String {
+    use regex::Regex;
+    use std::sync::OnceLock;
+
+    static PEM_PRIVATE_KEY_RE: OnceLock<Regex> = OnceLock::new();
+    static URL_RE: OnceLock<Regex> = OnceLock::new();
+    static QUERY_PARAM_RE: OnceLock<Regex> = OnceLock::new();
+    static ACCESS_SET_JSON_RE: OnceLock<Regex> = OnceLock::new();
+    static JSON_KV_RE: OnceLock<Regex> = OnceLock::new();
+    static CLI_EQ_RE: OnceLock<Regex> = OnceLock::new();
+    static CLI_SPACED_RE: OnceLock<Regex> = OnceLock::new();
+    static HEADER_RE: OnceLock<Regex> = OnceLock::new();
+    static COOKIE_HEADER_RE: OnceLock<Regex> = OnceLock::new();
+    static BEARER_RE: OnceLock<Regex> = OnceLock::new();
+    static BASIC_RE: OnceLock<Regex> = OnceLock::new();
+    static PREFIXED_TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+
+    let pem_re = PEM_PRIVATE_KEY_RE.get_or_init(|| {
+        Regex::new(
+            r#"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|"|\z)"#,
+        )
+        .expect("pem private key regex")
+    });
+    let mut cur = pem_re
+        .replace_all(input, |caps: &regex::Captures<'_>| {
+            if caps[0].ends_with('"') {
+                "[REDACTED]\"".to_string()
+            } else {
+                "[REDACTED]".to_string()
+            }
+        })
+        .into_owned();
+
+    let url_re = URL_RE.get_or_init(|| {
+        Regex::new(r#"[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>\\)\]}]+"#).expect("url regex")
+    });
+    cur = url_re
+        .replace_all(&cur, |caps: &regex::Captures<'_>| {
+            scrub_endpoint_url(&caps[0])
+        })
+        .into_owned();
+
+    let query_param_re = QUERY_PARAM_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)([?&#](?:[a-z0-9_.-]*[_-])?(?:api[_-]?key|apikey|x[_-]?api[_-]?key|key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth|auth[_-]?token|secret|client[_-]?secret|password|passwd|pwd|sig|signature|bearer)=)([^&#\s"'<>\\)\]}]+)"#,
+        )
+        .expect("query param regex")
+    });
+    cur = query_param_re
+        .replace_all(&cur, |caps: &regex::Captures<'_>| {
+            if caps[2].contains("[REDACTED]") {
+                caps[0].to_string()
+            } else {
+                format!("{}[REDACTED]", &caps[1])
+            }
+        })
+        .into_owned();
+
+    let access_set_re = ACCESS_SET_JSON_RE.get_or_init(|| {
+        Regex::new(r#"("access_set"\s*:\s*\{[^{}]*?"value"\s*:\s*)"(?:\\.|[^"\\])*""#)
+            .expect("access_set.value regex")
+    });
+    cur = access_set_re
+        .replace_all(&cur, r#"$1"[REDACTED]""#)
+        .into_owned();
+
+    let json_kv_re = JSON_KV_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)("(?:[a-z0-9_.-]*[_-])?(?:api[_-]?key|apikey|x[_-]?api[_-]?key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|hf[_-]?token|auth|auth[_-]?token|authorization|proxy[_-]?authorization|secret|client[_-]?secret|secret[_-]?key|access[_-]?key|password|passwd|pwd|credential|credentials|bearer|private[_-]?key|signing[_-]?key|jwt|sig|signature|cookie|cookies|set[_-]?cookie|session[_-]?key|x[_-]?selfware[_-]?session|pairing[_-]?secret(?:[_-]?hex)?|hub[_-]?ed25519[_-]?seed[_-]?hex)"\s*:\s*)"(?:\\.|[^"\\])*""#,
+        )
+        .expect("json kv regex")
+    });
+    cur = json_kv_re
+        .replace_all(&cur, r#"$1"[REDACTED]""#)
+        .into_owned();
+
+    let cli_eq_re = CLI_EQ_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(--?(?:[a-z0-9_-]*[-_])?(?:api[-_]?key|apikey|token|access[-_]?token|refresh[-_]?token|auth[-_]?token|authorization|bearer|oauth2[-_]?bearer|secret|client[-_]?secret|password|passwd|pwd|credential|credentials|private[-_]?key|key|sig|signature|cookie)\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s"',;)}\]]+)"#,
+        )
+        .expect("cli eq regex")
+    });
+    cur = cli_eq_re
+        .replace_all(&cur, |caps: &regex::Captures<'_>| {
+            if caps[2].contains("[REDACTED]") {
+                caps[0].to_string()
+            } else {
+                format!("{}[REDACTED]", &caps[1])
+            }
+        })
+        .into_owned();
+
+    let cli_spaced_re = CLI_SPACED_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(--(?:[a-z0-9_-]*[-_])?(?:api[-_]?key|apikey|token|access[-_]?token|refresh[-_]?token|auth[-_]?token|authorization|bearer|oauth2[-_]?bearer|secret|client[-_]?secret|password|passwd|pwd|credential|credentials|private[-_]?key|sig|signature|cookie)\s+)("[^"]*"|'[^']*'|[^\s"',;)}\]-][^\s"',;)}\]]*)"#,
+        )
+        .expect("cli spaced regex")
+    });
+    cur = cli_spaced_re
+        .replace_all(&cur, |caps: &regex::Captures<'_>| {
+            if caps[2].contains("[REDACTED]") {
+                caps[0].to_string()
+            } else {
+                format!("{}[REDACTED]", &caps[1])
+            }
+        })
+        .into_owned();
+
+    let header_re = HEADER_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\b((?:Authorization|Proxy-Authorization|X-API-Key|X-Auth-Token|X-Selfware-Session)\s*[:=]\s*(?:Bearer\s+|Basic\s+|Token\s+)?)([^\s"',;}\]]+)"#,
+        )
+        .expect("header regex")
+    });
+    cur = header_re
+        .replace_all(&cur, |caps: &regex::Captures<'_>| {
+            if caps[2].contains("[REDACTED]") {
+                caps[0].to_string()
+            } else {
+                format!("{}[REDACTED]", &caps[1])
+            }
+        })
+        .into_owned();
+
+    let cookie_header_re = COOKIE_HEADER_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b((?:Set-Cookie|Cookie)\s*:\s*)([^\r\n"'}\]]+)"#)
+            .expect("cookie header regex")
+    });
+    cur = cookie_header_re
+        .replace_all(&cur, |caps: &regex::Captures<'_>| {
+            if caps[2].trim() == "[REDACTED]" {
+                caps[0].to_string()
+            } else {
+                format!("{}[REDACTED]", &caps[1])
+            }
+        })
+        .into_owned();
+
+    let bearer_re = BEARER_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b(Bearer)\s+([A-Za-z0-9._~+/=-]{3,})"#).expect("bearer regex")
+    });
+    cur = bearer_re
+        .replace_all(&cur, |caps: &regex::Captures<'_>| {
+            let tok = &caps[2];
+            if tok.contains("REDACTED")
+                || matches!(
+                    tok.to_ascii_lowercase().as_str(),
+                    "token" | "tokens" | "auth" | "authentication" | "header" | "scheme"
+                )
+            {
+                caps[0].to_string()
+            } else {
+                format!("{} [REDACTED]", &caps[1])
+            }
+        })
+        .into_owned();
+
+    let basic_re = BASIC_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b(Basic)\s+([A-Za-z0-9+/=_-]{4,})"#).expect("basic auth regex")
+    });
+    cur = basic_re
+        .replace_all(&cur, |caps: &regex::Captures<'_>| {
+            let tok = &caps[2];
+            if looks_like_http_basic_credential_token(tok) {
+                format!("{} [REDACTED]", &caps[1])
+            } else {
+                caps[0].to_string()
+            }
+        })
+        .into_owned();
+
+    let prefixed_re = PREFIXED_TOKEN_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?:^|[^A-Za-z0-9_])(sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|glpat-[A-Za-z0-9_-]{6,}|hf_(?:[A-Za-z0-9]{9,}|[A-Za-z0-9]*[0-9A-Z][A-Za-z0-9_-]{5,}|[A-Za-z0-9_-]{14,})|xox[baprs]-[A-Za-z0-9-]{6,}|AKIA[A-Z0-9]{12,})"#,
+        )
+        .expect("prefixed token regex")
+    });
+    cur = prefixed_re
+        .replace_all(&cur, |caps: &regex::Captures<'_>| {
+            let full = &caps[0];
+            let tok = &caps[1];
+            let prefix_len = full.len() - tok.len();
+            format!("{}[REDACTED]", &full[..prefix_len])
+        })
+        .into_owned();
+
+    crate::observability::telemetry::redact_secrets(&cur)
+}
+
+fn redact_json_array_elements(arr: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let mut out = Vec::with_capacity(arr.len());
+    let mut idx = 0usize;
+    while idx < arr.len() {
+        let pair_opt = arr[idx]
+            .as_str()
+            .zip(arr.get(idx + 1).and_then(|v| v.as_str()));
+        if let Some((s, next_str)) = pair_opt {
+            let trimmed = s.trim();
+            if trimmed.starts_with('-') && !trimmed.contains('=') && !trimmed.contains(':') {
+                let is_basic_user_flag = matches!(trimmed, "-u" | "-U")
+                    || matches!(
+                        trimmed.to_ascii_lowercase().as_str(),
+                        "--user" | "--proxy-user"
+                    );
+                let is_header_flag = trimmed == "-H" || trimmed.eq_ignore_ascii_case("--header");
+                if is_basic_user_flag {
+                    out.push(serde_json::Value::String(scrub_inline_secrets_for_preview(
+                        s,
+                    )));
+                    if next_str.contains(':') {
+                        out.push(serde_json::Value::String("[REDACTED]".to_string()));
+                    } else {
+                        out.push(serde_json::Value::String(scrub_inline_secrets_for_preview(
+                            next_str,
+                        )));
+                    }
+                    idx += 2;
+                    continue;
+                }
+                if is_header_flag {
+                    out.push(serde_json::Value::String(scrub_inline_secrets_for_preview(
+                        s,
+                    )));
+                    if let Some((h_name, _)) = next_str
+                        .split_once(':')
+                        .filter(|(h_name, _)| !is_non_secret_standard_header(h_name))
+                    {
+                        out.push(serde_json::Value::String(format!(
+                            "{}: [REDACTED]",
+                            h_name.trim()
+                        )));
+                        idx += 2;
+                        continue;
+                    }
+                    out.push(serde_json::Value::String(scrub_inline_secrets_for_preview(
+                        next_str,
+                    )));
+                    idx += 2;
+                    continue;
+                }
+                if is_sensitive_param_or_flag_name(trimmed) {
+                    out.push(serde_json::Value::String(scrub_inline_secrets_for_preview(
+                        s,
+                    )));
+                    out.push(serde_json::Value::String("[REDACTED]".to_string()));
+                    idx += 2;
+                    continue;
+                }
+            }
+        }
+        out.push(redact_json_value_secrets(&arr[idx]));
+        idx += 1;
+    }
+    out
+}
+
+/// Recursively scrub sensitive credentials, headers, env maps, `access_set.value`,
+/// URL userinfo/query tokens, Bearer/Basic headers, vendor tokens (`sk-`, `ghp_`,
+/// `gho_`, `github_pat_`, `hf_`, `AKIA`, `xox[baprs]-`), and PEM private keys from
+/// an arbitrary [`serde_json::Value`].
+pub fn redact_json_value_secrets(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::{Map, Value};
+
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+        Value::String(s) => Value::String(scrub_inline_secrets_for_preview(s)),
+        Value::Array(arr) => Value::Array(redact_json_array_elements(arr)),
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                let norm = normalize_secret_key_name(k);
+                if norm == "access_set" {
+                    let scrubbed_access = match v {
+                        Value::Object(inner) => {
+                            let mut inner_out = Map::with_capacity(inner.len());
+                            for (ik, iv) in inner {
+                                if normalize_secret_key_name(ik) == "value" && !iv.is_null() {
+                                    inner_out.insert(
+                                        ik.clone(),
+                                        Value::String("[REDACTED]".to_string()),
+                                    );
+                                } else {
+                                    inner_out.insert(ik.clone(), redact_json_value_secrets(iv));
+                                }
+                            }
+                            Value::Object(inner_out)
+                        }
+                        Value::Array(items) => Value::Array(
+                            items
+                                .iter()
+                                .map(|item| match item {
+                                    Value::Object(inner) => {
+                                        let mut inner_out = Map::with_capacity(inner.len());
+                                        for (ik, iv) in inner {
+                                            if normalize_secret_key_name(ik) == "value"
+                                                && !iv.is_null()
+                                            {
+                                                inner_out.insert(
+                                                    ik.clone(),
+                                                    Value::String("[REDACTED]".to_string()),
+                                                );
+                                            } else {
+                                                inner_out.insert(
+                                                    ik.clone(),
+                                                    redact_json_value_secrets(iv),
+                                                );
+                                            }
+                                        }
+                                        Value::Object(inner_out)
+                                    }
+                                    other => redact_json_value_secrets(other),
+                                })
+                                .collect(),
+                        ),
+                        other if !other.is_null() => Value::String("[REDACTED]".to_string()),
+                        other => other.clone(),
+                    };
+                    out.insert(k.clone(), scrubbed_access);
+                    continue;
+                }
+
+                if matches!(norm.as_str(), "env" | "environment") {
+                    let scrubbed_env = match v {
+                        Value::Object(env_map) => {
+                            let mut env_out = Map::with_capacity(env_map.len());
+                            for (ek, ev) in env_map {
+                                if ev.is_null() {
+                                    env_out.insert(ek.clone(), Value::Null);
+                                } else if is_non_secret_standard_env_var(ek) {
+                                    env_out.insert(ek.clone(), redact_json_value_secrets(ev));
+                                } else {
+                                    env_out.insert(
+                                        ek.clone(),
+                                        Value::String("[REDACTED]".to_string()),
+                                    );
+                                }
+                            }
+                            Value::Object(env_out)
+                        }
+                        Value::Array(env_arr) => Value::Array(
+                            env_arr
+                                .iter()
+                                .map(|item| match item {
+                                    Value::String(kv) => {
+                                        if let Some((ek, ev)) = kv.split_once('=') {
+                                            if is_non_secret_standard_env_var(ek) {
+                                                Value::String(format!(
+                                                    "{ek}={}",
+                                                    scrub_inline_secrets_for_preview(ev)
+                                                ))
+                                            } else {
+                                                Value::String(format!("{ek}=[REDACTED]"))
+                                            }
+                                        } else {
+                                            Value::String(scrub_inline_secrets_for_preview(kv))
+                                        }
+                                    }
+                                    other => redact_json_value_secrets(other),
+                                })
+                                .collect(),
+                        ),
+                        other if !other.is_null() => Value::String("[REDACTED]".to_string()),
+                        other => other.clone(),
+                    };
+                    out.insert(k.clone(), scrubbed_env);
+                    continue;
+                }
+
+                if norm == "headers" {
+                    let scrubbed_headers = match v {
+                        Value::Object(hdr_map) => {
+                            let mut hdr_out = Map::with_capacity(hdr_map.len());
+                            for (hk, hv) in hdr_map {
+                                if hv.is_null() {
+                                    hdr_out.insert(hk.clone(), Value::Null);
+                                } else if is_non_secret_standard_header(hk) {
+                                    hdr_out.insert(hk.clone(), redact_json_value_secrets(hv));
+                                } else {
+                                    hdr_out.insert(
+                                        hk.clone(),
+                                        Value::String("[REDACTED]".to_string()),
+                                    );
+                                }
+                            }
+                            Value::Object(hdr_out)
+                        }
+                        Value::Array(hdr_arr) => Value::Array(
+                            hdr_arr
+                                .iter()
+                                .map(|item| match item {
+                                    Value::String(line) => {
+                                        if let Some((hk, hv)) = line.split_once(':') {
+                                            if is_non_secret_standard_header(hk) {
+                                                Value::String(format!(
+                                                    "{}: {}",
+                                                    hk.trim(),
+                                                    scrub_inline_secrets_for_preview(hv.trim())
+                                                ))
+                                            } else {
+                                                Value::String(format!("{}: [REDACTED]", hk.trim()))
+                                            }
+                                        } else {
+                                            Value::String(scrub_inline_secrets_for_preview(line))
+                                        }
+                                    }
+                                    other => redact_json_value_secrets(other),
+                                })
+                                .collect(),
+                        ),
+                        other if !other.is_null() => Value::String("[REDACTED]".to_string()),
+                        other => other.clone(),
+                    };
+                    out.insert(k.clone(), scrubbed_headers);
+                    continue;
+                }
+
+                if is_sensitive_json_field_name(k) {
+                    if v.is_null() {
+                        out.insert(k.clone(), Value::Null);
+                    } else {
+                        out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+                    }
+                    continue;
+                }
+
+                out.insert(k.clone(), redact_json_value_secrets(v));
+            }
+            Value::Object(out)
+        }
+    }
+}
+
+/// Redact secrets, URL credentials (`user:pass@`), sensitive query parameters
+/// (`?api_key=...&token=...&key=...`), CLI credential flags (`--token=...`), and
+/// control characters, then truncate on a valid UTF-8 character boundary to
+/// `max_chars` characters with `…[truncated]`.
+pub fn redact_and_bound_preview(s: &str, max_chars: usize) -> String {
+    if s.is_empty() {
+        return String::new();
+    }
+    if max_chars == 0 {
+        return "…[truncated]".to_string();
+    }
+
+    let scan_cap_chars = max_chars.saturating_add(4096).max(4096);
+    let (scan_slice, pre_truncated) = match s.char_indices().nth(scan_cap_chars) {
+        Some((byte_idx, _)) => (&s[..byte_idx], true),
+        None => (s, false),
+    };
+
+    let redacted_raw = scrub_inline_secrets_for_preview(scan_slice);
+    let sanitized = crate::observability::telemetry::sanitize_for_log(&redacted_raw);
+
+    match sanitized.char_indices().nth(max_chars) {
+        Some((mut cut_byte, _)) => {
+            // Avoid slicing an inline `[REDACTED]` marker in half at the truncation boundary.
+            let mut win_start = cut_byte.saturating_sub(9);
+            while win_start > 0 && !sanitized.is_char_boundary(win_start) {
+                win_start -= 1;
+            }
+            let mut win_end = (cut_byte + 9).min(sanitized.len());
+            while win_end < sanitized.len() && !sanitized.is_char_boundary(win_end) {
+                win_end += 1;
+            }
+            if let Some(rel) = sanitized[win_start..win_end].find("[REDACTED]") {
+                let marker_start = win_start + rel;
+                let marker_end = marker_start + "[REDACTED]".len();
+                if marker_start < cut_byte && cut_byte < marker_end {
+                    cut_byte = marker_end;
+                }
+            }
+            format!("{}…[truncated]", &sanitized[..cut_byte])
+        }
+        None if pre_truncated => format!("{sanitized}…[truncated]"),
+        None => sanitized,
+    }
+}
+
+/// Redact every element of a spawned command's argument list (both `--flag=secret`
+/// and split `["--token", "secret"]`, `["-H", "Authorization: Bearer ..."]`,
+/// `["-u", "user:pass"]`, URLs with userinfo/query keys, and inline tokens),
+/// bounding each argument preview for safe logging and error diagnostics.
+pub fn redact_command_args_for_log(args: &[String]) -> Vec<String> {
+    const ARG_MAX_CHARS: usize = 200;
+    let mut out = Vec::with_capacity(args.len());
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = &args[idx];
+        let trimmed = arg.trim();
+
+        // Check standalone flag followed by its value in `args[idx + 1]`.
+        if trimmed.starts_with('-') && !trimmed.contains('=') && !trimmed.contains(':') {
+            let is_basic_user_flag = matches!(trimmed, "-u" | "-U")
+                || matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "--user" | "--proxy-user"
+                );
+            let is_header_flag = trimmed == "-H" || trimmed.eq_ignore_ascii_case("--header");
+            if is_basic_user_flag && idx + 1 < args.len() {
+                out.push(redact_and_bound_preview(arg, ARG_MAX_CHARS));
+                let next = &args[idx + 1];
+                if next.contains(':') {
+                    out.push("[REDACTED]".to_string());
+                } else {
+                    out.push(redact_and_bound_preview(next, ARG_MAX_CHARS));
+                }
+                idx += 2;
+                continue;
+            }
+            if is_header_flag && idx + 1 < args.len() {
+                out.push(redact_and_bound_preview(arg, ARG_MAX_CHARS));
+                let next = &args[idx + 1];
+                if let Some((h_name, _)) = next.split_once(':') {
+                    if !is_non_secret_standard_header(h_name) {
+                        out.push(format!("{}: [REDACTED]", h_name.trim()));
+                        idx += 2;
+                        continue;
+                    }
+                }
+                out.push(redact_and_bound_preview(next, ARG_MAX_CHARS));
+                idx += 2;
+                continue;
+            }
+            if is_sensitive_param_or_flag_name(trimmed) && idx + 1 < args.len() {
+                out.push(redact_and_bound_preview(arg, ARG_MAX_CHARS));
+                out.push("[REDACTED]".to_string());
+                idx += 2;
+                continue;
+            }
+        }
+
+        out.push(redact_and_bound_preview(arg, ARG_MAX_CHARS));
+        idx += 1;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1332,6 +2205,21 @@ mod tests {
             UsageCoverage::all()
         );
 
+        let zero_total_json = serde_json::json!({
+            "prompt_tokens": 30,
+            "completion_tokens": 20,
+            "total_tokens": 0
+        });
+        assert_eq!(
+            UsageCoverage::from_json(&zero_total_json),
+            UsageCoverage {
+                prompt: true,
+                completion: true,
+                total: false,
+            },
+            "explicit total_tokens: 0 on wire must not claim total coverage"
+        );
+
         let ledger = UsageLedger::default();
         let attempt = ledger.begin("m");
         attempt.set_expected_prompt_floor(Some(2_000));
@@ -1414,5 +2302,180 @@ mod tests {
         attempt3.record_json(r#"{"usage":{"completion_tokens":12}}"#);
         attempt3.complete();
         assert_eq!(ledger.attempts()[2].prompt_floor_verified, Some(true));
+    }
+
+    #[test]
+    fn explicit_zero_total_with_nonzero_components_leaves_total_coverage_false() {
+        let ledger = UsageLedger::default();
+        let attempt = ledger.begin("m");
+        let receipt = attempt.receipt();
+        let recorded = attempt.record_json(
+            r#"{"usage":{"prompt_tokens":30,"completion_tokens":20,"total_tokens":0}}"#,
+        );
+        assert!(recorded.is_some());
+        attempt.complete();
+
+        let snap = &ledger.attempts()[0];
+        assert_eq!(
+            snap.reported_fields,
+            UsageCoverage {
+                prompt: true,
+                completion: true,
+                total: false,
+            }
+        );
+        assert_eq!(snap.raw_usage.as_ref().unwrap().total_tokens, 0);
+        // Budget ledger still charges derived 50 toward caps while total coverage stays false.
+        assert_eq!(snap.usage.as_ref().unwrap().total_tokens, 50);
+        assert_eq!(ledger.budget_charged_tokens(), 50);
+        // Public wire usage leaves total_tokens at 0 so Usage::is_reconciled() stays false.
+        let public_usage = aggregate_receipts(&[receipt]);
+        assert_eq!(public_usage.prompt_tokens, 30);
+        assert_eq!(public_usage.completion_tokens, 20);
+        assert_eq!(public_usage.total_tokens, 0);
+        assert!(!public_usage.is_reconciled());
+    }
+
+    #[test]
+    fn redact_and_bound_preview_scrubs_secrets_urls_flags_and_bounds_on_utf8_boundaries() {
+        let payload = concat!(
+            "auth=Bearer tok_secret_98765 ",
+            "openai=sk-proj-1234567890abcdef ",
+            "gh=ghp_1234567890abcdef1234 ",
+            "url=https://user:secret@host.example/v1?api_key=xyz&token=abc&model=qwen ",
+            "cli=--token=secret123 --api-key supersecret456 ",
+            "こんにちは🔥",
+        );
+        let full = redact_and_bound_preview(payload, 500);
+        for leaked in [
+            "tok_secret_98765",
+            "1234567890abcdef",
+            "user:secret",
+            "secret@",
+            "api_key=xyz",
+            "token=abc",
+            "secret123",
+            "supersecret456",
+        ] {
+            assert!(
+                !full.contains(leaked),
+                "expected `{leaked}` to be redacted, got: {full}"
+            );
+        }
+        assert!(full.contains("host.example/v1"), "{full}");
+        assert!(full.contains("model=qwen"), "{full}");
+        assert!(full.contains("[REDACTED]"), "{full}");
+        assert!(!full.ends_with("…[truncated]"), "{full}");
+
+        // Multi-byte UTF-8 boundary truncation must never panic and must end with `…[truncated]`.
+        let utf8_long = format!("prefix {} sk-secret1234567890", "🔥こんにちは".repeat(40));
+        let bounded = redact_and_bound_preview(&utf8_long, 32);
+        assert!(bounded.ends_with("…[truncated]"), "{bounded}");
+        assert!(!bounded.contains("secret1234567890"), "{bounded}");
+
+        let argv = vec![
+            "--token=secret123".to_string(),
+            "--api-key".to_string(),
+            "sk-live-secret999".to_string(),
+            "https://user:secret@host/v1?api_key=xyz".to_string(),
+            "-H".to_string(),
+            "Authorization: Bearer topsecretbearer".to_string(),
+        ];
+        let scrubbed_argv = redact_command_args_for_log(&argv);
+        let joined = format!("{scrubbed_argv:?}");
+        for leaked in [
+            "secret123",
+            "secret999",
+            "user:secret",
+            "api_key=xyz",
+            "topsecretbearer",
+        ] {
+            assert!(!joined.contains(leaked), "leaked `{leaked}` in {joined}");
+        }
+        assert!(joined.contains("[REDACTED]"), "{joined}");
+    }
+
+    #[test]
+    fn redact_json_value_secrets_and_extended_patterns_cover_all_credential_shapes() {
+        let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAA=\n-----END OPENSSH PRIVATE KEY-----";
+        let val = serde_json::json!({
+            "api_key": "raw_api_key_secret",
+            "token": "raw_token_secret",
+            "secret": "raw_secret_val",
+            "password": "raw_password_val",
+            "authorization": "Basic dXNlcjpzZWNyZXRwYXNz",
+            "cookie": "sid=cookie_secret_123",
+            "set-cookie": "session=set_cookie_secret_456; HttpOnly",
+            "access_set": {
+                "target": "vault",
+                "value": "access_set_super_secret_789"
+            },
+            "env": {
+                "RUST_LOG": "info",
+                "CUSTOM_PROVIDER_SECRET": "env_secret_abc",
+                "BRAVE_API": "env_secret_def"
+            },
+            "headers": {
+                "Content-Type": "application/json",
+                "X-Custom-Auth": "custom_hdr_secret",
+                "Authorization": "Bearer bearer_hdr_secret"
+            },
+            "args": ["--client-secret", "split_client_secret_99", "-H", "X-Token: hdr_arg_secret"],
+            "key": "Enter",
+            "inline": format!(
+                "url=https://admin:pass123@api.local:8443/v1?apikey=qk1&x-api-key=qk2&sig=qk3&client_secret=qk4&bearer=qk5 \
+                 hf=hf_AbCdEfGhIjKlMnOpQr12345 pat=github_pat_11ABCDEF0123456789_secret \
+                 gho=gho_1234567890abcdef aws=AKIAIOSFODNN7EXAMPLE \
+                 slack=xoxb-1234567890-abcdef basic=Basic dXNlcjpwYXNzMTIz \
+                 pem={pem}"
+            )
+        });
+
+        let redacted = redact_json_value_secrets(&val);
+        assert_eq!(redacted["key"], "Enter", "UI keyboard key must stay intact");
+        assert_eq!(redacted["env"]["RUST_LOG"], "info");
+        assert_eq!(redacted["headers"]["Content-Type"], "application/json");
+        assert_eq!(redacted["access_set"]["target"], "vault");
+        assert_eq!(redacted["access_set"]["value"], "[REDACTED]");
+
+        let serialized = redacted.to_string();
+        for leaked in [
+            "raw_api_key_secret",
+            "raw_token_secret",
+            "raw_secret_val",
+            "raw_password_val",
+            "dXNlcjpzZWNyZXRwYXNz",
+            "cookie_secret_123",
+            "set_cookie_secret_456",
+            "access_set_super_secret_789",
+            "env_secret_abc",
+            "env_secret_def",
+            "custom_hdr_secret",
+            "bearer_hdr_secret",
+            "split_client_secret_99",
+            "hdr_arg_secret",
+            "admin:pass123",
+            "qk1",
+            "qk2",
+            "qk3",
+            "qk4",
+            "qk5",
+            "hf_AbCdEfGhIjKlMnOpQr12345",
+            "github_pat_11ABCDEF0123456789_secret",
+            "gho_1234567890abcdef",
+            "AKIAIOSFODNN7EXAMPLE",
+            "xoxb-1234567890-abcdef",
+            "dXNlcjpwYXNzMTIz",
+            "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAA=",
+        ] {
+            assert!(
+                !serialized.contains(leaked),
+                "expected `{leaked}` to be redacted, got: {serialized}"
+            );
+        }
+
+        // Plain English "Basic validation" must not false-positive.
+        let prose = redact_and_bound_preview("Basic validation passed for hf_hub", 200);
+        assert_eq!(prose, "Basic validation passed for hf_hub");
     }
 }

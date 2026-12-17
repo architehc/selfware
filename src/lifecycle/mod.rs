@@ -49,7 +49,7 @@ pub use resource::{
     table as resource_table, ResourceEvent, ResourceKind, ResourceMachine, ResourceState,
 };
 pub use task::{table as task_table, TaskEvent, TaskMachine, TaskState};
-pub use tracked::Tracked;
+pub use tracked::{ApplyError, Tracked};
 
 use serde::{Deserialize, Serialize};
 
@@ -90,8 +90,8 @@ pub trait Label {
     fn label(&self) -> &'static str;
 }
 
-/// An event the current state refuses. Returned by [`Machine::next`] and
-/// [`Tracked::apply`]; the state is left unchanged.
+/// An event the current state refuses. Returned by [`Machine::next`] (and wrapped
+/// in [`ApplyError::Invalid`] by [`Tracked::apply`]); the state is left unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("invalid {entity} transition: event `{event}` is refused in state `{from}`")]
 pub struct InvalidTransition {

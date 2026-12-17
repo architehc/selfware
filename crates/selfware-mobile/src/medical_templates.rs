@@ -4374,12 +4374,15 @@ pub fn select_clinical_model_tier(probe: &ClinicalTierProbeInput) -> ClinicalMod
         platform: to_mobile_platform(&probe.platform),
         total_ram_mb: probe.total_ram_mb,
         available_ram_mb: effective_avail_mb,
+        ram_measured: effective_avail_mb > 0,
         performance_cores: 2,
         efficiency_cores: 4,
         has_metal: is_apple_mobile,
         has_vulkan: matches!(parsed_platform, Some(Ok(NormalizedPlatform::Android))),
         thermal_state: probe.thermal_state,
+        thermal_measured: true,
         low_power_mode: false,
+        low_power_measured: false,
         privacy_mode: PrivacyMode::SovereignDeviceOnly,
     };
     let plan = plan_mobile_runtime(&profile);

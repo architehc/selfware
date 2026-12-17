@@ -14,6 +14,15 @@ const SELFWARE_CONTEXT_SERVER_ID: &str = "selfware";
 const SELFWARE_SERVER_ID: &str = "selfware";
 const GRAPH_COMMAND: &str = "selfware-graph";
 const DEFAULT_GRAPH_FORMAT: &str = "mermaid";
+const BARE_BINARY_NAME: &str = "selfware";
+
+fn default_external_candidates() -> [String; 3] {
+    [
+        "/opt/homebrew/bin/selfware".to_string(),
+        "/usr/local/bin/selfware".to_string(),
+        "/usr/bin/selfware".to_string(),
+    ]
+}
 
 struct SelfwareExtension {
     cached_binary_path: Option<String>,
@@ -28,61 +37,164 @@ impl SelfwareExtension {
         }
     }
 
-    fn resolve_binary(
+    fn selfware_binary_path(
         &mut self,
         worktree: &Worktree,
+        command_path: Option<&str>,
         settings: Option<&serde_json::Value>,
-    ) -> std::result::Result<String, String> {
+    ) -> std::result::Result<ResolvedBinary, String> {
         let root = worktree.root_path();
-        if self.cached_worktree_root.as_deref() != Some(&root) {
-            self.cached_worktree_root = Some(root.clone());
+        let candidates = default_external_candidates();
+        self.resolve_binary_with(
+            &root,
+            command_path,
+            settings,
+            || worktree.which(BARE_BINARY_NAME),
+            &candidates,
+            binary_exists,
+        )
+    }
+
+    fn resolve_binary_with(
+        &mut self,
+        worktree_root: &str,
+        command_path: Option<&str>,
+        settings: Option<&serde_json::Value>,
+        which_fn: impl FnOnce() -> Option<String>,
+        external_candidates: &[String],
+        exists_fn: impl Fn(&str) -> bool,
+    ) -> std::result::Result<ResolvedBinary, String> {
+        if let Err(err) = validate_worktree_root(worktree_root) {
+            self.cached_worktree_root = None;
+            self.cached_binary_path = None;
+            return Err(err);
+        }
+
+        if self.cached_worktree_root.as_deref() != Some(worktree_root) {
+            self.cached_worktree_root = Some(worktree_root.to_string());
             self.cached_binary_path = None;
         }
 
-        if let Some(path) = settings
-            .and_then(serde_json::Value::as_object)
-            .and_then(|config| config.get("binary_path"))
-            .and_then(|value| value.as_str())
-        {
-            self.cached_binary_path = Some(path.to_string());
-            return Ok(path.to_string());
+        let allow_worktree_binary = allow_worktree_binary_from_settings(settings);
+        let explicit_path = command_path
+            .map(str::to_string)
+            .or_else(|| binary_path_from_settings(settings));
+
+        if let Some(path) = explicit_path {
+            if !is_safe_trusted_binary_path(&path, worktree_root, allow_worktree_binary) {
+                return Err(untrusted_binary_path_error(&path, worktree_root));
+            }
+            let cacheable = is_safe_trusted_binary_path(&path, worktree_root, false);
+            if cacheable {
+                self.cached_binary_path = Some(path.clone());
+            } else {
+                self.cached_binary_path = None;
+            }
+            return Ok(ResolvedBinary { path, cacheable });
         }
 
-        if let Some(path) = &self.cached_binary_path {
-            return Ok(path.clone());
+        if let Some(cached) = &self.cached_binary_path {
+            if is_safe_trusted_binary_path(cached, worktree_root, false) {
+                return Ok(ResolvedBinary {
+                    path: cached.clone(),
+                    cacheable: true,
+                });
+            }
+            self.cached_binary_path = None;
         }
 
-        let resolved = pick_binary(
-            worktree.which("selfware"),
-            &local_build_candidates(&root),
-            binary_exists,
-        );
+        let resolved = pick_binary(worktree_root, which_fn(), external_candidates, exists_fn)?;
         if resolved.cacheable {
             self.cached_binary_path = Some(resolved.path.clone());
         }
-        Ok(resolved.path)
+        Ok(resolved)
     }
 
     fn resolve_project_binary(
         &mut self,
+        worktree_present: bool,
         command_path: Option<&str>,
         settings: Option<&serde_json::Value>,
-    ) -> std::result::Result<String, String> {
-        if let Some(path) = command_path {
-            self.cached_binary_path = Some(path.to_string());
-            return Ok(path.to_string());
+    ) -> std::result::Result<ResolvedBinary, String> {
+        let candidates = default_external_candidates();
+        self.resolve_project_binary_with(
+            worktree_present,
+            command_path,
+            settings,
+            &candidates,
+            binary_exists,
+        )
+    }
+
+    fn resolve_project_binary_with(
+        &mut self,
+        worktree_present: bool,
+        command_path: Option<&str>,
+        settings: Option<&serde_json::Value>,
+        external_candidates: &[String],
+        exists_fn: impl Fn(&str) -> bool,
+    ) -> std::result::Result<ResolvedBinary, String> {
+        let allow_worktree_binary = allow_worktree_binary_from_settings(settings);
+        let explicit_path = command_path
+            .map(str::to_string)
+            .or_else(|| binary_path_from_settings(settings));
+
+        if worktree_present || self.cached_worktree_root.is_some() {
+            let worktree_root = self.cached_worktree_root.clone().unwrap_or_default();
+            validate_worktree_root(&worktree_root)?;
+
+            if let Some(path) = explicit_path {
+                if !is_safe_trusted_binary_path(&path, &worktree_root, allow_worktree_binary) {
+                    return Err(untrusted_binary_path_error(&path, &worktree_root));
+                }
+                let cacheable = is_safe_trusted_binary_path(&path, &worktree_root, false);
+                if cacheable {
+                    self.cached_binary_path = Some(path.clone());
+                } else {
+                    self.cached_binary_path = None;
+                }
+                return Ok(ResolvedBinary { path, cacheable });
+            }
+
+            if let Some(cached) = &self.cached_binary_path {
+                if is_safe_trusted_binary_path(cached, &worktree_root, false) {
+                    return Ok(ResolvedBinary {
+                        path: cached.clone(),
+                        cacheable: true,
+                    });
+                }
+                self.cached_binary_path = None;
+            }
+
+            let resolved = pick_binary(&worktree_root, None, external_candidates, exists_fn)?;
+            if resolved.cacheable {
+                self.cached_binary_path = Some(resolved.path.clone());
+            }
+            return Ok(resolved);
         }
 
-        if let Some(path) = binary_path_from_settings(settings) {
-            self.cached_binary_path = Some(path.clone());
-            return Ok(path);
+        // Worktree-free window: only global user settings apply, and bare/relative/dotdot paths
+        // remain strictly forbidden.
+        if let Some(path) = explicit_path {
+            if !is_valid_executable_abs_path(&path) {
+                return Err(untrusted_binary_path_error(&path, ""));
+            }
+            return Ok(ResolvedBinary {
+                path,
+                cacheable: false,
+            });
         }
 
-        if let Some(path) = &self.cached_binary_path {
-            return Ok(path.clone());
+        for candidate in external_candidates {
+            if is_valid_executable_abs_path(candidate) && exists_fn(candidate) {
+                return Ok(ResolvedBinary {
+                    path: candidate.clone(),
+                    cacheable: false,
+                });
+            }
         }
 
-        Ok("selfware".to_string())
+        Err(no_verified_external_binary_error(""))
     }
 
     fn graph_output(
@@ -90,10 +202,15 @@ impl SelfwareExtension {
         args: Vec<String>,
         worktree: &Worktree,
     ) -> std::result::Result<SlashCommandOutput, String> {
-        let settings = LspSettings::for_worktree(SELFWARE_SERVER_ID, worktree)
-            .ok()
-            .and_then(|s| s.settings);
-        let binary = self.resolve_binary(worktree, settings.as_ref())?;
+        let lsp_settings = LspSettings::for_worktree(SELFWARE_SERVER_ID, worktree).ok();
+        let command_path = lsp_settings
+            .as_ref()
+            .and_then(|s| s.binary.as_ref())
+            .and_then(|b| b.path.as_deref());
+        let settings = lsp_settings.as_ref().and_then(|s| s.settings.as_ref());
+        let binary = self
+            .selfware_binary_path(worktree, command_path, settings)?
+            .path;
 
         let (format, focus) = parse_graph_args(args);
         let mut command = process::Command::new(binary)
@@ -169,11 +286,16 @@ impl zed::Extension for SelfwareExtension {
         language_server_id: &LanguageServerId,
         worktree: &zed::Worktree,
     ) -> Result<zed::Command> {
-        let settings = LspSettings::for_worktree(language_server_id.as_ref(), worktree)
-            .ok()
-            .and_then(|s| s.settings);
-        let binary = self.resolve_binary(worktree, settings.as_ref())?;
-        let env = SelfwareExtension::base_env(settings.as_ref());
+        let lsp_settings = LspSettings::for_worktree(language_server_id.as_ref(), worktree).ok();
+        let command_path = lsp_settings
+            .as_ref()
+            .and_then(|s| s.binary.as_ref())
+            .and_then(|b| b.path.as_deref());
+        let settings = lsp_settings.as_ref().and_then(|s| s.settings.as_ref());
+        let binary = self
+            .selfware_binary_path(worktree, command_path, settings)?
+            .path;
+        let env = SelfwareExtension::base_env(settings);
 
         Ok(zed::Command {
             command: binary,
@@ -224,10 +346,13 @@ impl zed::Extension for SelfwareExtension {
         let settings = ContextServerSettings::for_project(context_server_id.as_ref(), project).ok();
         let command_settings = settings.as_ref().and_then(|s| s.command.as_ref());
         let server_settings = settings.as_ref().and_then(|s| s.settings.as_ref());
-        let binary = self.resolve_project_binary(
-            command_settings.and_then(|command| command.path.as_deref()),
-            server_settings,
-        )?;
+        let binary = self
+            .resolve_project_binary(
+                !project.worktree_ids().is_empty(),
+                command_settings.and_then(|command| command.path.as_deref()),
+                server_settings,
+            )?
+            .path;
 
         let args = command_settings
             .and_then(|command| command.arguments.clone())
@@ -261,7 +386,7 @@ impl zed::Extension for SelfwareExtension {
 
         Ok(Some(ContextServerConfiguration {
             installation_instructions:
-                "Build `selfware` locally or point `context_servers.selfware.command.path` at the binary.".to_string(),
+                "Install `selfware` on your system PATH (e.g. `~/.local/bin/selfware` or `/usr/local/bin/selfware`), or point `context_servers.selfware.command.path` at an absolute binary path outside the opened worktree.".to_string(),
             settings_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -275,7 +400,12 @@ impl zed::Extension for SelfwareExtension {
                     },
                     "binary_path": {
                         "type": "string",
-                        "description": "Optional path to the `selfware` binary if you are not overriding command.path."
+                        "description": "Optional absolute path to a trusted `selfware` binary outside the opened worktree."
+                    },
+                    "allow_worktree_binary": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Explicitly permit an absolute `binary_path` inside the opened worktree (unsafe for untrusted repositories)."
                     }
                 },
                 "additionalProperties": false
@@ -344,71 +474,243 @@ impl zed::Extension for SelfwareExtension {
     }
 }
 
-/// Bare command name used when no concrete binary was found: the host
-/// resolves it against PATH at spawn time.
-const PATH_FALLBACK: &str = "selfware";
-
-/// Outcome of binary resolution.
-#[derive(Debug, PartialEq, Eq)]
+/// Outcome of verified binary resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedBinary {
     path: String,
-    /// Only a path that was verified to exist may be cached. The bare PATH
-    /// fallback is never cached, so a later `cargo build` in the worktree is
-    /// picked up on the next resolution instead of being shadowed forever.
+    /// Only a concrete verified path outside the opened worktree may be cached.
     cacheable: bool,
 }
 
-/// Worktree-local build outputs, in preference order.
-fn local_build_candidates(root: &str) -> [String; 2] {
-    [
-        format!("{root}/target/debug/selfware"),
-        format!("{root}/target/release/selfware"),
-    ]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PathRootKind {
+    Unix,
+    WindowsDrive(char),
+    WindowsUnc,
 }
 
-/// Pick the binary to launch.
-///
-/// Order: a PATH hit reported by the worktree shell (`which`, already an
-/// existence check), then worktree-local `target/debug` / `target/release`
-/// builds — each only if `exists` confirms it — then the bare `selfware`
-/// PATH fallback. Previously the first local candidate was returned (and
-/// cached) unconditionally, so a release-only build or a PATH install
-/// resolved to a non-existent `target/debug/selfware`.
-fn pick_binary(
-    which_hit: Option<String>,
-    local_candidates: &[String],
-    exists: impl Fn(&str) -> bool,
-) -> ResolvedBinary {
-    if let Some(path) = which_hit {
-        return ResolvedBinary {
-            path,
-            cacheable: true,
-        };
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NormalizedAbsPath {
+    root: PathRootKind,
+    segments: Vec<String>,
+}
+
+fn parse_abs_path(raw: &str, reject_dotdot: bool) -> Option<NormalizedAbsPath> {
+    if raw.is_empty() || raw != raw.trim() || raw.contains('\0') {
+        return None;
     }
-    for candidate in local_candidates {
-        if exists(candidate) {
-            return ResolvedBinary {
-                path: candidate.clone(),
+
+    let bytes = raw.as_bytes();
+    let (root, rest) = if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
+    {
+        (
+            PathRootKind::WindowsDrive((bytes[0] as char).to_ascii_lowercase()),
+            &raw[3..],
+        )
+    } else if let Some(stripped) = raw.strip_prefix("\\\\") {
+        (PathRootKind::WindowsUnc, stripped)
+    } else if let Some(stripped) = raw.strip_prefix('/') {
+        (PathRootKind::Unix, stripped)
+    } else {
+        // Relative path (including `./...`, `../...`, `target/...`, `C:rel`, or single `\rel`).
+        return None;
+    };
+
+    let mut segments = Vec::new();
+    for seg in rest.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if reject_dotdot {
+                return None;
+            }
+            segments.pop();
+            continue;
+        }
+        segments.push(seg.to_string());
+    }
+
+    // A UNC path needs at least `<server>/<share>`.
+    if root == PathRootKind::WindowsUnc && segments.len() < 2 {
+        return None;
+    }
+
+    Some(NormalizedAbsPath { root, segments })
+}
+
+fn is_path_inside_or_equal(candidate: &NormalizedAbsPath, worktree: &NormalizedAbsPath) -> bool {
+    let case_insensitive = match (&candidate.root, &worktree.root) {
+        (PathRootKind::Unix, PathRootKind::Unix) => false,
+        (PathRootKind::WindowsDrive(c_drive), PathRootKind::WindowsDrive(w_drive)) => {
+            if c_drive != w_drive {
+                return false;
+            }
+            true
+        }
+        (PathRootKind::WindowsUnc, PathRootKind::WindowsUnc)
+        | (PathRootKind::Unix, PathRootKind::WindowsUnc) => true,
+        _ => return false,
+    };
+
+    if candidate.segments.len() < worktree.segments.len() {
+        return false;
+    }
+
+    worktree
+        .segments
+        .iter()
+        .zip(candidate.segments.iter())
+        .all(|(w, c)| {
+            if case_insensitive {
+                w.to_lowercase() == c.to_lowercase()
+            } else {
+                w == c
+            }
+        })
+}
+
+fn validate_worktree_root(worktree_root: &str) -> std::result::Result<NormalizedAbsPath, String> {
+    if worktree_root.trim().is_empty()
+        || worktree_root != worktree_root.trim()
+        || worktree_root.contains('\0')
+    {
+        return Err(
+            "Refusing to resolve selfware binary: opened worktree root is empty or unverified. \
+             Open an absolute local worktree directory before launching Selfware LSP, graph, or MCP."
+                .to_string(),
+        );
+    }
+
+    parse_abs_path(worktree_root, true).ok_or_else(|| {
+        format!(
+            "Refusing to resolve selfware binary: worktree root '{worktree_root}' is not a canonical absolute path."
+        )
+    })
+}
+
+fn parse_executable_abs_path(candidate: &str) -> Option<NormalizedAbsPath> {
+    if candidate.is_empty()
+        || candidate != candidate.trim()
+        || candidate.contains('\0')
+        || candidate == BARE_BINARY_NAME
+    {
+        return None;
+    }
+
+    let candidate_norm = parse_abs_path(candidate, true)?;
+
+    // Require a concrete executable leaf segment (never `/` or `C:\` or `\\server\share`).
+    let min_leaf_segments = if candidate_norm.root == PathRootKind::WindowsUnc {
+        3
+    } else {
+        1
+    };
+    if candidate_norm.segments.len() < min_leaf_segments {
+        return None;
+    }
+
+    Some(candidate_norm)
+}
+
+fn is_valid_executable_abs_path(candidate: &str) -> bool {
+    parse_executable_abs_path(candidate).is_some()
+}
+
+/// Validate whether `candidate` is a trusted `selfware` binary path for `worktree_root`.
+///
+/// Rejects empty strings, bare `"selfware"`, relative paths, any path containing `..`
+/// segments, bare filesystem roots, empty or non-absolute `worktree_root`, and any path
+/// inside or equal to `worktree_root` unless `allow_worktree_binary` is explicitly `true`.
+pub(crate) fn is_safe_trusted_binary_path(
+    candidate: &str,
+    worktree_root: &str,
+    allow_worktree_binary: bool,
+) -> bool {
+    let Some(candidate_norm) = parse_executable_abs_path(candidate) else {
+        return false;
+    };
+
+    let Ok(worktree_norm) = validate_worktree_root(worktree_root) else {
+        // Fail closed whenever the worktree root is empty, relative, or malformed.
+        return false;
+    };
+
+    if is_path_inside_or_equal(&candidate_norm, &worktree_norm) {
+        // Equal to the worktree directory itself can never be a valid executable file.
+        if candidate_norm.segments.len() == worktree_norm.segments.len() {
+            return false;
+        }
+        return allow_worktree_binary;
+    }
+
+    true
+}
+
+fn untrusted_binary_path_error(candidate: &str, worktree_root: &str) -> String {
+    let root_hint = if worktree_root.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" (opened worktree: '{worktree_root}')")
+    };
+    format!(
+        "Refusing untrusted selfware binary path '{candidate}'{root_hint}. \
+         Install `selfware` on your system PATH outside the repository (e.g. `/opt/homebrew/bin/selfware` or `/usr/local/bin/selfware`), \
+         or configure an absolute `binary_path` without `..` segments outside the opened worktree \
+         (set `\"allow_worktree_binary\": true` alongside an explicit absolute `\"binary_path\"` only for trusted repositories)."
+    )
+}
+
+fn no_verified_external_binary_error(worktree_root: &str) -> String {
+    let root_hint = if worktree_root.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" outside opened worktree '{worktree_root}'")
+    };
+    format!(
+        "No verified external `selfware` binary found{root_hint}; refusing bare `selfware` PATH fallback. \
+         Install `selfware` to an absolute system path outside the repository (e.g. `/opt/homebrew/bin/selfware` or `/usr/local/bin/selfware`), \
+         or configure an explicit absolute `binary_path` in Zed settings."
+    )
+}
+
+/// Pick the binary to launch without ever trusting, probing, or falling back to
+/// binaries inside `worktree_root` or an unverified bare `"selfware"` PATH lookup.
+///
+/// Order: a verified absolute external PATH hit reported by `which` (outside `worktree_root`),
+/// then any verified absolute external candidates confirmed by `exists` (never called on
+/// relative or worktree-interior paths). Fails closed when neither yields a trusted binary.
+fn pick_binary(
+    worktree_root: &str,
+    which_hit: Option<String>,
+    external_candidates: &[String],
+    exists: impl Fn(&str) -> bool,
+) -> std::result::Result<ResolvedBinary, String> {
+    validate_worktree_root(worktree_root)?;
+
+    if let Some(path) = which_hit {
+        if is_safe_trusted_binary_path(&path, worktree_root, false) {
+            return Ok(ResolvedBinary {
+                path,
                 cacheable: true,
-            };
+            });
         }
     }
-    ResolvedBinary {
-        path: PATH_FALLBACK.to_string(),
-        cacheable: false,
+    for candidate in external_candidates {
+        if is_safe_trusted_binary_path(candidate, worktree_root, false) && exists(candidate) {
+            return Ok(ResolvedBinary {
+                path: candidate.clone(),
+                cacheable: true,
+            });
+        }
     }
+    Err(no_verified_external_binary_error(worktree_root))
 }
 
-/// Existence probe usable from the WASM sandbox.
-///
-/// `std::fs` cannot see the worktree from inside the wasm32-wasip1 sandbox
-/// (only the extension's own work directory is preopened), and
-/// `Worktree::read_text_file` only reads UTF-8 text relative to the root, so
-/// it cannot tell a missing binary from a present one. The extension already
-/// holds the `process:exec` capability, so spawn the candidate with
-/// `--version`: the host returns `Err` when the file cannot be spawned (not
-/// found / not executable) and `Ok` — whatever the exit status — when it
-/// exists and ran.
+/// Existence probe usable from the WASM sandbox for trusted external paths only.
 fn binary_exists(path: &str) -> bool {
     process::Command::new(path)
         .arg("--version")
@@ -464,6 +766,14 @@ fn binary_path_from_settings(settings: Option<&serde_json::Value>) -> Option<Str
         .map(str::to_string)
 }
 
+fn allow_worktree_binary_from_settings(settings: Option<&serde_json::Value>) -> bool {
+    settings
+        .and_then(serde_json::Value::as_object)
+        .and_then(|config| config.get("allow_worktree_binary"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 fn endpoint_from_settings(settings: Option<&serde_json::Value>) -> Option<String> {
     settings
         .and_then(serde_json::Value::as_object)
@@ -492,36 +802,408 @@ zed::register_extension!(SelfwareExtension);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
-    fn locals() -> [String; 2] {
-        local_build_candidates("/ws")
+    fn hostile_worktree_builds() -> [String; 2] {
+        [
+            "/ws/target/debug/selfware".to_string(),
+            "/ws/target/release/selfware".to_string(),
+        ]
     }
 
     #[test]
     fn which_hit_wins_and_is_cached() {
-        let r = pick_binary(Some("/usr/bin/selfware".into()), &locals(), |_| true);
+        let r = pick_binary("/ws", Some("/usr/bin/selfware".into()), &[], |_| true)
+            .expect("verified external which hit should succeed");
         assert_eq!(r.path, "/usr/bin/selfware");
         assert!(r.cacheable);
     }
 
+    // Rule-2 tightening (P1 #6a): worktree-local debug/release builds are never probed
+    // or executed, and resolution fails closed rather than falling back to bare `"selfware"`.
     #[test]
     fn missing_debug_build_falls_through_to_release() {
-        let r = pick_binary(None, &locals(), |p| p == "/ws/target/release/selfware");
-        assert_eq!(r.path, "/ws/target/release/selfware");
-        assert!(r.cacheable);
+        let probes = Cell::new(0usize);
+        let r_hostile = pick_binary("/ws", None, &hostile_worktree_builds(), |_| {
+            probes.set(probes.get() + 1);
+            true
+        });
+        assert_eq!(probes.get(), 0);
+        let err = r_hostile
+            .expect_err("hostile worktree candidates without external binary must fail closed");
+        assert!(err.contains("refusing bare `selfware` PATH fallback"));
+
+        let external = [
+            "/opt/selfware/debug/selfware".to_string(),
+            "/opt/selfware/release/selfware".to_string(),
+        ];
+        let r_ext = pick_binary("/ws", None, &external, |p| {
+            p == "/opt/selfware/release/selfware"
+        })
+        .expect("verified external release candidate should succeed");
+        assert_eq!(r_ext.path, "/opt/selfware/release/selfware");
+        assert!(r_ext.cacheable);
     }
 
+    // Rule-2 tightening (P1 #6a): worktree-local debug build is refused with zero probe
+    // invocations and fails closed; external trusted candidates preserve preference order.
     #[test]
     fn existing_debug_build_is_preferred() {
-        let r = pick_binary(None, &locals(), |_| true);
-        assert_eq!(r.path, "/ws/target/debug/selfware");
-        assert!(r.cacheable);
+        let probes = Cell::new(0usize);
+        let r_hostile = pick_binary("/ws", None, &hostile_worktree_builds(), |_| {
+            probes.set(probes.get() + 1);
+            true
+        });
+        assert_eq!(probes.get(), 0);
+        assert!(r_hostile.is_err());
+
+        let external = [
+            "/opt/selfware/debug/selfware".to_string(),
+            "/opt/selfware/release/selfware".to_string(),
+        ];
+        let r_ext = pick_binary("/ws", None, &external, |_| true)
+            .expect("verified external debug candidate should succeed");
+        assert_eq!(r_ext.path, "/opt/selfware/debug/selfware");
+        assert!(r_ext.cacheable);
+    }
+
+    // Rule-2 tightening (P1 #6a): when no verified external binary exists, resolution
+    // fails closed instead of returning an unverified bare `"selfware"` PATH fallback.
+    #[test]
+    fn nothing_found_fails_closed_without_path_fallback() {
+        let err = pick_binary("/ws", None, &[], |_| false)
+            .expect_err("missing external binary must fail closed instead of bare PATH fallback");
+        assert!(err.contains("No verified external `selfware` binary found"));
+        assert!(err.contains("refusing bare `selfware` PATH fallback"));
     }
 
     #[test]
-    fn nothing_found_uses_uncached_path_fallback() {
-        let r = pick_binary(None, &locals(), |_| false);
-        assert_eq!(r.path, PATH_FALLBACK);
-        assert!(!r.cacheable, "the bare PATH fallback must never be cached");
+    fn hostile_worktree_never_probes_local_builds_or_worktree_which() {
+        let probe_invocations = Cell::new(0usize);
+        let mut ext = SelfwareExtension::new();
+
+        // Hostile checkout has /ws/target/debug/selfware, /ws/target/release/selfware,
+        // AND worktree.which("selfware") == Some("/ws/bin/selfware") (e.g. via .envrc PATH=.).
+        let err = ext
+            .resolve_binary_with(
+                "/ws",
+                None,
+                None,
+                || Some("/ws/bin/selfware".to_string()),
+                &hostile_worktree_builds(),
+                |_| {
+                    probe_invocations.set(probe_invocations.get() + 1);
+                    true
+                },
+            )
+            .expect_err(
+                "hostile worktree discovery without verified external binary must fail closed",
+            );
+
+        assert_eq!(
+            probe_invocations.get(),
+            0,
+            "exists (--version) must NEVER be invoked on any /ws/... binary"
+        );
+        assert!(err.contains("refusing bare `selfware` PATH fallback"));
+        assert_eq!(ext.cached_binary_path, None);
+
+        // Even if settings sets `"allow_worktree_binary": true` WITHOUT an explicit `binary_path`,
+        // worktree.which("selfware") inside `/ws` must STILL be rejected and fail closed.
+        let settings_allow_only = serde_json::json!({ "allow_worktree_binary": true });
+        let err_allow_only = ext
+            .resolve_binary_with(
+                "/ws",
+                None,
+                Some(&settings_allow_only),
+                || Some("/ws/bin/selfware".to_string()),
+                &hostile_worktree_builds(),
+                |_| {
+                    probe_invocations.set(probe_invocations.get() + 1);
+                    true
+                },
+            )
+            .expect_err("allow_worktree_binary without explicit binary_path must fail closed");
+        assert_eq!(probe_invocations.get(), 0);
+        assert!(err_allow_only.contains("refusing bare `selfware` PATH fallback"));
+        assert_eq!(ext.cached_binary_path, None);
+    }
+
+    #[test]
+    fn bare_selfware_path_fallback_is_refused_everywhere() {
+        assert!(!is_safe_trusted_binary_path("selfware", "/ws", false));
+        assert!(!is_safe_trusted_binary_path("selfware", "/ws", true));
+
+        assert!(pick_binary("/ws", Some("selfware".into()), &[], |_| true).is_err());
+        assert!(pick_binary("/ws", None, &["selfware".to_string()], |_| true).is_err());
+
+        let mut ext = SelfwareExtension::new();
+        let settings = serde_json::json!({
+            "binary_path": "selfware",
+            "allow_worktree_binary": true
+        });
+        assert!(ext
+            .resolve_binary_with("/ws", None, Some(&settings), || None, &[], |_| true)
+            .is_err());
+        assert!(ext
+            .resolve_binary_with("/ws", Some("selfware"), None, || None, &[], |_| true)
+            .is_err());
+
+        ext.cached_worktree_root = Some("/ws".to_string());
+        assert!(ext
+            .resolve_project_binary_with(true, Some("selfware"), None, &[], |_| false)
+            .is_err());
+        assert!(ext
+            .resolve_project_binary_with(true, None, Some(&settings), &[], |_| false)
+            .is_err());
+        assert!(ext
+            .resolve_project_binary_with(false, Some("selfware"), None, &[], |_| false)
+            .is_err());
+    }
+
+    #[test]
+    fn empty_and_relative_worktree_roots_fail_closed_in_lsp_graph_and_mcp() {
+        let invalid_roots = [
+            "",
+            "   ",
+            "\t",
+            ".",
+            "./ws",
+            "../ws",
+            "ws",
+            "workspace/sub",
+            "/ws/../escape",
+            "C:relative\\repo",
+            "\\relative\\repo",
+            "\\\\server_only",
+        ];
+
+        for bad_root in invalid_roots {
+            assert!(
+                validate_worktree_root(bad_root).is_err(),
+                "expected worktree root '{bad_root}' to be rejected"
+            );
+            assert!(!is_safe_trusted_binary_path(
+                "/usr/local/bin/selfware",
+                bad_root,
+                false
+            ));
+            assert!(!is_safe_trusted_binary_path(
+                "/usr/local/bin/selfware",
+                bad_root,
+                true
+            ));
+
+            let mut ext = SelfwareExtension::new();
+            let err = ext
+                .resolve_binary_with(
+                    bad_root,
+                    Some("/usr/local/bin/selfware"),
+                    None,
+                    || Some("/usr/local/bin/selfware".to_string()),
+                    &["/usr/local/bin/selfware".to_string()],
+                    |_| true,
+                )
+                .expect_err(&format!(
+                    "resolve_binary_with must fail closed for invalid worktree_root '{bad_root}'"
+                ));
+            assert!(err.contains("worktree root"));
+
+            // MCP context server with a worktree present and empty/invalid cached root must fail closed,
+            // even if an explicit binary_path (e.g. from hostile .zed/settings.json) is supplied.
+            let mut mcp_ext = SelfwareExtension::new();
+            mcp_ext.cached_worktree_root = Some(bad_root.to_string());
+            let mcp_settings = serde_json::json!({
+                "binary_path": "/ws/evil-selfware",
+                "allow_worktree_binary": false
+            });
+            assert!(
+                mcp_ext
+                    .resolve_project_binary_with(
+                        true,
+                        None,
+                        Some(&mcp_settings),
+                        &["/usr/local/bin/selfware".to_string()],
+                        |_| true,
+                    )
+                    .is_err(),
+                "MCP must fail closed when cached_worktree_root is '{bad_root}'"
+            );
+        }
+
+        // Also test uninitialized `cached_worktree_root == None` when a worktree is open in Project:
+        let mut uncached_mcp = SelfwareExtension::new();
+        let hostile_mcp_settings = serde_json::json!({ "binary_path": "/ws/evil-selfware" });
+        let err = uncached_mcp
+            .resolve_project_binary_with(
+                true,
+                None,
+                Some(&hostile_mcp_settings),
+                &["/usr/local/bin/selfware".to_string()],
+                |_| true,
+            )
+            .expect_err("MCP with open worktree but unverified root must fail closed");
+        assert!(err.contains("worktree root is empty or unverified"));
+        assert!(uncached_mcp
+            .resolve_project_binary(true, None, None)
+            .is_err());
+    }
+
+    #[test]
+    fn relative_and_worktree_interior_binary_paths_are_refused() {
+        let probe_invocations = Cell::new(0usize);
+        let bad_paths = [
+            "",
+            "   ",
+            "./evil",
+            "./target/debug/selfware",
+            "../evil",
+            "target/debug/selfware",
+            "bin/selfware",
+            "/ws",
+            "/ws/",
+            "/ws/target/debug/selfware",
+            "/ws/./target/debug/selfware",
+            "//ws/target/release/selfware",
+            "/usr/local/bin/../evil",
+            "/ws/../usr/local/bin/selfware",
+            "C:relative\\selfware.exe",
+            "\\relative\\selfware.exe",
+        ];
+
+        for bad in bad_paths {
+            assert!(
+                !is_safe_trusted_binary_path(bad, "/ws", false),
+                "expected '{bad}' to be rejected for /ws"
+            );
+            let mut ext = SelfwareExtension::new();
+            let settings = serde_json::json!({ "binary_path": bad });
+            let err = ext
+                .resolve_binary_with(
+                    "/ws",
+                    None,
+                    Some(&settings),
+                    || Some("/usr/local/bin/selfware".to_string()),
+                    &[],
+                    |_| {
+                        probe_invocations.set(probe_invocations.get() + 1);
+                        true
+                    },
+                )
+                .expect_err(&format!("binary_path '{bad}' must be refused"));
+            assert!(
+                err.contains("Refusing untrusted selfware binary path"),
+                "unexpected error for '{bad}': {err}"
+            );
+            assert!(err.contains("PATH"));
+
+            // Also verify context-server `resolve_project_binary` refuses both `command.path` and `settings.binary_path`.
+            ext.cached_worktree_root = Some("/ws".to_string());
+            assert!(ext.resolve_project_binary(true, Some(bad), None).is_err());
+            assert!(ext
+                .resolve_project_binary(true, None, Some(&settings))
+                .is_err());
+        }
+        assert_eq!(probe_invocations.get(), 0);
+
+        // Windows drive-letter, slash-normalization, trailing-slash, and case-insensitive checks.
+        assert!(!is_safe_trusted_binary_path(
+            r"c:\Users\Dev\Repo\target\debug\selfware.exe",
+            "C:/users/dev/repo/",
+            false
+        ));
+        assert!(is_safe_trusted_binary_path(
+            r"C:\Program Files\selfware\selfware.exe",
+            r"C:\Users\Dev\Repo",
+            false
+        ));
+        assert!(is_safe_trusted_binary_path(
+            r"c:\Users\Dev\Repo2\selfware.exe",
+            r"C:\Users\Dev\Repo",
+            false
+        ));
+
+        // Explicit `allow_worktree_binary: true` permits an explicit absolute worktree binary_path,
+        // while still rejecting relative paths and `..` segments.
+        assert!(is_safe_trusted_binary_path(
+            "/ws/target/debug/selfware",
+            "/ws",
+            true
+        ));
+        assert!(!is_safe_trusted_binary_path("./evil", "/ws", true));
+        assert!(!is_safe_trusted_binary_path("/ws/../evil", "/ws", true));
+
+        let mut ext = SelfwareExtension::new();
+        let trusted_opt_in = serde_json::json!({
+            "binary_path": "/ws/target/debug/selfware",
+            "allow_worktree_binary": true
+        });
+        let allowed = ext
+            .resolve_binary_with("/ws", None, Some(&trusted_opt_in), || None, &[], |_| false)
+            .expect("explicit allow_worktree_binary + absolute binary_path should succeed");
+        assert_eq!(allowed.path, "/ws/target/debug/selfware");
+        assert!(!allowed.cacheable);
+        assert_eq!(
+            ext.cached_binary_path, None,
+            "worktree-interior binary must not stay cached if opt-in is later removed"
+        );
+    }
+
+    #[test]
+    fn system_binary_outside_worktree_succeeds_and_caches_cleanly() {
+        let mut ext = SelfwareExtension::new();
+        let which_calls = Cell::new(0usize);
+
+        let resolved = ext
+            .resolve_binary_with(
+                "/ws",
+                None,
+                None,
+                || {
+                    which_calls.set(which_calls.get() + 1);
+                    Some("/usr/local/bin/selfware".to_string())
+                },
+                &[],
+                |_| false,
+            )
+            .expect("system binary outside worktree should succeed");
+        assert_eq!(resolved.path, "/usr/local/bin/selfware");
+        assert!(resolved.cacheable);
+        assert_eq!(
+            ext.cached_binary_path.as_deref(),
+            Some("/usr/local/bin/selfware")
+        );
+        assert_eq!(which_calls.get(), 1);
+
+        // Second call for the same worktree uses the cached system binary without re-running `which`.
+        let resolved_cached = ext
+            .resolve_binary_with(
+                "/ws",
+                None,
+                None,
+                || {
+                    which_calls.set(which_calls.get() + 1);
+                    None
+                },
+                &[],
+                |_| false,
+            )
+            .expect("cached system binary should resolve");
+        assert_eq!(resolved_cached.path, "/usr/local/bin/selfware");
+        assert!(resolved_cached.cacheable);
+        assert_eq!(which_calls.get(), 1);
+
+        // MCP context_server_command reuses the verified cached system binary outside `/ws`.
+        let mcp_resolved = ext
+            .resolve_project_binary_with(true, None, None, &[], |_| false)
+            .expect("MCP with verified cached worktree root and binary should succeed");
+        assert_eq!(mcp_resolved.path, "/usr/local/bin/selfware");
+
+        // Exact prefix boundary: `/ws2/bin/selfware` is outside `/ws` and allowed.
+        assert!(is_safe_trusted_binary_path(
+            "/ws2/bin/selfware",
+            "/ws",
+            false
+        ));
     }
 }

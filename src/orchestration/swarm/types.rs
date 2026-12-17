@@ -393,8 +393,14 @@ impl Decision {
         }
     }
 
-    /// Add vote
+    /// Add vote (ignored if the decision has already reached an absorbing terminal state).
     pub fn add_vote(&mut self, vote: Vote) {
+        if matches!(
+            self.status,
+            DecisionStatus::Resolved | DecisionStatus::TimedOut
+        ) {
+            return;
+        }
         self.votes.push(vote);
     }
 
@@ -431,7 +437,15 @@ impl Decision {
         trust_scores: &HashMap<String, f32>,
         consensus_threshold: f32,
     ) -> Option<String> {
-        if self.options.is_empty() {
+        // Absorbing terminal states: a TimedOut decision can never resolve to an
+        // option after expiry, and a Resolved decision keeps its settled outcome.
+        if self.status == DecisionStatus::TimedOut {
+            return None;
+        }
+        if self.status == DecisionStatus::Resolved {
+            return self.outcome.clone();
+        }
+        if self.options.is_empty() || self.votes.is_empty() {
             return None;
         }
 
@@ -447,13 +461,12 @@ impl Decision {
 
         let total_score: f32 = scores.iter().map(|(_, s)| *s).sum();
 
-        // With zero total score there is nothing to resolve.
-        if total_score <= 0.0 {
-            if !self.votes.is_empty()
-                && self
-                    .votes
-                    .iter()
-                    .all(|v| v.choice.eq_ignore_ascii_case("abstain"))
+        // With zero total score there is no valid winning option unless all votes abstained.
+        if !total_score.is_finite() || total_score <= 0.0 {
+            if self
+                .votes
+                .iter()
+                .all(|v| v.choice.eq_ignore_ascii_case("abstain"))
             {
                 self.outcome = Some("Abstain".to_string());
                 self.status = DecisionStatus::Resolved;
@@ -465,17 +478,10 @@ impl Decision {
                 );
                 return self.outcome.clone();
             }
-            // A single vote with zero trust would land here — don't mark as
-            // Conflict, just pick the top option (all are zero).
-            self.outcome = Some(scores[0].0.clone());
-            self.status = DecisionStatus::Resolved;
-            self.resolved_at = Some(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-            );
-            return self.outcome.clone();
+            self.outcome = None;
+            self.status = DecisionStatus::Conflict;
+            self.resolved_at = None;
+            return None;
         }
 
         // Check for conflict: the winning option must hold at least
@@ -517,6 +523,67 @@ pub enum TaskStatus {
     Failed,
 }
 
+impl TaskStatus {
+    /// Returns `true` once the task has settled into an absorbing terminal state
+    /// (`Completed`, `Partial`, or `Failed`).
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            TaskStatus::Completed | TaskStatus::Partial | TaskStatus::Failed
+        )
+    }
+
+    /// Returns `true` when the task settled in a non-green terminal state.
+    pub fn is_absorbing_failure(self) -> bool {
+        matches!(self, TaskStatus::Failed | TaskStatus::Partial)
+    }
+}
+
+/// Absorbing terminal reason recorded on a settled [`SwarmTask`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskTerminalReason {
+    Completed,
+    Partial,
+    Failed,
+    Cancelled,
+    Aborted,
+    TimedOut,
+}
+
+/// Overall lifecycle state of a [`super::Swarm`] run.
+///
+/// Terminal failure/cancellation states (`Failed`, `Cancelled`, `Aborted`,
+/// `TimedOut`) are strictly absorbing: late messages or late task completions
+/// can never flip a failed/cancelled/timed-out swarm run back to `Completed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SwarmRunStatus {
+    #[default]
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    Aborted,
+    TimedOut,
+}
+
+impl SwarmRunStatus {
+    /// Returns `true` once the swarm run is in any terminal state.
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, SwarmRunStatus::Running)
+    }
+
+    /// Returns `true` when the swarm run entered an absorbing non-green terminal state.
+    pub fn is_absorbing_failure(self) -> bool {
+        matches!(
+            self,
+            SwarmRunStatus::Failed
+                | SwarmRunStatus::Cancelled
+                | SwarmRunStatus::Aborted
+                | SwarmRunStatus::TimedOut
+        )
+    }
+}
+
 /// A task for the swarm
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwarmTask {
@@ -530,6 +597,13 @@ pub struct SwarmTask {
     pub priority: u8,
     /// Status
     pub status: TaskStatus,
+    /// Monotonic assignment epoch incremented on every assignment/reassignment.
+    /// Completion and failure reports from stale epochs are strictly rejected.
+    #[serde(default)]
+    pub assignment_epoch: u64,
+    /// Absorbing terminal reason once settled (`Failed`, `Cancelled`, `Aborted`, `TimedOut`, etc.).
+    #[serde(default)]
+    pub terminal_reason: Option<TaskTerminalReason>,
     /// Assigned agents
     pub assigned_agents: Vec<String>,
     /// Results from agents
@@ -552,6 +626,8 @@ impl SwarmTask {
             required_roles: Vec::new(),
             priority: 5,
             status: TaskStatus::Pending,
+            assignment_epoch: 0,
+            terminal_reason: None,
             assigned_agents: Vec::new(),
             results: HashMap::new(),
             result_success: HashMap::new(),
@@ -560,6 +636,11 @@ impl SwarmTask {
                 .unwrap_or_default()
                 .as_secs(),
         }
+    }
+
+    /// Returns `true` if this task has entered an absorbing terminal state.
+    pub fn is_terminal(&self) -> bool {
+        self.status.is_terminal() || self.terminal_reason.is_some()
     }
 
     /// Add required role

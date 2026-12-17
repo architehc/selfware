@@ -372,6 +372,7 @@ async fn container_operand_tools_refuse_option_shaped_names() {
 
 #[tokio::test]
 async fn container_build_and_compose_refuse_paths_outside_policy() {
+    crate::tools::file::reset_safety_config_for_tests();
     for (tool, args) in [
         (
             &ContainerBuild as &dyn Tool,
@@ -410,6 +411,16 @@ async fn container_build_and_compose_refuse_paths_outside_policy() {
 // exists, then drains with the scripted FakeDriver — no real docker.
 
 #[cfg(unix)]
+fn write_dead_container_stubs(dir: &std::path::Path, names: &[&str]) {
+    use std::os::unix::fs::PermissionsExt;
+    for name in names {
+        let p = dir.join(name);
+        std::fs::write(&p, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[cfg(unix)]
 struct StubDocker {
     _env: crate::test_support::EnvGuard,
     _dir: tempfile::TempDir,
@@ -421,8 +432,9 @@ struct StubDocker {
 #[cfg(unix)]
 fn stub_docker(write_cid: Option<&str>) -> StubDocker {
     use std::os::unix::fs::PermissionsExt;
-    let env = crate::test_support::EnvGuard::capture(&["PATH"]);
+    let env = crate::test_support::EnvGuard::capture(&["PATH", "SELFWARE_CONTAINER_RUNTIME"]);
     let dir = tempfile::tempdir().unwrap();
+    write_dead_container_stubs(dir.path(), &["podman", "podman-compose", "docker-compose"]);
     let args_file = dir.path().join("args");
     let tail = match write_cid {
         Some(cid) => format!(
@@ -431,7 +443,7 @@ fn stub_docker(write_cid: Option<&str>) -> StubDocker {
         None => "sleep 60 &\nwait\n".to_string(),
     };
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}.tmp' && mv '{}.tmp' '{}'\n{tail}",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ] || [ \"$1\" = \"info\" ] || ( [ \"$1\" = \"compose\" ] && [ \"$2\" = \"version\" ] ); then exit 0; fi\nprintf '%s\\n' \"$@\" > '{}.tmp' && mv '{}.tmp' '{}'\n{tail}",
         args_file.display(),
         args_file.display(),
         args_file.display()
@@ -441,6 +453,7 @@ fn stub_docker(write_cid: Option<&str>) -> StubDocker {
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
     let old = std::env::var("PATH").unwrap_or_default();
     env.set("PATH", format!("{}:{old}", dir.path().display()));
+    env.set("SELFWARE_CONTAINER_RUNTIME", "docker");
     StubDocker {
         _env: env,
         _dir: dir,
@@ -768,8 +781,9 @@ async fn container_run_and_compose_up_fail_before_spawn_when_registry_persist_fa
 async fn container_run_removes_started_container_when_post_spawn_set_handle_fails() {
     use std::os::unix::fs::PermissionsExt;
 
-    let env = crate::test_support::EnvGuard::capture(&["PATH"]);
+    let env = crate::test_support::EnvGuard::capture(&["PATH", "SELFWARE_CONTAINER_RUNTIME"]);
     let dir = tempfile::tempdir().unwrap();
+    write_dead_container_stubs(dir.path(), &["podman", "podman-compose", "docker-compose"]);
     let reg_file = dir.path().join("resources.json");
     let calls_log = dir.path().join("docker_calls.log");
     let cid = "deadbeef01234567";
@@ -788,6 +802,7 @@ async fn container_run_removes_started_container_when_post_spawn_set_handle_fail
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
     let old_path = std::env::var("PATH").unwrap_or_default();
     env.set("PATH", format!("{}:{old_path}", dir.path().display()));
+    env.set("SELFWARE_CONTAINER_RUNTIME", "docker");
 
     let registry = crate::resources::ResourceRegistry::at_path(&reg_file);
     let err = ContainerRun
@@ -1282,8 +1297,12 @@ services:
     );
     assert_eq!(validated.builds.len(), 2, "{:?}", validated.builds);
 
-    let env = crate::test_support::EnvGuard::capture(&["PATH"]);
+    let env = crate::test_support::EnvGuard::capture(&["PATH", "SELFWARE_CONTAINER_RUNTIME"]);
     let stub_dir = tempfile::tempdir().unwrap();
+    write_dead_container_stubs(
+        stub_dir.path(),
+        &["podman", "podman-compose", "docker-compose"],
+    );
     let args_log = stub_dir.path().join("args.txt");
     let override_copy = stub_dir.path().join("override_captured.yaml");
     // Stub docker captures argv and copies the last `-f <file>` override YAML while it exists,
@@ -1316,6 +1335,7 @@ services:
     std::fs::set_permissions(&docker_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     let old_path = std::env::var("PATH").unwrap_or_default();
     env.set("PATH", format!("{}:{old_path}", stub_dir.path().display()));
+    env.set("SELFWARE_CONTAINER_RUNTIME", "docker");
 
     let reg = crate::resources::ResourceRegistry::in_memory();
     let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone());
@@ -1564,8 +1584,12 @@ volumes:
         validated.bind_mounts
     );
 
-    let env = crate::test_support::EnvGuard::capture(&["PATH"]);
+    let env = crate::test_support::EnvGuard::capture(&["PATH", "SELFWARE_CONTAINER_RUNTIME"]);
     let stub_dir = tempfile::tempdir().unwrap();
+    write_dead_container_stubs(
+        stub_dir.path(),
+        &["podman", "podman-compose", "docker-compose"],
+    );
     let override_copy = stub_dir.path().join("override_captured.yaml");
     let script = format!(
         "#!/bin/sh\n\
@@ -1585,6 +1609,7 @@ volumes:
     std::fs::set_permissions(&docker_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     let old_path = std::env::var("PATH").unwrap_or_default();
     env.set("PATH", format!("{}:{old_path}", stub_dir.path().display()));
+    env.set("SELFWARE_CONTAINER_RUNTIME", "docker");
 
     let reg = crate::resources::ResourceRegistry::in_memory();
     let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone());
@@ -2020,4 +2045,508 @@ async fn container_build_fails_closed_when_intermediate_directory_swaps_to_outsi
         !logged.lines().any(|l| l == "build"),
         "docker build must not spawn when intermediate directory escapes workspace: {logged}"
     );
+}
+
+#[test]
+fn security_flags_for_runtime_omits_memory_swap_when_unsupported() {
+    let args = json!({"memory": "2g"});
+    // Original Lean-verified `security_flags()` must stay unchanged (12 flags).
+    assert_eq!(security_flags(&args).unwrap().len(), 12);
+
+    let no_swap = super::super::runtime::RuntimeCapabilities {
+        rootless: true,
+        memory_swap: false,
+    };
+    let filtered = security_flags_for_runtime(&args, no_swap).unwrap();
+    assert!(filtered.windows(2).any(|w| w == ["--memory", "2g"]));
+    assert!(!filtered.iter().any(|f| f == "--memory-swap"));
+    assert_eq!(filtered.len(), 10);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn container_run_and_compose_up_support_podman_rootless_selinux_and_compose_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = crate::test_support::EnvGuard::capture(&["PATH", "SELFWARE_CONTAINER_RUNTIME"]);
+    let stub_dir = tempfile::tempdir().unwrap();
+    write_dead_container_stubs(stub_dir.path(), &["docker-compose"]);
+    let run_args_file = stub_dir.path().join("podman_run_args.txt");
+    let compose_args_file = stub_dir.path().join("podman_compose_args.txt");
+
+    // Dead docker stub (info fails) + live rootless podman stub (no swap)
+    let docker_stub = stub_dir.path().join("docker");
+    std::fs::write(
+        &docker_stub,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Docker version 29.0'; exit 0; fi\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&docker_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let podman_stub = stub_dir.path().join("podman");
+    let podman_script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"info\" ] && [ \"$2\" = \"--format\" ]; then\n\
+           echo '{{\"host\":{{\"security\":{{\"rootless\":true}},\"swapTotal\":0}}}}'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"info\" ]; then exit 0; fi\n\
+         if [ \"$1\" = \"compose\" ] && [ \"$2\" = \"version\" ]; then exit 1; fi\n\
+         if [ \"$1\" = \"run\" ]; then\n\
+           printf '%s\\n' \"$@\" > '{}'\n\
+           prev=\"\"\n\
+           for a in \"$@\"; do\n\
+             if [ \"$prev\" = \"--cidfile\" ]; then echo podcid1234567890ab > \"$a\"; fi\n\
+             prev=\"$a\"\n\
+           done\n\
+           echo podcid1234567890ab\n\
+           exit 0\n\
+         fi\n\
+         exit 0\n",
+        run_args_file.display()
+    );
+    std::fs::write(&podman_stub, podman_script).unwrap();
+    std::fs::set_permissions(&podman_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let podman_compose_stub = stub_dir.path().join("podman-compose");
+    let pc_script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"--version\" ]; then echo 'podman-compose 1.0.6'; exit 0; fi\n\
+         printf '%s\\n' \"$@\" > '{}'\n\
+         exit 0\n",
+        compose_args_file.display()
+    );
+    std::fs::write(&podman_compose_stub, pc_script).unwrap();
+    std::fs::set_permissions(&podman_compose_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    env.set("PATH", format!("{}:{old_path}", stub_dir.path().display()));
+    env.set("SELFWARE_CONTAINER_RUNTIME", "auto");
+
+    let ws_tmp = tempfile::tempdir().unwrap();
+    let ws = ws_tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(ws.join("app_data/.git")).unwrap();
+    std::fs::write(
+        ws.join("compose.yaml"),
+        "services:\n  web:\n    image: alpine\n",
+    )
+    .unwrap();
+    let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws);
+    let reg = crate::resources::ResourceRegistry::in_memory();
+
+    let run_out = crate::tools::workspace_root::scope(
+        ws_root.clone(),
+        super::super::runtime::TEST_SELINUX_ENFORCING_OVERRIDE.scope(true, async {
+            ContainerRun
+                .execute_with_registry(
+                    json!({
+                        "image": "alpine",
+                        "volumes": ["./app_data:/work"]
+                    }),
+                    &reg,
+                )
+                .await
+        }),
+    )
+    .await
+    .expect("Podman auto-fallback container_run must succeed");
+    assert_eq!(run_out["runtime"], "Podman");
+    let run_args = std::fs::read_to_string(&run_args_file).unwrap();
+    assert!(
+        !run_args.lines().any(|l| l == "--memory-swap"),
+        "{run_args}"
+    );
+    assert!(
+        run_args.lines().any(|l| l == "--userns=keep-id"),
+        "{run_args}"
+    );
+    assert!(run_args.contains("./app_data:/work:Z"), "{run_args}");
+    assert!(run_args.contains(":/work/.git:ro,z"), "{run_args}");
+
+    let compose_out = crate::tools::workspace_root::scope(ws_root, async {
+        ComposeUp
+            .execute_with_registry(json!({"path": "."}), &reg)
+            .await
+    })
+    .await
+    .expect("Podman fallback compose_up via podman-compose must succeed");
+    assert_eq!(compose_out["runtime"], "Podman");
+    let compose_args = std::fs::read_to_string(&compose_args_file).unwrap();
+    assert!(compose_args.lines().any(|l| l == "up"), "{compose_args}");
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn bind_mount_masks_hardlinked_files_and_refuses_hardlinked_single_file_mounts() {
+    let ws_tmp = tempfile::tempdir().unwrap();
+    let ws = ws_tmp.path().canonicalize().unwrap();
+    let secret = ws.join(".env");
+    std::fs::write(&secret, "API_KEY=super-secret\n").unwrap();
+
+    // 1. Directory bind mount containing a hardlinked benign filename (`innocent.txt`).
+    let app_data = ws.join("app_data");
+    std::fs::create_dir_all(&app_data).unwrap();
+    let hardlinked_benign = app_data.join("innocent.txt");
+    std::fs::hard_link(&secret, &hardlinked_benign).unwrap();
+    std::fs::write(app_data.join("normal.txt"), "safe").unwrap();
+
+    // 2. Single-file bind mount (`single_hardlink.txt` with nlink == 2 vs `single_ok.txt` with nlink == 1).
+    let single_hardlink = ws.join("single_hardlink.txt");
+    std::fs::hard_link(&secret, &single_hardlink).unwrap();
+    let single_ok = ws.join("single_ok.txt");
+    std::fs::write(&single_ok, "hello").unwrap();
+
+    // Direct validation checks
+    let subpaths =
+        crate::tools::container::validation::existing_private_discovery_subpaths(&app_data)
+            .expect("directory with hardlink masks hardlinked file");
+    assert!(
+        subpaths.contains(&("innocent.txt".to_string(), false)),
+        "expected hardlinked innocent.txt to be masked: {subpaths:?}"
+    );
+    assert!(
+        !subpaths.iter().any(|(p, _)| p == "normal.txt"),
+        "single-link normal.txt must not be masked: {subpaths:?}"
+    );
+
+    assert!(
+        crate::tools::container::validation::existing_private_discovery_subpaths(&single_ok)
+            .expect("single-link regular file is allowed")
+            .is_empty()
+    );
+    let single_err =
+        crate::tools::container::validation::existing_private_discovery_subpaths(&single_hardlink)
+            .expect_err("hardlinked single-file bind mount must fail closed");
+    assert!(
+        single_err.to_string().contains("hardlink count"),
+        "unexpected error: {single_err}"
+    );
+
+    // ContainerRun: masks `innocent.txt` inside `./app_data:/work` and refuses `./single_hardlink.txt:/cfg:ro`.
+    let stub = stub_docker(Some("deadbeef12345678"));
+    let reg = crate::resources::ResourceRegistry::in_memory();
+    let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone());
+
+    let run_ok = crate::tools::workspace_root::scope(ws_root.clone(), async {
+        ContainerRun
+            .execute_with_registry(
+                json!({
+                    "image": "alpine",
+                    "runtime": "docker",
+                    "volumes": ["./app_data:/work"]
+                }),
+                &reg,
+            )
+            .await
+    })
+    .await
+    .expect("directory bind mount with masked hardlink must succeed");
+    assert_eq!(run_ok["success"], true);
+    let run_args = std::fs::read_to_string(&stub.args_file).unwrap();
+    assert!(
+        run_args.contains(":/work/innocent.txt:ro"),
+        "ContainerRun must mask hardlinked innocent.txt: {run_args}"
+    );
+
+    let run_err = crate::tools::workspace_root::scope(ws_root.clone(), async {
+        ContainerRun
+            .execute_with_registry(
+                json!({
+                    "image": "alpine",
+                    "runtime": "docker",
+                    "volumes": ["./single_hardlink.txt:/cfg:ro"]
+                }),
+                &reg,
+            )
+            .await
+    })
+    .await
+    .expect_err("ContainerRun must refuse hardlinked single-file bind mount");
+    assert!(run_err.to_string().contains("hardlink count"), "{run_err}");
+
+    // ComposeUp: refuses compose project with hardlinked single-file bind mount.
+    std::fs::write(
+        ws.join("compose.yaml"),
+        "services:\n  web:\n    image: alpine\n    volumes:\n      - ./single_hardlink.txt:/cfg:ro\n",
+    )
+    .unwrap();
+    let compose_err = crate::tools::workspace_root::scope(ws_root, async {
+        ComposeUp
+            .execute_with_registry(json!({"path": ".", "runtime": "docker"}), &reg)
+            .await
+    })
+    .await
+    .expect_err("ComposeUp must refuse hardlinked single-file bind mount");
+    assert!(
+        compose_err.to_string().contains("hardlink count"),
+        "{compose_err}"
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn env_and_secrets_bind_mount_roots_and_symlinks_rejected_across_all_gates() {
+    use crate::api::types::{ToolCall, ToolFunction};
+    use crate::safety::checker::SafetyChecker;
+    use crate::safety::yolo::{YoloConfig, YoloDecision, YoloManager};
+    use crate::tools::container::validation::{
+        existing_private_discovery_subpaths, validate_compose_project,
+    };
+
+    let ws_tmp = tempfile::tempdir().unwrap();
+    let ws = ws_tmp.path().canonicalize().unwrap();
+    std::fs::write(ws.join(".env"), "API_KEY=secret\n").unwrap();
+    std::fs::write(ws.join(".env.production"), "DB_PASS=secret\n").unwrap();
+    std::fs::write(ws.join("production.env"), "TOKEN=secret\n").unwrap();
+    std::fs::create_dir_all(ws.join("secrets")).unwrap();
+    std::fs::write(ws.join("secrets/api.key"), "top-secret\n").unwrap();
+    std::os::unix::fs::symlink(ws.join(".env"), ws.join("env_link")).unwrap();
+    std::os::unix::fs::symlink(ws.join("secrets"), ws.join("secrets_link")).unwrap();
+
+    // Parent directory mount (`./app_data`) must still succeed and mask nested `.env` and `secrets`.
+    let app_data = ws.join("app_data");
+    std::fs::create_dir_all(app_data.join("secrets")).unwrap();
+    std::fs::write(app_data.join(".env"), "NESTED=1\n").unwrap();
+    std::fs::write(app_data.join("secrets/k.txt"), "K=1\n").unwrap();
+    let masked_children = existing_private_discovery_subpaths(&app_data)
+        .expect("parent-directory bind mount must still enumerate nested masks");
+    assert!(masked_children.contains(&(".env".to_string(), false)));
+    assert!(masked_children.contains(&("secrets".to_string(), true)));
+
+    // Direct root mounts on `.env`, `*.env`, `.env.*`, `secrets`, and symlinks to them must fail closed.
+    for root_rel in [
+        ".env",
+        ".env.production",
+        "production.env",
+        "secrets",
+        "env_link",
+        "secrets_link",
+    ] {
+        assert!(
+            existing_private_discovery_subpaths(&ws.join(root_rel)).is_err(),
+            "existing_private_discovery_subpaths must refuse sensitive mount root `{root_rel}`"
+        );
+    }
+
+    let stub = stub_docker(Some("deadbeef12345678"));
+    let reg = crate::resources::ResourceRegistry::in_memory();
+    let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone());
+    let checker =
+        SafetyChecker::with_working_dir(&crate::config::SafetyConfig::default(), ws.clone());
+    let yolo = YoloManager::new(YoloConfig {
+        enabled: true,
+        ..YoloConfig::default()
+    });
+
+    for bad_spec in [
+        "./.env:/mnt",
+        "./.ENV:/mnt",
+        "./.env.production:/mnt",
+        "./production.env:/mnt",
+        "./Prod.ENV:/mnt",
+        "./secrets:/data",
+        "./SECRETS:/data",
+        "./env_link:/mnt",
+        "./secrets_link:/data",
+    ] {
+        let run_args = json!({
+            "image": "alpine",
+            "runtime": "docker",
+            "volumes": [bad_spec]
+        });
+        let run_res = crate::tools::workspace_root::scope(ws_root.clone(), async {
+            ContainerRun
+                .execute_with_registry(run_args.clone(), &reg)
+                .await
+        })
+        .await;
+        assert!(run_res.is_err(), "ContainerRun must reject `{bad_spec}`");
+
+        let call = ToolCall {
+            id: "t-vol".to_string(),
+            call_type: "function".to_string(),
+            function: ToolFunction {
+                name: "container_run".to_string(),
+                arguments: run_args.to_string(),
+            },
+        };
+        assert!(
+            checker.check_tool_call(&call).is_err(),
+            "SafetyChecker must reject `{bad_spec}`"
+        );
+        let yolo_dec = crate::tools::workspace_root::sync_scope(ws_root.clone(), || {
+            yolo.should_auto_approve("container_run", &run_args)
+        });
+        assert!(
+            matches!(yolo_dec, YoloDecision::Block(_)),
+            "YoloManager must block `{bad_spec}`, got {yolo_dec:?}"
+        );
+
+        let host_src = bad_spec.split(':').next().unwrap();
+        for bad_yaml in [
+            format!("services:\n  web:\n    image: alpine\n    volumes:\n      - {bad_spec}\n"),
+            format!("services:\n  web:\n    image: alpine\n    volumes:\n      - type: bind\n        source: {host_src}\n        target: /mnt\n"),
+        ] {
+            std::fs::write(ws.join("compose.yaml"), &bad_yaml).unwrap();
+            assert!(
+                validate_compose_project(&ws, None, &ws).is_err(),
+                "validate_compose_project must reject:\n{bad_yaml}"
+            );
+        }
+    }
+    let _ = stub;
+}
+
+#[test]
+fn compose_rejects_yaml_merge_keys_across_root_override_and_include() {
+    use crate::tools::container::validation::validate_compose_project;
+
+    let ws_tmp = tempfile::tempdir().unwrap();
+    let ws = ws_tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(ws.join("sub")).unwrap();
+
+    for (label, bad_yaml) in [
+        (
+            "x- anchor + <<: *alias carrying privileged: true",
+            "x-base: &evil\n  privileged: true\nservices:\n  app:\n    image: alpine\n    <<: *evil\n",
+        ),
+        (
+            "x- anchor + <<: *alias carrying host bind mounts and cap_add",
+            "x-mounts: &mounts\n  cap_add:\n    - SYS_ADMIN\n  volumes:\n    - /etc/passwd:/host_passwd:ro\nservices:\n  app:\n    image: alpine\n    <<: *mounts\n",
+        ),
+        (
+            "sequence merge <<: [*a, *b] on build.privileged",
+            "x-b1: &b1\n  context: .\nx-b2: &b2\n  privileged: true\nservices:\n  app:\n    build:\n      <<: [*b1, *b2]\n",
+        ),
+        (
+            "merge key inside pre_start hook",
+            "x-hook: &hk\n  privileged: true\nservices:\n  app:\n    image: alpine\n    pre_start:\n      - command: [\"id\"]\n        <<: *hk\n",
+        ),
+        (
+            "top-level merge key splicing jobs",
+            "x-top: &top\n  jobs:\n    sneaky:\n      image: alpine\n<<: *top\nservices:\n  app:\n    image: alpine\n",
+        ),
+    ] {
+        std::fs::write(ws.join("compose.yaml"), bad_yaml).unwrap();
+        let err = validate_compose_project(&ws, None, &ws)
+            .expect_err(&format!("{label} must fail closed"))
+            .to_string();
+        assert!(
+            err.contains("merge key") || err.contains("<<"),
+            "unexpected error for `{label}`: {err}"
+        );
+    }
+
+    // Merge key hidden inside `compose.override.yaml` must also fail closed.
+    std::fs::write(
+        ws.join("compose.yaml"),
+        "services:\n  app:\n    image: alpine\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("compose.override.yaml"),
+        "x-priv: &priv\n  privileged: true\nservices:\n  app:\n    <<: *priv\n",
+    )
+    .unwrap();
+    assert!(
+        validate_compose_project(&ws, None, &ws).is_err(),
+        "merge key in compose.override.yaml must fail closed"
+    );
+    std::fs::remove_file(ws.join("compose.override.yaml")).unwrap();
+
+    // Merge key hidden inside an `include` file must also fail closed.
+    std::fs::write(
+        ws.join("sub/included.yaml"),
+        "x-bind: &bind\n  volumes:\n    - /var/run/docker.sock:/sock\nservices:\n  helper:\n    image: alpine\n    <<: *bind\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("compose.yaml"),
+        "include:\n  - ./sub/included.yaml\nservices:\n  app:\n    image: alpine\n",
+    )
+    .unwrap();
+    assert!(
+        validate_compose_project(&ws, None, &ws).is_err(),
+        "merge key in included compose file must fail closed"
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn compose_rejects_hook_local_volumes_exposing_credentials_git_or_hardlinks() {
+    use crate::tools::container::validation::validate_compose_project;
+
+    let ws_tmp = tempfile::tempdir().unwrap();
+    let ws = ws_tmp.path().canonicalize().unwrap();
+    let outside_tmp = tempfile::tempdir().unwrap();
+    let ext_secret = outside_tmp.path().join("outside_secret.txt");
+    std::fs::write(&ext_secret, "host-secret\n").unwrap();
+
+    let git_dir = ws.join("with_git");
+    std::fs::create_dir_all(git_dir.join(".git")).unwrap();
+    std::fs::write(git_dir.join(".git/config"), "[core]\n").unwrap();
+
+    let aws_dir = ws.join("with_aws");
+    std::fs::create_dir_all(aws_dir.join(".aws")).unwrap();
+    std::fs::write(aws_dir.join(".aws/credentials"), "AKIA...\n").unwrap();
+
+    let hardlink_dir = ws.join("with_hardlink");
+    std::fs::create_dir_all(&hardlink_dir).unwrap();
+    std::fs::hard_link(&ext_secret, hardlink_dir.join("linked.txt")).unwrap();
+
+    let clean_dir = ws.join("clean_hook_data");
+    std::fs::create_dir_all(&clean_dir).unwrap();
+    std::fs::write(clean_dir.join("readme.txt"), "safe\n").unwrap();
+
+    for hook in ["pre_start", "post_start", "pre_stop"] {
+        for sub in ["with_git", "with_aws", "with_hardlink"] {
+            let short_yaml = format!(
+                "services:\n  app:\n    image: alpine\n    {hook}:\n      - command: [\"ls\", \"/hook_mnt\"]\n        volumes:\n          - ./{sub}:/hook_mnt:ro\n"
+            );
+            std::fs::write(ws.join("compose.yaml"), &short_yaml).unwrap();
+            assert!(
+                validate_compose_project(&ws, None, &ws).is_err(),
+                "{hook} short-syntax volume mounting `{sub}` must fail closed"
+            );
+
+            let long_yaml = format!(
+                "services:\n  app:\n    image: alpine\n    {hook}:\n      - command: [\"ls\", \"/hook_mnt\"]\n        volumes:\n          - type: bind\n            source: ./{sub}\n            target: /hook_mnt\n"
+            );
+            std::fs::write(ws.join("compose.yaml"), &long_yaml).unwrap();
+            assert!(
+                validate_compose_project(&ws, None, &ws).is_err(),
+                "{hook} long-syntax bind mounting `{sub}` must fail closed"
+            );
+
+            let driver_opts_yaml = format!(
+                "volumes:\n  sneaky_bind:\n    driver: local\n    driver_opts:\n      type: none\n      o: bind\n      device: ./{sub}\nservices:\n  app:\n    image: alpine\n    {hook}:\n      - command: [\"ls\", \"/hook_mnt\"]\n        volumes:\n          - sneaky_bind:/hook_mnt\n"
+            );
+            std::fs::write(ws.join("compose.yaml"), &driver_opts_yaml).unwrap();
+            assert!(
+                validate_compose_project(&ws, None, &ws).is_err(),
+                "{hook} driver_opts.device named volume mounting `{sub}` must fail closed"
+            );
+        }
+    }
+
+    // `ComposeUp` itself must also refuse a hook-local volume exposing `.git` before spawning docker.
+    let stub = stub_docker(None);
+    let reg = crate::resources::ResourceRegistry::in_memory();
+    let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone());
+    std::fs::write(
+        ws.join("compose.yaml"),
+        "services:\n  app:\n    image: alpine\n    pre_start:\n      - command: [\"cat\", \"/hook_mnt/.git/config\"]\n        volumes:\n          - ./with_git:/hook_mnt:ro\n",
+    )
+    .unwrap();
+    let res = crate::tools::workspace_root::scope(ws_root, async {
+        ComposeUp
+            .execute_with_registry(json!({"path": ".", "runtime": "docker"}), &reg)
+            .await
+    })
+    .await;
+    assert!(
+        res.is_err(),
+        "ComposeUp must fail closed when pre_start mounts directory containing .git"
+    );
+    let _ = stub;
 }

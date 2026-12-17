@@ -647,6 +647,8 @@ fn dummy_eval(name: &str, obj1: f64, obj2: f64) -> MultiTreeEvaluation {
         parallel_penalty: 1.0,
         total_wall_time_ms: 100,
         total_tokens: 500,
+        tokens_measured: true,
+        terminal_score_measured: true,
         objective_value: obj,
         pareto_reward: 0.0,
         stop_reason: "done".to_string(),
@@ -663,6 +665,8 @@ fn dummy_eval(name: &str, obj1: f64, obj2: f64) -> MultiTreeEvaluation {
         mean_objective_value: (obj1 + obj2) / 2.0,
         mean_pareto_reward: 0.0,
         cumulative_tokens: 1000,
+        tokens_measured: true,
+        terminal_score_measured: true,
         cumulative_wall_time_ms: 200,
         per_tree_reports: vec![make_rep(obj1), make_rep(obj2)],
     }
@@ -704,18 +708,22 @@ fn test_higher_mean_score_with_volatile_rankings_blocks_promotion() {
                 policy_name: "VolatileWinner".to_string(),
                 discovery_probes: 2,
                 discovery_tokens: 500,
+                discovery_tokens_measured: true,
                 discovery_objective: 0.90,
                 validation_terminal_score: 0.85,
                 validation_objective: 0.85,
+                validation_score_measured: true,
                 beats_incumbent: true,
             },
             PolicyValidationSummary {
                 policy_name: "FixedPopulation (Incumbent)".to_string(),
                 discovery_probes: 2,
                 discovery_tokens: 500,
+                discovery_tokens_measured: true,
                 discovery_objective: 0.70,
                 validation_terminal_score: 0.70,
                 validation_objective: 0.70,
+                validation_score_measured: true,
                 beats_incumbent: false,
             },
         ],
@@ -758,6 +766,8 @@ fn test_ranking_stability_degenerate_counts_not_falsely_green() {
             mean_objective_value: 0.8,
             mean_pareto_reward: 0.0,
             cumulative_tokens: 100,
+            tokens_measured: true,
+            terminal_score_measured: true,
             cumulative_wall_time_ms: 10,
             per_tree_reports: vec![dummy_eval("P1", 0.8, 0.8).per_tree_reports[0].clone()],
         },
@@ -771,6 +781,8 @@ fn test_ranking_stability_degenerate_counts_not_falsely_green() {
             mean_probes: 1.0,
             mean_pareto_reward: 0.0,
             cumulative_tokens: 100,
+            tokens_measured: true,
+            terminal_score_measured: true,
             cumulative_wall_time_ms: 10,
             per_tree_reports: vec![dummy_eval("P2", 0.5, 0.5).per_tree_reports[0].clone()],
         },
@@ -1095,5 +1107,139 @@ fn test_replay_retains_open_root_for_promoted_descendant() {
         matches!(refine_action, LegalAction::RefineFrontier { branch_id, parent_id, node_id } if branch_id == "branch-0" && parent_id == "att-cand1" && node_id == "att-gen1-refine"),
         "att-gen1-refine must be LegalAction::RefineFrontier, got {:?}",
         refine_action
+    );
+}
+
+#[test]
+fn test_replay_daemon_tree_with_scored_baseline_and_all_failed_candidates_refuses_ready() {
+    let build_daemon_all_failed_tree = |suffix: &str| {
+        let mut tree = AttemptTree::new();
+        tree.add_node(AttemptNode {
+            id: "att-baseline".to_string(),
+            parent_id: None,
+            generation: 0,
+            branch_id: "baseline".to_string(),
+            hypothesis_id: "baseline".to_string(),
+            description: "Measured daemon baseline".to_string(),
+            diff_sha256: "sha_base".to_string(),
+            patch: None,
+            sab_report_path: None,
+            metrics: None,
+            composite_score: Some(0.75),
+            tokens_used: None,
+            wall_time_ms: 1000,
+            status: AttemptStatus::Baseline,
+            failure_class: None,
+            failure_reason: None,
+            output_tail: None,
+            binary_sha256: None,
+            base_commit: None,
+            committed_commit: None,
+            action_type: None,
+            git_tree_id: None,
+            created_at: "2026-09-17T00:00:00Z".to_string(),
+        })
+        .unwrap();
+
+        let mut root_a = make_node(
+            &format!("att-g1-a-{suffix}"),
+            Some("att-baseline"),
+            "branch-a",
+            None,
+            AttemptStatus::CompileFailed,
+            Some(FailureClass::RepairableSyntax),
+        );
+        root_a.tokens_used = None;
+        tree.add_node(root_a).unwrap();
+
+        let mut child_a = make_node(
+            &format!("att-g2-a-{suffix}"),
+            Some(&format!("att-g1-a-{suffix}")),
+            "branch-a",
+            None,
+            AttemptStatus::CompileFailed,
+            Some(FailureClass::RepairableTypeError),
+        );
+        child_a.tokens_used = None;
+        tree.add_node(child_a).unwrap();
+
+        let mut root_b = make_node(
+            &format!("att-g1-b-{suffix}"),
+            Some("att-baseline"),
+            "branch-b",
+            None,
+            AttemptStatus::TestFailed,
+            Some(FailureClass::RepairableTestFailure),
+        );
+        root_b.tokens_used = None;
+        tree.add_node(root_b).unwrap();
+
+        tree
+    };
+
+    let disc = build_daemon_all_failed_tree("disc");
+    let val1 = build_daemon_all_failed_tree("val1");
+    let val2 = build_daemon_all_failed_tree("val2");
+
+    let factories: Vec<(&'static str, SearchPolicyFactory)> = vec![
+        (
+            "FixedPopulation (Incumbent)",
+            Box::new(|| Box::new(FixedPopulationPolicy::new(3))),
+        ),
+        (
+            "ParetoAdaptivePolicy",
+            Box::new(|| Box::new(ParetoAdaptivePolicy::new())),
+        ),
+        (
+            "RefineTop1Policy",
+            Box::new(|| Box::new(RefineTop1Policy::new(1))),
+        ),
+    ];
+
+    let outcome = ReplaySimulator::evaluate_candidates_full_with_baseline(
+        std::slice::from_ref(&disc),
+        &[val1, val2],
+        None,
+        2,
+        &factories,
+        0.2,
+    )
+    .expect("daemon tree with scored att-baseline and failed candidates must replay");
+
+    for s in &outcome.summaries {
+        assert!(
+            !s.validation_score_measured,
+            "shared att-baseline composite alone must NOT mark validation_score_measured=true: {s:?}"
+        );
+        assert!(
+            !s.beats_incumbent,
+            "probe-cost difference on all-failed candidate tree must never set beats_incumbent: {s:?}"
+        );
+    }
+    assert!(
+        matches!(
+            outcome.promotion_readiness(),
+            PromotionReadiness::InsufficientEvidence { .. }
+        ),
+        "scored att-baseline with all-CompileFailed/TestFailed candidates must return InsufficientEvidence, got: {:?}",
+        outcome.promotion_readiness()
+    );
+
+    // Serde defaults for omitted `terminal_score_measured` and `validation_score_measured` must be `false`.
+    let deser_summary: PolicyValidationSummary = serde_json::from_str(
+        r#"{
+            "policy_name": "ParetoAdaptivePolicy",
+            "discovery_probes": 1,
+            "discovery_tokens": 0,
+            "discovery_objective": 0.70,
+            "validation_terminal_score": 0.75,
+            "validation_objective": 0.72,
+            "beats_incumbent": true
+        }"#,
+    )
+    .expect("deserialize summary without validation_score_measured");
+    assert!(
+        !deser_summary.validation_score_measured,
+        "omitted validation_score_measured must deserialize as false"
     );
 }

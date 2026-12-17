@@ -353,7 +353,10 @@ async fn run_supervisor_128_concurrent_runs_and_cooperative_start_abort() {
         while let Ok(ev) = rx.recv().await {
             if matches!(
                 ev,
-                AgentEvent::Started | AgentEvent::Completed { .. } | AgentEvent::Error { .. }
+                AgentEvent::Started
+                    | AgentEvent::Completed { .. }
+                    | AgentEvent::CompletedWithCaveat { .. }
+                    | AgentEvent::Error { .. }
             ) {
                 break;
             }

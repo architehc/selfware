@@ -1282,10 +1282,97 @@ async fn test_file_delete_absent_path_is_idempotent() {
         result.is_ok(),
         "removing something already absent achieved the requested end state: {result:?}"
     );
-    let text = format!("{:?}", result.unwrap());
+    let val = result.unwrap();
+    assert_eq!(val["already_absent"], true);
+    let text = format!("{val:?}");
     assert!(
         !text.to_lowercase().contains("file not found"),
         "and must not report an error the caller would retry on: {text}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_file_delete_unlinks_dangling_symlink() {
+    let temp_dir = TempDir::new().unwrap();
+    let dangling = temp_dir.path().join("dangling_link.txt");
+    std::os::unix::fs::symlink("missing_target_file.txt", &dangling).unwrap();
+    assert!(
+        std::fs::symlink_metadata(&dangling).is_ok(),
+        "dangling symlink itself exists on disk before deletion"
+    );
+    assert!(!dangling.exists(), "target does not exist");
+
+    let tool = FileDelete::with_safety_config(restricted_safety_config(temp_dir.path()));
+    let args = serde_json::json!({ "path": dangling.to_str().unwrap() });
+    let result = tool.execute(args).await.expect("unlink dangling symlink");
+
+    assert_eq!(result["deleted"], true);
+    assert_eq!(
+        result["already_absent"], false,
+        "dangling symlink was present and unlinked, not already absent"
+    );
+    let post_meta = std::fs::symlink_metadata(&dangling);
+    assert_eq!(
+        post_meta.expect_err("symlink must be unlinked").kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_file_delete_unlinks_nested_dangling_and_external_symlink_and_refuses_symlink_parent()
+{
+    let temp_dir = TempDir::new().unwrap();
+    let outside_dir = TempDir::new().unwrap();
+    let outside_file = outside_dir.path().join("keep_outside.txt");
+    fs::write(&outside_file, "preserve-me\n").unwrap();
+
+    fs::create_dir_all(temp_dir.path().join("nested/sub")).unwrap();
+    let nested_dangling = temp_dir.path().join("nested/sub/dangling.txt");
+    std::os::unix::fs::symlink("does_not_exist.txt", &nested_dangling).unwrap();
+
+    let ext_link = temp_dir.path().join("nested/ext_link.txt");
+    std::os::unix::fs::symlink(&outside_file, &ext_link).unwrap();
+
+    let real_dir = temp_dir.path().join("real_dir");
+    fs::create_dir_all(&real_dir).unwrap();
+    let protected_victim = real_dir.join("victim.txt");
+    fs::write(&protected_victim, "do-not-delete\n").unwrap();
+    let sym_dir = temp_dir.path().join("sym_dir");
+    std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+
+    let tool = FileDelete::with_safety_config(restricted_safety_config(temp_dir.path()));
+
+    // 1. Nested dangling symlink unlinks cleanly.
+    let res_nested = tool
+        .execute(serde_json::json!({ "path": nested_dangling.to_str().unwrap() }))
+        .await
+        .expect("unlink nested dangling symlink");
+    assert_eq!(res_nested["deleted"], true);
+    assert_eq!(res_nested["already_absent"], false);
+    assert!(std::fs::symlink_metadata(&nested_dangling).is_err());
+
+    // 2. Symlink pointing outside workspace unlinks the symlink entry without touching outside target.
+    let res_ext = tool
+        .execute(serde_json::json!({ "path": ext_link.to_str().unwrap() }))
+        .await
+        .expect("unlink symlink pointing outside workspace");
+    assert_eq!(res_ext["deleted"], true);
+    assert!(std::fs::symlink_metadata(&ext_link).is_err());
+    assert_eq!(fs::read_to_string(&outside_file).unwrap(), "preserve-me\n");
+
+    // 3. Unlinking through a symlinked intermediate directory inside the allowed root is refused.
+    let sym_parent_target = sym_dir.join("victim.txt");
+    assert!(
+        tool.execute(serde_json::json!({ "path": sym_parent_target.to_str().unwrap() }))
+            .await
+            .is_err(),
+        "file_delete must refuse unlinking through a symlinked parent directory"
+    );
+    assert_eq!(
+        fs::read_to_string(&protected_victim).unwrap(),
+        "do-not-delete\n"
     );
 }
 
@@ -2654,7 +2741,7 @@ async fn read_to_string_capped_and_patch_apply_refuse_hard_links() {
     let copy_diff = "diff --git a/linked.rs b/copied.rs\nsimilarity index 100%\ncopy from linked.rs\ncopy to copied.rs\n";
     let copy_err = crate::tools::workspace_root::scope(
         crate::tools::workspace_root::WorkspaceRoot::fixed(&root),
-        crate::tools::patch_apply::PatchApply::with_safety_config(cfg)
+        crate::tools::patch_apply::PatchApply::with_safety_config(cfg.clone())
             .execute(serde_json::json!({"diff": copy_diff, "allow_3way": false})),
     )
     .await
@@ -2664,6 +2751,30 @@ async fn read_to_string_capped_and_patch_apply_refuse_hard_links() {
         "unexpected patch_apply copy error: {copy_err}"
     );
     assert!(!root.join("copied.rs").exists());
+
+    // Reverse hardlink creation order (workspace file created first, outside link second)
+    // must deterministically report `multiple hard links` on APFS as well.
+    let ws_first = root.join("ws_first.rs");
+    fs::write(&ws_first, "fn ws_first() {}\n").unwrap();
+    let outside_second = outside.path().join("outside_second.rs");
+    fs::hard_link(&ws_first, &outside_second).unwrap();
+    let rev_diff =
+        "--- a/ws_first.rs\n+++ b/ws_first.rs\n@@ -1 +1 @@\n-fn ws_first() {}\n+fn mutated() {}\n";
+    let rev_err = crate::tools::workspace_root::scope(
+        crate::tools::workspace_root::WorkspaceRoot::fixed(&root),
+        crate::tools::patch_apply::PatchApply::with_safety_config(cfg)
+            .execute(serde_json::json!({"diff": rev_diff, "allow_3way": false})),
+    )
+    .await
+    .expect_err("patch_apply must refuse reverse-order hard-linked file");
+    assert!(
+        rev_err.to_string().contains("multiple hard links"),
+        "unexpected reverse-order patch_apply error: {rev_err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&outside_second).unwrap(),
+        "fn ws_first() {}\n"
+    );
 }
 
 #[tokio::test]

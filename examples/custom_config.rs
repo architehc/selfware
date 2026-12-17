@@ -100,6 +100,8 @@ fn build_custom_config() -> Config {
             max_call_secs: None,
             post_edit_test_command: None,
             max_subagent_depth: 2,
+            offline_mode: false,
+            auto_offline_fallback: true,
         },
 
         // Resource limits

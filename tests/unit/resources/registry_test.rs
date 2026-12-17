@@ -207,14 +207,75 @@ async fn container_labels_name_the_current_owner() {
 #[test]
 fn unreadable_file_is_ignored_not_fatal() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("resources.json");
-    std::fs::write(&path, "{ not json").unwrap();
-    let reg = ResourceRegistry::at_path_as(&path, session("a"));
+
+    // (a) `ErrorKind::NotFound` (`RegistryLoadState::Missing`) initializes cleanly and persists.
+    let missing_path = dir.path().join("fresh").join("resources.json");
+    let clean_reg = ResourceRegistry::at_path_as(&missing_path, session("fresh-a"));
+    assert_eq!(clean_reg.corruption_error(), None);
+    let clean_id = clean_reg
+        .register_owned(port(8001), "t-fresh".into(), None)
+        .expect("missing registry file must initialize and write cleanly");
+    assert_eq!(clean_reg.corruption_error(), None);
+    assert!(
+        ResourceRegistry::at_path_as(&missing_path, session("fresh-b"))
+            .get(&clean_id)
+            .is_some()
+    );
+
+    // (b) Corrupt JSON (`"{ not json"`) sets `corruption_error()`, refuses destructive rewrites
+    //     on `register_owned`, and preserves the original corrupt bytes untouched on disk.
+    let corrupt_path = dir.path().join("resources.json");
+    std::fs::write(&corrupt_path, "{ not json").unwrap();
+    let reg = ResourceRegistry::at_path_as(&corrupt_path, session("a"));
+    assert!(
+        reg.corruption_error().is_some(),
+        "corrupt registry JSON must latch corruption_error()"
+    );
     assert!(reg.unreleased().is_empty());
-    let id = reg.register_owned(port(1), "t".into(), None).unwrap();
-    assert!(ResourceRegistry::at_path_as(&path, session("b"))
-        .get(&id)
-        .is_some());
+    let err = reg
+        .register_owned(port(1), "t".into(), None)
+        .expect_err("register_owned must refuse overwriting a corrupt resources.json");
+    assert!(
+        format!("{err:#}").contains("corrupt"),
+        "expected corruption refusal error, got: {err:#}"
+    );
+    assert!(
+        reg.unreleased().is_empty(),
+        "failed register_owned on corrupt file must roll back in-memory entry"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&corrupt_path).unwrap(),
+        "{ not json",
+        "corrupt resources.json must remain untouched on disk for operator recovery"
+    );
+
+    // (c) Mid-session corruption before read-merge-write also refuses destructive overwrite
+    //     without wiping live entries or clobbering the corrupt on-disk file.
+    std::fs::write(&missing_path, "{ truncated mid-session").unwrap();
+    let merge_err = clean_reg
+        .register_owned(port(8002), "t-fresh-2".into(), None)
+        .expect_err("pre-write merge must refuse overwriting mid-session corrupt file");
+    assert!(format!("{merge_err:#}").contains("corrupt"));
+    assert!(clean_reg.corruption_error().is_some());
+    assert_eq!(
+        std::fs::read_to_string(&missing_path).unwrap(),
+        "{ truncated mid-session"
+    );
+    assert!(
+        clean_reg.get(&clean_id).is_some(),
+        "previously loaded in-memory entry must not be wiped when disk turns corrupt"
+    );
+
+    #[cfg(unix)]
+    {
+        let target = dir.path().join("target.json");
+        std::fs::write(&target, "{\"version\":1,\"sessions\":[],\"resources\":[]}").unwrap();
+        let sym_path = dir.path().join("sym_resources.json");
+        std::os::unix::fs::symlink(&target, &sym_path).unwrap();
+        let sym_reg = ResourceRegistry::at_path_as(&sym_path, session("sym"));
+        assert!(sym_reg.corruption_error().is_some());
+        assert!(sym_reg.register_owned(port(9), "t".into(), None).is_err());
+    }
 }
 
 /// A `resources.json` exactly as the first registry (before it shared the
@@ -611,4 +672,116 @@ fn adopt_update_transition_and_release_propagate_persist_errors_and_roll_back() 
     assert!(reg.adopt(overwrite).is_err());
     assert_eq!(reg.get(&id).unwrap().label, "port");
     assert_eq!(log.read_all().0.len(), baseline_events);
+}
+
+#[tokio::test]
+async fn typed_corruption_on_reads_mid_session_deletion_repair_and_reaper_banners() {
+    use crate::resources::fake::FakeDriver;
+    use crate::resources::reaper;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("resources.json");
+    let driver = FakeDriver::new();
+
+    // 1. Corrupt `resources.json` surfaces `RegistryCorruptionError` on every fallible read API
+    //    and `RegistryHealthStatus::Corrupted`, AND `reaper::startup_report` / `render_listing`
+    //    surface an explicit `WARNING:` banner instead of claiming clean/empty.
+    std::fs::write(&path, "{ broken json").unwrap();
+    let reg = ResourceRegistry::at_path_as(&path, session("reader"));
+    assert!(matches!(
+        reg.health_status(),
+        RegistryHealthStatus::Corrupted(ref err)
+            if err.path == path && err.reason.contains("invalid JSON")
+    ));
+    let list_err = reg
+        .try_list()
+        .expect_err("try_list must return RegistryCorruptionError");
+    assert_eq!(list_err.path, path);
+    assert!(list_err.reason.contains("invalid JSON"));
+    assert!(reg.try_get("res-any").is_err());
+    assert!(reg.try_unreleased().is_err());
+    assert!(reg.try_by_task("task-1").is_err());
+    assert!(reg.try_owned_by("task-1").is_err());
+    assert!(reg.try_snapshot().is_err());
+
+    let startup = reaper::startup_report(&reg, &driver)
+        .expect("startup_report must warn when resources.json is corrupt");
+    assert!(startup.contains("WARNING:"), "{startup}");
+    assert!(startup.contains("corrupt or unreadable"), "{startup}");
+
+    let listing = reaper::list(&reg, &driver, false, false).await;
+    assert!(listing.registry_error.is_some());
+    let rendered = reaper::render_listing(&listing, false);
+    assert!(rendered.contains("WARNING:"), "{rendered}");
+    assert!(
+        !rendered.contains("No resources recorded."),
+        "corrupt registry must not render as clean 'No resources recorded.': {rendered}"
+    );
+
+    // 2. Mid-session deletion (`ErrorKind::NotFound`) resets cleanly to `Missing` state!
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(
+        reg.health_status(),
+        RegistryHealthStatus::Missing { path: path.clone() }
+    );
+    assert_eq!(reg.corruption_error(), None);
+    assert!(reg.try_list().unwrap().is_empty());
+    assert!(reaper::startup_report(&reg, &driver).is_none());
+
+    // 3. External write from another session updates mtime/inode and is observed automatically
+    //    by `try_list()` / `try_get()` without calling `snapshot()`.
+    let writer = ResourceRegistry::at_path_as(&path, session("writer"));
+    let ext_id = writer
+        .register_owned(port(7171), "task-ext".into(), None)
+        .unwrap();
+    assert_eq!(
+        reg.health_status(),
+        RegistryHealthStatus::Healthy { path: path.clone() }
+    );
+    assert_eq!(reg.try_list().unwrap().len(), 1);
+    assert_eq!(
+        reg.try_get(&ext_id).unwrap().unwrap().owner_task,
+        "task-ext"
+    );
+    assert_eq!(reg.try_by_task("task-ext").unwrap().len(), 1);
+
+    // 4. Mid-session corruption after loading latches `Corrupted` while refusing overwrites,
+    //    and mid-session repair restores `Healthy` and allows writes again.
+    std::fs::write(&path, "{ mid-session corruption").unwrap();
+    assert!(reg.try_list().is_err());
+    assert!(reg
+        .register_owned(port(7272), "task-blocked".into(), None)
+        .is_err());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "{ mid-session corruption"
+    );
+
+    // Operator repairs `resources.json` on disk:
+    std::fs::write(&path, "{\"version\":1,\"sessions\":[],\"resources\":[]}").unwrap();
+    assert_eq!(
+        reg.health_status(),
+        RegistryHealthStatus::Healthy { path: path.clone() }
+    );
+    assert!(reg.try_list().unwrap().is_empty());
+    let recovered_id = reg
+        .register_owned(port(7373), "task-recovered".into(), None)
+        .expect("repaired resources.json must accept writes again");
+    assert!(reg.try_get(&recovered_id).unwrap().is_some());
+
+    // 5. Mid-session deletion while an active in-memory entry is tracked preserves the active
+    //    in-memory entry while dropping untouched entries from the deleted disk file.
+    let ext2 = writer
+        .register_owned(port(7474), "task-ext-2".into(), None)
+        .unwrap();
+    assert!(reg.try_get(&ext2).unwrap().is_some());
+    std::fs::remove_file(&path).unwrap();
+    assert!(
+        reg.try_get(&recovered_id).unwrap().is_some(),
+        "active unreleased entry touched by this session must survive mid-session file deletion"
+    );
+    assert!(
+        reg.try_get(&ext2).unwrap().is_none(),
+        "untouched external entry from deleted file must be cleared"
+    );
 }

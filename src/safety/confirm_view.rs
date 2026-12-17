@@ -458,7 +458,40 @@ pub fn render_tool_call(
             ]
         }
     };
-    render_fields(tool_name, &args)
+    let mut out = Vec::new();
+    match tool_name {
+        "models_upgrade" => {
+            let cleans = ["cleanup_superseded", "cleanup", "clean_old"]
+                .iter()
+                .any(|k| args.get(*k).and_then(Value::as_bool) == Some(true));
+            if cleans {
+                out.push(ConfirmLine::new(
+                    LineKind::Header,
+                    "Downloads verified GGUF weights, updates active config, and DELETES superseded .gguf weights after canary pass.",
+                ));
+            } else {
+                out.push(ConfirmLine::new(
+                    LineKind::Note,
+                    "Downloads verified GGUF weights from network and atomically switches active model/config.",
+                ));
+            }
+        }
+        "models_download" => {
+            out.push(ConfirmLine::new(
+                LineKind::Note,
+                "Downloads GGUF model weights over network and verifies SHA-256 digest before atomic install.",
+            ));
+        }
+        "models_test" => {
+            out.push(ConfirmLine::new(
+                LineKind::Note,
+                "Runs the sandboxed 8-axis + honeypot behavioral safety audit against a model endpoint or local GGUF.",
+            ));
+        }
+        _ => {}
+    }
+    out.extend(render_fields(tool_name, &args));
+    out
 }
 
 /// The diff view of a file-changing call (`file_edit`, `file_multi_edit`,
@@ -900,7 +933,7 @@ fn classify_shell_segment(segment: &str) -> RiskTag {
             | "http"
             | "https"
             | "xh"
-    ) || (prog == "docker" && matches!(sub, "pull" | "push" | "login"))
+    ) || (matches!(prog, "docker" | "podman") && matches!(sub, "pull" | "push" | "login"))
     {
         return RiskTag::Network;
     }

@@ -1,3 +1,4 @@
+use crate::agent::Agent;
 use crate::api::types::Message;
 use crate::checkpoint::{GitCheckpointInfo, TaskCheckpoint, TaskStatus, ToolCallLog};
 use crate::config::ContinuousWorkConfig;
@@ -1262,6 +1263,7 @@ fn test_task_status_all_variants_serde() {
     let variants = vec![
         (TaskStatus::InProgress, "\"in_progress\""),
         (TaskStatus::Completed, "\"completed\""),
+        (TaskStatus::CompletedWithCaveat, "\"completed_with_caveat\""),
         (TaskStatus::Failed, "\"failed\""),
         (TaskStatus::Paused, "\"paused\""),
     ];
@@ -1593,4 +1595,227 @@ fn test_repair_dangling_assistant_tool_calls_does_not_alias_prior_turn_log() {
         "second identical call without a second log entry must not alias Turn 1's log: {}",
         messages_same[4].content.text_all()
     );
+}
+
+#[tokio::test]
+async fn resume_verification_promotion_fails_closed_on_null_truncated_missing_or_drifted_fingerprint(
+) {
+    use crate::checkpoint::{CheckpointManager, WorkspaceFingerprint};
+    use crate::testing::mock_api::MockLlmServer;
+
+    let fake_home = tempfile::tempdir().unwrap();
+    let env = crate::test_support::EnvGuard::capture(&["HOME"]);
+    env.set("HOME", fake_home.path().as_os_str());
+    let workspace = tempfile::tempdir().unwrap();
+    let _cwd = crate::test_support::CwdGuard::enter(workspace.path());
+    std::fs::write(
+        workspace.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(workspace.path().join("src")).unwrap();
+    let lib_file = workspace.path().join("src/lib.rs");
+    std::fs::write(&lib_file, "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+
+    let server = MockLlmServer::builder().with_response("done").build().await;
+    let endpoint = format!("{}/v1", server.url());
+    let manager =
+        CheckpointManager::new(fake_home.path().join(".selfware").join("checkpoints")).unwrap();
+
+    let build_base_cp =
+        |task_id: &str, test_result: Option<String>, fp: Option<WorkspaceFingerprint>| {
+            let mut cp = TaskCheckpoint::new(task_id.to_string(), "Fix src/lib.rs".to_string());
+            cp.set_messages(vec![Message::user("Fix src/lib.rs".to_string())]);
+            cp.set_step(1);
+            cp.log_tool_call(ToolCallLog {
+                timestamp: Utc::now(),
+                tool_name: "file_write".to_string(),
+                arguments: serde_json::json!({
+                    "path": lib_file.to_string_lossy(),
+                    "content": "pub fn add(a: i32, b: i32) -> i32 { a + b }\n"
+                })
+                .to_string(),
+                result: Some(r#"{"success":true}"#.to_string()),
+                success: true,
+                duration_ms: Some(2),
+            });
+            cp.log_tool_call(ToolCallLog {
+                timestamp: Utc::now(),
+                tool_name: "cargo_test".to_string(),
+                arguments: "{}".to_string(),
+                result: test_result,
+                success: true,
+                duration_ms: Some(15),
+            });
+            cp.guard_counters.mutation_sequence = 1;
+            cp.guard_counters
+                .last_successful_verification_mutation_sequence = 0;
+            cp.guard_counters.rigor_mode = true;
+            cp.guard_counters.verification_fingerprint = fp;
+            cp
+        };
+
+    let valid_fp =
+        WorkspaceFingerprint::capture(workspace.path(), &[lib_file.to_string_lossy().to_string()]);
+    let clean_pass_out =
+        "running 1 test\ntest tests::it_works ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored"
+            .to_string();
+
+    // 1. Null result body: must not promote even with a valid fingerprint.
+    manager
+        .save_final(&build_base_cp("promo-null", None, Some(valid_fp.clone())))
+        .unwrap();
+    let resumed_null = Agent::resume(
+        crate::test_support::mock_agent_config(&endpoint),
+        "promo-null",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resumed_null.last_successful_verification_mutation_sequence,
+        0
+    );
+    assert!(resumed_null.rigor_mode);
+
+    // 2. 1,000-char truncated result body: must not promote even with a valid fingerprint.
+    let mut truncated_1000 = clean_pass_out.clone();
+    while truncated_1000.chars().count() < 1_000 {
+        truncated_1000.push(' ');
+    }
+    manager
+        .save_final(&build_base_cp(
+            "promo-trunc",
+            Some(truncated_1000),
+            Some(valid_fp.clone()),
+        ))
+        .unwrap();
+    let resumed_trunc = Agent::resume(
+        crate::test_support::mock_agent_config(&endpoint),
+        "promo-trunc",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resumed_trunc.last_successful_verification_mutation_sequence,
+        0
+    );
+    assert!(resumed_trunc.rigor_mode);
+
+    // 3. Missing fingerprint: must not promote even with a clean non-truncated body.
+    manager
+        .save_final(&build_base_cp(
+            "promo-no-fp",
+            Some(clean_pass_out.clone()),
+            None,
+        ))
+        .unwrap();
+    let resumed_no_fp = Agent::resume(
+        crate::test_support::mock_agent_config(&endpoint),
+        "promo-no-fp",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resumed_no_fp.last_successful_verification_mutation_sequence,
+        0
+    );
+    assert!(resumed_no_fp.rigor_mode);
+
+    // 4. Clean non-truncated body + matching live fingerprint: promotes and stores fingerprint.
+    manager
+        .save_final(&build_base_cp(
+            "promo-ok",
+            Some(clean_pass_out.clone()),
+            Some(valid_fp.clone()),
+        ))
+        .unwrap();
+    let resumed_ok = Agent::resume(
+        crate::test_support::mock_agent_config(&endpoint),
+        "promo-ok",
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed_ok.last_successful_verification_mutation_sequence, 1);
+    assert!(!resumed_ok.rigor_mode);
+    assert_eq!(
+        resumed_ok
+            .current_checkpoint
+            .as_ref()
+            .and_then(|c| c.guard_counters.verification_fingerprint.as_ref()),
+        Some(&valid_fp)
+    );
+
+    // 5. Mutated-while-paused tree: refuses promotion when disk differs from stored fingerprint.
+    std::fs::write(&lib_file, "pub fn add(a: i32, b: i32) -> i32 { a - b }\n").unwrap();
+    manager
+        .save_final(&build_base_cp(
+            "promo-drifted",
+            Some(clean_pass_out),
+            Some(valid_fp),
+        ))
+        .unwrap();
+    let resumed_drifted = Agent::resume(
+        crate::test_support::mock_agent_config(&endpoint),
+        "promo-drifted",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resumed_drifted.last_successful_verification_mutation_sequence,
+        0
+    );
+    assert!(resumed_drifted.rigor_mode);
+
+    // 6. Symlink written path revokes restored verification credit on resume (`UNREADABLE != UNREADABLE`).
+    #[cfg(unix)]
+    {
+        let target_1 = workspace.path().join("src/target_1.rs");
+        let target_2 = workspace.path().join("src/target_2.rs");
+        std::fs::write(&target_1, "pub fn f() -> i32 { 1 }\n").unwrap();
+        std::fs::write(&target_2, "pub fn f() -> i32 { 2 }\n").unwrap();
+        let symlink_file = workspace.path().join("src/sym.rs");
+        std::os::unix::fs::symlink(&target_1, &symlink_file).unwrap();
+
+        let mut sym_cp =
+            TaskCheckpoint::new("sym-credit".to_string(), "Fix src/sym.rs".to_string());
+        sym_cp.set_messages(vec![Message::user("Fix src/sym.rs".to_string())]);
+        sym_cp.set_step(1);
+        sym_cp.log_tool_call(ToolCallLog {
+            timestamp: Utc::now(),
+            tool_name: "file_write".to_string(),
+            arguments: serde_json::json!({
+                "path": symlink_file.to_string_lossy(),
+                "content": "pub fn f() -> i32 { 1 }\n"
+            })
+            .to_string(),
+            result: Some("ok".to_string()),
+            success: true,
+            duration_ms: Some(1),
+        });
+        sym_cp.guard_counters.mutation_sequence = 1;
+        sym_cp
+            .guard_counters
+            .last_successful_verification_mutation_sequence = 1;
+        sym_cp.guard_counters.verification_fingerprint = Some(WorkspaceFingerprint::capture(
+            workspace.path(),
+            &[symlink_file.to_string_lossy().to_string()],
+        ));
+        manager.save_final(&sym_cp).unwrap();
+
+        std::fs::remove_file(&symlink_file).unwrap();
+        std::os::unix::fs::symlink(&target_2, &symlink_file).unwrap();
+
+        let resumed_sym = Agent::resume(
+            crate::test_support::mock_agent_config(&endpoint),
+            "sym-credit",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resumed_sym.last_successful_verification_mutation_sequence, 0,
+            "swapped symlink must revoke restored verification credit"
+        );
+    }
+
+    server.stop().await;
 }

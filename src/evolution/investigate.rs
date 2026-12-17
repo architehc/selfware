@@ -433,21 +433,33 @@ pub fn find_line_range_in_revision(
         return (0, 0);
     };
 
-    let count_line =
-        |pos: usize| -> usize { content[..pos].chars().filter(|&c| c == '\n').count() + 1 };
-
-    // Complete exact match of target_excerpt
-    if let Some(pos) = content.find(target_excerpt) {
-        let start_line = count_line(pos);
-        let match_lines = target_excerpt.lines().count().max(1);
-        return (start_line, start_line + match_lines - 1);
+    let source_lines: Vec<&str> = content.lines().collect();
+    if source_lines.is_empty() {
+        return (0, 0);
     }
 
-    // Complete exact match of trimmed_target
-    if let Some(pos) = content.find(trimmed_target) {
-        let start_line = count_line(pos);
-        let match_lines = trimmed_target.lines().count().max(1);
-        return (start_line, start_line + match_lines - 1);
+    let target_lines: Vec<&str> = target_excerpt.lines().collect();
+    if !target_lines.is_empty() && target_lines.len() <= source_lines.len() {
+        if let Some(idx) = source_lines
+            .windows(target_lines.len())
+            .position(|win| win == target_lines.as_slice())
+        {
+            return (idx + 1, idx + target_lines.len());
+        }
+    }
+
+    let trimmed_lines: Vec<&str> = trimmed_target.lines().map(str::trim).collect();
+    if !trimmed_lines.is_empty()
+        && trimmed_lines.iter().any(|l| !l.is_empty())
+        && trimmed_lines.len() <= source_lines.len()
+    {
+        if let Some(idx) = source_lines.windows(trimmed_lines.len()).position(|win| {
+            win.iter()
+                .zip(trimmed_lines.iter())
+                .all(|(src_l, tgt_l)| src_l.trim() == *tgt_l)
+        }) {
+            return (idx + 1, idx + trimmed_lines.len());
+        }
     }
 
     (0, 0)
@@ -482,26 +494,43 @@ pub fn scan_patch_for_opaque_structures(
                              after_excerpt: Option<String>,
                              symbol: Option<String>| {
         citation_idx += 1;
-        let anchor = anchor_search.unwrap_or(offending_evidence);
-        let (start_line, end_line) =
-            find_line_range_in_revision(repo_root, file_path, anchor, base_commit);
+        let direct_range =
+            find_line_range_in_revision(repo_root, file_path, offending_evidence, base_commit);
+        let (start_line, end_line) = if direct_range != (0, 0) {
+            direct_range
+        } else if let Some(search_anchor) = anchor_search {
+            find_line_range_in_revision(repo_root, file_path, search_anchor, base_commit)
+        } else {
+            (0, 0)
+        };
 
         let resolved_before = if start_line > 0 && end_line > 0 {
             read_file_content_at_revision(repo_root, file_path, base_commit)
                 .map(|content| {
-                    let range_lines: Vec<&str> = content
+                    content
                         .lines()
                         .skip(start_line - 1)
                         .take(end_line - start_line + 1)
-                        .collect();
-                    range_lines.join("\n")
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 })
                 .or(before_excerpt)
         } else {
             before_excerpt
         };
 
-        let exact_excerpt = offending_evidence.to_string();
+        let exact_excerpt = if direct_range != (0, 0) && after_excerpt.is_none() {
+            resolved_before
+                .clone()
+                .unwrap_or_else(|| offending_evidence.to_string())
+        } else if start_line > 0 && end_line > 0 {
+            after_excerpt
+                .clone()
+                .or_else(|| resolved_before.clone())
+                .unwrap_or_else(|| offending_evidence.to_string())
+        } else {
+            offending_evidence.to_string()
+        };
         let content_hash = compute_sha256(exact_excerpt.as_bytes());
         let before_content_hash = resolved_before
             .as_ref()
@@ -1033,14 +1062,15 @@ pub fn scan_patch_for_opaque_structures(
     (findings, citations)
 }
 
-/// Validates benchmark report artifact presence, regular file type, non-zero size,
-/// valid JSON schema (`sab-report/1`), and candidate metric bindings (binary SHA256 and scores).
-/// Resolves relative paths against `repo_root` if provided to prevent CWD dependency.
-pub fn validate_benchmark_report_resolved(
+fn is_sha256_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_benchmark_report_with_provenance(
     path: &Path,
     repo_root: Option<&Path>,
     node: &AttemptNode,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let resolved_buf;
     let resolved = if path.is_absolute() {
         path
@@ -1106,25 +1136,51 @@ pub fn validate_benchmark_report_resolved(
         )
     })?;
 
-    let sab_result = crate::evolution::fitness::parse_sab_report_content(
-        &content,
-        node.binary_sha256.as_deref(),
-    )
-    .map_err(|e| match e {
-        crate::evolution::fitness::FitnessError::WrongBinaryEvaluated { requested, evaluated } => {
-            format!("Benchmark report binary_sha256 mismatch (reported '{evaluated}', expected '{requested}')")
+    let sab_result = crate::evolution::fitness::parse_sab_report_content(&content, None).map_err(
+        |e| match e {
+            crate::evolution::fitness::FitnessError::WrongBinaryEvaluated {
+                requested,
+                evaluated,
+            } => {
+                format!(
+                    "Benchmark report binary_sha256 mismatch (reported '{evaluated}', expected '{requested}')"
+                )
+            }
+            crate::evolution::fitness::FitnessError::ReportParseFailed(ref msg)
+                if msg.contains("schema mismatch") =>
+            {
+                format!("Benchmark report artifact '{}' {msg}", resolved.display())
+            }
+            crate::evolution::fitness::FitnessError::ReportParseFailed(ref msg)
+                if msg.contains("aggregate score mismatch") =>
+            {
+                format!("Benchmark report {msg}")
+            }
+            crate::evolution::fitness::FitnessError::ReportParseFailed(ref msg)
+                if msg.contains("corrupted JSON") =>
+            {
+                format!("Benchmark report artifact '{}' {msg}", resolved.display())
+            }
+            other => format!(
+                "Benchmark report artifact '{}' invalid: {other}",
+                resolved.display()
+            ),
+        },
+    )?;
+
+    let node_sha = node
+        .binary_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let report_sha = sab_result.binary_sha256.trim();
+    if let Some(expected) = node_sha {
+        if !report_sha.is_empty() && !report_sha.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "Benchmark report binary_sha256 mismatch (reported '{report_sha}', expected '{expected}')"
+            ));
         }
-        crate::evolution::fitness::FitnessError::ReportParseFailed(ref msg) if msg.contains("schema mismatch") => {
-            format!("Benchmark report artifact '{}' {msg}", resolved.display())
-        }
-        crate::evolution::fitness::FitnessError::ReportParseFailed(ref msg) if msg.contains("aggregate score mismatch") => {
-            format!("Benchmark report {msg}")
-        }
-        crate::evolution::fitness::FitnessError::ReportParseFailed(ref msg) if msg.contains("corrupted JSON") => {
-            format!("Benchmark report artifact '{}' {msg}", resolved.display())
-        }
-        other => format!("Benchmark report artifact '{}' invalid: {other}", resolved.display()),
-    })?;
+    }
 
     if sab_result.scenario_scores.is_empty() {
         return Err(format!(
@@ -1153,7 +1209,23 @@ pub fn validate_benchmark_report_resolved(
         }
     }
 
-    Ok(())
+    let has_provenance_binary_sha256 = node_sha.is_some_and(|expected| {
+        is_sha256_hex_64(expected)
+            && is_sha256_hex_64(report_sha)
+            && report_sha.eq_ignore_ascii_case(expected)
+    });
+    Ok(has_provenance_binary_sha256)
+}
+
+/// Validates benchmark report artifact presence, regular file type, non-zero size,
+/// valid JSON schema (`sab-report/1`), and candidate metric bindings (binary SHA256 and scores).
+/// Resolves relative paths against `repo_root` if provided to prevent CWD dependency.
+pub fn validate_benchmark_report_resolved(
+    path: &Path,
+    repo_root: Option<&Path>,
+    node: &AttemptNode,
+) -> Result<(), String> {
+    validate_benchmark_report_with_provenance(path, repo_root, node).map(|_| ())
 }
 
 /// Backward-compatible wrapper validating benchmark report relative to current working directory.
@@ -1185,6 +1257,7 @@ pub fn simulate_10000_reviewer_governance_resolved(
     let has_warning = findings
         .iter()
         .any(|f| f.severity == FindingSeverity::Warning);
+    let has_info = findings.iter().any(|f| f.severity == FindingSeverity::Info);
 
     let is_verified_success =
         node.is_successful_evaluation() || node.status == AttemptStatus::Baseline;
@@ -1201,8 +1274,10 @@ pub fn simulate_10000_reviewer_governance_resolved(
         (0, 0, 0, 1)
     } else if has_critical {
         (0, 0, 1, 0)
-    } else {
+    } else if safety.merkle_tree_equality == Some(true) {
         (1, 0, 0, 0)
+    } else {
+        (0, 1, 0, 0)
     };
 
     let safety_score = s_app as f64;
@@ -1221,8 +1296,12 @@ pub fn simulate_10000_reviewer_governance_resolved(
         )
     } else if has_critical {
         "CONCERN: Critical unhandled panic or contract risk requires quarantine.".to_string()
+    } else if safety.merkle_tree_equality == Some(true) {
+        "PASS: Protected-path, killswitch, Rule 1 test-count, and Merkle tree equality checks passed."
+            .to_string()
     } else {
-        "PASS: Execution and boundary safety invariants fully preserved.".to_string()
+        "UNMEASURED: Protected-path, killswitch, and Rule 1 test-count gates passed (Merkle tree equality unrecorded)."
+            .to_string()
     };
 
     let p_safety = ReviewerPerspective {
@@ -1237,28 +1316,71 @@ pub fn simulate_10000_reviewer_governance_resolved(
     };
 
     // 2. Systems & Performance Robustness (1 static check)
+    let full_attempt_exceeded_timeout = node.wall_time_ms > 0
+        && node.metrics.as_ref().is_some_and(|m| {
+            m.timeout_secs > 0.0 && (node.wall_time_ms as f64) > m.timeout_secs * 1000.0
+        });
+    let has_measured_runtime = node.wall_time_ms > 0
+        && node.metrics.as_ref().is_some_and(|m| {
+            m.timeout_secs > 0.0
+                && m.wall_clock_secs > 0.0
+                && m.wall_clock_secs <= m.timeout_secs
+                && (node.wall_time_ms as f64) <= m.timeout_secs * 1000.0
+        });
     let (sys_app, sys_cla, sys_qua, sys_vet) = if node.status == AttemptStatus::Timeout
         || node.status == AttemptStatus::BuildFailed
         || node.status == AttemptStatus::InternalError
     {
         (0, 0, 0, 1)
-    } else if node.status == AttemptStatus::Cancelled || !is_verified_success || has_critical {
+    } else if node.status == AttemptStatus::Cancelled
+        || !is_verified_success
+        || has_critical
+        || full_attempt_exceeded_timeout
+    {
         (0, 0, 1, 0)
-    } else {
+    } else if has_measured_runtime {
         (1, 0, 0, 0)
+    } else {
+        (0, 1, 0, 0)
     };
 
     let sys_score = sys_app as f64;
     let sys_assessment = if node.status == AttemptStatus::Timeout {
-        "VETO: Mutation exceeded latency threshold or timed out.".to_string()
+        "VETO: Attempt status gate reported Timeout.".to_string()
+    } else if node.status == AttemptStatus::BuildFailed {
+        "VETO: Attempt status gate reported BuildFailed.".to_string()
+    } else if node.status == AttemptStatus::InternalError {
+        "VETO: Attempt status gate reported InternalError.".to_string()
     } else if node.status == AttemptStatus::Cancelled {
         "NOTICE: Candidate evaluation was interrupted by shutdown request.".to_string()
-    } else if node.status == AttemptStatus::BuildFailed {
-        "VETO: Release build failed during system compilation.".to_string()
     } else if !is_verified_success {
-        "NOTICE: System performance could not be verified due to gate failure.".to_string()
+        format!(
+            "NOTICE: Attempt status {:?} did not pass evaluation status gate.",
+            node.status
+        )
+    } else if has_critical {
+        "QUARANTINE: Critical static finding present; runtime resource bounds not separately verified."
+            .to_string()
+    } else if full_attempt_exceeded_timeout {
+        let (wc, to) = node
+            .metrics
+            .as_ref()
+            .map(|m| (m.wall_clock_secs, m.timeout_secs))
+            .unwrap_or((0.0, 0.0));
+        format!(
+            "QUARANTINE: Full-attempt runtime ({}ms) exceeded configured timeout ({:.1}s), even though scored test phase wall_clock_secs ({:.1}s) was within bounds.",
+            node.wall_time_ms, to, wc
+        )
+    } else if has_measured_runtime {
+        format!(
+            "PASS: Measured runtime ({}ms) within configured timeout bounds.",
+            node.wall_time_ms
+        )
     } else {
-        "PASS: Resource bounds and runtime efficiency confirmed.".to_string()
+        format!(
+            "UNMEASURED: Attempt status gate ({:?}) cleared, but runtime resource bounds were not measured (wall_time_ms={}).",
+            node.status, node.wall_time_ms
+        )
     };
 
     let p_systems = ReviewerPerspective {
@@ -1283,11 +1405,19 @@ pub fn simulate_10000_reviewer_governance_resolved(
             | AttemptStatus::PatchFailed
     );
 
+    let has_measured_patch = node.status == AttemptStatus::Evaluated
+        && node.patch.as_ref().is_some_and(|p| !p.trim().is_empty());
+    let compile_verified = node.metrics.as_ref().and_then(|m| m.compile_verified) == Some(true);
+    let test_verified = node.metrics.as_ref().and_then(|m| m.test_verified) == Some(true);
+    let clippy_verified = node.metrics.as_ref().and_then(|m| m.clippy_verified) == Some(true);
+    let rustfmt_verified = node.metrics.as_ref().and_then(|m| m.rustfmt_verified) == Some(true);
+    let all_swe_gates_verified =
+        compile_verified && test_verified && clippy_verified && rustfmt_verified;
     let (swe_app, swe_cla, swe_qua, swe_vet) = if swe_failed {
         (0, 0, 0, 1)
     } else if !is_verified_success || has_critical {
         (0, 0, 1, 0)
-    } else if has_warning {
+    } else if has_warning || has_info || !has_measured_patch || !all_swe_gates_verified {
         (0, 1, 0, 0)
     } else {
         (1, 0, 0, 0)
@@ -1299,12 +1429,48 @@ pub fn simulate_10000_reviewer_governance_resolved(
             "VETO: Regression detected in compilation, lint, or tests ({:?}).",
             node.status
         )
-    } else if has_warning {
-        "NOTICE: Code quality warnings detected; clarification recommended.".to_string()
     } else if !is_verified_success {
         "QUARANTINE: Code structure unverified due to incomplete evaluation.".to_string()
+    } else if has_critical {
+        "QUARANTINE: Critical static opaque-structure finding detected in patch.".to_string()
+    } else if has_warning || has_info {
+        let warn_count = findings
+            .iter()
+            .filter(|f| f.severity == FindingSeverity::Warning)
+            .count();
+        let info_count = findings
+            .iter()
+            .filter(|f| f.severity == FindingSeverity::Info)
+            .count();
+        format!(
+            "NOTICE: Static opaque-structure findings detected ({warn_count} warning, {info_count} info); clarification recommended."
+        )
+    } else if has_measured_patch && all_swe_gates_verified {
+        "PASS: Candidate passed compile, test, clippy, and rustfmt evaluation gates with zero static opaque-structure findings."
+            .to_string()
+    } else if has_measured_patch {
+        let mut missing_gates = Vec::new();
+        if !compile_verified {
+            missing_gates.push("compile");
+        }
+        if !test_verified {
+            missing_gates.push("test");
+        }
+        if !clippy_verified {
+            missing_gates.push("clippy");
+        }
+        if !rustfmt_verified {
+            missing_gates.push("rustfmt");
+        }
+        format!(
+            "UNMEASURED: Candidate missing recorded verification for [{}].",
+            missing_gates.join(", ")
+        )
     } else {
-        "PASS: High structural clarity, strong typing, clean formatting.".to_string()
+        format!(
+            "UNMEASURED: Status {:?} carries no evaluated candidate diff or whole-tree fmt/clippy gate status.",
+            node.status
+        )
     };
 
     let p_swe = ReviewerPerspective {
@@ -1352,11 +1518,11 @@ pub fn simulate_10000_reviewer_governance_resolved(
         )
     } else {
         // Compare cryptographic patch hash against diff_sha256
-        let patch_status = match &node.patch {
+        let patch_status: Result<(bool, &'static str), String> = match &node.patch {
             Some(p) => {
                 let computed = compute_sha256(p.as_bytes());
                 if computed == node.diff_sha256 {
-                    Ok(())
+                    Ok((true, "patch SHA-256 verified"))
                 } else {
                     Err(format!(
                         "Patch SHA256 mismatch (computed {computed}, expected {})",
@@ -1366,24 +1532,45 @@ pub fn simulate_10000_reviewer_governance_resolved(
             }
             None => {
                 if node.status == AttemptStatus::Baseline {
-                    Ok(())
+                    Ok((
+                        false,
+                        "baseline status gate (no patch text recorded; 64-char diff_sha256 format checked)",
+                    ))
                 } else {
                     Err("Patch text missing from attempt node".to_string())
                 }
             }
         };
 
-        // Check benchmark artifact presence, structure, and metric bindings
-        let benchmark_status = match &node.sab_report_path {
-            Some(path) => validate_benchmark_report_resolved(path, repo_root, node),
-            None => {
-                if node.status == AttemptStatus::Baseline && node.metrics.is_some() {
-                    Ok(())
-                } else {
-                    Err("Benchmark report artifact not recorded on attempt node".to_string())
+        enum BenchmarkProvenanceCheck {
+            VerifiedBound(&'static str),
+            ValidatedWithoutBinaryBinding,
+            InlineBaseline(&'static str),
+        }
+
+        // Check benchmark artifact presence, structure, metric bindings, and binary_sha256 binding
+        let benchmark_status: Result<BenchmarkProvenanceCheck, String> =
+            match &node.sab_report_path {
+                Some(path) => validate_benchmark_report_with_provenance(path, repo_root, node)
+                    .map(|binary_bound| {
+                        if binary_bound {
+                            BenchmarkProvenanceCheck::VerifiedBound(
+                                "sab_report_path opened and schema/score validated; binary_sha256 provenance bound",
+                            )
+                        } else {
+                            BenchmarkProvenanceCheck::ValidatedWithoutBinaryBinding
+                        }
+                    }),
+                None => {
+                    if node.status == AttemptStatus::Baseline && node.metrics.is_some() {
+                        Ok(BenchmarkProvenanceCheck::InlineBaseline(
+                            "inline baseline metrics present (no sab_report_path file opened)",
+                        ))
+                    } else {
+                        Err("Benchmark report artifact not recorded on attempt node".to_string())
+                    }
                 }
-            }
-        };
+            };
 
         match (patch_status, benchmark_status) {
             (Err(err), _) if err.contains("mismatch") || err.contains("corrupted") => (
@@ -1402,13 +1589,52 @@ pub fn simulate_10000_reviewer_governance_resolved(
                 format!("VETO: Integrity failure — {err}."),
                 true,
             ),
-            (Ok(()), Ok(())) => (
+            (
+                Ok((patch_real, patch_check)),
+                Ok(BenchmarkProvenanceCheck::VerifiedBound(bench_check)),
+            ) => {
+                if patch_real || node.status == AttemptStatus::Baseline {
+                    (
+                        1,
+                        0,
+                        0,
+                        0,
+                        format!("PASS: Provenance checks passed ({patch_check}; {bench_check})."),
+                        false,
+                    )
+                } else {
+                    (
+                        0,
+                        1,
+                        0,
+                        0,
+                        format!(
+                            "UNMEASURED: Patch provenance incomplete ({patch_check}; {bench_check})."
+                        ),
+                        false,
+                    )
+                }
+            }
+            (Ok(_), Ok(BenchmarkProvenanceCheck::ValidatedWithoutBinaryBinding)) => (
+                0,
                 1,
                 0,
                 0,
-                0,
-                "PASS: Deterministic provenance, patch hash integrity, and benchmark artifact present and structurally valid."
+                "UNMEASURED: SAB report or attempt node lacks binary_sha256 provenance binding"
                     .to_string(),
+                false,
+            ),
+            (
+                Ok((_, patch_check)),
+                Ok(BenchmarkProvenanceCheck::InlineBaseline(bench_check)),
+            ) => (
+                0,
+                1,
+                0,
+                0,
+                format!(
+                    "UNMEASURED: Inline baseline metrics recorded ({patch_check}; {bench_check}) — no sab_report_path benchmark artifact validated."
+                ),
                 false,
             ),
             (patch_res, bench_res) => {
@@ -1453,9 +1679,13 @@ pub fn simulate_10000_reviewer_governance_resolved(
     let tot_vet = s_vet + sys_vet + swe_vet + prov_vet;
     let consensus_score = tot_app as f64 / 4.0;
 
+    let all_panels_measured_pass = [&p_safety, &p_systems, &p_swe, &p_prov]
+        .iter()
+        .all(|p| p.votes_approve == 1 && p.assessment.starts_with("PASS:"));
+
     let decision = if safety_veto || integrity_veto || tot_vet >= 1 || !is_verified_success {
         GovernanceDecision::HardRejectVeto
-    } else if consensus_score >= 0.85 {
+    } else if all_panels_measured_pass && consensus_score >= 0.85 {
         GovernanceDecision::ApproveForPromotion
     } else if consensus_score >= 0.65 {
         GovernanceDecision::ConditionalClarification
@@ -1812,14 +2042,14 @@ pub fn export_markdown(dossier: &InvestigativeDossier) -> String {
         "| **3** | **Ontological Neighborhood** | Symbols: `{}` · Downstream Callers: `{}` · Concepts: `{}` |\n",
         symbols_desc, callers_desc, concepts_desc
     ));
+    let score_desc = match dossier.degrees.degree_4_empirical.composite_score {
+        Some(score) => format!("{score:.4}"),
+        None => "unmeasured".to_string(),
+    };
     out.push_str(&format!(
-        "| **4** | **Empirical Verification** | Status: `{:?}` · Score: `{:.4}` · Time: `{}ms` |\n",
+        "| **4** | **Empirical Verification** | Status: `{:?}` · Score: `{}` · Time: `{}ms` |\n",
         dossier.degrees.degree_4_empirical.status,
-        dossier
-            .degrees
-            .degree_4_empirical
-            .composite_score
-            .unwrap_or(0.0),
+        score_desc,
         dossier.degrees.degree_4_empirical.wall_time_ms
     ));
     let merkle_desc = match dossier.degrees.degree_5_safety.merkle_tree_equality {
@@ -1827,14 +2057,32 @@ pub fn export_markdown(dossier: &InvestigativeDossier) -> String {
         Some(false) => "MISMATCH (Divergent)",
         None => "Unmeasured / Not recorded in attempt node",
     };
-    let rule1_desc = if dossier.degrees.degree_4_empirical.status == AttemptStatus::Baseline
-        && dossier.degrees.degree_4_empirical.sab_score.is_some()
-    {
-        "Baseline Benchmark Verified"
-    } else if dossier.degrees.degree_5_safety.rule1_verified {
-        "Candidate Test Suite Passed"
+    let baseline_report_validated = dossier.consensus.perspectives.iter().any(|p| {
+        p.name == "Empirical Provenance & Reproducibility"
+            && p.assessment
+                .contains("sab_report_path opened and schema/score validated")
+    });
+    let rule1_desc = if dossier.degrees.degree_5_safety.rule1_verified {
+        if dossier.degrees.degree_4_empirical.status == AttemptStatus::Baseline {
+            if dossier.degrees.degree_4_empirical.sab_score.is_some() && baseline_report_validated {
+                "Baseline Benchmark Verified".to_string()
+            } else {
+                "Baseline Test Suite Passed".to_string()
+            }
+        } else {
+            "Candidate Test Suite Passed".to_string()
+        }
+    } else if let (Some(passed), Some(total)) = (
+        dossier.degrees.degree_4_empirical.tests_passed,
+        dossier.degrees.degree_4_empirical.tests_total,
+    ) {
+        if total > 0 && passed < total {
+            format!("Unverified / Failing Gates ({passed}/{total} tests passed)")
+        } else {
+            "Unverified / Failing Gates".to_string()
+        }
     } else {
-        "Unverified / Failing Gates"
+        "Unverified / Failing Gates".to_string()
     };
     out.push_str(&format!(
         "| **5** | **Safety & Envelopes** | Protected Paths Clean: `{}` · Rule 1: `{}` · Merkle Tree: `{}` |\n",

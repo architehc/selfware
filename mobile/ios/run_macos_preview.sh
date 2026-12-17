@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Native macOS 14+ Live Preview launcher for Selfware Substrate (24-widget Voice Morph Canvas).
+# Native macOS 14+ Live Preview launcher for Selfware Substrate (27-widget Voice Morph Canvas).
 # Builds `libselfware_mobile.a` in release mode and links `SelfwareSubstrateMacApp` directly
 # against it using SwiftPM (`swift build` / `swift run`) — no full Xcode project required.
 

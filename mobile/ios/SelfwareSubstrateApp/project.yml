@@ -15,7 +15,7 @@ settings:
   base:
     SWIFT_VERSION: "5.9"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-    MARKETING_VERSION: "0.9.17"
+    MARKETING_VERSION: "0.9.20"
     CURRENT_PROJECT_VERSION: "1"
     "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
 
@@ -71,9 +71,10 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: design.selfware.substrate
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.9"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        MARKETING_VERSION: "0.9.20"
         INFOPLIST_FILE: Info.plist
         GENERATE_INFOPLIST_FILE: false
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SUPPORTS_MACCATALYST: false
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
@@ -96,6 +97,8 @@ targets:
       - sdk: Foundation.framework
       - sdk: LocalAuthentication.framework
       - sdk: CoreImage.framework
+      - sdk: CoreLocation.framework
+      - sdk: Network.framework
 
   SelfwareSubstrateTests:
     type: bundle.unit-test
@@ -108,11 +111,34 @@ targets:
         PRODUCT_NAME: SelfwareSubstrateTests
         PRODUCT_BUNDLE_IDENTIFIER: design.selfware.substrate.tests
         SWIFT_VERSION: "5.9"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        MARKETING_VERSION: "0.9.20"
         GENERATE_INFOPLIST_FILE: true
         CODE_SIGN_STYLE: Automatic
         ENABLE_USER_SCRIPT_SANDBOXING: false
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/SelfwareSubstrate.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/SelfwareSubstrate"
         BUNDLE_LOADER: "$(TEST_HOST)"
+    dependencies:
+      - target: SelfwareSubstrate
+
+  SelfwareSubstrateUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: UITests/SelfwareSubstrateUITests.swift
+    settings:
+      base:
+        PRODUCT_NAME: SelfwareSubstrateUITests
+        PRODUCT_BUNDLE_IDENTIFIER: design.selfware.substrate.uitests
+        SWIFT_VERSION: "5.9"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        MARKETING_VERSION: "0.9.20"
+        GENERATE_INFOPLIST_FILE: true
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_USER_SCRIPT_SANDBOXING: false
+        TEST_TARGET_NAME: SelfwareSubstrate
+        USES_XCTRUNNER: true
     dependencies:
       - target: SelfwareSubstrate
 
@@ -127,10 +153,13 @@ targets:
         PRODUCT_NAME: SelfwareSubstrateRealDeviceUITests
         PRODUCT_BUNDLE_IDENTIFIER: design.selfware.substrate.realdeviceuitests
         SWIFT_VERSION: "5.9"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        MARKETING_VERSION: "0.9.20"
         GENERATE_INFOPLIST_FILE: true
         CODE_SIGN_STYLE: Automatic
         ENABLE_USER_SCRIPT_SANDBOXING: false
         TEST_TARGET_NAME: SelfwareSubstrate
+        USES_XCTRUNNER: true
     dependencies:
       - target: SelfwareSubstrate
 
@@ -140,6 +169,7 @@ schemes:
       targets:
         SelfwareSubstrate: all
         SelfwareSubstrateTests: [test]
+        SelfwareSubstrateUITests: [test]
         SelfwareSubstrateRealDeviceUITests: [test]
     run:
       config: Debug
@@ -147,7 +177,7 @@ schemes:
       config: Debug
       targets:
         - SelfwareSubstrateTests
-        - SelfwareSubstrateRealDeviceUITests
+        - SelfwareSubstrateUITests
     profile:
       config: Release
     analyze:

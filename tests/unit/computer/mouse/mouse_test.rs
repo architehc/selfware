@@ -55,11 +55,11 @@ fn test_validate_coordinates_both_out_of_range() {
 async fn test_move_to_valid() {
     let mouse = MouseController::new();
     let result = mouse.move_to(100, 200).await;
-    // Linux uses a no-op xdotool stub in tests; unsupported platforms must
-    // return an honest error instead of silently succeeding.
-    #[cfg(target_os = "linux")]
+    // Linux and Windows use no-op xdotool/PowerShell stubs in tests; unsupported
+    // platforms must return an honest error instead of silently succeeding.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     assert!(result.is_ok());
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     assert!(result.is_err());
 }
 
@@ -73,13 +73,13 @@ async fn test_move_to_out_of_bounds() {
 async fn test_click() {
     let mouse = MouseController::new();
     let left = mouse.click(MouseButton::Left).await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         assert!(left.is_ok());
         assert!(mouse.click(MouseButton::Right).await.is_ok());
         assert!(mouse.click(MouseButton::Middle).await.is_ok());
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     assert!(left.is_err());
 }
 
@@ -87,9 +87,9 @@ async fn test_click() {
 async fn test_double_click() {
     let mouse = MouseController::new();
     let result = mouse.double_click().await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     assert!(result.is_ok());
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     assert!(result.is_err());
 }
 
@@ -97,9 +97,9 @@ async fn test_double_click() {
 async fn test_click_at() {
     let mouse = MouseController::new();
     let result = mouse.click_at(100, 200, MouseButton::Left).await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     assert!(result.is_ok());
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     assert!(result.is_err());
 }
 
@@ -113,14 +113,27 @@ async fn test_click_at_out_of_bounds() {
 async fn test_scroll() {
     let mouse = MouseController::new();
     let result = mouse.scroll(0, -3).await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         assert!(result.is_ok());
         assert!(mouse.scroll(5, 5).await.is_ok());
         assert!(mouse.scroll(0, 0).await.is_ok());
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn test_scroll_out_of_range() {
+    let mouse = MouseController::new();
+    for (dx, dy) in [(0, 101), (0, -101), (101, 0), (-101, 0), (0, 10000)] {
+        let err = mouse
+            .scroll(dx, dy)
+            .await
+            .expect_err("out-of-range scroll delta must be rejected")
+            .to_string();
+        assert!(err.contains("out of range [-100, 100]"), "{err}");
+    }
 }
 
 #[tokio::test]
@@ -129,9 +142,9 @@ async fn test_drag_valid() {
     let from = Point::new(10, 10);
     let to = Point::new(200, 200);
     let result = mouse.drag(from, to, MouseButton::Left).await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     assert!(result.is_ok());
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     assert!(result.is_err());
 }
 
@@ -201,7 +214,7 @@ fn test_build_double_click_args() {
 
 #[test]
 fn test_build_scroll_args_down() {
-    let commands = build_scroll_args(0, 3);
+    let commands = build_scroll_args(0, -3);
     assert_eq!(commands.len(), 3);
     for cmd in &commands {
         assert_eq!(cmd, &vec!["click".to_string(), "5".to_string()]);
@@ -210,7 +223,7 @@ fn test_build_scroll_args_down() {
 
 #[test]
 fn test_build_scroll_args_up() {
-    let commands = build_scroll_args(0, -2);
+    let commands = build_scroll_args(0, 2);
     assert_eq!(commands.len(), 2);
     for cmd in &commands {
         assert_eq!(cmd, &vec!["click".to_string(), "4".to_string()]);
@@ -240,11 +253,16 @@ fn test_build_scroll_args_zero() {
 
 #[test]
 fn test_build_scroll_args_both_axes() {
-    let commands = build_scroll_args(1, -1);
-    // 1 vertical (up) + 1 horizontal (right)
+    let commands = build_scroll_args(1, 1);
+    // 1 vertical (up = button 4) + 1 horizontal (right = button 7)
     assert_eq!(commands.len(), 2);
     assert_eq!(commands[0], vec!["click".to_string(), "4".to_string()]); // up
     assert_eq!(commands[1], vec!["click".to_string(), "7".to_string()]); // right
+
+    let down_left = build_scroll_args(-1, -1);
+    assert_eq!(down_left.len(), 2);
+    assert_eq!(down_left[0], vec!["click".to_string(), "5".to_string()]); // down
+    assert_eq!(down_left[1], vec!["click".to_string(), "6".to_string()]); // left
 }
 
 #[test]
@@ -318,17 +336,18 @@ fn test_ps_double_click_has_two_pairs() {
 
 #[test]
 fn test_ps_scroll_down() {
-    let script = ps_scroll(0, 3);
-    // delta_y=3 (scroll down) -> wheel_amount = -3*120 = -360
+    let script = ps_scroll(0, -3);
+    // delta_y=-3 (scroll down) -> wheel_amount = -3*120 = -360
     assert!(script.contains("-360"));
     assert!(script.contains("MOUSEEVENTF_WHEEL"));
 }
 
 #[test]
 fn test_ps_scroll_up() {
-    let script = ps_scroll(0, -2);
-    // delta_y=-2 (scroll up) -> wheel_amount = 2*120 = 240
-    assert!(script.contains("240"));
+    let script = ps_scroll(0, 2);
+    // delta_y=2 (scroll up) -> wheel_amount = 2*120 = 240
+    assert!(script.contains(", 240,"));
+    assert!(!script.contains("-240"));
 }
 
 #[test]

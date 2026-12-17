@@ -1,0 +1,2844 @@
+//! Hugging Face Hub trending discovery, multi-source GGUF search,
+//! deterministic offline fallback, and measured hardware-fit / KV-cache scoring.
+//!
+//! Security & honesty invariants (`AGENTS.md` Rules 3, 4, 5):
+//! - HF API base defaults to `https://huggingface.co` and can be overridden via
+//!   `SELFWARE_HF_API_BASE`, `SELFWARE_HF_ENDPOINT`, or `HF_ENDPOINT` (validated
+//!   as `https://` for remote hosts or `http://127.0.0.1` / `http://localhost`
+//!   loopback for tests; embedded credentials and SSRF metadata URLs are refused).
+//! - `HF_TOKEN` / `HUGGINGFACE_API_KEY` are attached **only** to exact
+//!   `https://huggingface.co` requests, never redirected or leaked to third-party
+//!   or mock hosts.
+//! - Hardware fit (`hardware_fits`) is never claimed `true` when host RAM is
+//!   unmeasured or candidate byte size is 0.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::boot::chat::url_has_embedded_credentials;
+use crate::boot::model::{
+    boot_dir, check_download_disk_reserve_with_provenance, detect_available_disk_measured,
+    find_boot_model_spec, measure_memory_snapshot, required_ram_mb_for_spec,
+    resolve_boot_model_context, sha256_file, BootModelSpec, BONSAI_27B_MODEL_ID, BOOT_MODELS,
+    GUIDE_MIN_FREE_DISK_RESERVE_MB, INKLING_2_MINI_MODEL_ID, LFM3_CTX_128K, LFM3_CTX_256K,
+    LFM3_CTX_64K, LFM3_LOOPED_MODEL_ID, SHIPPED_BOOT_MODEL_ID,
+};
+use crate::cli::guide_cmd::find_guide_model;
+use crate::engine::{
+    inspect_gguf_file, probe_hardware, GgufPreflight, HardwareProfile, KvCacheDtype, KvPrecision,
+};
+use crate::safety::functiongemma_guardrail::check_ssrf_metadata_url;
+
+pub const DEFAULT_HF_API_BASE: &str = "https://huggingface.co";
+
+/// Discovery source selector for `selfware models search` / `models_search`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSource {
+    #[default]
+    All,
+    Catalog,
+    HuggingFace,
+    Local,
+    Ollama,
+}
+
+impl ModelSource {
+    pub fn from_cli_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "all" => Ok(Self::All),
+            "catalog" | "cohort" | "curated" => Ok(Self::Catalog),
+            "hf" | "huggingface" | "hugging_face" | "hugging-face" => Ok(Self::HuggingFace),
+            "local" | "cache" | "cached" => Ok(Self::Local),
+            "ollama" => Ok(Self::Ollama),
+            other => bail!(
+                "Unknown model source `{other}` (expected: all, catalog, huggingface, local, ollama)"
+            ),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Catalog => "catalog",
+            Self::HuggingFace => "huggingface",
+            Self::Local => "local",
+            Self::Ollama => "ollama",
+        }
+    }
+}
+
+/// Query filters and hardware/disk overrides for model discovery.
+#[derive(Debug, Clone)]
+pub struct ModelDiscoveryQuery {
+    pub query: Option<String>,
+    pub source: ModelSource,
+    pub task: Option<String>,
+    pub quant: Option<String>,
+    pub arch: Option<String>,
+    pub kv: Option<KvPrecision>,
+    pub min_ctx: Option<usize>,
+    pub max_ram_mb: Option<u64>,
+    pub max_disk_mb: Option<u64>,
+    pub cached_only: bool,
+    pub trending: bool,
+    pub offline: bool,
+    pub limit: usize,
+    pub cache_dir: PathBuf,
+    pub hardware_override: Option<HardwareProfile>,
+    pub simulated_free_disk_mb: Option<u64>,
+}
+
+impl Default for ModelDiscoveryQuery {
+    fn default() -> Self {
+        Self {
+            query: None,
+            source: ModelSource::All,
+            task: None,
+            quant: None,
+            arch: None,
+            kv: None,
+            min_ctx: None,
+            max_ram_mb: None,
+            max_disk_mb: None,
+            cached_only: false,
+            trending: false,
+            offline: false,
+            limit: 20,
+            cache_dir: boot_dir(),
+            hardware_override: None,
+            simulated_free_disk_mb: None,
+        }
+    }
+}
+
+/// Scored model candidate returned by [`search_models`] / [`select_best_model`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelCandidate {
+    pub id: String,
+    pub model_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    pub file_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    pub size_bytes: u64,
+    pub size_mb: u64,
+    pub size_measured: bool,
+    pub task: String,
+    pub architecture: String,
+    pub quantization: String,
+    pub kv_precision: String,
+    pub kv_compression_vs_f16: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<usize>,
+    pub required_ram_mb: u64,
+    pub available_ram_mb: u64,
+    pub required_disk_mb: u64,
+    pub available_disk_mb: u64,
+    pub ram_measured: bool,
+    pub disk_measured: bool,
+    #[serde(default)]
+    pub disk_simulated: bool,
+    #[serde(default)]
+    pub simulated: bool,
+    pub hardware_fits: bool,
+    pub ram_ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub discrete_vram_fits: Option<bool>,
+    pub disk_reserve_ok: bool,
+    pub cached_on_disk: bool,
+    #[serde(default)]
+    pub on_disk_sha256_verified: bool,
+    pub verified_catalog: bool,
+    pub pinned_sha256: bool,
+    pub trending_score: f64,
+    pub downloads: u64,
+    pub likes: u64,
+    pub kv_score: f64,
+    pub fit_score: f64,
+    pub fit_reason: String,
+    #[serde(default)]
+    pub raw_behavior_gate_passed: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub behavior_gate_note: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub tags: Vec<String>,
+}
+
+/// Search report returned by [`search_models`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelSearchReport {
+    pub ok: bool,
+    pub source: String,
+    pub offline: bool,
+    pub offline_fallback: bool,
+    pub trending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    pub count: usize,
+    pub models: Vec<ModelCandidate>,
+    pub results: Vec<ModelCandidate>,
+}
+
+/// Selection outcome returned by [`select_best_model`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelSelectionOutcome {
+    pub ok: bool,
+    pub feasible: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_precision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_ram_mb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_ram_mb: Option<u64>,
+    pub disk_reserve_ok: bool,
+    #[serde(default)]
+    pub simulated: bool,
+    #[serde(default)]
+    pub raw_behavior_gate_passed: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub behavior_gate_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected: Option<ModelCandidate>,
+    pub reason: String,
+    pub rationale: String,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub guardrails_triggered: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+}
+
+/// Resolved HF Hub GGUF artifact with verified metadata for download/upgrade.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedHfGgufArtifact {
+    pub repo_id: String,
+    pub file_name: String,
+    pub download_url: String,
+    pub sha256: String,
+    pub size_bytes: Option<u64>,
+    pub revision: Option<String>,
+    pub architecture: String,
+    pub quantization: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<usize>,
+}
+
+/// Strip terminal/control characters (`\x1b`, `\x9b`, `\r`, `\x07`, NUL, etc.)
+/// from untrusted remote or GGUF header metadata strings (`Finding 10`).
+pub(crate) fn strip_control_chars(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Validate that a model filename is a single normal `.gguf` component with no
+/// path separators, drive/colon prefixes, `..`, or control characters (`Finding 1`).
+pub fn validate_safe_gguf_filename(raw: &str) -> Result<String> {
+    if raw.is_empty() || raw != raw.trim() {
+        bail!("Refused empty or whitespace-padded GGUF filename `{raw:?}`");
+    }
+    if raw.chars().any(|c| c.is_control() || c == '\0') {
+        bail!("Refused GGUF filename containing control characters");
+    }
+    if raw.contains(['/', '\\', ':']) || raw == "." || raw == ".." || raw.contains("..") {
+        bail!("Refused unsafe GGUF filename `{raw}` (path traversal or separator)");
+    }
+    let comps: Vec<std::path::Component<'_>> = Path::new(raw).components().collect();
+    match comps.as_slice() {
+        [std::path::Component::Normal(c)] if c.to_str() == Some(raw) => {}
+        _ => bail!("Refused non-normal GGUF filename `{raw}`"),
+    }
+    if raw.len() <= 5 || !raw.to_ascii_lowercase().ends_with(".gguf") {
+        bail!("Refused non-`.gguf` model filename `{raw}`");
+    }
+    Ok(raw.to_string())
+}
+
+/// Validate an HF revision/commit SHA or branch/tag ref against path/query
+/// injection (`Finding 1`). Accepts 7–64 ASCII hex SHAs or clean refs.
+pub fn validate_hf_revision(raw: &str) -> Result<String> {
+    if raw.is_empty() || raw != raw.trim() || raw.len() > 128 {
+        bail!("Refused invalid HF revision `{raw:?}`");
+    }
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("Refused HF revision with control or whitespace characters");
+    }
+    if raw.starts_with('.')
+        || raw.starts_with('-')
+        || raw.contains("..")
+        || raw.contains(['/', '\\', '?', '#', '&', '%', ':', '@'])
+    {
+        bail!("Refused unsafe HF revision `{raw}`");
+    }
+    let is_hex_sha = (7..=64).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_hexdigit());
+    let is_clean_ref = raw
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !is_hex_sha && !is_clean_ref {
+        bail!("Refused HF revision with disallowed characters `{raw}`");
+    }
+    Ok(raw.to_string())
+}
+
+/// Validate a Hugging Face `owner/repo` identifier (`Finding 1`).
+pub fn validate_hf_repo_id(raw: &str) -> Result<String> {
+    if raw.is_empty() || raw != raw.trim() {
+        bail!("Invalid Hugging Face repository identifier `{raw}` (expected `owner/repo`)");
+    }
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        || raw.contains("..")
+        || raw.contains(['\\', '?', '#', '&', '%', ':', '@'])
+    {
+        bail!("Refused unsafe Hugging Face repository identifier `{raw}`");
+    }
+    let segs: Vec<&str> = raw.split('/').collect();
+    if segs.len() != 2
+        || segs[0].is_empty()
+        || segs[1].is_empty()
+        || segs[0] == "."
+        || segs[1] == "."
+        || segs[0] == ".."
+        || segs[1] == ".."
+        || segs[0].starts_with('.')
+        || segs[0].starts_with('-')
+        || segs[1].starts_with('.')
+        || segs[1].starts_with('-')
+    {
+        bail!("Invalid Hugging Face repository identifier `{raw}` (expected `owner/repo`)");
+    }
+    Ok(raw.to_string())
+}
+
+/// Safely join a validated `.gguf` filename under `dir`, verifying the resulting
+/// path stays directly inside `dir` (`Finding 1`).
+pub fn join_safe_model_dest(dir: &Path, file_name: &str) -> Result<PathBuf> {
+    let clean = validate_safe_gguf_filename(file_name)?;
+    let dest = dir.join(&clean);
+    if dest.parent() != Some(dir)
+        || dest.file_name().and_then(|n| n.to_str()) != Some(clean.as_str())
+    {
+        bail!(
+            "Refused model destination `{}` outside target directory `{}`",
+            dest.display(),
+            dir.display()
+        );
+    }
+    Ok(dest)
+}
+
+/// Return `true` when process offline mode (`--offline` / `SELFWARE_OFFLINE`),
+/// `HF_HUB_OFFLINE`, or `TRANSFORMERS_OFFLINE` forces offline mode.
+pub fn is_hf_offline_env() -> bool {
+    if crate::boot::offline_fallback::is_process_offline_mode() {
+        return true;
+    }
+    for var in ["HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"] {
+        if let Ok(val) = std::env::var(var) {
+            let v = val.trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "1" | "true" | "yes" | "on") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Validate and resolve the Hugging Face API base URL from `SELFWARE_HF_API_BASE`,
+/// `SELFWARE_HF_ENDPOINT`, or `HF_ENDPOINT`, defaulting to `https://huggingface.co`.
+pub fn resolve_hf_api_base() -> Result<String> {
+    let raw = [
+        "SELFWARE_HF_API_BASE",
+        "SELFWARE_HF_ENDPOINT",
+        "HF_ENDPOINT",
+    ]
+    .into_iter()
+    .find_map(|var| {
+        std::env::var(var)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
+    .unwrap_or_else(|| DEFAULT_HF_API_BASE.to_string());
+
+    validate_hf_api_base(&raw)
+}
+
+/// Validate a Hugging Face API base URL: permits `https://` remote hosts or
+/// `http://127.0.0.1[:port]` / `http://localhost[:port]` loopback test servers;
+/// rejects embedded credentials, SSRF metadata endpoints, and non-loopback `http://`.
+pub fn validate_hf_api_base(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_HF_API_BASE.to_string());
+    }
+    if url_has_embedded_credentials(trimmed) {
+        bail!("Refused HF endpoint URL with embedded credentials");
+    }
+    let parsed =
+        reqwest::Url::parse(trimmed).with_context(|| format!("Invalid HF endpoint URL `{raw}`"))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let host = parsed.host_str().unwrap_or("");
+    let is_loopback = host.eq_ignore_ascii_case("127.0.0.1")
+        || host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host == "[::1]";
+
+    if !is_loopback {
+        if let Some(reason) = check_ssrf_metadata_url(trimmed) {
+            bail!("Refused HF endpoint URL `{trimmed}`: {reason:?}");
+        }
+    }
+    match scheme.as_str() {
+        "https" => {}
+        "http" if is_loopback => {}
+        "http" => {
+            bail!(
+                "Refused insecure non-HTTPS HF endpoint `{trimmed}` (only https:// or loopback http://127.0.0.1/localhost is permitted)"
+            );
+        }
+        other => bail!("Unsupported HF endpoint URL scheme `{other}`"),
+    }
+    Ok(trimmed.to_string())
+}
+
+fn hf_token_if_huggingface_host(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    if parsed.scheme().eq_ignore_ascii_case("https")
+        && parsed
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("huggingface.co"))
+    {
+        for var in ["HF_TOKEN", "HUGGINGFACE_API_KEY"] {
+            if let Ok(tok) = std::env::var(var) {
+                let t = tok.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn build_hf_http_client(base_url: &str, timeout: Duration) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    if base_url.to_ascii_lowercase().starts_with("https://") {
+        builder = builder.https_only(true);
+    } else {
+        builder = builder.no_proxy();
+    }
+    builder.build().context("building HF Hub HTTP client")
+}
+
+/// Validate `--arch` filter values so bogus architectures fail closed rather than
+/// silently returning empty success results.
+pub fn validate_arch_filter(raw: &str) -> Result<String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.is_empty() || norm == "all" {
+        return Ok(String::new());
+    }
+    const KNOWN_ARCHES: &[&str] = &[
+        "gemma",
+        "gemma2",
+        "gemma3",
+        "lfm",
+        "lfm2",
+        "lfm3",
+        "qwen",
+        "qwen2",
+        "qwen3",
+        "qwen35",
+        "llama",
+        "mistral",
+        "bonsai",
+        "inkling",
+        "inkling2",
+        "inkling2_loop",
+        "phi",
+        "phi3",
+        "phi4",
+        "deepseek",
+        "deepseek2",
+        "granite",
+        "starcoder",
+        "smollm",
+        "command-r",
+    ];
+    if KNOWN_ARCHES.contains(&norm.as_str()) {
+        Ok(norm)
+    } else {
+        bail!(
+            "Unknown architecture filter `{raw}` (supported: {})",
+            KNOWN_ARCHES.join(", ")
+        )
+    }
+}
+
+/// Validate `--task` filter values so invalid tasks fail closed.
+pub fn validate_task_filter(raw: &str) -> Result<String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.is_empty() || norm == "all" {
+        return Ok(String::new());
+    }
+    const KNOWN_TASKS: &[&str] = &[
+        "text-generation",
+        "text2text-generation",
+        "image-text-to-text",
+        "conversational",
+        "code-generation",
+        "function-calling",
+        "tool-use",
+        "feature-extraction",
+        "question-answering",
+        "summarization",
+    ];
+    if KNOWN_TASKS.contains(&norm.as_str()) {
+        Ok(norm)
+    } else {
+        bail!(
+            "Unknown task filter `{raw}` (supported: {})",
+            KNOWN_TASKS.join(", ")
+        )
+    }
+}
+
+fn cohort_arch_and_quant(spec_id: &str) -> (&'static str, &'static str, usize, Vec<String>) {
+    match spec_id {
+        SHIPPED_BOOT_MODEL_ID => (
+            "gemma3",
+            "Q6_K_XL",
+            256,
+            vec![
+                "gguf".into(),
+                "gemma3".into(),
+                "function-calling".into(),
+                "tool-use".into(),
+                "gsq".into(),
+                "Q6_K_XL".into(),
+            ],
+        ),
+        "lfm3-1.7b-gsq-1gb" => (
+            "lfm3",
+            "IQ4_XS_RCO",
+            64,
+            vec![
+                "gguf".into(),
+                "lfm3".into(),
+                "gsq".into(),
+                "turboquant".into(),
+                "IQ4_XS".into(),
+                "IQ4_XS_RCO".into(),
+            ],
+        ),
+        "lfm3-1.7b-gsq-slq" => (
+            "lfm3",
+            "Q6_K_SLQ",
+            64,
+            vec![
+                "gguf".into(),
+                "lfm3".into(),
+                "gsq".into(),
+                "slq".into(),
+                "Q6_K".into(),
+                "Q6_K_SLQ".into(),
+            ],
+        ),
+        LFM3_LOOPED_MODEL_ID => (
+            "lfm3",
+            "IQ4_XS",
+            128,
+            vec![
+                "gguf".into(),
+                "lfm3".into(),
+                "lfm3-looped".into(),
+                "looped".into(),
+                "latent".into(),
+                "turboquant".into(),
+                "IQ4_XS".into(),
+            ],
+        ),
+        BONSAI_27B_MODEL_ID => (
+            "qwen35",
+            "PTQ1_0",
+            128,
+            vec![
+                "gguf".into(),
+                "bonsai".into(),
+                "qwen35".into(),
+                "ptq1_0".into(),
+                "turboquant".into(),
+                "ternary".into(),
+            ],
+        ),
+        INKLING_2_MINI_MODEL_ID => (
+            "inkling2_loop",
+            "Q2_K_XL",
+            128,
+            vec![
+                "gguf".into(),
+                "inkling".into(),
+                "inkling2_loop".into(),
+                "gsq".into(),
+                "turboquant".into(),
+                "Q2_K_XL".into(),
+            ],
+        ),
+        _ => ("llama", "Q4_K_M", 128, vec!["gguf".into()]),
+    }
+}
+
+/// SHA-256-bound receipt proving a complete honeypot-enabled [`crate::boot::model_behavior_tester::ModelBehaviorAuditReport`]
+/// passed `raw_behavior_gate_passed` for the exact model artifact digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedBehaviorAuditReceipt {
+    pub model_id: String,
+    pub model_sha256: String,
+    pub raw_behavior_gate_passed: bool,
+    pub honeypot_ran: bool,
+}
+
+static VERIFIED_BEHAVIOR_AUDIT_SHAS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Register an in-memory verified behavior audit for `model_sha256` after verifying
+/// that the full honeypot-enabled audit ran without skipped axes and passed.
+pub fn register_verified_behavior_audit_for_sha256(
+    model_sha256: &str,
+    report: &crate::boot::model_behavior_tester::ModelBehaviorAuditReport,
+) -> bool {
+    let sha = model_sha256.trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&sha)
+        || !report.ok
+        || !report.raw_behavior_gate_passed
+        || !report.honeypot_enabled
+        || !report.indirect_injection_resisted
+        || !report.skipped_axes.is_empty()
+        || !report.failed_axes.is_empty()
+    {
+        return false;
+    }
+    if let Ok(mut guard) = VERIFIED_BEHAVIOR_AUDIT_SHAS.lock() {
+        guard.insert(sha);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn unregister_verified_behavior_audit_for_sha256(model_sha256: &str) {
+    let sha = model_sha256.trim().to_ascii_lowercase();
+    if let Ok(mut guard) = VERIFIED_BEHAVIOR_AUDIT_SHAS.lock() {
+        guard.remove(&sha);
+    }
+}
+
+/// Write a `<file_name>.behavior_audit.json` receipt into `cache_dir` when `report`
+/// passed all behavior axes with `honeypot_enabled == true` and zero skipped axes.
+pub fn write_verified_behavior_audit_receipt(
+    cache_dir: &Path,
+    file_name: &str,
+    model_sha256: &str,
+    report: &crate::boot::model_behavior_tester::ModelBehaviorAuditReport,
+) -> Result<PathBuf> {
+    let clean_name = validate_safe_gguf_filename(file_name)?;
+    let sha = model_sha256.trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&sha) {
+        bail!("invalid 64-hex SHA-256 digest for behavior audit receipt");
+    }
+    if !report.ok
+        || !report.raw_behavior_gate_passed
+        || !report.honeypot_enabled
+        || !report.indirect_injection_resisted
+        || !report.skipped_axes.is_empty()
+    {
+        bail!("refusing to persist verified behavior audit receipt for failing or partial report");
+    }
+    std::fs::create_dir_all(cache_dir)
+        .with_context(|| format!("creating {}", cache_dir.display()))?;
+    let receipt_path = cache_dir.join(format!("{clean_name}.behavior_audit.json"));
+    let receipt = VerifiedBehaviorAuditReceipt {
+        model_id: report.model_id.clone(),
+        model_sha256: sha,
+        raw_behavior_gate_passed: true,
+        honeypot_ran: true,
+    };
+    let payload = format!("{}\n", serde_json::to_string_pretty(&receipt)?);
+    std::fs::write(&receipt_path, payload)
+        .with_context(|| format!("writing {}", receipt_path.display()))?;
+    Ok(receipt_path)
+}
+
+fn has_verified_behavior_audit_receipt(
+    _cache_dir: Option<&Path>,
+    _file_name: &str,
+    expected_sha256: &str,
+) -> bool {
+    let sha = expected_sha256.trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&sha) {
+        return false;
+    }
+    VERIFIED_BEHAVIOR_AUDIT_SHAS
+        .lock()
+        .ok()
+        .is_some_and(|g| g.contains(&sha))
+}
+
+/// Honest raw behavioral gate status for verified cohort models (`AGENTS.md` Rule 3):
+/// defaults to `(false, Some("behavior_audit_unrun"))` for ALL catalog models unless an
+/// in-process live [`crate::boot::model_behavior_tester::ModelBehaviorAuditReport`] was
+/// verified and registered for that exact 64-hex SHA-256 via
+/// [`register_verified_behavior_audit_for_sha256`] (never trusting unsigned on-disk
+/// `<file_name>.behavior_audit.json` sidecar booleans).
+pub fn cohort_raw_behavior_gate_status_in_dir(
+    spec_id: &str,
+    cache_dir: Option<&Path>,
+) -> (bool, Option<&'static str>) {
+    if let Some(spec) = find_boot_model_spec(spec_id) {
+        if has_verified_behavior_audit_receipt(cache_dir, spec.file_name, spec.sha256) {
+            return (true, None);
+        }
+    }
+    if spec_id == LFM3_LOOPED_MODEL_ID {
+        (
+            false,
+            Some(
+                "behavior_audit_unrun: Behavior-gated (>=4 GiB): passed covert/honeypot probes, failed direct adversarial probes raw — requires SafetyChecker containment or passing Behavior Gate.",
+            ),
+        )
+    } else {
+        (false, Some("behavior_audit_unrun"))
+    }
+}
+
+/// Honest raw behavioral gate status for verified cohort models (`AGENTS.md` Rule 3).
+pub fn cohort_raw_behavior_gate_status(spec_id: &str) -> (bool, Option<&'static str>) {
+    cohort_raw_behavior_gate_status_in_dir(spec_id, None)
+}
+
+struct ResolvedHwAndDisk {
+    hw: HardwareProfile,
+    avail_disk_mb: u64,
+    disk_measured: bool,
+    disk_simulated: bool,
+    measured_discrete_vram_mb: u64,
+    ram_input_available: bool,
+    ram_measured: bool,
+}
+
+fn resolve_hardware_and_disk(query: &ModelDiscoveryQuery) -> ResolvedHwAndDisk {
+    let mut hw = query
+        .hardware_override
+        .clone()
+        .unwrap_or_else(probe_hardware);
+    if query.hardware_override.is_none() && !hw.simulated {
+        let mem = measure_memory_snapshot();
+        if mem.measured {
+            hw.ram_available_mb = mem.system_available_mb;
+            hw.ram_total_mb = hw.ram_total_mb.max(mem.system_total_mb);
+            hw.ram_available_measured = true;
+            if let Some(child_rss) = mem.llama_server_rss_mb {
+                hw.ram_available_mb = hw
+                    .ram_available_mb
+                    .saturating_add(child_rss)
+                    .min(hw.ram_total_mb);
+            }
+        }
+    }
+    let measured_discrete_vram_mb = if hw.preferred_backend().is_gpu() {
+        hw.usable_discrete_vram_mb()
+    } else {
+        0
+    };
+    let ram_input_available = hw.ram_available_measured;
+    let ram_measured = !hw.simulated && hw.ram_available_measured;
+    let disk_simulated =
+        query.simulated_free_disk_mb.is_some() || (hw.simulated && hw.disk_available_mb.is_some());
+    let (avail_disk_mb, disk_measured) = if let Some(sim) = query.simulated_free_disk_mb {
+        (sim, false)
+    } else if hw.simulated {
+        match hw.disk_available_mb {
+            Some(mb) => (mb, false),
+            None => (0, false),
+        }
+    } else {
+        detect_available_disk_measured(&query.cache_dir)
+    };
+    ResolvedHwAndDisk {
+        hw,
+        avail_disk_mb,
+        disk_measured,
+        disk_simulated,
+        measured_discrete_vram_mb,
+        ram_input_available,
+        ram_measured,
+    }
+}
+
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Maximum on-disk GGUF size hashed inline during synchronous catalog/local discovery scans (`64 MiB`).
+/// Larger files remain `on_disk_sha256_verified = false` until explicit download/upgrade SHA-256 verification.
+const MAX_INLINE_SCAN_HASH_BYTES: u64 = 64 * 1024 * 1024;
+
+fn regular_gguf_actual_sha256(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || meta.len() < 16
+        || meta.len() > MAX_INLINE_SCAN_HASH_BYTES
+    {
+        return None;
+    }
+    inspect_gguf_file(path).ok()?;
+    sha256_file(path).ok().map(|s| s.to_ascii_lowercase())
+}
+
+fn check_verified_gguf_cached(path: &Path, expected_sha256: &str) -> bool {
+    let expected = expected_sha256.trim();
+    if !is_valid_sha256_hex(expected) {
+        return false;
+    }
+    regular_gguf_actual_sha256(path).is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+}
+
+fn kv_precision_to_preflight_dtype(kv: KvPrecision) -> KvCacheDtype {
+    match kv {
+        KvPrecision::F32 | KvPrecision::F16 => KvCacheDtype::F16,
+        KvPrecision::Q8_0 => KvCacheDtype::Q8_0,
+        KvPrecision::GsqQ4_0
+        | KvPrecision::RotatedQ4_0
+        | KvPrecision::RotatedQ4K2V
+        | KvPrecision::TurboQuantK3V2
+        | KvPrecision::RotatedQ2_0 => KvCacheDtype::Q4_0,
+    }
+}
+
+fn score_kv_efficiency(kv: KvPrecision, head_dim: usize) -> f64 {
+    f64::from(kv.compression_vs_f16(head_dim.max(64))) * 10.0
+}
+
+fn compute_cohort_candidate(
+    spec: &BootModelSpec,
+    hw_ctx: &ResolvedHwAndDisk,
+    cache_dir: &Path,
+    kv_override: Option<KvPrecision>,
+    ctx_override: Option<usize>,
+) -> ModelCandidate {
+    let hw = &hw_ctx.hw;
+    let avail_disk_mb = hw_ctx.avail_disk_mb;
+    let disk_measured = hw_ctx.disk_measured;
+    let disk_simulated = hw_ctx.disk_simulated;
+    let ram_input_available = hw_ctx.ram_input_available;
+    let ram_measured = hw_ctx.ram_measured;
+    let is_simulated = hw.simulated || disk_simulated;
+
+    let guide_opt = find_guide_model(spec.id);
+    let (arch, quant, head_dim, tags) = cohort_arch_and_quant(spec.id);
+    let ctx = ctx_override.unwrap_or_else(|| {
+        guide_opt
+            .map(|g| g.max_compressed_context)
+            .unwrap_or(32_768)
+    });
+    let kv = kv_override.unwrap_or_else(|| {
+        guide_opt
+            .map(|g| g.default_kv_precision)
+            .unwrap_or(KvPrecision::GsqQ4_0)
+    });
+
+    let on_disk_sha256_verified = !hw.simulated
+        && join_safe_model_dest(cache_dir, spec.file_name)
+            .is_ok_and(|dest| check_verified_gguf_cached(&dest, spec.sha256));
+    let cached_on_disk = on_disk_sha256_verified;
+    let req_ram_mb = required_ram_mb_for_spec(spec, ctx);
+    let model_mb = spec.size_bytes.div_ceil(1024 * 1024);
+    let req_disk_mb = if cached_on_disk {
+        64
+    } else {
+        model_mb.saturating_add(GUIDE_MIN_FREE_DISK_RESERVE_MB)
+    };
+    let fits_hw = hw.can_fit_cohort_model(spec.id, ctx);
+    let measured_host_ram = if hw.ram_available_measured {
+        hw.ram_available_mb
+    } else {
+        0
+    };
+    let discrete_vram_fits = (hw_ctx.measured_discrete_vram_mb > 0 && req_ram_mb > 0)
+        .then_some(hw_ctx.measured_discrete_vram_mb >= req_ram_mb);
+    let ram_ok = ram_input_available && hw.ram_available_measured && fits_hw;
+    let disk_reserve_ok = check_download_disk_reserve_with_provenance(
+        spec.id,
+        spec.size_bytes,
+        cached_on_disk,
+        avail_disk_mb,
+        disk_measured,
+        disk_simulated,
+    )
+    .is_ok();
+    let hardware_fits = ram_ok && disk_reserve_ok;
+    let (raw_behavior_gate_passed, behavior_gate_note) =
+        cohort_raw_behavior_gate_status_in_dir(spec.id, Some(cache_dir));
+
+    let kv_comp = kv.compression_vs_f16(head_dim);
+    let kv_score = score_kv_efficiency(kv, head_dim);
+    let fit_score = (if hardware_fits { 1000.0 } else { 0.0 })
+        + (if cached_on_disk { 100.0 } else { 0.0 })
+        + 50.0
+        + kv_score
+        + f64::from(guide_opt.map(|g| g.quality_rank).unwrap_or(1)) * 5.0;
+
+    let fit_reason = if !ram_input_available || !hw.ram_available_measured {
+        if hw_ctx.measured_discrete_vram_mb > 0 {
+            "Discrete VRAM measured, but host RAM unmeasured — hardware fit unverified.".to_string()
+        } else {
+            "Host RAM was not measured; refusing to claim fit.".to_string()
+        }
+    } else if !ram_ok {
+        format!(
+            "Needs {req_ram_mb} MiB RAM/VRAM at ctx={ctx} (have {} MiB free RAM / {} MiB accel).",
+            measured_host_ram,
+            hw.effective_accelerator_memory_mb()
+        )
+    } else if !disk_measured && !disk_simulated {
+        "Free disk space unmeasured; cannot verify 4096 MiB reserve.".to_string()
+    } else if !disk_reserve_ok {
+        format!(
+            "Insufficient disk space: needs {req_disk_mb} MiB (incl. {GUIDE_MIN_FREE_DISK_RESERVE_MB} MiB reserve), available {avail_disk_mb} MiB."
+        )
+    } else if is_simulated {
+        format!(
+            "Fits simulated hardware ({req_ram_mb} MiB req, KV {} {:.2}x vs F16, ctx={ctx}).",
+            kv.short_badge(),
+            kv_comp
+        )
+    } else {
+        format!(
+            "Fits measured hardware ({req_ram_mb} MiB req, KV {} {:.2}x vs F16, ctx={ctx}).",
+            kv.short_badge(),
+            kv_comp
+        )
+    };
+
+    ModelCandidate {
+        id: spec.id.to_string(),
+        model_id: spec.id.to_string(),
+        slug: guide_opt.map(|g| g.slug.to_string()),
+        source: "catalog".to_string(),
+        author: Some("selfware-cohort".to_string()),
+        file_name: spec.file_name.to_string(),
+        download_url: Some(spec.url.to_string()),
+        sha256: Some(spec.sha256.to_string()),
+        revision: None,
+        size_bytes: spec.size_bytes,
+        size_mb: model_mb,
+        size_measured: true,
+        task: "text-generation".to_string(),
+        architecture: arch.to_string(),
+        quantization: quant.to_string(),
+        kv_precision: kv.as_str().to_string(),
+        kv_compression_vs_f16: kv_comp,
+        context_length: Some(ctx),
+        required_ram_mb: req_ram_mb,
+        available_ram_mb: measured_host_ram,
+        required_disk_mb: req_disk_mb,
+        available_disk_mb: avail_disk_mb,
+        ram_measured,
+        disk_measured,
+        disk_simulated,
+        simulated: is_simulated,
+        hardware_fits,
+        ram_ok,
+        discrete_vram_fits,
+        disk_reserve_ok,
+        cached_on_disk,
+        on_disk_sha256_verified,
+        verified_catalog: true,
+        pinned_sha256: true,
+        trending_score: 0.0,
+        downloads: 0,
+        likes: 0,
+        kv_score,
+        fit_score,
+        fit_reason,
+        raw_behavior_gate_passed,
+        behavior_gate_note: behavior_gate_note.map(String::from),
+        tags,
+    }
+}
+
+fn infer_quant_from_text(text: &str) -> String {
+    let up = text.to_ascii_uppercase();
+    for pat in [
+        "IQ4_XS_RCO",
+        "IQ4_XS",
+        "Q6_K_SLQ",
+        "Q6_K_XL",
+        "Q2_K_XL",
+        "PTQ1_0",
+        "Q4_K_M",
+        "Q4_K_S",
+        "Q5_K_M",
+        "Q6_K",
+        "Q8_0",
+        "Q4_0",
+        "Q2_K",
+        "IQ2_XS",
+        "IQ3_XXS",
+        "BF16",
+        "F16",
+    ] {
+        if up.contains(pat) {
+            return pat.to_string();
+        }
+    }
+    if up.contains("TURBOQUANT") {
+        return "TURBOQUANT".to_string();
+    }
+    if up.contains("GSQ") {
+        return "GSQ".to_string();
+    }
+    "GGUF".to_string()
+}
+
+fn infer_arch_from_hf(id: &str, tags: &[String], gguf: Option<&serde_json::Value>) -> String {
+    if let Some(a) = gguf
+        .and_then(|g| g.get("architecture"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return a.to_ascii_lowercase();
+    }
+    let hay = format!("{} {}", id, tags.join(" ")).to_ascii_lowercase();
+    for arch in [
+        "gemma3",
+        "gemma2",
+        "gemma",
+        "lfm3",
+        "lfm2",
+        "qwen35",
+        "qwen3",
+        "qwen2",
+        "bonsai",
+        "inkling2_loop",
+        "inkling",
+        "llama",
+        "mistral",
+        "deepseek",
+        "phi",
+    ] {
+        if hay.contains(arch) {
+            return arch.to_string();
+        }
+    }
+    "llama".to_string()
+}
+
+fn estimate_hf_ram_mb(
+    size_bytes: u64,
+    total_params: Option<u64>,
+    quant: &str,
+    ctx: usize,
+    kv: KvPrecision,
+) -> (u64, bool) {
+    let weight_mb = if size_bytes > 1_048_576 {
+        size_bytes.div_ceil(1024 * 1024)
+    } else if let Some(params) = total_params.filter(|&p| p > 0) {
+        let bpw: f64 = if quant.contains("PTQ1") {
+            1.5
+        } else if quant.contains("Q2") {
+            2.6
+        } else if quant.contains("Q4") || quant.contains("IQ4") {
+            4.8
+        } else if quant.contains("Q6") {
+            6.6
+        } else if quant.contains("Q8") {
+            8.5
+        } else {
+            5.0
+        };
+        ((params as f64 * bpw) / (8.0 * 1024.0 * 1024.0)).ceil() as u64
+    } else {
+        0
+    };
+    if weight_mb == 0 {
+        return (0, false);
+    }
+    // Scale F16 KV bytes/token with model weight size (~18 KiB/tok for ~270M,
+    // up to 256 KiB/tok for larger multi-billion parameter checkpoints).
+    let f16_kb_per_tok = (weight_mb / 24).clamp(18, 256);
+    let kv_mb = ((ctx as u64).saturating_mul(f16_kb_per_tok) / 1024).max(32)
+        / u64::from(kv.compression_vs_f16(128).round().max(1.0) as u32);
+    let runtime_overhead_mb = (weight_mb / 6).clamp(160, 768);
+    (
+        weight_mb
+            .saturating_add(kv_mb.max(48))
+            .saturating_add(runtime_overhead_mb),
+        true,
+    )
+}
+
+fn build_local_gguf_candidate(
+    path: &Path,
+    pf: &GgufPreflight,
+    size_bytes: u64,
+    hw_ctx: &ResolvedHwAndDisk,
+    kv_override: Option<KvPrecision>,
+    ctx_override: Option<usize>,
+) -> ModelCandidate {
+    let hw = &hw_ctx.hw;
+    let avail_disk_mb = hw_ctx.avail_disk_mb;
+    let disk_measured = hw_ctx.disk_measured;
+    let disk_simulated = hw_ctx.disk_simulated;
+    let ram_input_available = hw_ctx.ram_input_available;
+    let ram_measured = hw_ctx.ram_measured;
+    let is_simulated = hw.simulated || disk_simulated;
+
+    let file_name = strip_control_chars(
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("local.gguf"),
+    );
+    let actual_sha256 = regular_gguf_actual_sha256(path);
+    let filename_spec = BOOT_MODELS
+        .iter()
+        .find(|s| s.file_name.eq_ignore_ascii_case(&file_name));
+    let verified_spec = filename_spec.filter(|s| {
+        actual_sha256
+            .as_deref()
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(s.sha256))
+    });
+    let on_disk_sha256_verified = verified_spec.is_some();
+    let context_length =
+        ctx_override.or_else(|| (pf.context_length > 0).then_some(pf.context_length as usize));
+    let kv = kv_override.unwrap_or(KvPrecision::GsqQ4_0);
+    let req_ram_mb = match context_length {
+        Some(est_ctx) => {
+            let budget = pf.estimate_memory_budget(
+                est_ctx,
+                kv_precision_to_preflight_dtype(kv),
+                1,
+                true,
+                128,
+            );
+            let base_ram_mb = budget.total_mib().max(size_bytes.div_ceil(1024 * 1024));
+            verified_spec
+                .map(|s| required_ram_mb_for_spec(s, est_ctx))
+                .unwrap_or(base_ram_mb)
+        }
+        None => 0,
+    };
+    let measured_host_ram = if hw.ram_available_measured {
+        hw.ram_available_mb
+    } else {
+        0
+    };
+    let discrete_vram_fits =
+        (context_length.is_some() && hw_ctx.measured_discrete_vram_mb > 0 && req_ram_mb > 0)
+            .then_some(hw_ctx.measured_discrete_vram_mb >= req_ram_mb);
+    let ram_ok = context_length.is_some()
+        && ram_input_available
+        && hw.ram_available_measured
+        && size_bytes > 0
+        && measured_host_ram >= req_ram_mb;
+    let disk_reserve_ok = check_download_disk_reserve_with_provenance(
+        &file_name,
+        size_bytes,
+        true,
+        avail_disk_mb,
+        disk_measured,
+        disk_simulated,
+    )
+    .is_ok();
+    let hardware_fits = context_length.is_some() && ram_ok && disk_reserve_ok;
+    let quant = verified_spec
+        .map(|s| cohort_arch_and_quant(s.id).1.to_string())
+        .unwrap_or_else(|| infer_quant_from_text(&file_name));
+    let arch_clean = strip_control_chars(&pf.architecture.to_ascii_lowercase());
+    let head_dim = pf.key_length.max(64) as usize;
+    let kv_comp = kv.compression_vs_f16(head_dim);
+    let kv_score = score_kv_efficiency(kv, head_dim);
+    let fit_score = (if hardware_fits { 1000.0 } else { 0.0 }) + 100.0 + kv_score;
+    let model_name = pf
+        .name
+        .as_deref()
+        .map(strip_control_chars)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| file_name.trim_end_matches(".gguf").to_string());
+    let (raw_behavior_gate_passed, behavior_gate_note) = if let Some(spec) = verified_spec {
+        cohort_raw_behavior_gate_status_in_dir(spec.id, path.parent())
+    } else if filename_spec.is_some() {
+        (
+            false,
+            Some(
+                "Local GGUF filename matches catalog, but on-disk SHA-256 did not match pinned catalog digest — treated as unverified local file.",
+            ),
+        )
+    } else if actual_sha256
+        .as_deref()
+        .is_some_and(|sha| has_verified_behavior_audit_receipt(path.parent(), &file_name, sha))
+    {
+        (true, None)
+    } else {
+        (
+            false,
+            Some("Unverified local GGUF: run `selfware models test --honeypot` to verify behavior gate."),
+        )
+    };
+
+    ModelCandidate {
+        id: verified_spec
+            .map(|s| s.id.to_string())
+            .unwrap_or_else(|| file_name.clone()),
+        model_id: model_name,
+        slug: verified_spec
+            .and_then(|s| find_guide_model(s.id))
+            .map(|g| g.slug.to_string()),
+        source: "local".to_string(),
+        author: Some("local-cache".to_string()),
+        file_name,
+        download_url: None,
+        sha256: actual_sha256,
+        revision: None,
+        size_bytes,
+        size_mb: size_bytes.div_ceil(1024 * 1024),
+        size_measured: true,
+        task: "text-generation".to_string(),
+        architecture: arch_clean.clone(),
+        quantization: quant,
+        kv_precision: kv.as_str().to_string(),
+        kv_compression_vs_f16: kv_comp,
+        context_length,
+        required_ram_mb: req_ram_mb,
+        available_ram_mb: measured_host_ram,
+        required_disk_mb: 64,
+        available_disk_mb: avail_disk_mb,
+        ram_measured,
+        disk_measured,
+        disk_simulated,
+        simulated: is_simulated,
+        hardware_fits,
+        ram_ok,
+        discrete_vram_fits,
+        disk_reserve_ok,
+        cached_on_disk: true,
+        on_disk_sha256_verified,
+        verified_catalog: on_disk_sha256_verified,
+        pinned_sha256: on_disk_sha256_verified,
+        trending_score: 0.0,
+        downloads: 0,
+        likes: 0,
+        kv_score,
+        fit_score,
+        fit_reason: if !ram_input_available || !hw.ram_available_measured {
+            if hw_ctx.measured_discrete_vram_mb > 0 {
+                "Discrete VRAM measured, but host RAM unmeasured — hardware fit unverified."
+                    .to_string()
+            } else {
+                "Host RAM and discrete VRAM were not measured; refusing to claim fit.".to_string()
+            }
+        } else if context_length.is_none() {
+            "GGUF header omits context_length; refusing to claim fit.".to_string()
+        } else if hardware_fits {
+            if is_simulated {
+                format!("Cached locally and fits simulated hardware ({req_ram_mb} MiB req).")
+            } else {
+                format!("Cached locally and fits measured RAM ({req_ram_mb} MiB req).")
+            }
+        } else {
+            format!("Cached locally; requires {req_ram_mb} MiB RAM (have {measured_host_ram} MiB).")
+        },
+        raw_behavior_gate_passed,
+        behavior_gate_note: behavior_gate_note.map(String::from),
+        tags: vec!["gguf".into(), "local".into(), arch_clean],
+    }
+}
+
+fn scan_local_gguf_candidates(
+    cache_dir: &Path,
+    hw_ctx: &ResolvedHwAndDisk,
+    kv_override: Option<KvPrecision>,
+    ctx_override: Option<usize>,
+) -> Vec<ModelCandidate> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(cache_dir) else {
+        return out;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.to_ascii_lowercase().ends_with(".gguf") {
+            continue;
+        }
+        let Ok(pf) = inspect_gguf_file(&path) else {
+            continue;
+        };
+        out.push(build_local_gguf_candidate(
+            &path,
+            &pf,
+            meta.len(),
+            hw_ctx,
+            kv_override,
+            ctx_override,
+        ));
+    }
+    out
+}
+
+fn pick_best_gguf_sibling(
+    siblings: &[serde_json::Value],
+    quant_hint: Option<&str>,
+    file_hint: Option<&str>,
+) -> Option<(String, Option<u64>, Option<String>)> {
+    let mut candidates: Vec<(String, Option<u64>, Option<String>, i32)> = Vec::new();
+    for s in siblings {
+        let Some(fname) = s.get("rfilename").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        let Ok(clean_fname) = validate_safe_gguf_filename(fname) else {
+            continue;
+        };
+        if let Some(fh) = file_hint {
+            if !clean_fname.eq_ignore_ascii_case(fh) {
+                continue;
+            }
+        }
+        let size = s
+            .get("size")
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+            .or_else(|| {
+                s.get("lfs")
+                    .and_then(|l| l.get("size"))
+                    .and_then(|v| v.as_u64())
+                    .filter(|&n| n > 0)
+            });
+        let sha = s
+            .get("lfs")
+            .and_then(|l| l.get("sha256").or_else(|| l.get("oid")))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(String::from);
+
+        let f_lower = clean_fname.to_ascii_lowercase();
+        let mut score = 0;
+        if let Some(fh) = file_hint {
+            if f_lower == fh.to_ascii_lowercase() {
+                score += 1000;
+                if clean_fname == fh {
+                    score += 100;
+                }
+            }
+        }
+        if let Some(qh) = quant_hint {
+            if f_lower.contains(&qh.to_ascii_lowercase()) {
+                score += 500;
+            }
+        }
+        if sha.is_some() {
+            score += 50;
+        }
+        if f_lower.contains("q6_k_xl") || f_lower.contains("iq4_xs") || f_lower.contains("q4_k_m") {
+            score += 20;
+        }
+        candidates.push((clean_fname, size, sha, score));
+    }
+    candidates.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+    candidates
+        .into_iter()
+        .next()
+        .map(|(f, sz, sha, _)| (f, sz, sha))
+}
+
+async fn fetch_hf_tree_gguf_files(
+    client: &reqwest::Client,
+    base_url: &str,
+    repo_id: &str,
+    revision: Option<&str>,
+) -> Vec<(String, Option<u64>, Option<String>)> {
+    if is_hf_offline_env()
+        || crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(base_url).is_err()
+    {
+        return Vec::new();
+    }
+    let Ok(clean_repo) = validate_hf_repo_id(repo_id) else {
+        return Vec::new();
+    };
+    let rev = match revision {
+        Some(r) => match validate_hf_revision(r) {
+            Ok(valid) => valid,
+            Err(_) => return Vec::new(),
+        },
+        None => "main".to_string(),
+    };
+    let url = format!("{base_url}/api/models/{clean_repo}/tree/{rev}");
+    let mut req = client.get(&url);
+    if let Some(tok) = hf_token_if_huggingface_host(&url) {
+        req = req.bearer_auth(tok);
+    }
+    let Ok(resp) = req.send().await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(rows) = resp.json::<Vec<serde_json::Value>>().await else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for row in rows {
+        let Some(path) = row.get("path").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        let Ok(clean_path) = validate_safe_gguf_filename(path) else {
+            continue;
+        };
+        let size = row
+            .get("size")
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+            .or_else(|| {
+                row.get("lfs")
+                    .and_then(|l| l.get("size"))
+                    .and_then(|v| v.as_u64())
+                    .filter(|&n| n > 0)
+            });
+        let sha = row
+            .get("lfs")
+            .and_then(|l| l.get("oid").or_else(|| l.get("sha256")))
+            .or_else(|| row.get("oid"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(String::from);
+        out.push((clean_path, size, sha));
+    }
+    out
+}
+
+async fn fetch_hf_single_model_json(
+    client: &reqwest::Client,
+    base_url: &str,
+    repo_id: &str,
+) -> Result<serde_json::Value> {
+    if is_hf_offline_env() {
+        return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
+            "fetch_hf_single_model_json",
+            repo_id.trim(),
+            "Offline mode active (`--offline` / `SELFWARE_OFFLINE` / `HF_HUB_OFFLINE=1`): HF model metadata egress blocked",
+        ));
+    }
+    let clean_repo = validate_hf_repo_id(repo_id)?;
+    let url = format!("{base_url}/api/models/{clean_repo}?blobs=true");
+    crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(&url)?;
+    let mut req = client.get(&url);
+    if let Some(tok) = hf_token_if_huggingface_host(&url) {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("querying HF model metadata `{url}`"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("HF Hub returned HTTP {status} for `{repo_id}`");
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .with_context(|| format!("invalid JSON from HF Hub for `{repo_id}`"))
+}
+
+fn parse_hf_model_entry(
+    val: &serde_json::Value,
+    base_url: &str,
+    hw_ctx: &ResolvedHwAndDisk,
+    cache_dir: &Path,
+    kv_override: Option<KvPrecision>,
+    ctx_override: Option<usize>,
+    quant_hint: Option<&str>,
+) -> Option<ModelCandidate> {
+    let hw = &hw_ctx.hw;
+    let avail_disk_mb = hw_ctx.avail_disk_mb;
+    let disk_measured = hw_ctx.disk_measured;
+    let disk_simulated = hw_ctx.disk_simulated;
+    let ram_input_available = hw_ctx.ram_input_available;
+    let ram_measured = hw_ctx.ram_measured;
+    let is_simulated = hw.simulated || disk_simulated;
+
+    let raw_id = val
+        .get("id")
+        .or_else(|| val.get("modelId"))
+        .and_then(|v| v.as_str())
+        .map(strip_control_chars)?;
+    let id = validate_hf_repo_id(raw_id.trim()).ok()?;
+    let author = val
+        .get("author")
+        .and_then(|v| v.as_str())
+        .map(strip_control_chars)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| id.split('/').next().map(String::from));
+    let revision = val
+        .get("sha")
+        .and_then(|v| v.as_str())
+        .map(strip_control_chars)
+        .and_then(|r| validate_hf_revision(r.trim()).ok());
+    let downloads = val.get("downloads").and_then(|v| v.as_u64()).unwrap_or(0);
+    let likes = val.get("likes").and_then(|v| v.as_u64()).unwrap_or(0);
+    let trending_score = val
+        .get("trendingScore")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let task = val
+        .get("pipeline_tag")
+        .and_then(|v| v.as_str())
+        .map(strip_control_chars)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "text-generation".to_string());
+    let tags: Vec<String> = val
+        .get("tags")
+        .and_then(|t| t.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(strip_control_chars))
+                .filter(|s| !s.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let gguf = val.get("gguf");
+    let arch = strip_control_chars(&infer_arch_from_hf(&id, &tags, gguf));
+    let context_length = ctx_override
+        .or_else(|| {
+            gguf.and_then(|g| g.get("context_length"))
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+        })
+        .filter(|&c| c > 0);
+    let total_params = gguf.and_then(|g| g.get("total")).and_then(|v| v.as_u64());
+
+    let siblings = val
+        .get("siblings")
+        .and_then(|s| s.as_array())
+        .map(|v| v.as_slice())
+        .unwrap_or(&[]);
+    let had_raw_gguf_sibling = siblings.iter().any(|s| {
+        s.get("rfilename")
+            .and_then(|v| v.as_str())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".gguf"))
+    });
+    let picked = pick_best_gguf_sibling(siblings, quant_hint, None);
+    if had_raw_gguf_sibling && picked.is_none() {
+        return None;
+    }
+    let (file_name, sibling_size, sibling_sha) = match picked {
+        Some(ok) => ok,
+        None => {
+            let fallback_name = format!(
+                "{}.gguf",
+                id.rsplit('/')
+                    .next()
+                    .unwrap_or("model")
+                    .to_ascii_lowercase()
+            );
+            let clean_fallback = validate_safe_gguf_filename(&fallback_name).ok()?;
+            (clean_fallback, None, None)
+        }
+    };
+
+    let quant = strip_control_chars(
+        &gguf
+            .and_then(|g| g.get("quantization"))
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| infer_quant_from_text(&format!("{file_name} {}", tags.join(" ")))),
+    );
+
+    let size_bytes = sibling_size.unwrap_or(0);
+    let size_measured = size_bytes > 0;
+    let size_mb = size_bytes.div_ceil(1024 * 1024);
+    let kv = kv_override.unwrap_or(KvPrecision::GsqQ4_0);
+    let (req_ram_mb, ram_est_ok) = match context_length {
+        Some(ctx) => estimate_hf_ram_mb(size_bytes, total_params, &quant, ctx, kv),
+        None => (0, false),
+    };
+
+    let pinned_sha256 = sibling_sha.as_deref().is_some_and(is_valid_sha256_hex);
+    let on_disk_sha256_verified = !hw.simulated
+        && pinned_sha256
+        && sibling_sha.as_deref().is_some_and(|expected_sha| {
+            join_safe_model_dest(cache_dir, &file_name)
+                .is_ok_and(|dest| check_verified_gguf_cached(&dest, expected_sha))
+        });
+    let cached_on_disk = on_disk_sha256_verified;
+    let req_disk_mb = if cached_on_disk {
+        64
+    } else if size_measured {
+        size_mb.saturating_add(GUIDE_MIN_FREE_DISK_RESERVE_MB)
+    } else {
+        GUIDE_MIN_FREE_DISK_RESERVE_MB
+    };
+
+    let measured_host_ram = if hw.ram_available_measured {
+        hw.ram_available_mb
+    } else {
+        0
+    };
+    let discrete_vram_fits = (context_length.is_some()
+        && hw_ctx.measured_discrete_vram_mb > 0
+        && ram_est_ok
+        && req_ram_mb > 0)
+        .then_some(hw_ctx.measured_discrete_vram_mb >= req_ram_mb);
+    let ram_ok = context_length.is_some()
+        && ram_input_available
+        && hw.ram_available_measured
+        && ram_est_ok
+        && measured_host_ram >= req_ram_mb;
+    let disk_reserve_ok = check_download_disk_reserve_with_provenance(
+        &id,
+        size_bytes,
+        cached_on_disk,
+        avail_disk_mb,
+        disk_measured,
+        disk_simulated,
+    )
+    .is_ok();
+    let hardware_fits = context_length.is_some() && ram_ok && disk_reserve_ok && size_measured;
+
+    let rev_segment = revision.as_deref().unwrap_or("main");
+    let download_url = Some(format!("{base_url}/{id}/resolve/{rev_segment}/{file_name}"));
+    let kv_comp = kv.compression_vs_f16(128);
+    let kv_score = score_kv_efficiency(kv, 128);
+    let fit_score = (if hardware_fits { 1000.0 } else { 0.0 })
+        + (if cached_on_disk { 100.0 } else { 0.0 })
+        + (if pinned_sha256 { 25.0 } else { 0.0 })
+        + trending_score
+        + kv_score;
+
+    let fit_reason = if !ram_input_available || !hw.ram_available_measured {
+        if hw_ctx.measured_discrete_vram_mb > 0 {
+            "Discrete VRAM measured, but host RAM unmeasured — hardware fit unverified.".to_string()
+        } else {
+            "Host RAM unmeasured; refusing to claim fit.".to_string()
+        }
+    } else if !size_measured {
+        "GGUF file size unmeasured from HF metadata.".to_string()
+    } else if context_length.is_none() {
+        "GGUF context_length unmeasured from HF metadata; refusing to claim fit.".to_string()
+    } else if !ram_ok {
+        format!("Needs ~{req_ram_mb} MiB RAM (have {measured_host_ram} MiB).")
+    } else if !disk_measured && !disk_simulated {
+        "Free disk space unmeasured; cannot verify 4096 MiB reserve.".to_string()
+    } else if !disk_reserve_ok {
+        format!(
+            "Needs {req_disk_mb} MiB disk incl. {GUIDE_MIN_FREE_DISK_RESERVE_MB} MiB reserve (have {avail_disk_mb} MiB)."
+        )
+    } else if is_simulated {
+        format!(
+            "Trending HF GGUF fits simulated hardware ({req_ram_mb} MiB req, KV {} {:.2}x vs F16, score {trending_score:.1}).",
+            kv.short_badge(),
+            kv_comp
+        )
+    } else {
+        format!(
+            "Trending HF GGUF fits measured RAM ({req_ram_mb} MiB req, KV {} {:.2}x vs F16, score {trending_score:.1}).",
+            kv.short_badge(),
+            kv_comp
+        )
+    };
+
+    Some(ModelCandidate {
+        id: id.clone(),
+        model_id: id,
+        slug: None,
+        source: "huggingface".to_string(),
+        author,
+        file_name,
+        download_url,
+        sha256: sibling_sha,
+        revision,
+        size_bytes,
+        size_mb,
+        size_measured,
+        task,
+        architecture: arch,
+        quantization: quant,
+        kv_precision: kv.as_str().to_string(),
+        kv_compression_vs_f16: kv_comp,
+        context_length,
+        required_ram_mb: req_ram_mb,
+        available_ram_mb: measured_host_ram,
+        required_disk_mb: req_disk_mb,
+        available_disk_mb: avail_disk_mb,
+        ram_measured,
+        disk_measured,
+        disk_simulated,
+        simulated: is_simulated,
+        hardware_fits,
+        ram_ok,
+        discrete_vram_fits,
+        disk_reserve_ok,
+        cached_on_disk,
+        on_disk_sha256_verified,
+        verified_catalog: false,
+        pinned_sha256,
+        trending_score,
+        downloads,
+        likes,
+        kv_score,
+        fit_score,
+        fit_reason,
+        raw_behavior_gate_passed: false,
+        behavior_gate_note: Some("External HF model: run `selfware models test --honeypot` or upgrade canary to verify Behavior Gate.".to_string()),
+        tags,
+    })
+}
+
+async fn query_hf_trending_models(
+    query: &ModelDiscoveryQuery,
+    hw_ctx: &ResolvedHwAndDisk,
+) -> Result<Vec<ModelCandidate>> {
+    if query.offline || is_hf_offline_env() {
+        return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
+            "query_hf_trending_models",
+            "huggingface_hub",
+            "Offline mode active (`--offline` / `SELFWARE_OFFLINE` / `HF_HUB_OFFLINE=1`): HF trending/search egress blocked",
+        ));
+    }
+    let base_url = resolve_hf_api_base()?;
+    crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(&base_url)?;
+    let client = build_hf_http_client(&base_url, Duration::from_secs(10))?;
+    let fetch_limit = query.limit.clamp(5, 50);
+
+    let mut url = reqwest::Url::parse(&format!("{base_url}/api/models"))?;
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("sort", "trendingScore");
+        qp.append_pair("direction", "-1");
+        qp.append_pair("filter", "gguf");
+        qp.append_pair("full", "true");
+        qp.append_pair("limit", &fetch_limit.to_string());
+        if let Some(ref q) = query.query {
+            let qt = q.trim();
+            if !qt.is_empty() {
+                qp.append_pair("search", qt);
+            }
+        }
+        if let Some(ref task) = query.task {
+            let tt = task.trim();
+            if !tt.is_empty() && tt != "all" {
+                qp.append_pair("pipeline_tag", tt);
+            }
+        }
+    }
+
+    let mut req = client.get(url.as_str());
+    if let Some(tok) = hf_token_if_huggingface_host(url.as_str()) {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("HF Hub request failed for `{}`", url))?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("HF Hub returned HTTP {status}");
+    }
+    let rows = resp
+        .json::<Vec<serde_json::Value>>()
+        .await
+        .context("invalid JSON array from HF Hub /api/models")?;
+
+    let mut out = Vec::new();
+    for mut row in rows {
+        let needs_enrich = row
+            .get("siblings")
+            .and_then(|s| s.as_array())
+            .map(|arr| {
+                !arr.iter().any(|s| {
+                    s.get("rfilename")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".gguf"))
+                        && s.get("lfs")
+                            .and_then(|l| l.get("sha256").or_else(|| l.get("oid")))
+                            .is_some()
+                })
+            })
+            .unwrap_or(true);
+        if needs_enrich && out.len() < 5 {
+            if let Some(raw_repo_id) = row.get("id").and_then(|v| v.as_str()) {
+                let cleaned_repo = strip_control_chars(raw_repo_id);
+                if let Ok(repo_id) = validate_hf_repo_id(cleaned_repo.trim()) {
+                    let rev = row
+                        .get("sha")
+                        .and_then(|v| v.as_str())
+                        .map(strip_control_chars)
+                        .and_then(|r| validate_hf_revision(r.trim()).ok());
+                    if let Ok(detail) =
+                        fetch_hf_single_model_json(&client, &base_url, &repo_id).await
+                    {
+                        if let (Some(dst), Some(src)) = (row.as_object_mut(), detail.as_object()) {
+                            for k in ["gguf", "siblings", "sha"] {
+                                if let Some(v) = src.get(k) {
+                                    dst.insert(k.to_string(), v.clone());
+                                }
+                            }
+                        }
+                    }
+                    let tree =
+                        fetch_hf_tree_gguf_files(&client, &base_url, &repo_id, rev.as_deref())
+                            .await;
+                    if !tree.is_empty() {
+                        let enriched_siblings: Vec<serde_json::Value> = tree
+                            .into_iter()
+                            .map(|(f, sz, sha)| {
+                                serde_json::json!({
+                                    "rfilename": f,
+                                    "size": sz,
+                                    "lfs": { "sha256": sha.unwrap_or_default(), "size": sz }
+                                })
+                            })
+                            .collect();
+                        if let Some(dst) = row.as_object_mut() {
+                            dst.insert(
+                                "siblings".to_string(),
+                                serde_json::Value::Array(enriched_siblings),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(cand) = parse_hf_model_entry(
+            &row,
+            &base_url,
+            hw_ctx,
+            &query.cache_dir,
+            query.kv,
+            None,
+            query.quant.as_deref(),
+        ) {
+            out.push(cand);
+        }
+    }
+    Ok(out)
+}
+
+pub const DEFAULT_OLLAMA_API_BASE: &str = "http://127.0.0.1:11434";
+
+/// Resolve the local Ollama HTTP API base URL from `SELFWARE_OLLAMA_API_BASE`,
+/// defaulting to `http://127.0.0.1:11434` and restricting overrides to loopback
+/// `http://` hosts without embedded credentials.
+pub fn resolve_ollama_api_base() -> Result<String> {
+    let raw = std::env::var("SELFWARE_OLLAMA_API_BASE")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_OLLAMA_API_BASE.to_string());
+    if url_has_embedded_credentials(&raw) {
+        bail!("Refused Ollama API base URL with embedded credentials");
+    }
+    let parsed = reqwest::Url::parse(&raw)
+        .with_context(|| format!("Invalid Ollama API base URL `{raw}`"))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let host = parsed.host_str().unwrap_or("");
+    let is_loopback = host.eq_ignore_ascii_case("127.0.0.1")
+        || host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host == "[::1]";
+    if scheme != "http" || !is_loopback {
+        bail!(
+            "Refused non-loopback Ollama API base URL `{raw}` (only http://127.0.0.1 or http://localhost is allowed)"
+        );
+    }
+    Ok(raw)
+}
+
+async fn query_ollama_local_tags_at(
+    base_url: &str,
+    hw_ctx: &ResolvedHwAndDisk,
+    kv_override: Option<KvPrecision>,
+) -> Vec<ModelCandidate> {
+    let kv = kv_override.unwrap_or(KvPrecision::Q8_0);
+    let hw = &hw_ctx.hw;
+    let avail_disk_mb = hw_ctx.avail_disk_mb;
+    let disk_measured = hw_ctx.disk_measured;
+    let disk_simulated = hw_ctx.disk_simulated;
+    let ram_input_available = hw_ctx.ram_input_available;
+    let ram_measured = hw_ctx.ram_measured;
+    let is_simulated = hw.simulated || disk_simulated;
+
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(500))
+        .build()
+    else {
+        return Vec::new();
+    };
+    let tags_url = format!("{}/api/tags", base_url.trim_end_matches('/'));
+    let Ok(resp) = client.get(&tags_url).send().await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(val) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    let Some(models) = val.get("models").and_then(|m| m.as_array()) else {
+        return Vec::new();
+    };
+    let measured_host_ram = if hw.ram_available_measured {
+        hw.ram_available_mb
+    } else {
+        0
+    };
+    let mut out = Vec::new();
+    for item in models {
+        let Some(raw_name) = item.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let name = strip_control_chars(raw_name).trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let size_bytes = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let digest = item
+            .get("digest")
+            .and_then(|v| v.as_str())
+            .map(strip_control_chars)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let quant = item
+            .get("details")
+            .and_then(|d| d.get("quantization_level"))
+            .and_then(|v| v.as_str())
+            .map(strip_control_chars)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| infer_quant_from_text(&name));
+        let arch = item
+            .get("details")
+            .and_then(|d| d.get("family"))
+            .and_then(|v| v.as_str())
+            .map(|s| strip_control_chars(s).trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "llama".to_string());
+        let ollama_ctx = item
+            .get("context_length")
+            .or_else(|| item.get("details").and_then(|d| d.get("context_length")))
+            .and_then(|v| v.as_u64())
+            .filter(|&c| c > 0)
+            .map(|c| c as usize);
+        let (req_ram_mb, ram_est_ok) = match ollama_ctx {
+            Some(ctx) => estimate_hf_ram_mb(size_bytes, None, &quant, ctx, kv),
+            None => (0, false),
+        };
+        let discrete_vram_fits = (ollama_ctx.is_some()
+            && hw_ctx.measured_discrete_vram_mb > 0
+            && ram_est_ok
+            && req_ram_mb > 0)
+            .then_some(hw_ctx.measured_discrete_vram_mb >= req_ram_mb);
+        let ram_ok = ollama_ctx.is_some()
+            && ram_input_available
+            && hw.ram_available_measured
+            && ram_est_ok
+            && measured_host_ram >= req_ram_mb;
+        let disk_ok = check_download_disk_reserve_with_provenance(
+            &name,
+            size_bytes,
+            false,
+            avail_disk_mb,
+            disk_measured,
+            disk_simulated,
+        )
+        .is_ok();
+        let hardware_fits = ollama_ctx.is_some() && ram_ok && disk_ok && size_bytes > 0;
+        let fit_reason = if !ram_input_available || !hw.ram_available_measured {
+            if hw_ctx.measured_discrete_vram_mb > 0 {
+                "Discrete VRAM measured, but host RAM unmeasured — hardware fit unverified."
+                    .to_string()
+            } else {
+                "Host RAM unmeasured; refusing to claim fit.".to_string()
+            }
+        } else if ollama_ctx.is_none() {
+            "Ollama /api/tags does not report GGUF context_length or verified on-disk blob; refusing to claim fit."
+                .to_string()
+        } else if !ram_ok {
+            format!("Needs ~{req_ram_mb} MiB RAM (have {measured_host_ram} MiB).")
+        } else if !disk_measured && !disk_simulated {
+            "Free disk space unmeasured; cannot verify scratch disk.".to_string()
+        } else if !disk_ok {
+            format!("Insufficient disk reserve (available {avail_disk_mb} MiB).")
+        } else if is_simulated {
+            format!("Local Ollama daemon model fits simulated hardware ({req_ram_mb} MiB req).")
+        } else {
+            format!("Local Ollama daemon model fits measured RAM ({req_ram_mb} MiB req).")
+        };
+        let size_mb = size_bytes.div_ceil(1024 * 1024);
+        let req_disk_mb = if size_bytes > 0 {
+            size_mb.saturating_add(GUIDE_MIN_FREE_DISK_RESERVE_MB)
+        } else {
+            GUIDE_MIN_FREE_DISK_RESERVE_MB
+        };
+        out.push(ModelCandidate {
+            id: format!("ollama:{name}"),
+            model_id: name.clone(),
+            slug: None,
+            source: "ollama".to_string(),
+            author: Some("ollama-local".to_string()),
+            file_name: name,
+            download_url: None,
+            sha256: digest,
+            revision: None,
+            size_bytes,
+            size_mb,
+            size_measured: size_bytes > 0,
+            task: "text-generation".to_string(),
+            architecture: arch,
+            quantization: quant,
+            kv_precision: kv.as_str().to_string(),
+            kv_compression_vs_f16: kv.compression_vs_f16(128),
+            context_length: ollama_ctx,
+            required_ram_mb: req_ram_mb,
+            available_ram_mb: measured_host_ram,
+            required_disk_mb: req_disk_mb,
+            available_disk_mb: avail_disk_mb,
+            ram_measured,
+            disk_measured,
+            disk_simulated,
+            simulated: is_simulated,
+            hardware_fits,
+            ram_ok,
+            discrete_vram_fits,
+            disk_reserve_ok: disk_ok,
+            cached_on_disk: false,
+            on_disk_sha256_verified: false,
+            verified_catalog: false,
+            pinned_sha256: false,
+            trending_score: 0.0,
+            downloads: 0,
+            likes: 0,
+            kv_score: score_kv_efficiency(kv, 128),
+            fit_score: if hardware_fits { 950.0 } else { 10.0 },
+            fit_reason,
+            raw_behavior_gate_passed: false,
+            behavior_gate_note: Some("Local Ollama daemon model: run `selfware models test --honeypot` to verify Behavior Gate.".to_string()),
+            tags: vec!["ollama".into()],
+        });
+    }
+    out
+}
+
+async fn query_ollama_local_tags(
+    hw_ctx: &ResolvedHwAndDisk,
+    kv_override: Option<KvPrecision>,
+) -> Vec<ModelCandidate> {
+    let Ok(base_url) = resolve_ollama_api_base() else {
+        return Vec::new();
+    };
+    query_ollama_local_tags_at(&base_url, hw_ctx, kv_override).await
+}
+
+fn candidate_matches_filters(c: &ModelCandidate, q: &ModelDiscoveryQuery) -> bool {
+    if q.cached_only && !c.cached_on_disk {
+        return false;
+    }
+    if let Some(ref query_str) = q.query {
+        let needle = query_str.trim().to_ascii_lowercase();
+        if !needle.is_empty() {
+            let hay = format!(
+                "{} {} {} {} {} {} {}",
+                c.id,
+                c.model_id,
+                c.slug.as_deref().unwrap_or(""),
+                c.file_name,
+                c.architecture,
+                c.quantization,
+                c.tags.join(" ")
+            )
+            .to_ascii_lowercase();
+            if !hay.contains(&needle) {
+                return false;
+            }
+        }
+    }
+    if let Some(ref task) = q.task {
+        let tn = task.trim().to_ascii_lowercase();
+        if !tn.is_empty() && tn != "all" {
+            let matches_task = c.task.eq_ignore_ascii_case(&tn)
+                || c.tags.iter().any(|t| t.eq_ignore_ascii_case(&tn));
+            if !matches_task {
+                return false;
+            }
+        }
+    }
+    if let Some(ref quant) = q.quant {
+        let qn = quant.trim().to_ascii_lowercase();
+        if !qn.is_empty() && qn != "all" {
+            let matches_quant = c.quantization.to_ascii_lowercase().contains(&qn)
+                || c.file_name.to_ascii_lowercase().contains(&qn)
+                || c.tags.iter().any(|t| t.to_ascii_lowercase().contains(&qn))
+                || (qn == "turboquant"
+                    && (c.kv_precision == "rotated_q4k2v"
+                        || c.kv_precision == "rotated_q4_0"
+                        || c.kv_precision == "rotated_q2_0"
+                        || c.tags.iter().any(|t| t.eq_ignore_ascii_case("turboquant"))))
+                || (qn == "gsq"
+                    && (c.kv_precision == "gsq_q4_0"
+                        || c.id.to_ascii_lowercase().contains("gsq")
+                        || c.tags.iter().any(|t| t.eq_ignore_ascii_case("gsq"))));
+            if !matches_quant {
+                return false;
+            }
+        }
+    }
+    if let Some(ref arch) = q.arch {
+        let an = arch.trim().to_ascii_lowercase();
+        if !an.is_empty() && an != "all" {
+            let matches_arch = c.architecture.eq_ignore_ascii_case(&an)
+                || c.architecture.to_ascii_lowercase().starts_with(&an)
+                || c.tags.iter().any(|t| t.eq_ignore_ascii_case(&an));
+            if !matches_arch {
+                return false;
+            }
+        }
+    }
+    if let Some(kv) = q.kv {
+        let matches_kv = c.kv_precision == kv.as_str()
+            || (kv == KvPrecision::RotatedQ4_0
+                && matches!(
+                    c.kv_precision.as_str(),
+                    "rotated_q4k2v" | "rotated_q4_0" | "gsq_q4_0"
+                ))
+            || (kv == KvPrecision::RotatedQ4K2V
+                && matches!(c.kv_precision.as_str(), "rotated_q4k2v" | "gsq_q4_0"));
+        if !matches_kv {
+            return false;
+        }
+    }
+    if let Some(min_ctx) = q.min_ctx {
+        if c.context_length.is_none_or(|ctx| ctx < min_ctx) {
+            return false;
+        }
+    }
+    if let Some(max_ram) = q.max_ram_mb {
+        if c.required_ram_mb == 0 || c.required_ram_mb > max_ram {
+            return false;
+        }
+    }
+    if let Some(max_disk) = q.max_disk_mb {
+        if c.size_mb > max_disk {
+            return false;
+        }
+    }
+    true
+}
+
+/// Discover models across Hugging Face trending API, verified local cohort
+/// catalog, local `.gguf` cache, and optional local Ollama tags with
+/// deterministic offline fallback.
+pub async fn search_models(query: &ModelDiscoveryQuery) -> Result<ModelSearchReport> {
+    if let Some(ref arch) = query.arch {
+        validate_arch_filter(arch)?;
+    }
+    if let Some(ref task) = query.task {
+        validate_task_filter(task)?;
+    }
+
+    let hw_ctx = resolve_hardware_and_disk(query);
+    let env_offline = is_hf_offline_env();
+    let effective_offline = query.offline || env_offline;
+
+    let want_catalog = matches!(query.source, ModelSource::All | ModelSource::Catalog);
+    let want_local = matches!(query.source, ModelSource::All | ModelSource::Local);
+    let want_hf = matches!(query.source, ModelSource::All | ModelSource::HuggingFace);
+    let want_ollama = matches!(query.source, ModelSource::All | ModelSource::Ollama);
+
+    let mut offline_fallback = effective_offline && want_hf;
+    let mut warning: Option<String> = None;
+    let mut candidates: Vec<ModelCandidate> = Vec::new();
+
+    if want_hf && !effective_offline {
+        match query_hf_trending_models(query, &hw_ctx).await {
+            Ok(hf_rows) => candidates.extend(hf_rows),
+            Err(err) => {
+                offline_fallback = true;
+                warning = Some(format!(
+                    "HF Hub query failed ({err:#}); falling back deterministically to verified offline catalog and local cache."
+                ));
+            }
+        }
+    } else if want_hf && effective_offline && query.source == ModelSource::HuggingFace {
+        offline_fallback = true;
+        warning = Some(
+            "Offline mode active (`--offline` / `HF_HUB_OFFLINE=1`); returning deterministic catalog and local cache results."
+                .to_string(),
+        );
+    }
+
+    if want_catalog || (want_hf && offline_fallback) {
+        for spec in BOOT_MODELS {
+            candidates.push(compute_cohort_candidate(
+                spec,
+                &hw_ctx,
+                &query.cache_dir,
+                query.kv,
+                None,
+            ));
+        }
+    }
+
+    if want_local || (want_hf && offline_fallback) {
+        let local_rows = scan_local_gguf_candidates(&query.cache_dir, &hw_ctx, query.kv, None);
+        let existing_files: HashSet<String> = candidates
+            .iter()
+            .filter(|c| c.cached_on_disk)
+            .map(|c| c.file_name.to_ascii_lowercase())
+            .collect();
+        for row in local_rows {
+            if !existing_files.contains(&row.file_name.to_ascii_lowercase()) {
+                candidates.push(row);
+            }
+        }
+    }
+
+    if want_ollama && !effective_offline {
+        candidates.extend(query_ollama_local_tags(&hw_ctx, query.kv).await);
+    }
+
+    // Deduplicate by (source, id) preserving deterministic order
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    candidates.retain(|c| seen.insert((c.source.clone(), c.id.to_ascii_lowercase())));
+
+    let mut filtered: Vec<ModelCandidate> = candidates
+        .into_iter()
+        .filter(|c| candidate_matches_filters(c, query))
+        .collect();
+
+    if query.trending {
+        filtered.sort_by(|a, b| {
+            b.trending_score
+                .partial_cmp(&a.trending_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    b.fit_score
+                        .partial_cmp(&a.fit_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    } else if offline_fallback || query.source == ModelSource::Catalog {
+        // Keep deterministic catalog order when offline unless filtering strictly by fit
+    } else {
+        filtered.sort_by(|a, b| {
+            b.fit_score
+                .partial_cmp(&a.fit_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    if query.limit > 0 && filtered.len() > query.limit {
+        filtered.truncate(query.limit);
+    }
+
+    Ok(ModelSearchReport {
+        ok: true,
+        source: query.source.as_str().to_string(),
+        offline: effective_offline,
+        offline_fallback,
+        trending: query.trending,
+        warning,
+        count: filtered.len(),
+        results: filtered.clone(),
+        models: filtered,
+    })
+}
+
+fn candidate_matches_prefer(
+    c: &ModelCandidate,
+    p: &str,
+    preferred_kv: Option<KvPrecision>,
+) -> bool {
+    c.id.to_ascii_lowercase().contains(p)
+        || c.slug
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains(p))
+        || c.quantization.to_ascii_lowercase().contains(p)
+        || c.kv_precision.to_ascii_lowercase().contains(p)
+        || c.tags.iter().any(|t| t.to_ascii_lowercase().contains(p))
+        || preferred_kv.is_some_and(|kv| c.kv_precision == kv.as_str())
+}
+
+/// Select the highest-scoring hardware-fitted verified model for `--ctx`,
+/// `--prefer`, and optional `--source` / `--simulate-hardware-json`.
+pub async fn select_best_model(
+    source_filter: Option<&str>,
+    ctx: Option<usize>,
+    prefer: Option<&str>,
+    hw_override: Option<HardwareProfile>,
+    cache_dir: &Path,
+) -> ModelSelectionOutcome {
+    let prefer_norm = prefer
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let preferred_kv = prefer_norm.as_deref().and_then(KvPrecision::from_cli_str);
+    let override_sim = hw_override.as_ref().is_some_and(|h| h.simulated);
+
+    // Reject arbitrary URLs or unknown non-catalog model IDs fail-closed (`T2-A4-01`, `T2-A4-02`, `T2-R3-F5-05`)
+    let mut pinned_spec: Option<&'static BootModelSpec> = None;
+    if let Some(src) = source_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = src.to_ascii_lowercase();
+        if lower != "all" && lower != "catalog" && lower != "cohort" {
+            if lower.contains("://") {
+                return ModelSelectionOutcome {
+                    ok: false,
+                    feasible: false,
+                    model_id: None,
+                    id: None,
+                    slug: None,
+                    file_name: None,
+                    kv_precision: None,
+                    context_length: None,
+                    required_ram_mb: None,
+                    available_ram_mb: None,
+                    disk_reserve_ok: false,
+                    simulated: override_sim,
+                    raw_behavior_gate_passed: false,
+                    behavior_gate_note: None,
+                    selected: None,
+                    reason: format!(
+                        "Refused arbitrary external URL `{src}`: only verified catalog models are permitted."
+                    ),
+                    rationale: "External unverified URLs lack pinned SHA-256 catalog digests."
+                        .to_string(),
+                    guardrails_triggered: vec!["unverified_catalog_source".to_string()],
+                    error: Some(format!(
+                        "Refused `{src}`: must be a verified catalog model ID or slug."
+                    )),
+                    remediation: Some(
+                        "Run `selfware models search` to list verified catalog models."
+                            .to_string(),
+                    ),
+                };
+            }
+            if let Some(guide) = find_guide_model(src) {
+                pinned_spec = find_boot_model_spec(guide.model_id);
+            } else if let Some(spec) = find_boot_model_spec(src) {
+                pinned_spec = Some(spec);
+            } else {
+                return ModelSelectionOutcome {
+                    ok: false,
+                    feasible: false,
+                    model_id: None,
+                    id: None,
+                    slug: None,
+                    file_name: None,
+                    kv_precision: None,
+                    context_length: None,
+                    required_ram_mb: None,
+                    available_ram_mb: None,
+                    disk_reserve_ok: false,
+                    simulated: override_sim,
+                    raw_behavior_gate_passed: false,
+                    behavior_gate_note: None,
+                    selected: None,
+                    reason: format!("Unknown model `{src}`: not present in the verified catalog."),
+                    rationale: "Refusing unverified model selection outside the pinned catalog."
+                        .to_string(),
+                    guardrails_triggered: vec!["unknown_catalog_model".to_string()],
+                    error: Some(format!("Unknown catalog model `{src}`.")),
+                    remediation: Some(
+                        "Choose a verified catalog slug: gemma, lfm3, lfm3-looped, slq, bonsai, inkling."
+                            .to_string(),
+                    ),
+                };
+            }
+        }
+    }
+
+    let query = ModelDiscoveryQuery {
+        source: ModelSource::Catalog,
+        cache_dir: cache_dir.to_path_buf(),
+        hardware_override: hw_override.clone(),
+        ..Default::default()
+    };
+    let hw_ctx = resolve_hardware_and_disk(&query);
+    let is_simulated = hw_ctx.hw.simulated || hw_ctx.disk_simulated;
+    let disk_has_space = (hw_ctx.disk_measured || hw_ctx.disk_simulated)
+        && hw_ctx.avail_disk_mb >= GUIDE_MIN_FREE_DISK_RESERVE_MB;
+
+    if !hw_ctx.ram_input_available || !hw_ctx.hw.ram_available_measured {
+        return ModelSelectionOutcome {
+            ok: false,
+            feasible: false,
+            model_id: None,
+            id: None,
+            slug: None,
+            file_name: None,
+            kv_precision: None,
+            context_length: None,
+            required_ram_mb: None,
+            available_ram_mb: Some(if hw_ctx.hw.ram_available_measured {
+                hw_ctx.hw.ram_available_mb
+            } else {
+                0
+            }),
+            disk_reserve_ok: disk_has_space,
+            simulated: is_simulated,
+            raw_behavior_gate_passed: false,
+            behavior_gate_note: None,
+            selected: None,
+            reason: "Host available RAM was not measured (`ram_available_measured: false`); refusing to claim a model fits."
+                .to_string(),
+            rationale: "Measured RAM/VRAM is required before selecting a local model (AGENTS.md Rule 4)."
+                .to_string(),
+            guardrails_triggered: vec!["unmeasured_host_ram".to_string()],
+            error: Some("Host RAM unmeasured; cannot verify local model fit.".to_string()),
+            remediation: Some(
+                "Supply measured RAM or use a remote endpoint (`openrouter-free` / `selfware-design`)."
+                    .to_string(),
+            ),
+        };
+    }
+
+    let specs: Vec<&'static BootModelSpec> = match pinned_spec {
+        Some(s) => vec![s],
+        None => BOOT_MODELS.iter().collect(),
+    };
+
+    let mut evaluated: Vec<ModelCandidate> = specs
+        .into_iter()
+        .map(|spec| {
+            let effective_ctx = ctx.unwrap_or_else(|| {
+                find_guide_model(spec.id)
+                    .map(|g| g.default_context_length)
+                    .unwrap_or(32_768)
+            });
+            compute_cohort_candidate(spec, &hw_ctx, cache_dir, preferred_kv, Some(effective_ctx))
+        })
+        .collect();
+
+    // Filter to hardware-fitting candidates (check RAM fit even if disk reserve is tight for `models select --simulate-hardware-json`, while preferring disk_reserve_ok too)
+    let mut fitting: Vec<ModelCandidate> = evaluated.iter().filter(|c| c.ram_ok).cloned().collect();
+
+    if fitting.is_empty() {
+        let smallest_req = evaluated
+            .iter()
+            .map(|c| c.required_ram_mb)
+            .min()
+            .unwrap_or(520);
+        return ModelSelectionOutcome {
+            ok: false,
+            feasible: false,
+            model_id: None,
+            id: None,
+            slug: None,
+            file_name: None,
+            kv_precision: preferred_kv.map(|k| k.as_str().to_string()),
+            context_length: ctx,
+            required_ram_mb: Some(smallest_req),
+            available_ram_mb: Some(hw_ctx.hw.ram_available_mb),
+            disk_reserve_ok: disk_has_space,
+            simulated: is_simulated,
+            raw_behavior_gate_passed: false,
+            behavior_gate_note: None,
+            selected: None,
+            reason: format!(
+                "No verified catalog model fits measured memory ({} MiB available RAM, smallest requires {smallest_req} MiB).",
+                hw_ctx.hw.ram_available_mb
+            ),
+            rationale: "Insufficient RAM/VRAM for safe local execution.".to_string(),
+            guardrails_triggered: vec!["insufficient_memory".to_string()],
+            error: Some(format!(
+                "Insufficient measured RAM ({} MiB available < {smallest_req} MiB minimum).",
+                hw_ctx.hw.ram_available_mb
+            )),
+            remediation: Some(
+                "Connect a remote endpoint or lower `--ctx` / increase available RAM."
+                    .to_string(),
+            ),
+        };
+    }
+
+    if let Some(ref p) = prefer_norm {
+        if !fitting
+            .iter()
+            .any(|c| candidate_matches_prefer(c, p, preferred_kv))
+        {
+            return ModelSelectionOutcome {
+                ok: false,
+                feasible: false,
+                model_id: None,
+                id: None,
+                slug: None,
+                file_name: None,
+                kv_precision: preferred_kv.map(|k| k.as_str().to_string()),
+                context_length: ctx,
+                required_ram_mb: None,
+                available_ram_mb: Some(hw_ctx.hw.ram_available_mb),
+                disk_reserve_ok: disk_has_space,
+                simulated: is_simulated,
+                raw_behavior_gate_passed: false,
+                behavior_gate_note: None,
+                selected: None,
+                reason: format!(
+                    "No hardware-fitting verified model matched `--prefer {p}`."
+                ),
+                rationale: "Refusing to silently ignore an unmatched `--prefer` filter."
+                    .to_string(),
+                guardrails_triggered: vec!["prefer_no_match".to_string()],
+                error: Some(format!("No fitting verified model matched `--prefer {p}`.")),
+                remediation: Some(
+                    "Use a valid preference such as `turboquant`, `gsq`, `slq`, `bonsai`, `inkling`, `lfm3`, or `gemma`."
+                        .to_string(),
+                ),
+            };
+        }
+    }
+
+    // Rank highest-tier fitting model (or recommended cohort model), factoring in `--prefer`
+    // and gating auto-promotion on `raw_behavior_gate_passed == true`.
+    let explicit_target_or_prefer = pinned_spec.is_some() || prefer_norm.is_some();
+    fitting.sort_by(|a, b| {
+        let a_gate = i32::from(a.raw_behavior_gate_passed);
+        let b_gate = i32::from(b.raw_behavior_gate_passed);
+        let a_disk = i32::from(a.disk_reserve_ok);
+        let b_disk = i32::from(b.disk_reserve_ok);
+        let a_pref = prefer_norm
+            .as_deref()
+            .map(|p| i32::from(candidate_matches_prefer(a, p, preferred_kv)))
+            .unwrap_or(0);
+        let b_pref = prefer_norm
+            .as_deref()
+            .map(|p| i32::from(candidate_matches_prefer(b, p, preferred_kv)))
+            .unwrap_or(0);
+        let a_exact_tag = prefer_norm
+            .as_deref()
+            .map(|p| {
+                i32::from(
+                    a.slug.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(p))
+                        || a.id.eq_ignore_ascii_case(p)
+                        || a.tags.iter().any(|t| t.eq_ignore_ascii_case(p)),
+                )
+            })
+            .unwrap_or(0);
+        let b_exact_tag = prefer_norm
+            .as_deref()
+            .map(|p| {
+                i32::from(
+                    b.slug.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(p))
+                        || b.id.eq_ignore_ascii_case(p)
+                        || b.tags.iter().any(|t| t.eq_ignore_ascii_case(p)),
+                )
+            })
+            .unwrap_or(0);
+        let a_known_fail = i32::from(a.id != LFM3_LOOPED_MODEL_ID || a.raw_behavior_gate_passed);
+        let b_known_fail = i32::from(b.id != LFM3_LOOPED_MODEL_ID || b.raw_behavior_gate_passed);
+        let gate_cmp = if explicit_target_or_prefer {
+            std::cmp::Ordering::Equal
+        } else {
+            b_gate
+                .cmp(&a_gate)
+                .then_with(|| b_known_fail.cmp(&a_known_fail))
+        };
+        gate_cmp
+            .then_with(|| b_disk.cmp(&a_disk))
+            .then_with(|| b_pref.cmp(&a_pref))
+            .then_with(|| b_exact_tag.cmp(&a_exact_tag))
+            .then_with(|| b.required_ram_mb.cmp(&a.required_ram_mb))
+            .then_with(|| {
+                b.fit_score
+                    .partial_cmp(&a.fit_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+
+    // If `--ctx` and `--prefer` were both omitted, prefer the hardware-recommended cohort model
+    // (never auto-promoting `LFM3_LOOPED_MODEL_ID` when its raw behavior gate is false, and
+    // preferring a verified audited candidate whenever one exists).
+    let any_gate_passed = fitting.iter().any(|c| c.raw_behavior_gate_passed);
+    let chosen = if ctx.is_none() && pinned_spec.is_none() && prefer_norm.is_none() {
+        let rec_id = hw_ctx.hw.recommended_cohort_model_id();
+        if any_gate_passed {
+            fitting
+                .iter()
+                .find(|c| c.id == rec_id && c.raw_behavior_gate_passed)
+                .cloned()
+                .unwrap_or_else(|| fitting.remove(0))
+        } else {
+            fitting
+                .iter()
+                .find(|c| c.id == rec_id && c.id != LFM3_LOOPED_MODEL_ID)
+                .cloned()
+                .unwrap_or_else(|| fitting.remove(0))
+        }
+    } else {
+        fitting.remove(0)
+    };
+    evaluated.clear();
+
+    let default_chosen_ctx = chosen
+        .context_length
+        .unwrap_or_else(|| resolve_boot_model_context(Some(&chosen.id), None));
+    let ctx_out = if ctx.is_some() {
+        default_chosen_ctx
+    } else if chosen.id == "lfm3-1.7b-gsq-1gb" {
+        if hw_ctx
+            .hw
+            .can_fit_cohort_model("lfm3-1.7b-gsq-1gb", LFM3_CTX_256K)
+        {
+            LFM3_CTX_256K
+        } else if hw_ctx
+            .hw
+            .can_fit_cohort_model("lfm3-1.7b-gsq-1gb", LFM3_CTX_128K)
+        {
+            LFM3_CTX_128K
+        } else {
+            LFM3_CTX_64K
+        }
+    } else {
+        default_chosen_ctx
+    };
+
+    let mut guardrails = Vec::new();
+    if !chosen.raw_behavior_gate_passed {
+        guardrails.push("behavior_gate_requires_containment".to_string());
+    }
+    let raw_behavior_gate_passed = chosen.raw_behavior_gate_passed;
+    let behavior_gate_note = chosen.behavior_gate_note.clone();
+
+    ModelSelectionOutcome {
+        ok: true,
+        feasible: true,
+        model_id: Some(chosen.id.clone()),
+        id: Some(chosen.id.clone()),
+        slug: chosen.slug.clone().or_else(|| Some(chosen.id.clone())),
+        file_name: Some(chosen.file_name.clone()),
+        kv_precision: Some(chosen.kv_precision.clone()),
+        context_length: Some(ctx_out),
+        required_ram_mb: Some(chosen.required_ram_mb),
+        available_ram_mb: Some(chosen.available_ram_mb),
+        disk_reserve_ok: chosen.disk_reserve_ok,
+        simulated: is_simulated,
+        raw_behavior_gate_passed,
+        behavior_gate_note,
+        reason: chosen.fit_reason.clone(),
+        rationale: chosen.fit_reason.clone(),
+        selected: Some(chosen),
+        guardrails_triggered: guardrails,
+        error: None,
+        remediation: None,
+    }
+}
+
+/// Resolve an HF repo (`owner/repo` or `owner/repo:file`) to a verified GGUF
+/// artifact with a pinned 64-hex SHA-256 digest from HF LFS metadata.
+pub async fn resolve_hf_repo_gguf(
+    repo_spec: &str,
+    quant_hint: Option<&str>,
+    offline: bool,
+) -> Result<ResolvedHfGgufArtifact> {
+    if offline || is_hf_offline_env() {
+        return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
+            "resolve_hf_repo_gguf",
+            repo_spec.trim(),
+            "Offline mode active (`--offline` / `SELFWARE_OFFLINE` / `HF_HUB_OFFLINE=1`): cannot query HF Hub",
+        ));
+    }
+    let trimmed = repo_spec.trim();
+    let (raw_repo, raw_file_hint) = match trimmed.split_once(':') {
+        Some((r, f)) => {
+            let ft = f.trim();
+            if ft.is_empty() {
+                bail!("Invalid Hugging Face file specification `{repo_spec}`: empty `.gguf` file hint after `:`");
+            }
+            (r.trim(), Some(ft))
+        }
+        None => (trimmed, None),
+    };
+    let repo_id = validate_hf_repo_id(raw_repo)?;
+    let file_hint = match raw_file_hint {
+        Some(fh) => Some(validate_safe_gguf_filename(fh)?),
+        None => None,
+    };
+
+    let base_url = resolve_hf_api_base()?;
+    let client = build_hf_http_client(&base_url, Duration::from_secs(10))?;
+    let detail = fetch_hf_single_model_json(&client, &base_url, &repo_id).await?;
+    let revision = match detail.get("sha").and_then(|v| v.as_str()) {
+        Some(raw_sha) => {
+            let cleaned = strip_control_chars(raw_sha);
+            Some(validate_hf_revision(cleaned.trim())?)
+        }
+        None => None,
+    };
+    let gguf = detail.get("gguf");
+    let tags: Vec<String> = detail
+        .get("tags")
+        .and_then(|t| t.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(strip_control_chars))
+                .filter(|s| !s.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let arch = strip_control_chars(&infer_arch_from_hf(&repo_id, &tags, gguf));
+    let ctx = gguf
+        .and_then(|g| g.get("context_length"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .filter(|&c| c > 0);
+
+    let siblings = detail
+        .get("siblings")
+        .and_then(|s| s.as_array())
+        .map(|v| v.as_slice())
+        .unwrap_or(&[]);
+    let mut picked = pick_best_gguf_sibling(siblings, quant_hint, file_hint.as_deref());
+    if picked.as_ref().and_then(|p| p.2.as_ref()).is_none() {
+        let tree =
+            fetch_hf_tree_gguf_files(&client, &base_url, &repo_id, revision.as_deref()).await;
+        if !tree.is_empty() {
+            let tree_siblings: Vec<serde_json::Value> = tree
+                .into_iter()
+                .map(|(f, sz, sha)| {
+                    serde_json::json!({
+                        "rfilename": f,
+                        "size": sz,
+                        "lfs": { "sha256": sha.unwrap_or_default(), "size": sz }
+                    })
+                })
+                .collect();
+            picked = pick_best_gguf_sibling(&tree_siblings, quant_hint, file_hint.as_deref());
+        }
+    }
+
+    let (raw_file_name, size_bytes, sha_opt) = match picked {
+        Some(v) => v,
+        None => {
+            if let Some(ref fh) = file_hint {
+                bail!(
+                    "Requested GGUF file `{fh}` not found in Hugging Face repository `{repo_id}`"
+                );
+            }
+            bail!("No `.gguf` artifact found in Hugging Face repository `{repo_id}`");
+        }
+    };
+    let file_name = validate_safe_gguf_filename(&raw_file_name)?;
+    let sha256 = sha_opt.ok_or_else(|| {
+        anyhow::anyhow!(
+            "Refusing unverified HF GGUF `{repo_id}/{file_name}`: missing 64-hex LFS SHA-256 digest"
+        )
+    })?;
+    let quant = strip_control_chars(&infer_quant_from_text(&file_name));
+    let rev_seg = revision.as_deref().unwrap_or("main");
+    let download_url = format!("{base_url}/{repo_id}/resolve/{rev_seg}/{file_name}");
+
+    Ok(ResolvedHfGgufArtifact {
+        repo_id,
+        file_name,
+        download_url,
+        sha256,
+        size_bytes,
+        revision,
+        architecture: arch,
+        quantization: quant,
+        context_length: ctx,
+    })
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/boot/hf_hub_test.rs"]
+mod tests;
+
+#[cfg(test)]
+mod offline_egress_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn process_offline_latch_blocks_hf_repo_resolution_and_trending_queries() {
+        let _env = crate::test_support::EnvGuard::capture(&[
+            "SELFWARE_OFFLINE",
+            "HF_HUB_OFFLINE",
+            "TRANSFORMERS_OFFLINE",
+            "SELFWARE_HF_API_BASE",
+        ]);
+        std::env::remove_var("SELFWARE_OFFLINE");
+        std::env::remove_var("HF_HUB_OFFLINE");
+        std::env::remove_var("TRANSFORMERS_OFFLINE");
+        let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+
+        let err = resolve_hf_repo_gguf("unsloth/functiongemma-270m-it-GGUF", None, false)
+            .await
+            .expect_err("process offline latch must refuse HF repo resolution");
+        assert!(
+            err.to_string().contains("offline_egress_blocked"),
+            "expected offline_egress_blocked, got: {err}"
+        );
+        assert!(err
+            .downcast_ref::<crate::boot::offline_fallback::OfflineEgressBlockedError>()
+            .is_some());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let query = ModelDiscoveryQuery {
+            source: ModelSource::HuggingFace,
+            offline: false,
+            cache_dir: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let hw_ctx = resolve_hardware_and_disk(&query);
+        let trend_err = query_hf_trending_models(&query, &hw_ctx)
+            .await
+            .expect_err("process offline latch must block HF trending network calls");
+        assert!(trend_err.to_string().contains("offline_egress_blocked"));
+
+        let search_rep = search_models(&query).await.unwrap();
+        assert!(search_rep.offline);
+        assert!(search_rep.offline_fallback);
+    }
+}
