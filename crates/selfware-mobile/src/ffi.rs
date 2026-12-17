@@ -494,8 +494,8 @@ impl SwMobileHandleInner {
 }
 
 fn cancel_all_active_ops(inner: &SwMobileHandleInner) {
-    inner.op_generation.fetch_add(1, Ordering::SeqCst);
     inner.cancel_epoch.fetch_add(1, Ordering::SeqCst);
+    inner.op_generation.fetch_add(1, Ordering::SeqCst);
     let active = inner.active_ops.lock().unwrap_or_else(|e| e.into_inner());
     for rec in active.values() {
         rec.cancel_flag.store(true, Ordering::SeqCst);
@@ -9495,6 +9495,7 @@ fn synthesize_and_persist_via_handle(
         || actual_revision != expected_revision
         || op_guard.inner.op_generation.load(Ordering::Acquire) != op_cancel.op_generation
     {
+        op_cancel.check_synthesis()?;
         return Err(SynthesisError::VersionConflict {
             app_id: expected_app_id,
             expected: expected_version,

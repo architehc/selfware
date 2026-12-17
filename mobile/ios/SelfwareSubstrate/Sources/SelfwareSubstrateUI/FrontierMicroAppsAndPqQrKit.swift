@@ -483,72 +483,98 @@ public enum Swpqp1MultiQrEngine {
     private static let defaultUndisclosedSecretValues: [String] = defaultEightClaims
         .filter { !$0.disclosed }
         .map(\.value)
+    private static let defaultUndisclosedSecretDatas: [Data] = defaultUndisclosedSecretValues
+        .map { Data($0.utf8) }
+    private static let swqr1PrefixBytes: [UInt8] = Array(FrontierAndPqQrConstants.swqr1FramePrefix.utf8)
 
-    private static func uint32ToLowerHex(_ value: UInt32) -> String {
-        var bytes: [UInt8] = [0, 0, 0, 0, 0, 0, 0, 0]
-        for i in 0..<8 {
-            let shift = UInt32((7 - i) * 4)
-            bytes[i] = hexDigits[Int((value >> shift) & 0x0F)]
+    private static func uint32ToLowerHexBytes(_ value: UInt32) -> [UInt8] {
+        hexDigits.withUnsafeBufferPointer { hd in
+            [
+                hd[Int((value >> 28) & 0x0F)],
+                hd[Int((value >> 24) & 0x0F)],
+                hd[Int((value >> 20) & 0x0F)],
+                hd[Int((value >> 16) & 0x0F)],
+                hd[Int((value >> 12) & 0x0F)],
+                hd[Int((value >> 8) & 0x0F)],
+                hd[Int((value >> 4) & 0x0F)],
+                hd[Int(value & 0x0F)],
+            ]
         }
-        return String(decoding: bytes, as: UTF8.self)
     }
 
-    private static func ieeeCrc32Raw<S: Sequence>(_ utf8: S, seed: UInt32 = 0xFFFF_FFFF) -> UInt32 where S.Element == UInt8 {
-        var crc = seed
-        for b in utf8 {
-            let idx = Int((crc ^ UInt32(b)) & 0xFF)
-            crc = (crc >> 8) ^ crc32Table[idx]
+    private static func uint32ToLowerHex(_ value: UInt32) -> String {
+        String(decoding: uint32ToLowerHexBytes(value), as: UTF8.self)
+    }
+
+    private static func ieeeCrc32Ptr(
+        _ ptr: UnsafePointer<UInt8>,
+        count: Int,
+        seed: UInt32 = 0xFFFF_FFFF
+    ) -> UInt32 {
+        crc32Table.withUnsafeBufferPointer { table in
+            guard let tbase = table.baseAddress else { return seed }
+            var crc = seed
+            var i = 0
+            while i < count {
+                let idx = Int((crc ^ UInt32(ptr[i])) & 0xFF)
+                crc = (crc >> 8) ^ tbase[idx]
+                i &+= 1
+            }
+            return crc
         }
-        return crc
     }
 
     public static func ieeeCrc32Hex(_ input: String) -> String {
-        let crc = ieeeCrc32Raw(input.utf8) ^ 0xFFFF_FFFF
+        let data = Data(input.utf8)
+        let crc: UInt32 = data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
+                return 0xFFFF_FFFF
+            }
+            return ieeeCrc32Ptr(base, count: data.count)
+        } ^ 0xFFFF_FFFF
         return uint32ToLowerHex(crc)
     }
 
-    private static func asciiHexEqualsIgnoreCase(_ a: Substring, _ b: String) -> Bool {
-        let au = a.utf8
-        let bu = b.utf8
-        guard au.count == bu.count else { return false }
-        var ai = au.startIndex
-        var bi = bu.startIndex
-        while ai != au.endIndex {
-            let ca = au[ai] | 0x20
-            let cb = bu[bi] | 0x20
-            if ca != cb { return false }
-            au.formIndex(after: &ai)
-            bu.formIndex(after: &bi)
+    private static func parsePositiveAsciiInt(_ ptr: UnsafePointer<UInt8>, start: Int, end: Int) -> Int? {
+        guard end > start else { return nil }
+        var acc = 0
+        var i = start
+        while i < end {
+            let b = ptr[i]
+            guard b >= 48 && b <= 57 else { return nil }
+            acc = acc * 10 + Int(b - 48)
+            i &+= 1
         }
-        return true
+        return acc
     }
 
-    private static func utf8ContainsBytes(_ haystack: [UInt8], _ needle: [UInt8]) -> Bool {
-        let n = needle.count
-        if n == 0 { return true }
-        let h = haystack.count
-        if n > h { return false }
-        let first = needle[0]
-        let limit = h - n
-        var i = 0
-        while i <= limit {
-            if haystack[i] == first {
-                var j = 1
-                while j < n && haystack[i + j] == needle[j] {
-                    j += 1
-                }
-                if j == n { return true }
+    private static func unescapePipePercent7CBytes(_ ptr: UnsafePointer<UInt8>, start: Int, end: Int) -> Data {
+        let len = end - start
+        if len <= 0 { return Data() }
+        var hasPct = false
+        var scan = start
+        while scan < end {
+            if ptr[scan] == 0x25 {
+                hasPct = true
+                break
             }
-            i += 1
+            scan &+= 1
         }
-        return false
-    }
-
-    private static func unescapePipePercent7C(_ sub: Substring) -> String {
-        if !sub.utf8.contains(0x25) {
-            return String(sub)
+        if !hasPct {
+            return Data(bytes: ptr.advanced(by: start), count: len)
         }
-        return String(sub).replacingOccurrences(of: "%7C", with: "|")
+        var out = Data(capacity: len)
+        var i = start
+        while i < end {
+            if i &+ 2 < end && ptr[i] == 0x25 && ptr[i &+ 1] == 0x37 && (ptr[i &+ 2] | 0x20) == 0x63 {
+                out.append(0x7C)
+                i &+= 3
+            } else {
+                out.append(ptr[i])
+                i &+= 1
+            }
+        }
+        return out
     }
 
     public static func sha256Bytes(_ data: Data) -> Data {
@@ -560,34 +586,73 @@ public enum Swpqp1MultiQrEngine {
     }
 
     private static func bytesToHex(_ data: Data) -> String {
-        var out = [UInt8]()
-        out.reserveCapacity(data.count * 2)
-        for b in data {
-            out.append(hexDigits[Int(b >> 4)])
-            out.append(hexDigits[Int(b & 0x0F)])
+        let count = data.count
+        if count == 0 { return "" }
+        let bytes = [UInt8](unsafeUninitializedCapacity: count * 2) { dst, initializedCount in
+            data.withUnsafeBytes { raw in
+                hexDigits.withUnsafeBufferPointer { hd in
+                    if let src = raw.bindMemory(to: UInt8.self).baseAddress,
+                       let hbase = hd.baseAddress,
+                       let dbase = dst.baseAddress
+                    {
+                        var i = 0
+                        while i < count {
+                            let b = src[i]
+                            dbase[i &* 2] = hbase[Int(b >> 4)]
+                            dbase[i &* 2 &+ 1] = hbase[Int(b & 0x0F)]
+                            i &+= 1
+                        }
+                    }
+                }
+            }
+            initializedCount = count * 2
         }
-        return String(decoding: out, as: UTF8.self)
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private static func hexToBytesPtr(_ ptr: UnsafePointer<UInt8>, start: Int, end: Int) -> Data? {
+        let len = end - start
+        guard len >= 0 && (len & 1) == 0 else { return nil }
+        let outLen = len >> 1
+        var out = Data(count: outLen)
+        let ok = out.withUnsafeMutableBytes { rawOut -> Bool in
+            guard let dst = rawOut.bindMemory(to: UInt8.self).baseAddress else {
+                return outLen == 0
+            }
+            var i = 0
+            while i < outLen {
+                let hiB = ptr[start &+ (i &* 2)]
+                let loB = ptr[start &+ (i &* 2) &+ 1]
+                let hi: UInt8
+                switch hiB {
+                case 48...57: hi = hiB &- 48
+                case 65...70: hi = hiB &- 55
+                case 97...102: hi = hiB &- 87
+                default: return false
+                }
+                let lo: UInt8
+                switch loB {
+                case 48...57: lo = loB &- 48
+                case 65...70: lo = loB &- 55
+                case 97...102: lo = loB &- 87
+                default: return false
+                }
+                dst[i] = (hi << 4) | lo
+                i &+= 1
+            }
+            return true
+        }
+        return ok ? out : nil
     }
 
     private static func hexToBytes(_ hex: String) -> Data? {
-        let utf8 = Array(hex.utf8)
-        guard utf8.count % 2 == 0 else { return nil }
-        func nibble(_ u: UInt8) -> UInt8? {
-            switch u {
-            case 48...57: return u - 48
-            case 65...70: return u - 55
-            case 97...102: return u - 87
-            default: return nil
+        let data = Data(hex.utf8)
+        return data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
+                return data.isEmpty ? Data() : nil
             }
+            return hexToBytesPtr(base, start: 0, end: data.count)
         }
-        var out = Data(capacity: utf8.count / 2)
-        var i = 0
-        while i < utf8.count {
-            guard let hi = nibble(utf8[i]), let lo = nibble(utf8[i + 1]) else { return nil }
-            out.append((hi << 4) | lo)
-            i += 2
-        }
-        return out
     }
 
     internal static func computeLeafHash(index: Int, salt32: Data, key: String, value: String) -> Data {
@@ -704,74 +769,129 @@ public enum Swpqp1MultiQrEngine {
         undisclosedSecretsToAudit: [String]? = nil
     ) -> Swpqp1RoundtripResult {
         let startNs = DispatchTime.now().uptimeNanoseconds
-        let secrets = undisclosedSecretsToAudit ?? defaultUndisclosedSecretValues
-        let frameByteArrays: [[UInt8]] = frames.map { Array($0.utf8) }
+        let secretDatas: [Data] = undisclosedSecretsToAudit.map { $0.map { Data($0.utf8) } } ?? defaultUndisclosedSecretDatas
+        let frameDatas: [Data] = frames.map { Data($0.utf8) }
         var leakageBytes: Int64 = 0
-        for secret in secrets {
-            let needle = Array(secret.utf8)
-            if frameByteArrays.contains(where: { utf8ContainsBytes($0, needle) }) {
-                leakageBytes += Int64(needle.count)
+        for sData in secretDatas where !sData.isEmpty {
+            if frameDatas.contains(where: { $0.range(of: sData) != nil }) {
+                leakageBytes += Int64(sData.count)
             }
         }
         if frames.isEmpty {
             return failClosedResult(frames, verifiedCount: 0, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swqr1_empty_frames]")
         }
 
-        var chunksByIndex: [Int: String] = [:]
-        chunksByIndex.reserveCapacity(FrontierAndPqQrConstants.swqr1TotalFrames)
-        for rawFrame in frames {
-            let parts = rawFrame.split(separator: "|", maxSplits: 3, omittingEmptySubsequences: false)
-            if parts.count != 4 || parts[0] != FrontierAndPqQrConstants.swqr1FramePrefix[...] {
-                return failClosedResult(frames, verifiedCount: chunksByIndex.count, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swqr1_malformed_header]")
+        let totalExpectedFrames = FrontierAndPqQrConstants.swqr1TotalFrames
+        var chunkSlots = [Data?](repeating: nil, count: totalExpectedFrames + 1)
+        var verifiedSlotCount = 0
+        let prefixLen = swqr1PrefixBytes.count
+
+        for fData in frameDatas {
+            let frameFailure: String? = fData.withUnsafeBytes { raw in
+                guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else {
+                    return "REFUSED[swqr1_malformed_header]"
+                }
+                let n = fData.count
+                var p1 = -1
+                var p2 = -1
+                var p3 = -1
+                var k = 0
+                while k < n {
+                    if ptr[k] == 0x7C {
+                        if p1 < 0 {
+                            p1 = k
+                        } else if p2 < 0 {
+                            p2 = k
+                        } else {
+                            p3 = k
+                            break
+                        }
+                    }
+                    k &+= 1
+                }
+                if p1 != prefixLen || p2 < 0 || p3 < 0 {
+                    return "REFUSED[swqr1_malformed_header]"
+                }
+                for pi in 0..<prefixLen where ptr[pi] != swqr1PrefixBytes[pi] {
+                    return "REFUSED[swqr1_malformed_header]"
+                }
+
+                var slash = -1
+                var s = p1 &+ 1
+                while s < p2 {
+                    if ptr[s] == 0x2F {
+                        if slash >= 0 { return "REFUSED[swqr1_invalid_frame_bounds]" }
+                        slash = s
+                    }
+                    s &+= 1
+                }
+                guard slash > p1 &+ 1,
+                      let idx = parsePositiveAsciiInt(ptr, start: p1 &+ 1, end: slash),
+                      let tot = parsePositiveAsciiInt(ptr, start: slash &+ 1, end: p2),
+                      tot == totalExpectedFrames,
+                      idx >= 1 && idx <= tot
+                else {
+                    return "REFUSED[swqr1_invalid_frame_bounds]"
+                }
+
+                var pipeByte: UInt8 = 0x7C
+                var crc = ieeeCrc32Ptr(ptr.advanced(by: p1 &+ 1), count: p2 &- (p1 &+ 1))
+                crc = ieeeCrc32Ptr(&pipeByte, count: 1, seed: crc)
+                crc = ieeeCrc32Ptr(ptr.advanced(by: p3 &+ 1), count: n &- (p3 &+ 1), seed: crc) ^ 0xFFFF_FFFF
+                let expectedCrcBytes = uint32ToLowerHexBytes(crc)
+                let crcLen = p3 &- (p2 &+ 1)
+                if crcLen != 8 {
+                    return "REFUSED[swqr1_crc32_tamper_frame_\(idx)]"
+                }
+                for ci in 0..<8 {
+                    if (ptr[p2 &+ 1 &+ ci] | 0x20) != expectedCrcBytes[ci] {
+                        return "REFUSED[swqr1_crc32_tamper_frame_\(idx)]"
+                    }
+                }
+                if chunkSlots[idx] == nil {
+                    verifiedSlotCount &+= 1
+                }
+                chunkSlots[idx] = unescapePipePercent7CBytes(ptr, start: p3 &+ 1, end: n)
+                return nil
             }
-            let idxParts = parts[1].split(separator: "/")
-            guard idxParts.count == 2,
-                  let idx = Int(idxParts[0]),
-                  let tot = Int(idxParts[1]),
-                  tot == FrontierAndPqQrConstants.swqr1TotalFrames,
-                  (1...tot).contains(idx)
-            else {
-                return failClosedResult(frames, verifiedCount: chunksByIndex.count, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swqr1_invalid_frame_bounds]")
+            if let reason = frameFailure {
+                return failClosedResult(frames, verifiedCount: verifiedSlotCount, leakageBytes: leakageBytes, startNs: startNs, reason: reason)
             }
-            var crc = ieeeCrc32Raw(parts[1].utf8)
-            crc = ieeeCrc32Raw(CollectionOfOne(UInt8(ascii: "|")), seed: crc)
-            crc = ieeeCrc32Raw(parts[3].utf8, seed: crc) ^ 0xFFFF_FFFF
-            let expectedCrc = uint32ToLowerHex(crc)
-            if !asciiHexEqualsIgnoreCase(parts[2], expectedCrc) {
-                return failClosedResult(
-                    frames,
-                    verifiedCount: chunksByIndex.count,
-                    leakageBytes: leakageBytes,
-                    startNs: startNs,
-                    reason: "REFUSED[swqr1_crc32_tamper_frame_\(idx)]"
-                )
-            }
-            chunksByIndex[idx] = unescapePipePercent7C(parts[3])
         }
 
-        if chunksByIndex.count != FrontierAndPqQrConstants.swqr1TotalFrames {
+        if verifiedSlotCount != totalExpectedFrames {
             return failClosedResult(
                 frames,
-                verifiedCount: chunksByIndex.count,
+                verifiedCount: verifiedSlotCount,
                 leakageBytes: leakageBytes,
                 startNs: startNs,
-                reason: "REFUSED[swqr1_incomplete_frames_\(chunksByIndex.count)_of_10]"
+                reason: "REFUSED[swqr1_incomplete_frames_\(verifiedSlotCount)_of_10]"
             )
         }
 
-        var reassembled = ""
-        for i in 1...FrontierAndPqQrConstants.swqr1TotalFrames {
-            reassembled.append(chunksByIndex[i] ?? "")
+        var totalBytes = 0
+        for i in 1...totalExpectedFrames {
+            totalBytes &+= (chunkSlots[i]?.count ?? 0)
         }
-        let lines = reassembled.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+        var reassembledData = Data(capacity: totalBytes)
+        for i in 1...totalExpectedFrames {
+            if let c = chunkSlots[i] {
+                reassembledData.append(c)
+            }
+        }
+        let reassembled = String(decoding: reassembledData, as: UTF8.self)
+        let lines = reassembled.utf8.split(separator: 0x0A).compactMap { sub -> String? in
+            sub.isEmpty ? nil : String(decoding: sub, as: UTF8.self)
+        }
         guard let firstLine = lines.first, firstLine.hasPrefix("SWPQP1;") else {
             return failClosedResult(frames, verifiedCount: 10, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swpqp1_missing_magic]")
         }
         var hdr: [String: String] = [:]
-        for kv in firstLine.dropFirst("SWPQP1;".count).split(separator: ";") {
-            if let eq = kv.firstIndex(of: "=") {
-                let k = String(kv[..<eq])
-                let v = String(kv[kv.index(after: eq)...])
+        hdr.reserveCapacity(12)
+        for kvUtf8 in firstLine.utf8.dropFirst(7).split(separator: 0x3B) {
+            if let eqIdx = kvUtf8.firstIndex(of: 0x3D) {
+                let k = String(decoding: kvUtf8[..<eqIdx], as: UTF8.self)
+                let v = String(decoding: kvUtf8[kvUtf8.index(after: eqIdx)...], as: UTF8.self)
                 hdr[k] = v
             }
         }
@@ -812,13 +932,17 @@ public enum Swpqp1MultiQrEngine {
 
         var disclosedMap: [String: String] = [:]
         for clmLine in lines.dropFirst() {
-            let cp = clmLine.split(separator: ";", omittingEmptySubsequences: false).map(String.init)
+            let cp = clmLine.utf8.split(separator: 0x3B, omittingEmptySubsequences: false).map {
+                String(decoding: $0, as: UTF8.self)
+            }
             guard cp.count == 6, cp[0] == "CLM", let leafIdx = Int(cp[1]) else {
                 return failClosedResult(frames, verifiedCount: 10, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swpqp1_malformed_claim]")
             }
             let key = cp[2]
             let value = cp[3]
-            let sibHexes = cp[5].split(separator: ",").map(String.init)
+            let sibHexes = cp[5].utf8.split(separator: 0x2C, omittingEmptySubsequences: false).map {
+                String(decoding: $0, as: UTF8.self)
+            }
             guard (0..<totClaims).contains(leafIdx),
                   let saltBytes = hexToBytes(cp[4]),
                   saltBytes.count == 32,

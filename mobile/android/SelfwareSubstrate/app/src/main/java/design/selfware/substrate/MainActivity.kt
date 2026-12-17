@@ -1387,22 +1387,14 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
 
     override fun onResume() {
         super.onResume()
-        val activeClient = client
-        val currentThermal = thermalLevel
-        lifecycleScope.launch(Dispatchers.Default) {
-            activeClient?.notifyLifecycleUrgent(MobileLifecycleEvent.FOREGROUND, currentThermal)
-        }
+        client?.notifyLifecycleUrgent(MobileLifecycleEvent.FOREGROUND, thermalLevel)
     }
 
     override fun onPause() {
         // P1 #5: Urgent lock-free preemption off-lock when backgrounding / pausing so active native
         // operations halt within <= 1 token step without blocking the UI main thread.
-        val activeClient = client
-        val currentThermal = thermalLevel
-        lifecycleScope.launch(Dispatchers.Default) {
-            activeClient?.notifyLifecycleUrgent(MobileLifecycleEvent.MEMORY_WARNING, currentThermal)
-            activeClient?.cancelActiveOperation()
-        }
+        client?.notifyLifecycleUrgent(MobileLifecycleEvent.MEMORY_WARNING, thermalLevel)
+        client?.cancelActiveOperation()
         super.onPause()
     }
 
@@ -1412,12 +1404,6 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         offlineSpeechRecognizer.cancel()
         offlineDictationActive = false
         deviceConditionBridge.unregisterCallbacks()
-        val activeClient = client
-        val currentThermal = thermalLevel
-        lifecycleScope.launch(Dispatchers.Default) {
-            activeClient?.notifyLifecycleUrgent(MobileLifecycleEvent.BACKGROUND, currentThermal)
-            activeClient?.cancelActiveOperation()
-        }
         client?.onLifecycleEventNonBlocking(MobileLifecycleEvent.BACKGROUND, thermalLevel)
         clearBurnableConfidantUiStateIfActive()
     }

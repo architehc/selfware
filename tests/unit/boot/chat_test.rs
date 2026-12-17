@@ -2805,7 +2805,7 @@ async fn dangling_os_symlinks_cycles_cwd_relative_and_clean_all_enforced() {
     std::fs::write(
         &cfg_path,
         format!(
-            "endpoint = \"http://127.0.0.1:8787/v1\"\nmodel = \"boot-assistant\"\n\n[safety]\nallowed_paths = [\"./**\", \"{}\"]\n",
+            "endpoint = \"http://127.0.0.1:8787/v1\"\nmodel = \"boot-assistant\"\n\n[safety]\nallowed_paths = [\"./**\", '{}']\n",
             safe_real.display()
         ),
     )

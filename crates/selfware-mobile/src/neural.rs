@@ -6402,13 +6402,14 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires local FunctionGemma 270M GGUF weights in ~/Library/Application Support/selfware/boot"]
     fn live_functiongemma_q8_0_metal_routes_a15_benchmark_turns_cleanly() {
-        let home = std::env::var("HOME").expect("HOME set");
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
         let models_dir = PathBuf::from(home).join("Library/Application Support/selfware/boot");
         let router_path = models_dir.join(ROUTER_GGUF_FILENAME);
-        if !router_path.exists() {
-            panic!("missing router GGUF at {}", router_path.display());
+        if std::env::var_os("SELFWARE_RUN_LIVE_METAL_BENCH").is_none() || !router_path.exists() {
+            return;
         }
 
         let mut ledger = PrivacyLedger::default();

@@ -241,6 +241,7 @@ class _MockReleaseServer:
 
 
 class Day0InstallersTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh shell execution requires Unix")
     def test_install_sh_syntax_bash32_compat_and_help(self) -> None:
         self.assertTrue(INSTALL_SH.is_file(), f"Missing {INSTALL_SH}")
         self.assertTrue(os.access(INSTALL_SH, os.X_OK), f"{INSTALL_SH} must be executable")
@@ -294,6 +295,7 @@ class Day0InstallersTests(unittest.TestCase):
         ):
             self.assertIn(flag, help_res.stdout)
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh shell execution requires Unix")
     def test_install_sh_platform_mapping_dry_run(self) -> None:
         cases = [
             ("Linux", "x86_64", "selfware-linux-x86_64.tar.gz"),
@@ -353,6 +355,7 @@ class Day0InstallersTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("Unsupported OS/architecture", res.stderr)
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh shell execution requires Unix")
     def test_install_sh_linux_targz_and_macos_zip_e2e_with_sha256(self) -> None:
         linux_bytes = _build_mock_tar_gz("linux-ok")
         linux_sha = hashlib.sha256(linux_bytes).hexdigest()
@@ -427,6 +430,7 @@ class Day0InstallersTests(unittest.TestCase):
                         self.assertIn("export PATH=", res.stdout)
                         self.assertIn("selfware boot --auto --guide", res.stdout)
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh shell execution requires Unix")
     def test_install_sh_checksums_manifest_sidecar_and_github_api_digest(self) -> None:
         tar_bytes = _build_mock_tar_gz("manifest-ok")
         tar_sha = hashlib.sha256(tar_bytes).hexdigest()
@@ -550,6 +554,7 @@ class Day0InstallersTests(unittest.TestCase):
                 self.assertTrue((install_dir / "selfware").is_file())
                 self.assertTrue((install_dir / "models" / MODEL_FILENAME).is_file())
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh shell execution requires Unix")
     def test_install_sh_fails_closed_on_tampered_or_missing_checksum(self) -> None:
         tar_bytes = _build_mock_tar_gz("tampered")
         tar_sig, tar_pem = _make_cosign_sig_and_pem(tar_bytes)
@@ -957,6 +962,7 @@ class Day0InstallersTests(unittest.TestCase):
                         b"GGUF-PRESERVED-WEIGHTS",
                     )
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh shell execution requires Unix")
     def test_install_sh_unlinks_existing_bin_symlink_without_corrupting_binary(self) -> None:
         tar_bytes = _build_mock_tar_gz("symlink-fixed")
         tar_sha = hashlib.sha256(tar_bytes).hexdigest()
@@ -1022,6 +1028,7 @@ class Day0InstallersTests(unittest.TestCase):
                     run_wrapper.stdout,
                 )
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh shell execution requires Unix")
     def test_install_sh_awk_fallback_without_python3_handles_nested_uploader_json(self) -> None:
         tar_bytes = _build_mock_tar_gz("awk-nested-ok")
         tar_sha = hashlib.sha256(tar_bytes).hexdigest()
@@ -1113,6 +1120,7 @@ class Day0InstallersTests(unittest.TestCase):
                 self.assertTrue((install_dir / "selfware").is_file())
                 self.assertIn("awk-nested-ok", (install_dir / "selfware").read_text(encoding="utf-8"))
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh shell execution requires Unix")
     def test_install_sh_upgrades_cleanly_over_readonly_0444_files(self) -> None:
         tar_bytes = _build_mock_tar_gz("readonly-upgrade-ok", readme_text=b"# Updated Selfware\n")
         tar_sha = hashlib.sha256(tar_bytes).hexdigest()
@@ -1164,6 +1172,7 @@ class Day0InstallersTests(unittest.TestCase):
                     (install_dir / "selfware").read_text(encoding="utf-8"),
                 )
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh shell execution requires Unix")
     def test_install_sh_hotpatch_preserves_existing_models_and_bin(self) -> None:
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tf:
@@ -1228,6 +1237,7 @@ class Day0InstallersTests(unittest.TestCase):
             )
             self.assertEqual(list(install_dir.glob(".selfware-install-backup.*")), [])
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh shell execution requires Unix")
     def test_install_sh_rollback_restores_on_copy_failure_and_preserves_backup_when_restore_fails(
         self,
     ) -> None:
@@ -1384,6 +1394,7 @@ class Day0InstallersTests(unittest.TestCase):
         self.assertIn("selfware boot", doc_text)
         self.assertIn("selfware guide", doc_text)
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh shell execution requires Unix")
     def test_install_sh_refuses_archive_symlink_without_chmodding_target_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -1445,6 +1456,7 @@ class Day0InstallersTests(unittest.TestCase):
                         f"Symlink archive member {member_name!r} must never chmod victim target!",
                     )
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh shell execution requires Unix")
     def test_install_sh_wrapper_failure_restores_previous_bundle_and_suppresses_banner(self) -> None:
         tar_bytes = _build_mock_tar_gz("new-uncommitted-version")
         tar_sha = hashlib.sha256(tar_bytes).hexdigest()
@@ -1553,6 +1565,7 @@ class Day0InstallersTests(unittest.TestCase):
         self.assertLess(remove_backup_idx, clear_backup_idx)
         self.assertLess(clear_backup_idx, finally_idx)
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh shell execution requires Unix")
     def test_install_sh_preserves_extra_archive_directory_payload_and_restores_displaced_entry(self) -> None:
         buf = io.BytesIO()
         doc_payload = b"Selfware offline manual v2\n"
@@ -1640,6 +1653,7 @@ class Day0InstallersTests(unittest.TestCase):
                         self.assertFalse((install_dir / "share" / "stale.txt").exists())
                         self.assertEqual(list(install_dir.glob(".selfware-install-*")), [])
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh shell execution requires Unix")
     def test_install_sh_atomic_dir_exchange_fullfsync_backup_and_post_check_stage_cleanup(self) -> None:
         sh_text = INSTALL_SH.read_text(encoding="utf-8")
         for required_token in (
@@ -1788,6 +1802,7 @@ class Day0InstallersTests(unittest.TestCase):
                     self.assertFalse((install_dir / "bin" / "obsolete-helper").exists())
                     self.assertEqual(list(install_dir.glob(".selfware-install-*")), [])
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh shell execution requires Unix")
     def test_install_sh_fails_closed_without_vacating_live_entry_when_exchange_unavailable(self) -> None:
         sh_text = INSTALL_SH.read_text(encoding="utf-8")
         # Slice 10 Issue 1: never mv a live file or directory aside before the replacement occupies that path.
@@ -1887,6 +1902,7 @@ class Day0InstallersTests(unittest.TestCase):
                         self.assertTrue(p.exists(), f"Expected {p} to remain untouched")
                     self.assertEqual(list(install_dir.glob(".selfware-install-*")), [])
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh shell execution requires Unix")
     def test_install_sh_cosign_verify_blob_pass_tamper_missing_and_pinned_fallback(self) -> None:
         asset = "selfware-linux-x86_64.tar.gz"
         good_bytes = _build_mock_tar_gz("cosign-verified")
@@ -2181,6 +2197,7 @@ class Day0InstallersTests(unittest.TestCase):
             "install.ps1 must verify cosign signature before Expand-Archive",
         )
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh shell execution requires Unix")
     def test_install_sh_accepts_manual_dispatch_main_oid_and_rejects_untrusted_refs(self) -> None:
         asset_name = "selfware-linux-x86_64.tar.gz"
         archive_bytes = _build_mock_tar_gz()

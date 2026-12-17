@@ -1428,9 +1428,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         switch phase {
         case .active:
             _ = notifyLifecycleUrgent(.active, thermalLevel: currentThermal)
-            Task.detached(priority: .userInitiated) {
-                activeClient?.onLifecycleEvent(.foreground, thermalLevel: currentThermal)
-            }
+            activeClient?.onLifecycleEvent(.foreground, thermalLevel: currentThermal)
         case .inactive:
             // Preempt native active work lock-free (`P1 #5`) and pause Metal GPU command submission.
             _ = notifyLifecycleUrgent(.inactive, thermalLevel: currentThermal)
@@ -1438,9 +1436,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             offlineSpeechService.cancel()
             activeSynthesisCancelFlag?.cancel()
             _ = activeClient?.cancelOperation(0)
-            Task.detached(priority: .high) {
-                activeClient?.onLifecycleEvent(.background, thermalLevel: currentThermal)
-            }
+            activeClient?.onLifecycleEvent(.background, thermalLevel: currentThermal)
         case .background:
             // Lock-free atomic preemption (`P1 #5`) + cryptographic burn of any active burnable confidant.
             _ = notifyLifecycleUrgent(.background, thermalLevel: currentThermal)
@@ -1451,9 +1447,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             burnConfidantOnLifecycleEvent()
             morphPrompt = ""
             typedInstruction = ""
-            Task.detached(priority: .high) {
-                activeClient?.onLifecycleEvent(.background, thermalLevel: currentThermal)
-            }
+            activeClient?.onLifecycleEvent(.background, thermalLevel: currentThermal)
         @unknown default:
             _ = notifyLifecycleUrgent(.background, thermalLevel: currentThermal)
             activeSynthesisCancelFlag?.cancel()
@@ -1461,9 +1455,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             burnConfidantOnLifecycleEvent()
             morphPrompt = ""
             typedInstruction = ""
-            Task.detached(priority: .high) {
-                activeClient?.onLifecycleEvent(.background, thermalLevel: currentThermal)
-            }
+            activeClient?.onLifecycleEvent(.background, thermalLevel: currentThermal)
         }
     }
 
@@ -1474,12 +1466,10 @@ public final class SubstrateAppCoordinator: ObservableObject {
         activeSynthesisCancelFlag?.cancel()
         _ = activeClient?.cancelActiveOperation()
         _ = activeClient?.cancelOperation(0)
+        activeClient?.onLifecycleEvent(.memoryWarning, thermalLevel: currentThermal)
         burnConfidantOnLifecycleEvent()
         morphPrompt = ""
         typedInstruction = ""
-        Task.detached(priority: .high) {
-            activeClient?.onLifecycleEvent(.memoryWarning, thermalLevel: currentThermal)
-        }
         statusMessage = "iOS memory warning received; cancelled active generation and notified Rust core to trim GPU KV cache."
     }
 
@@ -1507,10 +1497,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         let currentThermal = deviceConditions.overrides.thermal ?? MobileThermalLevel.fromProcessInfo()
         thermalLevel = currentThermal
         deviceConditions.refresh()
-        let activeClient = client
-        Task.detached(priority: .utility) {
-            activeClient?.onLifecycleEvent(.thermalChange, thermalLevel: currentThermal)
-        }
+        client?.onLifecycleEvent(.thermalChange, thermalLevel: currentThermal)
     }
 
     @discardableResult

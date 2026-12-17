@@ -2,7 +2,7 @@ name: Mobile Substrate CI
 
 on:
   push:
-    branches: [main, "release/**"]
+    branches: [main]
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
@@ -22,7 +22,7 @@ on:
       - "scripts/release_device_validation.sh"
       - ".github/workflows/mobile-ci.yml"
   pull_request:
-    branches: [main]
+    branches: [main, "release/**"]
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
@@ -57,7 +57,7 @@ jobs:
   mobile-rust-host-tests:
     name: Mobile Rust Host Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -221,7 +221,7 @@ jobs:
               pathlib.Path("mobile/android/SelfwareSubstrate/app/src/main/cpp/selfware_jni.c").read_text(encoding="utf-8")
           )
           jni_c_syms = re.findall(
-              r"\bJava_design_selfware_substrate_bridge_SelfwareCoreJni_(native[A-Za-z0-9_]+)\s*\(",
+              r"JNIEXPORT\s+[^;{]*?\bJNICALL\s+Java_design_selfware_substrate_bridge_SelfwareCoreJni_(native[A-Za-z0-9_]+)\s*\(",
               jni_c,
           )
           jni_kt = strip_c_comments(
@@ -608,7 +608,7 @@ jobs:
   android-arm64-aar:
     name: Build Android arm64-v8a Native Library & Sideloadable APK
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout

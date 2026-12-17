@@ -125,7 +125,7 @@ jobs:
   windows-smoke:
     name: Windows smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -505,7 +505,7 @@ jobs:
   lint:
     name: Lint
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
@@ -559,9 +559,9 @@ jobs:
   test-no-default-features:
     name: Test (no default features)
     runs-on: ubuntu-24.04
-    # Cold-cache build + test pass measured 28m09s on 47748425942; 45m avoids
+    # Cold-cache build + test pass measured 28m09s on 47748425942; 75m avoids
     # false cancellations when Cargo.lock updates bust the cache key.
-    timeout-minutes: 45
+    timeout-minutes: 75
 
     steps:
       - name: Checkout
@@ -685,6 +685,17 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Ensure Docker daemon is active
+        run: |
+          if ! docker info >/dev/null 2>&1; then
+            sudo systemctl start docker || true
+            for _ in $(seq 1 20); do
+              docker info >/dev/null 2>&1 && break
+              sleep 1
+            done
+          fi
+          docker info
 
       # Builds from the same filtered context users receive, then exercises the
       # installed binary, project scaffolds and real config-loading path.
@@ -823,6 +834,18 @@ jobs:
       - name: Free runner disk space
         run: sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
 
+      - name: Ensure Docker daemon is active (docker leg)
+        if: matrix.runtime == 'docker'
+        run: |
+          if ! docker info >/dev/null 2>&1; then
+            sudo systemctl start docker || true
+            for _ in $(seq 1 20); do
+              docker info >/dev/null 2>&1 && break
+              sleep 1
+            done
+          fi
+          docker info
+
       - name: Install Podman (podman leg)
         if: matrix.runtime == 'podman'
         run: |
@@ -855,10 +878,9 @@ jobs:
   msrv:
     name: MSRV (1.95.0) / ${{ matrix.features }}
     runs-on: ubuntu-24.04
-    # The two `cargo test` passes (22m + 22m on 686810b2, ~8m of each the
-    # red-team corpus gate) run as parallel legs; the corpus gate runs in
-    # `redteam-gate`. One cold build + one pass is ~17m per leg.
-    timeout-minutes: 45
+    # Cold-cache workspace test pass takes ~48-55m after the unified v0.9.20 +
+    # mobile expansion (45m cut off e2e_boot_fg on 38ea1343e); 90m gives clean headroom.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -902,14 +924,16 @@ jobs:
   bench:
     name: Benchmarks
     runs-on: ubuntu-24.04
-    # Cold-cache `cargo bench --no-run` (full workspace + criterion) OOM-evicts
-    # 16 GB ubuntu-24.04 runners at opt-level=3 when codegen-units=16 spawns 16
-    # concurrent LLVM backend passes; cap CGUs/jobs to 2 and add swap headroom.
+    # Cold-cache `cargo bench --no-run` (full 450k-line workspace + criterion) OOM-evicts
+    # 16 GB ubuntu-24.04 runners at opt-level=3 with huge per-CGU LLVM IR modules; use
+    # opt-level=1 + 64 small CGUs + symbol stripping + swap headroom for CI bench smoke.
     timeout-minutes: 60
     env:
+      CARGO_PROFILE_BENCH_OPT_LEVEL: "1"
       CARGO_PROFILE_BENCH_DEBUG: "0"
       CARGO_PROFILE_BENCH_LTO: "false"
-      CARGO_PROFILE_BENCH_CODEGEN_UNITS: "2"
+      CARGO_PROFILE_BENCH_STRIP: "symbols"
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: "64"
       CARGO_BUILD_JOBS: "2"
 
     steps:

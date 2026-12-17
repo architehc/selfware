@@ -2162,7 +2162,10 @@ class SelfwareSubstrateClient(
         SelfwareJsonParser.parseMeshApprovalDecisionBundle(json)
     }
 
+    private val lifecycleDispatchSeq = AtomicLong(0L)
+
     fun onLifecycleEvent(event: MobileLifecycleEvent, thermalLevel: MobileThermalLevel) {
+        lifecycleDispatchSeq.incrementAndGet()
         notifyLifecycleUrgent(event, thermalLevel)
         if (event == MobileLifecycleEvent.BACKGROUND || event == MobileLifecycleEvent.MEMORY_WARNING) {
             cancelOperation(0L)
@@ -2182,11 +2185,17 @@ class SelfwareSubstrateClient(
      * onto a bounded single-thread background worker without ever blocking `onPause`/`onStop`/`onTrimMemory`.
      */
     fun onLifecycleEventNonBlocking(event: MobileLifecycleEvent, thermalLevel: MobileThermalLevel) {
+        val seq = lifecycleDispatchSeq.incrementAndGet()
         notifyLifecycleUrgent(event, thermalLevel)
         if (event == MobileLifecycleEvent.BACKGROUND || event == MobileLifecycleEvent.MEMORY_WARNING) {
             cancelOperation(0L)
         }
         LIFECYCLE_EXECUTOR.execute {
+            if ((event == MobileLifecycleEvent.BACKGROUND || event == MobileLifecycleEvent.MEMORY_WARNING) &&
+                lifecycleDispatchSeq.get() != seq
+            ) {
+                return@execute
+            }
             runCatching {
                 val h = tryAcquireHandleOrZero()
                 if (h != 0L) {
