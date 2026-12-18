@@ -1166,6 +1166,119 @@ jobs:
           sudo udevadm trigger --name-match=kvm
           ls -la /dev/kvm
 
+      - name: Stage bash connected-emulator runner script
+        run: |
+          set -euo pipefail
+          cat <<'ENDSCRIPT' > /tmp/run_connected_android_ci.sh
+          #!/usr/bin/env bash
+          set -euo pipefail
+          mkdir -p build/evidence build/evidence/connected-junit
+          adb wait-for-device
+          adb shell wm dismiss-keyguard || true
+          adb shell input keyevent 82 || true
+
+          # Install upstream staged APKs directly without invoking connectedDebugAndroidTest
+          # (which would rebuild and overwrite the staged upstream artifact on device).
+          adb install -r staged-android-apk/selfware-substrate-arm64-debug.apk
+          adb install -r staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk
+
+          verify_installed_apks_on_device() {
+            local phase_label="$1"
+            local out_json="$2"
+            python3 - "$phase_label" "$out_json" <<'PY'
+          import hashlib, json, pathlib, re, subprocess, sys
+
+          phase_label, out_json = sys.argv[1], sys.argv[2]
+          manifest = json.loads(pathlib.Path("staged-android-apk/android_apk_sha256_manifest.json").read_text(encoding="utf-8"))
+          arts = manifest.get("artifacts") or {}
+          expected_apk = ((arts.get("apk") or {}).get("sha256") or "").strip().lower()
+          expected_test_apk = ((arts.get("android_test_apk") or {}).get("sha256") or "").strip().lower()
+          if not re.match(r"^[0-9a-f]{64}$", expected_apk) or not re.match(r"^[0-9a-f]{64}$", expected_test_apk):
+              print(f"Error ({phase_label}): invalid expected SHA-256 in android_apk_sha256_manifest.json", file=sys.stderr)
+              sys.exit(1)
+
+          def measure_on_device(pkg: str, expected: str) -> tuple[str, str]:
+              pm_raw = subprocess.check_output(["adb", "shell", "pm", "path", pkg], text=True)
+              paths = []
+              for raw_line in pm_raw.replace("\r", "").splitlines():
+                  s = raw_line.strip()
+                  if not s:
+                      continue
+                  if not s.startswith("package:"):
+                      print(f"Error ({phase_label}): unexpected pm path line for {pkg}: {s!r}", file=sys.stderr)
+                      sys.exit(1)
+                  dev_p = s[len("package:"):].strip()
+                  if not dev_p.startswith("/") or any(c in dev_p for c in ("'", '"', ";", "`", "$")):
+                      print(f"Error ({phase_label}): unsafe device APK path for {pkg}: {dev_p!r}", file=sys.stderr)
+                      sys.exit(1)
+                  paths.append(dev_p)
+              if not paths:
+                  print(f"Error ({phase_label}): package {pkg} not installed on device (empty pm path)", file=sys.stderr)
+                  sys.exit(1)
+              base = [p for p in paths if p.endswith("/base.apk")]
+              dev_apk = paths[0] if len(paths) == 1 else (base[0] if len(base) == 1 else "")
+              if not dev_apk:
+                  print(f"Error ({phase_label}): ambiguous split pm paths for {pkg}: {paths}", file=sys.stderr)
+                  sys.exit(1)
+
+              sha = ""
+              proc_sha = subprocess.run(
+                  ["adb", "shell", f"sha256sum '{dev_apk}'"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc_sha.returncode == 0 and proc_sha.stdout.strip():
+                  tok = proc_sha.stdout.replace("\r", "").strip().split()[0].lower()
+                  if re.match(r"^[0-9a-f]{64}$", tok):
+                      sha = tok
+              if not sha:
+                  raw_bytes = subprocess.check_output(["adb", "exec-out", "cat", dev_apk])
+                  if not raw_bytes:
+                      print(f"Error ({phase_label}): 0 bytes read from device APK {dev_apk}", file=sys.stderr)
+                      sys.exit(1)
+                  sha = hashlib.sha256(raw_bytes).hexdigest()
+
+              if sha != expected:
+                  print(
+                      f"Error ({phase_label}): on-device {pkg} ({dev_apk}) SHA-256 {sha} != manifest {expected} (fail-closed)",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              print(f"[{phase_label}] Verified on-device {pkg} ({dev_apk}) SHA-256: {sha}")
+              return dev_apk, sha
+
+          apk_dev_path, apk_dev_sha = measure_on_device("design.selfware.substrate", expected_apk)
+          test_dev_path, test_dev_sha = measure_on_device("design.selfware.substrate.test", expected_test_apk)
+          pathlib.Path(out_json).write_text(
+              json.dumps(
+                  {
+                      "phase": phase_label,
+                      "device_apk_path": apk_dev_path,
+                      "device_test_apk_path": test_dev_path,
+                      "installed_device_apk_sha256": apk_dev_sha,
+                      "installed_device_test_apk_sha256": test_dev_sha,
+                  },
+                  indent=2,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+          PY
+          }
+
+          verify_installed_apks_on_device "pre_test" "build/evidence/on_device_pre_test_sha256.json"
+
+          adb shell am instrument -w -r -e debug false \
+            -e class design.selfware.substrate.NativeSubstrateLaunchInstrumentedTest,design.selfware.substrate.PqIdentityInstrumentedTest,design.selfware.substrate.HardwareProbeInstrumentedTest \
+            design.selfware.substrate.test/androidx.test.runner.AndroidJUnitRunner \
+            | tee build/evidence/android_emulator_instrument.log
+
+          verify_installed_apks_on_device "post_test" "build/evidence/on_device_post_test_sha256.json"
+          ENDSCRIPT
+          chmod +x /tmp/run_connected_android_ci.sh
+          bash -n /tmp/run_connected_android_ci.sh
+
       - name: Run connected Android emulator instrumentation tests against staged APKs
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -1176,112 +1289,8 @@ jobs:
           ram-size: 4096M
           disk-size: 6144M
           disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
-          script: |
-            set -euo pipefail
-            mkdir -p build/evidence build/evidence/connected-junit
-            adb wait-for-device
-            adb shell wm dismiss-keyguard || true
-            adb shell input keyevent 82 || true
-
-            # Install upstream staged APKs directly without invoking connectedDebugAndroidTest
-            # (which would rebuild and overwrite the staged upstream artifact on device).
-            adb install -r staged-android-apk/selfware-substrate-arm64-debug.apk
-            adb install -r staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk
-
-            verify_installed_apks_on_device() {
-              local phase_label="$1"
-              local out_json="$2"
-              python3 - "$phase_label" "$out_json" <<'PY'
-            import hashlib, json, pathlib, re, subprocess, sys
-
-            phase_label, out_json = sys.argv[1], sys.argv[2]
-            manifest = json.loads(pathlib.Path("staged-android-apk/android_apk_sha256_manifest.json").read_text(encoding="utf-8"))
-            arts = manifest.get("artifacts") or {}
-            expected_apk = ((arts.get("apk") or {}).get("sha256") or "").strip().lower()
-            expected_test_apk = ((arts.get("android_test_apk") or {}).get("sha256") or "").strip().lower()
-            if not re.match(r"^[0-9a-f]{64}$", expected_apk) or not re.match(r"^[0-9a-f]{64}$", expected_test_apk):
-                print(f"Error ({phase_label}): invalid expected SHA-256 in android_apk_sha256_manifest.json", file=sys.stderr)
-                sys.exit(1)
-
-            def measure_on_device(pkg: str, expected: str) -> tuple[str, str]:
-                pm_raw = subprocess.check_output(["adb", "shell", "pm", "path", pkg], text=True)
-                paths = []
-                for raw_line in pm_raw.replace("\r", "").splitlines():
-                    s = raw_line.strip()
-                    if not s:
-                        continue
-                    if not s.startswith("package:"):
-                        print(f"Error ({phase_label}): unexpected pm path line for {pkg}: {s!r}", file=sys.stderr)
-                        sys.exit(1)
-                    dev_p = s[len("package:"):].strip()
-                    if not dev_p.startswith("/") or any(c in dev_p for c in ("'", '"', ";", "`", "$")):
-                        print(f"Error ({phase_label}): unsafe device APK path for {pkg}: {dev_p!r}", file=sys.stderr)
-                        sys.exit(1)
-                    paths.append(dev_p)
-                if not paths:
-                    print(f"Error ({phase_label}): package {pkg} not installed on device (empty pm path)", file=sys.stderr)
-                    sys.exit(1)
-                base = [p for p in paths if p.endswith("/base.apk")]
-                dev_apk = paths[0] if len(paths) == 1 else (base[0] if len(base) == 1 else "")
-                if not dev_apk:
-                    print(f"Error ({phase_label}): ambiguous split pm paths for {pkg}: {paths}", file=sys.stderr)
-                    sys.exit(1)
-
-                sha = ""
-                proc_sha = subprocess.run(
-                    ["adb", "shell", f"sha256sum '{dev_apk}'"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if proc_sha.returncode == 0 and proc_sha.stdout.strip():
-                    tok = proc_sha.stdout.replace("\r", "").strip().split()[0].lower()
-                    if re.match(r"^[0-9a-f]{64}$", tok):
-                        sha = tok
-                if not sha:
-                    raw_bytes = subprocess.check_output(["adb", "exec-out", "cat", dev_apk])
-                    if not raw_bytes:
-                        print(f"Error ({phase_label}): 0 bytes read from device APK {dev_apk}", file=sys.stderr)
-                        sys.exit(1)
-                    sha = hashlib.sha256(raw_bytes).hexdigest()
-
-                if sha != expected:
-                    print(
-                        f"Error ({phase_label}): on-device {pkg} ({dev_apk}) SHA-256 {sha} != manifest {expected} (fail-closed)",
-                        file=sys.stderr,
-                    )
-                    sys.exit(1)
-                print(f"[{phase_label}] Verified on-device {pkg} ({dev_apk}) SHA-256: {sha}")
-                return dev_apk, sha
-
-            apk_dev_path, apk_dev_sha = measure_on_device("design.selfware.substrate", expected_apk)
-            test_dev_path, test_dev_sha = measure_on_device("design.selfware.substrate.test", expected_test_apk)
-            pathlib.Path(out_json).write_text(
-                json.dumps(
-                    {
-                        "phase": phase_label,
-                        "device_apk_path": apk_dev_path,
-                        "device_test_apk_path": test_dev_path,
-                        "installed_device_apk_sha256": apk_dev_sha,
-                        "installed_device_test_apk_sha256": test_dev_sha,
-                    },
-                    indent=2,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            PY
-            }
-
-            verify_installed_apks_on_device "pre_test" "build/evidence/on_device_pre_test_sha256.json"
-
-            adb shell am instrument -w -r -e debug false \
-              -e class design.selfware.substrate.NativeSubstrateLaunchInstrumentedTest,design.selfware.substrate.PqIdentityInstrumentedTest,design.selfware.substrate.HardwareProbeInstrumentedTest \
-              design.selfware.substrate.test/androidx.test.runner.AndroidJUnitRunner \
-              | tee build/evidence/android_emulator_instrument.log
-
-            verify_installed_apks_on_device "post_test" "build/evidence/on_device_post_test_sha256.json"
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot-save
+          script: bash /tmp/run_connected_android_ci.sh
 
       - name: Verify non-zero connected instrumentation results and emit unified MS8 artifact-bound CI receipt
         run: |

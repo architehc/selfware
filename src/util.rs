@@ -94,14 +94,16 @@ where
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped());
 
-        let mut child = match tokio::process::Command::from(cmd).spawn() {
-            Ok(child) => child,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                last_tool_err = Some(format!("Failed to spawn clipboard tool '{bin}': {e}"));
-                continue;
-            }
-        };
+        let mut tokio_cmd = tokio::process::Command::from(cmd);
+        let mut child =
+            match crate::tools::process_guard::spawn_tokio_retry_etxtbsy(&mut tokio_cmd).await {
+                Ok(child) => child,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    last_tool_err = Some(format!("Failed to spawn clipboard tool '{bin}': {e}"));
+                    continue;
+                }
+            };
 
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(text.as_bytes()).await;

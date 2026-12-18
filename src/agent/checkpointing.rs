@@ -3726,14 +3726,11 @@ mod session_taint_resume_tests {
             clear_agent.to_checkpoint("taint-clear-default-mgr-fail", "default mgr fail");
         clear_agent.current_checkpoint = Some(cp_no_mgr);
 
-        let prev_home = std::env::var_os("HOME");
-        std::env::set_var("HOME", bad_home.path());
-        let default_mgr_res = clear_agent.declassify_session_taint_by_interactive_user();
-        if let Some(h) = prev_home {
-            std::env::set_var("HOME", h);
-        } else {
-            std::env::remove_var("HOME");
-        }
+        let default_mgr_res = {
+            let _env = crate::test_support::EnvGuard::capture(&["HOME"]);
+            std::env::set_var("HOME", bad_home.path());
+            clear_agent.declassify_session_taint_by_interactive_user()
+        };
         assert!(
             default_mgr_res.is_err(),
             "CheckpointManager::default_path() error must fail /taint clear closed"

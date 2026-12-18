@@ -424,7 +424,10 @@ async fn describe_exit(
         let mut child = child.lock().await;
         kill_group_while_unreaped(&child, process_group);
         let _ = child.start_kill();
-        child.wait().await.ok()
+        match child.try_wait() {
+            Ok(Some(status)) => Some(status),
+            _ => child.wait().await.ok(),
+        }
     };
     if status.is_some() {
         if let Some(id) = resource_id {
@@ -996,7 +999,11 @@ impl Transport for StdioTransport {
         let _ = child.start_kill();
         // Released only once the child is confirmed reaped; otherwise the
         // entry stays for the session drain / reaper to confirm.
-        if let (Some(id), Ok(_)) = (&self.resource_id, child.wait().await) {
+        let reaped = match child.try_wait() {
+            Ok(Some(status)) => Ok(status),
+            _ => child.wait().await,
+        };
+        if let (Some(id), Ok(_)) = (&self.resource_id, reaped) {
             crate::resources::ResourceRegistry::global().release(id, "MCP server shut down");
         }
 
