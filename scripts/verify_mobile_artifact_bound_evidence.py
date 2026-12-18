@@ -2710,6 +2710,21 @@ def derive_outcome_from_json_path(json_path: Union[str, os.PathLike[str]]) -> Di
             "reasons": ["missing_passed_status_or_verified_true"],
         }
 
+    device_binding_fields: Dict[str, Any] = {}
+    for db_key in (
+        "installed_device_apk_sha256",
+        "installed_device_test_apk_sha256",
+        "pre_test_installed_sha256",
+        "post_test_installed_sha256",
+        "pre_test_installed_test_apk_sha256",
+        "post_test_installed_test_apk_sha256",
+        "pre_test_device_verification",
+        "post_test_device_verification",
+        "upstream_manifest_artifacts",
+    ):
+        if db_key in data and data[db_key] is not None:
+            device_binding_fields[db_key] = data[db_key]
+
     return {
         "status": "passed",
         "verified": True,
@@ -2720,6 +2735,7 @@ def derive_outcome_from_json_path(json_path: Union[str, os.PathLike[str]]) -> Di
         "skipped_tests": 0,
         "evidence_source": f"json_evidence:{p}",
         "embedded_artifact_sha256s": valid_embedded_arts,
+        "device_binding_fields": device_binding_fields,
         "reasons": [],
     }
 
@@ -3059,6 +3075,7 @@ def emit_artifact_bound_receipt(
     suite_evidence: Optional[Mapping[str, Mapping[str, Any]]] = None,
     expected_artifact_sha256s: Optional[Mapping[str, str]] = None,
     upstream_manifest_artifacts: Optional[Mapping[str, Any]] = None,
+    device_binding_fields: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Compute live on-disk SHA-256 digests, validate expected digests & measured suite evidence, and emit an honest artifact-bound receipt JSON (`P2 #10d`)."""
     if not artifact_paths:
@@ -3181,6 +3198,17 @@ def emit_artifact_bound_receipt(
     ):
         derived_status = "unverified"
 
+    merged_device_bindings: Dict[str, Any] = {}
+    for raw_ev in suite_evidence.values():
+        if isinstance(raw_ev, Mapping) and isinstance(raw_ev.get("device_binding_fields"), Mapping):
+            for db_k, db_v in raw_ev["device_binding_fields"].items():
+                if db_v is not None and db_k not in merged_device_bindings:
+                    merged_device_bindings[str(db_k)] = db_v
+    if isinstance(device_binding_fields, Mapping):
+        for db_k, db_v in device_binding_fields.items():
+            if db_v is not None:
+                merged_device_bindings[str(db_k)] = db_v
+
     receipt: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "generated_utc": utc_now_iso(),
@@ -3196,6 +3224,25 @@ def emit_artifact_bound_receipt(
         "outcomes": normalized_outcomes,
         "suite_evidence": formatted_suite_evidence,
     }
+    for db_k in (
+        "installed_device_apk_sha256",
+        "installed_device_test_apk_sha256",
+        "pre_test_installed_sha256",
+        "post_test_installed_sha256",
+        "pre_test_installed_test_apk_sha256",
+        "post_test_installed_test_apk_sha256",
+        "pre_test_device_verification",
+        "post_test_device_verification",
+    ):
+        if db_k in merged_device_bindings:
+            receipt[db_k] = merged_device_bindings[db_k]
+    if upstream_manifest_artifacts is not None:
+        receipt["upstream_manifest_artifacts"] = dict(upstream_manifest_artifacts)
+        dev_bind_errs = _verify_device_upstream_manifest_binding(receipt)
+        if dev_bind_errs:
+            raise ValueError(
+                f"upstream_manifest_device_binding_failed:{','.join(dev_bind_errs)}"
+            )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return receipt
@@ -3615,6 +3662,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "skipped_tests": _as_strict_int(d_res.get("skipped_tests", 0)) or 0,
                 "evidence_source": str(d_res.get("evidence_source") or f"json_evidence:{json_p_str}"),
                 "embedded_artifact_sha256s": dict(d_res.get("embedded_artifact_sha256s") or {}),
+                "device_binding_fields": dict(d_res.get("device_binding_fields") or {}),
             }
             if d_res["status"] != "passed":
                 overall_ok = False

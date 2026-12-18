@@ -1007,7 +1007,6 @@ jobs:
             --artifact android_test_apk=selfware-substrate-arm64-debug-androidTest.apk \
             --expected-artifact-sha256 "apk=${STAGED_APK_SHA256}" \
             --expected-artifact-sha256 "android_test_apk=${STAGED_TEST_APK_SHA256}" \
-            --upstream-apk-manifest android_apk_sha256_manifest.json \
             --derive-outcomes-from-junit android_jvm_unit_tests=mobile/android/SelfwareSubstrate/app/build/test-results/testDebugUnitTest
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --verify-receipt android_apk_build_receipt.json \
@@ -1015,8 +1014,7 @@ jobs:
             --artifact apk=selfware-substrate-arm64-debug.apk \
             --artifact android_test_apk=selfware-substrate-arm64-debug-androidTest.apk \
             --expected-artifact-sha256 "apk=${STAGED_APK_SHA256}" \
-            --expected-artifact-sha256 "android_test_apk=${STAGED_TEST_APK_SHA256}" \
-            --upstream-apk-manifest android_apk_sha256_manifest.json
+            --expected-artifact-sha256 "android_test_apk=${STAGED_TEST_APK_SHA256}"
           ls -lh selfware-substrate-arm64-debug.apk selfware-substrate-arm64-debug-androidTest.apk android_apk_build_receipt.json android_apk_sha256_manifest.json
 
       - name: Upload Android arm64-v8a native library artifacts
@@ -1128,8 +1126,7 @@ jobs:
             --artifact apk=staged-android-apk/selfware-substrate-arm64-debug.apk \
             --artifact android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk \
             --expected-artifact-sha256 "apk=${EXPECTED_APK_SHA256}" \
-            --expected-artifact-sha256 "android_test_apk=${EXPECTED_TEST_APK_SHA256}" \
-            --upstream-apk-manifest staged-android-apk/android_apk_sha256_manifest.json
+            --expected-artifact-sha256 "android_test_apk=${EXPECTED_TEST_APK_SHA256}"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -1273,8 +1270,7 @@ jobs:
             --artifact apk=staged-android-apk/selfware-substrate-arm64-debug.apk \
             --artifact android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk \
             --expected-artifact-sha256 "apk=${EXPECTED_APK_SHA256}" \
-            --expected-artifact-sha256 "android_test_apk=${EXPECTED_TEST_APK_SHA256}" \
-            --upstream-apk-manifest staged-android-apk/android_apk_sha256_manifest.json
+            --expected-artifact-sha256 "android_test_apk=${EXPECTED_TEST_APK_SHA256}"
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --verify-receipt staged-ios/build/ios_xcframework_receipt.json \
             --required-artifacts xcframework \

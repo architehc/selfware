@@ -27,6 +27,13 @@ GETTING_STARTED_MD = REPO_ROOT / "docs" / "getting-started.md"
 MODEL_FILENAME = "functiongemma-270m-it-UD-Q6_K_XL.gguf"
 
 
+def _normalize_pwsh_output(text: str) -> str:
+    """Strip ANSI CSI escape sequences and unwrap PowerShell `| ` exception box margins."""
+    no_ansi = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+    unwrapped = re.sub(r"\r?\n\s*\|\s*", " ", no_ansi)
+    return re.sub(r"\s+", " ", unwrapped).strip()
+
+
 def _write_exec(path: Path, body: str) -> None:
     path.write_text(body, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -938,7 +945,9 @@ class Day0InstallersTests(unittest.TestCase):
                     text=True,
                     check=False,
                 )
-                if "Unsupported Windows architecture" not in (res_hp.stdout + res_hp.stderr):
+                if "Unsupported Windows architecture" not in _normalize_pwsh_output(
+                    res_hp.stdout + res_hp.stderr
+                ):
                     self.assertEqual(res_hp.returncode, 0, res_hp.stdout + res_hp.stderr)
                     self.assertEqual((install_dir / "selfware.exe").read_bytes(), b"MZ-SELFWARE-HOTPATCH")
                     self.assertTrue((install_dir / "models").is_symlink())
@@ -2299,9 +2308,14 @@ class Day0InstallersTests(unittest.TestCase):
                     text=True,
                     check=False,
                 )
-                if "Unsupported Windows architecture" not in (proc.stdout + proc.stderr):
+                if "Unsupported Windows architecture" not in _normalize_pwsh_output(
+                    proc.stdout + proc.stderr
+                ):
                     self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                    self.assertIn("Verified cosign keyless signature (architehc/selfware)", proc.stdout)
+                    self.assertIn(
+                        "Verified cosign keyless signature (architehc/selfware)",
+                        _normalize_pwsh_output(proc.stdout),
+                    )
                     self.assertTrue((idir / "selfware.exe").is_file())
 
     @unittest.skipIf(os.name == "nt", "POSIX install.sh shell execution requires Unix")
@@ -2648,17 +2662,25 @@ class Day0InstallersTests(unittest.TestCase):
 
                 # Probe if host OSArchitecture is X64/AMD64 before running runtime assertions
                 probe_res, _ = _run_ps1_offline("ps_probe", ["-DryRun"])
-                if "Unsupported Windows architecture" not in (probe_res.stdout + probe_res.stderr):
+                if "Unsupported Windows architecture" not in _normalize_pwsh_output(
+                    probe_res.stdout + probe_res.stderr
+                ):
                     # 1. No -Sha256 and no -AllowUnverified -> fails closed
                     p_nopin, d_nopin = _run_ps1_offline("ps_no_pin", [])
                     self.assertNotEqual(p_nopin.returncode, 0)
-                    self.assertIn("Refusing to install unverified local archive", p_nopin.stdout + p_nopin.stderr)
+                    self.assertIn(
+                        "Refusing to install unverified local archive",
+                        _normalize_pwsh_output(p_nopin.stdout + p_nopin.stderr),
+                    )
                     self.assertFalse((d_nopin / "selfware.exe").exists())
 
                     # 2. Only local .sha256 sidecar without cosign / -Sha256 / -AllowUnverified -> fails closed
                     p_side, d_side = _run_ps1_offline("ps_sidecar_only", [], sidecar_sha=win_sha)
                     self.assertNotEqual(p_side.returncode, 0)
-                    self.assertIn("not an independent trust root", p_side.stdout + p_side.stderr)
+                    self.assertIn(
+                        "not an independent trust root",
+                        _normalize_pwsh_output(p_side.stdout + p_side.stderr),
+                    )
                     self.assertFalse((d_side / "selfware.exe").exists())
 
                     # 3. Explicit -Sha256 <good> -> succeeds
@@ -2680,7 +2702,10 @@ class Day0InstallersTests(unittest.TestCase):
                     # 5. -AllowUnverified -> succeeds with warning (and still fails on mismatched .sha256!)
                     p_unv, d_unv = _run_ps1_offline("ps_unverified", ["-AllowUnverified"])
                     self.assertEqual(p_unv.returncode, 0, p_unv.stdout + p_unv.stderr)
-                    self.assertIn("-AllowUnverified", p_unv.stdout + p_unv.stderr)
+                    self.assertIn(
+                        "-AllowUnverified",
+                        _normalize_pwsh_output(p_unv.stdout + p_unv.stderr),
+                    )
                     self.assertTrue((d_unv / "selfware.exe").is_file())
 
                     p_bad_unv, d_bad_unv = _run_ps1_offline(
@@ -2689,7 +2714,10 @@ class Day0InstallersTests(unittest.TestCase):
                         sidecar_sha="0" * 64,
                     )
                     self.assertNotEqual(p_bad_unv.returncode, 0)
-                    self.assertIn("SHA-256 checksum mismatch", p_bad_unv.stdout + p_bad_unv.stderr)
+                    self.assertIn(
+                        "SHA-256 checksum mismatch",
+                        _normalize_pwsh_output(p_bad_unv.stdout + p_bad_unv.stderr),
+                    )
                     self.assertFalse((d_bad_unv / "selfware.exe").exists())
 
 

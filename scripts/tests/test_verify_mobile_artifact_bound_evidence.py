@@ -991,6 +991,94 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             self.assertEqual(vma.derive_outcome_from_json_path(ev_out)["status"], "passed")
             self.assertEqual(vma.derive_outcome_from_junit_path(junit_out.parent)["status"], "passed")
 
+            # Upstream host build receipt (no --upstream-apk-manifest) + downstream connected receipt (with --upstream-apk-manifest) both emit & verify cleanly
+            host_build_receipt = base / "android_apk_build_receipt.json"
+            self.assertEqual(
+                vma.main(
+                    [
+                        "--emit-receipt",
+                        str(host_build_receipt),
+                        "--artifact",
+                        f"apk={arts['apk']}",
+                        "--artifact",
+                        f"android_test_apk={arts['android_test_apk']}",
+                        "--expected-artifact-sha256",
+                        f"apk={apk_sha}",
+                        "--expected-artifact-sha256",
+                        f"android_test_apk={test_apk_sha}",
+                        "--derive-outcomes-from-junit",
+                        f"android_jvm_unit_tests={junit_out.parent}",
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(
+                vma.main(
+                    [
+                        "--verify-receipt",
+                        str(host_build_receipt),
+                        "--required-artifacts",
+                        "apk,android_test_apk",
+                        "--artifact",
+                        f"apk={arts['apk']}",
+                        "--artifact",
+                        f"android_test_apk={arts['android_test_apk']}",
+                        "--expected-artifact-sha256",
+                        f"apk={apk_sha}",
+                        "--expected-artifact-sha256",
+                        f"android_test_apk={test_apk_sha}",
+                    ]
+                ),
+                0,
+            )
+            unified_ci_receipt = base / "mobile_ci_artifact_bound_receipt.json"
+            self.assertEqual(
+                vma.main(
+                    [
+                        "--emit-receipt",
+                        str(unified_ci_receipt),
+                        "--artifact",
+                        f"apk={arts['apk']}",
+                        "--artifact",
+                        f"android_test_apk={arts['android_test_apk']}",
+                        "--expected-artifact-sha256",
+                        f"apk={apk_sha}",
+                        "--expected-artifact-sha256",
+                        f"android_test_apk={test_apk_sha}",
+                        "--upstream-apk-manifest",
+                        str(manifest_path),
+                        "--derive-outcomes-from-json",
+                        f"android_jvm_unit_tests={host_build_receipt}",
+                        "--derive-outcomes-from-json",
+                        f"android_connected_emulator_tests={ev_out}",
+                        "--derive-outcomes-from-junit",
+                        f"android_connected_emulator_junit={junit_out.parent}",
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(
+                vma.main(
+                    [
+                        "--verify-receipt",
+                        str(unified_ci_receipt),
+                        "--required-artifacts",
+                        "apk,android_test_apk",
+                        "--artifact",
+                        f"apk={arts['apk']}",
+                        "--artifact",
+                        f"android_test_apk={arts['android_test_apk']}",
+                        "--expected-artifact-sha256",
+                        f"apk={apk_sha}",
+                        "--expected-artifact-sha256",
+                        f"android_test_apk={test_apk_sha}",
+                        "--upstream-apk-manifest",
+                        str(manifest_path),
+                    ]
+                ),
+                0,
+            )
+
             # Post-test on-device SHA-256 drift (e.g. mid-run rebuild/reinstall swap) fails closed!
             drifted_post = base / "post_drifted.json"
             drifted_post.write_text(
