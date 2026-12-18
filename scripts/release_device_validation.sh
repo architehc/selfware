@@ -483,7 +483,8 @@ PY
   fi
 else
   if command -v adb >/dev/null 2>&1; then
-    DEV_COUNT="$(adb devices | awk 'NR>1 && $2=="device" {c++} END {print c+0}')"
+    ADB_DEV_RAW="$(adb devices)"
+    DEV_COUNT="$(printf '%s\n' "${ADB_DEV_RAW}" | awk 'NR>1 && $2=="device" {c++} END {print c+0}')"
     if [[ "${DEV_COUNT}" -gt 0 ]]; then
       ADB_STATUS="ATTACHED (${DEV_COUNT} Android device(s) detected via adb; validation not executed — pass --with-android)"
       SKIPPED_STAGES+=("adb:unvalidated")
@@ -515,8 +516,9 @@ if [[ "${RUN_IOS}" -eq 1 ]]; then
     exit 1
   fi
 else
-  if xcodebuild -version >/dev/null 2>&1; then
-    IOS_STATUS="TOOLCHAIN ONLY ($(xcodebuild -version | head -n 1); validation not executed — pass --with-ios)"
+  if XCODE_VER_RAW="$(xcodebuild -version 2>/dev/null)"; then
+    XCODE_VER_FIRST="${XCODE_VER_RAW%%$'\n'*}"
+    IOS_STATUS="TOOLCHAIN ONLY (${XCODE_VER_FIRST}; validation not executed — pass --with-ios)"
     SKIPPED_STAGES+=("ios:toolchain_only")
   else
     IOS_STATUS="NOT INSTALLED (CommandLineTools only; full Xcode/simctl required)"

@@ -781,6 +781,7 @@ jobs:
           readelf -h "$SO_PATH" | grep -E "Class:[[:space:]]+ELF64"
           readelf -h "$SO_PATH" | grep -E "Machine:[[:space:]]+AArch64"
           readelf -lW "$SO_PATH" | awk '$1 == "LOAD" && $NF != "0x4000" { print "Non-16KiB LOAD segment:", $0; exit 1 }'
+          NM_SO_OUT="$(nm -D --defined-only "$SO_PATH")"
           for csym in \
             sw_mobile_init \
             sw_mobile_probe_device_json \
@@ -809,9 +810,9 @@ jobs:
             sw_mobile_free_string \
             sw_mobile_destroy
           do
-            nm -D --defined-only "$SO_PATH" | grep -Eq "[[:space:]]${csym}$"
+            grep -Eq "[[:space:]]${csym}$" <<< "$NM_SO_OUT"
           done
-          C99_EXPORT_COUNT="$(nm -D --defined-only "$SO_PATH" | grep -cE "[[:space:]]sw_mobile_")"
+          C99_EXPORT_COUNT="$(grep -cE "[[:space:]]sw_mobile_" <<< "$NM_SO_OUT")"
           test "$C99_EXPORT_COUNT" -eq 146
 
       - name: Compile and link Android arm64-v8a JNI bridge (libselfware_mobile_jni.so, 146 JNI exports)
@@ -830,6 +831,7 @@ jobs:
             -o "$JNI_SO"
           readelf -h "$JNI_SO" | grep -E "Machine:[[:space:]]+AArch64"
           readelf -lW "$JNI_SO" | awk '$1 == "LOAD" && $NF != "0x4000" { print "Non-16KiB LOAD segment:", $0; exit 1 }'
+          NM_JNI_OUT="$(nm -D --defined-only "$JNI_SO")"
           for sym in \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeInit \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeDeviceJson \
@@ -861,9 +863,9 @@ jobs:
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDecideRemoteApproval \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDestroy
           do
-            nm -D --defined-only "$JNI_SO" | grep -Eq "[[:space:]]${sym}$"
+            grep -Eq "[[:space:]]${sym}$" <<< "$NM_JNI_OUT"
           done
-          JNI_EXPORT_COUNT="$(nm -D --defined-only "$JNI_SO" | grep -cE "[[:space:]]Java_design_selfware_substrate_bridge_SelfwareCoreJni_native")"
+          JNI_EXPORT_COUNT="$(grep -cE "[[:space:]]Java_design_selfware_substrate_bridge_SelfwareCoreJni_native" <<< "$NM_JNI_OUT")"
           test "$JNI_EXPORT_COUNT" -eq 146
 
       - name: Validate Android XML manifests and resources
@@ -966,9 +968,10 @@ jobs:
           test -f "$APK_SRC"
           test -f "$TEST_APK_SRC"
           ls -lh "$APK_SRC" "$TEST_APK_SRC"
-          unzip -l "$APK_SRC" | grep -q "lib/arm64-v8a/libselfware_mobile.so"
-          unzip -l "$APK_SRC" | grep -q "lib/arm64-v8a/libselfware_mobile_jni.so"
-          unzip -l "$APK_SRC" | grep -E "lib/arm64-v8a/libselfware_mobile"
+          UNZIP_APK_OUT="$(unzip -l "$APK_SRC")"
+          grep -q "lib/arm64-v8a/libselfware_mobile.so" <<< "$UNZIP_APK_OUT"
+          grep -q "lib/arm64-v8a/libselfware_mobile_jni.so" <<< "$UNZIP_APK_OUT"
+          grep -E "lib/arm64-v8a/libselfware_mobile" <<< "$UNZIP_APK_OUT"
           cp "$APK_SRC" selfware-substrate-arm64-debug.apk
           cp "$TEST_APK_SRC" selfware-substrate-arm64-debug-androidTest.apk
           SHA_PAIR="$(python3 - "$APK_SRC" "$TEST_APK_SRC" <<'PY'
