@@ -9,6 +9,10 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::result::Result as StdResult;
 
+/// Internal reserved key used to persist `SessionTaintState` across file-backed
+/// `ExecutionContext` loads/saves even when constrained by a closed `StateSchema`.
+pub(crate) const SWL_PERSISTED_TAINT_KEY: &str = "__session_taint";
+
 /// Validation error for state values
 #[derive(Debug, Clone)]
 pub struct ValidationError {
@@ -43,6 +47,9 @@ pub fn validate_state_against_schema(
         schema.fields.iter().map(|f| &f.name).collect();
 
     for key in state.keys() {
+        if key == SWL_PERSISTED_TAINT_KEY {
+            continue;
+        }
         if !known_fields.contains(key) {
             errors.push(ValidationError {
                 field: key.clone(),
@@ -216,6 +223,9 @@ pub fn get_validation_issues(
         schema.fields.iter().map(|f| &f.name).collect();
 
     for key in state.keys() {
+        if key == SWL_PERSISTED_TAINT_KEY {
+            continue;
+        }
         if !known_fields.contains(key) {
             issues.push(ValidationError {
                 field: key.clone(),

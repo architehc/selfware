@@ -57,7 +57,8 @@ public typealias SubstrateActionDispatcher = (
     _ actionId: String,
     _ inputs: [String: Any],
     _ searchQuery: String?,
-    _ activeTab: String?
+    _ activeTab: String?,
+    _ widgetKind: String?
 ) -> Void
 
 /// Triple-fenced async widget action completion token (`P1 #8`).
@@ -113,7 +114,7 @@ public final class FencedWidgetActionCoordinator: ObservableObject {
 
     private var snapshotsByGeneration: [UInt64: OptimisticWidgetStateSnapshot] = [:]
 
-    public init(appId: String = "", version: UInt64 = 1) {
+    public init(appId: String = "", version: UInt64) {
         self.activeAppId = appId
         self.activeVersion = version
     }
@@ -536,7 +537,7 @@ public struct SubstrateRendererView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var searchQueries: [String: String] = [:]
     @State private var activeTabOverrides: [String: String] = [:]
-    @StateObject private var internalFenceCoordinator = FencedWidgetActionCoordinator()
+    @StateObject private var internalFenceCoordinator: FencedWidgetActionCoordinator
 
     public static func normalizeKanbanColumns(_ rawColumns: [String]) -> [String] {
         let normalized = Array(
@@ -565,8 +566,9 @@ public struct SubstrateRendererView: View {
         onJepaSuggestionSelected: ((JepaNextStepSuggestion) -> Void)? = nil,
         optimisticRollbackToken: UInt64 = 0
     ) {
+        let resolvedRendered = renderedState ?? bundle.renderedState
         self.bundle = bundle
-        self.renderedState = renderedState ?? bundle.renderedState
+        self.renderedState = resolvedRendered
         self.inferenceMode = inferenceMode
         self.computeBackend = computeBackend
         self.thermalThrottled = thermalThrottled
@@ -580,6 +582,13 @@ public struct SubstrateRendererView: View {
         self.jepaReport = jepaReport
         self.onJepaSuggestionSelected = onJepaSuggestionSelected
         self.optimisticRollbackToken = optimisticRollbackToken
+        let initialFenceVersion = UInt64(max(1, resolvedRendered?.version ?? bundle.version))
+        self._internalFenceCoordinator = StateObject(
+            wrappedValue: FencedWidgetActionCoordinator(
+                appId: bundle.appId,
+                version: initialFenceVersion
+            )
+        )
     }
 
     /// Backward-compatible initializer bridging `(String, [String: String]) -> Void` handlers.
@@ -597,7 +606,7 @@ public struct SubstrateRendererView: View {
             thermalThrottled: false,
             viewportOverride: nil,
             appState: appState,
-            onDispatchAction: { actionId, inputs, _, _ in
+            onDispatchAction: { actionId, inputs, _, _, _ in
                 let stringInputs = inputs.mapValues { JsonValue.fromAny($0).stringValue }
                 onAction(actionId, stringInputs)
             },
@@ -776,14 +785,14 @@ public struct SubstrateRendererView: View {
             let activeFence = fencedCoordinator ?? internalFenceCoordinator
             activeFence.syncActiveBundle(
                 appId: bundle.appId,
-                version: UInt64(max(1, bundle.version))
+                version: UInt64(max(1, effectiveRenderedState?.version ?? bundle.version))
             )
         }
         .onChangeCompat(of: bundleVersionKey) { _ in
             let activeFence = fencedCoordinator ?? internalFenceCoordinator
             activeFence.syncActiveBundle(
                 appId: bundle.appId,
-                version: UInt64(max(1, bundle.version))
+                version: UInt64(max(1, effectiveRenderedState?.version ?? bundle.version))
             )
         }
     }
@@ -1434,11 +1443,17 @@ public struct UiNodeView: View {
         actionId: String,
         inputs: [String: Any],
         searchQueryOverride: String? = nil,
-        activeTabOverride: String? = nil
+        activeTabOverride: String? = nil,
+        widgetKindOverride: String? = nil
     ) {
         let currentQuery = searchQueryOverride ?? searchQueries.values.first(where: { !$0.isEmpty })
         let currentTab = activeTabOverride ?? activeTabOverrides.values.first ?? renderedState?.activeTabId
-        onDispatchAction(actionId, inputs, currentQuery, currentTab)
+        let resolvedWidgetKind = widgetKindOverride ?? node.kind.rawValue
+        var enrichedInputs = inputs
+        if enrichedInputs["widget_kind"] == nil {
+            enrichedInputs["widget_kind"] = resolvedWidgetKind
+        }
+        onDispatchAction(actionId, enrichedInputs, currentQuery, currentTab, resolvedWidgetKind)
     }
 
     // MARK: - Live State & Collection Helpers
@@ -1890,7 +1905,7 @@ public struct UiNodeView: View {
                 if let action = node.action, !action.isEmpty {
                     var payload = typedInputsFromAppState()
                     payload[key] = newValue
-                    onDispatchAction(action, payload, nil, nil)
+                    dispatchWithContext(actionId: action, inputs: payload)
                 }
             }
         )
@@ -2097,7 +2112,7 @@ public struct UiNodeView: View {
                         if let actionId = node.action, !actionId.isEmpty {
                             var payload = typedInputsFromAppState()
                             payload[key] = committed
-                            onDispatchAction(actionId, payload, nil, nil)
+                            dispatchWithContext(actionId: actionId, inputs: payload)
                         }
                     }
                 }
@@ -2270,7 +2285,7 @@ public struct UiNodeView: View {
                 if let actionId = node.action, !actionId.isEmpty {
                     var payload = typedInputsFromAppState()
                     payload[key] = next
-                    onDispatchAction(actionId, payload, nil, nil)
+                    dispatchWithContext(actionId: actionId, inputs: payload)
                 }
             }
         )
@@ -2312,7 +2327,7 @@ public struct UiNodeView: View {
                 if let actionId = node.action, !actionId.isEmpty {
                     var payload = typedInputsFromAppState()
                     payload[key] = formatted
-                    onDispatchAction(actionId, payload, nil, nil)
+                    dispatchWithContext(actionId: actionId, inputs: payload)
                 }
             }
         )
@@ -2511,40 +2526,46 @@ public struct UiNodeView: View {
         let stabilityField = node.stabilityField ?? "stability_days"
         let difficultyField = node.difficultyField ?? "difficulty"
         let dueField = node.dueField ?? "due_day"
-        let stateCurrentDay = Double(
-            (appState["current_day"] ?? renderedState?.stringStateValues["current_day"] ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        )
+        let repsField = node.repsField ?? "reps"
+        let lapsesField = node.lapsesField ?? "lapses"
+        let stateCurrentDay: Double? = {
+            if let raw = appState["current_day"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               let parsed = Double(raw),
+               parsed.isFinite
+            {
+                return parsed
+            }
+            if let num = renderedState?.stateValues["current_day"]?.doubleValue, num.isFinite {
+                return num
+            }
+            if let str = renderedState?.stringStateValues["current_day"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               let parsed = Double(str),
+               parsed.isFinite
+            {
+                return parsed
+            }
+            return nil
+        }()
         return SubstrateFlashcardDeckView(
             nodeId: node.id,
             title: node.title,
+            collection: collection,
             records: filteredCollectionRecords(for: collection),
             frontField: frontField,
             backField: backField,
             stabilityField: stabilityField,
             difficultyField: difficultyField,
             dueField: dueField,
+            repsField: repsField,
+            lapsesField: lapsesField,
             stateCurrentDay: stateCurrentDay,
             accentColor: accentColor,
-            optimisticRollbackToken: optimisticRollbackToken,
-            onReviewCard: { cardId, grade, nextStability, nextDifficulty, nextDueDay, nextReps, nextLapses, elapsedDays, reviewDay in
+            onReviewCard: { preReviewInputs in
                 let actionId = node.reviewActionId ?? node.action ?? "review_card"
                 dispatchWithContext(
                     actionId: actionId,
-                    inputs: [
-                        "id": cardId,
-                        "grade": grade,
-                        "fsrs_grade": grade,
-                        "rating": grade,
-                        "elapsed_days": elapsedDays,
-                        "current_day": reviewDay,
-                        "last_review_day": reviewDay,
-                        stabilityField: nextStability,
-                        difficultyField: nextDifficulty,
-                        dueField: nextDueDay,
-                        "reps": nextReps,
-                        "lapses": nextLapses,
-                    ]
+                    inputs: preReviewInputs,
+                    widgetKindOverride: "FlashcardDeck"
                 )
             }
         )
@@ -3603,47 +3624,119 @@ public enum SelfwareFsrs5 {
         let baseDay = currentDay.isFinite ? Int(max(0.0, currentDay).rounded()) : Int(max(0.0, dueDay).rounded())
         return (outcome: outcome, elapsedDays: elapsed, nextDueDay: baseDay + outcome.scheduledDays)
     }
+    /// Builds the canonical pre-review `FlashcardDeck` action inputs (`P2 #10c`) without pre-computing
+    /// post-review stability or difficulty in Swift — delegating the single authoritative FSRS-5 update to Rust!
+    public static func buildCanonicalFlashcardReviewInputs(
+        record: [String: JsonValue],
+        fallbackCardId: String = "fc-0",
+        rating: Int,
+        stateCurrentDay: Double?,
+        collection: String = "cards",
+        stabilityField: String = "stability_days",
+        difficultyField: String = "difficulty",
+        dueField: String = "due_day",
+        repsField: String = "reps",
+        lapsesField: String = "lapses"
+    ) -> [String: Any] {
+        let clampedRating = min(max(rating, 1), 4)
+        let cardId = record["id"]?.stringValue ?? fallbackCardId
+        let rawStability = record[stabilityField]?.doubleValue
+        let rawDifficulty = record[difficultyField]?.doubleValue
+        let dueDay = Int((record[dueField]?.doubleValue ?? 0.0).rounded(.towardZero))
+        let lastReviewDay = record["last_review_day"]?.doubleValue ?? record["reviewed_day"]?.doubleValue
+        let recordCurrentDay = record["current_day"]?.doubleValue
+        let hasExplicitReps = (record[repsField]?.doubleValue != nil)
+        let prevReps = max(0, Int((record[repsField]?.doubleValue ?? 0.0).rounded(.towardZero)))
+        let prevLapses = max(0, Int((record[lapsesField]?.doubleValue ?? 0.0).rounded(.towardZero)))
+
+        let hasValidStability = (rawStability != nil) && rawStability!.isFinite && rawStability! > 0.0
+        let isUnreviewed: Bool = {
+            if hasExplicitReps {
+                return prevReps <= 0 || !hasValidStability
+            }
+            return !hasValidStability
+        }()
+
+        let effectiveCurrentDay: Double = {
+            if let stateCur = stateCurrentDay, stateCur.isFinite {
+                return max(0.0, stateCur)
+            }
+            if let recCur = recordCurrentDay, recCur.isFinite {
+                return max(0.0, recCur)
+            }
+            if dueDay >= 10_000 {
+                return floor(Date().timeIntervalSince1970 / 86_400.0)
+            }
+            return Double(max(0, dueDay))
+        }()
+
+        let elapsedDays: Double = isUnreviewed
+            ? 0.0
+            : SelfwareFsrs5.computeElapsedDays(
+                currentDay: effectiveCurrentDay,
+                lastReviewDay: lastReviewDay,
+                dueDay: Double(dueDay),
+                stabilityDays: rawStability ?? 0.0
+            )
+
+        var payload: [String: Any] = [
+            "widget_kind": "FlashcardDeck",
+            "id": cardId,
+            "card_id": cardId,
+            "collection": collection,
+            "rating": clampedRating,
+            "prev_reps": isUnreviewed ? 0 : max(1, prevReps),
+            "prev_lapses": prevLapses,
+            "elapsed_days": elapsedDays,
+            "current_day": effectiveCurrentDay,
+            "stability_field": stabilityField,
+            "difficulty_field": difficultyField,
+            "due_field": dueField,
+            "reps_field": repsField,
+            "lapses_field": lapsesField,
+        ]
+        if !isUnreviewed, let s = rawStability {
+            payload["prev_stability_days"] = s
+            let clampedD: Double = {
+                if let d = rawDifficulty, d.isFinite {
+                    return min(max(d, 1.0), 10.0)
+                }
+                return 5.0
+            }()
+            payload["prev_difficulty"] = clampedD
+        }
+        return payload
+    }
 }
 
 private struct SubstrateFlashcardDeckView: View {
     let nodeId: String
     let title: String?
+    let collection: String
     let records: [[String: JsonValue]]
     let frontField: String
     let backField: String
     let stabilityField: String
     let difficultyField: String
     let dueField: String
+    let repsField: String
+    let lapsesField: String
     let stateCurrentDay: Double?
     let accentColor: Color
-    let optimisticRollbackToken: UInt64
-    let onReviewCard: (
-        _ cardId: String,
-        _ grade: Int,
-        _ nextStability: Double,
-        _ nextDifficulty: Double,
-        _ nextDueDay: Int,
-        _ nextReps: Int,
-        _ nextLapses: Int,
-        _ elapsedDays: Double,
-        _ reviewDay: Int
-    ) -> Void
+    let onReviewCard: (_ preReviewInputs: [String: Any]) -> Void
 
     @State private var currentIndex: Int = 0
     @State private var isFlipped: Bool = false
-    @State private var localStateOverrides: [String: (stability: Double, difficulty: Double, due: Int, reps: Int, lapses: Int, lastReviewDay: Double)] = [:]
 
     private struct FlashcardModel: Identifiable {
         let id: String
+        let rawRecord: [String: JsonValue]
         let front: String
         let back: String
         let stabilityDays: Double
         let difficulty: Double
         let dueDay: Int
-        let lastReviewDay: Double?
-        let recordCurrentDay: Double?
-        let reps: Int
-        let lapses: Int
+        let isUnreviewed: Bool
     }
 
     private var cards: [FlashcardModel] {
@@ -3657,27 +3750,23 @@ private struct SubstrateFlashcardDeckView: View {
                 ?? rec["back"]?.stringValue
                 ?? rec["answer"]?.stringValue
                 ?? "—"
-            let ov = localStateOverrides[id]
-            let stability = ov?.stability ?? rec[stabilityField]?.doubleValue ?? 0.0
-            let difficulty = ov?.difficulty ?? rec[difficultyField]?.doubleValue ?? 5.0
-            let due = ov?.due ?? Int(rec[dueField]?.doubleValue ?? 0.0)
-            let lastRev = ov?.lastReviewDay
-                ?? rec["last_review_day"]?.doubleValue
-                ?? rec["reviewed_day"]?.doubleValue
-            let recCurrent = rec["current_day"]?.doubleValue
-            let reps = ov?.reps ?? Int(rec["reps"]?.doubleValue ?? 0.0)
-            let lapses = ov?.lapses ?? Int(rec["lapses"]?.doubleValue ?? 0.0)
+            let rawStability = rec[stabilityField]?.doubleValue
+            let hasExplicitReps = (rec[repsField]?.doubleValue != nil)
+            let reps = max(0, Int((rec[repsField]?.doubleValue ?? 0.0).rounded(.towardZero)))
+            let hasValidStability = (rawStability != nil) && rawStability!.isFinite && rawStability! > 0.0
+            let unreviewed = hasExplicitReps ? (reps <= 0 || !hasValidStability) : !hasValidStability
+            let stability = hasValidStability ? rawStability! : 0.0
+            let difficulty = rec[difficultyField]?.doubleValue ?? 5.0
+            let due = Int((rec[dueField]?.doubleValue ?? 0.0).rounded(.towardZero))
             return FlashcardModel(
                 id: id,
+                rawRecord: rec,
                 front: front,
                 back: back,
                 stabilityDays: stability,
                 difficulty: difficulty,
                 dueDay: due,
-                lastReviewDay: lastRev,
-                recordCurrentDay: recCurrent,
-                reps: reps,
-                lapses: lapses
+                isUnreviewed: unreviewed
             )
         }
     }
@@ -3715,12 +3804,14 @@ private struct SubstrateFlashcardDeckView: View {
 
                 HStack(spacing: 8) {
                     Text(
-                        String(
-                            format: "FSRS-5 · S: %.1fd · D: %.1f · Due: Day %d",
-                            card.stabilityDays,
-                            card.difficulty,
-                            card.dueDay
-                        )
+                        card.isUnreviewed
+                            ? "FSRS-5 · New · Due: Day \(card.dueDay)"
+                            : String(
+                                format: "FSRS-5 · S: %.1fd · D: %.1f · Due: Day %d",
+                                card.stabilityDays,
+                                card.difficulty,
+                                card.dueDay
+                            )
                     )
                     .font(.caption2.monospaced().weight(.semibold))
                     .foregroundStyle(SelfwarePalette.textSecondary)
@@ -3793,50 +3884,19 @@ private struct SubstrateFlashcardDeckView: View {
                     ForEach(grades, id: \.grade) { entry in
                         Button {
                             SelfwareHaptics.tap()
-                            let effectiveCurrentDay: Double = {
-                                if let recCur = card.recordCurrentDay, recCur.isFinite {
-                                    return recCur
-                                }
-                                if let stateCur = stateCurrentDay, stateCur.isFinite {
-                                    return stateCur
-                                }
-                                if card.dueDay >= 10_000 {
-                                    return floor(Date().timeIntervalSince1970 / 86_400.0)
-                                }
-                                return Double(max(0, card.dueDay))
-                            }()
-                            let reviewed = SelfwareFsrs5.reviewCard(
-                                stabilityDays: card.stabilityDays,
-                                difficulty: card.difficulty,
-                                reps: card.reps,
-                                lapses: card.lapses,
-                                currentDay: effectiveCurrentDay,
-                                lastReviewDay: card.lastReviewDay,
-                                dueDay: Double(card.dueDay),
-                                grade: entry.grade
+                            let preReviewInputs = SelfwareFsrs5.buildCanonicalFlashcardReviewInputs(
+                                record: card.rawRecord,
+                                fallbackCardId: card.id,
+                                rating: entry.grade,
+                                stateCurrentDay: stateCurrentDay,
+                                collection: collection,
+                                stabilityField: stabilityField,
+                                difficultyField: difficultyField,
+                                dueField: dueField,
+                                repsField: repsField,
+                                lapsesField: lapsesField
                             )
-                            let outcome = reviewed.outcome
-                            let nextDue = reviewed.nextDueDay
-                            let reviewDayInt = Int(max(0.0, effectiveCurrentDay).rounded())
-                            localStateOverrides[card.id] = (
-                                stability: outcome.stabilityDays,
-                                difficulty: outcome.difficulty,
-                                due: nextDue,
-                                reps: outcome.reps,
-                                lapses: outcome.lapses,
-                                lastReviewDay: effectiveCurrentDay
-                            )
-                            onReviewCard(
-                                card.id,
-                                entry.grade,
-                                outcome.stabilityDays,
-                                outcome.difficulty,
-                                nextDue,
-                                outcome.reps,
-                                outcome.lapses,
-                                reviewed.elapsedDays,
-                                reviewDayInt
-                            )
+                            onReviewCard(preReviewInputs)
                             isFlipped = false
                             if cards.count > 1 {
                                 currentIndex = (safeIdx + 1) % cards.count
@@ -3871,11 +3931,5 @@ private struct SubstrateFlashcardDeckView: View {
                 .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 12))
-        .onChange(of: optimisticRollbackToken) { _, _ in
-            localStateOverrides.removeAll()
-        }
-        .onChange(of: records) { _, _ in
-            localStateOverrides.removeAll()
-        }
     }
 }

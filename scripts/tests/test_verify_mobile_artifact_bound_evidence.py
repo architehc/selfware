@@ -29,21 +29,23 @@ import verify_mobile_artifact_bound_evidence as vma  # noqa: E402
 
 
 def _make_synthetic_repo(root: pathlib.Path, *, pkg_ios_ver: int = 17) -> None:
-    """Populate a minimal synthetic repository tree matching all `v0.9.20` contracts."""
+    """Populate a minimal synthetic repository tree matching all `v0.9.21` contracts."""
     (root / "Cargo.toml").write_text(
-        '[package]\nname = "selfware"\nversion = "0.9.20"\nedition = "2021"\n',
+        '[package]\nname = "selfware"\nversion = "0.9.21"\nedition = "2021"\n',
         encoding="utf-8",
     )
     mobile_cargo = root / "crates" / "selfware-mobile" / "Cargo.toml"
     mobile_cargo.parent.mkdir(parents=True, exist_ok=True)
     mobile_cargo.write_text(
-        '[package]\nname = "selfware-mobile"\nversion = "0.9.20"\nedition = "2021"\n',
+        '[package]\nname = "selfware-mobile"\nversion = "0.9.21"\nedition = "2021"\n',
         encoding="utf-8",
     )
 
     c_hdr = (
         "/* Comment mentioning sw_mobile_fake_in_comment(void) must be ignored */\n"
         "// Line comment sw_mobile_line_comment(void)\n"
+        "#include <stdint.h>\n"
+        "typedef int32_t (*SwMobileTokenCallbackV2)(const char *token_utf8, void *user_data);\n"
         "void* sw_mobile_init(const char* dir);\n"
         "void sw_mobile_destroy(void* h);\n"
         "char* sw_mobile_probe_device_json(void* h);\n"
@@ -98,8 +100,8 @@ def _make_synthetic_repo(root: pathlib.Path, *, pkg_ios_ver: int = 17) -> None:
         '    defaultConfig {\n'
         '        minSdk = 29\n'
         '        targetSdk = 35\n'
-        '        versionCode = 920\n'
-        '        versionName = "0.9.20"\n'
+        '        versionCode = 921\n'
+        '        versionName = "0.9.21"\n'
         '    }\n'
         '}\n',
         encoding="utf-8",
@@ -115,7 +117,7 @@ def _make_synthetic_repo(root: pathlib.Path, *, pkg_ios_ver: int = 17) -> None:
         'settings:\n'
         '  base:\n'
         '    IPHONEOS_DEPLOYMENT_TARGET: "17.0"\n'
-        '    MARKETING_VERSION: "0.9.20"\n'
+        '    MARKETING_VERSION: "0.9.21"\n'
         'targets:\n'
         '  SelfwareSubstrate:\n'
         '    deploymentTarget: "17.0"\n'
@@ -134,8 +136,34 @@ def _make_synthetic_repo(root: pathlib.Path, *, pkg_ios_ver: int = 17) -> None:
     readme = root / "mobile" / "README.md"
     readme.parent.mkdir(parents=True, exist_ok=True)
     readme.write_text(
-        "# Selfware Mobile Substrate v0.9.20 (iOS 17.0+ & Android 10+)\n\n"
-        "Binds to the `3`-symbol C99 ABI and `2` `JNIEXPORT` bridge functions.\n",
+        "# Selfware Mobile Substrate v0.9.21 (iOS 17.0+ & Android 10+)\n\n"
+        "Binds to the `3`-symbol C99 ABI and `2` `JNIEXPORT` bridge functions across a 28-widget renderer.\n",
+        encoding="utf-8",
+    )
+
+    store_dir = root / "mobile" / "store-submission"
+    (store_dir / "android").mkdir(parents=True, exist_ok=True)
+    (store_dir / "ios").mkdir(parents=True, exist_ok=True)
+    (store_dir / "README.md").write_text(
+        "# Store Submission v0.9.21 (`iOS 17.0+`)\n"
+        'MARKETING_VERSION = "0.9.21", IPHONEOS_DEPLOYMENT_TARGET = "17.0", versionCode = 921.\n'
+        "146-symbol C99 ABI (`146` JNI exports).\n",
+        encoding="utf-8",
+    )
+    (store_dir / "android" / "play_store_metadata.md").write_text(
+        "> **Release Version:** `0.9.21` (`versionCode = 921`)\n"
+        "`146` C99 exports + `146` JNI exports.\n",
+        encoding="utf-8",
+    )
+    (store_dir / "android" / "play_store_manifest_checklist.md").write_text(
+        '| `versionName` / `versionCode` | `"0.9.21"` / `921` | `MARKETING_VERSION = "0.9.21"` (`iOS 17.0+`) |\n'
+        "`146` C99 exports / `146` JNI exports.\n",
+        encoding="utf-8",
+    )
+    (store_dir / "ios" / "app_store_connect_metadata.md").write_text(
+        '> **Release Version:** `0.9.21` (`MARKETING_VERSION = "0.9.21"`)\n'
+        "> **Minimum iOS:** `17.0`\n"
+        "`146` C99 exports / `146` JNI exports.\n",
         encoding="utf-8",
     )
 
@@ -146,9 +174,9 @@ def _make_four_artifacts(base_dir: pathlib.Path) -> Dict[str, pathlib.Path]:
     ipa = base_dir / "SelfwareSubstrate.ipa"
     xcfw = base_dir / "SelfwareCore.xcframework"
 
-    apk.write_bytes(b"PK\x03\x04-valid-arm64-debug-apk-payload-v0.9.20")
-    test_apk.write_bytes(b"PK\x03\x04-valid-arm64-androidTest-apk-payload-v0.9.20")
-    ipa.write_bytes(b"PK\x03\x04-valid-signed-ios-ipa-payload-v0.9.20")
+    apk.write_bytes(b"PK\x03\x04-valid-arm64-debug-apk-payload-v0.9.21")
+    test_apk.write_bytes(b"PK\x03\x04-valid-arm64-androidTest-apk-payload-v0.9.21")
+    ipa.write_bytes(b"PK\x03\x04-valid-signed-ios-ipa-payload-v0.9.21")
 
     (xcfw / "ios-arm64" / "Headers").mkdir(parents=True, exist_ok=True)
     (xcfw / "Info.plist").write_text("<plist version=\"1.0\"></plist>\n", encoding="utf-8")
@@ -166,23 +194,31 @@ def _make_four_artifacts(base_dir: pathlib.Path) -> Dict[str, pathlib.Path]:
 
 
 class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
-    def test_live_repository_contracts_pass_146_c99_146_jni_v0920(self) -> None:
+    def test_live_repository_contracts_pass_146_c99_146_jni_v0921(self) -> None:
         res = vma.check_all_repo_contracts(REPO_ROOT, require_package_swift_ios17=True)
         self.assertTrue(res["ok"], msg=f"Live repo contracts failed: {res}")
 
         abi = res["abi_and_readme_parity"]
         self.assertTrue(abi["headers_byte_identical"])
+        self.assertTrue(abi["sw_mobile_token_callback_v2_int32_verified"])
         self.assertEqual(abi["c99_header_symbol_count"], 146)
         self.assertEqual(abi["rust_ffi_symbol_count"], 146)
         self.assertEqual(abi["jni_export_count"], 146)
+        self.assertTrue(abi["readme_documented_widget_counts"])
+        self.assertEqual(set(abi["readme_documented_widget_counts"]), {28})
+
+        hygiene = res["xcode_project_hygiene"]
+        self.assertTrue(hygiene["ok"])
+        self.assertFalse(hygiene["exists_on_disk"])
+        self.assertFalse(hygiene["git_tracked"])
 
         ver = res["version_alignment"]
-        self.assertEqual(ver["cargo_toml_version"], "0.9.20")
-        self.assertEqual(ver["selfware_mobile_cargo_toml_version"], "0.9.20")
+        self.assertEqual(ver["cargo_toml_version"], "0.9.21")
+        self.assertEqual(ver["selfware_mobile_cargo_toml_version"], "0.9.21")
         self.assertTrue(ver["project_yml_marketing_versions"])
-        self.assertEqual(set(ver["project_yml_marketing_versions"]), {"0.9.20"})
-        self.assertEqual(ver["android_gradle_version_name"], "0.9.20")
-        self.assertEqual(ver["android_gradle_version_code"], 920)
+        self.assertEqual(set(ver["project_yml_marketing_versions"]), {"0.9.21"})
+        self.assertEqual(ver["android_gradle_version_name"], "0.9.21")
+        self.assertEqual(ver["android_gradle_version_code"], 921)
         self.assertEqual(ver["android_gradle_min_sdk"], 29)
         self.assertEqual(ver["android_gradle_target_sdk"], 35)
 
@@ -207,13 +243,28 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             "build/evidence/connected-junit/TEST-installed-artifact-androidTest.xml",
             "--derive-outcomes-from-json",
             "--derive-outcomes-from-junit",
+            "--expected-artifact-sha256",
             "reactivecircus/android-emulator-runner@v2",
             "--required-artifacts apk,android_test_apk,xcframework",
+            "cargo test --lib evolve::server::device_mesh",
+            "cargo test --lib cli::mobile_cmd",
+            "cargo test --lib agent::tool_dispatch::tests::e2e_normal_mode_agent_originates_mesh_approvals",
+            "if: always()",
+            "rm -rf mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj",
         ):
             self.assertIn(required_snippet, ci_yml)
         # Connected emulator job must NEVER rebuild/reinstall over staged APKs or hardcode --outcome ...=passed literals.
         self.assertNotIn(":app:connectedDebugAndroidTest", ci_yml)
         self.assertNotIn("--outcome ", ci_yml)
+
+        proj_yml_text = (
+            REPO_ROOT / "mobile" / "ios" / "SelfwareSubstrateApp" / "project.yml"
+        ).read_text(encoding="utf-8")
+        self.assertIn("DEAD_CODE_STRIPPING: false", proj_yml_text)
+        self.assertIn("-Wl,-force_load,$(SELFWARE_XCFRAMEWORK_SIM_LIB)", proj_yml_text)
+        self.assertIn("-Wl,-force_load,$(SELFWARE_XCFRAMEWORK_IOS_LIB)", proj_yml_text)
+        tests_sec = proj_yml_text.split("  SelfwareSubstrateTests:", 1)[1]
+        self.assertNotIn("-force_load", tests_sec)
 
         uitest_swift = (
             REPO_ROOT
@@ -269,7 +320,7 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             # 3. Stale README C99 or JNI count fails closed
             readme = root / "mobile" / "README.md"
             readme.write_text(
-                "# Selfware Mobile Substrate v0.9.20 (iOS 17.0+)\n"
+                "# Selfware Mobile Substrate v0.9.21 (iOS 17.0+)\n"
                 "Binds to the 14-symbol C99 ABI and 13-symbol libselfware_mobile_jni.so.\n",
                 encoding="utf-8",
             )
@@ -312,7 +363,7 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             # Regressing MARKETING_VERSION to 0.10.0 fails closed
             _make_synthetic_repo(root, pkg_ios_ver=17)
             proj_yml.write_text(
-                proj_yml.read_text(encoding="utf-8").replace('MARKETING_VERSION: "0.9.20"', 'MARKETING_VERSION: "0.10.0"'),
+                proj_yml.read_text(encoding="utf-8").replace('MARKETING_VERSION: "0.9.21"', 'MARKETING_VERSION: "0.10.0"'),
                 encoding="utf-8",
             )
             bad_ver = vma.verify_version_alignment(root)
@@ -335,7 +386,7 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             # Android versionCode, minSdk, or targetSdk drift in app/build.gradle.kts fails closed
             gradle_kts = root / "mobile" / "android" / "SelfwareSubstrate" / "app" / "build.gradle.kts"
             for old_s, new_s, expected_err in (
-                ("versionCode = 920", "versionCode = 915", "android_gradle_versionCode_mismatch"),
+                ("versionCode = 921", "versionCode = 915", "android_gradle_versionCode_mismatch"),
                 ("minSdk = 29", "minSdk = 31", "android_gradle_minSdk_mismatch"),
                 ("targetSdk = 35", "targetSdk = 34", "android_gradle_targetSdk_mismatch"),
             ):
@@ -358,16 +409,74 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             digests = {k: vma.compute_artifact_sha256(p) for k, p in arts.items()}
 
             valid_receipt = {
+                "status": "passed",
+                "verified": True,
+                "executed_tests": 24,
+                "passed_tests": 24,
+                "failed_tests": 0,
+                "error_tests": 0,
+                "skipped_tests": 0,
                 "artifacts": {k: {"sha256": sha} for k, sha in digests.items()},
+                "expected_artifact_sha256s": dict(digests),
                 "browserstack_outcome": "passed",
                 "simulator_outcome": "passed",
                 "android_tests_passed": True,
                 "ios_tests_passed": True,
                 "ci_parity_suite_passed": True,
+                "outcomes": {
+                    "android_connected_junit": "passed",
+                    "ios_simulator_xctest": "passed",
+                },
+                "suite_evidence": {
+                    "android_connected_junit": {
+                        "status": "passed",
+                        "verified": True,
+                        "executed_tests": 10,
+                        "passed_tests": 10,
+                        "failed_tests": 0,
+                        "error_tests": 0,
+                        "skipped_tests": 0,
+                        "artifact_sha256s": dict(digests),
+                        "evidence_source": "junit_xml:TEST-installed-artifact-androidTest.xml",
+                    },
+                    "ios_simulator_xctest": {
+                        "status": "passed",
+                        "verified": True,
+                        "executed_tests": 14,
+                        "passed_tests": 14,
+                        "failed_tests": 0,
+                        "error_tests": 0,
+                        "skipped_tests": 0,
+                        "artifact_sha256s": dict(digests),
+                        "evidence_source": "json_evidence:ios_validation_evidence.json",
+                    },
+                },
             }
-            res_ok = vma.verify_receipt_bound_to_artifacts(valid_receipt, arts)
+            res_ok = vma.verify_receipt_bound_to_artifacts(
+                valid_receipt,
+                arts,
+                expected_artifact_sha256s=digests,
+            )
             self.assertTrue(res_ok["ok"], msg=str(res_ok))
             self.assertEqual(res_ok["decision"], vma.DECISION_CERTIFIED_RELEASE)
+
+            # P2 #10d: Bare {"status": "passed"}, {"ui_tests_passed": True}, and {"outcomes": {"suite": "passed"}}
+            # without positive measured test execution counts MUST fail closed!
+            for bare_shortcut in (
+                {"artifacts": dict(digests), "status": "passed"},
+                {"artifacts": dict(digests), "ui_tests_passed": True},
+                {"artifacts": dict(digests), "status": "passed", "ui_tests_passed": True},
+                {"artifacts": dict(digests), "outcomes": {"suite": "passed"}},
+                {
+                    "artifacts": dict(digests),
+                    "browserstack_outcome": "passed",
+                    "android_tests_passed": True,
+                    "ios_tests_passed": True,
+                },
+            ):
+                r_bare = vma.verify_receipt_bound_to_artifacts(bare_shortcut, arts)
+                self.assertFalse(r_bare["ok"], msg=f"Expected fail-closed on bare shortcut: {bare_shortcut}")
+                self.assertEqual(r_bare["decision"], vma.DECISION_BLOCKED_FAILED_SUITE)
 
             # MS8f: Zero / placeholder / missing SHA-256 fails closed even if other hashes match
             for bad_digest in ("", "0", "0" * 64, "placeholder_sha256", "TBD", "deadbeef"):
@@ -438,9 +547,59 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
             base = pathlib.Path(td)
             arts = _make_four_artifacts(base)
+            digests = {k: vma.compute_artifact_sha256(p) for k, p in arts.items()}
             receipt_file = base / "ci_receipt.json"
 
-            #Unsigned CI subset (apk + android_test_apk + xcframework, no ipa) reports honest subset decision
+            junit_file = base / "TEST-emu.xml"
+            junit_file.write_text(
+                '<testsuite name="EmuSuite" tests="4" failures="0" errors="0" skipped="0">'
+                '<testcase classname="EmuSuite" name="t1" time="0.1"/>'
+                "</testsuite>\n",
+                encoding="utf-8",
+            )
+            sim_json = base / "ios_sim.json"
+            sim_json.write_text(
+                json.dumps(
+                    {
+                        "status": "passed",
+                        "verified": True,
+                        "executed_tests": 6,
+                        "passed_tests": 6,
+                        "failed_tests": 0,
+                        "failures": 0,
+                        "errors": 0,
+                        "skipped_tests": 0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # P2 #10d: Manual --outcome fabrication MUST fail closed!
+            rc_manual = vma.main(
+                [
+                    "--emit-receipt",
+                    str(base / "fabricated_receipt.json"),
+                    "--artifact",
+                    f"apk={arts['apk']}",
+                    "--outcome",
+                    "android_emulator=passed",
+                ]
+            )
+            self.assertEqual(rc_manual, 1)
+            self.assertFalse((base / "fabricated_receipt.json").exists())
+
+            # --emit-receipt without measured --suite-evidence / --junit-xml MUST fail closed!
+            rc_unmeasured = vma.main(
+                [
+                    "--emit-receipt",
+                    str(base / "unmeasured_receipt.json"),
+                    "--artifact",
+                    f"apk={arts['apk']}",
+                ]
+            )
+            self.assertEqual(rc_unmeasured, 1)
+
+            # Unsigned CI subset (apk + android_test_apk + xcframework, no ipa) from real JUnit + JSON + expected SHA-256s
             rc_emit = vma.main(
                 [
                     "--emit-receipt",
@@ -451,13 +610,32 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
                     f"android_test_apk={arts['android_test_apk']}",
                     "--artifact",
                     f"xcframework={arts['xcframework']}",
-                    "--outcome",
-                    "android_emulator=passed",
-                    "--outcome",
-                    "ios_simulator=passed",
+                    "--expected-artifact-sha256",
+                    f"apk={digests['apk']}",
+                    "--expected-artifact-sha256",
+                    f"android_test_apk={digests['android_test_apk']}",
+                    "--expected-artifact-sha256",
+                    f"xcframework={digests['xcframework']}",
+                    "--junit-xml",
+                    f"android_emulator={junit_file}",
+                    "--suite-evidence",
+                    f"ios_simulator={sim_json}",
                 ]
             )
             self.assertEqual(rc_emit, 0)
+            emitted_obj = json.loads(receipt_file.read_text(encoding="utf-8"))
+            self.assertEqual(emitted_obj["executed_tests"], 10)
+            self.assertEqual(emitted_obj["passed_tests"], 10)
+            self.assertEqual(emitted_obj["failed_tests"], 0)
+            self.assertIn("suite_evidence", emitted_obj)
+            self.assertEqual(
+                emitted_obj["suite_evidence"]["android_emulator"]["executed_tests"],
+                4,
+            )
+            self.assertEqual(
+                emitted_obj["suite_evidence"]["ios_simulator"]["passed_tests"],
+                6,
+            )
 
             # Full 4-artifact check MUST reject the 3-artifact CI receipt (no optimistic CertifiedArtifactBoundRelease!)
             rc_full = vma.main(
@@ -476,7 +654,27 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             )
             self.assertEqual(rc_full, 1)
 
-            # Explicit 3-artifact CI gate passes and marks full_four_artifact_release_certified=False
+            # Mismatched --expected-artifact-sha256 MUST fail closed!
+            wrong_sha = "a" * 64 if digests["apk"] != ("a" * 64) else ("b" * 64)
+            rc_bad_exp = vma.main(
+                [
+                    "--verify-receipt",
+                    str(receipt_file),
+                    "--required-artifacts",
+                    "apk,android_test_apk,xcframework",
+                    "--artifact",
+                    f"apk={arts['apk']}",
+                    "--artifact",
+                    f"android_test_apk={arts['android_test_apk']}",
+                    "--artifact",
+                    f"xcframework={arts['xcframework']}",
+                    "--expected-artifact-sha256",
+                    f"apk={wrong_sha}",
+                ]
+            )
+            self.assertEqual(rc_bad_exp, 1)
+
+            # Explicit 3-artifact CI gate with matching --expected-artifact-sha256 passes
             rc_ci = vma.main(
                 [
                     "--verify-receipt",
@@ -489,6 +687,12 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
                     f"android_test_apk={arts['android_test_apk']}",
                     "--artifact",
                     f"xcframework={arts['xcframework']}",
+                    "--expected-artifact-sha256",
+                    f"apk={digests['apk']}",
+                    "--expected-artifact-sha256",
+                    f"android_test_apk={digests['android_test_apk']}",
+                    "--expected-artifact-sha256",
+                    f"xcframework={digests['xcframework']}",
                 ]
             )
             self.assertEqual(rc_ci, 0)
@@ -816,6 +1020,52 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             self.assertEqual(rc_drift, 1)
             self.assertFalse(json.loads(ev_drift.read_text(encoding="utf-8"))["verified"])
 
+            # Missing pre-test OR post-test device SHA-256 when --upstream-apk-manifest is supplied fails closed!
+            for missing_side_args in (
+                ["--pre-test-device-sha256", str(pre_sha)],
+                ["--post-test-device-sha256", str(post_sha)],
+                [],
+            ):
+                ev_missing = base / "evidence_missing_pre_or_post.json"
+                rc_missing = vma.main(
+                    [
+                        "--parse-am-instrument-log",
+                        str(raw_pass_log),
+                        "--write-connected-evidence-json",
+                        str(ev_missing),
+                        "--upstream-apk-manifest",
+                        str(manifest_path),
+                    ]
+                    + missing_side_args
+                )
+                self.assertEqual(rc_missing, 1)
+                self.assertFalse(json.loads(ev_missing.read_text(encoding="utf-8"))["verified"])
+
+            # JSON evidence with upstream_manifest_artifacts but missing pre_test_installed_sha256 or post_test_installed_sha256 fails closed!
+            incomplete_dev_json = base / "incomplete_device_evidence.json"
+            incomplete_dev_json.write_text(
+                json.dumps(
+                    {
+                        "status": "passed",
+                        "verified": True,
+                        "executed_tests": 2,
+                        "passed_tests": 2,
+                        "failed_tests": 0,
+                        "installed_device_apk_sha256": apk_sha,
+                        "installed_device_test_apk_sha256": test_apk_sha,
+                        "pre_test_installed_sha256": apk_sha,
+                        "upstream_manifest_artifacts": {
+                            "apk": {"sha256": apk_sha},
+                            "android_test_apk": {"sha256": test_apk_sha},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            inc_res = vma.derive_outcome_from_json_path(incomplete_dev_json)
+            self.assertEqual(inc_res["status"], "failed")
+            self.assertFalse(inc_res["verified"])
+
             # Failure (-2), Error (-1), Ignored (-3), Crash (unfinished code 1), and 0-test streams all fail closed
             for bad_stream in (
                 "INSTRUMENTATION_STATUS: class=C\nINSTRUMENTATION_STATUS: test=t1\nINSTRUMENTATION_STATUS_CODE: 1\n"
@@ -835,6 +1085,181 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
                 self.assertFalse(parsed_bad["ok"], msg=f"Expected fail-closed for stream: {bad_stream!r}")
                 self.assertNotEqual(parsed_bad["status"], "passed")
 
+    def test_p1_7a_p2_10d_10e_callback_typedef_store_docs_xcodeproj_and_full_receipt_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
+            root = pathlib.Path(td)
+            _make_synthetic_repo(root, pkg_ios_ver=17)
+
+            # 1. P1 #7a: Regressing SwMobileTokenCallbackV2 from int32_t to bool fails closed!
+            crate_hdr = root / "crates" / "selfware-mobile" / "include" / "selfware_mobile.h"
+            ios_hdr = (
+                root
+                / "mobile"
+                / "ios"
+                / "SelfwareSubstrate"
+                / "Sources"
+                / "CSelfwareMobile"
+                / "include"
+                / "c_selfware_mobile.h"
+            )
+            orig_hdr = crate_hdr.read_text(encoding="utf-8")
+            regressed_bool_hdr = orig_hdr.replace(
+                "typedef int32_t (*SwMobileTokenCallbackV2)(const char *token_utf8, void *user_data);",
+                "typedef bool (*SwMobileTokenCallbackV2)(const char *token_utf8, void *user_data);",
+            )
+            crate_hdr.write_text(regressed_bool_hdr, encoding="utf-8")
+            ios_hdr.write_text(regressed_bool_hdr, encoding="utf-8")
+            bool_res = vma.verify_header_and_abi_contracts(
+                root,
+                expected_c99_count=3,
+                expected_jni_count=2,
+            )
+            self.assertFalse(bool_res["ok"])
+            self.assertFalse(bool_res["sw_mobile_token_callback_v2_int32_verified"])
+            self.assertTrue(
+                any("regressed_bool_SwMobileTokenCallbackV2" in e for e in bool_res["errors"]),
+                msg=str(bool_res),
+            )
+            crate_hdr.write_text(orig_hdr, encoding="utf-8")
+            ios_hdr.write_text(orig_hdr, encoding="utf-8")
+
+            # 2. P2 #10e: Stale versions (0.9.15, 0.9.17, 0.9.20) or versionCode = 1 in mobile/store-submission/*.md fail closed!
+            for rel_doc, stale_body, expected_err in (
+                (
+                    "mobile/store-submission/README.md",
+                    '# Store Pack v0.9.15 (`iOS 17.0+`)\nMARKETING_VERSION = "0.9.15", versionCode = 915\n',
+                    "store_doc_stale_or_conflicting_versions:mobile/store-submission/README.md",
+                ),
+                (
+                    "mobile/store-submission/android/play_store_metadata.md",
+                    "> **Release Version:** `0.9.21` (`versionCode = 1`)\n",
+                    "store_doc_versionCode_mismatch:mobile/store-submission/android/play_store_metadata.md",
+                ),
+                (
+                    "mobile/store-submission/android/play_store_manifest_checklist.md",
+                    '| `versionName` / `versionCode` | `"0.9.17"` / `917` | `MARKETING_VERSION = "0.9.17"` (`iOS 17.0+`) |\n',
+                    "store_doc_stale_or_conflicting_versions:mobile/store-submission/android/play_store_manifest_checklist.md",
+                ),
+                (
+                    "mobile/store-submission/ios/app_store_connect_metadata.md",
+                    '> **Release Version:** `0.9.17` (`MARKETING_VERSION = "0.9.17"`)\n> **Minimum iOS:** `17.0`\n',
+                    "store_doc_stale_or_conflicting_versions:mobile/store-submission/ios/app_store_connect_metadata.md",
+                ),
+            ):
+                _make_synthetic_repo(root, pkg_ios_ver=17)
+                doc_p = root / rel_doc
+                doc_p.write_text(stale_body, encoding="utf-8")
+                ver_res = vma.verify_version_alignment(root)
+                self.assertFalse(ver_res["ok"], msg=f"Expected fail-closed for {rel_doc}")
+                self.assertTrue(
+                    any(expected_err in e for e in ver_res["errors"]),
+                    msg=str(ver_res),
+                )
+
+            # 3. P2 #10e: Dirty / generated SelfwareSubstrate.xcodeproj fails closed unless --allow-generated-xcodeproj is set!
+            _make_synthetic_repo(root, pkg_ios_ver=17)
+            xcodeproj_dir = root / "mobile" / "ios" / "SelfwareSubstrateApp" / "SelfwareSubstrate.xcodeproj"
+            xcodeproj_dir.mkdir(parents=True, exist_ok=True)
+            (xcodeproj_dir / "project.pbxproj").write_text("// !$*UTF8*$!\n", encoding="utf-8")
+            dirty_hyg = vma.verify_xcode_project_hygiene(root, allow_generated_xcodeproj=False)
+            self.assertFalse(dirty_hyg["ok"])
+            self.assertTrue(any("untracked_or_generated_xcodeproj_present" in e for e in dirty_hyg["errors"]))
+            allowed_hyg = vma.verify_xcode_project_hygiene(root, allow_generated_xcodeproj=True)
+            self.assertTrue(allowed_hyg["ok"])
+
+            # 4. P2 #10d: Bare {"status": "passed"} and {"ui_tests_passed": true} in JSON evidence fail closed,
+            # while a complete 4-artifact release receipt emitted from real JUnit XML + measured counts + expected SHA-256s passes!
+            for bare_label, bare_payload in (
+                ("bare_status_passed", {"status": "passed"}),
+                ("bare_ui_tests_passed", {"ui_tests_passed": True}),
+            ):
+                bp = root / f"{bare_label}.json"
+                bp.write_text(json.dumps(bare_payload), encoding="utf-8")
+                bres = vma.derive_outcome_from_json_path(bp)
+                self.assertNotEqual(bres["status"], "passed")
+                self.assertFalse(bres["verified"])
+
+            arts = _make_four_artifacts(root)
+            digests = {k: vma.compute_artifact_sha256(p) for k, p in arts.items()}
+            junit_xml = root / "TEST-full-release.xml"
+            junit_xml.write_text(
+                '<testsuite name="ReleaseAndroidSuite" tests="5" failures="0" errors="0" skipped="0">'
+                '<testcase classname="ReleaseAndroidSuite" name="t1" time="0.2"/>'
+                "</testsuite>\n",
+                encoding="utf-8",
+            )
+            ios_measured_json = root / "ios_release_measured.json"
+            ios_measured_json.write_text(
+                json.dumps(
+                    {
+                        "status": "passed",
+                        "verified": True,
+                        "executed_tests": 12,
+                        "passed_tests": 12,
+                        "failed_tests": 0,
+                        "failures": 0,
+                        "errors": 0,
+                        "skipped_tests": 0,
+                        "artifacts": {
+                            "ipa": {"sha256": digests["ipa"]},
+                            "xcframework": {"sha256": digests["xcframework"]},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            full_receipt = root / "full_release_receipt.json"
+            rc_full_emit = vma.main(
+                [
+                    "--emit-receipt",
+                    str(full_receipt),
+                    "--artifact",
+                    f"apk={arts['apk']}",
+                    "--artifact",
+                    f"android_test_apk={arts['android_test_apk']}",
+                    "--artifact",
+                    f"ipa={arts['ipa']}",
+                    "--artifact",
+                    f"xcframework={arts['xcframework']}",
+                    "--expected-artifact-sha256",
+                    f"apk={digests['apk']}",
+                    "--expected-artifact-sha256",
+                    f"android_test_apk={digests['android_test_apk']}",
+                    "--expected-artifact-sha256",
+                    f"ipa={digests['ipa']}",
+                    "--expected-artifact-sha256",
+                    f"xcframework={digests['xcframework']}",
+                    "--derive-outcomes-from-junit",
+                    f"android_junit={junit_xml}",
+                    "--derive-outcomes-from-json",
+                    f"ios_xctest={ios_measured_json}",
+                ]
+            )
+            self.assertEqual(rc_full_emit, 0)
+            rc_full_verify = vma.main(
+                [
+                    "--verify-receipt",
+                    str(full_receipt),
+                    "--artifact",
+                    f"apk={arts['apk']}",
+                    "--artifact",
+                    f"android_test_apk={arts['android_test_apk']}",
+                    "--artifact",
+                    f"ipa={arts['ipa']}",
+                    "--artifact",
+                    f"xcframework={arts['xcframework']}",
+                    "--expected-artifact-sha256",
+                    f"apk={digests['apk']}",
+                    "--expected-artifact-sha256",
+                    f"android_test_apk={digests['android_test_apk']}",
+                    "--expected-artifact-sha256",
+                    f"ipa={digests['ipa']}",
+                    "--expected-artifact-sha256",
+                    f"xcframework={digests['xcframework']}",
+                ]
+            )
+            self.assertEqual(rc_full_verify, 0)
+
     def test_zero_fstring_backslashes_and_stdlib_only_imports(self) -> None:
         stdlib_allowed = {
             "__future__",
@@ -848,6 +1273,7 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             "os",
             "pathlib",
             "re",
+            "subprocess",
             "sys",
             "tempfile",
             "typing",

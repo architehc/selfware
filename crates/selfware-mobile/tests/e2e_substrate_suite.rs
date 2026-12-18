@@ -5986,6 +5986,16 @@ fn t4_08_m4_binary_header_symbol_parity_and_r4_clean_cargo_manifests() {
     // Verify SwiftPM `c_selfware_mobile.h` fallback declarations match `selfware_mobile.h` 1:1.
     let spm_header_text =
         fs::read_to_string(&header_spm).expect("read SwiftPM c_selfware_mobile.h");
+    const EXPECTED_TOKEN_CB_V2_TYPEDEF: &str =
+        "typedef int32_t (*SwMobileTokenCallbackV2)(const char *token_utf8, void *user_data);";
+    assert!(
+        header_text.contains(EXPECTED_TOKEN_CB_V2_TYPEDEF),
+        "selfware_mobile.h missing exact SwMobileTokenCallbackV2 typedef: {EXPECTED_TOKEN_CB_V2_TYPEDEF}"
+    );
+    assert!(
+        spm_header_text.contains(EXPECTED_TOKEN_CB_V2_TYPEDEF),
+        "c_selfware_mobile.h missing exact SwMobileTokenCallbackV2 typedef: {EXPECTED_TOKEN_CB_V2_TYPEDEF}"
+    );
     let spm_syms = extract_header_sw_mobile_symbols(&spm_header_text);
     let missing_in_spm: Vec<_> = header_syms.difference(&spm_syms).cloned().collect();
     let extra_in_spm: Vec<_> = spm_syms.difference(&header_syms).cloned().collect();
@@ -6609,5 +6619,111 @@ fn t4_v45_device_probe_v2_frontier_tools_and_pq_shamir_ffi() {
     assert_eq!(bk_res["receipt"]["archive_id"], "swbk_e2e_test");
 
     // SAFETY: Valid initialized handle.
+    unsafe { sw_mobile_destroy(handle) };
+}
+
+#[test]
+fn p1_7_token_callback_v2_negative_return_codes_cancel_mid_stream_without_vault_mutation() {
+    use selfware_mobile::ffi::{
+        sw_mobile_build_or_edit_micro_app_v2, sw_mobile_list_micro_apps_json,
+        sw_mobile_voice_command_v2,
+    };
+    use std::ffi::c_void;
+    use std::os::raw::c_char;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct NegCallbackState {
+        calls: AtomicUsize,
+        stop_after: usize,
+        neg_rc: i32,
+    }
+
+    unsafe extern "C" fn cancel_with_neg_rc(
+        _token_utf8: *const c_char,
+        user_data: *mut c_void,
+    ) -> i32 {
+        let st = &*(user_data as *const NegCallbackState);
+        let seen = st.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if seen >= st.stop_after {
+            st.neg_rc
+        } else {
+            1
+        }
+    }
+
+    let tmp = TempSandbox::new("p1_7_neg_cb_cancel");
+    let vault_c = CString::new(tmp.path().to_str().unwrap()).unwrap();
+    let key = [0x6du8; 32];
+    let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
+    assert!(!handle.is_null());
+
+    let before_list = take_ffi_json(unsafe { sw_mobile_list_micro_apps_json(handle) });
+    assert_eq!(before_list["ok"], true);
+    let initial_apps = before_list["apps"].clone();
+
+    for (neg_rc, prompt_str) in [
+        (-1i32, "Build a fasting timer micro-app with daily log"),
+        (-42i32, "Build a pomodoro study tracker micro-app"),
+    ] {
+        let cb_state = NegCallbackState {
+            calls: AtomicUsize::new(0),
+            stop_after: 2,
+            neg_rc,
+        };
+        let prompt_c = CString::new(prompt_str).unwrap();
+        let out = take_ffi_json(unsafe {
+            sw_mobile_build_or_edit_micro_app_v2(
+                handle,
+                prompt_c.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                Some(cancel_with_neg_rc),
+                (&cb_state as *const NegCallbackState)
+                    .cast_mut()
+                    .cast::<c_void>(),
+            )
+        });
+        assert_eq!(
+            out["ok"], false,
+            "negative return code {neg_rc} must cancel synthesis: {out}"
+        );
+        assert_eq!(out["cancelled"], true, "expected cancelled=true: {out}");
+        assert_eq!(
+            cb_state.calls.load(Ordering::SeqCst),
+            2,
+            "callback returning {neg_rc} on chunk 2 must halt streaming immediately"
+        );
+
+        let after_list = take_ffi_json(unsafe { sw_mobile_list_micro_apps_json(handle) });
+        assert_eq!(
+            after_list["apps"], initial_apps,
+            "mid-stream cancellation ({neg_rc}) must NOT mutate vault apps"
+        );
+    }
+
+    // Also verify `sw_mobile_voice_command_v2` mid-stream cancellation with `-42`.
+    let voice_cb_state = NegCallbackState {
+        calls: AtomicUsize::new(0),
+        stop_after: 1,
+        neg_rc: -42,
+    };
+    let voice_c = CString::new("Create a habit streak micro-app").unwrap();
+    let voice_out = take_ffi_json(unsafe {
+        sw_mobile_voice_command_v2(
+            handle,
+            voice_c.as_ptr(),
+            ptr::null(),
+            Some(cancel_with_neg_rc),
+            (&voice_cb_state as *const NegCallbackState)
+                .cast_mut()
+                .cast::<c_void>(),
+        )
+    });
+    assert_eq!(voice_out["ok"], false, "{voice_out}");
+    assert_eq!(voice_out["cancelled"], true, "{voice_out}");
+    assert_eq!(voice_cb_state.calls.load(Ordering::SeqCst), 1);
+    let final_list = take_ffi_json(unsafe { sw_mobile_list_micro_apps_json(handle) });
+    assert_eq!(final_list["apps"], initial_apps);
+
     unsafe { sw_mobile_destroy(handle) };
 }

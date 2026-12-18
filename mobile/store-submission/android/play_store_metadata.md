@@ -3,8 +3,8 @@
 Ready-to-paste Play Store listing copy, **Google Play Data Safety Form** exact answers, Content Rating (IARC) guidance, and Play Console Permission Justifications.
 
 > **Application ID:** `design.selfware.substrate`  
-> **Release Version:** `0.9.20` (`versionCode = 920`)  
-> **ABI:** `arm64-v8a` (64-bit native Rust `libselfware_mobile.so` + C99 JNI `libselfware_mobile_jni.so`)  
+> **Release Version:** `0.9.21` (`versionCode = 921`)  
+> **ABI:** `arm64-v8a` (64-bit native Rust `libselfware_mobile.so` with `146` C99 exports + C99 JNI `libselfware_mobile_jni.so` with `146` JNI exports)  
 > **SDK Envelope:** `minSdk = 29` (Android 10+, with API 31+ guard on `SpeechRecognizer.createOnDeviceSpeechRecognizer` and 16 kHz local PCM fallback on API 29–30), `targetSdk = 35` (Android 15)
 
 ---
@@ -30,7 +30,7 @@ Describe a tracker, timer, checklist, budget log, or private journal using your 
 
 CREATE PERSONAL MICRO-APPS ON-DEVICE
 • Voice or Text Morphing: Tap the Voice Morph Orb and describe what you want — such as "Become a Pomodoro focus timer," "Become a private migraine tracker," or "Become an encrypted expense log."
-• 25 Pre-Compiled Native Material 3 Widgets: Every micro-app renders using native 120 Hz Jetpack Compose components (cards, KPI metrics, line and bar charts, sliders, progress bars, checklists, numeric steppers, segmented buttons, date pickers, search bars, forms, tables, timers, responsive grids, and multi-tab layouts) — with zero WebViews and zero downloaded executable scripts.
+• 28 Pre-Compiled Native Material 3 Widgets: Every micro-app renders using native 120 Hz Jetpack Compose components (cards, KPI metrics, line and bar charts, sliders, progress bars, checklists, numeric steppers, segmented buttons, date pickers, search bars, suggestion chips, Kanban boards, flashcard decks, forms, tables, timers, responsive grids, and multi-tab layouts) — with zero WebViews and zero downloaded executable scripts.
 • Safe Local Workflows & Guardrails: Micro-apps run 9 strictly local actions (append, update, delete, toggle, increment, set state, compute summary, speak locally, and export local CSV/JSON/Markdown) bounded by deterministic validation guardrails.
 • One-Tap Atomic Rollback: Every edit stores an immutable encrypted snapshot first so you can undo any change cleanly in one tap.
 
@@ -54,8 +54,8 @@ OPEN & HONEST
 
 ### Release Notes (`<en-US>`, Max 500 characters — 488 used)
 ```text
-Initial release of Selfware v0.9.20 for Android (arm64-v8a, Android 10+ / API 29+):
-• Speak or type to create declarative personal micro-apps with 25 native Material 3 Compose widgets
+Initial release of Selfware v0.9.21 for Android (arm64-v8a, Android 10+ / API 29+):
+• Speak or type to create declarative personal micro-apps with 28 native Material 3 Compose widgets
 • AES-256-GCM encrypted local vault backed by Android StrongBox / Hardware TEE Keystore and one-tap rollback
 • Live Sovereign Privacy Ledger with Android TrafficStats verification (0 B cloud egress under Air-Gap Hard Lock)
 • Optional SHA-256 verified on-device GGUF models + animated Phi (Φ) companion
@@ -97,7 +97,7 @@ Initial release of Selfware v0.9.20 for Android (arm64-v8a, Android 10+ / API 29
 | **Government Apps** | **No** | — |
 | **Financial Features** | **My app doesn't provide any financial features** | Personal offline expense tracking/budgeting notebooks do not move money, offer loans, or connect to financial institutions. |
 | **Health Apps Declaration** | Select **Activity and Fitness** / **Personal Wellness Tracking** ONLY if positioning wellness templates prominently; otherwise **My app does not have any health features** *(Note: because Selfware is a general-purpose micro-app workspace where users may build personal migraine/sleep/heart-rate trackers, include the honest non-medical disclaimer in the listing and verify Play Console's current Health Apps questionnaire during upload — never claim medical diagnosis, treatment, or FDA clearance).* | Strictly personal self-logging; not a medical device. |
-| **AI-Generated Content Policy** | Declare on-device local generative AI (optional open-weight GGUF models) with deterministic structural guardrails (`validate_micro_app_bundle`, `check_safe_text`, closed 25-widget schema, zero open-ended web content publishing or sharing to other users). | All outputs stay private on the user's own device; includes one-tap Undo/Rollback and built-in deterministic validation. |
+| **AI-Generated Content Policy** | Declare on-device local generative AI (optional open-weight GGUF models) with deterministic structural guardrails (`validate_micro_app_bundle`, `check_safe_text`, closed 28-widget schema, zero open-ended web content publishing or sharing to other users). | All outputs stay private on the user's own device; includes one-tap Undo/Rollback and built-in deterministic validation. |
 
 ---
 

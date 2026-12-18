@@ -69,6 +69,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
     @Published public var sovereignLanPairingEnabled: Bool = false
     /// `true` only when a native `SelfwareSubstrateManaging` client is active and its core privacy ledger loaded.
     @Published public private(set) var isNativeLedgerBacked: Bool = false
+    /// `true` when any network outcome emission or native privacy ledger query failed or reported `ledger_degraded == true` (`P1 #6`).
+    @Published public private(set) var isPrivacyLedgerDegraded: Bool = false
+    /// User-configured maximum context length applied to the native Rust runtime on init, model load, post-wipe reinit, and compatibility evaluation (`P1 #9e`).
+    @Published public private(set) var configuredMaxContext: UInt32
+    /// User-configured KV cache precision applied to the native Rust runtime on init, model load, post-wipe reinit, and compatibility evaluation (`P1 #9e`).
+    @Published public private(set) var configuredKvPrecision: KvPrecision
     /// `true` if the active vault key is backed by iOS Keychain,
     /// `false` if running on a macOS/Simulator file fallback, or `nil` when uninitialized.
     @Published public private(set) var vaultKeyBackedByKeychain: Bool? = nil
@@ -206,10 +212,15 @@ public final class SubstrateAppCoordinator: ObservableObject {
         vaultDirectory: URL? = nil,
         deviceConditions: DeviceConditionMonitor? = nil,
         airGapController: AirGapNetworkController? = nil,
+        maxContext: UInt32? = nil,
+        kvPrecision: KvPrecision = .rotatedQ4_0,
         clientFactory: ((PrivacyMode) -> Result<any SelfwareSubstrateManaging, Error>)? = nil
     ) {
         let monitor = deviceConditions ?? DeviceConditionMonitor()
         self.deviceConditions = monitor
+        let initialMaxContext = max(128, maxContext ?? Self.recommendedMaxContext(for: DeviceJetsamTier.detect()))
+        self.configuredMaxContext = initialMaxContext
+        self.configuredKvPrecision = kvPrecision
 
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -224,7 +235,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             ?? uiTestRoot?.appendingPathComponent("vault", isDirectory: true)
             ?? appSupport.appendingPathComponent("SelfwareSubstrate/vault", isDirectory: true)
 
-        let sharedGatekeeper = airGapController ?? AirGapNetworkController(initiallyHardLocked: true)
+        let sharedGatekeeper = airGapController ?? .shared
         self.airGapController = sharedGatekeeper
         self.socketTelemetry = sharedGatekeeper.telemetrySnapshot
 
@@ -267,6 +278,14 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
         if let injected = client {
             self.client = injected
+            if let core = injected as? SelfwareCoreClient {
+                if maxContext != nil {
+                    try? core.updateRuntimeBudgets(maxContext: initialMaxContext, kvPrecision: kvPrecision)
+                } else {
+                    self.configuredMaxContext = core.maxContext
+                    self.configuredKvPrecision = core.kvPrecision
+                }
+            }
             self.vaultKeyBackedByKeychain = injected.vaultKeyBackedByKeychain
             self.measuredKeychainAccessibleClass = injected.measuredKeychainAccessibleClass
             self.measuredBackupExcluded = injected.measuredBackupExcluded
@@ -275,6 +294,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
             switch clientFactory(.sovereignDeviceOnly) {
             case .success(let produced):
                 self.client = produced
+                if let core = produced as? SelfwareCoreClient {
+                    try? core.updateRuntimeBudgets(maxContext: initialMaxContext, kvPrecision: kvPrecision)
+                }
                 self.vaultKeyBackedByKeychain = produced.vaultKeyBackedByKeychain
                 self.measuredKeychainAccessibleClass = produced.measuredKeychainAccessibleClass
                 self.measuredBackupExcluded = produced.measuredBackupExcluded
@@ -287,7 +309,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
             switch Self.tryInitializeNativeClient(
                 modelsDirectory: resolvedModels,
                 vaultDirectory: resolvedVault,
-                privacyMode: .sovereignDeviceOnly
+                privacyMode: .sovereignDeviceOnly,
+                maxContext: initialMaxContext,
+                kvPrecision: kvPrecision
             ) {
             case .success(let native):
                 self.client = native
@@ -397,6 +421,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 guard let self else { return }
                 self.ledger = updated
                 self.isNativeLedgerBacked = !updated.isFailClosedBlocked
+                self.isPrivacyLedgerDegraded = (self.client?.isPrivacyLedgerDegraded ?? false) || updated.ledgerDegraded
                 self.refreshSocketTelemetry()
             }
         )
@@ -405,6 +430,23 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
     public func refreshSocketTelemetry() {
         socketTelemetry = airGapController.telemetrySnapshot
+        isPrivacyLedgerDegraded = (client?.isPrivacyLedgerDegraded ?? false) || ledger.ledgerDegraded
+    }
+
+    /// Updates user-configured `maxContext` and `kvPrecision` and immediately applies both to the active native Rust handle (`P1 #9e`).
+    public func updateRuntimeBudgets(maxContext: UInt32, kvPrecision: KvPrecision) {
+        let clampedContext = max(128, maxContext)
+        configuredMaxContext = clampedContext
+        configuredKvPrecision = kvPrecision
+        controlPlaneStore.contextWindowTokens = Int(clampedContext)
+        if let coreClient = client as? SelfwareCoreClient {
+            do {
+                try coreClient.updateRuntimeBudgets(maxContext: clampedContext, kvPrecision: kvPrecision)
+            } catch {
+                lastOperationError = error.localizedDescription
+                statusMessage = error.localizedDescription
+            }
+        }
     }
 
     /// Atomically engages Air-Gap Hard Lock across all downloads, mesh tasks, and native synthesis,
@@ -419,7 +461,6 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
     public func cancelActiveSynthesisImmediately() {
         activeSynthesisCancelFlag?.cancel()
-        _ = client?.cancelOperation(0)
         _ = client?.cancelActiveOperation()
         if isMorphing {
             isMorphing = false
@@ -792,11 +833,15 @@ public final class SubstrateAppCoordinator: ObservableObject {
     /// Probes live Apple hardware metrics and evaluates all 10 pinned 4 GB & MedGemma 2 E4B models.
     public func evaluateModelCompatibility(verifySha256: Bool = true) {
         guard let coreClient = client as? SelfwareCoreClient else { return }
+        try? coreClient.updateRuntimeBudgets(
+            maxContext: configuredMaxContext,
+            kvPrecision: configuredKvPrecision
+        )
         let overrideJson = ApplePeripheralBridge.probeCompatibilityProbeOverrideJson(verifySha256: verifySha256)
         if let report = try? coreClient.evaluateModelCompatibility(
             probeOverrideJson: overrideJson,
             modelsDir: modelsDirectory,
-            contextLen: coreClient.maxContext
+            contextLen: configuredMaxContext
         ) {
             modelCompatibilityReport = report
         }
@@ -900,6 +945,15 @@ public final class SubstrateAppCoordinator: ObservableObject {
             } else {
                 controlPlaneStore.contextWindowTokens = maxCtx
             }
+            if configuredMaxContext > UInt32(maxCtx) {
+                configuredMaxContext = UInt32(max(128, maxCtx))
+                if let coreClient = client as? SelfwareCoreClient {
+                    try? coreClient.updateRuntimeBudgets(
+                        maxContext: configuredMaxContext,
+                        kvPrecision: configuredKvPrecision
+                    )
+                }
+            }
         }
         evaluateHonestInferenceReadiness()
     }
@@ -927,7 +981,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 isNativeLedgerBacked: isNativeLedgerBacked
             ),
             uidTxBytes: deviceConditions.snapshot.uidTxBytes,
-            hasLiveLedger: isNativeLedgerBacked
+            hasLiveLedger: isNativeLedgerBacked,
+            ledgerDegraded: isPrivacyLedgerDegraded || ledger.ledgerDegraded
         )
     }
 
@@ -940,7 +995,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
         cloudBytesSent: UInt64,
         lanBytesSent: UInt64,
         uidTxBytes: Int64?,
-        hasLiveLedger: Bool = true
+        hasLiveLedger: Bool = true,
+        ledgerDegraded: Bool = false
     ) -> AirGapStatusState {
         if cloudBytesSent > 0 || (uidTxBytes ?? -1) > 0 {
             return AirGapStatusState(
@@ -948,6 +1004,14 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 heroLevel: .blocked,
                 ledgerLabel: "UNEXPECTED EGRESS",
                 ledgerLevel: .blocked
+            )
+        }
+        if ledgerDegraded {
+            return AirGapStatusState(
+                heroLabel: "LEDGER DEGRADED",
+                heroLevel: .partial,
+                ledgerLabel: "LEDGER DEGRADED",
+                ledgerLevel: .partial
             )
         }
 
@@ -1279,6 +1343,11 @@ public final class SubstrateAppCoordinator: ObservableObject {
     public func loadLocalModels(explicitReload: Bool = false) {
         guard let client else { return }
         let dir = modelsDirectory
+        let targetMaxContext = configuredMaxContext
+        let targetKvPrecision = configuredKvPrecision
+        if let coreClient = client as? SelfwareCoreClient {
+            try? coreClient.updateRuntimeBudgets(maxContext: targetMaxContext, kvPrecision: targetKvPrecision)
+        }
         let shouldSurfaceCanvas = explicitReload || Self.hasHydratableModelPayloads(in: dir)
         if shouldSurfaceCanvas {
             isHydratingModels = true
@@ -1307,6 +1376,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 if let updatedLedger {
                     self.ledger = updatedLedger
                     self.isNativeLedgerBacked = !updatedLedger.isFailClosedBlocked
+                    self.isPrivacyLedgerDegraded = client.isPrivacyLedgerDegraded || updatedLedger.ledgerDegraded
                 }
             } catch {
                 guard let self else { return }
@@ -1407,10 +1477,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
             }
             self.ledger = try client.privacyLedger()
             self.isNativeLedgerBacked = !self.ledger.isFailClosedBlocked
+            self.isPrivacyLedgerDegraded = client.isPrivacyLedgerDegraded || self.ledger.ledgerDegraded
             self.refreshSocketTelemetry()
             refreshJepaSuggestions()
         } catch {
             self.isNativeLedgerBacked = false
+            self.isPrivacyLedgerDegraded = true
             statusMessage = error.localizedDescription
         }
     }
@@ -1505,7 +1577,6 @@ public final class SubstrateAppCoordinator: ObservableObject {
         thermalLevel = resolvedThermal
         if lifecycleCode.rawValue >= UrgentLifecycleCode.background.rawValue {
             activeSynthesisCancelFlag?.cancel()
-            _ = client?.cancelOperation(0)
             _ = client?.cancelActiveOperation()
         }
         return client?.notifyLifecycleUrgent(lifecycleCode: lifecycleCode, thermalCode: resolvedThermal) ?? false
@@ -1525,7 +1596,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             voiceEngine.cancel()
             offlineSpeechService.cancel()
             activeSynthesisCancelFlag?.cancel()
-            _ = activeClient?.cancelOperation(0)
+            _ = activeClient?.cancelActiveOperation()
             activeClient?.onLifecycleEvent(.background, thermalLevel: currentThermal)
         case .background:
             // Lock-free atomic preemption (`P1 #5`) + cryptographic burn of any active burnable confidant.
@@ -1533,7 +1604,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             voiceEngine.cancel()
             offlineSpeechService.cancel()
             activeSynthesisCancelFlag?.cancel()
-            _ = activeClient?.cancelOperation(0)
+            _ = activeClient?.cancelActiveOperation()
             burnConfidantOnLifecycleEvent()
             morphPrompt = ""
             typedInstruction = ""
@@ -1541,7 +1612,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         @unknown default:
             _ = notifyLifecycleUrgent(.background, thermalLevel: currentThermal)
             activeSynthesisCancelFlag?.cancel()
-            _ = activeClient?.cancelOperation(0)
+            _ = activeClient?.cancelActiveOperation()
             burnConfidantOnLifecycleEvent()
             morphPrompt = ""
             typedInstruction = ""
@@ -1555,7 +1626,6 @@ public final class SubstrateAppCoordinator: ObservableObject {
         let activeClient = client
         activeSynthesisCancelFlag?.cancel()
         _ = activeClient?.cancelActiveOperation()
-        _ = activeClient?.cancelOperation(0)
         activeClient?.onLifecycleEvent(.memoryWarning, thermalLevel: currentThermal)
         burnConfidantOnLifecycleEvent()
         morphPrompt = ""
@@ -1626,12 +1696,17 @@ public final class SubstrateAppCoordinator: ObservableObject {
             initResult = Self.tryInitializeNativeClient(
                 modelsDirectory: modelsDirectory,
                 vaultDirectory: vaultDirectory,
-                privacyMode: mode
+                privacyMode: mode,
+                maxContext: configuredMaxContext,
+                kvPrecision: configuredKvPrecision
             ).map { $0 }
         }
 
         switch initResult {
         case .success(let native):
+            if let core = native as? SelfwareCoreClient {
+                try? core.updateRuntimeBudgets(maxContext: configuredMaxContext, kvPrecision: configuredKvPrecision)
+            }
             airGapHardLock = targetAirGap
             sovereignLanPairingEnabled = targetLanPairing
             if targetAirGap {
@@ -1691,6 +1766,10 @@ public final class SubstrateAppCoordinator: ObservableObject {
         if let coreClient = healthCoreClient {
             do {
                 let receipt = try coreClient.healthWipeAll()
+                try? coreClient.updateRuntimeBudgets(
+                    maxContext: configuredMaxContext,
+                    kvPrecision: configuredKvPrecision
+                )
                 apps = []
                 activeAppId = nil
                 activeRenderedState = nil
@@ -1878,7 +1957,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                         visionDigestJson: resolvedVisionDigestJson
                     ) { token in
                         if cancelFlag.isCancelled {
-                            _ = client.cancelOperation(0)
+                            _ = client.cancelActiveOperation()
                             return
                         }
                         let update = tokenAccumulator.append(token)
@@ -1916,6 +1995,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 if let updatedLedger {
                     self.ledger = updatedLedger
                     self.isNativeLedgerBacked = !updatedLedger.isFailClosedBlocked
+                    self.isPrivacyLedgerDegraded = client.isPrivacyLedgerDegraded || updatedLedger.ledgerDegraded
                 }
 
                 // P1 #8: Require `result.ok == true` BEFORE mutating any coordinator app/workspace/rendered state!
@@ -2398,12 +2478,13 @@ public final class SubstrateAppCoordinator: ObservableObject {
     }
 
     /// Dispatches an interactive widget action with `(opGeneration, appId, expectedVersion)` completion fencing
-    /// via `sw_mobile_build_widget_action_json` + `sw_mobile_dispatch_action`, rolling back optimistic widget state on error or stale completion (`P1 #7`).
+    /// via `sw_mobile_build_widget_action_json` + `sw_mobile_dispatch_action`, rolling back optimistic widget state on error or stale completion (`P1 #7`, `P2 #10c`).
     public func handleWidgetAction(
         actionId: String,
         inputs: [String: Any],
         searchQuery: String? = nil,
-        activeTab: String? = nil
+        activeTab: String? = nil,
+        widgetKind: String? = nil
     ) {
         let sendableInputs = inputs.mapValues { JsonValue.fromAny($0) }
         Task { @MainActor [weak self] in
@@ -2411,7 +2492,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 actionId: actionId,
                 inputs: sendableInputs,
                 searchQuery: searchQuery,
-                activeTab: activeTab
+                activeTab: activeTab,
+                widgetKind: widgetKind
             )
         }
     }
@@ -2421,7 +2503,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
         actionId: String,
         inputs: [String: JsonValue],
         searchQuery: String? = nil,
-        activeTab: String? = nil
+        activeTab: String? = nil,
+        widgetKind: String? = nil
     ) async -> Bool {
         guard let client, let activeBundle = activeApp else {
             lastOperationError = "Cannot dispatch action: no active micro-app."
@@ -2456,10 +2539,24 @@ public final class SubstrateAppCoordinator: ObservableObject {
             widgetRollbackToken &+= 1
             return false
         }
-        let expectedVersion = max(1, activeRenderedState?.version ?? activeBundle.version)
+        let expectedVersion = activeRenderedState?.version ?? activeBundle.version
+        guard expectedVersion >= 1 else {
+            let msg = "Cannot dispatch action: missing live expectedVersion (\(expectedVersion))."
+            lastOperationError = msg
+            statusMessage = msg
+            widgetRollbackToken &+= 1
+            return false
+        }
+        let runtimeOpGen = client.currentRuntimeOpGeneration
+        guard runtimeOpGen >= 1 else {
+            let msg = "Cannot dispatch action: missing live runtime opGeneration (\(runtimeOpGen))."
+            lastOperationError = msg
+            statusMessage = msg
+            widgetRollbackToken &+= 1
+            return false
+        }
         nextWidgetOpGeneration &+= 1
         let fencedGen = nextWidgetOpGeneration
-        let runtimeOpGen = max(1, client.currentRuntimeOpGeneration)
         let capturedEpoch = appSelectionEpoch
         let priorAppState = activeAppState
         let priorRenderedState = activeRenderedState
@@ -2474,7 +2571,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     actionId: actionId,
                     inputs: inputs,
                     searchQuery: searchQuery,
-                    activeTab: activeTab
+                    activeTab: activeTab,
+                    widgetKind: widgetKind
                 )
             }
 
@@ -2650,25 +2748,29 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
     }
 
+    public nonisolated static func recommendedMaxContext(for tier: DeviceJetsamTier) -> UInt32 {
+        switch tier {
+        case .ram4GB: return 2048
+        case .ram6GB: return 4096
+        case .ram8GBPlus: return 8192
+        }
+    }
+
     private static func tryInitializeNativeClient(
         modelsDirectory: URL,
         vaultDirectory: URL,
-        privacyMode: PrivacyMode
+        privacyMode: PrivacyMode,
+        maxContext: UInt32? = nil,
+        kvPrecision: KvPrecision = .rotatedQ4_0
     ) -> Result<SelfwareSubstrateClient, Error> {
-        let tier = DeviceJetsamTier.detect()
-        let recommendedContext: UInt32
-        switch tier {
-        case .ram4GB: recommendedContext = 2048
-        case .ram6GB: recommendedContext = 4096
-        case .ram8GBPlus: recommendedContext = 8192
-        }
+        let resolvedContext = max(128, maxContext ?? recommendedMaxContext(for: DeviceJetsamTier.detect()))
         return Result {
             try SelfwareSubstrateClient(
                 modelsDirectory: modelsDirectory,
                 vaultDirectory: vaultDirectory,
                 privacyMode: privacyMode,
-                maxContext: recommendedContext,
-                kvPrecision: .rotatedQ4_0
+                maxContext: resolvedContext,
+                kvPrecision: kvPrecision
             )
         }
     }
@@ -4042,12 +4144,13 @@ public struct SubstrateRootView: View {
                         thermalThrottled: coordinator.isThermalThrottled,
                         viewportOverride: viewport,
                         appState: $coordinator.activeAppState,
-                        onDispatchAction: { actionId, inputs, searchQuery, activeTab in
+                        onDispatchAction: { actionId, inputs, searchQuery, activeTab, widgetKind in
                             coordinator.handleWidgetAction(
                                 actionId: actionId,
                                 inputs: inputs,
                                 searchQuery: searchQuery,
-                                activeTab: activeTab
+                                activeTab: activeTab,
+                                widgetKind: widgetKind
                             )
                         },
                         onVoicePrompt: { prompt in
@@ -6277,12 +6380,13 @@ public struct SubstrateRootView: View {
                     computeBackend: coordinator.modelsReport?.backend,
                     thermalThrottled: coordinator.isThermalThrottled,
                     appState: $coordinator.activeAppState,
-                    onDispatchAction: { actionId, inputs, searchQuery, activeTab in
+                    onDispatchAction: { actionId, inputs, searchQuery, activeTab, widgetKind in
                         coordinator.handleWidgetAction(
                             actionId: actionId,
                             inputs: inputs,
                             searchQuery: searchQuery,
-                            activeTab: activeTab
+                            activeTab: activeTab,
+                            widgetKind: widgetKind
                         )
                     },
                     onVoicePrompt: { prompt in

@@ -229,10 +229,14 @@ typealias SubstrateWidgetActionDispatcher = (
 ) -> Unit
 
 /**
- * Builds canonical FSRS-5 review inputs for `FlashcardDeck` (`P2 #9`), extracting current card
- * state (`stability_days`, `difficulty`, `reps`, `lapses`, `last_review_day`, `current_day`,
- * and `elapsed_days`) so Rust `fsrs5_review` receives complete scheduling context instead of
- * partial grade-only inputs.
+ * Builds canonical FSRS-5 review inputs for `FlashcardDeck` (`P2 #9` & `P2 #10c`):
+ * - Passes `"widget_kind" = "FlashcardDeck"` and forwards `stability_field`, `difficulty_field`,
+ *   `due_field`, `reps_field`, `lapses_field`.
+ * - Reads `current_day` from `record`, `appState`, or `renderedStateValues` before falling back to
+ *   `nowUnixMs / 86_400_000L` (never hardcoding day `0` when `appState` tracks day).
+ * - Leaves `prev_stability_days` / `stability_days` and `prev_difficulty` / `difficulty`
+ *   `null`/omitted on brand-new unreviewed cards (`reps == 0 && stability == null`) so Rust FSRS-5
+ *   runs genuine first-review parameterization instead of treating a new card as an already-reviewed card.
  */
 fun buildCanonicalFsrs5ReviewInputs(
     cardId: String,
@@ -240,40 +244,79 @@ fun buildCanonicalFsrs5ReviewInputs(
     record: Map<String, Any?> = emptyMap(),
     stabilityField: String = "stability_days",
     difficultyField: String = "difficulty",
-    nowUnixMs: Long = System.currentTimeMillis()
+    nowUnixMs: Long = System.currentTimeMillis(),
+    appState: Map<String, String> = emptyMap(),
+    renderedStateValues: Map<String, Any?> = emptyMap(),
+    dueField: String = "due_day",
+    repsField: String = "reps",
+    lapsesField: String = "lapses"
 ): Map<String, Any?> {
     val clampedGrade = grade.coerceIn(1, 4)
     val epochDayNow = (nowUnixMs.coerceAtLeast(0L) / 86_400_000L)
-    val currentDay = parseFsrsLong(record["current_day"])?.takeIf { it >= 0L } ?: epochDayNow
-    val stabilityDays = parseFsrsDouble(
-        record[stabilityField] ?: record["stability_days"] ?: record["stability"]
-    )?.takeIf { it.isFinite() && it > 0.0 } ?: 1.0
-    val difficulty = parseFsrsDouble(
-        record[difficultyField] ?: record["difficulty"]
-    )?.takeIf { it.isFinite() }?.coerceIn(1.0, 10.0) ?: 5.0
-    val reps = parseFsrsLong(record["reps"] ?: record["prev_reps"] ?: record["review_count"])
-        ?.coerceAtLeast(0L) ?: 0L
-    val lapses = parseFsrsLong(record["lapses"] ?: record["prev_lapses"])
-        ?.coerceAtLeast(0L) ?: 0L
-    val lastReviewDay = parseFsrsLong(record["last_review_day"] ?: record["last_reviewed_day"])
-        ?.takeIf { it >= 0L }
-        ?: currentDay
-    val elapsedDays = parseFsrsDouble(record["elapsed_days"])
-        ?.takeIf { it.isFinite() && it >= 0.0 }
-        ?: (currentDay - lastReviewDay).coerceAtLeast(0L).toDouble()
+    val currentDay = parseFsrsLong(record["current_day"])?.takeIf { it >= 0L }
+        ?: parseFsrsLong(appState["current_day"] ?: appState["day"] ?: appState["study_day"])?.takeIf { it >= 0L }
+        ?: parseFsrsLong(
+            renderedStateValues["current_day"] ?: renderedStateValues["day"] ?: renderedStateValues["study_day"]
+        )?.takeIf { it >= 0L }
+        ?: epochDayNow
 
-    return linkedMapOf(
-        "id" to cardId,
-        "fsrs_grade" to clampedGrade,
-        "grade" to clampedGrade,
-        "stability_days" to stabilityDays,
-        "difficulty" to difficulty,
-        "reps" to reps,
-        "lapses" to lapses,
-        "last_review_day" to lastReviewDay,
-        "current_day" to currentDay,
-        "elapsed_days" to elapsedDays
-    )
+    val reps = parseFsrsLong(
+        record[repsField] ?: record["reps"] ?: record["prev_reps"] ?: record["review_count"]
+    )?.coerceAtLeast(0L) ?: 0L
+    val lapses = parseFsrsLong(
+        record[lapsesField] ?: record["lapses"] ?: record["prev_lapses"]
+    )?.coerceAtLeast(0L) ?: 0L
+
+    val rawStability = parseFsrsDouble(
+        record[stabilityField] ?: record["stability_days"] ?: record["prev_stability_days"] ?: record["stability"]
+    )?.takeIf { it.isFinite() && it > 0.0 }
+    val rawDifficulty = parseFsrsDouble(
+        record[difficultyField] ?: record["difficulty"] ?: record["prev_difficulty"]
+    )?.takeIf { it.isFinite() }?.coerceIn(1.0, 10.0)
+
+    val isBrandNewUnreviewed = (reps == 0L && rawStability == null)
+    val explicitLastReviewDay = parseFsrsLong(record["last_review_day"] ?: record["last_reviewed_day"])
+        ?.takeIf { it >= 0L }
+    val explicitElapsedDays = parseFsrsDouble(record["elapsed_days"])
+        ?.takeIf { it.isFinite() && it >= 0.0 }
+
+    return linkedMapOf<String, Any?>().apply {
+        put("id", cardId)
+        put("widget_kind", "FlashcardDeck")
+        put("fsrs_grade", clampedGrade)
+        put("grade", clampedGrade)
+        put("reps", reps)
+        put("prev_reps", reps)
+        put("lapses", lapses)
+        put("prev_lapses", lapses)
+        put("current_day", currentDay)
+        put("stability_field", stabilityField)
+        put("difficulty_field", difficultyField)
+        put("due_field", dueField)
+        put("reps_field", repsField)
+        put("lapses_field", lapsesField)
+        if (!isBrandNewUnreviewed) {
+            if (rawStability != null) {
+                put("stability_days", rawStability)
+                put("prev_stability_days", rawStability)
+            }
+            if (rawDifficulty != null) {
+                put("difficulty", rawDifficulty)
+                put("prev_difficulty", rawDifficulty)
+            }
+            val lastReviewDay = explicitLastReviewDay ?: currentDay
+            val elapsedDays = explicitElapsedDays ?: (currentDay - lastReviewDay).coerceAtLeast(0L).toDouble()
+            put("last_review_day", lastReviewDay)
+            put("elapsed_days", elapsedDays)
+        } else {
+            if (explicitLastReviewDay != null) {
+                put("last_review_day", explicitLastReviewDay)
+            }
+            if (explicitElapsedDays != null) {
+                put("elapsed_days", explicitElapsedDays)
+            }
+        }
+    }
 }
 
 private fun parseFsrsDouble(raw: Any?): Double? = when (raw) {
@@ -498,6 +541,7 @@ private data class RendererDispatchFenceSession(
     val controller: SubstrateDispatchFenceController,
     val appId: String,
     val expectedVersion: Long,
+    val opGeneration: Long,
     val onFencedDispatch: ((
         token: SubstrateOperationFenceToken,
         actionId: String,
@@ -530,10 +574,14 @@ data class PreparedOptimisticWidgetDispatch(
  * fenced `dispatchAction` completions (`P1 #7`).
  */
 class WidgetOptimisticStateReconciler(
-    initialAppId: String = "micro_app",
-    initialVersion: Int = 1,
-    initialOpGeneration: Long = 1L
+    initialAppId: String,
+    initialVersion: Int,
+    initialOpGeneration: Long
 ) {
+    init {
+        require(initialVersion >= 1) { "WidgetOptimisticStateReconciler initialVersion must be >= 1 (got $initialVersion)" }
+        require(initialOpGeneration >= 1L) { "WidgetOptimisticStateReconciler initialOpGeneration must be >= 1 (got $initialOpGeneration)" }
+    }
     var appId: String = initialAppId
         private set
     var expectedVersion: Int = initialVersion.coerceAtLeast(1)
@@ -878,7 +926,12 @@ class WidgetOptimisticStateReconciler(
         record: Map<String, Any?> = emptyMap(),
         stabilityField: String = "stability_days",
         difficultyField: String = "difficulty",
-        nowUnixMs: Long = System.currentTimeMillis()
+        nowUnixMs: Long = System.currentTimeMillis(),
+        appState: Map<String, String> = emptyMap(),
+        renderedStateValues: Map<String, Any?> = emptyMap(),
+        dueField: String = "due_day",
+        repsField: String = "reps",
+        lapsesField: String = "lapses"
     ): PreparedOptimisticWidgetDispatch {
         val prior = flashcardSnapshot(nodeId)
         val inputs = buildCanonicalFsrs5ReviewInputs(
@@ -887,7 +940,12 @@ class WidgetOptimisticStateReconciler(
             record = record,
             stabilityField = stabilityField,
             difficultyField = difficultyField,
-            nowUnixMs = nowUnixMs
+            nowUnixMs = nowUnixMs,
+            appState = appState,
+            renderedStateValues = renderedStateValues,
+            dueField = dueField,
+            repsField = repsField,
+            lapsesField = lapsesField
         )
         val prepared = registerDispatch(
             actionId = actionId,
@@ -1199,7 +1257,7 @@ fun SubstrateRenderer(
     viewportMetrics: ViewportMetrics = LocalViewportMetrics.current,
     jepaReport: JepaPredictionReport? = null,
     onJepaSuggestionSelected: ((JepaNextStepSuggestion) -> Unit)? = null,
-    opGeneration: Long = 1L,
+    opGeneration: Long = design.selfware.substrate.bridge.SelfwareSubstrateClient.activeLiveClientOrNull()?.currentRuntimeOpGeneration ?: 1L,
     rollbackSignal: Int = 0,
     optimisticReconciler: WidgetOptimisticStateReconciler? = null,
     fenceController: SubstrateDispatchFenceController? = null,
@@ -1214,19 +1272,21 @@ fun SubstrateRenderer(
 ) {
     val view = LocalView.current
     val effectiveState = renderedState ?: bundle.renderedState
-    val effectiveVersionLong = (effectiveState?.version ?: bundle.version).toLong()
+    val effectiveVersionInt = (effectiveState?.version ?: bundle.version).coerceAtLeast(1)
+    val effectiveVersionLong = effectiveVersionInt.toLong()
     val effectiveFence = fenceController ?: remember(bundle.appId) {
         SubstrateDispatchFenceController(bundle.appId, effectiveVersionLong)
     }
     LaunchedEffect(bundle.appId, effectiveVersionLong) {
         effectiveFence.updateActiveContext(bundle.appId, effectiveVersionLong)
     }
-    var lastDispatchErrorBanner by remember(bundle.appId, bundle.version) { mutableStateOf<String?>(null) }
-    val fenceSession = remember(effectiveFence, bundle.appId, effectiveVersionLong, onFencedDispatchAction) {
+    var lastDispatchErrorBanner by remember(bundle.appId, effectiveVersionInt) { mutableStateOf<String?>(null) }
+    val fenceSession = remember(effectiveFence, bundle.appId, effectiveVersionLong, opGeneration, onFencedDispatchAction) {
         RendererDispatchFenceSession(
             controller = effectiveFence,
             appId = bundle.appId,
             expectedVersion = effectiveVersionLong,
+            opGeneration = opGeneration,
             onFencedDispatch = onFencedDispatchAction,
             onReportDispatchError = { msg -> lastDispatchErrorBanner = msg }
         )
@@ -1235,11 +1295,11 @@ fun SubstrateRenderer(
     val reconciler = optimisticReconciler ?: remember(bundle.appId) {
         WidgetOptimisticStateReconciler(
             initialAppId = bundle.appId,
-            initialVersion = bundle.version,
+            initialVersion = effectiveVersionInt,
             initialOpGeneration = opGeneration
         )
     }
-    reconciler.syncFence(bundle.appId, bundle.version, opGeneration)
+    reconciler.syncFence(bundle.appId, effectiveVersionInt, opGeneration)
     LaunchedEffect(rollbackSignal) {
         if (rollbackSignal > 0) {
             reconciler.rollbackAllPending()
@@ -1578,12 +1638,19 @@ fun UiNodeRenderer(
     ) {
         val currentQuery = searchQueryOverride ?: searchQueries.values.firstOrNull { it.isNotEmpty() }
         val currentTab = activeTabOverride ?: activeTabs.values.firstOrNull() ?: renderedState?.activeTabId
-        // Deterministically validate & construct canonical ActionDispatchRequest JSON (`P1 #7`).
+        // Deterministically validate & construct canonical ActionDispatchRequest JSON (`P1 #7` & `P2 #10c`),
+        // requiring real expectedVersion and live opGeneration (no `?: 1` or `?: 1L` defaults).
+        val resolvedAppId = optimisticReconciler?.appId ?: fenceSession?.appId
+            ?: error("UiNodeRenderer dispatch requires an active appId from optimisticReconciler or fenceSession")
+        val resolvedExpectedVersion = optimisticReconciler?.expectedVersion ?: fenceSession?.expectedVersion?.toInt()
+            ?: error("UiNodeRenderer dispatch requires real expectedVersion from optimisticReconciler or fenceSession")
+        val resolvedOpGeneration = optimisticReconciler?.opGeneration ?: fenceSession?.opGeneration
+            ?: error("UiNodeRenderer dispatch requires live opGeneration from optimisticReconciler or fenceSession")
         SelfwareCoreJni.buildWidgetActionJson(
-            appId = optimisticReconciler?.appId ?: fenceSession?.appId ?: "micro_app",
+            appId = resolvedAppId,
             actionId = actionId,
-            expectedVersion = optimisticReconciler?.expectedVersion ?: fenceSession?.expectedVersion?.toInt() ?: 1,
-            opGeneration = optimisticReconciler?.opGeneration ?: 1L,
+            expectedVersion = resolvedExpectedVersion,
+            opGeneration = resolvedOpGeneration,
             widgetKind = widgetKind,
             inputs = inputs,
             searchQuery = currentQuery,
@@ -3605,6 +3672,8 @@ fun UiNodeRenderer(
             val stabilityField = node.stabilityField ?: "stability_days"
             val difficultyField = node.difficultyField ?: "difficulty"
             val dueField = node.dueField ?: "due_day"
+            val repsField = node.repsField ?: "reps"
+            val lapsesField = node.lapsesField ?: "lapses"
             val remoteRecords = filteredCollectionRecords(node, renderedState, searchQueries, searchFilterFields)
             val records = if (remoteRecords.isNotEmpty()) {
                 remoteRecords
@@ -3663,8 +3732,11 @@ fun UiNodeRenderer(
                     val recId = rec["id"]?.toString() ?: "card-$cardIdx"
                     val frontText = (rec[frontField] ?: rec["front"] ?: rec["title"] ?: "Front").toString()
                     val backText = (rec[backField] ?: rec["back"] ?: "Back").toString()
-                    val stabilityText = formatFsrsNumber(rec[stabilityField] ?: rec["stability_days"], "1.0")
-                    val difficultyText = formatFsrsNumber(rec[difficultyField] ?: rec["difficulty"], "5.0")
+                    val cardReps = parseFsrsLong(rec[repsField] ?: rec["reps"] ?: rec["prev_reps"]) ?: 0L
+                    val rawCardStability = parseFsrsDouble(rec[stabilityField] ?: rec["stability_days"])?.takeIf { it > 0.0 }
+                    val isNewCard = (cardReps == 0L && rawCardStability == null)
+                    val stabilityText = if (isNewCard) "new" else formatFsrsNumber(rec[stabilityField] ?: rec["stability_days"], "1.0")
+                    val difficultyText = if (isNewCard) "new" else formatFsrsNumber(rec[difficultyField] ?: rec["difficulty"], "5.0")
                     val dueText = (rec[dueField] ?: rec["due_day"] ?: "today").toString()
 
                     Card(
@@ -3753,7 +3825,12 @@ fun UiNodeRenderer(
                                         grade = grade,
                                         record = rec,
                                         stabilityField = stabilityField,
-                                        difficultyField = difficultyField
+                                        difficultyField = difficultyField,
+                                        appState = appState,
+                                        renderedStateValues = renderedState?.stateValues.orEmpty(),
+                                        dueField = dueField,
+                                        repsField = repsField,
+                                        lapsesField = lapsesField
                                     )
                                     if (optimisticReconciler != null) {
                                         optimisticReconciler.stageFlashcardReview(
@@ -3767,7 +3844,12 @@ fun UiNodeRenderer(
                                             activeTab = currentTab,
                                             record = rec,
                                             stabilityField = stabilityField,
-                                            difficultyField = difficultyField
+                                            difficultyField = difficultyField,
+                                            appState = appState,
+                                            renderedStateValues = renderedState?.stateValues.orEmpty(),
+                                            dueField = dueField,
+                                            repsField = repsField,
+                                            lapsesField = lapsesField
                                         )
                                     } else {
                                         localLastGradeText = "$label ($grade)"

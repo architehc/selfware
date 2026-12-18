@@ -826,7 +826,12 @@ struct MatvecPool {
 }
 
 impl MatvecPool {
+    #[cfg(test)]
     fn new(pcore_threads: usize, total_threads: usize) -> Self {
+        Self::try_new(pcore_threads, total_threads).expect("test Gemma 3 MatvecPool")
+    }
+
+    fn try_new(pcore_threads: usize, total_threads: usize) -> Result<Self> {
         let num_threads = total_threads.max(pcore_threads).clamp(1, MAX_POOL_THREADS);
         let pcore_threads = pcore_threads.clamp(1, num_threads);
         let worker_tids: Box<[AtomicI32]> = (0..num_threads)
@@ -860,11 +865,11 @@ impl MatvecPool {
             done_cv: Condvar::new(),
         });
 
-        let mut workers = Vec::with_capacity(num_threads.saturating_sub(1));
+        let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(num_threads.saturating_sub(1));
         for worker_idx in 1..num_threads {
             let s = Arc::clone(&shared);
             let is_ecore = worker_idx >= pcore_threads;
-            let handle = thread::Builder::new()
+            let handle = match thread::Builder::new()
                 .name(if is_ecore {
                     format!("selfware-gemma3-e{worker_idx}")
                 } else {
@@ -977,17 +982,41 @@ impl MatvecPool {
                             }
                         }
                     }
-                })
-                .expect("failed to spawn Gemma 3 matvec worker thread");
+                }) {
+                Ok(h) => h,
+                Err(err) => {
+                    shared.shutdown.store(true, Ordering::SeqCst);
+                    {
+                        let _g = shared
+                            .pcore_park_mu
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        shared.pcore_park_cv.notify_all();
+                    }
+                    {
+                        let _g = shared
+                            .ecore_park_mu
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        shared.ecore_park_cv.notify_all();
+                    }
+                    for h in workers {
+                        let _ = h.join();
+                    }
+                    anyhow::bail!(
+                        "failed to spawn Gemma 3 matvec worker thread {worker_idx}/{num_threads}: {err}"
+                    );
+                }
+            };
             workers.push(handle);
         }
 
-        Self {
+        Ok(Self {
             pcore_threads,
             num_threads,
             shared,
             workers,
-        }
+        })
     }
 
     /// Decide whether a matvec of `total_ops` MACs should wake Tier-1 E-core /
@@ -4543,6 +4572,9 @@ pub struct NativeGemma3Engine {
     router_vocab_shortlist_base: Option<Vec<u32>>,
     active_turn_shortlist: Vec<u32>,
     auto_device_selection: bool,
+    last_prefill_batches_executed: usize,
+    #[cfg(test)]
+    on_prefill_batch_complete: Option<Box<dyn FnMut(usize) + Send>>,
 }
 
 impl NativeGemma3Engine {
@@ -4893,7 +4925,7 @@ impl NativeGemma3Engine {
         let all_core_threads = resolve_native_all_core_thread_count(&config);
         let scratch = ScratchBuffers::new(&config, kv_cache.required_scratch_len());
         let prefill_scratch = PrefillBatchScratch::new();
-        let pool = MatvecPool::new(pcore_threads, all_core_threads);
+        let pool = MatvecPool::try_new(pcore_threads, all_core_threads)?;
         let model_id = config
             .model_name
             .as_deref()
@@ -5117,6 +5149,9 @@ impl NativeGemma3Engine {
             router_vocab_shortlist_base: None,
             active_turn_shortlist: Vec::new(),
             auto_device_selection: device_pref == ComputeDevicePreference::Auto,
+            last_prefill_batches_executed: 0,
+            #[cfg(test)]
+            on_prefill_batch_complete: None,
         };
 
         let mut best_auto_ms: Option<f64> = None;
@@ -8889,6 +8924,7 @@ impl NativeGemma3Engine {
         let mut offset = 0usize;
         while offset < token_ids.len() {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                self.reset_kv();
                 return Err(super::native_server::NativeInferenceError::Cancelled(
                     "request cancelled during prompt prefill".to_string(),
                 )
@@ -8913,7 +8949,19 @@ impl NativeGemma3Engine {
                     copy_metal_logits,
                 )?;
             }
+            self.last_prefill_batches_executed += 1;
+            #[cfg(test)]
+            if let Some(ref mut hook) = self.on_prefill_batch_complete {
+                hook(self.last_prefill_batches_executed);
+            }
             offset += chunk_len;
+        }
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            self.reset_kv();
+            return Err(super::native_server::NativeInferenceError::Cancelled(
+                "request cancelled during prompt prefill".to_string(),
+            )
+            .into());
         }
         Ok(())
     }
@@ -8988,10 +9036,14 @@ impl NativeGemma3Engine {
         logit_mask: &mut Option<GemmaLogitMaskFn<'_>>,
         prev_tok: Option<u32>,
     ) -> Result<u32> {
-        if let Some(best_id) = self.last_greedy_argmax.take() {
-            if opts.temperature <= 0.0 || !opts.temperature.is_finite() {
-                return Ok(best_id);
+        if logit_mask.is_none() {
+            if let Some(best_id) = self.last_greedy_argmax.take() {
+                if opts.temperature <= 0.0 || !opts.temperature.is_finite() {
+                    return Ok(best_id);
+                }
             }
+        } else {
+            self.last_greedy_argmax = None;
         }
         if let Some(md) = &mut self.metal_decode {
             if self
@@ -9161,7 +9213,8 @@ impl NativeGemma3Engine {
         // Configure fused greedy argmax:
         // - Vulkan Single-CB: 2-stage GPU ArgmaxF32Part1+Part2 with 4-byte u32 readback.
         // - CPU SIMD: fused parallel MatvecPool::matvec_argmax skipping 1.05 MiB logits store.
-        let use_greedy_argmax = (opts.temperature <= 0.0 || !opts.temperature.is_finite())
+        let use_greedy_argmax = logit_mask.is_none()
+            && (opts.temperature <= 0.0 || !opts.temperature.is_finite())
             && self.metal_decode.is_none()
             && (self.vulkan_decode.is_some()
                 || self.opencl_decode.is_some()
@@ -9186,6 +9239,7 @@ impl NativeGemma3Engine {
         // checkpoint so later queries with different user turns still reuse the prefix.
         let prefill_tokens_run = prompt_tokens - reuse_len;
         let prefill_start = Instant::now();
+        self.last_prefill_batches_executed = 0;
         let has_swa = reuse_prefix && self.kv_cache.min_swa_window().is_some();
         let sys_stop = if has_swa {
             self.find_gemma3_system_prefix_boundary(prompt, &prompt_ids)
@@ -9537,6 +9591,10 @@ impl NativeCausalModel for NativeGemma3Engine {
         grammar_mask: &mut FunctionGemmaCallGrammarMask,
         on_piece: &mut dyn FnMut(&str) -> bool,
     ) -> Option<Result<(NativeStreamResult, usize)>> {
+        let tok = self.tokenizer();
+        if !tokenizer_has_functiongemma_special_tokens(tok) || tok.eog_ids().is_empty() {
+            return None;
+        }
         let opts = NativeGenOptions {
             max_tokens,
             temperature,
@@ -9598,9 +9656,11 @@ impl NativeCausalModel for NativeGemma3Engine {
         grammar_mask: Option<&mut FunctionGemmaCallGrammarMask>,
         on_piece: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(NativeStreamResult, usize)> {
+        self.last_prefill_batches_executed = 0;
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            self.reset_kv();
             return Err(super::native_server::NativeInferenceError::Cancelled(
-                "cancelled before prefill".to_string(),
+                "request cancelled during prompt prefill".to_string(),
             )
             .into());
         }
@@ -9620,6 +9680,18 @@ impl NativeCausalModel for NativeGemma3Engine {
             on_piece(piece)
         };
         let outcome = if let Some(mask) = grammar_mask {
+            let tok = self.tokenizer();
+            if !tokenizer_has_functiongemma_special_tokens(tok) || tok.eog_ids().is_empty() {
+                return Err(
+                    super::native_server::NativeInferenceError::GrammarMaskFailed(
+                        super::native_server::GrammarMaskError::UnsupportedModel {
+                            model_id: self.model_id().to_string(),
+                            architecture: self.architecture().to_string(),
+                        },
+                    )
+                    .into(),
+                );
+            }
             let res = {
                 let mut mask_fn = |logits: &mut [f32], prev: Option<u32>| {
                     mask.apply_logits(logits, prev);
@@ -12256,5 +12328,205 @@ pub(super) mod tests {
         assert_eq!(cold_reused, 0);
         assert_eq!(warm_branch.token_ids, cold_branch.token_ids);
         assert_eq!(warm_branch.text, cold_branch.text);
+    }
+
+    #[test]
+    fn gemma3_cancels_after_first_prefill_batch_and_leaves_kv_consistent() {
+        let raw = build_micro_gemma3_bytes();
+        let gguf = GgufModelFile::from_bytes(raw).expect("parse micro gemma3 gguf");
+        let mut engine = NativeGemma3Engine::from_gguf_with_kv_and_device(
+            gguf,
+            128,
+            Some(KvPrecision::Q8_0),
+            ComputeDevicePreference::Cpu,
+            DEFAULT_METAL_MIN_BATCH_OPS,
+        )
+        .expect("init CPU micro-Gemma3");
+
+        assert!(NativeCausalModel::supports_native_prefill_cancellation(
+            &engine
+        ));
+
+        let mut noop = |_s: &str| true;
+        let _ = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "abcde",
+            1,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut noop,
+        )
+        .expect("seed prefix cache");
+        assert!(engine.cached_prefix_len() > 0);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_hook = Arc::clone(&cancel);
+        let observed_batches = Arc::new(AtomicUsize::new(0));
+        let observed_for_hook = Arc::clone(&observed_batches);
+        engine.on_prefill_batch_complete = Some(Box::new(move |batch_idx| {
+            observed_for_hook.fetch_add(1, Ordering::SeqCst);
+            if batch_idx == 1 {
+                cancel_for_hook.store(true, Ordering::SeqCst);
+            }
+        }));
+
+        let long_prompt = format!("abcde{}", "fghijklmnopq".repeat(3));
+        let uncached_tokens = engine
+            .tokenizer()
+            .encode(&long_prompt)
+            .len()
+            .saturating_sub(engine.cached_prefix_len());
+        assert!(
+            uncached_tokens > 2 * CPU_PREFILL_BATCH_SIZE,
+            "expected > 2 prefill batches, got {uncached_tokens} uncached tokens"
+        );
+
+        let err = NativeCausalModel::generate_streaming_cancellable(
+            &mut engine,
+            &long_prompt,
+            4,
+            0.0,
+            1,
+            1.0,
+            42,
+            true,
+            &cancel,
+            None,
+            &mut noop,
+        )
+        .expect_err("mid-prefill cancellation after batch 1 must abort");
+        assert!(
+            matches!(
+                err.downcast_ref::<crate::engine::native_server::NativeInferenceError>(),
+                Some(crate::engine::native_server::NativeInferenceError::Cancelled(msg))
+                    if msg == "request cancelled during prompt prefill"
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(cancel.load(Ordering::SeqCst));
+        assert_eq!(observed_batches.load(Ordering::SeqCst), 1);
+        assert_eq!(engine.last_prefill_batches_executed, 1);
+        assert_eq!(engine.cached_prefix_len(), 0);
+        assert_eq!(engine.kv_stats().seq_len, 0);
+
+        engine.on_prefill_batch_complete = None;
+        let opts = NativeGenOptions {
+            max_tokens: 3,
+            temperature: 0.0,
+            ..NativeGenOptions::default()
+        };
+        let recovered = engine
+            .generate("abcdefgh", &opts)
+            .expect("subsequent generation after mid-prefill cancellation must succeed");
+        assert!(!recovered.token_ids.is_empty());
+
+        // Single-batch (<= 16 tokens) / final-batch cancellation right after the last prefill batch
+        // MUST also return Err(Cancelled), emit zero decode pieces, and reset KV/prefix state.
+        let single_cancel = Arc::new(AtomicBool::new(false));
+        let single_cancel_hook = Arc::clone(&single_cancel);
+        let single_batches = Arc::new(AtomicUsize::new(0));
+        let single_batches_hook = Arc::clone(&single_batches);
+        engine.on_prefill_batch_complete = Some(Box::new(move |_batch_idx| {
+            single_batches_hook.fetch_add(1, Ordering::SeqCst);
+            single_cancel_hook.store(true, Ordering::SeqCst);
+        }));
+        let short_prompt = "abcdefghijkl";
+        assert!(
+            engine.tokenizer().encode(short_prompt).len() <= CPU_PREFILL_BATCH_SIZE,
+            "expected single-batch prompt"
+        );
+        let mut emitted_pieces = 0usize;
+        let mut count_piece = |_s: &str| {
+            emitted_pieces += 1;
+            true
+        };
+        let single_err = NativeCausalModel::generate_streaming_cancellable(
+            &mut engine,
+            short_prompt,
+            4,
+            0.0,
+            1,
+            1.0,
+            42,
+            true,
+            &single_cancel,
+            None,
+            &mut count_piece,
+        )
+        .expect_err("single/final-batch prefill cancellation must return Err(Cancelled)");
+        assert!(
+            matches!(
+                single_err.downcast_ref::<crate::engine::native_server::NativeInferenceError>(),
+                Some(crate::engine::native_server::NativeInferenceError::Cancelled(msg))
+                    if msg == "request cancelled during prompt prefill"
+            ),
+            "unexpected single-batch cancel error: {single_err:?}"
+        );
+        assert_eq!(single_batches.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            emitted_pieces, 0,
+            "must not enter decode after final-batch prefill cancel"
+        );
+        assert_eq!(engine.cached_prefix_len(), 0);
+        assert_eq!(engine.kv_stats().seq_len, 0);
+        engine.on_prefill_batch_complete = None;
+    }
+
+    #[test]
+    fn gemma3_shortlist_greedy_temp_zero_enforces_functiongemma_grammar_mask() {
+        let raw = build_micro_functiongemma_bytes_for_test();
+        let mut engine = NativeGemma3Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(raw).expect("open micro functiongemma"),
+            512,
+            Some(KvPrecision::F32),
+            ComputeDevicePreference::Cpu,
+            DEFAULT_METAL_MIN_BATCH_OPS,
+        )
+        .expect("init micro functiongemma");
+        let vocab_len = engine.tokenizer().vocab_size() as u32;
+        engine.set_router_vocab_shortlist((0..vocab_len).collect());
+
+        let vocab = engine
+            .functiongemma_grammar_vocab()
+            .expect("FunctionGemma grammar vocab must resolve");
+        let prompt =
+            "<bos><start_of_turn>user\nselect chip<end_of_turn>\n<start_of_turn>model\n<start_function_call>call:ping{query:<escape>";
+
+        for expected_chip in ["ping", "query"] {
+            let mut mask = FunctionGemmaCallGrammarMask::new_fast_chip(
+                Arc::clone(&vocab),
+                vec![expected_chip.to_string()],
+                2,
+            );
+            let cancel = AtomicBool::new(false);
+            let mut streamed = String::new();
+            let (res, _) = NativeCausalModel::generate_streaming_cancellable(
+                &mut engine,
+                prompt,
+                2,
+                0.0,
+                1,
+                1.0,
+                7,
+                false,
+                &cancel,
+                Some(&mut mask),
+                &mut |piece| {
+                    streamed.push_str(piece);
+                    true
+                },
+            )
+            .expect("shortlisted temp=0 grammar-masked generation must succeed");
+            assert!(
+                mask.stats().total_steps > 0,
+                "logit_mask must not be bypassed by greedy_argmax_only at temperature=0.0"
+            );
+            assert!(mask.mask_error().is_none());
+            assert_eq!(mask.selected_fast_chip(), Some(expected_chip));
+            assert_eq!(res.text, expected_chip);
+            assert_eq!(streamed, expected_chip);
+        }
     }
 }

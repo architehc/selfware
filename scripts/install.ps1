@@ -54,7 +54,8 @@ Options:
   -Sha256 <HEX>             Expected 64-char hex SHA-256 digest (highest precedence)
                             (env: SELFWARE_SHA256)
   -FromArchive <FILE>       Install offline from a pre-staged local .zip archive
-                            (env: SELFWARE_FROM_ARCHIVE)
+                            (requires -Sha256, -ChecksumsUrl, verified cosign
+                            .sig+.pem, or -AllowUnverified; env: SELFWARE_FROM_ARCHIVE)
   -ChecksumsUrl <URL>       URL to SHA256SUMS or .sha256 manifest (alias: -ChecksumUrl)
                             (env: SELFWARE_CHECKSUMS_URL)
   -BaseUrl <URL>            Direct release asset base URL (<BaseUrl>/<asset>)
@@ -64,8 +65,9 @@ Options:
   -Hotpatch                 Install selfware-windows-x86_64-hotpatch.zip (no GGUF weights)
   -DryRun                   Print resolved architecture, asset, URLs, and paths without downloading
   -NoModifyPath             Do not add -InstallDir to User PATH
-  -AllowUnverified          Allow install ONLY when no checksum source exists
-                            (a mismatched checksum ALWAYS fails closed)
+  -AllowUnverified          Allow install ONLY when no trusted checksum/signature
+                            source exists (env: SELFWARE_ALLOW_UNVERIFIED=1; a
+                            mismatched checksum ALWAYS fails closed)
   -AllowUnverifiedCosign    Skip cosign signature check ONLY when paired with an
                             explicit caller-pinned -Sha256 <64-hex>
   -Help                     Show this help message and exit
@@ -164,6 +166,7 @@ $cosignIdentityRegexp = if (-not [string]::IsNullOrWhiteSpace($env:SELFWARE_COSI
 } else {
     "^https://github\.com/$([regex]::Escape($Repo))/\.github/workflows/release\.yml@refs/(tags/v.+|heads/main)$"
 }
+$allowUnverifiedFlag = $AllowUnverified.IsPresent -or ($env:SELFWARE_ALLOW_UNVERIFIED -eq "1")
 $allowUnverifiedCosignFlag = $AllowUnverifiedCosign.IsPresent -or ($env:SELFWARE_ALLOW_UNVERIFIED_COSIGN -eq "1")
 $callerPinnedSha256 = $false
 
@@ -175,7 +178,7 @@ if (-not [string]::IsNullOrWhiteSpace($Sha256)) {
     $callerPinnedSha256 = $true
 }
 
-if ($allowUnverifiedCosignFlag -and [string]::IsNullOrWhiteSpace($FromArchive) -and (-not $callerPinnedSha256)) {
+if ($allowUnverifiedCosignFlag -and (-not $callerPinnedSha256)) {
     throw "-AllowUnverifiedCosign requires an explicit caller-pinned -Sha256 <64-hex> digest."
 }
 
@@ -196,10 +199,10 @@ if (-not [string]::IsNullOrWhiteSpace($FromArchive)) {
 if ($DryRun) {
     $checksumSource = if (-not [string]::IsNullOrWhiteSpace($Sha256)) {
         "explicit -Sha256 ($Sha256)"
-    } elseif (-not [string]::IsNullOrWhiteSpace($FromArchive)) {
-        "local -FromArchive ($FromArchive)"
     } elseif (-not [string]::IsNullOrWhiteSpace($ChecksumsUrl)) {
         "explicit -ChecksumsUrl ($ChecksumsUrl)"
+    } elseif (-not [string]::IsNullOrWhiteSpace($FromArchive)) {
+        "local -FromArchive ($FromArchive; requires cosign .sig+.pem or -AllowUnverified)"
     } else {
         "auto ($assetUrl.sha256 -> $releaseBase/SHA256SUMS -> $ApiUrl/repos/$Repo/releases/...)"
     }
@@ -631,19 +634,25 @@ try {
 
     $expectedSha = $null
     $checksumSource = $null
+    $callerTrustPin = $false
+    $localSidecarPresent = $false
     $archivePath = Join-Path $tmpDir $asset
 
     if (-not [string]::IsNullOrWhiteSpace($FromArchive)) {
-        if (-not (Test-Path -LiteralPath $FromArchive -PathType Leaf)) {
+        if (-not (Test-InstallEntryExists -LiteralPath $FromArchive)) {
             throw "-FromArchive file does not exist or is not a regular file: $FromArchive"
         }
         $fromArchiveItem = Get-Item -LiteralPath $FromArchive -Force -ErrorAction Stop
         if (Test-IsReparsePoint $fromArchiveItem) {
             throw "Refusing reparse point / symbolic link for -FromArchive: $FromArchive"
         }
+        if ($fromArchiveItem.PSIsContainer) {
+            throw "-FromArchive file does not exist or is not a regular file: $FromArchive"
+        }
         if (-not [string]::IsNullOrWhiteSpace($Sha256)) {
             $expectedSha = $Sha256
             $checksumSource = "explicit -Sha256"
+            $callerTrustPin = $true
         } elseif (-not [string]::IsNullOrWhiteSpace($ChecksumsUrl)) {
             try {
                 $manifestText = Get-WebText -Uri $ChecksumsUrl
@@ -655,12 +664,26 @@ try {
                 throw "Could not find a valid SHA-256 entry for '$asset' in '$ChecksumsUrl'."
             }
             $checksumSource = "explicit -ChecksumsUrl ($ChecksumsUrl)"
-        } elseif (Test-Path -LiteralPath "$FromArchive.sha256" -PathType Leaf) {
-            $localSidecarText = Get-Content -LiteralPath "$FromArchive.sha256" -Raw -Encoding UTF8
-            $expectedSha = Parse-ChecksumContent -Content $localSidecarText -AssetName $asset -AllowBare $true
-            if ($expectedSha) {
-                $checksumSource = "local sidecar ($FromArchive.sha256)"
+            $callerTrustPin = $true
+        } elseif (Test-InstallEntryExists -LiteralPath "$FromArchive.sha256") {
+            $localSidecarItem = Get-Item -LiteralPath "$FromArchive.sha256" -Force -ErrorAction Stop
+            if (Test-IsReparsePoint $localSidecarItem) {
+                throw "Refusing reparse point / symbolic link for local SHA-256 sidecar: $FromArchive.sha256"
             }
+            if ($localSidecarItem.PSIsContainer) {
+                throw "Local SHA-256 sidecar is not a regular file: $FromArchive.sha256"
+            }
+            $localSidecarPresent = $true
+            $localSidecarText = Get-Content -LiteralPath "$FromArchive.sha256" -Raw -Encoding UTF8
+            $expectedSha = if ($null -ne $localSidecarText) {
+                Parse-ChecksumContent -Content $localSidecarText -AssetName $asset -AllowBare $true
+            } else {
+                $null
+            }
+            if (-not $expectedSha) {
+                throw "Could not find a valid SHA-256 entry for '$asset' in local sidecar '$FromArchive.sha256'."
+            }
+            $checksumSource = "local sidecar ($FromArchive.sha256)"
         }
         [System.IO.File]::Copy($fromArchiveItem.FullName, $archivePath, $true)
     } else {
@@ -728,7 +751,7 @@ try {
         }
 
         if (-not $expectedSha) {
-            if ($AllowUnverified) {
+            if ($allowUnverifiedFlag) {
                 Write-Warning "No SHA-256 checksum source found for $asset; proceeding only because -AllowUnverified was passed."
             } else {
                 throw "No SHA-256 checksum found for $asset (checked -Sha256, -ChecksumsUrl, sidecar/SHA256SUMS, and GitHub API digest). Refusing to install unverified archive; pass -Sha256, -ChecksumsUrl, or -AllowUnverified."
@@ -747,7 +770,74 @@ try {
         Write-Host "Verified SHA-256 ($checksumSource): $actualSha"
     }
 
-    if ([string]::IsNullOrWhiteSpace($FromArchive)) {
+    if (-not [string]::IsNullOrWhiteSpace($FromArchive)) {
+        $cosignVerified = $false
+        $localSigSrc = "$FromArchive.sig"
+        $localPemSrc = "$FromArchive.pem"
+        if (Test-InstallEntryExists -LiteralPath $localSigSrc) {
+            $localSigItem = Get-Item -LiteralPath $localSigSrc -Force -ErrorAction Stop
+            if (Test-IsReparsePoint $localSigItem) {
+                throw "Refusing reparse point / symbolic link for cosign signature sidecar: $localSigSrc"
+            }
+        }
+        if (Test-InstallEntryExists -LiteralPath $localPemSrc) {
+            $localPemItem = Get-Item -LiteralPath $localPemSrc -Force -ErrorAction Stop
+            if (Test-IsReparsePoint $localPemItem) {
+                throw "Refusing reparse point / symbolic link for cosign certificate sidecar: $localPemSrc"
+            }
+        }
+        if ((Test-Path -LiteralPath $localSigSrc -PathType Leaf) -and (Test-Path -LiteralPath $localPemSrc -PathType Leaf)) {
+            $cosignCmd = Get-Command $cosignBin -ErrorAction SilentlyContinue
+            if ($allowUnverifiedCosignFlag) {
+                Write-Warning "Skipping local cosign signature verification because -AllowUnverifiedCosign was paired with explicit -Sha256 ($expectedSha)."
+            } elseif ($null -ne $cosignCmd) {
+                $sigPath = Join-Path $tmpDir "$asset.sig"
+                $pemPath = Join-Path $tmpDir "$asset.pem"
+                [System.IO.File]::Copy((Get-Item -LiteralPath $localSigSrc -Force).FullName, $sigPath, $true)
+                [System.IO.File]::Copy((Get-Item -LiteralPath $localPemSrc -Force).FullName, $pemPath, $true)
+                if (((Get-Item -LiteralPath $sigPath).Length -le 0) -or ((Get-Item -LiteralPath $pemPath).Length -le 0)) {
+                    throw "Empty local cosign signature or certificate sidecar ($localSigSrc / $localPemSrc); refusing to extract unverified archive."
+                }
+                $cosignArgs = @(
+                    "verify-blob",
+                    "--signature", $sigPath,
+                    "--certificate", $pemPath,
+                    "--certificate-oidc-issuer", $cosignOidcIssuer,
+                    "--certificate-identity-regexp", $cosignIdentityRegexp,
+                    $archivePath
+                )
+                $prevEap = $ErrorActionPreference
+                $ErrorActionPreference = "Continue"
+                try {
+                    $cosignOutput = & $cosignCmd.Source @cosignArgs 2>&1
+                    $cosignExit = $LASTEXITCODE
+                } finally {
+                    $ErrorActionPreference = $prevEap
+                }
+                if ($cosignExit -ne 0) {
+                    throw "Cosign cryptographic signature verification failed for $asset (expected OIDC issuer '$cosignOidcIssuer', identity '$cosignIdentityRegexp'): $($cosignOutput -join ' ')"
+                }
+                $cosignVerified = $true
+                Write-Host "Verified cosign keyless signature ($Repo)"
+            }
+        }
+
+        if ((-not $callerTrustPin) -and (-not $cosignVerified)) {
+            if ($allowUnverifiedFlag) {
+                if ($localSidecarPresent) {
+                    Write-Warning "Local sidecar ($FromArchive.sha256) matched, but -FromArchive '$asset' has no caller-pinned -Sha256/-ChecksumsUrl or verified cosign signature; proceeding unverified only because -AllowUnverified was passed."
+                } else {
+                    Write-Warning "Installing local -FromArchive '$asset' without SHA-256 trust pin or verified cosign signature; proceeding unverified only because -AllowUnverified was passed."
+                }
+            } else {
+                if ($localSidecarPresent) {
+                    throw "Refusing to install local archive '$FromArchive': unauthenticated local sidecar '$FromArchive.sha256' is not an independent trust root without verified cosign '$FromArchive.sig' + '$FromArchive.pem'. Pass an explicit -Sha256 <64-hex>, -ChecksumsUrl <URL>, stage valid .sig/.pem with cosign installed, or pass -AllowUnverified."
+                } else {
+                    throw "Refusing to install unverified local archive '$FromArchive' (-FromArchive): no -Sha256, -ChecksumsUrl, or verified cosign signature bundle ($FromArchive.sig + $FromArchive.pem) was provided. Pass -Sha256 <64-hex>, -ChecksumsUrl <URL>, or -AllowUnverified."
+                }
+            }
+        }
+    } else {
         $cosignCmd = Get-Command $cosignBin -ErrorAction SilentlyContinue
         if ($allowUnverifiedCosignFlag) {
             Write-Warning "Skipping cosign signature verification because -AllowUnverifiedCosign was paired with explicit -Sha256 ($expectedSha)."
@@ -772,13 +862,23 @@ try {
             if ((-not (Test-Path -LiteralPath $pemPath -PathType Leaf)) -or ((Get-Item -LiteralPath $pemPath).Length -le 0)) {
                 throw "Empty cosign keyless certificate ($pemUrl); refusing to extract unverified release archive."
             }
-            $cosignOutput = & $cosignCmd.Source verify-blob `
-                --signature $sigPath `
-                --certificate $pemPath `
-                --certificate-oidc-issuer $cosignOidcIssuer `
-                --certificate-identity-regexp $cosignIdentityRegexp `
-                $archivePath 2>&1
-            if ($LASTEXITCODE -ne 0) {
+            $cosignArgs = @(
+                "verify-blob",
+                "--signature", $sigPath,
+                "--certificate", $pemPath,
+                "--certificate-oidc-issuer", $cosignOidcIssuer,
+                "--certificate-identity-regexp", $cosignIdentityRegexp,
+                $archivePath
+            )
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $cosignOutput = & $cosignCmd.Source @cosignArgs 2>&1
+                $cosignExit = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            if ($cosignExit -ne 0) {
                 throw "Cosign cryptographic signature verification failed for $asset (expected OIDC issuer '$cosignOidcIssuer', identity '$cosignIdentityRegexp'): $($cosignOutput -join ' ')"
             }
             Write-Host "Verified cosign keyless signature ($Repo)"

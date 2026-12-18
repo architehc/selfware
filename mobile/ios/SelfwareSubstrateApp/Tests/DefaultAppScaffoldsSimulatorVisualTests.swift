@@ -178,7 +178,7 @@ final class DefaultAppScaffoldsSimulatorVisualTests: XCTestCase {
                     thermalThrottled: false,
                     viewportOverride: iphone17ProViewport,
                     appState: Binding(get: { v1State }, set: { v1State = $0 }),
-                    onDispatchAction: { _, _, _, _ in },
+                    onDispatchAction: { _, _, _, _, _ in },
                     onVoicePrompt: { _ in },
                     onRollback: { _ in }
                 )
@@ -213,7 +213,7 @@ final class DefaultAppScaffoldsSimulatorVisualTests: XCTestCase {
                     thermalThrottled: false,
                     viewportOverride: iphone17ProViewport,
                     appState: Binding(get: { v4State }, set: { v4State = $0 }),
-                    onDispatchAction: { _, _, _, _ in },
+                    onDispatchAction: { _, _, _, _, _ in },
                     onVoicePrompt: { _ in },
                     onRollback: { _ in }
                 )

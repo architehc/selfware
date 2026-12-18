@@ -769,7 +769,7 @@ final class SelfwareSubstrateSimulatorTests: XCTestCase {
                 bundle: gridBundle,
                 viewportOverride: vpMetrics,
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             )

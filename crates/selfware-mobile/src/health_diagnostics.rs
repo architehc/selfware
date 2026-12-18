@@ -2885,6 +2885,17 @@ pub trait PostQuantumRecoveryProvider {
         recovery_key_hex: &str,
         sealed: &str,
     ) -> Result<Zeroizing<Vec<u8>>, HealthDiagnosticsError>;
+
+    /// Verify and decrypt a sealed snapshot string while returning `Some(migrated_v2_envelope)`
+    /// whenever a legacy `v1` KDF envelope was upgraded to `pbkdf2-hmac-sha256-v2` (`P2 #10b`).
+    fn open_snapshot_with_migration(
+        &self,
+        recovery_key_hex: &str,
+        sealed: &str,
+    ) -> Result<(Zeroizing<Vec<u8>>, Option<String>), HealthDiagnosticsError> {
+        self.open_snapshot(recovery_key_hex, sealed)
+            .map(|pt| (pt, None))
+    }
 }
 
 /// Default pure-Rust [`PostQuantumRecoveryProvider`] using domain-separated
@@ -2965,6 +2976,25 @@ impl PostQuantumRecoveryProvider for HkdfSha256AesGcmPqAdapter {
     }
 
     fn open_snapshot(
+        &self,
+        recovery_key_hex: &str,
+        sealed: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, HealthDiagnosticsError> {
+        open_pq_recovery_snapshot_with_legacy_migration(recovery_key_hex, sealed).map(|(pt, _)| pt)
+    }
+
+    fn open_snapshot_with_migration(
+        &self,
+        recovery_key_hex: &str,
+        sealed: &str,
+    ) -> Result<(Zeroizing<Vec<u8>>, Option<String>), HealthDiagnosticsError> {
+        open_pq_recovery_snapshot_with_legacy_migration(recovery_key_hex, sealed)
+    }
+}
+
+impl HkdfSha256AesGcmPqAdapter {
+    /// Strictly verify and decrypt a `"pbkdf2-hmac-sha256-v2"` (`210,000` rounds) `SWPQ1` snapshot.
+    pub fn open_v2_snapshot_strict(
         &self,
         recovery_key_hex: &str,
         sealed: &str,
@@ -3117,7 +3147,7 @@ pub fn open_pq_recovery_snapshot_with_legacy_migration(
                     env.iterations, RECOVERY_PBKDF2_ITERATIONS
                 )));
             }
-            let pt = adapter.open_snapshot(recovery_key_hex, trimmed)?;
+            let pt = adapter.open_v2_snapshot_strict(recovery_key_hex, trimmed)?;
             return Ok((pt, None));
         }
         if env.kdf == LEGACY_PQ_SNAPSHOT_KDF_V1_ID {
@@ -3499,7 +3529,8 @@ impl EncryptedTimelineStore {
         recovery_key_hex: &str,
     ) -> Result<Value, HealthDiagnosticsError> {
         let sealed = extract_sealed_snapshot_str(snapshot_raw)?;
-        let plaintext = provider.open_snapshot(recovery_key_hex, &sealed)?;
+        let (plaintext, migrated_v2_snapshot) =
+            provider.open_snapshot_with_migration(recovery_key_hex, &sealed)?;
         let raw_items: Vec<Value> = serde_json::from_slice(&plaintext).map_err(|e| {
             HealthDiagnosticsError::Recovery(format!("corrupt decrypted snapshot JSON: {e}"))
         })?;
@@ -3574,12 +3605,19 @@ impl EncryptedTimelineStore {
         vault.save_data(HEALTH_APP_ID, &store)?;
 
         let canonical_sha = compute_canonical_input_sha256(&existing);
-        Ok(json!({
+        let mut resp = json!({
             "ok": true,
             "restored_count": restored_count,
             "canonical_input_sha256": canonical_sha,
+            "kdf_migrated_to_v2": migrated_v2_snapshot.is_some(),
             "egress_cloud_bytes": 0
-        }))
+        });
+        if let Some(migrated) = migrated_v2_snapshot {
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("migrated_snapshot".to_string(), Value::String(migrated));
+            }
+        }
+        Ok(resp)
     }
 }
 
@@ -3640,7 +3678,7 @@ impl DeterministicOverviewBuilder {
         }
 
         let (overview_text, inference_mode, prefill_tps, decode_tps) =
-            if neural.has_health_engine() && !neural.is_backgrounded() {
+            if neural.is_medgemma_execution_permitted() {
                 match neural.run_medgemma_deterministic(
                     &formatted_prompt,
                     256,
@@ -3840,7 +3878,7 @@ pub fn execute_health_interaction(
                 sanitize_metric(out.prefill_tps),
                 sanitize_metric(out.decode_tps),
             )
-        } else if neural.has_health_engine() && !neural.is_backgrounded() {
+        } else if neural.is_medgemma_execution_permitted() {
             let ev = classify_biomedical_evidence(&bounded_prompt);
             match neural.run_medgemma_deterministic(
                 &prompt_for_model,
@@ -3953,7 +3991,7 @@ pub fn build_capability_json(
     neural: &MobileNeuralRuntime,
 ) -> Value {
     let cap = MedGemmaCapabilityGate::assess(device_profile);
-    let inference_mode = if neural.has_health_engine() && !neural.is_backgrounded() {
+    let inference_mode = if neural.is_medgemma_execution_permitted() {
         InferenceMode::NeuralLive
     } else {
         InferenceMode::DeterministicFallback
@@ -8361,5 +8399,105 @@ mod tests {
                 .expect("open migrated v2"),
             b"legacy-v1-health-timeline-payload"
         );
+    }
+
+    #[test]
+    fn p2_10b_timeline_restore_snapshot_migrates_legacy_v1_swpq1_and_rejects_tamper() {
+        let dir = std::env::temp_dir().join(format!(
+            "sw_p2_10b_timeline_legacy_restore_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir temp dir");
+        let mut vault =
+            EncryptedVault::open_with_zeroizing_key(&dir, EncryptedVault::generate_device_key())
+                .expect("open vault");
+        let strong_key = [0x7du8; 32];
+        let recovery_key_hex = hex::encode(strong_key);
+        let records = vec![HealthTimelineRecord {
+            schema_version: HEALTH_TIMELINE_RECORD_SCHEMA_VERSION,
+            record_id: "rec_000001_a1b2c3d4".to_string(),
+            seq: 1,
+            canonical_header: "CALIBRATION[v1]|sex=unspecified".to_string(),
+            prompt_summary: "Blood pressure log 118/76".to_string(),
+            response_summary: "Educational summary only.".to_string(),
+            urgent_triggered: false,
+            evidence_items: Vec::new(),
+            input_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_string(),
+        }];
+        let plaintext = serde_json::to_vec(&records).expect("serialize timeline records");
+
+        let salt_v1 = [0x19u8; 16];
+        let nonce_v1 = [0x2bu8; 12];
+        let derived_v1 =
+            derive_legacy_v1_pq_snapshot_key(&strong_key, &salt_v1).expect("derive v1 key");
+        let cipher_v1 = Aes256Gcm::new((&*derived_v1).into());
+        let ct_v1 = cipher_v1
+            .encrypt(
+                Nonce::from_slice(&nonce_v1),
+                Payload {
+                    msg: &plaintext,
+                    aad: LEGACY_PQ_SNAPSHOT_AAD_V1,
+                },
+            )
+            .expect("encrypt legacy v1 timeline");
+        let legacy_colon = format!(
+            "SWPQ1:{}:{}:{}",
+            hex::encode(salt_v1),
+            hex::encode(nonce_v1),
+            hex::encode(&ct_v1)
+        );
+
+        let fips_provider = crate::pq_identity::Fips203Fips204PqRecoveryProvider;
+        let weak_hex = hex::encode([0u8; 32]);
+        assert!(EncryptedTimelineStore::restore_snapshot(
+            &mut vault,
+            PrivacyMode::SovereignDeviceOnly,
+            &fips_provider,
+            &legacy_colon,
+            &weak_hex
+        )
+        .is_err());
+
+        let mut tampered_ct = ct_v1.clone();
+        tampered_ct[0] ^= 0x55;
+        let tampered_wire = format!(
+            "SWPQ1:{}:{}:{}",
+            hex::encode(salt_v1),
+            hex::encode(nonce_v1),
+            hex::encode(&tampered_ct)
+        );
+        assert!(EncryptedTimelineStore::restore_snapshot(
+            &mut vault,
+            PrivacyMode::SovereignDeviceOnly,
+            &fips_provider,
+            &tampered_wire,
+            &recovery_key_hex
+        )
+        .is_err());
+
+        let restored = EncryptedTimelineStore::restore_snapshot(
+            &mut vault,
+            PrivacyMode::SovereignDeviceOnly,
+            &fips_provider,
+            &legacy_colon,
+            &recovery_key_hex,
+        )
+        .expect("restore legacy v1 SWPQ1 timeline snapshot");
+        assert_eq!(restored["ok"], true);
+        assert_eq!(restored["restored_count"], 1);
+        assert_eq!(restored["kdf_migrated_to_v2"], true);
+        let mig_str = restored["migrated_snapshot"]
+            .as_str()
+            .expect("migrated_snapshot present");
+        assert!(mig_str.starts_with("SWPQ1:{"));
+        assert_eq!(
+            EncryptedTimelineStore::list_records(&vault)
+                .expect("list records")
+                .len(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

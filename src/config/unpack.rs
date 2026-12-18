@@ -68,13 +68,8 @@ async fn probe_lmstudio() -> Option<DiscoveredEndpoint> {
         return None;
     }
 
-    let model_info = body.get("data")?.as_array()?.first()?;
-    let model = model_info
-        .get("id")?
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_string();
+    let models = body.get("data")?.as_array()?;
+    let (model_info, model) = select_openai_chat_model_entry(models)?;
 
     let context_length = model_info
         .get("max_model_len")
@@ -129,14 +124,7 @@ async fn probe_ollama() -> Option<DiscoveredEndpoint> {
         return None;
     }
 
-    let first = body.get("models")?.as_array()?.first()?;
-    let model = first
-        .get("name")
-        .or_else(|| first.get("model"))?
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_string();
+    let model = select_ollama_chat_model_from_tags(&body)?;
 
     let endpoint = "http://localhost:11434/v1".to_string();
     let context_length = infer_context_length(&model) as usize;
@@ -179,8 +167,7 @@ async fn probe_generic(port: u16) -> Option<DiscoveredEndpoint> {
         return None;
     }
     let models = body.get("data").and_then(|d| d.as_array())?;
-    let first = models.first()?;
-    let model = first.get("id")?.as_str()?.to_string();
+    let (first, model) = select_openai_chat_model_entry(models)?;
 
     if crate::boot::model::BOOT_PORT_RANGE.contains(&port)
         && !crate::boot::model::has_llama_model_entry_proof(first)
@@ -265,6 +252,175 @@ pub(crate) fn has_verified_local_boot_model() -> bool {
     }) || crate::boot::model::find_bundled_model().is_some()
 }
 
+/// Returns `true` when `model_id` is an embedding-only or reranker model slug
+/// (e.g. `nomic-embed-text:latest`, `mxbai-embed-large`, `bge-reranker-v2-m3`,
+/// `text-embedding-3-small`, `all-minilm`) that cannot serve `/v1/chat/completions`.
+pub(crate) fn is_non_chat_model_id(model_id: &str) -> bool {
+    let lower = model_id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let without_tag = lower.split(':').next().unwrap_or(&lower);
+    let stem = without_tag.rsplit('/').next().unwrap_or(without_tag);
+
+    lower.contains("nomic-embed")
+        || lower.contains("text-embedding")
+        || lower.contains("mxbai-embed")
+        || lower.contains("arctic-embed")
+        || lower.contains("embeddinggemma")
+        || lower.contains("jina-embeddings")
+        || lower.contains("jina-reranker")
+        || lower.contains("jina-colbert")
+        || lower.contains("bge-reranker")
+        || lower.contains("bge-m3")
+        || lower.contains("bge-small")
+        || lower.contains("bge-base")
+        || lower.contains("bge-large")
+        || lower.contains("all-minilm")
+        || lower.contains("multi-qa-minilm")
+        || lower.contains("paraphrase-multilingual")
+        || lower.contains("embed-english")
+        || lower.contains("embed-multilingual")
+        || (lower.contains("voyage-") && (lower.contains("embed") || lower.contains("rerank")))
+        || lower.contains("e5-small")
+        || lower.contains("e5-base")
+        || lower.contains("e5-large")
+        || lower.contains("multilingual-e5")
+        || lower.contains("gte-small")
+        || lower.contains("gte-base")
+        || lower.contains("gte-large")
+        || lower.contains("gte-qwen")
+        || lower.contains("reranker")
+        || lower.contains("-embed-text")
+        || lower.contains("_embed_text")
+        || stem.ends_with("-embed")
+        || stem.ends_with("_embed")
+        || stem.ends_with("-embedding")
+        || stem.ends_with("_embedding")
+        || stem.ends_with("-embeddings")
+        || stem.ends_with("_embeddings")
+        || stem.ends_with("-rerank")
+        || stem.ends_with("_rerank")
+}
+
+/// Returns `true` when either the model ID or provider metadata (`capabilities`,
+/// Ollama `details.family` / `details.families`, or `type` / `task`) marks the
+/// model as embedding-only or reranker-only rather than chat/completion-capable.
+pub(crate) fn is_non_chat_model_entry(model_id: &str, info: Option<&serde_json::Value>) -> bool {
+    if let Some(meta) = info {
+        if let Some(caps) = meta.get("capabilities").and_then(|v| v.as_array()) {
+            let cap_strs: Vec<String> = caps
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !cap_strs.is_empty() {
+                let has_chat_cap = cap_strs.iter().any(|c| {
+                    matches!(
+                        c.as_str(),
+                        "chat"
+                            | "completion"
+                            | "completions"
+                            | "tools"
+                            | "tool_use"
+                            | "text-generation"
+                    )
+                });
+                if has_chat_cap {
+                    return false;
+                }
+                let only_embed_or_rerank = cap_strs.iter().all(|c| {
+                    matches!(
+                        c.as_str(),
+                        "embedding" | "embeddings" | "rerank" | "reranker" | "feature-extraction"
+                    )
+                });
+                if only_embed_or_rerank {
+                    return true;
+                }
+            }
+        }
+
+        for field in ["type", "model_type", "task", "pipeline_tag"] {
+            if let Some(kind) = meta.get(field).and_then(|v| v.as_str()) {
+                let norm = kind.trim().to_ascii_lowercase();
+                if matches!(
+                    norm.as_str(),
+                    "embedding"
+                        | "embeddings"
+                        | "feature-extraction"
+                        | "sentence-similarity"
+                        | "rerank"
+                        | "reranker"
+                        | "text-ranking"
+                ) {
+                    return true;
+                }
+            }
+        }
+
+        if let Some(details) = meta.get("details") {
+            let is_encoder_only_family = |fam: &str| {
+                matches!(
+                    fam.trim().to_ascii_lowercase().as_str(),
+                    "bert" | "nomic-bert" | "xlm-roberta" | "roberta" | "mpnet" | "deberta"
+                )
+            };
+            if details
+                .get("family")
+                .and_then(|v| v.as_str())
+                .is_some_and(is_encoder_only_family)
+            {
+                return true;
+            }
+            if let Some(fams) = details.get("families").and_then(|v| v.as_array()) {
+                let fam_strs: Vec<&str> = fams.iter().filter_map(|v| v.as_str()).collect();
+                if !fam_strs.is_empty() && fam_strs.iter().copied().all(is_encoder_only_family) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    is_non_chat_model_id(model_id)
+}
+
+/// Pick the first chat-capable model from an Ollama `/api/tags` JSON payload,
+/// skipping embedding-only / reranker entries such as `nomic-embed-text:latest`.
+pub(crate) fn select_ollama_chat_model_from_tags(body: &serde_json::Value) -> Option<String> {
+    let entries = body.get("models")?.as_array()?;
+    entries.iter().find_map(|entry| {
+        if crate::boot::model::is_stub_json_value(entry) {
+            return None;
+        }
+        let name = entry
+            .get("name")
+            .or_else(|| entry.get("model"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        (!is_non_chat_model_entry(name, Some(entry))).then(|| name.to_string())
+    })
+}
+
+/// Pick the first chat-capable model entry from an OpenAI-compatible `/v1/models`
+/// `data` array, skipping stub entries and embedding/reranker-only models.
+pub(crate) fn select_openai_chat_model_entry(
+    models: &[serde_json::Value],
+) -> Option<(&serde_json::Value, String)> {
+    models.iter().find_map(|entry| {
+        if crate::boot::model::is_stub_json_value(entry) {
+            return None;
+        }
+        let id = entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        (!is_non_chat_model_entry(id, Some(entry))).then(|| (entry, id.to_string()))
+    })
+}
+
 fn is_multimodal(model: &str, info: &serde_json::Value) -> bool {
     if is_multimodal_by_name(model) {
         return true;
@@ -328,12 +484,15 @@ fn infer_context_length(model: &str) -> u64 {
 
 fn is_ollama_installed() -> bool {
     use crate::safety::process_env::SanitizedEnvExt;
-    std::process::Command::new("ollama")
-        .sanitized_env()
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    let mut cmd = std::process::Command::new("ollama");
+    cmd.sanitized_env().arg("--version");
+    crate::tools::process_guard::std_output_bounded_in_process_group(
+        &mut cmd,
+        std::time::Duration::from_secs(5),
+        64 * 1024,
+    )
+    .map(|o| o.status.success())
+    .unwrap_or(false)
 }
 
 fn is_lm_studio_installed() -> bool {
@@ -344,12 +503,15 @@ fn is_lm_studio_installed() -> bool {
     #[cfg(target_os = "linux")]
     {
         use crate::safety::process_env::SanitizedEnvExt;
-        std::process::Command::new("lmstudio")
-            .sanitized_env()
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        let mut cmd = std::process::Command::new("lmstudio");
+        cmd.sanitized_env().arg("--version");
+        crate::tools::process_guard::std_output_bounded_in_process_group(
+            &mut cmd,
+            std::time::Duration::from_secs(5),
+            64 * 1024,
+        )
+        .map(|o| o.status.success())
+        .unwrap_or(false)
             || std::path::Path::new("/opt/lmstudio/lmstudio").exists()
     }
     #[cfg(target_os = "windows")]
@@ -675,8 +837,27 @@ where
         }
     }
 
-    // ── Step 4: if we found a running server, auto-configure ────────────────
-    if let Some(best) = endpoints.first() {
+    // ── Step 4: if we found a running server, verify chat works & auto-configure
+    for best in &endpoints {
+        let cfg = AutoConfigurator::new(&best.endpoint, None);
+        let results = match cfg.run_tests(&best.model).await {
+            Ok(r) if r.chat_works => r,
+            Ok(_) => {
+                warn!(
+                    "Skipping discovered model '{}' at {} during unpack: basic chat completion probe failed",
+                    best.model, best.endpoint
+                );
+                continue;
+            }
+            Err(e) => {
+                warn!(
+                    "Skipping discovered endpoint {} (model '{}') during unpack: {e:#}",
+                    best.endpoint, best.model
+                );
+                continue;
+            }
+        };
+
         println!(
             "  {} Connected to {} at {} — model: {}",
             "✓".green(),
@@ -685,8 +866,9 @@ where
             best.model.bright_white()
         );
 
-        let cfg = AutoConfigurator::new(&best.endpoint, None);
-        let detected = cfg.generate_config(&best.model).await?;
+        let detected = cfg
+            .generate_config_with_results(&best.model, &results)
+            .await?;
 
         let user_set_context_length = provenance_is_user_set(config, "context_length");
         let user_set_max_tokens = provenance_is_user_set(config, "max_tokens");

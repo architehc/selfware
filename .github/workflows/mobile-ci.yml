@@ -11,6 +11,7 @@ on:
       - "src/engine/**"
       - "src/evolve/server/device_mesh.rs"
       - "src/cli/mobile_cmd.rs"
+      - "src/agent/tool_dispatch/**"
       - "formal/**"
       - "scripts/*mobile*"
       - "scripts/tests/*mobile*"
@@ -31,6 +32,7 @@ on:
       - "src/engine/**"
       - "src/evolve/server/device_mesh.rs"
       - "src/cli/mobile_cmd.rs"
+      - "src/agent/tool_dispatch/**"
       - "formal/**"
       - "scripts/*mobile*"
       - "scripts/tests/*mobile*"
@@ -111,6 +113,13 @@ jobs:
       - name: Run unit tests on selfware-mobile
         run: cargo test -p selfware-mobile --verbose
 
+      - name: Run desktop DeviceMeshHub, CLI mobile, and mesh approval-origination tests
+        run: |
+          set -euo pipefail
+          cargo test --lib evolve::server::device_mesh
+          cargo test --lib cli::mobile_cmd
+          cargo test --lib agent::tool_dispatch::tests::e2e_normal_mode_agent_originates_mesh_approvals
+
       - name: Verify 146 C99 FFI exports, 146 JNI exports, and iOS >= 17.0 deployment target parity
         run: |
           set -euo pipefail
@@ -185,14 +194,26 @@ jobs:
               return re.sub(r"//[^\n]*", "", src)
 
           c_hdr_raw = pathlib.Path("crates/selfware-mobile/include/selfware_mobile.h").read_text(encoding="utf-8")
-          c_hdr_syms = re.findall(r"\b(sw_mobile_[a-z0-9_]+)\s*\(", strip_c_comments(c_hdr_raw))
+          c_hdr_clean = strip_c_comments(c_hdr_raw)
+          c_hdr_syms = re.findall(r"\b(sw_mobile_[a-z0-9_]+)\s*\(", c_hdr_clean)
 
           swift_hdr_raw = pathlib.Path(
               "mobile/ios/SelfwareSubstrate/Sources/CSelfwareMobile/include/c_selfware_mobile.h"
           ).read_text(encoding="utf-8")
           fallback_idx = swift_hdr_raw.find("#ifndef SELFWARE_MOBILE_HEADER_INCLUDED")
           swift_slice = swift_hdr_raw[fallback_idx:] if fallback_idx != -1 else swift_hdr_raw
-          swift_hdr_syms = re.findall(r"\b(sw_mobile_[a-z0-9_]+)\s*\(", strip_c_comments(swift_slice))
+          swift_hdr_clean = strip_c_comments(swift_slice)
+          swift_hdr_syms = re.findall(r"\b(sw_mobile_[a-z0-9_]+)\s*\(", swift_hdr_clean)
+
+          cb_v2_pat = re.compile(
+              r"\btypedef\s+int32_t\s*\(\s*\*\s*SwMobileTokenCallbackV2\s*\)\s*"
+              r"\(\s*const\s+char\s*\*\s*token_utf8\s*,\s*void\s*\*\s*user_data\s*\)\s*;"
+          )
+          bool_cb_pat = re.compile(r"\btypedef\s+(?:bool|_Bool)\s*\(\s*\*\s*SwMobileTokenCallbackV2\s*\)")
+          for h_label, h_clean in (("selfware_mobile.h", c_hdr_clean), ("c_selfware_mobile.h", swift_hdr_clean)):
+              if bool_cb_pat.search(h_clean) or not cb_v2_pat.search(h_clean):
+                  print(f"Error: {h_label} missing exact int32_t SwMobileTokenCallbackV2 typedef", file=sys.stderr)
+                  sys.exit(1)
 
           rust_syms = []
           for rs_path in sorted(pathlib.Path("crates/selfware-mobile/src").rglob("*.rs")):
@@ -391,6 +412,7 @@ jobs:
                       "verified": True,
                       "executed_tests": total_passed,
                       "passed_tests": total_passed,
+                      "failed_tests": 0,
                       "failures": 0,
                       "errors": 0,
                       "skipped_tests": 0,
@@ -437,9 +459,6 @@ jobs:
             -destination 'generic/platform=iOS Simulator' \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            DEAD_CODE_STRIPPING=NO \
-            ENABLE_DEBUG_DYLIB=NO \
-            'OTHER_LDFLAGS=$(inherited) -Wl,-export_dynamic -Wl,-force_load,$(PROJECT_DIR)/Frameworks/SelfwareCore.xcframework/ios-arm64-simulator/libselfware_mobile.a' \
             build
 
       - name: Verify SelfwareCore.xcframework and linked iOS App binary export all 146 sw_mobile_* C99 symbols
@@ -593,6 +612,7 @@ jobs:
               "simulator_udid": sim_udid,
               "executed_tests": sum(counts.values()),
               "passed_tests": sum(counts.values()),
+              "failed_tests": 0,
               "failures": 0,
               "errors": 0,
               "skipped_tests": 0,
@@ -607,15 +627,18 @@ jobs:
       - name: Emit and verify SHA-256 receipt for SelfwareCore.xcframework
         run: |
           set -euo pipefail
+          test -n "${XCFRAMEWORK_SHA256:-}"
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --emit-receipt build/ios_xcframework_receipt.json \
             --artifact xcframework=build/SelfwareCore.xcframework \
+            --expected-artifact-sha256 "xcframework=${XCFRAMEWORK_SHA256}" \
             --derive-outcomes-from-json ios_swiftpm_tests=build/ios_swiftpm_test_evidence.json \
             --derive-outcomes-from-json ios_simulator_tests=build/ios_validation_evidence.json
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --verify-receipt build/ios_xcframework_receipt.json \
             --required-artifacts xcframework \
-            --artifact xcframework=build/SelfwareCore.xcframework
+            --artifact xcframework=build/SelfwareCore.xcframework \
+            --expected-artifact-sha256 "xcframework=${XCFRAMEWORK_SHA256}"
 
       - name: Upload SelfwareCore.xcframework and XcodeGen project artifacts
         uses: actions/upload-artifact@v4
@@ -628,6 +651,22 @@ jobs:
             build/ios_validation_evidence.json
             mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj
           if-no-files-found: error
+
+      - name: Clean up generated XcodeGen .xcodeproj and staged Frameworks from working tree
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -rf mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj
+          rm -rf mobile/ios/SelfwareSubstrateApp/Frameworks/SelfwareCore.xcframework
+          rmdir mobile/ios/SelfwareSubstrateApp/Frameworks 2>/dev/null || true
+          if [ -n "$(git status --porcelain -- mobile/ios/SelfwareSubstrateApp)" ]; then
+            echo "Error: mobile/ios/SelfwareSubstrateApp left dirty after XcodeGen iOS CI job (fail-closed):" >&2
+            git status --short mobile/ios/SelfwareSubstrateApp >&2
+            exit 1
+          fi
+          python3 scripts/verify_mobile_artifact_bound_evidence.py \
+            --check-repo-contracts \
+            --require-package-swift-ios17
 
   android-arm64-aar:
     name: Build Android arm64-v8a Native Library & Sideloadable APK
@@ -930,17 +969,7 @@ jobs:
           unzip -l "$APK_SRC" | grep -E "lib/arm64-v8a/libselfware_mobile"
           cp "$APK_SRC" selfware-substrate-arm64-debug.apk
           cp "$TEST_APK_SRC" selfware-substrate-arm64-debug-androidTest.apk
-          python3 scripts/verify_mobile_artifact_bound_evidence.py \
-            --emit-receipt android_apk_build_receipt.json \
-            --artifact apk=selfware-substrate-arm64-debug.apk \
-            --artifact android_test_apk=selfware-substrate-arm64-debug-androidTest.apk \
-            --derive-outcomes-from-junit android_jvm_unit_tests=mobile/android/SelfwareSubstrate/app/build/test-results/testDebugUnitTest
-          python3 scripts/verify_mobile_artifact_bound_evidence.py \
-            --verify-receipt android_apk_build_receipt.json \
-            --required-artifacts apk,android_test_apk \
-            --artifact apk=selfware-substrate-arm64-debug.apk \
-            --artifact android_test_apk=selfware-substrate-arm64-debug-androidTest.apk
-          python3 - "$APK_SRC" "$TEST_APK_SRC" <<'PY'
+          SHA_PAIR="$(python3 - "$APK_SRC" "$TEST_APK_SRC" <<'PY'
           import json, pathlib, subprocess, sys
           apk_src, test_apk_src = sys.argv[1], sys.argv[2]
           def measure(p: str) -> dict:
@@ -967,8 +996,27 @@ jobs:
               },
           }
           pathlib.Path("android_apk_sha256_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-          print(f"Bound APK SHA-256: apk={staged_apk_info['sha256']} androidTest={staged_test_info['sha256']}")
+          print(f"{staged_apk_info['sha256']}|{staged_test_info['sha256']}")
           PY
+          )"
+          IFS='|' read -r STAGED_APK_SHA256 STAGED_TEST_APK_SHA256 <<< "$SHA_PAIR"
+          echo "Bound APK SHA-256: apk=${STAGED_APK_SHA256} androidTest=${STAGED_TEST_APK_SHA256}"
+          python3 scripts/verify_mobile_artifact_bound_evidence.py \
+            --emit-receipt android_apk_build_receipt.json \
+            --artifact apk=selfware-substrate-arm64-debug.apk \
+            --artifact android_test_apk=selfware-substrate-arm64-debug-androidTest.apk \
+            --expected-artifact-sha256 "apk=${STAGED_APK_SHA256}" \
+            --expected-artifact-sha256 "android_test_apk=${STAGED_TEST_APK_SHA256}" \
+            --upstream-apk-manifest android_apk_sha256_manifest.json \
+            --derive-outcomes-from-junit android_jvm_unit_tests=mobile/android/SelfwareSubstrate/app/build/test-results/testDebugUnitTest
+          python3 scripts/verify_mobile_artifact_bound_evidence.py \
+            --verify-receipt android_apk_build_receipt.json \
+            --required-artifacts apk,android_test_apk \
+            --artifact apk=selfware-substrate-arm64-debug.apk \
+            --artifact android_test_apk=selfware-substrate-arm64-debug-androidTest.apk \
+            --expected-artifact-sha256 "apk=${STAGED_APK_SHA256}" \
+            --expected-artifact-sha256 "android_test_apk=${STAGED_TEST_APK_SHA256}" \
+            --upstream-apk-manifest android_apk_sha256_manifest.json
           ls -lh selfware-substrate-arm64-debug.apk selfware-substrate-arm64-debug-androidTest.apk android_apk_build_receipt.json android_apk_sha256_manifest.json
 
       - name: Upload Android arm64-v8a native library artifacts
@@ -1029,30 +1077,28 @@ jobs:
             --check-repo-contracts \
             --require-package-swift-ios17 \
             > build/evidence/repo_contracts_evidence.json
-          python3 scripts/verify_mobile_artifact_bound_evidence.py \
-            --verify-receipt staged-ios/build/ios_xcframework_receipt.json \
-            --required-artifacts xcframework \
-            --artifact xcframework=staged-ios/build/SelfwareCore.xcframework
-          python3 scripts/verify_mobile_artifact_bound_evidence.py \
-            --verify-receipt staged-android-apk/android_apk_build_receipt.json \
-            --required-artifacts apk,android_test_apk \
-            --artifact apk=staged-android-apk/selfware-substrate-arm64-debug.apk \
-            --artifact android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk
-          python3 - <<'PY'
+          SHAS_TRIPLE="$(python3 - <<'PY'
           import json, pathlib, subprocess, sys
           manifest_path = pathlib.Path("staged-android-apk/android_apk_sha256_manifest.json")
+          ios_val_path = pathlib.Path("staged-ios/build/ios_validation_evidence.json")
           if not manifest_path.is_file():
               print("Error: missing android_apk_sha256_manifest.json (fail-closed)", file=sys.stderr)
               sys.exit(1)
+          if not ios_val_path.is_file():
+              print("Error: missing staged-ios/build/ios_validation_evidence.json (fail-closed)", file=sys.stderr)
+              sys.exit(1)
           manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
           arts = manifest.get("artifacts") or {}
-          for key, filename in (
-              ("apk", "staged-android-apk/selfware-substrate-arm64-debug.apk"),
-              ("android_test_apk", "staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk"),
+          ios_val = json.loads(ios_val_path.read_text(encoding="utf-8"))
+          ios_arts = ios_val.get("artifacts") or {}
+          found = {}
+          for key, expected, filename in (
+              ("apk", ((arts.get("apk") or {}).get("sha256") or "").strip().lower(), "staged-android-apk/selfware-substrate-arm64-debug.apk"),
+              ("android_test_apk", ((arts.get("android_test_apk") or {}).get("sha256") or "").strip().lower(), "staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk"),
+              ("xcframework", ((ios_arts.get("xcframework") or {}).get("sha256") or "").strip().lower(), "staged-ios/build/SelfwareCore.xcframework"),
           ):
-              expected = ((arts.get(key) or {}).get("sha256") or "").strip().lower()
               if len(expected) != 64:
-                  print(f"Error: missing expected SHA-256 for {key} in manifest", file=sys.stderr)
+                  print(f"Error: missing expected SHA-256 for {key}", file=sys.stderr)
                   sys.exit(1)
               measured = json.loads(
                   subprocess.check_output([sys.executable, "scripts/mobile_device_matrix.py", "hash-artifact", filename], text=True)
@@ -1063,8 +1109,27 @@ jobs:
                       file=sys.stderr,
                   )
                   sys.exit(1)
-              print(f"Verified downloaded {key} SHA-256: {expected}")
+              found[key] = expected
+          print(f"{found['apk']}|{found['android_test_apk']}|{found['xcframework']}")
           PY
+          )"
+          IFS='|' read -r EXPECTED_APK_SHA256 EXPECTED_TEST_APK_SHA256 EXPECTED_XCFW_SHA256 <<< "$SHAS_TRIPLE"
+          echo "EXPECTED_APK_SHA256=${EXPECTED_APK_SHA256}" >> "$GITHUB_ENV"
+          echo "EXPECTED_TEST_APK_SHA256=${EXPECTED_TEST_APK_SHA256}" >> "$GITHUB_ENV"
+          echo "EXPECTED_XCFW_SHA256=${EXPECTED_XCFW_SHA256}" >> "$GITHUB_ENV"
+          python3 scripts/verify_mobile_artifact_bound_evidence.py \
+            --verify-receipt staged-ios/build/ios_xcframework_receipt.json \
+            --required-artifacts xcframework \
+            --artifact xcframework=staged-ios/build/SelfwareCore.xcframework \
+            --expected-artifact-sha256 "xcframework=${EXPECTED_XCFW_SHA256}"
+          python3 scripts/verify_mobile_artifact_bound_evidence.py \
+            --verify-receipt staged-android-apk/android_apk_build_receipt.json \
+            --required-artifacts apk,android_test_apk \
+            --artifact apk=staged-android-apk/selfware-substrate-arm64-debug.apk \
+            --artifact android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk \
+            --expected-artifact-sha256 "apk=${EXPECTED_APK_SHA256}" \
+            --expected-artifact-sha256 "android_test_apk=${EXPECTED_TEST_APK_SHA256}" \
+            --upstream-apk-manifest staged-android-apk/android_apk_sha256_manifest.json
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -1187,6 +1252,9 @@ jobs:
       - name: Verify non-zero connected instrumentation results and emit unified MS8 artifact-bound CI receipt
         run: |
           set -euo pipefail
+          test -n "${EXPECTED_APK_SHA256:-}"
+          test -n "${EXPECTED_TEST_APK_SHA256:-}"
+          test -n "${EXPECTED_XCFW_SHA256:-}"
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --parse-am-instrument-log build/evidence/android_emulator_instrument.log \
             --write-instrument-junit-xml build/evidence/connected-junit/TEST-installed-artifact-androidTest.xml \
@@ -1195,24 +1263,36 @@ jobs:
             --pre-test-device-sha256 build/evidence/on_device_pre_test_sha256.json \
             --post-test-device-sha256 build/evidence/on_device_post_test_sha256.json \
             --artifact apk=staged-android-apk/selfware-substrate-arm64-debug.apk \
-            --artifact android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk
+            --artifact android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk \
+            --expected-artifact-sha256 "apk=${EXPECTED_APK_SHA256}" \
+            --expected-artifact-sha256 "android_test_apk=${EXPECTED_TEST_APK_SHA256}"
 
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --verify-receipt staged-android-apk/android_apk_build_receipt.json \
             --required-artifacts apk,android_test_apk \
             --artifact apk=staged-android-apk/selfware-substrate-arm64-debug.apk \
-            --artifact android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk
+            --artifact android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk \
+            --expected-artifact-sha256 "apk=${EXPECTED_APK_SHA256}" \
+            --expected-artifact-sha256 "android_test_apk=${EXPECTED_TEST_APK_SHA256}" \
+            --upstream-apk-manifest staged-android-apk/android_apk_sha256_manifest.json
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --verify-receipt staged-ios/build/ios_xcframework_receipt.json \
             --required-artifacts xcframework \
-            --artifact xcframework=staged-ios/build/SelfwareCore.xcframework
+            --artifact xcframework=staged-ios/build/SelfwareCore.xcframework \
+            --expected-artifact-sha256 "xcframework=${EXPECTED_XCFW_SHA256}"
 
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
             --emit-receipt build/evidence/mobile_ci_artifact_bound_receipt.json \
             --artifact apk=staged-android-apk/selfware-substrate-arm64-debug.apk \
             --artifact android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk \
             --artifact xcframework=staged-ios/build/SelfwareCore.xcframework \
+            --expected-artifact-sha256 "apk=${EXPECTED_APK_SHA256}" \
+            --expected-artifact-sha256 "android_test_apk=${EXPECTED_TEST_APK_SHA256}" \
+            --expected-artifact-sha256 "xcframework=${EXPECTED_XCFW_SHA256}" \
+            --upstream-apk-manifest staged-android-apk/android_apk_sha256_manifest.json \
             --derive-outcomes-from-json repo_abi_and_version_contracts=build/evidence/repo_contracts_evidence.json \
+            --derive-outcomes-from-json ios_swiftpm_tests=staged-ios/build/ios_swiftpm_test_evidence.json \
+            --derive-outcomes-from-json ios_simulator_tests=staged-ios/build/ios_validation_evidence.json \
             --derive-outcomes-from-json ios_swiftpm_and_simulator_tests=staged-ios/build/ios_xcframework_receipt.json \
             --derive-outcomes-from-json android_jvm_unit_tests=staged-android-apk/android_apk_build_receipt.json \
             --derive-outcomes-from-json android_connected_emulator_tests=build/evidence/android_connected_test_evidence.json \
@@ -1223,7 +1303,11 @@ jobs:
             --required-artifacts apk,android_test_apk,xcframework \
             --artifact apk=staged-android-apk/selfware-substrate-arm64-debug.apk \
             --artifact android_test_apk=staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk \
-            --artifact xcframework=staged-ios/build/SelfwareCore.xcframework
+            --artifact xcframework=staged-ios/build/SelfwareCore.xcframework \
+            --expected-artifact-sha256 "apk=${EXPECTED_APK_SHA256}" \
+            --expected-artifact-sha256 "android_test_apk=${EXPECTED_TEST_APK_SHA256}" \
+            --expected-artifact-sha256 "xcframework=${EXPECTED_XCFW_SHA256}" \
+            --upstream-apk-manifest staged-android-apk/android_apk_sha256_manifest.json
 
       - name: Upload artifact-bound mobile CI evidence receipt, connected XML reports, and emulator log
         uses: actions/upload-artifact@v4

@@ -64,6 +64,28 @@ impl SelfwareExtension {
         external_candidates: &[String],
         exists_fn: impl Fn(&str) -> bool,
     ) -> std::result::Result<ResolvedBinary, String> {
+        self.resolve_binary_with_fs(
+            worktree_root,
+            command_path,
+            settings,
+            which_fn,
+            external_candidates,
+            exists_fn,
+            host_unix_fs_is_case_insensitive(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_binary_with_fs(
+        &mut self,
+        worktree_root: &str,
+        command_path: Option<&str>,
+        settings: Option<&serde_json::Value>,
+        which_fn: impl FnOnce() -> Option<String>,
+        external_candidates: &[String],
+        exists_fn: impl Fn(&str) -> bool,
+        unix_case_insensitive: bool,
+    ) -> std::result::Result<ResolvedBinary, String> {
         if let Err(err) = validate_worktree_root(worktree_root) {
             self.cached_worktree_root = None;
             self.cached_binary_path = None;
@@ -81,10 +103,20 @@ impl SelfwareExtension {
             .or_else(|| binary_path_from_settings(settings));
 
         if let Some(path) = explicit_path {
-            if !is_safe_trusted_binary_path(&path, worktree_root, allow_worktree_binary) {
+            if !is_safe_trusted_binary_path_for_fs(
+                &path,
+                worktree_root,
+                allow_worktree_binary,
+                unix_case_insensitive,
+            ) {
                 return Err(untrusted_binary_path_error(&path, worktree_root));
             }
-            let cacheable = is_safe_trusted_binary_path(&path, worktree_root, false);
+            let cacheable = is_safe_trusted_binary_path_for_fs(
+                &path,
+                worktree_root,
+                false,
+                unix_case_insensitive,
+            );
             if cacheable {
                 self.cached_binary_path = Some(path.clone());
             } else {
@@ -94,7 +126,12 @@ impl SelfwareExtension {
         }
 
         if let Some(cached) = &self.cached_binary_path {
-            if is_safe_trusted_binary_path(cached, worktree_root, false) {
+            if is_safe_trusted_binary_path_for_fs(
+                cached,
+                worktree_root,
+                false,
+                unix_case_insensitive,
+            ) {
                 return Ok(ResolvedBinary {
                     path: cached.clone(),
                     cacheable: true,
@@ -103,7 +140,13 @@ impl SelfwareExtension {
             self.cached_binary_path = None;
         }
 
-        let resolved = pick_binary(worktree_root, which_fn(), external_candidates, exists_fn)?;
+        let resolved = pick_binary_for_fs(
+            worktree_root,
+            which_fn(),
+            external_candidates,
+            exists_fn,
+            unix_case_insensitive,
+        )?;
         if resolved.cacheable {
             self.cached_binary_path = Some(resolved.path.clone());
         }
@@ -134,6 +177,25 @@ impl SelfwareExtension {
         external_candidates: &[String],
         exists_fn: impl Fn(&str) -> bool,
     ) -> std::result::Result<ResolvedBinary, String> {
+        self.resolve_project_binary_with_fs(
+            worktree_present,
+            command_path,
+            settings,
+            external_candidates,
+            exists_fn,
+            host_unix_fs_is_case_insensitive(),
+        )
+    }
+
+    fn resolve_project_binary_with_fs(
+        &mut self,
+        worktree_present: bool,
+        command_path: Option<&str>,
+        settings: Option<&serde_json::Value>,
+        external_candidates: &[String],
+        exists_fn: impl Fn(&str) -> bool,
+        unix_case_insensitive: bool,
+    ) -> std::result::Result<ResolvedBinary, String> {
         let allow_worktree_binary = allow_worktree_binary_from_settings(settings);
         let explicit_path = command_path
             .map(str::to_string)
@@ -144,10 +206,20 @@ impl SelfwareExtension {
             validate_worktree_root(&worktree_root)?;
 
             if let Some(path) = explicit_path {
-                if !is_safe_trusted_binary_path(&path, &worktree_root, allow_worktree_binary) {
+                if !is_safe_trusted_binary_path_for_fs(
+                    &path,
+                    &worktree_root,
+                    allow_worktree_binary,
+                    unix_case_insensitive,
+                ) {
                     return Err(untrusted_binary_path_error(&path, &worktree_root));
                 }
-                let cacheable = is_safe_trusted_binary_path(&path, &worktree_root, false);
+                let cacheable = is_safe_trusted_binary_path_for_fs(
+                    &path,
+                    &worktree_root,
+                    false,
+                    unix_case_insensitive,
+                );
                 if cacheable {
                     self.cached_binary_path = Some(path.clone());
                 } else {
@@ -157,7 +229,12 @@ impl SelfwareExtension {
             }
 
             if let Some(cached) = &self.cached_binary_path {
-                if is_safe_trusted_binary_path(cached, &worktree_root, false) {
+                if is_safe_trusted_binary_path_for_fs(
+                    cached,
+                    &worktree_root,
+                    false,
+                    unix_case_insensitive,
+                ) {
                     return Ok(ResolvedBinary {
                         path: cached.clone(),
                         cacheable: true,
@@ -166,7 +243,13 @@ impl SelfwareExtension {
                 self.cached_binary_path = None;
             }
 
-            let resolved = pick_binary(&worktree_root, None, external_candidates, exists_fn)?;
+            let resolved = pick_binary_for_fs(
+                &worktree_root,
+                None,
+                external_candidates,
+                exists_fn,
+                unix_case_insensitive,
+            )?;
             if resolved.cacheable {
                 self.cached_binary_path = Some(resolved.path.clone());
             }
@@ -541,11 +624,30 @@ fn parse_abs_path(raw: &str, reject_dotdot: bool) -> Option<NormalizedAbsPath> {
     Some(NormalizedAbsPath { root, segments })
 }
 
-fn is_path_inside_or_equal(candidate: &NormalizedAbsPath, worktree: &NormalizedAbsPath) -> bool {
+fn host_unix_fs_is_case_insensitive() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let (os, _) = zed::current_platform();
+        matches!(os, zed::Os::Mac | zed::Os::Windows)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        cfg!(any(target_os = "macos", target_os = "windows"))
+    }
+}
+
+fn is_path_inside_or_equal(
+    candidate: &NormalizedAbsPath,
+    worktree: &NormalizedAbsPath,
+    unix_case_insensitive: bool,
+) -> bool {
     let case_insensitive = match (&candidate.root, &worktree.root) {
-        (PathRootKind::Unix, PathRootKind::Unix) => false,
+        (PathRootKind::Unix, PathRootKind::Unix) => unix_case_insensitive,
         (PathRootKind::WindowsDrive(c_drive), PathRootKind::WindowsDrive(w_drive)) => {
-            c_drive == w_drive
+            if c_drive != w_drive {
+                return false;
+            }
+            true
         }
         (PathRootKind::WindowsUnc, PathRootKind::WindowsUnc)
         | (PathRootKind::Unix, PathRootKind::WindowsUnc) => true,
@@ -562,7 +664,7 @@ fn is_path_inside_or_equal(candidate: &NormalizedAbsPath, worktree: &NormalizedA
         .zip(candidate.segments.iter())
         .all(|(w, c)| {
             if case_insensitive {
-                w.to_lowercase() == c.to_lowercase()
+                w.eq_ignore_ascii_case(c) || w.to_lowercase() == c.to_lowercase()
             } else {
                 w == c
             }
@@ -621,10 +723,25 @@ fn is_valid_executable_abs_path(candidate: &str) -> bool {
 /// Rejects empty strings, bare `"selfware"`, relative paths, any path containing `..`
 /// segments, bare filesystem roots, empty or non-absolute `worktree_root`, and any path
 /// inside or equal to `worktree_root` unless `allow_worktree_binary` is explicitly `true`.
+#[cfg(test)]
 pub(crate) fn is_safe_trusted_binary_path(
     candidate: &str,
     worktree_root: &str,
     allow_worktree_binary: bool,
+) -> bool {
+    is_safe_trusted_binary_path_for_fs(
+        candidate,
+        worktree_root,
+        allow_worktree_binary,
+        host_unix_fs_is_case_insensitive(),
+    )
+}
+
+fn is_safe_trusted_binary_path_for_fs(
+    candidate: &str,
+    worktree_root: &str,
+    allow_worktree_binary: bool,
+    unix_case_insensitive: bool,
 ) -> bool {
     let Some(candidate_norm) = parse_executable_abs_path(candidate) else {
         return false;
@@ -635,7 +752,7 @@ pub(crate) fn is_safe_trusted_binary_path(
         return false;
     };
 
-    if is_path_inside_or_equal(&candidate_norm, &worktree_norm) {
+    if is_path_inside_or_equal(&candidate_norm, &worktree_norm, unix_case_insensitive) {
         // Equal to the worktree directory itself can never be a valid executable file.
         if candidate_norm.segments.len() == worktree_norm.segments.len() {
             return false;
@@ -679,16 +796,33 @@ fn no_verified_external_binary_error(worktree_root: &str) -> String {
 /// Order: a verified absolute external PATH hit reported by `which` (outside `worktree_root`),
 /// then any verified absolute external candidates confirmed by `exists` (never called on
 /// relative or worktree-interior paths). Fails closed when neither yields a trusted binary.
+#[cfg(test)]
 fn pick_binary(
     worktree_root: &str,
     which_hit: Option<String>,
     external_candidates: &[String],
     exists: impl Fn(&str) -> bool,
 ) -> std::result::Result<ResolvedBinary, String> {
+    pick_binary_for_fs(
+        worktree_root,
+        which_hit,
+        external_candidates,
+        exists,
+        host_unix_fs_is_case_insensitive(),
+    )
+}
+
+fn pick_binary_for_fs(
+    worktree_root: &str,
+    which_hit: Option<String>,
+    external_candidates: &[String],
+    exists: impl Fn(&str) -> bool,
+    unix_case_insensitive: bool,
+) -> std::result::Result<ResolvedBinary, String> {
     validate_worktree_root(worktree_root)?;
 
     if let Some(path) = which_hit {
-        if is_safe_trusted_binary_path(&path, worktree_root, false) {
+        if is_safe_trusted_binary_path_for_fs(&path, worktree_root, false, unix_case_insensitive) {
             return Ok(ResolvedBinary {
                 path,
                 cacheable: true,
@@ -696,7 +830,13 @@ fn pick_binary(
         }
     }
     for candidate in external_candidates {
-        if is_safe_trusted_binary_path(candidate, worktree_root, false) && exists(candidate) {
+        if is_safe_trusted_binary_path_for_fs(
+            candidate,
+            worktree_root,
+            false,
+            unix_case_insensitive,
+        ) && exists(candidate)
+        {
             return Ok(ResolvedBinary {
                 path: candidate.clone(),
                 cacheable: true,
@@ -1199,6 +1339,115 @@ mod tests {
         assert!(is_safe_trusted_binary_path(
             "/ws2/bin/selfware",
             "/ws",
+            false
+        ));
+    }
+
+    #[test]
+    fn macos_case_variant_hostile_worktree_paths_are_rejected() {
+        let worktree = "/Users/alice/repo";
+        let case_variants = [
+            "/users/alice/repo/target/release/selfware",
+            "/Users/alice/REPO/target/release/selfware",
+            "/USERS/ALICE/REPO/target/debug/selfware",
+            "/users/Alice/Repo/bin/selfware",
+        ];
+
+        for variant in case_variants {
+            assert!(
+                !is_safe_trusted_binary_path_for_fs(variant, worktree, false, true),
+                "macOS APFS case-variant worktree binary '{variant}' must be rejected for '{worktree}'"
+            );
+            #[cfg(target_os = "macos")]
+            assert!(
+                !is_safe_trusted_binary_path(variant, worktree, false),
+                "host macOS check must reject '{variant}' for '{worktree}'"
+            );
+
+            let probes = Cell::new(0usize);
+            let mut ext = SelfwareExtension::new();
+            let settings = serde_json::json!({ "binary_path": variant });
+            let err = ext
+                .resolve_binary_with_fs(
+                    worktree,
+                    None,
+                    Some(&settings),
+                    || Some("/opt/homebrew/bin/selfware".to_string()),
+                    &[],
+                    |_| {
+                        probes.set(probes.get() + 1);
+                        true
+                    },
+                    true,
+                )
+                .expect_err("explicit case-variant worktree binary_path must fail closed on macOS");
+            assert!(err.contains("Refusing untrusted selfware binary path"));
+            assert_eq!(probes.get(), 0);
+
+            // `which` and external candidate probes must also never trust or probe case-variant worktree paths.
+            let r_disc = ext.resolve_binary_with_fs(
+                worktree,
+                None,
+                None,
+                || Some(variant.to_string()),
+                &[variant.to_string()],
+                |_| {
+                    probes.set(probes.get() + 1);
+                    true
+                },
+                true,
+            );
+            assert!(r_disc.is_err());
+            assert_eq!(probes.get(), 0);
+
+            // MCP context server must also reject case-variant worktree paths.
+            ext.cached_worktree_root = Some(worktree.to_string());
+            assert!(ext
+                .resolve_project_binary_with_fs(true, Some(variant), None, &[], |_| true, true)
+                .is_err());
+            assert!(ext
+                .resolve_project_binary_with_fs(true, None, Some(&settings), &[], |_| true, true)
+                .is_err());
+        }
+
+        // Case-variant equal to the worktree directory itself must be rejected even with `allow_worktree_binary: true`.
+        assert!(!is_safe_trusted_binary_path_for_fs(
+            "/USERS/ALICE/REPO",
+            worktree,
+            true,
+            true
+        ));
+
+        // Explicit `allow_worktree_binary: true` permits a case-variant worktree binary without caching it.
+        let mut ext = SelfwareExtension::new();
+        let opt_in = serde_json::json!({
+            "binary_path": "/Users/alice/REPO/target/release/selfware",
+            "allow_worktree_binary": true
+        });
+        let allowed = ext
+            .resolve_binary_with_fs(worktree, None, Some(&opt_in), || None, &[], |_| false, true)
+            .expect("explicit allow_worktree_binary opt-in should permit case-variant binary");
+        assert!(!allowed.cacheable);
+        assert_eq!(ext.cached_binary_path, None);
+
+        // Sibling directory `/Users/alice/repo2/bin/selfware` and `/opt/homebrew/bin/selfware` remain allowed.
+        assert!(is_safe_trusted_binary_path_for_fs(
+            "/users/alice/repo2/bin/selfware",
+            worktree,
+            false,
+            true
+        ));
+        assert!(is_safe_trusted_binary_path_for_fs(
+            "/opt/homebrew/bin/selfware",
+            worktree,
+            false,
+            true
+        ));
+
+        // Different Windows drive letters are never inside the worktree even if segments match.
+        assert!(is_safe_trusted_binary_path(
+            r"D:\Users\Dev\Repo\selfware.exe",
+            r"C:\Users\Dev\Repo",
             false
         ));
     }

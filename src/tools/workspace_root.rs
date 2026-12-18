@@ -312,8 +312,15 @@ fn anchor_json_in(root: &WorkspaceRoot, value: &mut serde_json::Value, keys: &[&
 }
 
 /// Run `fut` with `root` installed as the task-local workspace root.
-pub async fn scope<F: Future>(root: WorkspaceRoot, fut: F) -> F::Output {
-    CURRENT.scope(root, fut).await
+///
+/// Returns [`tokio::task::futures::TaskLocalFuture`] directly rather than
+/// wrapping it in an outer `async fn` generator, avoiding a duplicate copy of
+/// `F` in unoptimized (`opt-level=0`) debug `poll()` frames.
+pub fn scope<F: Future>(
+    root: WorkspaceRoot,
+    fut: F,
+) -> tokio::task::futures::TaskLocalFuture<WorkspaceRoot, F> {
+    CURRENT.scope(root, fut)
 }
 
 /// Synchronous counterpart of [`scope`].

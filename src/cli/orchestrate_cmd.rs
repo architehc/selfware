@@ -372,7 +372,15 @@ pub(crate) async fn run_orchestrate_one_shot(
         };
         let stdout = io::stdout();
         let mut lock = stdout.lock();
-        let _ = writeln!(lock, "{serialized}");
+        writeln!(lock, "{serialized}")
+            .and_then(|()| lock.flush())
+            .map_err(|e| {
+                anyhow::anyhow!("failed writing orchestrate JSON result to stdout: {e}")
+            })?;
+        drop(lock);
+        if let Some(jsonl) = &jsonl {
+            jsonl.take_io_error()?;
+        }
         if run_result.is_err() {
             crate::mark_failure_reported();
         }

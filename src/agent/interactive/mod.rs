@@ -4243,6 +4243,7 @@ impl Agent {
         resumed.learning_data_dir = self.learning_data_dir.take();
         resumed.force_non_streaming = self.force_non_streaming;
         resumed.approval_broker = self.approval_broker.take();
+        resumed.device_mesh_hub = self.device_mesh_hub.take();
         resumed.r4_walkthrough_tip_shown = self.r4_walkthrough_tip_shown;
         resumed.dismissed_workdir_mismatches =
             std::mem::take(&mut self.dismissed_workdir_mismatches);
@@ -4971,7 +4972,9 @@ impl Agent {
                 {
                     return "✗ Refused `/taint clear`: declassification requires a genuine foreground interactive user command.".to_string();
                 }
-                if !self.effective_session_taint().is_tainted() {
+                if self.run_supervisor.active_running_count() == 0
+                    && !self.effective_session_taint().is_tainted()
+                {
                     return "ℹ Taint Airlock is already clean.".to_string();
                 }
                 match self.declassify_session_taint_by_interactive_user() {
@@ -4979,7 +4982,7 @@ impl Agent {
                         "✓ Declassified session taint ({origins} provenance origin(s) cleared by interactive user)."
                     ),
                     Err(err) => format!(
-                        "✗ Failed to declassify session taint (checkpoint persistence failed; taint remains active): {err}"
+                        "✗ Failed to declassify session taint (taint remains active): {err}"
                     ),
                 }
             }

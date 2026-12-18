@@ -976,13 +976,13 @@ fn cli_artifact_harness_parses_defaults_and_global_output_format() {
 
     assert_eq!(cli.output_format, HeadlessOutputFormat::Json);
     match cli.command.unwrap() {
-        Commands::ArtifactHarness {
+        Commands::ArtifactHarness(ArtifactHarnessArgs {
             task,
             path,
             rounds,
             max_artifacts,
             allow_remote_source_egress,
-        } => {
+        }) => {
             assert_eq!(task, "trace the request path");
             assert_eq!(path, ".");
             assert_eq!(rounds, 1);
@@ -1011,13 +1011,13 @@ fn cli_artifact_harness_parses_explicit_bounds() {
     .unwrap();
 
     match cli.command.unwrap() {
-        Commands::ArtifactHarness {
+        Commands::ArtifactHarness(ArtifactHarnessArgs {
             task,
             path,
             rounds,
             max_artifacts,
             allow_remote_source_egress,
-        } => {
+        }) => {
             assert_eq!(task, "review the policy boundary");
             assert_eq!(path, "fixtures/repo");
             assert_eq!(rounds, 3);
@@ -1078,11 +1078,11 @@ fn cli_artifact_harness_accepts_expanded_rounds_and_artifact_bounds() {
         ])
         .unwrap();
         match cli.command.unwrap() {
-            Commands::ArtifactHarness {
+            Commands::ArtifactHarness(ArtifactHarnessArgs {
                 rounds: parsed_rounds,
                 max_artifacts: parsed_artifacts,
                 ..
-            } => {
+            }) => {
                 assert_eq!(parsed_rounds, rounds);
                 assert_eq!(parsed_artifacts, max_artifacts);
             }
@@ -2947,6 +2947,7 @@ async fn resumed_run_emits_the_fresh_run_result_object() {
             format,
             &headless::PatchBaseline::none(),
         )
+        .expect("finish_resumed_run stdout write")
         .expect("a structured resume must emit the result object");
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v["exit_status"], serde_json::json!(returned_code), "{line}");
@@ -2960,6 +2961,7 @@ async fn resumed_run_emits_the_fresh_run_result_object() {
             None,
             &headless::PatchBaseline::none(),
         )
+        .expect("emit_structured_result stdout write")
         .unwrap();
         let fresh: serde_json::Value = serde_json::from_str(&fresh).unwrap();
         let keys = |v: &serde_json::Value| {
@@ -2981,6 +2983,7 @@ async fn resumed_run_emits_the_fresh_run_result_object() {
         HeadlessOutputFormat::Text,
         &headless::PatchBaseline::none(),
     )
+    .expect("finish_resumed_run text mode")
     .is_none());
     server.stop().await;
 }
@@ -3696,12 +3699,12 @@ fn evolve_arms_workflow_flags_parse_and_default_workflow_is_unchanged() {
     use clap::Parser;
     let cli = Cli::try_parse_from(["selfware", "evolve"]).unwrap();
     match cli.command {
-        Some(Commands::Evolve {
+        Some(Commands::Evolve(EvolveArgs {
             workflow,
             arms_file,
             arm_sandbox,
             ..
-        }) => {
+        })) => {
             assert_eq!(workflow, "default");
             assert!(arms_file.is_none() && !arm_sandbox);
         }
@@ -3724,14 +3727,14 @@ fn evolve_arms_workflow_flags_parse_and_default_workflow_is_unchanged() {
     ])
     .unwrap();
     match cli.command {
-        Some(Commands::Evolve {
+        Some(Commands::Evolve(EvolveArgs {
             arms_file,
             consensus,
             replicates,
             bench_cmd,
             arm_sandbox,
             ..
-        }) => {
+        })) => {
             assert_eq!(arms_file.as_deref(), Some(Path::new("arms.json")));
             assert_eq!((consensus, replicates), (1, 5));
             assert_eq!(bench_cmd.as_deref(), Some("cargo bench"));
@@ -4348,13 +4351,13 @@ fn cli_orchestrate_parses_aliases_and_flags_and_conflicts() {
         .expect("orchestrate subcommand and alias should parse");
 
         match cli.command {
-            Some(Commands::Orchestrate {
+            Some(Commands::Orchestrate(OrchestrateArgs {
                 task,
                 roles,
                 concurrency,
                 max_depth,
                 timeout,
-            }) => {
+            })) => {
                 assert_eq!(task.as_deref(), Some("Audit module boundaries"));
                 assert_eq!(roles, vec!["architect".to_string(), "coder".to_string()]);
                 assert_eq!(concurrency, 3);
@@ -4829,4 +4832,320 @@ fn early_cli_json_support_handles_version_doctor_validate_config_graph_and_parse
         }
         _ => panic!("expected ParseErrorJson for invalid CLI flag with --json"),
     }
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
+)]
+async fn global_json_parses_all_engine_subcommands_and_headless_writers_propagate_errors() {
+    use crate::testing::mock_api::MockLlmServer;
+
+    // 1. Global `--json` before or after `engine <subcommand>` normalizes to structured JSON output
+    //    for every EngineCommands variant (including `serve`, `status`, `probe`, `packs`, `plan`, `preflight`, `monitor`, `run`).
+    for argv in [
+        &["selfware", "--json", "engine", "probe"][..],
+        &["selfware", "--json", "engine", "status"][..],
+        &["selfware", "--json", "engine", "packs"][..],
+        &["selfware", "--json", "engine", "plan", "gemma"][..],
+        &["selfware", "--json", "engine", "preflight", "model.gguf"][..],
+        &["selfware", "--json", "engine", "monitor", "--once"][..],
+        &[
+            "selfware",
+            "--json",
+            "engine",
+            "run",
+            "model.gguf",
+            "--prompt",
+            "hi",
+        ][..],
+        &["selfware", "--json", "engine", "serve", "model.gguf"][..],
+        &["selfware", "engine", "serve", "model.gguf", "--json"][..],
+    ] {
+        match parse_cli_with_early_json_args(argv) {
+            EarlyCliParseOutcome::Parsed {
+                cli,
+                json_requested,
+            } => {
+                assert!(json_requested, "expected json_requested for {argv:?}");
+                assert!(
+                    is_structured_format(cli.output_format),
+                    "expected structured output_format for {argv:?}"
+                );
+                assert!(matches!(cli.command, Some(Commands::Engine { .. })));
+            }
+            _ => panic!("expected Parsed outcome for {argv:?}"),
+        }
+    }
+
+    // 2. Headless stdout writers (`write_headless_line_to` and `emit_structured_result_to`)
+    //    propagate BrokenPipe, ENOSPC, and flush errors rather than silently returning Ok.
+    struct BrokenPipeOut;
+    impl std::io::Write for BrokenPipeOut {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken pipe",
+            ))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct EnospcFlushOut;
+    impl std::io::Write for EnospcFlushOut {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("ENOSPC on flush"))
+        }
+    }
+
+    assert!(write_headless_line_to(BrokenPipeOut, "{\"ok\":true}").is_err());
+    assert!(write_headless_line_to(EnospcFlushOut, "{\"ok\":true}").is_err());
+
+    let server = MockLlmServer::builder().with_response("ok").build().await;
+    let config = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+    let agent = crate::agent::Agent::new(config).await.unwrap();
+    let ok_res: Result<()> = Ok(());
+
+    assert!(emit_structured_result_to(
+        BrokenPipeOut,
+        &agent,
+        &ok_res,
+        5,
+        Some("done".to_string()),
+        &headless::PatchBaseline::none(),
+    )
+    .is_err());
+    assert!(emit_structured_result_to(
+        EnospcFlushOut,
+        &agent,
+        &ok_res,
+        5,
+        Some("done".to_string()),
+        &headless::PatchBaseline::none(),
+    )
+    .is_err());
+    server.stop().await;
+}
+
+// ── Four-pillar CLI UX guarantees (Forgiveness, User Control, Status, Discoverability) ──
+
+#[test]
+fn cli_ux_spellcheck_suggestions_surface_in_text_and_json_parse_errors() {
+    let err = Cli::try_parse_from(["selfware", "doctr"])
+        .err()
+        .expect("typo must error");
+    let rendered = err.to_string();
+    assert!(
+        rendered.contains("doctor"),
+        "expected 'doctor' suggestion for 'doctr' typo, got:\n{rendered}"
+    );
+
+    match parse_cli_with_early_json_args(["selfware", "doctr", "--format=json"]) {
+        EarlyCliParseOutcome::ParseErrorJson { payload, .. } => {
+            let suggestions = payload["suggestions"]
+                .as_array()
+                .expect("JSON parse error should include suggestions array");
+            assert!(
+                suggestions.iter().any(|v| v.as_str() == Some("doctor")),
+                "expected 'doctor' in JSON suggestions: {payload}"
+            );
+        }
+        other => panic!(
+            "expected ParseErrorJson, got variant {}",
+            match other {
+                EarlyCliParseOutcome::Parsed { .. } => "Parsed",
+                EarlyCliParseOutcome::VersionJson(_) => "VersionJson",
+                EarlyCliParseOutcome::DisplayExit(_) => "DisplayExit",
+                EarlyCliParseOutcome::ParseErrorJson { .. } => "ParseErrorJson",
+            }
+        ),
+    }
+}
+
+#[test]
+fn cli_ux_supports_no_input_format_json_dry_run_and_noun_verb_commands() {
+    // 1. `--no-input` alias sets `unattended` and `--format=json` sets Json output globally.
+    match parse_cli_with_early_json_args(["selfware", "status", "--no-input", "--format=json"]) {
+        EarlyCliParseOutcome::Parsed {
+            cli,
+            json_requested,
+        } => {
+            assert!(cli.unattended, "--no-input must set cli.unattended");
+            assert!(json_requested, "--format=json must set json_requested");
+            assert!(matches!(cli.output_format, HeadlessOutputFormat::Json));
+        }
+        _ => panic!("expected `selfware status --no-input --format=json` to parse"),
+    }
+
+    // 2. Space-separated `--format json` on `config path` and `config validate`.
+    match parse_cli_with_early_json_args(["selfware", "config", "path", "--format", "json"]) {
+        EarlyCliParseOutcome::Parsed {
+            cli,
+            json_requested,
+        } => {
+            assert!(json_requested);
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Config {
+                    command: ConfigCommands::Path { .. }
+                })
+            ));
+        }
+        _ => panic!("expected `selfware config path --format json` to parse"),
+    }
+
+    // 3. Subcommands with their own domain `--format` (`graph --format mermaid`) still parse natively.
+    match parse_cli_with_early_json_args(["selfware", "graph", ".", "--format", "mermaid"]) {
+        EarlyCliParseOutcome::Parsed {
+            cli,
+            json_requested,
+        } => {
+            assert!(!json_requested);
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Graph {
+                    format: GraphFormat::Mermaid,
+                    ..
+                })
+            ));
+        }
+        _ => panic!("expected `selfware graph . --format mermaid` to parse natively"),
+    }
+
+    // 4. `--dry-run` and proportional friction (`--yes` / `--force`) across mutating commands.
+    let trust_dry = Cli::try_parse_from(["selfware", "trust", "--dry-run"]).unwrap();
+    assert!(matches!(
+        trust_dry.command,
+        Some(Commands::Trust { dry_run: true, .. })
+    ));
+
+    let trust_revoke = Cli::try_parse_from(["selfware", "trust", "--revoke", "--force"]).unwrap();
+    assert!(matches!(
+        trust_revoke.command,
+        Some(Commands::Trust {
+            revoke: true,
+            yes: true,
+            ..
+        })
+    ));
+
+    let unpack_dry = Cli::try_parse_from(["selfware", "unpack", "--dry-run"]).unwrap();
+    assert!(matches!(
+        unpack_dry.command,
+        Some(Commands::Unpack { dry_run: true, .. })
+    ));
+
+    let ac_dry = Cli::try_parse_from(["selfware", "auto-config", "--save", "--dry-run"]).unwrap();
+    assert!(matches!(
+        ac_dry.command,
+        Some(Commands::AutoConfig(AutoConfigArgs {
+            save: true,
+            dry_run: true,
+            ..
+        }))
+    ));
+
+    let j_del = Cli::try_parse_from([
+        "selfware",
+        "journal",
+        "delete",
+        "task-123",
+        "--dry-run",
+        "--yes",
+    ])
+    .unwrap();
+    assert!(matches!(
+        j_del.command,
+        Some(Commands::Journal {
+            command: Some(JournalCommands::Delete {
+                dry_run: true,
+                yes: true,
+                ..
+            })
+        })
+    ));
+}
+
+#[test]
+fn cli_ux_example_first_help_and_documented_exit_codes() {
+    use clap::CommandFactory;
+    Cli::command().debug_assert();
+    let mut root = Cli::command();
+    let help = root.render_help().to_string();
+
+    let examples_pos = help
+        .find("Examples:")
+        .expect("root --help must lead with Examples:");
+    let usage_pos = help
+        .find("Usage:")
+        .expect("root --help must contain Usage:");
+    assert!(
+        examples_pos < usage_pos,
+        "Examples: must appear before Usage:/flags in root --help:\n{help}"
+    );
+    assert!(
+        help.contains("Configuration Precedence"),
+        "root --help must document configuration precedence:\n{help}"
+    );
+    assert!(
+        help.contains("Exit Codes:") && help.contains("130") && help.contains("143"),
+        "root --help must document distinct exit codes:\n{help}"
+    );
+
+    for sub in [
+        "run", "chat", "config", "models", "engine", "workflow", "status", "trust",
+    ] {
+        let sub_cmd = root
+            .find_subcommand_mut(sub)
+            .unwrap_or_else(|| panic!("missing subcommand {sub}"));
+        let sub_help = sub_cmd.render_help().to_string();
+        let ex = sub_help
+            .find("Examples:")
+            .unwrap_or_else(|| panic!("{sub} --help missing Examples:\n{sub_help}"));
+        let us = sub_help
+            .find("Usage:")
+            .unwrap_or_else(|| panic!("{sub} --help missing Usage:\n{sub_help}"));
+        assert!(
+            ex < us,
+            "{sub} --help Examples: must lead before Usage:\n{sub_help}"
+        );
+    }
+}
+
+#[test]
+fn cli_ux_actionable_errors_explain_why_and_provide_exact_fix_commands() {
+    let embed_err = anyhow::anyhow!(
+        "HTTP 400: \"nomic-embed-text:latest\" does not support chat (key sk-secret123456789)"
+    );
+    let msg = process_exit_message(&embed_err, false).expect("exit message");
+    assert!(msg.starts_with("Error: "), "{msg}");
+    assert!(msg.contains("Why: "), "expected Why: line in:\n{msg}");
+    assert!(msg.contains("Fix: "), "expected Fix: line in:\n{msg}");
+    assert!(
+        msg.contains("selfware --offline"),
+        "expected exact command in:\n{msg}"
+    );
+    assert!(
+        !msg.contains("sk-secret123456789"),
+        "must redact secrets:\n{msg}"
+    );
+
+    let conn_json = build_cli_error_json(
+        "command_error",
+        Some("status"),
+        "error trying to connect: tcp connect error: Connection refused (os error 61)",
+    );
+    assert!(conn_json["why"].as_str().is_some(), "{conn_json}");
+    assert!(
+        conn_json["fix"]
+            .as_str()
+            .is_some_and(|f| f.contains("selfware config path")),
+        "{conn_json}"
+    );
 }

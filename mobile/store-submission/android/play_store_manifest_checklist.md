@@ -12,8 +12,8 @@ Actionable compliance audit for `mobile/android/SelfwareSubstrate/` before build
 |---|---|---|
 | `compileSdk` / `targetSdk` | `35` / `35` | **PASS** — meets Google Play Android 15 target API mandate |
 | `minSdk` | `29` (Android 10) | **PASS** — on-device `SpeechRecognizer.createOnDeviceSpeechRecognizer` guarded at API 31+ with 16 kHz local PCM fallback on API 29–30 |
-| `versionName` / `versionCode` | `"0.9.20"` / `920` | **PASS** — aligned across root `Cargo.toml`, `crates/selfware-mobile/Cargo.toml`, and iOS `MARKETING_VERSION = "0.9.20"` (`iOS 17.0+`) |
-| 64-bit native ABI | `abiFilters += "arm64-v8a"` | **PASS** — 64-bit compliant |
+| `versionName` / `versionCode` | `"0.9.21"` / `921` | **PASS** — aligned across root `Cargo.toml`, `crates/selfware-mobile/Cargo.toml`, and iOS `MARKETING_VERSION = "0.9.21"` (`iOS 17.0+`) |
+| 64-bit native ABI | `abiFilters += "arm64-v8a"` | **PASS** — 64-bit compliant (`146` C99 exports in `libselfware_mobile.so` / `146` JNI exports in `libselfware_mobile_jni.so`) |
 | `AD_ID` stripped | `tools:node="remove"` | **PASS** — enforces zero advertising ID collection |
 | Backup & Transfer Lockout | `allowBackup="false"`, `fullBackupContent="false"`, `data_extraction_rules.xml` | **PASS** — excludes all domains from cloud backup & device transfer |
 | Cleartext Traffic Disabled | `usesCleartextTraffic="false"` + `network_security_config.xml` | **PASS** |
@@ -144,7 +144,7 @@ Google Play enforces **16 KB ELF `LOAD` segment alignment** for all apps targeti
 
 ### Gap E — Adaptive Launcher Icon & Version Parity
 - **Adaptive Icon:** `res/drawable/ic_launcher.xml` is currently a flat `<vector>` drawable rather than a `res/mipmap-anydpi-v26/ic_launcher.xml` `<adaptive-icon>` (foreground + `#0A0C0E` background + monochrome layer for Android 13+ themed icons). Upgrading prevents mask cropping on Pixel / Samsung launchers.
-- **Version & SDK Envelope Alignment (`0.9.20` / `versionCode = 920`):** `app/build.gradle.kts` sets `versionName = "0.9.20"`, `versionCode = 920`, `minSdk = 29` (Android 10+, with API 31+ guard on `SpeechRecognizer.createOnDeviceSpeechRecognizer` and 16 kHz local PCM fallback on API 29–30), and `targetSdk = 35`, aligned with root `Cargo.toml` (`"0.9.20"`), `crates/selfware-mobile/Cargo.toml` (`"0.9.20"`), and iOS `project.yml` (`MARKETING_VERSION = "0.9.20"`, `CFBundleShortVersionString = "$(MARKETING_VERSION)"`, `iOS 17.0+`). Keep `python3 scripts/verify_mobile_artifact_bound_evidence.py --check-repo-contracts` green before every archive.
+- **Version & SDK Envelope Alignment (`0.9.21` / `versionCode = 921` / `146` C99 exports / `146` JNI exports):** `app/build.gradle.kts` sets `versionName = "0.9.21"`, `versionCode = 921`, `minSdk = 29` (Android 10+, with API 31+ guard on `SpeechRecognizer.createOnDeviceSpeechRecognizer` and 16 kHz local PCM fallback on API 29–30), and `targetSdk = 35`, aligned with root `Cargo.toml` (`"0.9.21"`), `crates/selfware-mobile/Cargo.toml` (`"0.9.21"`), iOS `project.yml` (`MARKETING_VERSION = "0.9.21"`, `CFBundleShortVersionString = "$(MARKETING_VERSION)"`, `iOS 17.0+`), and the `146`-symbol C99 ABI (`146` JNI exports). Keep `python3 scripts/verify_mobile_artifact_bound_evidence.py --check-repo-contracts` green before every archive.
 
 ---
 

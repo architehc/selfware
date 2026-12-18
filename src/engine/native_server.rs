@@ -287,6 +287,13 @@ pub enum GrammarMaskError {
         /// 1-based decode step index.
         step: usize,
     },
+    /// Model backend does not implement logit-level constrained decoding when a grammar mask was required.
+    UnsupportedModel {
+        /// Model identifier of the engine that lacked grammar-mask support.
+        model_id: String,
+        /// GGUF architecture family of the engine.
+        architecture: String,
+    },
 }
 
 impl fmt::Display for GrammarMaskError {
@@ -308,6 +315,15 @@ impl fmt::Display for GrammarMaskError {
                 write!(
                     f,
                     "grammar mask produced an empty allowed finite token set at step {step}"
+                )
+            }
+            Self::UnsupportedModel {
+                model_id,
+                architecture,
+            } => {
+                write!(
+                    f,
+                    "model `{model_id}` (architecture `{architecture}`) does not support logit-level grammar masking"
                 )
             }
         }
@@ -612,7 +628,9 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
     /// [`FunctionGemmaCallGrammarMask`] directly to raw logits before sampling.
     ///
     /// Returns `Some(result)` when the implementation supports logit-level
-    /// constrained decoding, or `None` to use the standard generation path.
+    /// constrained decoding, or `None` when unsupported (causing
+    /// [`NativeCausalModel::generate_streaming_cancellable`] to fail closed
+    /// with [`GrammarMaskError::UnsupportedModel`] whenever a grammar mask is requested).
     #[allow(clippy::too_many_arguments)]
     fn generate_streaming_with_grammar_mask(
         &mut self,
@@ -664,7 +682,7 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
             on_piece(piece)
         };
         if let Some(mask) = grammar_mask {
-            if let Some(custom) = self.generate_streaming_with_grammar_mask(
+            return match self.generate_streaming_with_grammar_mask(
                 prompt,
                 max_tokens,
                 temperature,
@@ -675,11 +693,22 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
                 mask,
                 &mut wrapped_on_piece,
             ) {
-                if let Some(mask_err) = mask.mask_error() {
-                    return Err(NativeInferenceError::GrammarMaskFailed(mask_err.clone()).into());
+                Some(custom) => {
+                    if let Some(mask_err) = mask.mask_error() {
+                        return Err(
+                            NativeInferenceError::GrammarMaskFailed(mask_err.clone()).into()
+                        );
+                    }
+                    custom
                 }
-                return custom;
-            }
+                None => Err(NativeInferenceError::GrammarMaskFailed(
+                    GrammarMaskError::UnsupportedModel {
+                        model_id: self.model_id().to_string(),
+                        architecture: self.architecture().to_string(),
+                    },
+                )
+                .into()),
+            };
         }
         if reuse_prefix {
             self.generate_streaming_with_prefix_reuse(
@@ -1923,34 +1952,50 @@ fn prepare_job_prompt_and_mask(
     model: &dyn NativeCausalModel,
     job: &InferenceJob,
     fg_vocab: Option<&Arc<FunctionGemmaGrammarVocab>>,
-) -> (
-    String,
-    PromptEnvelopeMode,
-    Option<FunctionGemmaCallGrammarMask>,
-    usize,
-) {
+) -> std::result::Result<
+    (
+        String,
+        PromptEnvelopeMode,
+        Option<FunctionGemmaCallGrammarMask>,
+        usize,
+    ),
+    NativeInferenceError,
+> {
     if matches!(job.tool_choice, NativeToolChoice::None) {
         let (prompt, _) = build_prompt_for_job(model, job);
-        return (prompt, PromptEnvelopeMode::None, None, job.max_tokens);
+        return Ok((prompt, PromptEnvelopeMode::None, None, job.max_tokens));
     }
 
     if job.fast_chip_active {
         let clamped_max = job.max_tokens.clamp(1, FAST_CHIP_MAX_TOKENS);
-        if let Some(plan) = resolve_fast_chip_spec(
-            model.architecture(),
-            job.tools.as_ref(),
-            &job.tool_choice,
-            job.allowed_chips.as_deref(),
-        ) {
-            let (prompt, prefix) = format_fast_chip_preseeded_prompt(
+        let tools_present = has_non_empty_tools(job.tools.as_ref());
+        let has_explicit_chips = job
+            .allowed_chips
+            .as_ref()
+            .is_some_and(|chips| !chips.is_empty());
+        if tools_present || has_explicit_chips {
+            let Some(vocab) = fg_vocab.filter(|_| is_gemma3_arch(model.architecture())) else {
+                return Err(NativeInferenceError::GrammarMaskFailed(
+                    GrammarMaskError::UnsupportedModel {
+                        model_id: model.model_id().to_string(),
+                        architecture: model.architecture().to_string(),
+                    },
+                ));
+            };
+            if let Some(plan) = resolve_fast_chip_spec(
                 model.architecture(),
-                &job.messages,
                 job.tools.as_ref(),
-                &plan.tool_name,
-                &plan.arg_key,
-            );
-            let mask = fg_vocab.map(|vocab| {
-                if !plan.allowed_chips.is_empty() {
+                &job.tool_choice,
+                job.allowed_chips.as_deref(),
+            ) {
+                let (prompt, prefix) = format_fast_chip_preseeded_prompt(
+                    model.architecture(),
+                    &job.messages,
+                    job.tools.as_ref(),
+                    &plan.tool_name,
+                    &plan.arg_key,
+                );
+                let mask = if !plan.allowed_chips.is_empty() {
                     FunctionGemmaCallGrammarMask::new_fast_chip(
                         Arc::clone(vocab),
                         plan.allowed_chips,
@@ -1965,42 +2010,29 @@ fn prepare_job_prompt_and_mask(
                     .with_allow_multiple_calls(false);
                     let _ = m.advance_bytes(prefix.as_bytes());
                     m
-                }
-            });
-            let eff_max = mask
-                .as_ref()
-                .map(|m| m.effective_max_tokens(clamped_max))
-                .unwrap_or(clamped_max);
-            return (
-                prompt,
-                PromptEnvelopeMode::FastChipPreseeded(prefix),
-                mask,
-                eff_max,
-            );
-        }
-
-        let (prompt, primed) = build_prompt_for_job(model, job);
-        let explicit_chips = job
-            .allowed_chips
-            .as_deref()
-            .map(clean_fast_chip_candidates)
-            .unwrap_or_default();
-        let mask = fg_vocab.and_then(|vocab| {
-            if !is_gemma3_arch(model.architecture()) {
-                return None;
+                };
+                let eff_max = mask.effective_max_tokens(clamped_max);
+                return Ok((
+                    prompt,
+                    PromptEnvelopeMode::FastChipPreseeded(prefix),
+                    Some(mask),
+                    eff_max,
+                ));
             }
-            if primed.is_none()
-                && !explicit_chips.is_empty()
-                && !has_non_empty_tools(job.tools.as_ref())
-            {
+
+            let (prompt, primed) = build_prompt_for_job(model, job);
+            let explicit_chips = job
+                .allowed_chips
+                .as_deref()
+                .map(clean_fast_chip_candidates)
+                .unwrap_or_default();
+            let mask = if primed.is_none() && !tools_present {
                 Some(FunctionGemmaCallGrammarMask::new_fast_chip(
                     Arc::clone(vocab),
                     explicit_chips,
                     clamped_max,
                 ))
-            } else if !matches!(job.tool_choice, NativeToolChoice::None)
-                && has_non_empty_tools(job.tools.as_ref())
-            {
+            } else {
                 let mut m = FunctionGemmaCallGrammarMask::from_tools_json(
                     Arc::clone(vocab),
                     job.tools.as_ref(),
@@ -2010,18 +2042,22 @@ fn prepare_job_prompt_and_mask(
                     let _ = m.advance_bytes(pfx.as_bytes());
                 }
                 Some(m)
-            } else {
-                None
-            }
-        });
-        let eff_max = mask
-            .as_ref()
-            .map(|m| m.effective_max_tokens(clamped_max))
-            .unwrap_or(clamped_max);
+            };
+            let eff_max = mask
+                .as_ref()
+                .map(|m| m.effective_max_tokens(clamped_max))
+                .unwrap_or(clamped_max);
+            let mode = primed
+                .map(PromptEnvelopeMode::PrimedPrefix)
+                .unwrap_or(PromptEnvelopeMode::None);
+            return Ok((prompt, mode, mask, eff_max));
+        }
+
+        let (prompt, primed) = build_prompt_for_job(model, job);
         let mode = primed
             .map(PromptEnvelopeMode::PrimedPrefix)
             .unwrap_or(PromptEnvelopeMode::None);
-        return (prompt, mode, mask, eff_max);
+        return Ok((prompt, mode, None, clamped_max));
     }
 
     let (prompt, primed) = build_prompt_for_job(model, job);
@@ -2046,7 +2082,7 @@ fn prepare_job_prompt_and_mask(
     let mode = primed
         .map(PromptEnvelopeMode::PrimedPrefix)
         .unwrap_or(PromptEnvelopeMode::None);
-    (prompt, mode, mask, job.max_tokens)
+    Ok((prompt, mode, mask, job.max_tokens))
 }
 
 fn extract_gguf_tokenizer(
@@ -2564,7 +2600,31 @@ fn run_inference_worker(
         }
 
         let (prompt, envelope_mode, grammar_mask, effective_max_tokens) =
-            prepare_job_prompt_and_mask(model.as_ref(), &job, fg_vocab.as_ref());
+            match prepare_job_prompt_and_mask(model.as_ref(), &job, fg_vocab.as_ref()) {
+                Ok(prepared) => prepared,
+                Err(err) => {
+                    match job.sink {
+                        JobSink::Unary(reply_tx) => {
+                            let _ = reply_tx.send(Err(err));
+                        }
+                        JobSink::Stream(event_tx) => {
+                            if !job.cancel.is_cancelled()
+                                && !global_shutdown.is_cancelled()
+                                && !event_tx.is_closed()
+                            {
+                                let _ = send_stream_event_bounded(
+                                    rt_handle.as_ref(),
+                                    &event_tx,
+                                    StreamTokenEvent::Error(err),
+                                    &job.cancel,
+                                    &global_shutdown,
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
         let buffer_for_tool_extraction =
             matches!(
                 job.tool_choice,
@@ -2752,7 +2812,7 @@ fn run_inference_worker(
 // OpenAI HTTP Request / Response Wire Types
 // ============================================================================
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct ModelMetadata {
     model_id: String,
     architecture: String,
@@ -2761,6 +2821,7 @@ struct ModelMetadata {
     reported_max_context: Option<usize>,
     created_ts: u64,
     prefix_cache_enabled: bool,
+    accepted_aliases: RwLock<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -3015,26 +3076,144 @@ fn build_timings(res: &NativeStreamResult, prefix_cache_hit_tokens: usize) -> Ti
     }
 }
 
-fn extract_content_text(content: &Value) -> String {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InvalidContentPartError {
+    code: &'static str,
+    message: String,
+}
+
+fn is_multimodal_part_type(part_type: &str) -> bool {
+    matches!(
+        part_type.trim().to_ascii_lowercase().as_str(),
+        "image_url"
+            | "image"
+            | "input_image"
+            | "input_audio"
+            | "audio"
+            | "audio_url"
+            | "video"
+            | "video_url"
+            | "file"
+            | "document"
+    )
+}
+
+fn extract_content_text_validated(
+    msg_idx: usize,
+    role: &str,
+    content: &Value,
+    has_tool_calls: bool,
+) -> std::result::Result<String, InvalidContentPartError> {
     match content {
-        Value::String(s) => s.clone(),
+        Value::String(s) => Ok(s.clone()),
+        Value::Null => {
+            let role_lower = role.trim().to_ascii_lowercase();
+            if has_tool_calls || matches!(role_lower.as_str(), "assistant" | "model") {
+                Ok(String::new())
+            } else {
+                Err(InvalidContentPartError {
+                    code: "unsupported_content_part",
+                    message: format!(
+                        "messages[{msg_idx}].content must not be null for role `{}`",
+                        role.trim()
+                    ),
+                })
+            }
+        }
         Value::Array(parts) => {
             let mut texts = Vec::with_capacity(parts.len());
-            for part in parts {
-                match part {
-                    Value::String(s) => texts.push(s.as_str()),
-                    Value::Object(map) => {
-                        if let Some(text) = map.get("text").and_then(Value::as_str) {
-                            texts.push(text);
+            for (part_idx, part) in parts.iter().enumerate() {
+                let Value::Object(map) = part else {
+                    return Err(InvalidContentPartError {
+                        code: "unsupported_content_part",
+                        message: format!(
+                            "messages[{msg_idx}].content[{part_idx}] must be a content-part object of shape {{\"type\":\"text\",\"text\":\"...\"}}"
+                        ),
+                    });
+                };
+                let Some(part_type) = map.get("type").and_then(Value::as_str) else {
+                    for media_key in [
+                        "image_url",
+                        "image",
+                        "input_image",
+                        "input_audio",
+                        "audio",
+                        "video",
+                        "video_url",
+                        "file",
+                        "document",
+                    ] {
+                        if map.contains_key(media_key) {
+                            return Err(InvalidContentPartError {
+                                code: "multimodal_unsupported",
+                                message: format!(
+                                    "unsupported multimodal content part `{media_key}` at messages[{msg_idx}].content[{part_idx}]: text-only native engine accepts only {{\"type\":\"text\",\"text\":\"...\"}}"
+                                ),
+                            });
                         }
                     }
-                    _ => {}
+                    return Err(InvalidContentPartError {
+                        code: "unsupported_content_part",
+                        message: format!(
+                            "messages[{msg_idx}].content[{part_idx}] is missing required string `type` field"
+                        ),
+                    });
+                };
+                let pt = part_type.trim();
+                if pt == "text" {
+                    for media_key in [
+                        "image_url",
+                        "image",
+                        "input_image",
+                        "input_audio",
+                        "audio",
+                        "video",
+                        "video_url",
+                        "file",
+                        "document",
+                    ] {
+                        if map.contains_key(media_key) {
+                            return Err(InvalidContentPartError {
+                                code: "multimodal_unsupported",
+                                message: format!(
+                                    "messages[{msg_idx}].content[{part_idx}] mixes `type: \"text\"` with unsupported multimodal field `{media_key}`"
+                                ),
+                            });
+                        }
+                    }
+                    let Some(text) = map.get("text").and_then(Value::as_str) else {
+                        return Err(InvalidContentPartError {
+                            code: "unsupported_content_part",
+                            message: format!(
+                                "messages[{msg_idx}].content[{part_idx}] with `type: \"text\"` must contain a string `text` field"
+                            ),
+                        });
+                    };
+                    texts.push(text);
+                } else if is_multimodal_part_type(pt) {
+                    return Err(InvalidContentPartError {
+                        code: "multimodal_unsupported",
+                        message: format!(
+                            "unsupported multimodal content part `{pt}` at messages[{msg_idx}].content[{part_idx}]: text-only native engine accepts only {{\"type\":\"text\",\"text\":\"...\"}}"
+                        ),
+                    });
+                } else {
+                    return Err(InvalidContentPartError {
+                        code: "unsupported_content_part",
+                        message: format!(
+                            "unsupported content part type `{pt}` at messages[{msg_idx}].content[{part_idx}]: expected `\"text\"`"
+                        ),
+                    });
                 }
             }
-            texts.join("\n")
+            Ok(texts.join("\n"))
         }
-        Value::Null => String::new(),
-        other => other.to_string(),
+        _ => Err(InvalidContentPartError {
+            code: "unsupported_content_part",
+            message: format!(
+                "messages[{msg_idx}].content must be a string or an array of {{\"type\":\"text\",\"text\":\"...\"}} objects"
+            ),
+        }),
     }
 }
 
@@ -3082,12 +3261,17 @@ fn format_historical_tool_calls(arch: &str, tool_calls: &[Value]) -> String {
     out
 }
 
-fn normalize_input_messages(arch: &str, input: &[OpenAiInputMessage]) -> Vec<NativeChatMessage> {
+fn normalize_input_messages(
+    arch: &str,
+    input: &[OpenAiInputMessage],
+) -> std::result::Result<Vec<NativeChatMessage>, InvalidContentPartError> {
     let mut call_id_to_name: HashMap<String, String> = HashMap::new();
     let mut out = Vec::with_capacity(input.len());
 
-    for msg in input {
-        let mut text = extract_content_text(&msg.content);
+    for (msg_idx, msg) in input.iter().enumerate() {
+        let has_tool_calls = msg.tool_calls.as_deref().is_some_and(|c| !c.is_empty());
+        let mut text =
+            extract_content_text_validated(msg_idx, &msg.role, &msg.content, has_tool_calls)?;
         if let Some(calls) = msg.tool_calls.as_deref().filter(|c| !c.is_empty()) {
             for call in calls {
                 let call_id = call
@@ -3140,7 +3324,93 @@ fn normalize_input_messages(arch: &str, input: &[OpenAiInputMessage]) -> Vec<Nat
         });
     }
 
-    out
+    Ok(out)
+}
+
+fn normalize_model_stem(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
+    if base.len() > 5 && base.as_bytes()[base.len() - 5..].eq_ignore_ascii_case(b".gguf") {
+        base[..base.len() - 5].trim()
+    } else {
+        base
+    }
+}
+
+fn model_id_matches_candidate(requested: &str, candidate: &str) -> bool {
+    let req = requested.trim();
+    let cand = candidate.trim();
+    if req.is_empty() || cand.is_empty() {
+        return false;
+    }
+    if crate::boot::endpoint_scout::boot_model_ids_agree(req, cand) {
+        return true;
+    }
+    let req_stem = normalize_model_stem(req);
+    let cand_stem = normalize_model_stem(cand);
+    if req_stem.is_empty() || cand_stem.is_empty() {
+        return false;
+    }
+    if crate::boot::endpoint_scout::boot_model_ids_agree(req_stem, cand_stem) {
+        return true;
+    }
+    let req_gguf = format!("{req_stem}.gguf");
+    let cand_gguf = format!("{cand_stem}.gguf");
+    crate::boot::endpoint_scout::boot_model_ids_agree(&req_gguf, cand)
+        || crate::boot::endpoint_scout::boot_model_ids_agree(req, &cand_gguf)
+        || crate::boot::endpoint_scout::boot_model_ids_agree(&req_gguf, &cand_gguf)
+}
+
+fn validate_requested_model(
+    raw_model: Option<&str>,
+    meta: &ModelMetadata,
+) -> std::result::Result<String, (StatusCode, &'static str, String)> {
+    let Some(raw) = raw_model else {
+        return Ok(meta.model_id.clone());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_model",
+            "model must not be empty or whitespace".to_string(),
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("default")
+        || model_id_matches_candidate(trimmed, &meta.model_id)
+    {
+        return Ok(meta.model_id.clone());
+    }
+    if let Ok(aliases) = meta.accepted_aliases.read() {
+        if aliases
+            .iter()
+            .any(|alias| model_id_matches_candidate(trimmed, alias))
+        {
+            return Ok(meta.model_id.clone());
+        }
+    }
+    // Local FunctionGemma 270M RLVR/SFT/custom GGUFs report `general.name` like
+    // `functiongemma-270m-boot-rlvr-v6.1-q8_0` or `functiongemma-270m-custom` while
+    // boot/chat and endpoint_scout query `SERVER_ALIAS` (`boot-assistant`).
+    let loaded_stem_lower = normalize_model_stem(&meta.model_id).to_ascii_lowercase();
+    if is_gemma3_arch(&meta.architecture)
+        && loaded_stem_lower.starts_with("functiongemma-270m")
+        && matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "boot-assistant" | "functiongemma-270m-it" | "functiongemma-270m" | "functiongemma"
+        )
+    {
+        return Ok(meta.model_id.clone());
+    }
+
+    Err((
+        StatusCode::NOT_FOUND,
+        "model_not_found",
+        format!(
+            "requested model `{trimmed}` is not loaded on this native server (loaded model: `{}`)",
+            meta.model_id
+        ),
+    ))
 }
 
 fn contains_tool_call_marker(text: &str) -> bool {
@@ -3490,6 +3760,13 @@ async fn chat_completions_handler(
         }
     };
 
+    let response_model = match validate_requested_model(req.model.as_deref(), &state.meta) {
+        Ok(model_name) => model_name,
+        Err((status, code, msg)) => {
+            return error_response(status, &msg, "invalid_request_error", Some(code));
+        }
+    };
+
     if req.messages.is_empty() {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -3511,7 +3788,17 @@ async fn chat_completions_handler(
         }
     };
 
-    let messages = normalize_input_messages(&state.meta.architecture, &req.messages);
+    let messages = match normalize_input_messages(&state.meta.architecture, &req.messages) {
+        Ok(normalized) => normalized,
+        Err(part_err) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &part_err.message,
+                "invalid_request_error",
+                Some(part_err.code),
+            );
+        }
+    };
     let is_tool_none = matches!(tool_choice, NativeToolChoice::None);
     let effective_tools = if is_tool_none { None } else { req.tools };
     let effective_allowed_chips = if is_tool_none {
@@ -3561,13 +3848,6 @@ async fn chat_completions_handler(
     let seed = req.seed.unwrap_or(42);
     let stream_requested = req.stream.unwrap_or(false);
     let request_timeout = resolve_request_timeout(req.timeout_ms);
-    let response_model = req
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .unwrap_or(&state.meta.model_id)
-        .to_string();
     let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     let created = unix_timestamp_now();
 
@@ -4639,6 +4919,38 @@ pub struct NativeServerHandle {
 /// [`NativeServerHandle::shutdown`] so a wedged worker can never hang shutdown.
 pub const NATIVE_WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Structured outcome of [`NativeServerHandle::shutdown`] /
+/// [`NativeServerHandle::shutdown_with_outcome`] (`P1 #6.4`, `AGENTS.md` Rule 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NativeServerShutdownOutcome {
+    /// Both the Axum listener task and dedicated OS worker thread exited cleanly.
+    Clean,
+    /// Dedicated OS inference worker did not finish within `timeout_ms` and was detached.
+    TimedOutDetached { timeout_ms: u64 },
+    /// Worker thread or HTTP server task panicked / recorded a fatal fault.
+    WorkerFaulted { message: String },
+    /// Handle had already been shut down earlier.
+    AlreadyStopped,
+}
+
+impl NativeServerShutdownOutcome {
+    /// Returns `true` when shutdown completed without detaching a wedged worker
+    /// or observing a worker/server fault (`Clean` or `AlreadyStopped`).
+    pub fn is_clean(&self) -> bool {
+        matches!(self, Self::Clean | Self::AlreadyStopped)
+    }
+}
+
+fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "native inference worker thread panicked with non-string payload".to_string()
+    }
+}
+
 impl fmt::Debug for NativeServerHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NativeServerHandle")
@@ -4673,6 +4985,24 @@ impl NativeServerHandle {
         &self.meta.model_id
     }
 
+    /// Register an additional canonical alias (e.g. boot catalog alias or GGUF
+    /// filename stem) accepted for `model` validation on `/v1/chat/completions`.
+    pub fn register_model_alias(&self, alias: impl Into<String>) {
+        let alias_str = alias.into();
+        let trimmed = alias_str.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.meta.accepted_aliases.write() {
+            if !guard
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+            {
+                guard.push(trimmed.to_string());
+            }
+        }
+    }
+
     /// GGUF architecture family served by this instance.
     pub fn architecture(&self) -> &str {
         &self.meta.architecture
@@ -4704,16 +5034,43 @@ impl NativeServerHandle {
     }
 
     /// Gracefully shut down the HTTP listener, abort any in-flight generation,
-    /// and join both the Axum server task and the dedicated OS inference worker
-    /// thread within [`NATIVE_WORKER_SHUTDOWN_TIMEOUT`].
-    pub async fn shutdown(self) {
-        self.shutdown_with_timeout(NATIVE_WORKER_SHUTDOWN_TIMEOUT)
-            .await;
+    /// join both the Axum server task and the dedicated OS inference worker
+    /// thread within [`NATIVE_WORKER_SHUTDOWN_TIMEOUT`], and return a structured
+    /// [`NativeServerShutdownOutcome`].
+    pub async fn shutdown(mut self) -> NativeServerShutdownOutcome {
+        self.shutdown_with_outcome().await
+    }
+
+    /// Mutable-reference variant of [`Self::shutdown`] returning
+    /// [`NativeServerShutdownOutcome`] (`AlreadyStopped` on subsequent calls).
+    pub async fn shutdown_with_outcome(&mut self) -> NativeServerShutdownOutcome {
+        self.shutdown_mut_with_timeout(NATIVE_WORKER_SHUTDOWN_TIMEOUT)
+            .await
     }
 
     /// Bounded shutdown variant allowing callers/tests to specify an explicit
     /// worker-join ceiling.
-    pub async fn shutdown_with_timeout(mut self, worker_timeout: Duration) {
+    pub async fn shutdown_with_timeout(
+        mut self,
+        worker_timeout: Duration,
+    ) -> NativeServerShutdownOutcome {
+        self.shutdown_mut_with_timeout(worker_timeout).await
+    }
+
+    /// Bounded mutable-reference shutdown returning [`NativeServerShutdownOutcome`].
+    pub async fn shutdown_mut_with_timeout(
+        &mut self,
+        worker_timeout: Duration,
+    ) -> NativeServerShutdownOutcome {
+        if self.shutdown_tx.is_none()
+            && self.server_task.is_none()
+            && self.worker_thread.is_none()
+            && self.job_tx.is_none()
+        {
+            return NativeServerShutdownOutcome::AlreadyStopped;
+        }
+
+        let (pre_degraded, pre_err) = self.worker_health.snapshot(&self.worker_shutdown);
         self.worker_shutdown.cancel();
         if let Some(active_cancel) = self
             .active_job_cancel
@@ -4726,13 +5083,29 @@ impl NativeServerHandle {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
+        let mut fault_message: Option<String> = pre_degraded.then(|| {
+            pre_err.unwrap_or_else(|| "native inference worker reported degraded state".to_string())
+        });
+
         if let Some(mut task) = self.server_task.take() {
-            if tokio::time::timeout(Duration::from_secs(2), &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
-                let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
+            match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(server_err))) => {
+                    if fault_message.is_none() {
+                        fault_message = Some(format!("{server_err:#}"));
+                    }
+                }
+                Ok(Err(join_err)) if join_err.is_panic() => {
+                    if fault_message.is_none() {
+                        fault_message =
+                            Some(format!("native HTTP server task panicked: {join_err}"));
+                    }
+                }
+                Ok(Err(_)) => {}
+                Err(_) => {
+                    task.abort();
+                    let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
+                }
             }
         }
         // Dropping the remaining sender closes the channel after the router has
@@ -4740,19 +5113,44 @@ impl NativeServerHandle {
         // to return `Disconnected` immediately and exit cleanly.
         self.job_tx = None;
         if let Some(handle) = self.worker_thread.take() {
-            let mut join_task = tokio::task::spawn_blocking(move || {
-                let _ = handle.join();
-            });
-            if tokio::time::timeout(worker_timeout, &mut join_task)
-                .await
-                .is_err()
-            {
-                join_task.abort();
-                tracing::warn!(
-                    timeout_ms = worker_timeout.as_millis() as u64,
-                    "native inference worker thread did not exit within bounded shutdown timeout; detaching"
-                );
+            let mut join_task =
+                tokio::task::spawn_blocking(move || handle.join().map_err(format_panic_payload));
+            match tokio::time::timeout(worker_timeout, &mut join_task).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(worker_panic))) => {
+                    fault_message = Some(worker_panic);
+                }
+                Ok(Err(join_err)) => {
+                    if fault_message.is_none() {
+                        fault_message =
+                            Some(format!("worker join blocking task faulted: {join_err}"));
+                    }
+                }
+                Err(_) => {
+                    join_task.abort();
+                    let timeout_ms = worker_timeout.as_millis() as u64;
+                    tracing::warn!(
+                        timeout_ms,
+                        "native inference worker thread did not exit within bounded shutdown timeout; detaching"
+                    );
+                    return NativeServerShutdownOutcome::TimedOutDetached { timeout_ms };
+                }
             }
+        }
+
+        if fault_message.is_none() && self.worker_health.degraded.load(Ordering::Acquire) {
+            fault_message = self
+                .worker_health
+                .last_fatal_error
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .or_else(|| Some("native inference worker reported fatal fault".to_string()));
+        }
+
+        match fault_message {
+            Some(message) => NativeServerShutdownOutcome::WorkerFaulted { message },
+            None => NativeServerShutdownOutcome::Clean,
         }
     }
 }
@@ -4845,6 +5243,7 @@ pub async fn spawn_native_openai_server_with_config(
         reported_max_context: model.measured_max_context(),
         created_ts: unix_timestamp_now(),
         prefix_cache_enabled,
+        accepted_aliases: RwLock::new(Vec::new()),
     });
     let latest_kv_stats = Arc::new(RwLock::new(model.kv_stats()));
     let prefix_telemetry = Arc::new(RwLock::new(PrefixCacheTelemetry {
@@ -5173,12 +5572,21 @@ impl NativeCausalModel for SubprocessCausalModel {
         _seed: u64,
         _reuse_prefix: bool,
         cancel: &AtomicBool,
-        _grammar_mask: Option<&mut FunctionGemmaCallGrammarMask>,
+        grammar_mask: Option<&mut FunctionGemmaCallGrammarMask>,
         on_piece: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(NativeStreamResult, usize)> {
         if cancel.load(Ordering::Acquire) {
             return Err(NativeInferenceError::Cancelled(
                 "cancelled before subprocess spawn".into(),
+            )
+            .into());
+        }
+        if grammar_mask.is_some() {
+            return Err(NativeInferenceError::GrammarMaskFailed(
+                GrammarMaskError::UnsupportedModel {
+                    model_id: self.cfg.model_id.clone(),
+                    architecture: self.cfg.architecture.clone(),
+                },
             )
             .into());
         }
@@ -7813,7 +8221,7 @@ mod tests {
                 on_piece(piece)
             };
             if let Some(mask) = grammar_mask {
-                if let Some(custom) = self.generate_streaming_with_grammar_mask(
+                return match self.generate_streaming_with_grammar_mask(
                     prompt,
                     max_tokens,
                     temperature,
@@ -7824,13 +8232,22 @@ mod tests {
                     mask,
                     &mut wrapped_on_piece,
                 ) {
-                    if let Some(mask_err) = mask.mask_error() {
-                        return Err(
-                            NativeInferenceError::GrammarMaskFailed(mask_err.clone()).into()
-                        );
+                    Some(custom) => {
+                        if let Some(mask_err) = mask.mask_error() {
+                            return Err(
+                                NativeInferenceError::GrammarMaskFailed(mask_err.clone()).into()
+                            );
+                        }
+                        custom
                     }
-                    return custom;
-                }
+                    None => Err(NativeInferenceError::GrammarMaskFailed(
+                        GrammarMaskError::UnsupportedModel {
+                            model_id: self.model_id.clone(),
+                            architecture: self.architecture.clone(),
+                        },
+                    )
+                    .into()),
+                };
             }
             if reuse_prefix {
                 self.generate_streaming_with_prefix_reuse(
@@ -8357,7 +8774,13 @@ mod tests {
         assert_eq!(pre_json["model"].as_str(), Some(canary_id.as_str()));
         drop(client);
 
-        handle.shutdown().await;
+        let mut handle = handle;
+        let first_outcome = handle.shutdown_with_outcome().await;
+        assert_eq!(first_outcome, NativeServerShutdownOutcome::Clean);
+        assert!(first_outcome.is_clean());
+        let second_outcome = handle.shutdown_with_outcome().await;
+        assert_eq!(second_outcome, NativeServerShutdownOutcome::AlreadyStopped);
+        assert!(second_outcome.is_clean());
 
         let check_client = reqwest::Client::builder()
             .no_proxy()
@@ -13333,15 +13756,498 @@ mod tests {
         assert!(entered.load(Ordering::Acquire));
 
         let shutdown_start = Instant::now();
-        handle
+        let outcome = handle
             .shutdown_with_timeout(Duration::from_millis(150))
             .await;
         let elapsed = shutdown_start.elapsed();
         unblock.store(true, Ordering::Release);
         req_task.abort();
+        assert_eq!(
+            outcome,
+            NativeServerShutdownOutcome::TimedOutDetached { timeout_ms: 150 }
+        );
+        assert!(!outcome.is_clean());
         assert!(
             elapsed < Duration::from_secs(3),
             "bounded shutdown must return promptly even when worker thread is wedged, took {elapsed:?}"
         );
+
+        // Verify WorkerFaulted is surfaced honestly when worker health degraded due to panic.
+        struct PanickingWorkerModel;
+        impl NativeCausalModel for PanickingWorkerModel {
+            fn model_id(&self) -> &str {
+                "panicking-mock"
+            }
+            fn architecture(&self) -> &str {
+                "llama"
+            }
+            fn cpu_isa(&self) -> CpuIsa {
+                CpuIsa::Scalar
+            }
+            fn max_context(&self) -> usize {
+                1024
+            }
+            fn kv_stats(&self) -> KvCacheStats {
+                sample_kv_stats(0, 0)
+            }
+            fn generate_streaming(
+                &mut self,
+                _prompt: &str,
+                _max_tokens: usize,
+                _temperature: f32,
+                _top_k: usize,
+                _top_p: f32,
+                _seed: u64,
+                _on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<NativeStreamResult> {
+                panic!("synthetic inference worker fault");
+            }
+            fn reset_kv(&mut self) {}
+        }
+
+        let fault_handle =
+            spawn_native_openai_server(Box::new(PanickingWorkerModel), "127.0.0.1", 0)
+                .await
+                .unwrap();
+        let fault_url = format!("{}/chat/completions", fault_handle.base_url());
+        let _ = test_http_client()
+            .post(&fault_url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "boom"}],
+                "max_tokens": 2,
+                "stream": false
+            }))
+            .send()
+            .await;
+        let fault_outcome = fault_handle.shutdown().await;
+        assert!(!fault_outcome.is_clean());
+        assert!(
+            matches!(fault_outcome, NativeServerShutdownOutcome::WorkerFaulted { ref message } if message.contains("panic") || message.contains("fault") || message.contains("synthetic")),
+            "expected WorkerFaulted outcome, got {fault_outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_grammar_mask_fails_closed_422_and_sse_error_without_unconstrained_fallthrough(
+    ) {
+        struct UnsupportedGrammarHookModel {
+            vocab: Arc<FunctionGemmaGrammarVocab>,
+            unconstrained_called: Arc<AtomicBool>,
+        }
+
+        impl NativeCausalModel for UnsupportedGrammarHookModel {
+            fn model_id(&self) -> &str {
+                "mock-fg-no-logit-hook"
+            }
+            fn architecture(&self) -> &str {
+                "gemma3"
+            }
+            fn cpu_isa(&self) -> CpuIsa {
+                CpuIsa::Scalar
+            }
+            fn max_context(&self) -> usize {
+                2048
+            }
+            fn kv_stats(&self) -> KvCacheStats {
+                sample_kv_stats(0, 0)
+            }
+            fn functiongemma_grammar_vocab(&self) -> Option<Arc<FunctionGemmaGrammarVocab>> {
+                Some(Arc::clone(&self.vocab))
+            }
+            // Deliberately inherit default `generate_streaming_with_grammar_mask -> None`.
+            fn generate_streaming(
+                &mut self,
+                _prompt: &str,
+                _max_tokens: usize,
+                _temperature: f32,
+                _top_k: usize,
+                _top_p: f32,
+                _seed: u64,
+                on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<NativeStreamResult> {
+                self.unconstrained_called.store(true, Ordering::Release);
+                let _ = on_piece("UNCONSTRAINED_FALLTHROUGH");
+                Ok(NativeStreamResult {
+                    text: "UNCONSTRAINED_FALLTHROUGH".to_string(),
+                    token_ids: vec![1],
+                    prompt_tokens: 4,
+                    prefill_ms: 1.0,
+                    decode_ms: 1.0,
+                    prompt_tps: 1000.0,
+                    decode_tps: 1000.0,
+                    finish_reason: "stop".to_string(),
+                    kv_stats: sample_kv_stats(1, 64),
+                })
+            }
+            fn reset_kv(&mut self) {}
+        }
+
+        let (vocab, _tok_idx, _eog_id) = build_fg_test_vocab(&["probe_host"]);
+        let unconstrained_called = Arc::new(AtomicBool::new(false));
+        let handle = spawn_native_openai_server(
+            Box::new(UnsupportedGrammarHookModel {
+                vocab,
+                unconstrained_called: Arc::clone(&unconstrained_called),
+            }),
+            "127.0.0.1",
+            0,
+        )
+        .await
+        .expect("spawn native server");
+        let client = test_http_client();
+        let url = format!("{}/chat/completions", handle.base_url());
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "probe_host",
+                "description": "Probe host hardware",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        }]);
+
+        // 1. Unary request requiring grammar mask -> HTTP 422 `grammar_mask_failed`
+        let unary_resp = client
+            .post(&url)
+            .json(&json!({
+                "model": "mock-fg-no-logit-hook",
+                "messages": [{"role": "user", "content": "probe hardware"}],
+                "tools": tools,
+                "tool_choice": "required",
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("POST unary unsupported grammar mask");
+        assert_eq!(
+            unary_resp.status(),
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let unary_json: Value = unary_resp.json().await.expect("parse 422 JSON");
+        assert_eq!(unary_json["error"]["code"], "grammar_mask_failed");
+        assert_eq!(unary_json["error"]["type"], "grammar_mask_failed");
+        assert!(
+            unary_json["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("does not support logit-level grammar masking"),
+            "unexpected error body: {unary_json}"
+        );
+        assert!(
+            !unconstrained_called.load(Ordering::Acquire),
+            "must never fall through to unconstrained generate_streaming when grammar mask is requested"
+        );
+
+        // 2. Streaming SSE request requiring grammar mask -> `event: error` (`grammar_mask_failed`) and NO `[DONE]`
+        let sse_resp = client
+            .post(&url)
+            .json(&json!({
+                "model": "mock-fg-no-logit-hook",
+                "messages": [{"role": "user", "content": "probe hardware"}],
+                "tools": tools,
+                "tool_choice": "required",
+                "stream": true
+            }))
+            .send()
+            .await
+            .expect("POST stream unsupported grammar mask");
+        assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+        let sse_body = sse_resp.text().await.expect("read SSE text");
+        assert!(
+            sse_body.contains("event: error") && sse_body.contains("grammar_mask_failed"),
+            "expected SSE grammar_mask_failed error event, got:\n{sse_body}"
+        );
+        assert!(
+            !sse_body.contains("data: [DONE]"),
+            "failed SSE stream must not emit terminal [DONE]:\n{sse_body}"
+        );
+        assert!(
+            !unconstrained_called.load(Ordering::Acquire),
+            "streaming request must never fall through to unconstrained generation"
+        );
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn chat_completions_rejects_unknown_or_empty_model_and_multimodal_parts_fail_closed() {
+        let mut model = MockNativeModel::new(vec!["hello"]);
+        model.model_id = "lfm3-1.7b-gsq-1gb".to_string();
+        model.architecture = "lfm3".to_string();
+        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+            .await
+            .expect("spawn native server");
+        handle.register_model_alias("local-custom-alias");
+        let client = test_http_client();
+        let url = format!("{}/chat/completions", handle.base_url());
+
+        // 1. Empty / whitespace model -> 400 `invalid_model`
+        for bad_empty in ["", "   "] {
+            let resp = client
+                .post(&url)
+                .json(&json!({
+                    "model": bad_empty,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .send()
+                .await
+                .expect("POST empty model");
+            assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+            let body: Value = resp.json().await.expect("400 invalid_model JSON");
+            assert_eq!(body["error"]["code"], "invalid_model");
+        }
+
+        // 2. Unknown / mismatched model IDs -> 404 `model_not_found`
+        for unknown_model in [
+            "gpt-4o",
+            "wrong-model-id",
+            "boot-assistant",
+            "ternary-bonsai-2.5-27b-ptq1",
+        ] {
+            let resp = client
+                .post(&url)
+                .json(&json!({
+                    "model": unknown_model,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .send()
+                .await
+                .expect("POST unknown model");
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::NOT_FOUND,
+                "expected 404 for mismatched model `{unknown_model}`"
+            );
+            let body: Value = resp.json().await.expect("404 model_not_found JSON");
+            assert_eq!(body["error"]["code"], "model_not_found");
+        }
+
+        // 3. Legitimate model forms (exact ID, cohort filename/stem, "default", registered alias) -> 200 OK
+        for valid_model in [
+            "lfm3-1.7b-gsq-1gb",
+            "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf",
+            "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO",
+            "lfm3-1.7b-gsq-64k",
+            "default",
+            "local-custom-alias",
+        ] {
+            let resp = client
+                .post(&url)
+                .json(&json!({
+                    "model": valid_model,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .send()
+                .await
+                .expect("POST valid model");
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::OK,
+                "expected 200 for valid model alias `{valid_model}`"
+            );
+            let body: Value = resp.json().await.expect("200 JSON");
+            assert_eq!(body["model"], "lfm3-1.7b-gsq-1gb");
+        }
+
+        // 4. Multimodal `image_url`, `input_audio`, `video`, `file`, and malformed parts -> 400 fail-closed
+        let multimodal_cases = [
+            (
+                json!([
+                    {"type": "text", "text": "Describe this image"},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+                ]),
+                "multimodal_unsupported",
+            ),
+            (
+                json!([
+                    {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
+                ]),
+                "multimodal_unsupported",
+            ),
+            (
+                json!([
+                    {"type": "file", "file": {"filename": "doc.pdf"}}
+                ]),
+                "multimodal_unsupported",
+            ),
+            (
+                json!([
+                    {"type": "unknown_widget", "payload": 123}
+                ]),
+                "unsupported_content_part",
+            ),
+            (json!(["raw_string_in_array"]), "unsupported_content_part"),
+            (json!(null), "unsupported_content_part"),
+        ];
+        for (bad_content, expected_code) in multimodal_cases {
+            let resp = client
+                .post(&url)
+                .json(&json!({
+                    "model": "lfm3-1.7b-gsq-1gb",
+                    "messages": [{"role": "user", "content": bad_content}]
+                }))
+                .send()
+                .await
+                .expect("POST unsupported content part");
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "expected 400 for content {bad_content}"
+            );
+            let body: Value = resp.json().await.expect("400 content error JSON");
+            assert_eq!(body["error"]["code"], expected_code, "body: {body}");
+        }
+
+        // 5. Assistant message with `content: null` and `tool_calls` remains valid OpenAI history
+        let history_ok = client
+            .post(&url)
+            .json(&json!({
+                "model": "lfm3-1.7b-gsq-1gb",
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "Read file"}]},
+                    {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "file_read", "arguments": "{\"path\":\"Cargo.toml\"}"}
+                        }]
+                    },
+                    {"role": "tool", "tool_call_id": "call_1", "content": "[package]"}
+                ]
+            }))
+            .send()
+            .await
+            .expect("POST valid assistant null content with tool_calls");
+        assert_eq!(history_ok.status(), reqwest::StatusCode::OK);
+
+        handle.shutdown().await;
+    }
+
+    #[test]
+    fn normalize_model_stem_and_validate_requested_model_handle_multibyte_utf8_without_panic() {
+        // `"ab😀cd"` is 8 bytes long (`base.len() - 5 == 3`, inside the 4-byte emoji `[2..6)`!).
+        // Byte-slice `.gguf` suffix stripping must never slice inside a multi-byte UTF-8 scalar.
+        assert_eq!(normalize_model_stem("ab😀cd"), "ab😀cd");
+        assert_eq!(normalize_model_stem("/models/ab😀cd"), "ab😀cd");
+        assert_eq!(normalize_model_stem("ab😀cd.gguf"), "ab😀cd");
+        assert_eq!(normalize_model_stem("ab😀cd.GGUF"), "ab😀cd");
+        assert_eq!(normalize_model_stem("😀😀"), "😀😀");
+
+        let meta = ModelMetadata {
+            model_id: "lfm3-1.7b-gsq-1gb".to_string(),
+            architecture: "lfm3".to_string(),
+            cpu_isa: CpuIsa::Scalar,
+            max_context: 4096,
+            reported_max_context: Some(4096),
+            created_ts: 0,
+            prefix_cache_enabled: false,
+            accepted_aliases: RwLock::new(Vec::new()),
+        };
+        let err = validate_requested_model(Some("ab😀cd"), &meta)
+            .expect_err("unknown multibyte UTF-8 model id must return 404 without panicking");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        assert_eq!(err.1, "model_not_found");
+
+        let meta_utf8 = ModelMetadata {
+            model_id: "ab😀cd".to_string(),
+            ..meta
+        };
+        assert_eq!(
+            validate_requested_model(Some("ab😀cd.gguf"), &meta_utf8).unwrap(),
+            "ab😀cd"
+        );
+    }
+
+    #[tokio::test]
+    async fn fast_chip_and_chip_mode_fail_closed_422_when_fg_vocab_is_none_or_model_is_non_gemma() {
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "route_chip",
+                "description": "Select action chip",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "chip": {
+                            "type": "string",
+                            "enum": ["compact", "allow_folder"]
+                        }
+                    },
+                    "required": ["chip"]
+                }
+            }
+        }]);
+        let client = test_http_client();
+
+        // Cover:
+        // 1. `gemma3` model lacking FunctionGemma grammar vocab (`fg_vocab == None`, e.g. base Gemma GGUF / subprocess)
+        // 2. Non-Gemma models (`lfm3`, `llama`, `bonsai`)
+        for (model_id, arch) in [
+            ("gemma3-base-no-fg-tokens", "gemma3"),
+            ("mock-lfm3", "lfm3"),
+            ("mock-llama", "llama"),
+            ("mock-bonsai", "bonsai"),
+        ] {
+            let mut model = MockNativeModel::new(vec!["UNCONSTRAINED_LEAK"]);
+            model.model_id = model_id.to_string();
+            model.architecture = arch.to_string();
+            let generated = Arc::clone(&model.generated_tokens);
+            let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+                .await
+                .expect("spawn server");
+            let url = format!("{}/chat/completions", handle.base_url());
+
+            for flag_key in ["fast_chip", "chip_mode"] {
+                let mut unary_req = json!({
+                    "messages": [{"role": "user", "content": "pick chip"}],
+                    "tools": tools,
+                    "tool_choice": "required",
+                    "stream": false
+                });
+                unary_req[flag_key] = json!(true);
+
+                let unary_resp = client
+                    .post(&url)
+                    .json(&unary_req)
+                    .send()
+                    .await
+                    .expect("POST unary fast_chip without fg_vocab");
+                assert_eq!(
+                    unary_resp.status(),
+                    reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+                    "{arch}/{flag_key} must return HTTP 422 grammar_mask_failed"
+                );
+                let err_json: Value = unary_resp.json().await.expect("422 JSON");
+                assert_eq!(err_json["error"]["type"], "grammar_mask_failed");
+                assert_eq!(err_json["error"]["code"], "grammar_mask_failed");
+
+                let mut sse_req = unary_req.clone();
+                sse_req["stream"] = json!(true);
+                let sse_resp = client
+                    .post(&url)
+                    .json(&sse_req)
+                    .send()
+                    .await
+                    .expect("POST SSE fast_chip without fg_vocab");
+                assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+                let raw_sse = sse_resp.text().await.expect("SSE text");
+                assert!(
+                    raw_sse.contains("event: error") && raw_sse.contains("grammar_mask_failed"),
+                    "{arch}/{flag_key} SSE must emit grammar_mask_failed error event: {raw_sse}"
+                );
+                assert!(
+                    !raw_sse.contains("[DONE]"),
+                    "{arch}/{flag_key} SSE must never emit [DONE] on grammar_mask_failed: {raw_sse}"
+                );
+            }
+            assert_eq!(
+                generated.load(Ordering::Acquire),
+                0,
+                "{arch}: must never generate unconstrained tokens when fast_chip grammar mask is unavailable"
+            );
+
+            handle.shutdown().await;
+        }
     }
 }

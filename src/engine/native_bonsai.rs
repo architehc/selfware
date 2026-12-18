@@ -1909,6 +1909,9 @@ pub struct NativeBonsaiEngine {
     rope_cache: RopeTableCache,
     scratch: ScratchBuffers,
     prefix_cache: PrefixCacheState,
+    last_prefill_batches_executed: usize,
+    #[cfg(test)]
+    on_prefill_batch_complete: Option<Box<dyn FnMut(usize) + Send>>,
 }
 
 impl NativeBonsaiEngine {
@@ -2439,6 +2442,9 @@ impl NativeBonsaiEngine {
             rope_cache,
             scratch,
             prefix_cache: PrefixCacheState::default(),
+            last_prefill_batches_executed: 0,
+            #[cfg(test)]
+            on_prefill_batch_complete: None,
         })
     }
 
@@ -4776,6 +4782,7 @@ impl NativeBonsaiEngine {
         let mut offset = 0usize;
         while offset < tokens.len() {
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                self.reset_kv();
                 return Err(super::native_server::NativeInferenceError::Cancelled(
                     "request cancelled during prompt prefill".to_string(),
                 )
@@ -4814,7 +4821,19 @@ impl NativeBonsaiEngine {
             } else {
                 self.forward_prefill_chunk_cpu(chunk, start_pos + offset, want_logits)?;
             }
+            self.last_prefill_batches_executed += 1;
+            #[cfg(test)]
+            if let Some(ref mut hook) = self.on_prefill_batch_complete {
+                hook(self.last_prefill_batches_executed);
+            }
             offset = end;
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            self.reset_kv();
+            return Err(super::native_server::NativeInferenceError::Cancelled(
+                "request cancelled during prompt prefill".to_string(),
+            )
+            .into());
         }
         Ok(())
     }
@@ -5001,6 +5020,7 @@ impl NativeBonsaiEngine {
         };
 
         let suffix = &prompt_ids[reuse_len..];
+        self.last_prefill_batches_executed = 0;
         if suffix.is_empty() {
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                 self.reset_kv();
@@ -5291,6 +5311,17 @@ impl NativeCausalModel for NativeBonsaiEngine {
         grammar_mask: Option<&mut super::native_server::FunctionGemmaCallGrammarMask>,
         on_piece: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(NativeStreamResult, usize)> {
+        if grammar_mask.is_some() {
+            return Err(
+                super::native_server::NativeInferenceError::GrammarMaskFailed(
+                    super::native_server::GrammarMaskError::UnsupportedModel {
+                        model_id: self.model_id().to_string(),
+                        architecture: self.architecture().to_string(),
+                    },
+                )
+                .into(),
+            );
+        }
         let opts = NativeGenOptions {
             max_tokens,
             temperature,
@@ -5306,37 +5337,14 @@ impl NativeCausalModel for NativeBonsaiEngine {
             }
             on_piece(piece)
         };
-        let outcome = if let Some(mask) = grammar_mask {
-            let res = {
-                let mut mask_fn = |logits: &mut [f32], prev: Option<u32>| {
-                    mask.apply_logits(logits, prev);
-                };
-                self.generate_streaming_internal_cancellable(
-                    prompt,
-                    &opts,
-                    &mut wrapped_on_piece,
-                    reuse_prefix,
-                    Some(&mut mask_fn),
-                    Some(cancel),
-                )
-            };
-            if let Some(mask_err) = mask.mask_error() {
-                return Err(
-                    super::native_server::NativeInferenceError::GrammarMaskFailed(mask_err.clone())
-                        .into(),
-                );
-            }
-            res
-        } else {
-            self.generate_streaming_internal_cancellable(
-                prompt,
-                &opts,
-                &mut wrapped_on_piece,
-                reuse_prefix,
-                None,
-                Some(cancel),
-            )
-        };
+        let outcome = self.generate_streaming_internal_cancellable(
+            prompt,
+            &opts,
+            &mut wrapped_on_piece,
+            reuse_prefix,
+            None,
+            Some(cancel),
+        );
         let (res, _, reused) = outcome?;
         Ok((res, reused))
     }
@@ -7832,5 +7840,118 @@ mod tests {
             0,
             "prefill cancellation must reset KV cache cleanly"
         );
+    }
+
+    #[test]
+    fn bonsai_cancels_after_first_prefill_batch_and_leaves_kv_consistent() {
+        let gguf = build_micro_bonsai_gguf_with_ctx(Some(128));
+        let mut engine = NativeBonsaiEngine::from_gguf_with_kv(gguf, 128, Some(KvPrecision::Q8_0))
+            .expect("load micro bonsai");
+
+        let mut noop = |_s: &str| true;
+        let _ = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "hello world",
+            1,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut noop,
+        )
+        .expect("seed prefix cache");
+        assert!(NativeCausalModel::cached_prefix_len(&engine) > 0);
+
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_for_hook = std::sync::Arc::clone(&cancel);
+        let observed_batches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed_for_hook = std::sync::Arc::clone(&observed_batches);
+        engine.on_prefill_batch_complete = Some(Box::new(move |batch_idx| {
+            observed_for_hook.fetch_add(1, Ordering::SeqCst);
+            if batch_idx == 1 {
+                cancel_for_hook.store(true, Ordering::SeqCst);
+            }
+        }));
+
+        let long_prompt = format!("hello world{}", "abcdefghij".repeat(4));
+        let uncached = engine
+            .tokenizer()
+            .encode(&long_prompt)
+            .len()
+            .saturating_sub(NativeCausalModel::cached_prefix_len(&engine));
+        assert!(
+            uncached > 2 * CPU_PREFILL_BATCH_SIZE,
+            "expected > 2 prefill batches, got {uncached} uncached tokens"
+        );
+
+        let err = NativeCausalModel::generate_streaming_cancellable(
+            &mut engine,
+            &long_prompt,
+            4,
+            0.0,
+            1,
+            1.0,
+            42,
+            true,
+            &cancel,
+            None,
+            &mut noop,
+        )
+        .expect_err("mid-prefill cancellation after batch 1 must abort");
+        assert!(
+            matches!(
+                err.downcast_ref::<super::super::native_server::NativeInferenceError>(),
+                Some(super::super::native_server::NativeInferenceError::Cancelled(msg))
+                    if msg == "request cancelled during prompt prefill"
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(cancel.load(Ordering::SeqCst));
+        assert_eq!(observed_batches.load(Ordering::SeqCst), 1);
+        assert_eq!(engine.last_prefill_batches_executed, 1);
+        assert_eq!(NativeCausalModel::cached_prefix_len(&engine), 0);
+        assert_eq!(engine.kv_stats().seq_len, 0);
+
+        engine.on_prefill_batch_complete = None;
+        let (recovered, _) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "hello world",
+            2,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut noop,
+        )
+        .expect("subsequent generation after mid-prefill cancellation must succeed");
+        assert!(!recovered.token_ids.is_empty());
+
+        // Single-batch (<= 16 tokens) / final-batch cancellation must also abort and reset KV.
+        let single_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let single_cancel_hook = std::sync::Arc::clone(&single_cancel);
+        engine.on_prefill_batch_complete = Some(Box::new(move |_batch_idx| {
+            single_cancel_hook.store(true, Ordering::SeqCst);
+        }));
+        let single_err = NativeCausalModel::generate_streaming_cancellable(
+            &mut engine,
+            "hello world abc",
+            4,
+            0.0,
+            1,
+            1.0,
+            42,
+            true,
+            &single_cancel,
+            None,
+            &mut noop,
+        )
+        .expect_err("single/final-batch prefill cancellation must return Err(Cancelled)");
+        assert!(matches!(
+            single_err.downcast_ref::<super::super::native_server::NativeInferenceError>(),
+            Some(super::super::native_server::NativeInferenceError::Cancelled(_))
+        ));
+        assert_eq!(NativeCausalModel::cached_prefix_len(&engine), 0);
+        assert_eq!(engine.kv_stats().seq_len, 0);
+        engine.on_prefill_batch_complete = None;
     }
 }

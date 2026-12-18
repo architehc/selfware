@@ -2647,11 +2647,45 @@ pub async fn mobile_slash_text(arg: &str) -> String {
     }
 }
 
+/// Whether `selfware mobile <SUBCOMMAND>` explicitly requests JSON output via subcommand flags.
+pub(crate) fn mobile_command_wants_json(command: &MobileCommands) -> bool {
+    match command {
+        MobileCommands::Fleet { json, .. }
+        | MobileCommands::ProbeAdb { json, .. }
+        | MobileCommands::Tunnel { json, .. }
+        | MobileCommands::Prompt { json, .. }
+        | MobileCommands::CheckApp { json, .. }
+        | MobileCommands::IngestBrowserstack { json, .. }
+        | MobileCommands::Align { json, .. }
+        | MobileCommands::Pair { json, .. } => *json,
+        MobileCommands::BrowserstackPlan { .. } => true,
+        MobileCommands::Roots { command } => match command {
+            MobileRootsCommands::List { json, .. }
+            | MobileRootsCommands::Enroll { json, .. }
+            | MobileRootsCommands::RemoveRoot { json, .. }
+            | MobileRootsCommands::RevokeSerial { json, .. }
+            | MobileRootsCommands::UnrevokeSerial { json, .. } => *json,
+        },
+    }
+}
+
 /// Entrypoint for `selfware mobile <SUBCOMMAND>`.
+#[allow(dead_code)]
 pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
+    let mut emitted = false;
+    run_mobile_command_with_options(command, crate::output::is_json_mode(), &mut emitted).await
+}
+
+/// Entrypoint for `selfware mobile <SUBCOMMAND>` honoring global `--json` / `--output-format json`.
+pub(crate) async fn run_mobile_command_with_options(
+    command: &MobileCommands,
+    json_global: bool,
+    json_stdout_emitted: &mut bool,
+) -> Result<()> {
     let runner = SystemAdbRunner;
     match command {
         MobileCommands::Fleet { devices, json } => {
+            let emit_json = *json || json_global;
             let fleet = default_mobile_fleet();
             let selected: Vec<&MobileDeviceProfile> = if devices.is_empty() {
                 fleet.iter().collect()
@@ -2666,7 +2700,7 @@ pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
                 picked
             };
 
-            if *json {
+            if emit_json {
                 let mut map = serde_json::Map::new();
                 for p in &selected {
                     map.insert(p.slug.clone(), p.to_peripheral_inventory_json());
@@ -2679,6 +2713,7 @@ pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
                         "devices": map,
                     }))?
                 );
+                *json_stdout_emitted = true;
             } else {
                 println!(
                     "{:<26} {:<8} {:<16} {:<10} {:<10} {:<16} {:<12} {:<24}",
@@ -2714,9 +2749,11 @@ pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
             Ok(())
         }
         MobileCommands::ProbeAdb { serial, json } => {
+            let emit_json = *json || json_global;
             let outcome = probe_android_device_via_adb(serial.as_deref(), &runner).await;
-            if *json {
+            if emit_json {
                 println!("{}", serde_json::to_string_pretty(&outcome)?);
+                *json_stdout_emitted = true;
             } else if let Some(ref prof) = outcome.profile {
                 println!(
                     "Verified live ADB device: {} (serial={}, slug={}, seeker={})",
@@ -2774,6 +2811,7 @@ pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
             dry_run,
             json,
         } => {
+            let emit_json = *json || json_global;
             let res = setup_adb_native_tunnel(
                 serial.as_deref(),
                 *engine_port,
@@ -2782,8 +2820,9 @@ pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
                 &runner,
             )
             .await?;
-            if *json {
+            if emit_json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
+                *json_stdout_emitted = true;
             } else {
                 if *dry_run {
                     println!("Dry-run native USB bridge plan (no `adb reverse` executed):");
@@ -2828,6 +2867,7 @@ pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
             let fleet = default_mobile_fleet();
             let plan = build_browserstack_test_plan(&fleet, project);
             println!("{}", serde_json::to_string_pretty(&plan)?);
+            *json_stdout_emitted = true;
             Ok(())
         }
         MobileCommands::Prompt {
@@ -2837,6 +2877,7 @@ pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
             serial,
             json,
         } => {
+            let emit_json = *json || json_global;
             let mut fleet = default_mobile_fleet();
             if *include_live_adb {
                 let live = probe_android_device_via_adb(serial.as_deref(), &runner).await;
@@ -2856,8 +2897,9 @@ pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
 
             let rendered = render_mobile_agent_prompt(&fleet, devices, *max_tokens)?;
             if !rendered.fits {
-                if *json {
+                if emit_json {
                     println!("{}", serde_json::to_string_pretty(&rendered)?);
+                    *json_stdout_emitted = true;
                 }
                 bail!(
                     "mobile prompt exceeds --max-tokens budget: measured {} tokens > cap {} tokens (shortfall: {} tokens)",
@@ -2866,8 +2908,9 @@ pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
                     rendered.shortfall_tokens
                 );
             }
-            if *json {
+            if emit_json {
                 println!("{}", serde_json::to_string_pretty(&rendered)?);
+                *json_stdout_emitted = true;
             } else if let Some(ref text) = rendered.prompt {
                 print!("{text}");
             }
@@ -2878,6 +2921,7 @@ pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
             devices,
             json,
         } => {
+            let emit_json = *json || json_global;
             let raw = read_cli_json_input(spec_path)?;
             let spec: crate::tools::mobile_tools::MobileAppAuditSpec =
                 serde_json::from_str(&raw)
@@ -2896,8 +2940,9 @@ pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
                 picked
             };
             let report = crate::tools::mobile_tools::audit_mobile_app_spec(&spec, &selected);
-            if *json {
+            if emit_json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
+                *json_stdout_emitted = true;
             } else {
                 println!(
                     "Mobile App Compatibility Audit for '{}' — overall_ok={} (native={}, fallback={}, blocked={})",
@@ -2957,8 +3002,9 @@ pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
                 "ingestion": ingestion,
                 "verified_devices": devices_map,
             });
-            if *json {
+            if *json || json_global {
                 println!("{}", serde_json::to_string_pretty(&out)?);
+                *json_stdout_emitted = true;
             } else {
                 println!(
                     "BrowserStack receipt ingestion: accepted={}, rejected={}",
@@ -2985,10 +3031,12 @@ pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
             model_path,
             json,
         } => {
+            let emit_json = *json || json_global;
             let bundle =
                 build_native_alignment_bundle(*engine_port, *phi_port, model_path.as_deref())?;
-            if *json {
+            if emit_json {
                 println!("{}", serde_json::to_string_pretty(&bundle)?);
+                *json_stdout_emitted = true;
             } else {
                 println!("# Zero-Slack Native Alignment (Selfware CLI + Neon + Solana Seeker)\n");
                 println!(
@@ -3021,9 +3069,11 @@ pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
             Ok(())
         }
         MobileCommands::Pair { endpoint, qr, json } => {
+            let emit_json = *json || json_global;
             let bundle = build_sovereign_mesh_pairing_bundle(endpoint.as_deref(), *qr)?;
-            if *json {
+            if emit_json {
                 println!("{}", serde_json::to_string_pretty(&bundle)?);
+                *json_stdout_emitted = true;
             } else {
                 println!(
                     "# Sovereign Zero-Cloud Device Mesh Pairing (RFC 8032 Ed25519 + TOTP-SHA256)"
@@ -3056,7 +3106,9 @@ pub(crate) async fn run_mobile_command(command: &MobileCommands) -> Result<()> {
             }
             Ok(())
         }
-        MobileCommands::Roots { command } => run_mobile_roots_command(command),
+        MobileCommands::Roots { command } => {
+            run_mobile_roots_command(command, json_global, json_stdout_emitted)
+        }
     }
 }
 
@@ -3294,13 +3346,18 @@ fn print_trusted_roots_human(summary: &Value) {
     }
 }
 
-fn run_mobile_roots_command(command: &MobileRootsCommands) -> Result<()> {
+fn run_mobile_roots_command(
+    command: &MobileRootsCommands,
+    json_global: bool,
+    json_stdout_emitted: &mut bool,
+) -> Result<()> {
     match command {
         MobileRootsCommands::List { project_root, json } => {
             let root = resolve_mesh_project_root(project_root.as_deref())?;
             let summary = list_mesh_trusted_roots_for_project(&root)?;
-            if *json {
+            if *json || json_global {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
+                *json_stdout_emitted = true;
             } else {
                 print_trusted_roots_human(&summary);
             }
@@ -3328,8 +3385,9 @@ fn run_mobile_roots_command(command: &MobileRootsCommands) -> Result<()> {
                 p256_pubkey_hex.as_deref(),
                 apple_app_id.as_deref(),
             )?;
-            if *json {
+            if *json || json_global {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
+                *json_stdout_emitted = true;
             } else {
                 print_trusted_roots_human(&summary);
             }
@@ -3342,8 +3400,9 @@ fn run_mobile_roots_command(command: &MobileRootsCommands) -> Result<()> {
         } => {
             let root = resolve_mesh_project_root(project_root.as_deref())?;
             let summary = remove_mesh_trusted_root_for_project(&root, label)?;
-            if *json {
+            if *json || json_global {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
+                *json_stdout_emitted = true;
             } else {
                 print_trusted_roots_human(&summary);
             }
@@ -3359,8 +3418,9 @@ fn run_mobile_roots_command(command: &MobileRootsCommands) -> Result<()> {
         } => {
             let root = resolve_mesh_project_root(project_root.as_deref())?;
             let summary = revoke_mesh_attestation_serial_for_project(&root, serial_hex)?;
-            if *json {
+            if *json || json_global {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
+                *json_stdout_emitted = true;
             } else {
                 print_trusted_roots_human(&summary);
             }
@@ -3373,8 +3433,9 @@ fn run_mobile_roots_command(command: &MobileRootsCommands) -> Result<()> {
         } => {
             let root = resolve_mesh_project_root(project_root.as_deref())?;
             let summary = unrevoke_mesh_attestation_serial_for_project(&root, serial_hex)?;
-            if *json {
+            if *json || json_global {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
+                *json_stdout_emitted = true;
             } else {
                 print_trusted_roots_human(&summary);
             }

@@ -208,8 +208,15 @@ class TestTier4Workflows(unittest.TestCase):
 
             dl_dir = env.workdir / "dl"
             dl_dir.mkdir(parents=True, exist_ok=True)
+            live_sim_blocked = run_cli(
+                ["models", "download", "gemma", "--yes", "--dir", str(dl_dir), "--simulate-free-disk-mb", "60000", "--json"],
+                env=env,
+            )
+            self.assertNotEqual(live_sim_blocked.returncode, 0, live_sim_blocked.stdout + live_sim_blocked.stderr)
+            self.assertIn("simulated_inputs_require_dry_run", live_sim_blocked.stdout + live_sim_blocked.stderr)
+
             low_disk = run_cli(
-                ["models", "download", "gemma", "--yes", "--dir", str(dl_dir), "--simulate-free-disk-mb", "3500", "--json"],
+                ["models", "download", "gemma", "--yes", "--dry-run", "--dir", str(dl_dir), "--simulate-free-disk-mb", "3500", "--json"],
                 env=env,
             )
             self.assertNotEqual(low_disk.returncode, 2, low_disk.stderr)

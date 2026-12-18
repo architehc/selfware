@@ -151,11 +151,28 @@ class StrongBoxKeystoreManager(
         }
     }
 
+    data class ParsedAttestationPackageInfo(
+        val packageName: String,
+        val version: Long
+    )
+
+    data class ParsedAttestationApplicationId(
+        val packageInfos: List<ParsedAttestationPackageInfo>,
+        val signatureDigests: List<ByteArray>
+    ) {
+        val packageNames: List<String>
+            get() = packageInfos.map { it.packageName }
+    }
+
     data class ParsedAuthorizationList(
         val purposes: Set<Int>? = null,
+        val algorithm: Int? = null,
+        val digests: Set<Int>? = null,
         val noAuthRequired: Boolean = false,
         val userAuthType: Int? = null,
-        val authTimeoutSeconds: Int? = null
+        val authTimeoutSeconds: Int? = null,
+        val origin: Int? = null,
+        val attestationApplicationId: ParsedAttestationApplicationId? = null
     )
 
     data class ParsedAndroidKeyAttestationExtension(
@@ -462,6 +479,16 @@ class StrongBoxKeystoreManager(
      *    (rejecting `Software (0)`!) with `attestationChallenge == attestationChallengeSha256`.
      * 4. Signs the canonical enrollment transcript with the leaf hardware key (`biometricEnrollmentSignatureHex`).
      */
+    suspend fun getOrCreateHardwareAttestedBiometricKey(
+        deviceId: String,
+        challengeNonceHex: String = generateFreshChallengeNonceHex(),
+        activity: FragmentActivity? = null
+    ): MeshBiometricKeyMaterial = enrollHardwareAttestedMeshBiometricKey(
+        deviceId = deviceId,
+        challengeNonceHex = challengeNonceHex,
+        activity = activity
+    )
+
     suspend fun enrollHardwareAttestedMeshBiometricKey(
         deviceId: String,
         challengeNonceHex: String = generateFreshChallengeNonceHex(),
@@ -529,6 +556,7 @@ class StrongBoxKeystoreManager(
                 }
             val enrolledUncompressedHex = encodeEcPublicKeyUncompressedHex(enrolledPub)
 
+            val expectedPkg = runCatching { context.packageName }.getOrNull()?.takeIf { it.isNotBlank() }
             val verifiedChain = try {
                 validateAndroidKeyAttestationChain(
                     x509Chain = x509Chain,
@@ -536,7 +564,8 @@ class StrongBoxKeystoreManager(
                     deviceId = cleanDeviceId,
                     challengeNonceHex = cleanNonceHex,
                     biometricEnrollmentSignatureHex = null,
-                    requireEnrollmentSignature = false
+                    requireEnrollmentSignature = false,
+                    expectedPackageName = expectedPkg
                 )
             } catch (err: Throwable) {
                 deleteKeyAliasQuietly(MESH_BIOMETRIC_KEY_ALIAS)
@@ -611,13 +640,15 @@ class StrongBoxKeystoreManager(
         }
 
         // Re-verify full chain + enrollment signature together fail-closed before returning!
+        val expectedPkgFinal = runCatching { context.packageName }.getOrNull()?.takeIf { it.isNotBlank() }
         val finalVerified = validateHexDerCertificateChain(
             x509ChainDerHex = staged.verifiedChain.x509ChainDerHex,
             expectedEnrolledP256UncompressedHex = staged.verifiedChain.leafPublicKeyUncompressedHex,
             deviceId = cleanDeviceId,
             challengeNonceHex = cleanNonceHex,
             biometricEnrollmentSignatureHex = enrollmentSigHex,
-            requireEnrollmentSignature = true
+            requireEnrollmentSignature = true,
+            expectedPackageName = expectedPkgFinal
         )
 
         val spkiB64 = Base64.getEncoder().encodeToString(decodeLowerHexStrict(finalVerified.leafPublicKeySpkiDerHex))
@@ -1168,7 +1199,8 @@ class StrongBoxKeystoreManager(
             verifyCertificateChainSignaturesAndValidity(x509Chain, uncompressedHex)
             val extRaw = x509Chain.firstOrNull()?.getExtensionValue(ANDROID_KEY_ATTESTATION_OID)
                 ?: throw SecurityException("Missing OID $ANDROID_KEY_ATTESTATION_OID")
-            val parsed = parseAndroidKeyAttestationExtension(extRaw)
+            val expectedPkg = runCatching { context.packageName }.getOrNull()?.takeIf { it.isNotBlank() }
+            val parsed = parseAndroidKeyAttestationExtension(extRaw, expectedPackageName = expectedPkg)
             if (expectedChallengeBytes != null && !MessageDigest.isEqual(parsed.attestationChallenge, expectedChallengeBytes)) {
                 throw SecurityException("Android Key Attestation challenge mismatch on provisioned key.")
             }
@@ -1356,19 +1388,30 @@ class StrongBoxKeystoreManager(
         const val PQ_KEM_KEY_ALIAS = "design.selfware.substrate.pq.kem.v2"
         const val PQ_DSA_KEY_ALIAS = "design.selfware.substrate.pq.dsa.v2"
         const val PQ_ATTESTATION_KEY_ALIAS = "design.selfware.substrate.pq.attest.v2"
-        const val ANDROID_KEY_ATTESTATION_FORMAT_V1 = "android_key_attestation_x509_v1"
+        const val ANDROID_KEY_ATTESTATION_FORMAT_V1 = "android_keystore_x509_v1"
+        const val LEGACY_ANDROID_KEY_ATTESTATION_FORMAT_V1 = "android_key_attestation_x509_v1"
         const val ANDROID_KEY_ATTESTATION_OID = "1.3.6.1.4.1.11129.2.1.17"
         const val ATTESTATION_SECURITY_LEVEL_SOFTWARE = 0
         const val ATTESTATION_SECURITY_LEVEL_TRUSTED_ENVIRONMENT = 1
         const val ATTESTATION_SECURITY_LEVEL_STRONGBOX = 2
-        const val KM_TAG_PURPOSE = 2
+        const val KM_TAG_PURPOSE = 1
         const val KM_PURPOSE_SIGN = 2
+        const val KM_PURPOSE_VERIFY = 3
+        const val KM_TAG_ALGORITHM = 2
+        const val KM_ALGORITHM_EC = 3
+        const val KM_TAG_DIGEST = 5
+        const val KM_DIGEST_NONE = 0
+        const val KM_DIGEST_SHA_2_256 = 4
         const val KM_TAG_NO_AUTH_REQUIRED = 503
         const val KM_TAG_USER_AUTH_TYPE = 504
         const val KM_TAG_AUTH_TIMEOUT = 505
+        const val KM_TAG_ORIGIN = 702
+        const val KM_ORIGIN_GENERATED = 0
+        const val KM_TAG_ATTESTATION_APPLICATION_ID = 709
+        const val MIN_ATTESTATION_SIGNATURE_DIGEST_BYTES = 32
         const val HW_AUTH_PASSWORD = 1
         const val HW_AUTH_BIOMETRIC = 2
-        const val MAX_BIOMETRIC_AUTH_TIMEOUT_SECONDS = 30
+        const val MAX_BIOMETRIC_AUTH_TIMEOUT_SECONDS = 0
         private const val SECP256R1_CURVE = "secp256r1"
         private const val WRAPPED_KEY_FILENAME = "selfware_vault_key_v1.gcm"
         const val PROVISION_LOCK_FILENAME = ".keystore_provision.lock"
@@ -1721,7 +1764,10 @@ class StrongBoxKeystoreManager(
          * as returned by `X509Certificate.getExtensionValue("1.3.6.1.4.1.11129.2.1.17")` (an outer RFC 5280
          * `OCTET STRING` wrapping `KeyDescription ::= SEQUENCE`).
          */
-        fun parseAndroidKeyAttestationExtension(rawExtensionValue: ByteArray): ParsedAndroidKeyAttestationExtension {
+        fun parseAndroidKeyAttestationExtension(
+            rawExtensionValue: ByteArray,
+            expectedPackageName: String? = null
+        ): ParsedAndroidKeyAttestationExtension {
             if (rawExtensionValue.isEmpty()) {
                 throw SecurityException("Empty Android Key Attestation extension payload.")
             }
@@ -1753,40 +1799,97 @@ class StrongBoxKeystoreManager(
             val softwareEnforced = parseAuthorizationListSequence(softwareEnforcedRaw, "softwareEnforced")
             val hardwareEnforced = parseAuthorizationListSequence(hardwareEnforcedRaw, "hardwareEnforced")
 
+            val allowedPurposes = setOf(KM_PURPOSE_SIGN, KM_PURPOSE_VERIFY)
+            val hwPurposes = hardwareEnforced.purposes
+            if (hwPurposes.isNullOrEmpty() || KM_PURPOSE_SIGN !in hwPurposes || !hwPurposes.all { it in allowedPurposes }) {
+                throw SecurityException(
+                    "Rejected Android Key Attestation: hardwareEnforced PURPOSE (tag 1) must be non-empty subset of {SIGN(2), VERIFY(3)} containing SIGN(2), got $hwPurposes."
+                )
+            }
+            if (softwareEnforced.purposes != null && !softwareEnforced.purposes.all { it in allowedPurposes }) {
+                throw SecurityException(
+                    "Rejected Android Key Attestation: softwareEnforced PURPOSE (tag 1) contains disallowed purpose(s): ${softwareEnforced.purposes}."
+                )
+            }
+
+            if (hardwareEnforced.algorithm != KM_ALGORITHM_EC) {
+                throw SecurityException(
+                    "Rejected Android Key Attestation: hardwareEnforced ALGORITHM (tag 2) must equal 3 (EC), got ${hardwareEnforced.algorithm}."
+                )
+            }
+            if (softwareEnforced.algorithm != null && softwareEnforced.algorithm != KM_ALGORITHM_EC) {
+                throw SecurityException(
+                    "Rejected Android Key Attestation: softwareEnforced ALGORITHM (tag 2) must not override EC (3), got ${softwareEnforced.algorithm}."
+                )
+            }
+
+            val hwDigests = hardwareEnforced.digests
+            if (hwDigests.isNullOrEmpty() || KM_DIGEST_SHA_2_256 !in hwDigests || KM_DIGEST_NONE in hwDigests) {
+                throw SecurityException(
+                    "Rejected Android Key Attestation: hardwareEnforced DIGEST (tag 5) must contain SHA_2_256 (4) and exclude NONE (0), got $hwDigests."
+                )
+            }
+            if (softwareEnforced.digests != null && KM_DIGEST_NONE in softwareEnforced.digests) {
+                throw SecurityException(
+                    "Rejected Android Key Attestation: softwareEnforced DIGEST (tag 5) must not permit NONE (0): ${softwareEnforced.digests}."
+                )
+            }
+
             if (hardwareEnforced.noAuthRequired || softwareEnforced.noAuthRequired) {
                 throw SecurityException(
                     "Rejected Android Key Attestation with NO_AUTH_REQUIRED (tag 503); hardware biometric authentication is mandatory."
                 )
             }
-            if (hardwareEnforced.userAuthType != HW_AUTH_BIOMETRIC) {
+            val hwUserAuthType = hardwareEnforced.userAuthType
+            if (hwUserAuthType == null || (hwUserAuthType and HW_AUTH_BIOMETRIC) == 0) {
                 throw SecurityException(
-                    "Rejected Android Key Attestation: hardwareEnforced USER_AUTH_TYPE (tag 504) must equal 2 (HW_AUTH_BIOMETRIC), got hardware=${hardwareEnforced.userAuthType}, software=${softwareEnforced.userAuthType}."
+                    "Rejected Android Key Attestation: hardwareEnforced USER_AUTH_TYPE (tag 504) must include HW_AUTH_BIOMETRIC (0x02), got hardware=$hwUserAuthType, software=${softwareEnforced.userAuthType}."
                 )
             }
-            if (softwareEnforced.userAuthType != null && softwareEnforced.userAuthType != HW_AUTH_BIOMETRIC) {
+            if (softwareEnforced.userAuthType != null && (softwareEnforced.userAuthType and HW_AUTH_BIOMETRIC) == 0) {
                 throw SecurityException(
-                    "Rejected Android Key Attestation: softwareEnforced USER_AUTH_TYPE (tag 504) permits non-biometric credential (${softwareEnforced.userAuthType})."
+                    "Rejected Android Key Attestation: softwareEnforced USER_AUTH_TYPE (tag 504) lacks HW_AUTH_BIOMETRIC (0x02): ${softwareEnforced.userAuthType}."
                 )
             }
-            if (hardwareEnforced.authTimeoutSeconds != null &&
-                hardwareEnforced.authTimeoutSeconds > MAX_BIOMETRIC_AUTH_TIMEOUT_SECONDS
-            ) {
+            if (hardwareEnforced.authTimeoutSeconds != null && hardwareEnforced.authTimeoutSeconds != 0) {
                 throw SecurityException(
-                    "Rejected Android Key Attestation: hardwareEnforced AUTH_TIMEOUT (${hardwareEnforced.authTimeoutSeconds}s) exceeds ${MAX_BIOMETRIC_AUTH_TIMEOUT_SECONDS}s maximum."
+                    "Rejected Android Key Attestation: hardwareEnforced AUTH_TIMEOUT (tag 505) must be absent or 0 for per-operation biometric auth, got ${hardwareEnforced.authTimeoutSeconds}s."
                 )
             }
-            if (softwareEnforced.authTimeoutSeconds != null &&
-                softwareEnforced.authTimeoutSeconds > MAX_BIOMETRIC_AUTH_TIMEOUT_SECONDS
-            ) {
+            if (softwareEnforced.authTimeoutSeconds != null && softwareEnforced.authTimeoutSeconds != 0) {
                 throw SecurityException(
-                    "Rejected Android Key Attestation: softwareEnforced AUTH_TIMEOUT (${softwareEnforced.authTimeoutSeconds}s) exceeds ${MAX_BIOMETRIC_AUTH_TIMEOUT_SECONDS}s maximum."
+                    "Rejected Android Key Attestation: softwareEnforced AUTH_TIMEOUT (tag 505) must be absent or 0 for per-operation biometric auth, got ${softwareEnforced.authTimeoutSeconds}s."
                 )
             }
-            if (hardwareEnforced.purposes != null && KM_PURPOSE_SIGN !in hardwareEnforced.purposes) {
+
+            if (hardwareEnforced.origin != KM_ORIGIN_GENERATED) {
                 throw SecurityException(
-                    "Rejected Android Key Attestation: hardwareEnforced PURPOSE (tag 2) does not permit SIGN (2): ${hardwareEnforced.purposes}."
+                    "Rejected Android Key Attestation: hardwareEnforced ORIGIN (tag 702) must equal 0 (GENERATED), got ${hardwareEnforced.origin}."
                 )
             }
+            if (softwareEnforced.origin != null && softwareEnforced.origin != KM_ORIGIN_GENERATED) {
+                throw SecurityException(
+                    "Rejected Android Key Attestation: softwareEnforced ORIGIN (tag 702) must be absent or 0 (GENERATED), got ${softwareEnforced.origin}."
+                )
+            }
+
+            val hwAppId = hardwareEnforced.attestationApplicationId
+            val swAppId = softwareEnforced.attestationApplicationId
+            val effectiveAppId = hwAppId ?: swAppId ?: throw SecurityException(
+                "Rejected Android Key Attestation: missing ATTESTATION_APPLICATION_ID (tag 709) in softwareEnforced/hardwareEnforced."
+            )
+            if (hwAppId != null) {
+                validateAttestationApplicationId(hwAppId, expectedPackageName, "hardwareEnforced")
+            }
+            if (swAppId != null) {
+                validateAttestationApplicationId(swAppId, expectedPackageName, "softwareEnforced")
+            }
+            if (hwAppId != null && swAppId != null && hwAppId.packageNames.toSet() != swAppId.packageNames.toSet()) {
+                throw SecurityException(
+                    "Rejected Android Key Attestation: conflicting package names between hardwareEnforced and softwareEnforced ATTESTATION_APPLICATION_ID (tag 709)."
+                )
+            }
+            validateAttestationApplicationId(effectiveAppId, expectedPackageName, "effective")
 
             return ParsedAndroidKeyAttestationExtension(
                 attestationVersion = attestationVersion,
@@ -1800,15 +1903,93 @@ class StrongBoxKeystoreManager(
             )
         }
 
+        private fun validateAttestationApplicationId(
+            appId: ParsedAttestationApplicationId,
+            expectedPackageName: String?,
+            listLabel: String
+        ) {
+            if (appId.packageInfos.isEmpty()) {
+                throw SecurityException("Rejected Android Key Attestation: $listLabel.attestationApplicationId (tag 709) has empty packageInfos.")
+            }
+            for (pkgInfo in appId.packageInfos) {
+                val pkg = pkgInfo.packageName
+                if (pkg.isBlank() || pkg.any { it.isWhitespace() || it.code < 0x20 || it.code >= 0x7F }) {
+                    throw SecurityException(
+                        "Rejected Android Key Attestation: invalid packageName '$pkg' in $listLabel.attestationApplicationId (tag 709)."
+                    )
+                }
+            }
+            if (appId.signatureDigests.isEmpty() || appId.signatureDigests.any { it.size < MIN_ATTESTATION_SIGNATURE_DIGEST_BYTES }) {
+                throw SecurityException(
+                    "Rejected Android Key Attestation: $listLabel.attestationApplicationId (tag 709) requires >= 1 signature digest of >= $MIN_ATTESTATION_SIGNATURE_DIGEST_BYTES bytes."
+                )
+            }
+            val cleanExpected = expectedPackageName?.trim().orEmpty()
+            if (cleanExpected.isNotEmpty() && appId.packageInfos.none { it.packageName == cleanExpected }) {
+                throw SecurityException(
+                    "Rejected Android Key Attestation: $listLabel.attestationApplicationId package(s) ${appId.packageNames} do not match expected '$cleanExpected'."
+                )
+            }
+        }
+
+        private fun parseAttestationApplicationIdDer(
+            derBytes: ByteArray,
+            listLabel: String
+        ): ParsedAttestationApplicationId {
+            if (derBytes.isEmpty()) {
+                throw SecurityException("Empty DER AttestationApplicationId in $listLabel (tag 709).")
+            }
+            val outer = Asn1DerCursor(derBytes)
+            val seqBytes = outer.readElement(expectedTag = 0x30, label = "$listLabel.AttestationApplicationId SEQUENCE")
+            if (outer.hasRemaining()) {
+                throw SecurityException("Trailing bytes after $listLabel.AttestationApplicationId SEQUENCE.")
+            }
+            val seq = Asn1DerCursor(seqBytes)
+            val pkgSetBytes = seq.readElement(expectedTag = 0x31, label = "$listLabel.packageInfos SET")
+            val sigSetBytes = seq.readElement(expectedTag = 0x31, label = "$listLabel.signatureDigests SET")
+            if (seq.hasRemaining()) {
+                throw SecurityException("Trailing fields in $listLabel.AttestationApplicationId SEQUENCE.")
+            }
+
+            val pkgSetCursor = Asn1DerCursor(pkgSetBytes)
+            val packageInfos = mutableListOf<ParsedAttestationPackageInfo>()
+            while (pkgSetCursor.hasRemaining()) {
+                val pkgSeqBytes = pkgSetCursor.readElement(expectedTag = 0x30, label = "$listLabel.AttestationPackageInfo SEQUENCE")
+                val pkgSeq = Asn1DerCursor(pkgSeqBytes)
+                val nameBytes = pkgSeq.readElement(expectedTag = 0x04, label = "$listLabel.packageName OCTET STRING")
+                val version = pkgSeq.readNonNegativeLong(expectedTag = 0x02, label = "$listLabel.packageVersion INTEGER")
+                if (pkgSeq.hasRemaining()) {
+                    throw SecurityException("Trailing fields in $listLabel.AttestationPackageInfo SEQUENCE.")
+                }
+                val nameUtf8 = String(nameBytes, StandardCharsets.UTF_8)
+                packageInfos += ParsedAttestationPackageInfo(packageName = nameUtf8, version = version)
+            }
+
+            val sigSetCursor = Asn1DerCursor(sigSetBytes)
+            val sigDigests = mutableListOf<ByteArray>()
+            while (sigSetCursor.hasRemaining()) {
+                sigDigests += sigSetCursor.readElement(expectedTag = 0x04, label = "$listLabel.signatureDigest OCTET STRING")
+            }
+
+            return ParsedAttestationApplicationId(
+                packageInfos = packageInfos,
+                signatureDigests = sigDigests
+            )
+        }
+
         private fun parseAuthorizationListSequence(
             sequenceContent: ByteArray,
             listLabel: String
         ): ParsedAuthorizationList {
             val cursor = Asn1DerCursor(sequenceContent)
             var purposes: Set<Int>? = null
+            var algorithm: Int? = null
+            var digests: Set<Int>? = null
             var noAuthRequired = false
             var userAuthType: Int? = null
             var authTimeoutSeconds: Int? = null
+            var origin: Int? = null
+            var attestationApplicationId: ParsedAttestationApplicationId? = null
 
             while (cursor.hasRemaining()) {
                 val (tagNumber, explicitContent) = cursor.readContextSpecificExplicitElement(listLabel)
@@ -1828,6 +2009,32 @@ class StrongBoxKeystoreManager(
                             )
                         }
                         purposes = parsedSet
+                    }
+                    KM_TAG_ALGORITHM -> {
+                        val intCursor = Asn1DerCursor(explicitContent)
+                        algorithm = intCursor.readSmallNonNegativeInt(
+                            expectedTag = 0x02,
+                            label = "$listLabel.algorithm INTEGER"
+                        )
+                        if (intCursor.hasRemaining()) {
+                            throw SecurityException("Trailing bytes inside $listLabel.algorithm (tag 2).")
+                        }
+                    }
+                    KM_TAG_DIGEST -> {
+                        val setCursor = Asn1DerCursor(explicitContent)
+                        val setBytes = setCursor.readElement(expectedTag = 0x31, label = "$listLabel.digest SET")
+                        if (setCursor.hasRemaining()) {
+                            throw SecurityException("Trailing bytes inside $listLabel.digest (tag 5).")
+                        }
+                        val itemsCursor = Asn1DerCursor(setBytes)
+                        val parsedSet = LinkedHashSet<Int>()
+                        while (itemsCursor.hasRemaining()) {
+                            parsedSet += itemsCursor.readSmallNonNegativeInt(
+                                expectedTag = 0x02,
+                                label = "$listLabel.digest INTEGER"
+                            )
+                        }
+                        digests = parsedSet
                     }
                     KM_TAG_NO_AUTH_REQUIRED -> {
                         val nullCursor = Asn1DerCursor(explicitContent)
@@ -1857,17 +2064,42 @@ class StrongBoxKeystoreManager(
                             throw SecurityException("Trailing bytes inside $listLabel.authTimeout (tag 505).")
                         }
                     }
+                    KM_TAG_ORIGIN -> {
+                        val intCursor = Asn1DerCursor(explicitContent)
+                        origin = intCursor.readSmallNonNegativeInt(
+                            expectedTag = 0x02,
+                            label = "$listLabel.origin INTEGER"
+                        )
+                        if (intCursor.hasRemaining()) {
+                            throw SecurityException("Trailing bytes inside $listLabel.origin (tag 702).")
+                        }
+                    }
+                    KM_TAG_ATTESTATION_APPLICATION_ID -> {
+                        val octCursor = Asn1DerCursor(explicitContent)
+                        val appIdDer = octCursor.readElement(
+                            expectedTag = 0x04,
+                            label = "$listLabel.attestationApplicationId OCTET STRING"
+                        )
+                        if (octCursor.hasRemaining()) {
+                            throw SecurityException("Trailing bytes inside $listLabel.attestationApplicationId (tag 709).")
+                        }
+                        attestationApplicationId = parseAttestationApplicationIdDer(appIdDer, listLabel)
+                    }
                     else -> {
-                        // Valid unrelated KeyMint AuthorizationList tag (e.g., algorithm, keySize, digest, ecCurve, rootOfTrust).
+                        // Valid unrelated KeyMint AuthorizationList tag (e.g., keySize, ecCurve, rootOfTrust, osVersion).
                     }
                 }
             }
 
             return ParsedAuthorizationList(
                 purposes = purposes,
+                algorithm = algorithm,
+                digests = digests,
                 noAuthRequired = noAuthRequired,
                 userAuthType = userAuthType,
-                authTimeoutSeconds = authTimeoutSeconds
+                authTimeoutSeconds = authTimeoutSeconds,
+                origin = origin,
+                attestationApplicationId = attestationApplicationId
             )
         }
 
@@ -1942,7 +2174,8 @@ class StrongBoxKeystoreManager(
             challengeNonceHex: String,
             biometricEnrollmentSignatureHex: String? = null,
             requireEnrollmentSignature: Boolean = true,
-            validationTime: Date = Date()
+            validationTime: Date = Date(),
+            expectedPackageName: String? = null
         ): VerifiedAndroidKeyAttestation {
             if (x509ChainDerHex.size < 2) {
                 throw SecurityException(
@@ -1977,7 +2210,8 @@ class StrongBoxKeystoreManager(
                 challengeNonceHex = challengeNonceHex,
                 biometricEnrollmentSignatureHex = biometricEnrollmentSignatureHex,
                 requireEnrollmentSignature = requireEnrollmentSignature,
-                validationTime = validationTime
+                validationTime = validationTime,
+                expectedPackageName = expectedPackageName
             )
         }
 
@@ -1999,7 +2233,8 @@ class StrongBoxKeystoreManager(
             challengeNonceHex: String,
             biometricEnrollmentSignatureHex: String? = null,
             requireEnrollmentSignature: Boolean = true,
-            validationTime: Date = Date()
+            validationTime: Date = Date(),
+            expectedPackageName: String? = null
         ): VerifiedAndroidKeyAttestation {
             val cleanDeviceId = deviceId.trim()
             val cleanNonceHex = challengeNonceHex.trim().lowercase(Locale.US)
@@ -2022,7 +2257,10 @@ class StrongBoxKeystoreManager(
                 ?: throw SecurityException(
                     "Leaf X.509 certificate missing Android Key Attestation extension OID $ANDROID_KEY_ATTESTATION_OID."
                 )
-            val parsedExt = parseAndroidKeyAttestationExtension(extBytes)
+            val parsedExt = parseAndroidKeyAttestationExtension(
+                rawExtensionValue = extBytes,
+                expectedPackageName = expectedPackageName
+            )
 
             if (!isHardwareAttestationSecurityLevel(parsedExt.attestationSecurityLevel)) {
                 throw SecurityException(
@@ -2181,6 +2419,21 @@ class StrongBoxKeystoreManager(
                 return bi.toInt()
             }
 
+            fun readNonNegativeLong(expectedTag: Int, label: String): Long {
+                val raw = readElement(expectedTag, label)
+                if (raw.isEmpty() || raw.size > 9) {
+                    throw SecurityException("Invalid ASN.1 integer length ${raw.size} for $label.")
+                }
+                if ((raw[0].toInt() and 0x80) != 0) {
+                    throw SecurityException("Negative ASN.1 value rejected for $label.")
+                }
+                val bi = BigInteger(1, raw)
+                if (bi > BigInteger.valueOf(Long.MAX_VALUE)) {
+                    throw SecurityException("ASN.1 64-bit integer overflow for $label.")
+                }
+                return bi.toLong()
+            }
+
             private fun readLength(label: String): Int {
                 if (pos >= data.size) {
                     throw SecurityException("Unexpected EOF reading ASN.1 length for $label.")
@@ -2332,6 +2585,30 @@ class StrongBoxKeystoreManager(
             return err is StrongBoxUnavailableException ||
                 err is ProviderException ||
                 err is GeneralSecurityException
+        }
+
+        internal fun extractLeafCertSignatureHexOrNull(x509ChainDerHex: List<String>): String? {
+            val leafHex = x509ChainDerHex.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            return runCatching {
+                val der = decodeLowerHexStrict(leafHex.lowercase(Locale.US))
+                val cf = CertificateFactory.getInstance("X.509")
+                val cert = ByteArrayInputStream(der).use { cf.generateCertificate(it) as? X509Certificate }
+                    ?: return@runCatching null
+                val sig = cert.signature ?: return@runCatching null
+                runCatching { canonicalizeP256DerSignatureHex(sig) }.getOrElse { bytesToLowerHex(sig) }
+            }.getOrNull()
+        }
+
+        internal fun extractRootEcPubkeyHexOrNull(x509ChainDerHex: List<String>): String? {
+            if (x509ChainDerHex.size < 2) return null
+            val rootHex = x509ChainDerHex.last().trim().takeIf { it.isNotEmpty() } ?: return null
+            return runCatching {
+                val der = decodeLowerHexStrict(rootHex.lowercase(Locale.US))
+                val cf = CertificateFactory.getInstance("X.509")
+                val cert = ByteArrayInputStream(der).use { cf.generateCertificate(it) as? X509Certificate }
+                    ?: return@runCatching null
+                (cert.publicKey as? ECPublicKey)?.let(::encodeEcPublicKeyUncompressedHex)
+            }.getOrNull()
         }
 
         internal fun bytesToLowerHex(bytes: ByteArray): String =

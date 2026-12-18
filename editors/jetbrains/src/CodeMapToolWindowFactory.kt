@@ -1,11 +1,23 @@
 package com.selfware
 
+import com.intellij.openapi.actionSystem.AnAction
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowFactory
+import com.intellij.openapi.wm.ToolWindowManager
 import com.intellij.ui.content.ContentFactory
 import com.intellij.ui.jcef.JBCefBrowser
-import java.io.File
+import java.io.IOException
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.InvalidPathException
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.Paths
+import java.nio.file.StandardOpenOption
 import java.security.SecureRandom
 
 /**
@@ -15,7 +27,7 @@ import java.security.SecureRandom
  * using the same HTML/Canvas visualisation shared across editors.
  * Communication between Kotlin and the webview happens via a JS bridge.
  */
-class CodeMapToolWindowFactory : ToolWindowFactory {
+class CodeMapToolWindowFactory : ToolWindowFactory, DumbAware {
 
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
         val panel = CodeMapPanel(project)
@@ -35,27 +47,54 @@ class CodeMapPanel(private val project: Project) {
         loadGraph()
     }
 
+    private fun renderEmptyOrError(messageHtml: String) {
+        browser.loadHTML(
+            """
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <meta charset="utf-8">
+                <meta http-equiv="Content-Security-Policy" content="default-src 'none';">
+            </head>
+            <body><p>$messageHtml</p></body>
+            </html>
+            """.trimIndent()
+        )
+    }
+
     private fun loadGraph() {
         val basePath = project.basePath ?: return
-        val graphFile = File(basePath, "codegraph.json")
+        val graphPath = listOf(
+            Paths.get(basePath, "codegraph.json").toString(),
+            Paths.get(basePath, ".selfware", "codegraph.json").toString(),
+        ).firstNotNullOfOrNull { candidate ->
+            resolveContainedWorkspacePath(basePath, candidate)?.takeIf {
+                Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS)
+            }
+        }
 
-        if (!graphFile.exists()) {
-            browser.loadHTML(
-                """
-                <!DOCTYPE html>
-                <html>
-                <head>
-                    <meta charset="utf-8">
-                    <meta http-equiv="Content-Security-Policy" content="default-src 'none';">
-                </head>
-                <body><p>codegraph.json not found. Run <code>cargo run --bin codegraph</code> first.</p></body>
-                </html>
-                """.trimIndent()
+        if (graphPath == null) {
+            renderEmptyOrError(
+                "codegraph.json not found (or refused outside workspace bounds). " +
+                    "Run <code>selfware graph . --json &gt; codegraph.json</code> first."
             )
             return
         }
 
-        val rawGraphJson = graphFile.readText()
+        val rawGraphJson = try {
+            val fileSize = Files.size(graphPath)
+            if (fileSize > MAX_CODEGRAPH_BYTES) {
+                renderEmptyOrError("codegraph.json exceeds the 32 MiB safety limit and was not loaded.")
+                return
+            }
+            Files.newInputStream(graphPath, LinkOption.NOFOLLOW_LINKS).use { input ->
+                String(input.readAllBytes(), StandardCharsets.UTF_8)
+            }
+        } catch (_: IOException) {
+            renderEmptyOrError("Unable to read codegraph.json safely within workspace bounds.")
+            return
+        }
+
         val safeGraphJson = escapeJsonForHtmlScript(rawGraphJson)
         val nonce = makeNonce()
         val csp = "default-src 'none'; style-src 'nonce-$nonce'; script-src 'nonce-$nonce';"
@@ -97,8 +136,91 @@ class CodeMapPanel(private val project: Project) {
     }
 
     companion object {
+        internal const val MAX_CODEGRAPH_BYTES: Long = 32L * 1024L * 1024L
         private const val NONCE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
         private val SECURE_RANDOM = SecureRandom()
+
+        /**
+         * Resolve the real workspace root path while rejecting a symlinked workspace root leaf.
+         * Allows OS root firmlinks/symlinks above the workspace directory (such as macOS `/var -> /private/var`).
+         */
+        internal fun resolveWorkspaceBaseRealPath(basePathStr: String): Path? {
+            return try {
+                val rawBase = Paths.get(basePathStr).toAbsolutePath().normalize()
+                if (Files.isSymbolicLink(rawBase) || !Files.isDirectory(rawBase, LinkOption.NOFOLLOW_LINKS)) {
+                    null
+                } else {
+                    rawBase.toRealPath()
+                }
+            } catch (_: IOException) {
+                null
+            } catch (_: InvalidPathException) {
+                null
+            }
+        }
+
+        /**
+         * Containment verifier using segment-aware [Path.startsWith] (never raw string prefix matching,
+         * which would confuse `/path/to/repo-evil` with `/path/to/repo`) and rejecting any symbolic
+         * link component anywhere below the workspace root (`Files.isSymbolicLink` + [LinkOption.NOFOLLOW_LINKS]).
+         */
+        internal fun resolveContainedWorkspacePath(
+            basePathStr: String,
+            candidatePathStr: String,
+            allowNonExistentLeaf: Boolean = false,
+        ): Path? {
+            return try {
+                val rawBase = Paths.get(basePathStr).toAbsolutePath().normalize()
+                val baseReal = resolveWorkspaceBaseRealPath(basePathStr) ?: return null
+                val rawCandidate = Paths.get(candidatePathStr).toAbsolutePath().normalize()
+
+                val relFromBase: Path = when {
+                    rawCandidate.startsWith(baseReal) -> baseReal.relativize(rawCandidate)
+                    rawCandidate.startsWith(rawBase) -> rawBase.relativize(rawCandidate)
+                    else -> return null
+                }
+
+                if (relFromBase.toString().isEmpty()) {
+                    return null
+                }
+
+                var cur = baseReal
+                val segmentCount = relFromBase.nameCount
+                for (idx in 0 until segmentCount) {
+                    val seg = relFromBase.getName(idx)
+                    val segName = seg.toString()
+                    if (segName.isEmpty() || segName == "." || segName == "..") {
+                        return null
+                    }
+                    cur = cur.resolve(seg)
+                    if (Files.isSymbolicLink(cur)) {
+                        return null
+                    }
+                    val isLeaf = (idx == segmentCount - 1)
+                    if (!Files.exists(cur, LinkOption.NOFOLLOW_LINKS)) {
+                        return if (isLeaf && allowNonExistentLeaf) {
+                            val normalized = cur.normalize()
+                            if (normalized.startsWith(baseReal) && normalized != baseReal) normalized else null
+                        } else {
+                            null
+                        }
+                    }
+                    if (!isLeaf && !Files.isDirectory(cur, LinkOption.NOFOLLOW_LINKS)) {
+                        return null
+                    }
+                }
+
+                val candidateReal = cur.toRealPath(LinkOption.NOFOLLOW_LINKS)
+                if (!candidateReal.startsWith(baseReal) || candidateReal == baseReal) {
+                    return null
+                }
+                candidateReal
+            } catch (_: IOException) {
+                null
+            } catch (_: InvalidPathException) {
+                null
+            }
+        }
 
         internal fun makeNonce(byteLength: Int = 32): String {
             val bytes = ByteArray(byteLength)
@@ -129,5 +251,92 @@ class CodeMapPanel(private val project: Project) {
             }
             return sb.toString()
         }
+    }
+}
+
+/**
+ * Action opening and focusing the Selfware Code Map tool window (`selfware.openCodeMap`).
+ */
+class OpenCodeMapAction : AnAction(), DumbAware {
+    override fun actionPerformed(e: AnActionEvent) {
+        val project = e.project ?: return
+        ToolWindowManager.getInstance(project).getToolWindow("Selfware")?.activate(null)
+    }
+}
+
+/**
+ * Action adding the active file path to the Selfware Code Map context (`selfware.contextAdd`).
+ */
+class ContextAddAction : AnAction(), DumbAware {
+    override fun actionPerformed(e: AnActionEvent) {
+        val project = e.project ?: return
+        val basePath = project.basePath ?: return
+        val vfile = e.getData(CommonDataKeys.VIRTUAL_FILE) ?: return
+
+        val baseReal = CodeMapPanel.resolveWorkspaceBaseRealPath(basePath) ?: return
+        val targetReal = CodeMapPanel.resolveContainedWorkspacePath(basePath, vfile.path) ?: return
+        if (!Files.isRegularFile(targetReal, LinkOption.NOFOLLOW_LINKS)) {
+            return
+        }
+
+        val relPath = baseReal.relativize(targetReal).toString().replace('\\', '/').trimStart('/')
+        if (relPath.isEmpty()) {
+            return
+        }
+
+        try {
+            val ctxDirCandidate = baseReal.resolve(".selfware")
+            if (Files.isSymbolicLink(ctxDirCandidate)) {
+                return
+            }
+            if (Files.exists(ctxDirCandidate, LinkOption.NOFOLLOW_LINKS)) {
+                if (!Files.isDirectory(ctxDirCandidate, LinkOption.NOFOLLOW_LINKS)) {
+                    return
+                }
+            } else {
+                Files.createDirectory(ctxDirCandidate)
+            }
+            val ctxDirReal = CodeMapPanel.resolveContainedWorkspacePath(basePath, ctxDirCandidate.toString()) ?: return
+
+            val ctxFile = CodeMapPanel.resolveContainedWorkspacePath(
+                basePath,
+                ctxDirReal.resolve("editor-context.txt").toString(),
+                allowNonExistentLeaf = true,
+            ) ?: return
+            if (Files.isSymbolicLink(ctxFile)) {
+                return
+            }
+
+            val existing = linkedSetOf<String>()
+            if (Files.exists(ctxFile, LinkOption.NOFOLLOW_LINKS)) {
+                if (!Files.isRegularFile(ctxFile, LinkOption.NOFOLLOW_LINKS)) {
+                    return
+                }
+                Files.newInputStream(ctxFile, LinkOption.NOFOLLOW_LINKS).use { input ->
+                    String(input.readAllBytes(), StandardCharsets.UTF_8)
+                        .lineSequence()
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .forEach { existing.add(it) }
+                }
+            }
+
+            if (existing.add(relPath)) {
+                val updatedBytes = existing.joinToString("\n", postfix = "\n").toByteArray(StandardCharsets.UTF_8)
+                Files.newOutputStream(
+                    ctxFile,
+                    StandardOpenOption.CREATE,
+                    StandardOpenOption.TRUNCATE_EXISTING,
+                    StandardOpenOption.WRITE,
+                    LinkOption.NOFOLLOW_LINKS,
+                ).use { out ->
+                    out.write(updatedBytes)
+                }
+            }
+        } catch (_: IOException) {
+            return
+        }
+
+        ToolWindowManager.getInstance(project).getToolWindow("Selfware")?.activate(null)
     }
 }

@@ -685,12 +685,114 @@ public enum Swpqp1MultiQrEngine {
         return sha256Hex(Data(msg.utf8))
     }
 
+    public enum Swpqp1SeedError: Error, LocalizedError, Equatable, Sendable {
+        case invalidHexFormat(String)
+        case retiredExampleSeed(String)
+        case insufficientEntropy(String)
+
+        public var errorDescription: String? {
+            switch self {
+            case .invalidHexFormat(let detail):
+                return "Invalid SWPQP1 32-byte hex seed: \(detail)"
+            case .retiredExampleSeed(let detail):
+                return "Rejected retired/example SWPQP1 seed: \(detail)"
+            case .insufficientEntropy(let detail):
+                return "Rejected low-entropy SWPQP1 seed: \(detail)"
+            }
+        }
+    }
+
+    public static let retiredWeakExampleSeedHexes: Set<String> = [
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100",
+        "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+        String(repeating: "00", count: 32),
+        String(repeating: "ff", count: 32),
+        String(repeating: "aa", count: 32),
+        String(repeating: "55", count: 32),
+        String(repeating: "deadbeef", count: 8),
+        String(repeating: "cafebabe", count: 8),
+    ]
+
+    /// Validates that an explicit `seedHex` is 32 bytes (64 hex chars) of high-entropy key material,
+    /// rejecting all-zero, repeating, sequential/arithmetic-progression, and retired example seeds (`P2 #10b`).
+    public static func validateHighEntropySeedHex(_ rawSeedHex: String) throws -> String {
+        let trimmed = rawSeedHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard trimmed.count == 64 else {
+            throw Swpqp1SeedError.invalidHexFormat("expected 64 hex chars (32 bytes), got \(trimmed.count)")
+        }
+        if retiredWeakExampleSeedHexes.contains(trimmed) {
+            throw Swpqp1SeedError.retiredExampleSeed("public test vector / constant pattern is prohibited")
+        }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(32)
+        var cursor = trimmed.startIndex
+        while cursor < trimmed.endIndex {
+            let next = trimmed.index(cursor, offsetBy: 2)
+            guard let b = UInt8(trimmed[cursor..<next], radix: 16) else {
+                throw Swpqp1SeedError.invalidHexFormat("non-hex character in seed")
+            }
+            bytes.append(b)
+            cursor = next
+        }
+        let distinctCount = Set(bytes).count
+        if distinctCount < 8 {
+            throw Swpqp1SeedError.insufficientEntropy("only \(distinctCount) distinct byte value(s) in 32-byte seed")
+        }
+        // Reject constant-stride arithmetic progressions mod 256 (e.g. 00..1f, ff..e0, step=2, etc.).
+        let firstStep = bytes[1] &- bytes[0]
+        let isArithmeticProgression = (1..<bytes.count).allSatisfy { idx in
+            (bytes[idx] &- bytes[idx - 1]) == firstStep
+        }
+        if isArithmeticProgression {
+            throw Swpqp1SeedError.retiredExampleSeed("sequential arithmetic byte progression (step \(firstStep)) is prohibited")
+        }
+        // Reject periodic 2/4/8-byte repeating patterns across all 32 bytes.
+        for period in [2, 4, 8] {
+            let repeatsPattern = (period..<bytes.count).allSatisfy { idx in
+                bytes[idx] == bytes[idx % period]
+            }
+            if repeatsPattern {
+                throw Swpqp1SeedError.insufficientEntropy("periodic \(period)-byte repeating seed is prohibited")
+            }
+        }
+        return trimmed
+    }
+
     /// Generates 32 CSPRNG bytes via `SecRandomCopyBytes` encoded as 64 lowercase hex characters (`P2 #9`).
     public static func generateRandomSeed32Hex() -> String {
-        var bytes = [UInt8](repeating: 0, count: 32)
-        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        precondition(status == errSecSuccess, "SecRandomCopyBytes failed with status \(status)")
-        return bytesToHex(Data(bytes))
+        for _ in 0..<8 {
+            var bytes = [UInt8](repeating: 0, count: 32)
+            let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+            precondition(status == errSecSuccess, "SecRandomCopyBytes failed with status \(status)")
+            let candidate = bytesToHex(Data(bytes))
+            if (try? validateHighEntropySeedHex(candidate)) != nil {
+                return candidate
+            }
+        }
+        fatalError("CSPRNG failed entropy validation after 8 attempts")
+    }
+
+    public static func generateTenQrFramesChecked(
+        claims: [Swpqp1Claim] = defaultEightClaims,
+        seedHex: String? = nil,
+        challengeNonceHex: String = "c0ffee2026swpqp1a1b2c3d4e5f60718",
+        difficultyKib: Int = 512,
+        mixingRounds: Int = 3
+    ) throws -> [String] {
+        let effectiveSeedHex: String
+        if let explicit = seedHex {
+            effectiveSeedHex = try validateHighEntropySeedHex(explicit)
+        } else {
+            effectiveSeedHex = generateRandomSeed32Hex()
+        }
+        return buildTenQrFramesWithValidatedSeed(
+            claims: claims,
+            effectiveSeedHex: effectiveSeedHex,
+            challengeNonceHex: challengeNonceHex,
+            difficultyKib: difficultyKib,
+            mixingRounds: mixingRounds
+        )
     }
 
     public static func generateTenQrFrames(
@@ -700,15 +802,27 @@ public enum Swpqp1MultiQrEngine {
         difficultyKib: Int = 512,
         mixingRounds: Int = 3
     ) -> [String] {
+        guard let frames = try? generateTenQrFramesChecked(
+            claims: claims,
+            seedHex: seedHex,
+            challengeNonceHex: challengeNonceHex,
+            difficultyKib: difficultyKib,
+            mixingRounds: mixingRounds
+        ) else {
+            return []
+        }
+        return frames
+    }
+
+    private static func buildTenQrFramesWithValidatedSeed(
+        claims: [Swpqp1Claim],
+        effectiveSeedHex: String,
+        challengeNonceHex: String,
+        difficultyKib: Int,
+        mixingRounds: Int
+    ) -> [String] {
         precondition(claims.count == FrontierAndPqQrConstants.swpqp1TotalClaims)
         precondition((64...65_536).contains(difficultyKib) && (2...32).contains(mixingRounds))
-
-        let effectiveSeedHex: String = {
-            if let explicit = seedHex?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
-                return explicit
-            }
-            return generateRandomSeed32Hex()
-        }()
 
         var mixedKey = sha256Bytes(Data("swpqp1-dkey|\(effectiveSeedHex)|\(difficultyKib)".utf8))
         for r in 0..<mixingRounds {

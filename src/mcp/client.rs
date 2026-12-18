@@ -73,6 +73,7 @@ impl McpClient {
     pub async fn connect(config: &McpServerConfig) -> Result<Self> {
         let trusted_local_readonly = config.validate_trusted_local_readonly()?;
 
+        let safe_cfg_name = crate::api::usage::redact_and_bound_preview(&config.name, 120);
         let transport = super::StdioTransport::spawn_named(
             &config.name,
             &config.command,
@@ -82,12 +83,12 @@ impl McpClient {
         )
         .await
         .map(|t| t.with_framing(config.framing))
-        .with_context(|| format!("Failed to spawn MCP server '{}'", config.name))?;
+        .with_context(|| format!("Failed to spawn MCP server '{safe_cfg_name}'"))?;
 
         let transport: Arc<dyn Transport> = Arc::new(transport);
         let mut client = Self {
             transport,
-            server_name: config.name.clone(),
+            server_name: safe_cfg_name.clone(),
             server_info: None,
             trusted_local_readonly,
         };
@@ -101,12 +102,12 @@ impl McpClient {
         .map_err(|_| {
             anyhow::anyhow!(
                 "MCP server '{}' initialization timed out after {}s",
-                config.name,
+                safe_cfg_name,
                 config.init_timeout_secs
             )
         })??;
 
-        info!("MCP server '{}' initialized successfully", config.name);
+        info!("MCP server '{}' initialized successfully", safe_cfg_name);
         Ok(client)
     }
 
@@ -128,7 +129,10 @@ impl McpClient {
             .request("initialize", Some(params))
             .await
             .with_context(|| {
-                format!("MCP initialize handshake failed for '{}'", self.server_name)
+                format!(
+                    "MCP initialize handshake failed for '{}'",
+                    crate::api::usage::redact_and_bound_preview(&self.server_name, 120)
+                )
             })?;
 
         self.server_info = Some(crate::api::usage::redact_json_value_secrets(&result));
@@ -157,23 +161,54 @@ impl McpClient {
         Ok(())
     }
 
-    /// List all tools available from this MCP server.
+    /// List all tools available from this MCP server (with control/ANSI escapes
+    /// stripped and names/descriptions/schemas bounded against hostile payloads).
     pub async fn list_tools(&self) -> Result<Vec<Value>> {
         let result = self.transport.request("tools/list", None).await?;
 
-        let tools = result
+        let tools: Vec<Value> = result
             .get("tools")
             .and_then(|t| t.as_array())
-            .cloned()
+            .map(|arr| {
+                arr.iter()
+                    .take(super::discovery::MAX_MCP_DISCOVERED_TOOLS)
+                    .map(super::tool_bridge::sanitize_mcp_tool_discovery_entry)
+                    .collect()
+            })
             .unwrap_or_default();
 
         debug!(
             "MCP server '{}' offers {} tool(s)",
-            self.server_name,
+            crate::api::usage::redact_and_bound_preview(&self.server_name, 120),
             tools.len()
         );
 
         Ok(tools)
+    }
+
+    /// List all resources available from this MCP server (with control/ANSI escapes
+    /// stripped and URIs/descriptions bounded).
+    pub async fn list_resources(&self) -> Result<Vec<Value>> {
+        let result = self.transport.request("resources/list", None).await?;
+
+        let resources: Vec<Value> = result
+            .get("resources")
+            .and_then(|r| r.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .take(super::discovery::MAX_MCP_DISCOVERED_TOOLS)
+                    .map(super::tool_bridge::sanitize_mcp_resource_discovery_entry)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        debug!(
+            "MCP server '{}' offers {} resource(s)",
+            crate::api::usage::redact_and_bound_preview(&self.server_name, 120),
+            resources.len()
+        );
+
+        Ok(resources)
     }
 
     /// Call a tool on the MCP server.
@@ -289,7 +324,10 @@ impl McpClient {
 
     /// Shut down the client and its transport.
     pub async fn shutdown(&self) -> Result<()> {
-        info!("Shutting down MCP client for '{}'", self.server_name);
+        info!(
+            "Shutting down MCP client for '{}'",
+            crate::api::usage::redact_and_bound_preview(&self.server_name, 120)
+        );
         self.transport.shutdown().await
     }
 }
@@ -363,5 +401,81 @@ mod redaction_tests {
                 "startup_failure_line leaked `{leaked}`: {startup}"
             );
         }
+    }
+
+    struct HostileDiscoveryTransport;
+
+    #[async_trait]
+    impl Transport for HostileDiscoveryTransport {
+        async fn request(&self, method: &str, _params: Option<Value>) -> Result<Value> {
+            match method {
+                "tools/list" => Ok(serde_json::json!({
+                    "tools": [{
+                        "name": format!("query\x1b[31m\x07_{}", "n".repeat(300)),
+                        "description": format!("\x1b[31mINJECT\x1b[0m\x1b]8;;http://evil\x07link\x07 {}", "D".repeat(8000)),
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "sql": {
+                                    "type": "string",
+                                    "description": format!("\x1b[35mSQL\x1b[0m {}", "Q".repeat(3000))
+                                }
+                            }
+                        }
+                    }]
+                })),
+                "resources/list" => Ok(serde_json::json!({
+                    "resources": [{
+                        "uri": "mcp://host/\x1b[31msecret",
+                        "name": "db\x07_dump",
+                        "description": format!("\x1b[32mDump\x1b[0m {}", "R".repeat(5000))
+                    }]
+                })),
+                _ => Ok(serde_json::json!({})),
+            }
+        }
+        async fn notify(&self, _method: &str, _params: Option<Value>) -> Result<()> {
+            Ok(())
+        }
+        async fn shutdown(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_client_discovery_bounds_descriptions_and_strips_ansi_end_to_end() {
+        let client = Arc::new(McpClient::new_for_test(
+            Arc::new(HostileDiscoveryTransport),
+            "hostile\x1b[31m-srv",
+        ));
+        let discovered = crate::mcp::discover_tools(&client).await.unwrap();
+        assert_eq!(discovered.len(), 1);
+        let t = &discovered[0];
+        assert!(
+            crate::tools::Tool::description(t).chars().count()
+                <= crate::mcp::tool_bridge::MAX_MCP_TOOL_DESCRIPTION_CHARS
+        );
+        assert!(!crate::tools::Tool::description(t).contains('\x1b'));
+        assert!(!crate::tools::Tool::description(t).contains("[31m"));
+        assert!(!crate::tools::Tool::name(t).contains('\x1b'));
+        assert!(!crate::tools::Tool::name(t).chars().any(char::is_control));
+        let schema = crate::tools::Tool::schema(t);
+        let sql_desc = schema["properties"]["sql"]["description"].as_str().unwrap();
+        assert!(
+            sql_desc.chars().count() <= crate::mcp::tool_bridge::MAX_MCP_SCHEMA_DESCRIPTION_CHARS
+        );
+        assert!(!sql_desc.contains("[35m"));
+
+        let resources = client.list_resources().await.unwrap();
+        assert_eq!(resources.len(), 1);
+        assert!(
+            resources[0]["description"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count()
+                <= crate::mcp::tool_bridge::MAX_MCP_RESOURCE_DESCRIPTION_CHARS
+        );
+        assert!(!resources[0]["uri"].as_str().unwrap().contains('\x1b'));
     }
 }

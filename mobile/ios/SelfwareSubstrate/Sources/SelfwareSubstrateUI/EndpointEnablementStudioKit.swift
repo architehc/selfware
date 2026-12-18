@@ -1063,36 +1063,184 @@ public enum EndpointEnablementEvaluator {
         return next
     }
 
-    /// Performs a strictly local `127.0.0.1` loopback `/health` socket probe (`0 B` WAN/cloud egress!),
-    /// marking loopback endpoints as live-probed only when an actual local HTTP listener responds 200.
+    private final class LoopbackNoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    /// Validates that a loopback probe URL strictly targets `{"127.0.0.1", "::1", "localhost"}`
+    /// with zero userinfo (`user == nil && password == nil` and no `@`) (`P1 #9a`).
+    public static func validateStrictLoopbackHealthUrl(_ rawUrl: String) -> URL? {
+        let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("@"),
+              let url = URL(string: trimmed),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              components.user == nil,
+              components.password == nil,
+              let rawHost = components.host
+        else {
+            return nil
+        }
+        if let port = components.port, port <= 0 || port > 65535 {
+            return nil
+        }
+        var cleanHost = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") && cleanHost.count >= 2 {
+            cleanHost = String(cleanHost.dropFirst().dropLast())
+        }
+        guard cleanHost == "127.0.0.1" || cleanHost == "::1" || cleanHost == "localhost" else {
+            return nil
+        }
+        return url
+    }
+
+    /// Performs a strictly local loopback `/health` socket probe (`0 B` WAN/cloud egress!) gated through
+    /// `AirGapPolicyController` (`0 B` TX fail-closed when Hard Locked, strict `URLComponents` host check,
+    /// redirect-blocking delegate, and guaranteed `session.invalidateAndCancel()` teardown; `P1 #9a`).
     public static func probeLoopbackEndpointsLive(
-        _ current: EndpointEnablementStudioState
+        _ current: EndpointEnablementStudioState,
+        policyController: AirGapPolicyController = .shared,
+        client: (any SelfwareSubstrateManaging)? = nil
     ) async -> EndpointEnablementStudioState {
         var next = current
+        let activeSpawnerOrigin = "http://127.0.0.1:\(current.spawner.selectedRuntime.defaultPort)"
+
+        if policyController.airGapHardLocked || current.airGapLocked {
+            let blockedEndpoints = current.discoveredEndpoints.map { ep in
+                DiscoveredEndpointRecord(
+                    endpointId: ep.endpointId,
+                    displayName: ep.displayName,
+                    originTuple: ep.originTuple,
+                    credentialScopeId: ep.credentialScopeId,
+                    privacyTier: ep.privacyTier,
+                    contextLength: ep.contextLength,
+                    functionCalling: ep.functionCalling,
+                    latencyMs: ep.latencyMs,
+                    reachability: .standby,
+                    isLiveSocketProbed: false
+                )
+            }
+            if let client {
+                do {
+                    let ledger = try client.recordNetworkOutcome(
+                        NetworkSocketOutcome(
+                            purpose: "endpoint_probe",
+                            url: "\(activeSpawnerOrigin)/health",
+                            method: "GET",
+                            txBytes: 0,
+                            estimatedHeaderTxBytes: 0,
+                            measuredBodyTxBytes: 0,
+                            rxBytes: 0,
+                            txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                            blocked: true,
+                            blockReason: "air_gap_hard_locked",
+                            hardLocked: true
+                        )
+                    )
+                    if let ledger, ledger.ledgerDegraded || ledger.isFailClosedBlocked {
+                        client.markPrivacyLedgerDegraded(true)
+                    }
+                } catch {
+                    client.markPrivacyLedgerDegraded(true)
+                }
+            }
+            next.discoveredEndpoints = blockedEndpoints
+            next.spawner.isLiveSocketProbed = false
+            next.liveSocketProbePerformed = false
+            next.radarScanCount += 1
+            next.radarSummary = "Radar pass #\(next.radarScanCount): Loopback socket probe blocked by Air-Gap Hard Lock (0 B TX, 0 B WAN)."
+            return next
+        }
+
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 0.45
         config.timeoutIntervalForResource = 0.6
         config.waitsForConnectivity = false
-        let session = URLSession(configuration: config)
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.urlCache = nil
+        let delegate = LoopbackNoRedirectDelegate()
+        let ownerKey = "EndpointEnablementLoopbackProbe.\(UUID().uuidString)"
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        policyController.registerSession(session, ownerKey: ownerKey)
+        defer {
+            policyController.unregisterSession(ownerKey: ownerKey)
+            session.invalidateAndCancel()
+        }
 
         var updatedEndpoints: [DiscoveredEndpointRecord] = []
         var anyLoopbackLive = false
-        let activeSpawnerOrigin = "http://127.0.0.1:\(current.spawner.selectedRuntime.defaultPort)"
 
         for ep in current.discoveredEndpoints {
-            guard ep.originTuple.hasPrefix("http://127.0.0.1:"),
-                  let healthURL = URL(string: "\(ep.originTuple)/health")
-            else {
+            if policyController.airGapHardLocked {
+                updatedEndpoints.append(
+                    DiscoveredEndpointRecord(
+                        endpointId: ep.endpointId,
+                        displayName: ep.displayName,
+                        originTuple: ep.originTuple,
+                        credentialScopeId: ep.credentialScopeId,
+                        privacyTier: ep.privacyTier,
+                        contextLength: ep.contextLength,
+                        functionCalling: ep.functionCalling,
+                        latencyMs: ep.latencyMs,
+                        reachability: .standby,
+                        isLiveSocketProbed: false
+                    )
+                )
+                continue
+            }
+            guard let healthURL = validateStrictLoopbackHealthUrl("\(ep.originTuple)/health") else {
                 updatedEndpoints.append(ep)
                 continue
             }
             let start = CFAbsoluteTimeGetCurrent()
-            var isLive = false
-            if let (_, response) = try? await session.data(from: healthURL),
-               let http = response as? HTTPURLResponse,
-               (200...299).contains(http.statusCode)
-            {
-                isLive = true
+            var req = URLRequest(url: healthURL)
+            req.httpMethod = "GET"
+            req.httpShouldHandleCookies = false
+
+            let isLive: Bool = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                final class ProbeBox: @unchecked Sendable {
+                    var token: UUID?
+                }
+                let box = ProbeBox()
+                let task = session.dataTask(with: req) { _, response, error in
+                    policyController.completeTask(box.token)
+                    guard error == nil,
+                          !policyController.airGapHardLocked,
+                          let http = response as? HTTPURLResponse,
+                          (200...299).contains(http.statusCode)
+                    else {
+                        cont.resume(returning: false)
+                        return
+                    }
+                    cont.resume(returning: true)
+                }
+                guard let token = policyController.authorizeAndRegisterTask(
+                    task: task,
+                    purpose: .authorizedEndpointProbe,
+                    url: healthURL,
+                    session: session,
+                    ownerKey: ownerKey
+                ) else {
+                    task.cancel()
+                    cont.resume(returning: false)
+                    return
+                }
+                box.token = token
+                task.resume()
+            }
+
+            if isLive {
                 anyLoopbackLive = true
             }
             let elapsedMs = max(0.2, (CFAbsoluteTimeGetCurrent() - start) * 1000.0)

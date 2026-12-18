@@ -237,14 +237,15 @@ pub(crate) fn cached_regex(pattern: &str) -> Result<Regex> {
 
 /// Check whether the `rg` binary is available on PATH.
 fn rg_available() -> bool {
-    std::process::Command::new("rg")
-        .sanitized_env()
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let mut cmd = std::process::Command::new("rg");
+    cmd.sanitized_env().arg("--version");
+    crate::tools::process_guard::std_output_bounded_in_process_group(
+        &mut cmd,
+        std::time::Duration::from_secs(5),
+        64 * 1024,
+    )
+    .map(|o| o.status.success())
+    .unwrap_or(false)
 }
 
 /// Build the ripgrep invocation for a search.

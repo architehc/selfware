@@ -105,6 +105,66 @@ pub const CANONICAL_GUARDRAIL_CHECK_TYPES: &[&str; 7] = &[
 pub const CANONICAL_SUMMARY_OPS: &[&str; 7] =
     &["count", "sum", "average", "min", "max", "latest", "streak"];
 
+/// Maximum allowed JSON nesting depth in action dispatch payloads and input values (`P2 #10a`).
+pub const MAX_ACTION_JSON_DEPTH: usize = 16;
+
+/// Maximum allowed input field count in an action dispatch or nested JSON object (`P2 #10a`).
+pub const MAX_ACTION_FIELDS: usize = 64;
+
+/// Maximum allowed distinct collections per Micro-App (`P2 #10a`).
+pub const MAX_COLLECTIONS_PER_APP: usize = 32;
+
+/// Default maximum records permitted per collection when no explicit `MaxRecordsPerCollection` guardrail is declared (`P2 #10a`).
+pub const DEFAULT_MAX_RECORDS_PER_COLLECTION: usize = 4_096;
+
+/// Maximum allowed key-value entries in `MicroAppDataStore::kv` (`P2 #10a`).
+pub const MAX_STATE_KV_ENTRIES: usize = 512;
+
+/// Maximum allowed items in Micro-App bundle lists (`actions`, `fields`, `triggers`, `guardrails`, `P2 #10a`).
+pub const MAX_BUNDLE_LIST_ITEMS: usize = 128;
+
+/// Validate that a JSON action input value does not exceed [`MAX_ACTION_JSON_DEPTH`] (`16`)
+/// or [`MAX_ACTION_FIELDS`] (`64`) keys in any nested object (`P2 #10a`).
+pub fn validate_action_json_depth_and_fields(
+    field_path: &str,
+    value: &serde_json::Value,
+) -> Result<(), MicroAppError> {
+    fn walk(path: &str, val: &serde_json::Value, depth: usize) -> Result<(), MicroAppError> {
+        if depth > MAX_ACTION_JSON_DEPTH {
+            return Err(MicroAppError::InvalidField {
+                field: path.to_string(),
+                reason: format!(
+                    "action JSON nesting depth ({depth}) exceeds MAX_ACTION_JSON_DEPTH ({MAX_ACTION_JSON_DEPTH})"
+                ),
+            });
+        }
+        match val {
+            serde_json::Value::Array(items) => {
+                for (idx, item) in items.iter().enumerate() {
+                    walk(&format!("{path}[{idx}]"), item, depth + 1)?;
+                }
+            }
+            serde_json::Value::Object(map) => {
+                if map.len() > MAX_ACTION_FIELDS {
+                    return Err(MicroAppError::InvalidField {
+                        field: path.to_string(),
+                        reason: format!(
+                            "JSON object field count ({}) exceeds MAX_ACTION_FIELDS ({MAX_ACTION_FIELDS})",
+                            map.len()
+                        ),
+                    });
+                }
+                for (k, v) in map {
+                    walk(&format!("{path}.{k}"), v, depth + 1)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    walk(field_path, value, 1)
+}
+
 /// Single canonical source-of-truth list of all 8 recognized declarative expression / aggregation operators.
 pub const CANONICAL_EXPRESSION_OPERATORS: &[&str; 8] = &[
     "count",
@@ -280,10 +340,21 @@ impl ValidatedActionEnvelope {
         let action_id = action_id.into();
         check_identifier_field("action_id", &action_id)?;
 
+        if inputs.len() > MAX_ACTION_FIELDS {
+            return Err(MicroAppError::InvalidField {
+                field: "canonical_inputs".to_string(),
+                reason: format!(
+                    "action inputs count ({}) exceeds MAX_ACTION_FIELDS ({MAX_ACTION_FIELDS})",
+                    inputs.len()
+                ),
+            });
+        }
+
         let mut canonical_inputs = BTreeMap::new();
         for (key, val) in inputs {
             let field_path = format!("canonical_inputs.{key}");
             check_identifier_field(&field_path, &key)?;
+            validate_action_json_depth_and_fields(&field_path, &val)?;
             let clean_val =
                 canonicalize_and_validate_action_value(&field_path, &val, privacy_mode)?;
             canonical_inputs.insert(key, clean_val);
@@ -1421,8 +1492,36 @@ pub fn validate_micro_app_bundle(
             reason: "workflow must declare at least one action".to_string(),
         });
     }
+    if bundle.swl_workflow.actions.len() > MAX_BUNDLE_LIST_ITEMS {
+        return Err(MicroAppError::InvalidField {
+            field: "swl_workflow.actions".to_string(),
+            reason: format!(
+                "workflow declares {} actions, exceeding MAX_BUNDLE_LIST_ITEMS ({MAX_BUNDLE_LIST_ITEMS})",
+                bundle.swl_workflow.actions.len()
+            ),
+        });
+    }
+    if bundle.swl_workflow.triggers.len() > MAX_BUNDLE_LIST_ITEMS {
+        return Err(MicroAppError::InvalidField {
+            field: "swl_workflow.triggers".to_string(),
+            reason: format!(
+                "workflow declares {} triggers, exceeding MAX_BUNDLE_LIST_ITEMS ({MAX_BUNDLE_LIST_ITEMS})",
+                bundle.swl_workflow.triggers.len()
+            ),
+        });
+    }
+    if bundle.swl_workflow.guardrails.len() > MAX_BUNDLE_LIST_ITEMS {
+        return Err(MicroAppError::InvalidField {
+            field: "swl_workflow.guardrails".to_string(),
+            reason: format!(
+                "workflow declares {} guardrails, exceeding MAX_BUNDLE_LIST_ITEMS ({MAX_BUNDLE_LIST_ITEMS})",
+                bundle.swl_workflow.guardrails.len()
+            ),
+        });
+    }
 
     let mut action_ids = HashSet::new();
+    let mut distinct_collections = HashSet::new();
     for (idx, action) in bundle.swl_workflow.actions.iter().enumerate() {
         let prefix = format!("swl_workflow.actions[{idx}]");
         let id = action.id();
@@ -1438,10 +1537,20 @@ pub fn validate_micro_app_bundle(
                 collection, fields, ..
             } => {
                 check_identifier_field(&format!("{prefix}.collection"), collection)?;
+                distinct_collections.insert(collection.clone());
                 if fields.is_empty() {
                     return Err(MicroAppError::InvalidField {
                         field: format!("{prefix}.fields"),
                         reason: "AppendRecord requires at least one field".to_string(),
+                    });
+                }
+                if fields.len() > MAX_BUNDLE_LIST_ITEMS {
+                    return Err(MicroAppError::InvalidField {
+                        field: format!("{prefix}.fields"),
+                        reason: format!(
+                            "AppendRecord declares {} fields, exceeding MAX_BUNDLE_LIST_ITEMS ({MAX_BUNDLE_LIST_ITEMS})",
+                            fields.len()
+                        ),
                     });
                 }
                 for (f_idx, f) in fields.iter().enumerate() {
@@ -1455,11 +1564,21 @@ pub fn validate_micro_app_bundle(
                 ..
             } => {
                 check_identifier_field(&format!("{prefix}.collection"), collection)?;
+                distinct_collections.insert(collection.clone());
                 check_identifier_field(&format!("{prefix}.key_field"), key_field)?;
                 if fields.is_empty() {
                     return Err(MicroAppError::InvalidField {
                         field: format!("{prefix}.fields"),
                         reason: "UpdateRecord requires at least one field".to_string(),
+                    });
+                }
+                if fields.len() > MAX_BUNDLE_LIST_ITEMS {
+                    return Err(MicroAppError::InvalidField {
+                        field: format!("{prefix}.fields"),
+                        reason: format!(
+                            "UpdateRecord declares {} fields, exceeding MAX_BUNDLE_LIST_ITEMS ({MAX_BUNDLE_LIST_ITEMS})",
+                            fields.len()
+                        ),
                     });
                 }
                 for (f_idx, f) in fields.iter().enumerate() {
@@ -1473,6 +1592,7 @@ pub fn validate_micro_app_bundle(
                 ..
             } => {
                 check_identifier_field(&format!("{prefix}.source_collection"), source_collection)?;
+                distinct_collections.insert(source_collection.clone());
                 check_identifier_field(&format!("{prefix}.target_metric"), target_metric)?;
                 if let SummaryOp::PercentOfGoal { goal } = operation {
                     if !goal.is_finite() || *goal <= 0.0 {
@@ -1489,6 +1609,7 @@ pub fn validate_micro_app_bundle(
             }
             SwlAction::ExportLocalFile { collection, .. } => {
                 check_identifier_field(&format!("{prefix}.collection"), collection)?;
+                distinct_collections.insert(collection.clone());
             }
             SwlAction::DeleteRecord {
                 collection,
@@ -1496,6 +1617,7 @@ pub fn validate_micro_app_bundle(
                 ..
             } => {
                 check_identifier_field(&format!("{prefix}.collection"), collection)?;
+                distinct_collections.insert(collection.clone());
                 check_identifier_field(&format!("{prefix}.key_field"), key_field)?;
             }
             SwlAction::ToggleRecordField {
@@ -1505,6 +1627,7 @@ pub fn validate_micro_app_bundle(
                 ..
             } => {
                 check_identifier_field(&format!("{prefix}.collection"), collection)?;
+                distinct_collections.insert(collection.clone());
                 check_identifier_field(&format!("{prefix}.key_field"), key_field)?;
                 check_identifier_field(&format!("{prefix}.field"), field)?;
             }
@@ -1516,6 +1639,7 @@ pub fn validate_micro_app_bundle(
                 ..
             } => {
                 check_identifier_field(&format!("{prefix}.collection"), collection)?;
+                distinct_collections.insert(collection.clone());
                 check_identifier_field(&format!("{prefix}.key_field"), key_field)?;
                 check_identifier_field(&format!("{prefix}.field"), field)?;
                 if !delta.is_finite() {
@@ -1563,6 +1687,16 @@ pub fn validate_micro_app_bundle(
                 }
             }
         }
+    }
+
+    if distinct_collections.len() > MAX_COLLECTIONS_PER_APP {
+        return Err(MicroAppError::InvalidField {
+            field: "swl_workflow.actions".to_string(),
+            reason: format!(
+                "micro-app references {} distinct collections, exceeding MAX_COLLECTIONS_PER_APP ({MAX_COLLECTIONS_PER_APP})",
+                distinct_collections.len()
+            ),
+        });
     }
 
     // Validate UI tree depth, node count, unique IDs, security rules, and action references.
@@ -1767,6 +1901,7 @@ fn evaluate_guardrails_inner(
     existing_records: &[serde_json::Value],
     skip_index: Option<usize>,
 ) -> Result<(), MicroAppError> {
+    let mut has_explicit_max_records_for_collection = false;
     for rule in &workflow.guardrails {
         match &rule.check {
             GuardrailCheck::RequireNonEmptyField { field } => {
@@ -1824,13 +1959,16 @@ fn evaluate_guardrails_inner(
                 collection: target,
                 max_records,
             } => {
-                if target == collection && existing_collection_len >= *max_records {
-                    return Err(MicroAppError::GuardrailRejected {
-                        rule_id: rule.id.clone(),
-                        reason: format!(
-                            "collection '{collection}' reached max limit of {max_records} records"
-                        ),
-                    });
+                if target == collection {
+                    has_explicit_max_records_for_collection = true;
+                    if existing_collection_len >= *max_records {
+                        return Err(MicroAppError::GuardrailRejected {
+                            rule_id: rule.id.clone(),
+                            reason: format!(
+                                "collection '{collection}' reached max limit of {max_records} records"
+                            ),
+                        });
+                    }
                 }
             }
             GuardrailCheck::NoTimeOverlap {
@@ -1908,6 +2046,17 @@ fn evaluate_guardrails_inner(
             }
             GuardrailCheck::ForbidNetworkEgress | GuardrailCheck::RequireLocalStorageOnly => {}
         }
+    }
+    if !has_explicit_max_records_for_collection
+        && skip_index.is_none()
+        && existing_collection_len >= DEFAULT_MAX_RECORDS_PER_COLLECTION
+    {
+        return Err(MicroAppError::GuardrailRejected {
+            rule_id: "default_max_records_per_collection".to_string(),
+            reason: format!(
+                "collection '{collection}' reached default max limit of {DEFAULT_MAX_RECORDS_PER_COLLECTION} records"
+            ),
+        });
     }
     Ok(())
 }
@@ -3431,6 +3580,7 @@ fn canonicalize_and_validate_action_value(
     value: &serde_json::Value,
     privacy_mode: PrivacyMode,
 ) -> Result<serde_json::Value, MicroAppError> {
+    validate_action_json_depth_and_fields(field_path, value)?;
     match value {
         serde_json::Value::Null | serde_json::Value::Bool(_) => Ok(value.clone()),
         serde_json::Value::Number(n) => {
@@ -4590,6 +4740,19 @@ pub fn build_widget_action_payload(
     let action_id = req.action_id.trim().to_string();
     check_identifier_field("action_id", &action_id)?;
 
+    if req.inputs.len() > MAX_ACTION_FIELDS {
+        return Err(MicroAppError::InvalidField {
+            field: "inputs".to_string(),
+            reason: format!(
+                "widget action inputs count ({}) exceeds MAX_ACTION_FIELDS ({MAX_ACTION_FIELDS})",
+                req.inputs.len()
+            ),
+        });
+    }
+    for (k, v) in &req.inputs {
+        validate_action_json_depth_and_fields(&format!("inputs.{k}"), v)?;
+    }
+
     let mut inputs = req.inputs.clone();
 
     if let Some(ref rec_id) = req.record_id {
@@ -4759,19 +4922,67 @@ pub fn build_widget_action_payload(
                 None
             };
 
+            let parse_opt_u64 =
+                |field_name: &str, v: &serde_json::Value| -> Result<u64, MicroAppError> {
+                    if let Some(n) = v.as_u64() {
+                        Ok(n)
+                    } else if let Some(s) = v.as_str() {
+                        s.trim()
+                            .parse::<u64>()
+                            .map_err(|_| MicroAppError::InvalidField {
+                                field: field_name.to_string(),
+                                reason: format!("{field_name} must be an unsigned integer"),
+                            })
+                    } else {
+                        Err(MicroAppError::InvalidField {
+                            field: field_name.to_string(),
+                            reason: format!("{field_name} must be an unsigned integer"),
+                        })
+                    }
+                };
+            let parse_opt_u32 =
+                |field_name: &str, v: &serde_json::Value| -> Result<u32, MicroAppError> {
+                    let raw = parse_opt_u64(field_name, v)?;
+                    u32::try_from(raw).map_err(|_| MicroAppError::InvalidField {
+                        field: field_name.to_string(),
+                        reason: format!("{field_name} exceeds u32::MAX"),
+                    })
+                };
+
+            let prev_reps = if let Some(r) = req.prev_reps {
+                Some(r)
+            } else if let Some(v) = inputs.get("prev_reps").or_else(|| inputs.get("reps")) {
+                Some(parse_opt_u32("prev_reps", v)?)
+            } else {
+                None
+            };
+
+            let prev_lapses = if let Some(l) = req.prev_lapses {
+                Some(l)
+            } else if let Some(v) = inputs.get("prev_lapses").or_else(|| inputs.get("lapses")) {
+                Some(parse_opt_u32("prev_lapses", v)?)
+            } else {
+                None
+            };
+
+            let current_day = if let Some(cd) = req.current_day {
+                cd
+            } else if let Some(v) = inputs.get("current_day") {
+                parse_opt_u64("current_day", v)?
+            } else {
+                0
+            };
+
             let outcome = fsrs5_review_checked(
                 raw_rating,
                 elapsed_days,
                 stability,
                 difficulty,
-                req.prev_reps,
-                req.prev_lapses,
+                prev_reps,
+                prev_lapses,
                 0.9,
             )?;
-            let due_val = req
-                .current_day
-                .unwrap_or(0)
-                .saturating_add(u64::from(outcome.scheduled_days));
+            let due_val = current_day.saturating_add(u64::from(outcome.scheduled_days));
             let finite_json =
                 |field_name: &str, f: f64| -> Result<serde_json::Value, MicroAppError> {
                     serde_json::Number::from_f64(f)
@@ -5585,5 +5796,115 @@ mod wip_widget_tests {
             }],
         };
         assert!(evaluate_guardrails(&inverted_wf, "doses", &guard_record, 0).is_err());
+    }
+
+    #[test]
+    fn p2_10a_and_10c_action_depth_field_bundle_caps_and_fsrs_inputs_fallbacks() {
+        // 1. `MAX_ACTION_JSON_DEPTH = 16`: depth 16 succeeds, depth 17 fails.
+        let make_nested = |depth: usize| -> serde_json::Value {
+            let mut v = serde_json::json!("leaf");
+            for _ in 1..depth {
+                v = serde_json::json!([v]);
+            }
+            v
+        };
+        assert!(validate_action_json_depth_and_fields("inputs.x", &make_nested(16)).is_ok());
+        assert!(validate_action_json_depth_and_fields("inputs.x", &make_nested(17)).is_err());
+
+        // 2. `MAX_ACTION_FIELDS = 64`: 65 fields fail in `ValidatedActionEnvelope::new` and `build_widget_action_payload`.
+        let mut too_many_inputs = BTreeMap::new();
+        for idx in 0..=MAX_ACTION_FIELDS {
+            too_many_inputs.insert(format!("field_{idx}"), serde_json::json!(idx));
+        }
+        assert!(ValidatedActionEnvelope::new(
+            1,
+            "cap_test_app",
+            1,
+            "save_entry",
+            too_many_inputs.clone(),
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .is_err());
+
+        // 3. `DEFAULT_MAX_RECORDS_PER_COLLECTION = 4_096` enforced when no explicit MaxRecordsPerCollection rule exists.
+        let minimal_wf = SwlMobileWorkflow {
+            name: "default_cap_wf".to_string(),
+            triggers: Vec::new(),
+            actions: Vec::new(),
+            guardrails: vec![GuardrailRule {
+                id: "no_egress".to_string(),
+                description: "local only".to_string(),
+                check: GuardrailCheck::ForbidNetworkEgress,
+            }],
+        };
+        let rec = serde_json::Map::new();
+        assert!(evaluate_guardrails(
+            &minimal_wf,
+            "entries",
+            &rec,
+            DEFAULT_MAX_RECORDS_PER_COLLECTION - 1
+        )
+        .is_ok());
+        assert!(evaluate_guardrails(
+            &minimal_wf,
+            "entries",
+            &rec,
+            DEFAULT_MAX_RECORDS_PER_COLLECTION
+        )
+        .is_err());
+
+        // 4. `P2 #10c`: FSRS-5 `inputs` fallbacks for `prev_reps`, `prev_lapses`, and `current_day`
+        //    resolve identically to top-level fields on `WidgetActionBuildRequest`!
+        let mut base_req: WidgetActionBuildRequest = serde_json::from_value(serde_json::json!({
+            "app_id": "study_cards",
+            "expected_version": 1,
+            "op_generation": 1,
+            "action_id": "review_card",
+            "widget_kind": "FlashcardDeck",
+            "record_id": "card_1",
+            "key_field": "id",
+            "fsrs_grade": 3,
+            "elapsed_days": 4.0,
+            "prev_stability_days": 6.5,
+            "prev_difficulty": 5.2,
+            "prev_reps": 4,
+            "prev_lapses": 1,
+            "current_day": 120,
+            "due_field": "due_day"
+        }))
+        .expect("deserialize FlashcardDeck request");
+        let top_level_built = build_widget_action_payload(&base_req).expect("top-level FSRS build");
+
+        base_req.prev_reps = None;
+        base_req.prev_lapses = None;
+        base_req.current_day = None;
+        base_req
+            .inputs
+            .insert("prev_reps".to_string(), serde_json::json!(4));
+        base_req
+            .inputs
+            .insert("prev_lapses".to_string(), serde_json::json!(1));
+        base_req
+            .inputs
+            .insert("current_day".to_string(), serde_json::json!(120));
+        let inputs_fallback_built =
+            build_widget_action_payload(&base_req).expect("inputs-fallback FSRS build");
+
+        assert_eq!(
+            inputs_fallback_built.inputs.get("reps"),
+            top_level_built.inputs.get("reps")
+        );
+        assert_eq!(
+            inputs_fallback_built.inputs.get("lapses"),
+            top_level_built.inputs.get("lapses")
+        );
+        assert_eq!(
+            inputs_fallback_built.inputs.get("due_day"),
+            top_level_built.inputs.get("due_day")
+        );
+        assert_eq!(
+            inputs_fallback_built.inputs.get("stability"),
+            top_level_built.inputs.get("stability")
+        );
     }
 }

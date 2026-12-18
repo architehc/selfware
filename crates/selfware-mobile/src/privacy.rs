@@ -805,6 +805,9 @@ pub enum OsSocketMeasurementState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TxAccountingBasis {
+    /// Zero socket bytes transmitted (e.g. blocked pre-connect before opening an OS socket).
+    #[serde(rename = "zero_egress_blocked", alias = "blocked_pre_connect")]
+    ZeroEgressBlocked,
     /// Bytes were observed directly from an OS socket transport reporter (`URLSession` / `OkHttp`).
     #[default]
     Measured,
@@ -815,24 +818,29 @@ pub enum TxAccountingBasis {
 }
 
 impl TxAccountingBasis {
-    /// Canonical snake_case wire label (`"measured"`, `"estimated_headers_measured_body"`, or `"estimated"`).
+    /// Canonical snake_case wire label (`"zero_egress_blocked"`, `"measured"`, `"estimated_headers_measured_body"`, or `"estimated"`).
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::ZeroEgressBlocked => "zero_egress_blocked",
             Self::Measured => "measured",
             Self::EstimatedHeadersMeasuredBody => "estimated_headers_measured_body",
             Self::Estimated => "estimated",
         }
     }
 
-    /// Merge an observed accounting basis sticky (`Measured < EstimatedHeadersMeasuredBody < Estimated`)
-    /// so `EstimatedHeadersMeasuredBody` (or `Estimated`) is never silently overwritten back to `Measured`.
+    /// Merge an observed accounting basis sticky (`ZeroEgressBlocked < Measured < EstimatedHeadersMeasuredBody < Estimated`)
+    /// so `EstimatedHeadersMeasuredBody` (or `Estimated`) is never silently overwritten back to `Measured`,
+    /// while `ZeroEgressBlocked` (`0` TX bytes) never downgrades `Measured` when real sockets were measured.
     pub const fn merge_sticky(self, incoming: Self) -> Self {
         match (self, incoming) {
             (Self::Estimated, _) | (_, Self::Estimated) => Self::Estimated,
             (Self::EstimatedHeadersMeasuredBody, _) | (_, Self::EstimatedHeadersMeasuredBody) => {
                 Self::EstimatedHeadersMeasuredBody
             }
-            (Self::Measured, Self::Measured) => Self::Measured,
+            (Self::Measured, Self::Measured)
+            | (Self::Measured, Self::ZeroEgressBlocked)
+            | (Self::ZeroEgressBlocked, Self::Measured) => Self::Measured,
+            (Self::ZeroEgressBlocked, Self::ZeroEgressBlocked) => Self::ZeroEgressBlocked,
         }
     }
 }
@@ -853,6 +861,15 @@ pub struct NetworkSocketOutcome {
     /// Actual bytes received over the OS socket.
     #[serde(default, alias = "bytes_received", alias = "received_bytes")]
     pub rx_bytes: u64,
+    /// Estimated outbound HTTP request header bytes (when headers could not be directly socket-measured).
+    #[serde(default)]
+    pub estimated_header_tx_bytes: u64,
+    /// Directly measured outbound HTTP request body bytes observed on the OS socket.
+    #[serde(default)]
+    pub measured_body_tx_bytes: u64,
+    /// Explicit platform flag indicating whether OS socket bytes were directly measured (`Some(false)` forces `Estimated`).
+    #[serde(default)]
+    pub os_socket_measured: Option<bool>,
     /// Observed HTTP response status code (if an HTTP response arrived).
     #[serde(default, alias = "status_code")]
     pub http_status: Option<u16>,
@@ -879,7 +896,7 @@ pub struct NetworkSocketOutcome {
     /// when `Some(false)`, closes it immediately.
     #[serde(default)]
     pub unlock_verified_download_window: Option<bool>,
-    /// Explicit TX accounting basis (`Some(Measured)` by default for authoritative socket outcomes).
+    /// Explicit TX accounting basis (`None` is resolved honestly from `os_socket_measured` and `estimated_header_tx_bytes` / `measured_body_tx_bytes`).
     #[serde(default)]
     pub tx_accounting_basis: Option<TxAccountingBasis>,
 }
@@ -1431,9 +1448,24 @@ pub struct StrictPrivacySnapshot {
     /// Honest whole-app zero-egress verification badge (`true` **iff**
     /// `privacy_mode == SovereignDeviceOnly && cloud_bytes_sent == 0 && os_socket_measurement_state.is_verified_zero()`).
     pub whole_app_zero_egress_verified: bool,
-    /// Explicit accounting basis of reported TX counters (`"measured"` vs `"estimated"`).
+    /// Explicit accounting basis of reported TX counters (`"zero_egress_blocked"`, `"measured"`, `"estimated_headers_measured_body"`, or `"estimated"`).
     #[serde(default)]
     pub tx_accounting_basis: TxAccountingBasis,
+    /// Cumulative estimated outbound HTTP header bytes reported across OS socket outcomes.
+    #[serde(default, alias = "total_estimated_header_tx_bytes")]
+    pub estimated_header_tx_bytes: u64,
+    /// Cumulative directly measured outbound HTTP body bytes reported across OS socket outcomes.
+    #[serde(default, alias = "total_measured_body_tx_bytes")]
+    pub measured_body_tx_bytes: u64,
+    /// Cumulative estimated outbound HTTP header bytes for verified pinned model downloads.
+    #[serde(default)]
+    pub verified_download_estimated_header_tx_bytes: u64,
+    /// Cumulative directly measured outbound HTTP body bytes for verified pinned model downloads.
+    #[serde(default)]
+    pub verified_download_measured_body_tx_bytes: u64,
+    /// `true` when encrypted vault persistence of the privacy ledger failed (`AGENTS.md` Rule 3).
+    #[serde(default)]
+    pub ledger_degraded: bool,
 }
 
 impl StrictPrivacySnapshot {
@@ -1456,6 +1488,13 @@ impl StrictPrivacySnapshot {
             core_only_cloud_bytes_sent: ledger.core_only_cloud_bytes_sent,
             whole_app_zero_egress_verified: whole_app_verified,
             tx_accounting_basis: ledger.tx_accounting_basis,
+            estimated_header_tx_bytes: ledger.total_estimated_header_tx_bytes,
+            measured_body_tx_bytes: ledger.total_measured_body_tx_bytes,
+            verified_download_estimated_header_tx_bytes: ledger
+                .verified_download_estimated_header_tx_bytes,
+            verified_download_measured_body_tx_bytes: ledger
+                .verified_download_measured_body_tx_bytes,
+            ledger_degraded: ledger.ledger_degraded,
         }
     }
 
@@ -1567,12 +1606,51 @@ impl StrictPrivacySnapshot {
             }
         }
 
+        let estimated_header_tx_bytes = obj
+            .get("estimated_header_tx_bytes")
+            .or_else(|| obj.get("total_estimated_header_tx_bytes"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let measured_body_tx_bytes = obj
+            .get("measured_body_tx_bytes")
+            .or_else(|| obj.get("total_measured_body_tx_bytes"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let verified_download_estimated_header_tx_bytes = obj
+            .get("verified_download_estimated_header_tx_bytes")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let verified_download_measured_body_tx_bytes = obj
+            .get("verified_download_measured_body_tx_bytes")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let ledger_degraded = obj
+            .get("ledger_degraded")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+
         let tx_accounting_basis = if let Some(basis_val) = obj.get("tx_accounting_basis") {
-            serde_json::from_value(basis_val.clone()).map_err(|e| {
-                PrivacyError::InvalidPrivacySnapshot {
-                    reason: format!("invalid 'tx_accounting_basis': {e}"),
+            let parsed: TxAccountingBasis =
+                serde_json::from_value(basis_val.clone()).map_err(|e| {
+                    PrivacyError::InvalidPrivacySnapshot {
+                        reason: format!("invalid 'tx_accounting_basis': {e}"),
+                    }
+                })?;
+            if estimated_header_tx_bytes > 0 && parsed == TxAccountingBasis::Measured {
+                if measured_body_tx_bytes > 0 {
+                    TxAccountingBasis::EstimatedHeadersMeasuredBody
+                } else {
+                    TxAccountingBasis::Estimated
                 }
-            })?
+            } else {
+                parsed
+            }
+        } else if estimated_header_tx_bytes > 0 {
+            if measured_body_tx_bytes > 0 {
+                TxAccountingBasis::EstimatedHeadersMeasuredBody
+            } else {
+                TxAccountingBasis::Estimated
+            }
         } else {
             TxAccountingBasis::Measured
         };
@@ -1585,6 +1663,11 @@ impl StrictPrivacySnapshot {
             core_only_cloud_bytes_sent: cloud_bytes_sent,
             whole_app_zero_egress_verified: computed_whole_app_verified,
             tx_accounting_basis,
+            estimated_header_tx_bytes,
+            measured_body_tx_bytes,
+            verified_download_estimated_header_tx_bytes,
+            verified_download_measured_body_tx_bytes,
+            ledger_degraded,
         })
     }
 
@@ -1682,9 +1765,28 @@ pub struct PrivacyLedger {
     /// Cumulative count of peripheral consent requests blocked by foreground/sensitive gates.
     #[serde(default)]
     pub consent_blocks: u64,
-    /// Explicit accounting basis of outbound TX counters (`"measured"` vs `"estimated"`).
+    /// Explicit accounting basis of outbound TX counters (`"zero_egress_blocked"`, `"measured"`, `"estimated_headers_measured_body"`, or `"estimated"`).
     #[serde(default)]
     pub tx_accounting_basis: TxAccountingBasis,
+    /// Cumulative estimated outbound HTTP header bytes across all recorded socket outcomes.
+    #[serde(default)]
+    pub total_estimated_header_tx_bytes: u64,
+    /// Cumulative directly measured outbound HTTP body bytes across all recorded socket outcomes.
+    #[serde(default)]
+    pub total_measured_body_tx_bytes: u64,
+    /// Cumulative estimated outbound HTTP header bytes for verified pinned model downloads.
+    #[serde(default)]
+    pub verified_download_estimated_header_tx_bytes: u64,
+    /// Cumulative directly measured outbound HTTP body bytes for verified pinned model downloads.
+    #[serde(default)]
+    pub verified_download_measured_body_tx_bytes: u64,
+    /// `true` when encrypted vault persistence of this ledger failed (`AGENTS.md` Rule 3).
+    #[serde(default)]
+    pub ledger_degraded: bool,
+    /// Tracks whether at least one real OS socket measurement (`tx_bytes > 0`, `rx_bytes > 0`,
+    /// `os_socket_measured == Some(true)`, or `os_socket_measured_zero == Some(true)`) was observed.
+    #[serde(default)]
+    real_socket_measured: bool,
     /// Per-pinned-model cumulative download bytes enforcing exact `expected_size_bytes` ceilings.
     #[serde(default)]
     pub pinned_download_bytes_by_model: BTreeMap<String, u64>,
@@ -1729,11 +1831,91 @@ impl PrivacyLedger {
             granted_interfaces: Vec::new(),
             consent_blocks: 0,
             tx_accounting_basis: TxAccountingBasis::Measured,
+            total_estimated_header_tx_bytes: 0,
+            total_measured_body_tx_bytes: 0,
+            verified_download_estimated_header_tx_bytes: 0,
+            verified_download_measured_body_tx_bytes: 0,
+            ledger_degraded: false,
+            real_socket_measured: false,
             pinned_download_bytes_by_model: BTreeMap::new(),
             attached_controller: None,
         };
         ledger.sync_telemetry_invariants();
         ledger
+    }
+
+    fn has_measured_real_socket(&self) -> bool {
+        self.real_socket_measured
+            || self.os_socket_measurement_state != OsSocketEgressState::UnmeasuredPlatform
+            || self.cloud_bytes_sent > 0
+            || self.cloud_bytes_received > 0
+            || self.lan_bytes_sent > 0
+            || self.lan_bytes_received > 0
+            || self.verified_download_bytes_sent > 0
+            || self.pinned_download_bytes_received > 0
+            || self.total_measured_body_tx_bytes > 0
+    }
+
+    fn resolve_outcome_accounting_basis(
+        outcome: &NetworkSocketOutcome,
+        effective_tx: u64,
+    ) -> TxAccountingBasis {
+        if outcome.os_socket_measured == Some(false) {
+            return TxAccountingBasis::Estimated;
+        }
+        if outcome.estimated_header_tx_bytes > 0 {
+            if outcome.tx_accounting_basis == Some(TxAccountingBasis::Estimated) {
+                return TxAccountingBasis::Estimated;
+            }
+            if outcome.measured_body_tx_bytes > 0
+                || outcome.os_socket_measured == Some(true)
+                || outcome.tx_accounting_basis
+                    == Some(TxAccountingBasis::EstimatedHeadersMeasuredBody)
+            {
+                return TxAccountingBasis::EstimatedHeadersMeasuredBody;
+            }
+            return TxAccountingBasis::Estimated;
+        }
+        if outcome.measured_body_tx_bytes > 0 && effective_tx > outcome.measured_body_tx_bytes {
+            return match outcome.tx_accounting_basis {
+                Some(TxAccountingBasis::Estimated) => TxAccountingBasis::Estimated,
+                _ => TxAccountingBasis::EstimatedHeadersMeasuredBody,
+            };
+        }
+        if let Some(explicit_basis) = outcome.tx_accounting_basis {
+            if explicit_basis == TxAccountingBasis::ZeroEgressBlocked && effective_tx > 0 {
+                return if outcome.os_socket_measured == Some(true) {
+                    TxAccountingBasis::Measured
+                } else {
+                    TxAccountingBasis::Estimated
+                };
+            }
+            return explicit_basis;
+        }
+        if effective_tx == 0
+            && outcome.rx_bytes == 0
+            && outcome.os_socket_measured_zero != Some(true)
+            && outcome.os_socket_measured != Some(true)
+        {
+            return TxAccountingBasis::ZeroEgressBlocked;
+        }
+        TxAccountingBasis::Measured
+    }
+
+    fn apply_accounting_basis(&mut self, incoming: TxAccountingBasis, real_measured: bool) {
+        let had_real = self.has_measured_real_socket();
+        if real_measured {
+            self.real_socket_measured = true;
+        }
+        if incoming == TxAccountingBasis::ZeroEgressBlocked && !had_real && !real_measured {
+            if self.tx_accounting_basis == TxAccountingBasis::Measured {
+                self.tx_accounting_basis = TxAccountingBasis::ZeroEgressBlocked;
+            } else {
+                self.tx_accounting_basis = self.tx_accounting_basis.merge_sticky(incoming);
+            }
+        } else {
+            self.tx_accounting_basis = self.tx_accounting_basis.merge_sticky(incoming);
+        }
     }
 
     fn is_policy_controller_hard_locked(&self) -> bool {
@@ -1953,9 +2135,22 @@ impl PrivacyLedger {
             self.air_gap_quiescent = active == 0;
         }
 
+        let split_tx = outcome
+            .estimated_header_tx_bytes
+            .saturating_add(outcome.measured_body_tx_bytes);
+        let effective_tx = outcome.tx_bytes.max(split_tx);
+        let effective_basis = Self::resolve_outcome_accounting_basis(outcome, effective_tx);
+        let real_measured = outcome.os_socket_measured != Some(false)
+            && (outcome.os_socket_measured == Some(true)
+                || outcome.os_socket_measured_zero == Some(true)
+                || outcome.measured_body_tx_bytes > 0
+                || ((effective_tx > 0 || outcome.rx_bytes > 0)
+                    && effective_basis == TxAccountingBasis::Measured));
+
         if outcome.blocked_redirect {
             self.redirect_blocks = self.redirect_blocks.saturating_add(1);
             self.egress_blocks = self.egress_blocks.saturating_add(1);
+            self.apply_accounting_basis(effective_basis, real_measured);
             self.recompute_zero_egress_posture();
             return Err(PrivacyError::SocketPolicyViolation {
                 kind: "redirect_blocked",
@@ -1966,6 +2161,7 @@ impl PrivacyLedger {
         if outcome.blocked_dns_rebind {
             self.dns_rebind_blocks = self.dns_rebind_blocks.saturating_add(1);
             self.egress_blocks = self.egress_blocks.saturating_add(1);
+            self.apply_accounting_basis(effective_basis, real_measured);
             self.recompute_zero_egress_posture();
             return Err(PrivacyError::SocketPolicyViolation {
                 kind: "dns_rebind_blocked",
@@ -2011,14 +2207,19 @@ impl PrivacyLedger {
             .filter(|s| !s.is_empty())
             .map(classify_endpoint_privacy_tier);
 
-        if let Some(basis) = outcome.tx_accounting_basis {
-            self.tx_accounting_basis = self.tx_accounting_basis.merge_sticky(basis);
+        self.apply_accounting_basis(effective_basis, real_measured);
+        if outcome.estimated_header_tx_bytes > 0 {
+            self.total_estimated_header_tx_bytes = self
+                .total_estimated_header_tx_bytes
+                .saturating_add(outcome.estimated_header_tx_bytes);
+        }
+        if outcome.measured_body_tx_bytes > 0 {
+            self.total_measured_body_tx_bytes = self
+                .total_measured_body_tx_bytes
+                .saturating_add(outcome.measured_body_tx_bytes);
         }
 
-        if outcome.tx_bytes > 0 || outcome.rx_bytes > 0 {
-            let effective_basis = outcome
-                .tx_accounting_basis
-                .unwrap_or(TxAccountingBasis::Measured);
+        if effective_tx > 0 || outcome.rx_bytes > 0 {
             match (outcome.purpose, classified_tier) {
                 (
                     Some(EgressPurpose::VerifiedModelDownload),
@@ -2028,14 +2229,12 @@ impl PrivacyLedger {
                         && !self.verified_download_window_unlocked)
                         || self.is_policy_controller_hard_locked()
                     {
-                        self.cloud_bytes_sent =
-                            self.cloud_bytes_sent.saturating_add(outcome.tx_bytes);
+                        self.cloud_bytes_sent = self.cloud_bytes_sent.saturating_add(effective_tx);
                         self.cloud_bytes_received =
                             self.cloud_bytes_received.saturating_add(outcome.rx_bytes);
                         self.egress_blocks = self.egress_blocks.saturating_add(1);
                         self.os_socket_posture = OsSocketMeasurementState::MeasuredCloudNonZero;
-                        self.tx_accounting_basis =
-                            self.tx_accounting_basis.merge_sticky(effective_basis);
+                        self.apply_accounting_basis(effective_basis, real_measured);
                         self.recompute_zero_egress_posture();
                         return Err(PrivacyError::AirGapBlocked {
                             purpose: EgressPurpose::VerifiedModelDownload,
@@ -2043,14 +2242,12 @@ impl PrivacyLedger {
                     }
                     let trimmed_url = outcome.endpoint_url.as_deref().map(str::trim).unwrap_or("");
                     let Some(spec) = find_pinned_model_by_url(trimmed_url) else {
-                        self.cloud_bytes_sent =
-                            self.cloud_bytes_sent.saturating_add(outcome.tx_bytes);
+                        self.cloud_bytes_sent = self.cloud_bytes_sent.saturating_add(effective_tx);
                         self.cloud_bytes_received =
                             self.cloud_bytes_received.saturating_add(outcome.rx_bytes);
                         self.egress_blocks = self.egress_blocks.saturating_add(1);
                         self.os_socket_posture = OsSocketMeasurementState::MeasuredCloudNonZero;
-                        self.tx_accounting_basis =
-                            self.tx_accounting_basis.merge_sticky(effective_basis);
+                        self.apply_accounting_basis(effective_basis, real_measured);
                         self.recompute_zero_egress_posture();
                         return Err(PrivacyError::UnpinnedModelDownload);
                     };
@@ -2062,8 +2259,7 @@ impl PrivacyLedger {
                     let next_model_rx = prev_model_rx.saturating_add(outcome.rx_bytes);
                     if outcome.rx_bytes > spec.size_bytes || next_model_rx > spec.size_bytes {
                         self.egress_blocks = self.egress_blocks.saturating_add(1);
-                        self.tx_accounting_basis =
-                            self.tx_accounting_basis.merge_sticky(effective_basis);
+                        self.apply_accounting_basis(effective_basis, real_measured);
                         self.recompute_zero_egress_posture();
                         return Err(PrivacyError::SocketPolicyViolation {
                             kind: "model_size_ceiling_exceeded",
@@ -2073,18 +2269,27 @@ impl PrivacyLedger {
                             ),
                         });
                     }
-                    if outcome.tx_bytes > 0 {
+                    if effective_tx > 0 {
                         self.verified_download_bytes_sent = self
                             .verified_download_bytes_sent
-                            .saturating_add(outcome.tx_bytes);
+                            .saturating_add(effective_tx);
+                    }
+                    if outcome.estimated_header_tx_bytes > 0 {
+                        self.verified_download_estimated_header_tx_bytes = self
+                            .verified_download_estimated_header_tx_bytes
+                            .saturating_add(outcome.estimated_header_tx_bytes);
+                    }
+                    if outcome.measured_body_tx_bytes > 0 {
+                        self.verified_download_measured_body_tx_bytes = self
+                            .verified_download_measured_body_tx_bytes
+                            .saturating_add(outcome.measured_body_tx_bytes);
                     }
                     self.pinned_download_bytes_by_model
                         .insert(spec.model_id.to_string(), next_model_rx);
                     self.pinned_download_bytes_received = self
                         .pinned_download_bytes_received
                         .saturating_add(outcome.rx_bytes);
-                    self.tx_accounting_basis =
-                        self.tx_accounting_basis.merge_sticky(effective_basis);
+                    self.apply_accounting_basis(effective_basis, real_measured);
                     if self.os_socket_posture != OsSocketMeasurementState::MeasuredCloudNonZero {
                         self.os_socket_posture = OsSocketMeasurementState::MeasuredLanOrPinnedOnly;
                     }
@@ -2104,11 +2309,10 @@ impl PrivacyLedger {
                         self.recompute_zero_egress_posture();
                         return Err(PrivacyError::LanEgressDisabled);
                     }
-                    self.lan_bytes_sent = self.lan_bytes_sent.saturating_add(outcome.tx_bytes);
+                    self.lan_bytes_sent = self.lan_bytes_sent.saturating_add(effective_tx);
                     self.lan_bytes_received =
                         self.lan_bytes_received.saturating_add(outcome.rx_bytes);
-                    self.tx_accounting_basis =
-                        self.tx_accounting_basis.merge_sticky(effective_basis);
+                    self.apply_accounting_basis(effective_basis, real_measured);
                     if self.os_socket_posture != OsSocketMeasurementState::MeasuredCloudNonZero {
                         self.os_socket_posture = OsSocketMeasurementState::MeasuredLanOrPinnedOnly;
                     }
@@ -2116,13 +2320,12 @@ impl PrivacyLedger {
                 _ => {
                     // Honest telemetry (`AGENTS.md` Rule 3): record observed external cloud bytes
                     // immediately and mark `MeasuredCloudNonZero` before returning an error.
-                    self.cloud_bytes_sent = self.cloud_bytes_sent.saturating_add(outcome.tx_bytes);
+                    self.cloud_bytes_sent = self.cloud_bytes_sent.saturating_add(effective_tx);
                     self.cloud_bytes_received =
                         self.cloud_bytes_received.saturating_add(outcome.rx_bytes);
                     self.egress_blocks = self.egress_blocks.saturating_add(1);
                     self.os_socket_posture = OsSocketMeasurementState::MeasuredCloudNonZero;
-                    self.tx_accounting_basis =
-                        self.tx_accounting_basis.merge_sticky(effective_basis);
+                    self.apply_accounting_basis(effective_basis, real_measured);
                     self.recompute_zero_egress_posture();
                     return Err(PrivacyError::SocketPolicyViolation {
                         kind: "unexpected_cloud_egress",
@@ -2135,11 +2338,7 @@ impl PrivacyLedger {
             && self.cloud_bytes_sent == 0
             && self.cloud_bytes_received == 0
         {
-            self.tx_accounting_basis = self.tx_accounting_basis.merge_sticky(
-                outcome
-                    .tx_accounting_basis
-                    .unwrap_or(TxAccountingBasis::Measured),
-            );
+            self.apply_accounting_basis(effective_basis, true);
             if self.lan_bytes_sent == 0
                 && self.lan_bytes_received == 0
                 && self.verified_download_bytes_sent == 0
@@ -16885,5 +17084,101 @@ mod airlock_tests {
             "792d9a7e9c872b9a0a4af6430f1c7bed5d336d17a053216b164c964ec93ac8dc"
         );
         assert_eq!(v51_q8l.kv_precision, "Q4_0");
+    }
+
+    #[test]
+    fn p1_6_zero_egress_blocked_and_header_body_split_accounting_basis() {
+        // 1. Both Android (`"zero_egress_blocked"`) and iOS (`"blocked_pre_connect"`) deserialize cleanly.
+        let android_basis: TxAccountingBasis =
+            serde_json::from_str("\"zero_egress_blocked\"").expect("android zero_egress_blocked");
+        let ios_basis: TxAccountingBasis =
+            serde_json::from_str("\"blocked_pre_connect\"").expect("ios blocked_pre_connect");
+        assert_eq!(android_basis, TxAccountingBasis::ZeroEgressBlocked);
+        assert_eq!(ios_basis, TxAccountingBasis::ZeroEgressBlocked);
+        assert_eq!(android_basis.as_str(), "zero_egress_blocked");
+
+        // 2. On an unmeasured ledger, `ZeroEgressBlocked` with 0 TX bytes sets `ZeroEgressBlocked` (never claims `Measured`).
+        let mut unmeasured = PrivacyLedger::new(PrivacyMode::AllowPrivateLanPairing);
+        unmeasured
+            .record_socket_outcome(&NetworkSocketOutcome {
+                tx_bytes: 0,
+                rx_bytes: 0,
+                tx_accounting_basis: Some(TxAccountingBasis::ZeroEgressBlocked),
+                ..Default::default()
+            })
+            .expect("zero egress blocked on unmeasured ledger");
+        assert_eq!(
+            unmeasured.tx_accounting_basis,
+            TxAccountingBasis::ZeroEgressBlocked
+        );
+
+        // 3. Once a real socket is measured, subsequent `ZeroEgressBlocked` (0 TX bytes) does NOT downgrade `Measured`.
+        unmeasured
+            .record_socket_outcome(&NetworkSocketOutcome {
+                endpoint_url: Some("http://192.168.1.10:7777/api/mesh/approvals".to_string()),
+                purpose: Some(EgressPurpose::LanPairing),
+                tx_bytes: 256,
+                rx_bytes: 128,
+                os_socket_measured: Some(true),
+                http_status: Some(200),
+                resolved_ip: Some("192.168.1.10".to_string()),
+                ..Default::default()
+            })
+            .expect("measured socket upgrades ZeroEgressBlocked to Measured");
+        assert_eq!(unmeasured.tx_accounting_basis, TxAccountingBasis::Measured);
+        unmeasured
+            .record_socket_outcome(&NetworkSocketOutcome {
+                tx_bytes: 0,
+                rx_bytes: 0,
+                tx_accounting_basis: Some(TxAccountingBasis::ZeroEgressBlocked),
+                ..Default::default()
+            })
+            .expect("subsequent blocked pre-connect keeps Measured");
+        assert_eq!(unmeasured.tx_accounting_basis, TxAccountingBasis::Measured);
+
+        // 4. `estimated_header_tx_bytes > 0` + `measured_body_tx_bytes > 0` forces `EstimatedHeadersMeasuredBody`
+        //    even if caller passed `tx_accounting_basis: None` or `Some(Measured)`!
+        unmeasured
+            .record_socket_outcome(&NetworkSocketOutcome {
+                endpoint_url: Some("http://192.168.1.10:7777/api/mesh/pair".to_string()),
+                purpose: Some(EgressPurpose::LanPairing),
+                tx_bytes: 400,
+                rx_bytes: 200,
+                estimated_header_tx_bytes: 120,
+                measured_body_tx_bytes: 280,
+                tx_accounting_basis: None,
+                http_status: Some(200),
+                resolved_ip: Some("192.168.1.10".to_string()),
+                ..Default::default()
+            })
+            .expect("split header+body forces EstimatedHeadersMeasuredBody");
+        assert_eq!(
+            unmeasured.tx_accounting_basis,
+            TxAccountingBasis::EstimatedHeadersMeasuredBody
+        );
+        assert_eq!(unmeasured.total_estimated_header_tx_bytes, 120);
+        assert_eq!(unmeasured.total_measured_body_tx_bytes, 280);
+
+        // 5. `os_socket_measured == Some(false)` forces `Estimated`.
+        unmeasured
+            .record_socket_outcome(&NetworkSocketOutcome {
+                endpoint_url: Some("http://192.168.1.10:7777/api/mesh/pair".to_string()),
+                purpose: Some(EgressPurpose::LanPairing),
+                tx_bytes: 100,
+                rx_bytes: 50,
+                os_socket_measured: Some(false),
+                tx_accounting_basis: Some(TxAccountingBasis::Measured),
+                http_status: Some(200),
+                resolved_ip: Some("192.168.1.10".to_string()),
+                ..Default::default()
+            })
+            .expect("os_socket_measured=false forces Estimated");
+        assert_eq!(unmeasured.tx_accounting_basis, TxAccountingBasis::Estimated);
+        unmeasured.ledger_degraded = true;
+        let snap = StrictPrivacySnapshot::from_ledger(&unmeasured);
+        assert_eq!(snap.tx_accounting_basis, TxAccountingBasis::Estimated);
+        assert_eq!(snap.estimated_header_tx_bytes, 120);
+        assert_eq!(snap.measured_body_tx_bytes, 280);
+        assert!(snap.ledger_degraded);
     }
 }

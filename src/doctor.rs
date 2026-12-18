@@ -14,7 +14,6 @@ use std::time::Duration;
 
 use colored::Colorize;
 use futures::future::join_all;
-use tokio::process::Command;
 
 /// A boxed future that yields a `DoctorCheck`. Used so we can collect
 /// heterogeneous async checks into a single `Vec` for `join_all`.
@@ -22,6 +21,13 @@ type CheckFut = Pin<Box<dyn std::future::Future<Output = DoctorCheck> + Send>>;
 
 /// Maximum time to wait for a single tool check.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum stdout/stderr bytes captured per stream for a doctor `--version` probe.
+const DOCTOR_PROBE_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// PowerShell is an optional platform helper on Windows (`selfware.exe` is a standalone native binary).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const WINDOWS_POWERSHELL_REQUIRED: bool = false;
 
 /// Project minimum supported Rust version, sourced from `Cargo.toml`'s
 /// `rust-version` field by Cargo.
@@ -255,17 +261,26 @@ async fn run_container_probe_cmd(program: &str, args: &[&str]) -> Option<String>
 }
 
 async fn run_cmd_with_preserve(program: &str, args: &[&str], preserve: &[&str]) -> Option<String> {
-    let mut cmd = Command::new(program);
-    if preserve.is_empty() {
-        crate::safety::process_env::sanitize_command_env(&mut cmd);
-    } else {
-        crate::safety::process_env::sanitize_command_env_preserve(&mut cmd, preserve);
-    }
-    cmd.args(args).current_dir(probe_dir()?);
-    let result = tokio::time::timeout(
-        CHECK_TIMEOUT,
-        crate::tools::process_guard::output_in_process_group(&mut cmd),
-    )
+    let dir = probe_dir()?;
+    let program_owned = program.to_string();
+    let args_owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let preserve_owned: Vec<String> = preserve.iter().map(|s| (*s).to_string()).collect();
+
+    let result = tokio::task::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new(&program_owned);
+        if preserve_owned.is_empty() {
+            crate::safety::process_env::sanitize_std_command_env(&mut cmd);
+        } else {
+            let preserve_refs: Vec<&str> = preserve_owned.iter().map(String::as_str).collect();
+            crate::safety::process_env::sanitize_std_command_env_preserve(&mut cmd, &preserve_refs);
+        }
+        cmd.args(&args_owned).current_dir(dir);
+        crate::tools::process_guard::std_output_bounded_in_process_group(
+            &mut cmd,
+            CHECK_TIMEOUT,
+            DOCTOR_PROBE_MAX_OUTPUT_BYTES,
+        )
+    })
     .await
     .ok()?
     .ok()?;
@@ -699,7 +714,7 @@ fn platform_checks() -> Vec<CheckFut> {
         vec![ck(
             "powershell",
             Category::Platform,
-            true,
+            WINDOWS_POWERSHELL_REQUIRED,
             &["powershell", "pwsh"],
             &["-Command", "$PSVersionTable.PSVersion.ToString()"],
         )]
@@ -2240,5 +2255,78 @@ mod delivery_contract_tests {
         assert_eq!(json["exit_code"], 1);
         assert_eq!(json["is_rust_workspace"], false);
         assert_eq!(json["summary"]["failed"], 1);
+    }
+
+    #[tokio::test]
+    async fn powershell_platform_check_is_optional_warning_when_missing() {
+        const {
+            assert!(
+                !WINDOWS_POWERSHELL_REQUIRED,
+                "PowerShell must be optional in doctor on Windows"
+            );
+        };
+        let check = check_tool(
+            "powershell",
+            Category::Platform,
+            WINDOWS_POWERSHELL_REQUIRED,
+            &["__selfware_nonexistent_powershell_probe__"],
+            &["-Command", "$PSVersionTable.PSVersion.ToString()"],
+        )
+        .await;
+        assert_eq!(check.status, CheckStatus::Warning);
+        assert_eq!(check.message, "Not found (optional)");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_cmd_bounded_probe_reaps_forked_descendants_and_caps_output() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("orphan.pid");
+        let fork_probe = dir.path().join("fork_version.sh");
+        std::fs::write(
+            &fork_probe,
+            format!(
+                "#!/bin/sh\n(sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{}')\nsleep 0.05\necho 'tool 1.2.3'\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fork_probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = run_cmd(fork_probe.to_str().unwrap(), &["--version"]).await;
+        assert_eq!(out.as_deref(), Some("tool 1.2.3"));
+
+        let pid_raw = std::fs::read_to_string(&pid_file)
+            .expect("forked grandchild should have recorded its PID");
+        let child_pid: i32 = pid_raw.trim().parse().expect("valid grandchild PID");
+        let mut killed = false;
+        for _ in 0..40 {
+            use nix::sys::signal::kill;
+            use nix::unistd::Pid;
+            if kill(Pid::from_raw(child_pid), None).is_err() {
+                killed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            killed,
+            "doctor version probe must kill backgrounded descendants in process group (PID {child_pid})"
+        );
+
+        let flood_probe = dir.path().join("flood_version.sh");
+        std::fs::write(
+            &flood_probe,
+            "#!/bin/sh\ndd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\\0' 'A'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&flood_probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let flood_out = run_cmd(flood_probe.to_str().unwrap(), &["--version"]).await;
+        assert!(
+            flood_out.is_none(),
+            "runaway >64 KiB version output must be rejected by bounded doctor probe"
+        );
     }
 }

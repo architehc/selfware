@@ -114,6 +114,18 @@ pub enum VoiceRouterError {
         /// Locked Micro-App identifier.
         app_id: String,
     },
+    /// Measured router prompt tokens plus required decode reserve exceed `max_context_tokens` (`P2 #10a`, `AGENTS.md` Rule 4).
+    #[error(
+        "router context budget exceeded: measured prompt tokens ({measured_prompt_tokens}) + {min_decode_tokens} decode reserve > max_context ({max_context_tokens})"
+    )]
+    ContextBudgetExceeded {
+        /// Exact measured prompt token count.
+        measured_prompt_tokens: usize,
+        /// Minimum decode reserve required.
+        min_decode_tokens: usize,
+        /// Active router `max_context` ceiling.
+        max_context_tokens: usize,
+    },
 }
 
 /// All 20 registered FunctionGemma 270M IT mobile-surface router tool names
@@ -5559,6 +5571,41 @@ pub fn estimate_prompt_tokens(text: &str) -> usize {
     let raw = char_based.max(word_based);
     // Apply 10% structured-schema safety margin matching Selfware's measured calibration.
     ((raw as f64) * 1.10).ceil() as usize
+}
+
+/// Pre-flight verify that a measured tokenized router prompt plus `min_decode_tokens` reserve
+/// fits within `max_context_tokens` without silent truncation (`P2 #10a`, `AGENTS.md` Rule 4).
+///
+/// Returns the remaining available decode token budget (`max_context_tokens - measured_prompt_tokens`).
+pub fn verify_router_context_budget(
+    measured_prompt_tokens: usize,
+    min_decode_tokens: usize,
+    max_context_tokens: usize,
+) -> Result<usize, VoiceRouterError> {
+    if measured_prompt_tokens.saturating_add(min_decode_tokens) > max_context_tokens {
+        return Err(VoiceRouterError::ContextBudgetExceeded {
+            measured_prompt_tokens,
+            min_decode_tokens,
+            max_context_tokens,
+        });
+    }
+    Ok(max_context_tokens.saturating_sub(measured_prompt_tokens))
+}
+
+/// Measure `prompt` with an authoritative tokenizer `encode_len` closure and verify that
+/// `measured_prompt_tokens + min_decode_tokens <= max_context_tokens` (`P2 #10a`, `AGENTS.md` Rule 4).
+pub fn premeasure_router_prompt_and_reserve<F>(
+    prompt: &str,
+    min_decode_tokens: usize,
+    max_context_tokens: usize,
+    encode_len: F,
+) -> Result<(usize, usize), VoiceRouterError>
+where
+    F: FnOnce(&str) -> usize,
+{
+    let measured = encode_len(prompt);
+    let remaining = verify_router_context_budget(measured, min_decode_tokens, max_context_tokens)?;
+    Ok((measured, remaining))
 }
 
 /// Parse and strictly validate live GGUF neural JSON emitted by LFM3-1.7B GSQ-RCO.

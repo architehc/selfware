@@ -925,7 +925,8 @@ class AirGapHonestyAndIntentGuardTest {
             biometricVerified = true,
             cloudBytesSent = 0L,
             decidedAtUnixMs = nowMs,
-            expiresAtUnixMs = nowMs + 60_000L
+            expiresAtUnixMs = nowMs + 60_000L,
+            deviceId = "android-strongbox-01"
         )
         assertThrows(IllegalStateException::class.java) {
             unverifiedAck.verifyForCommit(
@@ -984,7 +985,7 @@ class AirGapHonestyAndIntentGuardTest {
         assertEquals(1, expiredCoordinator.displayedApprovals.size)
         assertTrue(expiredCoordinator.displayedErrorNote.orEmpty().contains("expired"))
 
-        // 3. Expired desktop ack & out-of-window decidedAtUnixMs skew MUST fail closed!
+        // 3. Server commit >= expiresAtUnixMs & future clock skew (decidedAtUnixMs > nowUnixMs + 120s) MUST fail closed!
         val validBaseAck = unverifiedAck.copy(toctouVerified = true)
         assertThrows(IllegalStateException::class.java) {
             validBaseAck.copy(expiresAtUnixMs = nowMs).verifyForCommit(
@@ -996,11 +997,11 @@ class AirGapHonestyAndIntentGuardTest {
             )
         }
         assertThrows(IllegalStateException::class.java) {
-            validBaseAck.copy(decidedAtUnixMs = nowMs - 600_000L).verifyForCommit(
+            validBaseAck.copy(decidedAtUnixMs = nowMs + 600_000L, expiresAtUnixMs = nowMs + 900_000L).verifyForCommit(
                 expectedApprovalId = liveCard.approvalId,
                 expectedPayloadSha256 = payloadSha,
                 requestedDecision = "once",
-                approvalExpiresAtUnixMs = liveCard.expiresAtUnixMs,
+                approvalExpiresAtUnixMs = nowMs + 900_000L,
                 nowUnixMs = nowMs
             )
         }
@@ -1728,6 +1729,7 @@ internal object TestAndroidKeyAttestationChainBuilder {
             provenance = provenance,
             userAuthEnforcedByHardware = true,
             publicKeySpkiDerHex = MeshWireValidator.encodeHex(leafEc.encoded),
+            attestationCertSignatureHex = StrongBoxKeystoreManager.extractLeafCertSignatureHexOrNull(chainHex),
             x509ChainDerHex = chainHex,
             attestationFormat = StrongBoxKeystoreManager.ANDROID_KEY_ATTESTATION_FORMAT_V1,
             biometricEnrollmentSignatureHex = enrollmentSigHex,
@@ -1737,10 +1739,76 @@ internal object TestAndroidKeyAttestationChainBuilder {
         )
     }
 
-    /** `[2] EXPLICIT SET { INTEGER 2 (SIGN), INTEGER 3 (VERIFY) }` */
-    val PURPOSE_SIGN_VERIFY_DER: ByteArray = byteArrayOf(
-        0xA2.toByte(), 0x08, 0x31, 0x06, 0x02, 0x01, 0x02, 0x02, 0x01, 0x03
-    )
+    const val DEFAULT_TEST_PACKAGE_NAME: String = "design.selfware.substrate"
+
+    fun buildPurposeDer(vararg purposes: Int): ByteArray =
+        derTlv(0xA1, derSet(*purposes.map { derInteger(it.toLong()) }.toTypedArray()))
+
+    fun buildAlgorithmDer(algorithm: Int): ByteArray =
+        derTlv(0xA2, derInteger(algorithm.toLong()))
+
+    fun buildDigestDer(vararg digests: Int): ByteArray =
+        derTlv(0xA5, derSet(*digests.map { derInteger(it.toLong()) }.toTypedArray()))
+
+    fun buildUserAuthTypeDer(authMask: Int): ByteArray =
+        derContextHighTag(504, derInteger(authMask.toLong()))
+
+    fun buildAuthTimeoutDer(seconds: Long): ByteArray =
+        derContextHighTag(505, derInteger(seconds))
+
+    fun buildOriginDer(origin: Int): ByteArray =
+        derContextHighTag(702, derInteger(origin.toLong()))
+
+    fun buildAttestationApplicationIdDer(
+        packageName: String = DEFAULT_TEST_PACKAGE_NAME,
+        version: Long = 1L,
+        signatureDigest: ByteArray = ByteArray(32) { (0xA5 xor it).toByte() }
+    ): ByteArray {
+        val pkgInfos = if (packageName == "<EMPTY_PACKAGE_INFOS>") {
+            derSet()
+        } else {
+            derSet(
+                derSequence(
+                    derOctetString(packageName.toByteArray(StandardCharsets.UTF_8)),
+                    derInteger(version)
+                )
+            )
+        }
+        val sigDigests = if (signatureDigest.isEmpty()) {
+            derSet()
+        } else {
+            derSet(derOctetString(signatureDigest))
+        }
+        val appIdSeq = derSequence(pkgInfos, sigDigests)
+        return derContextHighTag(709, derOctetString(appIdSeq))
+    }
+
+    /** `[1] EXPLICIT SET { INTEGER 2 (SIGN), INTEGER 3 (VERIFY) }` */
+    val PURPOSE_SIGN_VERIFY_DER: ByteArray = buildPurposeDer(2, 3)
+
+    /** `[1] EXPLICIT SET {}` */
+    val PURPOSE_EMPTY_DER: ByteArray = buildPurposeDer()
+
+    /** `[1] EXPLICIT SET { INTEGER 0 (ENCRYPT) }` */
+    val PURPOSE_ENCRYPT_ONLY_DER: ByteArray = buildPurposeDer(0)
+
+    /** `[1] EXPLICIT SET { INTEGER 2 (SIGN), INTEGER 0 (ENCRYPT) }` */
+    val PURPOSE_SIGN_PLUS_ENCRYPT_DER: ByteArray = buildPurposeDer(2, 0)
+
+    /** `[2] EXPLICIT INTEGER 3` (`EC`) */
+    val ALGORITHM_EC_DER: ByteArray = buildAlgorithmDer(3)
+
+    /** `[2] EXPLICIT INTEGER 1` (`RSA`) */
+    val ALGORITHM_RSA_DER: ByteArray = buildAlgorithmDer(1)
+
+    /** `[5] EXPLICIT SET { INTEGER 4 (SHA_2_256) }` */
+    val DIGEST_SHA256_DER: ByteArray = buildDigestDer(4)
+
+    /** `[5] EXPLICIT SET { INTEGER 0 (NONE) }` */
+    val DIGEST_NONE_DER: ByteArray = buildDigestDer(0)
+
+    /** `[5] EXPLICIT SET { INTEGER 4 (SHA_2_256), INTEGER 0 (NONE) }` */
+    val DIGEST_SHA256_AND_NONE_DER: ByteArray = buildDigestDer(4, 0)
 
     /** `[503] EXPLICIT NULL` (`NO_AUTH_REQUIRED`) */
     val NO_AUTH_REQUIRED_DER: ByteArray = byteArrayOf(
@@ -1748,28 +1816,39 @@ internal object TestAndroidKeyAttestationChainBuilder {
     )
 
     /** `[504] EXPLICIT INTEGER 2` (`HW_AUTH_BIOMETRIC`) */
-    val USER_AUTH_BIOMETRIC_DER: ByteArray = byteArrayOf(
-        0xBF.toByte(), 0x83.toByte(), 0x78, 0x03, 0x02, 0x01, 0x02
-    )
+    val USER_AUTH_BIOMETRIC_DER: ByteArray = buildUserAuthTypeDer(2)
 
     /** `[504] EXPLICIT INTEGER 1` (`HW_AUTH_PASSWORD` / PIN) */
-    val USER_AUTH_PIN_ONLY_DER: ByteArray = byteArrayOf(
-        0xBF.toByte(), 0x83.toByte(), 0x78, 0x03, 0x02, 0x01, 0x01
-    )
+    val USER_AUTH_PIN_ONLY_DER: ByteArray = buildUserAuthTypeDer(1)
 
-    /** `[505] EXPLICIT INTEGER 300` (`AUTH_TIMEOUT = 300s > 30s`) */
-    val AUTH_TIMEOUT_300S_DER: ByteArray = byteArrayOf(
-        0xBF.toByte(), 0x83.toByte(), 0x79, 0x04, 0x02, 0x02, 0x01, 0x2C
-    )
+    /** `[505] EXPLICIT INTEGER 0` (`AUTH_TIMEOUT = 0s`, per-operation biometric auth) */
+    val AUTH_TIMEOUT_0S_DER: ByteArray = buildAuthTimeoutDer(0L)
 
-    /** `[505] EXPLICIT INTEGER 15` (`AUTH_TIMEOUT = 15s <= 30s`) */
-    val AUTH_TIMEOUT_15S_DER: ByteArray = byteArrayOf(
-        0xBF.toByte(), 0x83.toByte(), 0x79, 0x03, 0x02, 0x01, 0x0F
+    /** `[505] EXPLICIT INTEGER 300` (`AUTH_TIMEOUT = 300s > 0s`) */
+    val AUTH_TIMEOUT_300S_DER: ByteArray = buildAuthTimeoutDer(300L)
+
+    /** `[505] EXPLICIT INTEGER 15` (`AUTH_TIMEOUT = 15s > 0s`, must be rejected for per-operation auth) */
+    val AUTH_TIMEOUT_15S_DER: ByteArray = buildAuthTimeoutDer(15L)
+
+    /** `[702] EXPLICIT INTEGER 0` (`GENERATED`) */
+    val ORIGIN_GENERATED_DER: ByteArray = buildOriginDer(0)
+
+    /** `[702] EXPLICIT INTEGER 2` (`IMPORTED`) */
+    val ORIGIN_IMPORTED_DER: ByteArray = buildOriginDer(2)
+
+    /** `[709] EXPLICIT OCTET STRING (DER AttestationApplicationId)` */
+    val DEFAULT_ATTESTATION_APPLICATION_ID_DER: ByteArray = buildAttestationApplicationIdDer()
+
+    val DEFAULT_SOFTWARE_ENFORCED_ELEMENTS: List<ByteArray> = listOf(
+        DEFAULT_ATTESTATION_APPLICATION_ID_DER
     )
 
     val DEFAULT_HARDWARE_ENFORCED_BIOMETRIC_ELEMENTS: List<ByteArray> = listOf(
         PURPOSE_SIGN_VERIFY_DER,
-        USER_AUTH_BIOMETRIC_DER
+        ALGORITHM_EC_DER,
+        DIGEST_SHA256_DER,
+        USER_AUTH_BIOMETRIC_DER,
+        ORIGIN_GENERATED_DER
     )
 
     fun buildTwoCertChainDerHex(
@@ -1780,7 +1859,7 @@ internal object TestAndroidKeyAttestationChainBuilder {
         keyMintSecurityLevel: Int,
         notBefore: Date,
         notAfter: Date,
-        softwareEnforcedElements: List<ByteArray> = emptyList(),
+        softwareEnforcedElements: List<ByteArray> = DEFAULT_SOFTWARE_ENFORCED_ELEMENTS,
         hardwareEnforcedElements: List<ByteArray> = DEFAULT_HARDWARE_ENFORCED_BIOMETRIC_ELEMENTS
     ): List<String> {
         val rootDer = buildX509V3CertificateDer(
@@ -1824,7 +1903,7 @@ internal object TestAndroidKeyAttestationChainBuilder {
         keyMintSecurityLevel: Int,
         notBefore: Date,
         notAfter: Date,
-        softwareEnforcedElements: List<ByteArray> = emptyList(),
+        softwareEnforcedElements: List<ByteArray> = DEFAULT_SOFTWARE_ENFORCED_ELEMENTS,
         hardwareEnforcedElements: List<ByteArray> = DEFAULT_HARDWARE_ENFORCED_BIOMETRIC_ELEMENTS
     ): List<String> {
         val rootCn = "Google Hardware Attestation Root Test"
@@ -1880,7 +1959,7 @@ internal object TestAndroidKeyAttestationChainBuilder {
         attestationSecurityLevel: Int,
         keyMintSecurityLevel: Int,
         attestationChallenge: ByteArray,
-        softwareEnforcedElements: List<ByteArray> = emptyList(),
+        softwareEnforcedElements: List<ByteArray> = DEFAULT_SOFTWARE_ENFORCED_ELEMENTS,
         hardwareEnforcedElements: List<ByteArray> = DEFAULT_HARDWARE_ENFORCED_BIOMETRIC_ELEMENTS
     ): ByteArray = derSequence(
         derInteger(200L), // attestationVersion
@@ -1977,6 +2056,43 @@ internal object TestAndroidKeyAttestationChainBuilder {
 
     private fun derOctetString(bytes: ByteArray): ByteArray =
         derTlv(0x04, bytes)
+
+    private fun derSet(vararg elements: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        for (el in elements) out.write(el)
+        return derTlv(0x31, out.toByteArray())
+    }
+
+    private fun derContextHighTag(tagNumber: Int, content: ByteArray): ByteArray {
+        require(tagNumber >= 31) { "Use low context tag for tagNumber < 31" }
+        val out = ByteArrayOutputStream()
+        out.write(0xBF)
+        val octets = mutableListOf<Int>()
+        var rem = tagNumber
+        while (rem > 0) {
+            octets += (rem and 0x7F)
+            rem = rem ushr 7
+        }
+        for (i in octets.indices.reversed()) {
+            val b = if (i > 0) (octets[i] or 0x80) else octets[i]
+            out.write(b)
+        }
+        val len = content.size
+        when {
+            len < 0x80 -> out.write(len)
+            len <= 0xFF -> {
+                out.write(0x81)
+                out.write(len)
+            }
+            else -> {
+                out.write(0x82)
+                out.write((len shr 8) and 0xFF)
+                out.write(len and 0xFF)
+            }
+        }
+        out.write(content)
+        return out.toByteArray()
+    }
 
     private fun derSequence(vararg elements: ByteArray): ByteArray {
         val out = ByteArrayOutputStream()

@@ -53,7 +53,7 @@ use std::sync::{Arc, LazyLock};
 use anyhow::Result;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{Mutex, MutexGuard};
 
@@ -236,7 +236,7 @@ const MAX_OUTPUT: usize = 200_000;
 /// chars (em-dashes, box-drawing, CJK).
 fn cap_run_output(output: &mut String) {
     if output.len() > MAX_OUTPUT {
-        let cut = output.floor_char_boundary(output.len() - MAX_OUTPUT);
+        let cut = output.ceil_char_boundary(output.len() - MAX_OUTPUT);
         output.drain(..cut);
     }
 }
@@ -533,7 +533,7 @@ async fn cargo_check_shadow(shadow_path: &Path, project_root: &Path) -> CompileG
         Ok(Ok(output)) if output.status.success() => CompileGate::Passed,
         Ok(Ok(output)) => {
             let raw_stderr = String::from_utf8_lossy(&output.stderr);
-            let redacted = crate::safety::redact::redact_secrets(&raw_stderr);
+            let redacted = redact_stream_segment(&raw_stderr, true);
             let stderr: String = redacted.chars().take(MAX_COMPILE_STDERR).collect();
             CompileGate::Failed(RejectReason::CompileFailed(stderr))
         }
@@ -1212,20 +1212,878 @@ pub async fn spawn(
     Ok(id)
 }
 
-/// Stream one pipe's lines into the run's output buffer (bounded). Generic over
-/// stdout/stderr, which are distinct concrete types.
+/// Fixed-size read chunk for `pump_pipe` so newline-free single-line streams
+/// never buffer unbounded memory before [`cap_run_output`] truncates.
+const PIPE_READ_CHUNK_BYTES: usize = 8 * 1024;
+
+fn split_utf8_chunk(buf: &[u8], eof: bool) -> (String, Vec<u8>) {
+    if eof || buf.is_empty() {
+        return (String::from_utf8_lossy(buf).into_owned(), Vec::new());
+    }
+    match std::str::from_utf8(buf) {
+        Ok(valid) => (valid.to_string(), Vec::new()),
+        Err(err) if err.error_len().is_none() => {
+            let valid_end = err.valid_up_to();
+            let prefix = std::str::from_utf8(&buf[..valid_end]).unwrap_or_default();
+            (prefix.to_string(), buf[valid_end..].to_vec())
+        }
+        Err(_) => {
+            let tail_check_start = buf.len().saturating_sub(3);
+            let mut hold_from = buf.len();
+            for idx in tail_check_start..buf.len() {
+                if let Err(te) = std::str::from_utf8(&buf[idx..]) {
+                    if te.error_len().is_none() && te.valid_up_to() == 0 {
+                        hold_from = idx;
+                        break;
+                    }
+                }
+            }
+            (
+                String::from_utf8_lossy(&buf[..hold_from]).into_owned(),
+                buf[hold_from..].to_vec(),
+            )
+        }
+    }
+}
+
+/// Normal sliding raw carry window retained across `PIPE_READ_CHUNK_BYTES` (8 KiB)
+/// reads so multi-KiB credentials (JWTs, Bearer headers, URLs, JSON secrets, PEM
+/// blocks) straddling chunk boundaries are never prematurely split.
+const STREAMING_REDACT_CARRY_BYTES: usize = 32 * 1024;
+
+/// Maximum raw bytes buffered for an open `-----BEGIN ...-----` armored/PEM block
+/// before fail-closed replacing the unterminated block with `[REDACTED_PEM_BLOCK]`.
+const MAX_PEM_CARRY_BYTES: usize = 64 * 1024;
+
+/// Maximum raw bytes buffered for a single uninterrupted continuous secret token
+/// starting at byte 0 of `raw_carry` before fail-closed redacting and discarding
+/// continuation token characters until the next delimiter.
+const MAX_SINGLE_SECRET_CARRY_BYTES: usize = 128 * 1024;
+
+const REDACTED_PEM_BLOCK: &str = "[REDACTED_PEM_BLOCK]";
+
+static PEM_BEGIN_HEADER_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::RegexBuilder::new(r"-----BEGIN ([A-Za-z0-9 _-]{0,64})-----")
+        .size_limit(1 << 16)
+        .build()
+        .expect("valid PEM BEGIN header regex")
+});
+
+static PEM_END_HEADER_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::RegexBuilder::new(r"-----END ([A-Za-z0-9 _-]{0,64})-----")
+        .size_limit(1 << 16)
+        .build()
+        .expect("valid PEM END header regex")
+});
+
+static PEM_TRUNCATED_TAIL_HEADER_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::RegexBuilder::new(r"-----BEGIN [A-Za-z0-9 _-]{0,64}\z")
+        .size_limit(1 << 16)
+        .build()
+        .expect("valid truncated PEM BEGIN regex")
+});
+
+static JWT_MULTI_SEGMENT_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::RegexBuilder::new(
+        r"eyJ[A-Za-z0-9_-]{8,}(?:(?:\.[A-Za-z0-9_-]{8,}){1,4}|(?:\.[A-Za-z0-9_-]*){1,3}\.[A-Za-z0-9_-]{8,})",
+    )
+    .size_limit(1 << 20)
+    .build()
+    .expect("valid multi-segment JWT regex")
+});
+
+static JWT_OPEN_TAIL_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::RegexBuilder::new(r"eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*){1,4}\z")
+        .size_limit(1 << 20)
+        .build()
+        .expect("valid open-tail JWT regex")
+});
+
+static QUOTED_SENSITIVE_KV_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::RegexBuilder::new(
+        r#"(?i)(["']?(?:[a-z0-9_.-]*[_-])?(?:password|passwd|pwd|secret|api[_-]?key|apikey|token|auth|authorization|private[_-]?key|credential|credentials)["']?\s*[:=]\s*)("(?:\\.|[^"\\\r\n\[]){8,}"|'(?:\\.|[^'\\\r\n\[]){8,}')"#,
+    )
+    .size_limit(1 << 20)
+    .build()
+    .expect("valid quoted sensitive kv regex")
+});
+
+static UNCLOSED_SENSITIVE_VALUE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::RegexBuilder::new(
+        r#"(?i)(?:(["']?(?:[a-z0-9_.-]*[_-])?(?:password|passwd|pwd|secret|api[_-]?key|apikey|token|auth|authorization|private[_-]?key|credential|credentials)["']?\s*[:=]\s*)(?:"[^\r\n"\[]{16,}|'[^\r\n'\[]{16,}|[A-Za-z0-9+/=._~-]{16,})|(--?(?:[a-z0-9_-]*[-_])?(?:password|passwd|pwd|secret|api[_-]?key|apikey|token|auth|authorization|private[_-]?key|credential|credentials)\s+)(?:"[^\r\n"\[]{16,}|'[^\r\n'\[]{16,}|[A-Za-z0-9+/=._~-]{16,})|(://[^/\s:@]+:)[A-Za-z0-9+/=._~%-]{16,})\z"#,
+    )
+    .size_limit(1 << 20)
+    .build()
+    .expect("valid unclosed sensitive value regex")
+});
+
+fn normalize_pem_label(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase()
+}
+
+fn is_sensitive_pem_label(label: &str) -> bool {
+    let upper = normalize_pem_label(label);
+    if upper.is_empty() {
+        return true;
+    }
+    if upper == "OPENSSH PUBLIC KEY" {
+        return false;
+    }
+    if [
+        "PRIVATE",
+        "SECRET",
+        "AGE-SECRET",
+        "PGP PRIVATE",
+        "TOKEN",
+        "OPENSSH",
+        "ENCRYPTED",
+    ]
+    .iter()
+    .any(|kw| upper.contains(kw))
+    {
+        return true;
+    }
+    if upper == "PUBLIC KEY" || upper.ends_with(" PUBLIC KEY") || upper == "PGP PUBLIC KEY BLOCK" {
+        return false;
+    }
+    ["KEY", "PGP", "RSA", "EC", "DSA", "AGE"]
+        .iter()
+        .any(|kw| upper.contains(kw))
+}
+
+enum PemPairScan {
+    /// Found `-----END <SAME_LABEL>-----` before any subsequent `-----BEGIN ...-----`.
+    Closed { rel_end: usize },
+    /// Another complete `-----BEGIN ...-----` header started before any matching `END`.
+    InterruptedByNextBegin { rel_next_begin: usize },
+    /// Neither a matching `END` nor another complete `BEGIN` appeared yet.
+    Open,
+}
+
+fn scan_matching_pem_end_before_next_begin(
+    after_begin: &str,
+    expected_norm_label: &str,
+) -> PemPairScan {
+    let next_complete_begin = PEM_BEGIN_HEADER_RE.find(after_begin).map(|m| m.start());
+    let next_any_begin = next_complete_begin.or_else(|| {
+        PEM_TRUNCATED_TAIL_HEADER_RE
+            .find(after_begin)
+            .map(|m| m.start())
+    });
+    let search_limit = next_any_begin.unwrap_or(after_begin.len());
+    let search_slice = &after_begin[..search_limit];
+
+    for end_caps in PEM_END_HEADER_RE.captures_iter(search_slice) {
+        let full_end = end_caps.get(0).expect("group 0");
+        let end_label = end_caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        if normalize_pem_label(end_label) == expected_norm_label {
+            return PemPairScan::Closed {
+                rel_end: full_end.end(),
+            };
+        }
+    }
+
+    if let Some(nb) = next_complete_begin {
+        PemPairScan::InterruptedByNextBegin { rel_next_begin: nb }
+    } else {
+        PemPairScan::Open
+    }
+}
+
+fn advance_past_header_line(text: &str, header_end: usize) -> usize {
+    let rest = &text[header_end..];
+    if let Some(after_crlf) = rest.strip_prefix("\r\n") {
+        text.len() - after_crlf.len()
+    } else if let Some(after_lf) = rest.strip_prefix('\n') {
+        text.len() - after_lf.len()
+    } else {
+        header_end
+    }
+}
+
+#[derive(Debug, Clone)]
+enum OpenPemInfo {
+    ActiveHeader {
+        begin_start: usize,
+        begin_end: usize,
+        normalized_label: String,
+    },
+    TruncatedHeader {
+        begin_start: usize,
+    },
+}
+
+impl OpenPemInfo {
+    fn begin_start(&self) -> usize {
+        match self {
+            Self::ActiveHeader { begin_start, .. } | Self::TruncatedHeader { begin_start } => {
+                *begin_start
+            }
+        }
+    }
+}
+
+/// Return information on the first sensitive `-----BEGIN ...-----` block in `text`
+/// that has no matching `-----END <SAME_LABEL>-----` before any next `-----BEGIN`
+/// (including a partial trailing `-----BEGIN ...` header whose closing `-----` has not arrived yet).
+fn find_open_pem_info(text: &str) -> Option<OpenPemInfo> {
+    if !text.contains("-----BEGIN") {
+        return None;
+    }
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let Some(caps) = PEM_BEGIN_HEADER_RE.captures(&text[cursor..]) else {
+            if let Some(trunc_match) = PEM_TRUNCATED_TAIL_HEADER_RE.find(&text[cursor..]) {
+                return Some(OpenPemInfo::TruncatedHeader {
+                    begin_start: cursor + trunc_match.start(),
+                });
+            }
+            return None;
+        };
+        let full_begin = caps.get(0).expect("group 0");
+        let raw_label = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let norm_label = normalize_pem_label(raw_label);
+        let b_start = cursor + full_begin.start();
+        let b_end = cursor + full_begin.end();
+        let sensitive = is_sensitive_pem_label(&norm_label);
+
+        match scan_matching_pem_end_before_next_begin(&text[b_end..], &norm_label) {
+            PemPairScan::Closed { rel_end } => {
+                cursor = b_end + rel_end;
+            }
+            PemPairScan::InterruptedByNextBegin { rel_next_begin } => {
+                if sensitive {
+                    cursor = b_end + rel_next_begin;
+                } else {
+                    cursor = advance_past_header_line(text, b_end);
+                }
+            }
+            PemPairScan::Open => {
+                if sensitive {
+                    return Some(OpenPemInfo::ActiveHeader {
+                        begin_start: b_start,
+                        begin_end: b_end,
+                        normalized_label: norm_label,
+                    });
+                }
+                cursor = advance_past_header_line(text, b_end);
+            }
+        }
+    }
+    None
+}
+
+fn find_unclosed_sensitive_value_start(text: &str) -> Option<usize> {
+    UNCLOSED_SENSITIVE_VALUE_RE.find(text).map(|m| m.start())
+}
+
+fn find_oversized_pem_resume_offset(tail: &str, expected_norm_label: &str) -> Option<usize> {
+    let next_begin = PEM_BEGIN_HEADER_RE.find(tail);
+    let end_search_limit = next_begin.map_or(tail.len(), |m| m.start());
+    for end_caps in PEM_END_HEADER_RE.captures_iter(&tail[..end_search_limit]) {
+        let full_end = end_caps.get(0).expect("group 0");
+        let end_label = end_caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        if expected_norm_label.is_empty() || normalize_pem_label(end_label) == expected_norm_label {
+            return Some(full_end.end());
+        }
+    }
+    next_begin.map(|m| m.start())
+}
+
+/// Redact a buffered stream segment. When `finalize_unterminated` is `true`
+/// (EOF or carry-cap overflow), any unterminated sensitive `-----BEGIN ...` block
+/// or unclosed sensitive key/assignment value is replaced fail-closed so truncated
+/// secret bodies can never leak.
+fn redact_stream_segment(text: &str, finalize_unterminated: bool) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+
+    let pem_scrubbed: std::borrow::Cow<'_, str> = if text.contains("-----BEGIN") {
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0;
+        while cursor < text.len() {
+            let Some(caps) = PEM_BEGIN_HEADER_RE.captures(&text[cursor..]) else {
+                if finalize_unterminated {
+                    if let Some(trunc_match) = PEM_TRUNCATED_TAIL_HEADER_RE.find(&text[cursor..]) {
+                        out.push_str(&text[cursor..cursor + trunc_match.start()]);
+                        out.push_str(REDACTED_PEM_BLOCK);
+                        cursor = text.len();
+                        break;
+                    }
+                }
+                out.push_str(&text[cursor..]);
+                break;
+            };
+            let full_begin = caps.get(0).expect("group 0");
+            let label = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let norm_label = normalize_pem_label(label);
+            let sensitive = is_sensitive_pem_label(&norm_label);
+            let b_start = cursor + full_begin.start();
+            let b_end = cursor + full_begin.end();
+            out.push_str(&text[cursor..b_start]);
+
+            match scan_matching_pem_end_before_next_begin(&text[b_end..], &norm_label) {
+                PemPairScan::Closed { rel_end } => {
+                    let block_end = b_end + rel_end;
+                    if sensitive {
+                        out.push_str("private_key=[REDACTED]");
+                    } else {
+                        out.push_str(&text[b_start..block_end]);
+                    }
+                    cursor = block_end;
+                }
+                PemPairScan::InterruptedByNextBegin { rel_next_begin } => {
+                    if sensitive {
+                        let next_begin_pos = b_end + rel_next_begin;
+                        out.push_str(REDACTED_PEM_BLOCK);
+                        if text[b_end..next_begin_pos].ends_with('\n') {
+                            out.push('\n');
+                        }
+                        cursor = next_begin_pos;
+                    } else {
+                        let line_end = advance_past_header_line(text, b_end);
+                        out.push_str(&text[b_start..line_end]);
+                        cursor = line_end;
+                    }
+                }
+                PemPairScan::Open => {
+                    if sensitive {
+                        if finalize_unterminated {
+                            out.push_str(REDACTED_PEM_BLOCK);
+                        } else {
+                            out.push_str(&text[b_start..]);
+                        }
+                        cursor = text.len();
+                        break;
+                    } else {
+                        let line_end = advance_past_header_line(text, b_end);
+                        out.push_str(&text[b_start..line_end]);
+                        cursor = line_end;
+                    }
+                }
+            }
+        }
+        let _ = cursor;
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+
+    // Run multi-segment JWT/JWE redaction (2..=5 segments) BEFORE `redact_secrets`
+    // so `jwt_partial` never strips only the `eyJ...` header while leaving
+    // `.<payload>.<signature>` in plaintext.
+    let mut pre_scrubbed: std::borrow::Cow<'_, str> = pem_scrubbed;
+    if pre_scrubbed.contains("eyJ") {
+        if JWT_MULTI_SEGMENT_RE.is_match(&pre_scrubbed) {
+            pre_scrubbed = std::borrow::Cow::Owned(
+                JWT_MULTI_SEGMENT_RE
+                    .replace_all(&pre_scrubbed, "jwt=[REDACTED]")
+                    .into_owned(),
+            );
+        }
+        if !finalize_unterminated
+            && pre_scrubbed.contains("eyJ")
+            && JWT_OPEN_TAIL_RE.is_match(&pre_scrubbed)
+        {
+            pre_scrubbed = std::borrow::Cow::Owned(
+                JWT_OPEN_TAIL_RE
+                    .replace_all(&pre_scrubbed, "jwt=[REDACTED]")
+                    .into_owned(),
+            );
+        }
+    }
+
+    let mut redacted = crate::safety::redact::redact_secrets(&pre_scrubbed).into_owned();
+    if QUOTED_SENSITIVE_KV_RE.is_match(&redacted) {
+        redacted = QUOTED_SENSITIVE_KV_RE
+            .replace_all(&redacted, |caps: &regex::Captures<'_>| {
+                let q = if caps[2].starts_with('\'') { '\'' } else { '"' };
+                format!("{}{q}[REDACTED]{q}", &caps[1])
+            })
+            .into_owned();
+    }
+    if finalize_unterminated && UNCLOSED_SENSITIVE_VALUE_RE.is_match(&redacted) {
+        redacted = UNCLOSED_SENSITIVE_VALUE_RE
+            .replace_all(&redacted, |caps: &regex::Captures<'_>| {
+                let prefix = caps
+                    .get(1)
+                    .or_else(|| caps.get(2))
+                    .or_else(|| caps.get(3))
+                    .map(|m| m.as_str())
+                    .unwrap_or("");
+                let rest = &caps[0][prefix.len()..];
+                if let Some(first) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+                    format!("{prefix}{first}[REDACTED]")
+                } else {
+                    format!("{prefix}[REDACTED]")
+                }
+            })
+            .into_owned();
+    }
+    redacted
+}
+
+fn preferred_benign_boundary(text: &str, max_cut: usize) -> usize {
+    let prefix = &text[..max_cut];
+    if let Some(nl) = prefix.rfind('\n') {
+        if nl + 1 > 0 {
+            return nl + 1;
+        }
+    }
+    if let Some(ws) = prefix.rfind([' ', '\t', '\r']) {
+        if ws + 1 > 0 {
+            return ws + 1;
+        }
+    }
+    max_cut
+}
+
+fn push_unique_candidate(cands: &mut Vec<usize>, pos: usize, upper: usize) {
+    if pos > 0 && pos <= upper && !cands.contains(&pos) {
+        cands.push(pos);
+    }
+}
+
+/// Per-stream stateful redactor for `pump_pipe`.
+///
+/// Retains an unredacted sliding `raw_carry` window (`>= 32 KiB`, expanding up
+/// to `64 KiB` while an open `-----BEGIN ...-----` block is in flight) and only
+/// commits prefixes into `ApplyRun::output` at split offsets proven to commute
+/// with full-window redaction (`redact(left) + redact(right) == redact(whole)`).
+/// Each pipe (`stdout` and `stderr`) owns a separate `StreamingOutputRedactor`
+/// so interleaved writes never split a single stream's credential.
+#[derive(Debug, Default)]
+struct StreamingOutputRedactor {
+    raw_carry: String,
+    discarding_oversized_pem_tail: String,
+    discarding_oversized_pem_label: Option<String>,
+    discarding_oversized_pem: bool,
+    discarding_oversized_token: bool,
+}
+
+impl StreamingOutputRedactor {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn enter_oversized_pem_discard(
+        &mut self,
+        begin_start: usize,
+        begin_end: usize,
+        normalized_label: String,
+        output: &mut String,
+    ) {
+        if begin_start > 0 {
+            let prefix_red = redact_stream_segment(&self.raw_carry[..begin_start], true);
+            output.push_str(&prefix_red);
+        }
+        output.push_str(REDACTED_PEM_BLOCK);
+        cap_run_output(output);
+
+        const KEEP_TAIL: usize = 128;
+        let body_after_begin = &self.raw_carry[begin_end..];
+        let tail_start = if body_after_begin.len() > KEEP_TAIL {
+            body_after_begin.floor_char_boundary(body_after_begin.len() - KEEP_TAIL)
+        } else {
+            0
+        };
+        let seeded_tail = body_after_begin[tail_start..].to_string();
+
+        self.raw_carry.clear();
+        self.discarding_oversized_token = false;
+        self.discarding_oversized_pem = true;
+        self.discarding_oversized_pem_label = Some(normalized_label);
+        self.discarding_oversized_pem_tail = seeded_tail;
+    }
+
+    fn push_chunk(&mut self, chunk: &str, output: &mut String) {
+        if chunk.is_empty() {
+            return;
+        }
+
+        let owned_remainder: String;
+        let mut active: &str = chunk;
+        if self.discarding_oversized_pem {
+            self.discarding_oversized_pem_tail.push_str(active);
+            let expected_label = self.discarding_oversized_pem_label.as_deref().unwrap_or("");
+            if let Some(resume_at) = find_oversized_pem_resume_offset(
+                &self.discarding_oversized_pem_tail,
+                expected_label,
+            ) {
+                owned_remainder = self.discarding_oversized_pem_tail[resume_at..].to_string();
+                self.discarding_oversized_pem_tail.clear();
+                self.discarding_oversized_pem_label = None;
+                self.discarding_oversized_pem = false;
+                if owned_remainder.is_empty() {
+                    return;
+                }
+                active = &owned_remainder;
+            } else {
+                const KEEP_TAIL: usize = 128;
+                if self.discarding_oversized_pem_tail.len() > KEEP_TAIL {
+                    let keep_from = self
+                        .discarding_oversized_pem_tail
+                        .floor_char_boundary(self.discarding_oversized_pem_tail.len() - KEEP_TAIL);
+                    self.discarding_oversized_pem_tail.drain(..keep_from);
+                }
+                return;
+            }
+        }
+
+        if self.discarding_oversized_token {
+            match active.find(['\n', '\r', ' ', '\t', '"', '\'']) {
+                Some(delim_idx) => {
+                    self.discarding_oversized_token = false;
+                    active = &active[delim_idx..];
+                }
+                None => return,
+            }
+        }
+
+        self.raw_carry.push_str(active);
+        self.flush_ready(output);
+    }
+
+    fn flush_ready(&mut self, output: &mut String) {
+        loop {
+            let open_pem = find_open_pem_info(&self.raw_carry);
+            let unclosed_sec = if open_pem.is_none() {
+                find_unclosed_sensitive_value_start(&self.raw_carry)
+            } else {
+                None
+            };
+
+            let mut max_cut = if let Some(ref pem_info) = open_pem {
+                let pem_start = pem_info.begin_start();
+                let open_pem_len = self.raw_carry.len() - pem_start;
+                if pem_start == 0 {
+                    if open_pem_len > MAX_PEM_CARRY_BYTES {
+                        if let OpenPemInfo::ActiveHeader {
+                            begin_end,
+                            normalized_label,
+                            ..
+                        } = pem_info.clone()
+                        {
+                            self.enter_oversized_pem_discard(
+                                0,
+                                begin_end,
+                                normalized_label,
+                                output,
+                            );
+                        }
+                    }
+                    break;
+                }
+                if open_pem_len > MAX_PEM_CARRY_BYTES {
+                    // Flush everything before `pem_start` so the oversized open PEM
+                    // moves to index 0 and fails closed on the next iteration.
+                    pem_start
+                } else if self.raw_carry.len()
+                    <= STREAMING_REDACT_CARRY_BYTES + PIPE_READ_CHUNK_BYTES
+                {
+                    break;
+                } else {
+                    self.raw_carry
+                        .floor_char_boundary(self.raw_carry.len() - STREAMING_REDACT_CARRY_BYTES)
+                        .min(pem_start)
+                }
+            } else {
+                if self.raw_carry.len() <= STREAMING_REDACT_CARRY_BYTES + PIPE_READ_CHUNK_BYTES {
+                    break;
+                }
+                self.raw_carry
+                    .floor_char_boundary(self.raw_carry.len() - STREAMING_REDACT_CARRY_BYTES)
+            };
+
+            if let Some(sec_start) = unclosed_sec {
+                max_cut = max_cut.min(sec_start);
+            }
+
+            if max_cut == 0 {
+                if let Some(pem_info) = open_pem {
+                    if self.raw_carry.len() > MAX_SINGLE_SECRET_CARRY_BYTES {
+                        match pem_info {
+                            OpenPemInfo::ActiveHeader {
+                                begin_start,
+                                begin_end,
+                                normalized_label,
+                            } => {
+                                self.enter_oversized_pem_discard(
+                                    begin_start,
+                                    begin_end,
+                                    normalized_label,
+                                    output,
+                                );
+                            }
+                            OpenPemInfo::TruncatedHeader { begin_start } => {
+                                if begin_start > 0 {
+                                    let prefix_red =
+                                        redact_stream_segment(&self.raw_carry[..begin_start], true);
+                                    output.push_str(&prefix_red);
+                                    cap_run_output(output);
+                                    self.raw_carry.drain(..begin_start);
+                                }
+                            }
+                        }
+                    }
+                } else if self.raw_carry.len() > MAX_SINGLE_SECRET_CARRY_BYTES {
+                    let forced = redact_stream_segment(&self.raw_carry, true);
+                    output.push_str(&forced);
+                    cap_run_output(output);
+                    self.raw_carry.clear();
+                    self.discarding_oversized_token = true;
+                }
+                break;
+            }
+
+            let whole_redacted = redact_stream_segment(&self.raw_carry, false);
+            if whole_redacted == self.raw_carry {
+                let cut = preferred_benign_boundary(&self.raw_carry, max_cut);
+                output.push_str(&self.raw_carry[..cut]);
+                cap_run_output(output);
+                self.raw_carry.drain(..cut);
+                continue;
+            }
+
+            let mut candidates: Vec<usize> = Vec::with_capacity(32);
+            if let Some(ref pem_info) = open_pem {
+                push_unique_candidate(&mut candidates, pem_info.begin_start(), max_cut);
+            }
+            if let Some(sec_start) = unclosed_sec {
+                push_unique_candidate(&mut candidates, sec_start, max_cut);
+            }
+            {
+                let mut search_end = max_cut;
+                for _ in 0..12 {
+                    if let Some(nl) = self.raw_carry[..search_end].rfind('\n') {
+                        push_unique_candidate(&mut candidates, nl + 1, max_cut);
+                        search_end = nl;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            {
+                let mut search_end = max_cut;
+                for _ in 0..12 {
+                    if let Some(ws) = self.raw_carry[..search_end].rfind([' ', '\t', '\r']) {
+                        push_unique_candidate(&mut candidates, ws + 1, max_cut);
+                        search_end = ws;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            push_unique_candidate(&mut candidates, max_cut, max_cut);
+            for step in 1..=8 {
+                let probe = self
+                    .raw_carry
+                    .floor_char_boundary(max_cut.saturating_sub(step * 1024));
+                push_unique_candidate(&mut candidates, probe, max_cut);
+            }
+
+            let mut flushed = false;
+            for cand in candidates {
+                if self.try_commit_commuting_cut(cand, &whole_redacted, output) {
+                    flushed = true;
+                    break;
+                }
+            }
+            if flushed {
+                continue;
+            }
+
+            // If an oversized open PEM is waiting at `pem_start > 0` and no earlier
+            // cut commuted (e.g. a quote/assignment glued right onto `-----BEGIN`),
+            // fail-closed redact `0..pem_start` + `[REDACTED_PEM_BLOCK]` together.
+            if let Some(ref pem_info) = open_pem {
+                let pem_start = pem_info.begin_start();
+                if self.raw_carry.len() - pem_start > MAX_PEM_CARRY_BYTES {
+                    if let OpenPemInfo::ActiveHeader {
+                        begin_end,
+                        normalized_label,
+                        ..
+                    } = pem_info.clone()
+                    {
+                        self.enter_oversized_pem_discard(
+                            pem_start,
+                            begin_end,
+                            normalized_label,
+                            output,
+                        );
+                        break;
+                    }
+                }
+            }
+
+            // A single secret starts at byte 0 and spans past `max_cut`. Check if
+            // it finishes at a delimiter later inside `self.raw_carry` (before any
+            // open PEM or unclosed sensitive value).
+            let upper_after = open_pem
+                .as_ref()
+                .map(|p| p.begin_start())
+                .or(unclosed_sec)
+                .unwrap_or(self.raw_carry.len());
+            if max_cut < upper_after {
+                let tail = &self.raw_carry[max_cut..upper_after];
+                let mut post_cands: Vec<usize> = Vec::with_capacity(4);
+                if let Some(end_m) = PEM_END_HEADER_RE.find(tail) {
+                    push_unique_candidate(&mut post_cands, max_cut + end_m.end(), upper_after);
+                }
+                if let Some(nl) = tail.find('\n') {
+                    push_unique_candidate(&mut post_cands, max_cut + nl + 1, upper_after);
+                }
+                if let Some(ws) = tail.find([' ', '\t', '\r']) {
+                    push_unique_candidate(&mut post_cands, max_cut + ws + 1, upper_after);
+                }
+                for cand in post_cands {
+                    if self.try_commit_commuting_cut(cand, &whole_redacted, output) {
+                        flushed = true;
+                        break;
+                    }
+                }
+                if flushed {
+                    continue;
+                }
+            }
+
+            if self.raw_carry.len() > MAX_SINGLE_SECRET_CARRY_BYTES {
+                if let Some(pem_info) = open_pem {
+                    match pem_info {
+                        OpenPemInfo::ActiveHeader {
+                            begin_start,
+                            begin_end,
+                            normalized_label,
+                        } => {
+                            self.enter_oversized_pem_discard(
+                                begin_start,
+                                begin_end,
+                                normalized_label,
+                                output,
+                            );
+                        }
+                        OpenPemInfo::TruncatedHeader { begin_start } => {
+                            if begin_start > 0 {
+                                let prefix_red =
+                                    redact_stream_segment(&self.raw_carry[..begin_start], true);
+                                output.push_str(&prefix_red);
+                                cap_run_output(output);
+                                self.raw_carry.drain(..begin_start);
+                            }
+                        }
+                    }
+                } else {
+                    let forced = redact_stream_segment(&self.raw_carry, true);
+                    output.push_str(&forced);
+                    cap_run_output(output);
+                    self.raw_carry.clear();
+                    self.discarding_oversized_token = true;
+                }
+            }
+            break;
+        }
+    }
+
+    fn try_commit_commuting_cut(
+        &mut self,
+        cut: usize,
+        whole_redacted: &str,
+        output: &mut String,
+    ) -> bool {
+        if cut == 0 || cut >= self.raw_carry.len() || !self.raw_carry.is_char_boundary(cut) {
+            return false;
+        }
+        let left_red = redact_stream_segment(&self.raw_carry[..cut], false);
+        let right_red = redact_stream_segment(&self.raw_carry[cut..], false);
+        if left_red.len() + right_red.len() == whole_redacted.len()
+            && whole_redacted.starts_with(&left_red)
+            && whole_redacted.ends_with(&right_red)
+        {
+            output.push_str(&left_red);
+            cap_run_output(output);
+            self.raw_carry.drain(..cut);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish(&mut self, output: &mut String) {
+        self.discarding_oversized_pem_tail.clear();
+        self.discarding_oversized_pem_label = None;
+        self.discarding_oversized_pem = false;
+        self.discarding_oversized_token = false;
+        if !self.raw_carry.is_empty() {
+            let final_redacted = redact_stream_segment(&self.raw_carry, true);
+            output.push_str(&final_redacted);
+            cap_run_output(output);
+            self.raw_carry.clear();
+        }
+    }
+}
+
+/// Stream one pipe's bytes in fixed-size chunks into the run's bounded output
+/// accumulator (`MAX_OUTPUT`), preventing newline-free streams from growing
+/// unbounded memory while preserving multi-byte UTF-8 and multi-KiB cross-chunk
+/// secret redaction.
 async fn pump_pipe<R>(pipe: Option<R>, reg: ApplyRegistry, rid: String)
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let Some(pipe) = pipe else { return };
-    let mut lines = BufReader::new(pipe).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let redacted = crate::safety::redact::redact_secrets(&line);
-        if let Some(run) = reg.lock().await.get_mut(&rid) {
-            run.output.push_str(&redacted);
-            run.output.push('\n');
-            cap_run_output(&mut run.output);
+    let Some(mut pipe) = pipe else { return };
+    let mut chunk = [0u8; PIPE_READ_CHUNK_BYTES];
+    let mut utf8_tail: Vec<u8> = Vec::with_capacity(4);
+    let mut scratch: Vec<u8> = Vec::with_capacity(PIPE_READ_CHUNK_BYTES + 4);
+    let mut redactor = StreamingOutputRedactor::new();
+
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) => {
+                let trailing = if utf8_tail.is_empty() {
+                    None
+                } else {
+                    Some(split_utf8_chunk(&utf8_tail, true).0)
+                };
+                if let Some(run) = reg.lock().await.get_mut(&rid) {
+                    if let Some(decoded) = trailing.as_deref() {
+                        redactor.push_chunk(decoded, &mut run.output);
+                    }
+                    redactor.finish(&mut run.output);
+                }
+                break;
+            }
+            Ok(n) => {
+                scratch.clear();
+                scratch.extend_from_slice(&utf8_tail);
+                scratch.extend_from_slice(&chunk[..n]);
+                let (decoded, next_tail) = split_utf8_chunk(&scratch, false);
+                utf8_tail = next_tail;
+                if !decoded.is_empty() {
+                    if let Some(run) = reg.lock().await.get_mut(&rid) {
+                        redactor.push_chunk(&decoded, &mut run.output);
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                let trailing = if utf8_tail.is_empty() {
+                    None
+                } else {
+                    Some(split_utf8_chunk(&utf8_tail, true).0)
+                };
+                if let Some(run) = reg.lock().await.get_mut(&rid) {
+                    if let Some(decoded) = trailing.as_deref() {
+                        redactor.push_chunk(decoded, &mut run.output);
+                    }
+                    redactor.finish(&mut run.output);
+                }
+                break;
+            }
         }
     }
 }
@@ -2641,5 +3499,553 @@ mod tests {
             runs.contains_key(&format!("apply-term-{:04}", MAX_RETAINED_APPLY_RUNS + 9)),
             "newest terminal entry must be retained"
         );
+    }
+
+    #[tokio::test]
+    async fn pump_pipe_caps_large_newline_free_stream_and_redacts_cross_chunk_secrets() {
+        use tokio::io::AsyncWriteExt;
+
+        let registry = new_registry();
+        let run_id = "apply-newline-free".to_string();
+        registry.lock().await.insert(
+            run_id.clone(),
+            ApplyRun {
+                id: run_id.clone(),
+                prompt: "stream test".to_string(),
+                status: ApplyStatus::Running,
+                output: String::new(),
+                exit_code: None,
+                shadow_path: None,
+                base_revision: None,
+                diff: None,
+            },
+        );
+
+        let (mut writer, reader) = tokio::io::duplex(16 * 1024);
+        let pump_reg = registry.clone();
+        let pump_rid = run_id.clone();
+        let pump_handle = tokio::spawn(async move {
+            pump_pipe(Some(reader), pump_reg, pump_rid).await;
+        });
+
+        // Feed > 1.2 MiB (`6 * MAX_OUTPUT`) with ZERO `\n` bytes, including multi-byte UTF-8
+        // characters (`🦀`, `—`) and a secret straddling an 8192-byte chunk boundary near the tail!
+        let block = "x".repeat(7_000) + &"—🦀".repeat(200);
+        for _ in 0..140 {
+            writer.write_all(block.as_bytes()).await.unwrap();
+        }
+        // Force a secret token directly across an 8 KiB chunk boundary in the retained tail:
+        let pad_to_boundary = "a".repeat(PIPE_READ_CHUNK_BYTES - 5);
+        writer.write_all(pad_to_boundary.as_bytes()).await.unwrap();
+        writer.write_all(b"sk-12").await.unwrap();
+        writer.flush().await.unwrap();
+        writer
+            .write_all(b"34567890abcdef1234567890 TAIL_MARKER")
+            .await
+            .unwrap();
+        drop(writer);
+
+        pump_handle.await.unwrap();
+
+        let captured = get(&registry, &run_id).await.unwrap().output;
+        assert!(
+            captured.len() <= MAX_OUTPUT,
+            "newline-free stream must be strictly capped at MAX_OUTPUT ({MAX_OUTPUT}), got {}",
+            captured.len()
+        );
+        assert!(
+            captured.len() >= MAX_OUTPUT - 16,
+            "retained tail must keep close to MAX_OUTPUT bytes, got {}",
+            captured.len()
+        );
+        assert!(
+            !captured.contains('\n'),
+            "newline-free stream must not invent newline characters"
+        );
+        assert!(
+            !captured.contains('\u{FFFD}'),
+            "multi-byte UTF-8 split across 8 KiB chunk reads must reassemble without U+FFFD"
+        );
+        assert!(
+            !captured.contains("34567890abcdef1234567890"),
+            "secret straddling chunk boundary must be redacted: {captured}"
+        );
+        assert!(
+            captured.ends_with(" TAIL_MARKER"),
+            "latest tail bytes must be retained"
+        );
+    }
+
+    fn build_synthetic_pem_private_key(
+        label: &str,
+        body_lines: usize,
+        tag: &str,
+    ) -> (String, Vec<String>) {
+        let mut pem = format!("-----BEGIN {label}-----\n");
+        let mut lines = Vec::with_capacity(body_lines);
+        for idx in 0..body_lines {
+            // 64-char base64-shaped lines carrying a unique verifiable marker per line.
+            let line = format!(
+                "MII{tag}Line{idx:04}SecretKeyMaterialBase64PayloadBlock{:014}==",
+                idx * 7
+            );
+            lines.push(line.clone());
+            pem.push_str(&line);
+            pem.push('\n');
+        }
+        pem.push_str(&format!("-----END {label}-----\n"));
+        (pem, lines)
+    }
+
+    fn build_synthetic_multi_kib_jwt(payload_bytes: usize, tag: &str) -> (String, String) {
+        let header = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9";
+        let claim_chunk = format!("eyJ{tag}SecretClaimSegment0123456789abcdef");
+        let repeats = (payload_bytes / claim_chunk.len()).max(1) + 1;
+        let payload = claim_chunk.repeat(repeats);
+        let signature = format!("Sig{tag}9876543210fedcbaABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        let token = format!("{header}.{payload}.{signature}");
+        (token, claim_chunk)
+    }
+
+    #[tokio::test]
+    async fn streaming_redactor_redacts_multi_kib_pem_across_8kib_chunk_boundaries() {
+        use tokio::io::AsyncWriteExt;
+
+        let registry = new_registry();
+        let run_id = "apply-pem-boundary".to_string();
+        registry.lock().await.insert(
+            run_id.clone(),
+            ApplyRun {
+                id: run_id.clone(),
+                prompt: "pem boundary test".to_string(),
+                status: ApplyStatus::Running,
+                output: String::new(),
+                exit_code: None,
+                shadow_path: None,
+                base_revision: None,
+                diff: None,
+            },
+        );
+
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let pump_reg = registry.clone();
+        let pump_rid = run_id.clone();
+        let pump_handle = tokio::spawn(async move {
+            pump_pipe(Some(reader), pump_reg, pump_rid).await;
+        });
+
+        // Build a ~6.6 KiB RSA PEM private key (100 lines * ~65 bytes).
+        // Start it ~6,500 bytes before the first 8,192-byte chunk boundary (at offset 1,692),
+        // well beyond the old 512-byte lookback, so `-----BEGIN RSA PRIVATE KEY-----` is in
+        // chunk 1 and `-----END RSA PRIVATE KEY-----` arrives in chunk 2.
+        let (pem, pem_lines) = build_synthetic_pem_private_key("RSA PRIVATE KEY", 100, "Rsa8k");
+        assert!(pem.len() > 6_200, "expected ~6 KiB+ PEM, got {}", pem.len());
+
+        let prefix = format!("PREFIX_MARKER {}\n", "p".repeat(1_670));
+        assert_eq!(prefix.len(), 1_685);
+        let split_in_pem = PIPE_READ_CHUNK_BYTES - prefix.len(); // ~6,507 bytes into PEM!
+        assert!(split_in_pem > 6_000);
+
+        let chunk1 = format!("{prefix}{}", &pem[..split_in_pem]);
+        assert_eq!(chunk1.len(), PIPE_READ_CHUNK_BYTES);
+        let chunk2 = format!("{}\nSUFFIX_MARKER_CLEAN\n", &pem[split_in_pem..]);
+
+        writer.write_all(chunk1.as_bytes()).await.unwrap();
+        writer.flush().await.unwrap();
+        tokio::task::yield_now().await;
+        writer.write_all(chunk2.as_bytes()).await.unwrap();
+        drop(writer);
+
+        pump_handle.await.unwrap();
+
+        let captured = get(&registry, &run_id).await.unwrap().output;
+        assert!(
+            captured.contains("PREFIX_MARKER"),
+            "prefix log lost: {captured}"
+        );
+        assert!(
+            captured.contains("SUFFIX_MARKER_CLEAN"),
+            "suffix log lost: {captured}"
+        );
+        assert!(
+            captured.contains("[REDACTED]"),
+            "expected redaction placeholder in output: {captured}"
+        );
+        assert!(
+            !captured.contains("-----BEGIN RSA PRIVATE KEY-----")
+                && !captured.contains("-----END RSA PRIVATE KEY-----"),
+            "PEM delimiters must be redacted: {captured}"
+        );
+        for (idx, line) in pem_lines.iter().enumerate() {
+            assert!(
+                !captured.contains(line.as_str()) && !captured.contains("SecretKeyMaterial"),
+                "PEM body line {idx} leaked across 8 KiB chunk boundary: {captured}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_redactor_redacts_multi_kib_jwt_and_bearer_across_8kib_boundaries() {
+        use tokio::io::AsyncWriteExt;
+
+        let registry = new_registry();
+        let run_id = "apply-jwt-boundary".to_string();
+        registry.lock().await.insert(
+            run_id.clone(),
+            ApplyRun {
+                id: run_id.clone(),
+                prompt: "jwt boundary test".to_string(),
+                status: ApplyStatus::Running,
+                output: String::new(),
+                exit_code: None,
+                shadow_path: None,
+                base_revision: None,
+                diff: None,
+            },
+        );
+
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let pump_reg = registry.clone();
+        let pump_rid = run_id.clone();
+        let pump_handle = tokio::spawn(async move {
+            pump_pipe(Some(reader), pump_reg, pump_rid).await;
+        });
+
+        // Build a ~5.2 KiB `Authorization: Bearer eyJ...` header starting ~4,000 bytes
+        // before the 8,192-byte chunk boundary (and also feed > 64 KiB of trailing logs
+        // to exercise live incremental flushing as well as EOF flush!).
+        let (jwt, claim_needle) = build_synthetic_multi_kib_jwt(5_100, "Bearer5k");
+        let auth_header = format!("Authorization: Bearer {jwt}");
+        assert!(auth_header.len() > 5_100);
+
+        let prefix = format!("JWT_PROLOGUE_MARKER {}\n", "b".repeat(4_164));
+        let split_in_jwt = PIPE_READ_CHUNK_BYTES - prefix.len(); // ~4,007 bytes into Bearer token
+        assert!(split_in_jwt > 3_900);
+
+        let chunk1 = format!("{prefix}{}", &auth_header[..split_in_jwt]);
+        assert_eq!(chunk1.len(), PIPE_READ_CHUNK_BYTES);
+        let trailing_logs = format!(
+            "\nJWT_EPILOGUE_OK\n{}",
+            "normal-progress-line-0123456789\n".repeat(1_600)
+        );
+        let chunk2 = format!("{}{trailing_logs}", &auth_header[split_in_jwt..]);
+
+        writer.write_all(chunk1.as_bytes()).await.unwrap();
+        writer.flush().await.unwrap();
+        tokio::task::yield_now().await;
+        writer.write_all(chunk2.as_bytes()).await.unwrap();
+        drop(writer);
+
+        pump_handle.await.unwrap();
+
+        let captured = get(&registry, &run_id).await.unwrap().output;
+        assert!(captured.contains("JWT_PROLOGUE_MARKER"));
+        assert!(captured.contains("JWT_EPILOGUE_OK"));
+        assert!(captured.contains("[REDACTED]"));
+        assert!(
+            !captured.contains(&claim_needle)
+                && !captured.contains("Bearer5k")
+                && !captured.contains("eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9"),
+            "multi-KiB Bearer JWT leaked across 8 KiB chunk boundary: {captured}"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_redactor_redacts_pem_and_jwt_straddling_max_output_boundary() {
+        use tokio::io::AsyncWriteExt;
+
+        async fn run_stream(chunks: Vec<Vec<u8>>) -> String {
+            let registry = new_registry();
+            let run_id = "apply-max-output-boundary".to_string();
+            registry.lock().await.insert(
+                run_id.clone(),
+                ApplyRun {
+                    id: run_id.clone(),
+                    prompt: "max_output boundary test".to_string(),
+                    status: ApplyStatus::Running,
+                    output: String::new(),
+                    exit_code: None,
+                    shadow_path: None,
+                    base_revision: None,
+                    diff: None,
+                },
+            );
+            let (mut writer, reader) = tokio::io::duplex(8 * 1024);
+            let pump_reg = registry.clone();
+            let pump_rid = run_id.clone();
+            let handle = tokio::spawn(async move {
+                pump_pipe(Some(reader), pump_reg, pump_rid).await;
+            });
+            for c in chunks {
+                writer.write_all(&c).await.unwrap();
+                writer.flush().await.unwrap();
+            }
+            drop(writer);
+            handle.await.unwrap();
+            get(&registry, &run_id).await.unwrap().output
+        }
+
+        // 197,000 bytes of normal log lines (3,940 lines * 50 bytes each).
+        let log_line = "normal-apply-log-entry-0123456789abcdefghijklmno\n";
+        assert_eq!(log_line.len(), 49);
+        let base_logs = log_line.repeat(4_020); // 196,980 bytes (~197 KiB)
+        assert!((196_900..197_100).contains(&base_logs.len()));
+
+        // Case 1: ~6 KiB PEM private key spanning bytes ~197,000..203,500 across `MAX_OUTPUT = 200_000`.
+        let (pem, pem_lines) = build_synthetic_pem_private_key("RSA PRIVATE KEY", 96, "MaxOutPem");
+        assert!(base_logs.len() < MAX_OUTPUT && base_logs.len() + pem.len() > MAX_OUTPUT + 2_500);
+        let mut pem_stream = base_logs.clone().into_bytes();
+        pem_stream.extend_from_slice(pem.as_bytes());
+        pem_stream.extend_from_slice(b"POST_PEM_TAIL\n");
+        let pem_chunks: Vec<Vec<u8>> = pem_stream
+            .chunks(PIPE_READ_CHUNK_BYTES)
+            .map(|s| s.to_vec())
+            .collect();
+        let out_pem = run_stream(pem_chunks).await;
+        assert!(
+            out_pem.len() <= MAX_OUTPUT,
+            "output must be capped at MAX_OUTPUT ({MAX_OUTPUT}), got {}",
+            out_pem.len()
+        );
+        assert!(out_pem.contains("POST_PEM_TAIL"));
+        for line in &pem_lines {
+            assert!(
+                !out_pem.contains(line.as_str()) && !out_pem.contains("MaxOutPem"),
+                "PEM body straddling MAX_OUTPUT leaked: {out_pem}"
+            );
+        }
+
+        // Case 2: ~5 KiB JWT straddling `MAX_OUTPUT = 200_000` (bytes ~197,000..202,200).
+        let (jwt, jwt_needle) = build_synthetic_multi_kib_jwt(5_100, "MaxOutJwt");
+        assert!(base_logs.len() + jwt.len() > MAX_OUTPUT + 2_000);
+        let mut jwt_stream = base_logs.clone().into_bytes();
+        jwt_stream.extend_from_slice(b"token=");
+        jwt_stream.extend_from_slice(jwt.as_bytes());
+        jwt_stream.extend_from_slice(b"\nPOST_JWT_TAIL\n");
+        let jwt_chunks: Vec<Vec<u8>> = jwt_stream
+            .chunks(PIPE_READ_CHUNK_BYTES)
+            .map(|s| s.to_vec())
+            .collect();
+        let out_jwt = run_stream(jwt_chunks).await;
+        assert!(
+            out_jwt.len() <= MAX_OUTPUT,
+            "output must be capped at MAX_OUTPUT ({MAX_OUTPUT}), got {}",
+            out_jwt.len()
+        );
+        assert!(out_jwt.contains("POST_JWT_TAIL"));
+        assert!(
+            !out_jwt.contains(&jwt_needle)
+                && !out_jwt.contains("MaxOutJwt")
+                && !out_jwt.contains("eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9"),
+            "JWT straddling MAX_OUTPUT leaked: {out_jwt}"
+        );
+
+        // Case 3: Unterminated `-----BEGIN OPENSSH PRIVATE KEY-----` near `MAX_OUTPUT` (no `-----END`).
+        let (full_openssh_pem, openssh_lines) =
+            build_synthetic_pem_private_key("OPENSSH PRIVATE KEY", 90, "UntermSsh");
+        let unterminated_openssh = full_openssh_pem
+            .split("-----END OPENSSH PRIVATE KEY-----")
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(!unterminated_openssh.contains("-----END"));
+        let mut unterm_stream = base_logs.into_bytes();
+        unterm_stream.extend_from_slice(unterminated_openssh.as_bytes());
+        let unterm_chunks: Vec<Vec<u8>> = unterm_stream
+            .chunks(PIPE_READ_CHUNK_BYTES)
+            .map(|s| s.to_vec())
+            .collect();
+        let out_unterm = run_stream(unterm_chunks).await;
+        assert!(
+            out_unterm.len() <= MAX_OUTPUT,
+            "output must be capped at MAX_OUTPUT ({MAX_OUTPUT}), got {}",
+            out_unterm.len()
+        );
+        assert!(
+            out_unterm.contains(REDACTED_PEM_BLOCK) || out_unterm.contains("[REDACTED]"),
+            "unterminated OpenSSH PEM must emit redaction placeholder"
+        );
+        assert!(!out_unterm.contains("-----BEGIN OPENSSH PRIVATE KEY-----"));
+        for line in &openssh_lines {
+            assert!(
+                !out_unterm.contains(line.as_str()) && !out_unterm.contains("UntermSsh"),
+                "unterminated OpenSSH PEM body leaked near MAX_OUTPUT"
+            );
+        }
+    }
+
+    #[test]
+    fn audit02_streaming_redactor_hardening_covers_jwe_pem_pairing_overflow_quotes_and_cap() {
+        // 1. `JWT_MULTI_SEGMENT_RE` (2..=5 segments, non-`eyJ` segment 2, 5-part JWE) runs BEFORE
+        //    `redact_secrets` so `jwt_partial` never strips only the header leaving `.<payload>.<sig>`.
+        let non_eyj_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.NonEyjPayloadSecretSegment12345.SignatureSecretSegment67890";
+        let five_part_jwe = "eyJhbGciOiJSU0EtT0FFUCIsImVuYyI6IkEyNTZHQ00ifQ.EncryptedKeySeg12345.InitVectorSeg12345.CiphertextSecretPayloadSeg12345.AuthTagSecretSeg12345";
+        let two_part_trunc_jwt =
+            "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.TruncatedPayloadSecretSegment98765";
+        let scrubbed_jwts = redact_stream_segment(
+            &format!("j1={non_eyj_jwt} j2={five_part_jwe} j3={two_part_trunc_jwt}"),
+            true,
+        );
+        for leaked in [
+            "NonEyjPayloadSecretSegment12345",
+            "SignatureSecretSegment67890",
+            "EncryptedKeySeg12345",
+            "CiphertextSecretPayloadSeg12345",
+            "AuthTagSecretSeg12345",
+            "TruncatedPayloadSecretSegment98765",
+        ] {
+            assert!(
+                !scrubbed_jwts.contains(leaked),
+                "JWT/JWE segment `{leaked}` leaked in: {scrubbed_jwts}"
+            );
+        }
+
+        // 2. Label-matched PEM pairing: unclosed `-----BEGIN PUBLIC KEY-----` before
+        //    `-----BEGIN PGP PRIVATE KEY BLOCK-----` (or `AGE-SECRET-KEY`), AND decoy
+        //    `-----END PUBLIC KEY-----` embedded inside a sensitive PEM block!
+        let mismatched_pem = concat!(
+            "-----BEGIN PUBLIC KEY-----\n",
+            "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A_unclosed_public\n",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n",
+            "lQdGBGZSuperSecretPgpPrivateBody1111==\n",
+            "-----END PGP PRIVATE KEY BLOCK-----\n",
+            "-----BEGIN AGE-SECRET-KEY-----\n",
+            "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQ\n",
+            "-----END PUBLIC KEY-----\n",
+            "StillInsideAgeSecretBody2222\n",
+            "-----END AGE-SECRET-KEY-----\n",
+            "AFTER_PEMS_OK\n"
+        );
+        let mut redactor = StreamingOutputRedactor::new();
+        let mut out = String::new();
+        for chunk in mismatched_pem.as_bytes().chunks(37) {
+            redactor.push_chunk(std::str::from_utf8(chunk).unwrap(), &mut out);
+        }
+        redactor.finish(&mut out);
+        assert!(
+            out.contains("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A_unclosed_public"),
+            "{out}"
+        );
+        assert!(out.contains("AFTER_PEMS_OK"), "{out}");
+        assert!(!out.contains("SuperSecretPgpPrivateBody1111"), "{out}");
+        assert!(!out.contains("AGE-SECRET-KEY-1QQQQ"), "{out}");
+        assert!(!out.contains("StillInsideAgeSecretBody2222"), "{out}");
+
+        // 3a. 64 KiB PEM overflow where `-----END RSA PRIVATE KEY-----` is split directly across
+        //     the overflow chunk boundary (AND a decoy `-----END PUBLIC KEY-----` appears first):
+        //     must seed `discarding_oversized_pem_tail`, ignore decoy `END PUBLIC KEY`, match the
+        //     split `END RSA PRIVATE KEY`, and preserve subsequent stdout!
+        let mut red64 = StreamingOutputRedactor::new();
+        let mut out64 = String::new();
+        let mut big_pem_prefix = String::from("-----BEGIN RSA PRIVATE KEY-----\n");
+        while big_pem_prefix.len() <= MAX_PEM_CARRY_BYTES + 32 {
+            big_pem_prefix
+                .push_str("MIIOversizedPemSecretLine0123456789abcdefghijklmnopqrstuvwxyz==\n");
+        }
+        big_pem_prefix
+            .push_str("-----END PUBLIC KEY-----\nStillSecretAfterDecoyEnd777\n-----END RSA PRIV");
+        red64.push_chunk(&big_pem_prefix, &mut out64);
+        assert!(
+            red64.discarding_oversized_pem && !red64.discarding_oversized_token,
+            "64 KiB PEM overflow must enter discarding_oversized_pem"
+        );
+        red64.push_chunk("ATE KEY-----\nRESUMED_STDOUT_AFTER_64K_PEM\n", &mut out64);
+        red64.finish(&mut out64);
+        assert!(out64.contains(REDACTED_PEM_BLOCK), "{out64}");
+        assert!(
+            out64.contains("RESUMED_STDOUT_AFTER_64K_PEM"),
+            "split END footer across 64 KiB overflow must still match and resume stdout: {out64}"
+        );
+        assert!(!out64.contains("OversizedPemSecretLine"), "{out64}");
+        assert!(!out64.contains("StillSecretAfterDecoyEnd777"), "{out64}");
+
+        // 3b. 128 KiB overflow while an `open_pem` is active after a long non-commuting prefix:
+        //     must transition into `discarding_oversized_pem` (NEVER `discarding_oversized_token`)!
+        let mut red128 = StreamingOutputRedactor::new();
+        let mut out128 = String::new();
+        let glued_prefix = format!(
+            "password={}-----BEGIN OPENSSH PRIVATE KEY-----\n",
+            "p".repeat(100_000)
+        );
+        let pem_chunk_a = "b3BlbnNzaC1rZXktdjEAAAAASecret128kBodyLine\n".repeat(800); // ~35 KiB (< 64 KiB, total > 128 KiB)
+        red128.push_chunk(
+            &format!("{glued_prefix}{pem_chunk_a}-----END OPENSSH "),
+            &mut out128,
+        );
+        assert!(
+            red128.discarding_oversized_pem && !red128.discarding_oversized_token,
+            "128 KiB overflow with open PEM must transition to discarding_oversized_pem, never discarding_oversized_token"
+        );
+        red128.push_chunk(
+            "PRIVATE KEY-----\nNextPemLineMustNotBeDropped\n",
+            &mut out128,
+        );
+        red128.finish(&mut out128);
+        assert!(!out128.contains("Secret128kBodyLine"), "{out128}");
+        assert!(out128.contains("NextPemLineMustNotBeDropped"), "{out128}");
+
+        // 4a. Quote-delimited secret (`50 KiB`, between 32 KiB and 128 KiB): must NOT flush
+        //     plaintext at 40 KiB before the closing quote arrives!
+        let mut red_q50 = StreamingOutputRedactor::new();
+        let mut out_q50 = String::new();
+        red_q50.push_chunk("{\"status\":\"starting\"}\n{\"api_key\":\"", &mut out_q50);
+        let secret_50k = "Q50SecretBlock0123456789+/=".repeat(2_000); // ~54 KiB
+        for part in secret_50k.as_bytes().chunks(PIPE_READ_CHUNK_BYTES) {
+            red_q50.push_chunk(std::str::from_utf8(part).unwrap(), &mut out_q50);
+        }
+        red_q50.push_chunk("\"}\nAFTER_50K_JSON_OK\n", &mut out_q50);
+        red_q50.finish(&mut out_q50);
+        assert!(out_q50.contains("{\"status\":\"starting\"}"), "{out_q50}");
+        assert!(out_q50.contains("AFTER_50K_JSON_OK"), "{out_q50}");
+        assert!(
+            !out_q50.contains("Q50SecretBlock"),
+            "50 KiB quoted api_key must not leak before closing quote: {out_q50}"
+        );
+
+        // 4b. `> 128 KiB` oversized secret containing `;`, `,`, `)`, `]`, `}`, `>`, `<` inside
+        //     quotes: `discarding_oversized_token` must NOT stop early on punctuation!
+        let mut red_q150 = StreamingOutputRedactor::new();
+        let mut out_q150 = String::new();
+        red_q150.push_chunk("{\"client_secret\":\"", &mut out_q150);
+        let base_135k = "Oversized150kSecretChunkABCD".repeat(5_000); // 140 KiB (> 128 KiB)
+        for part in base_135k.as_bytes().chunks(PIPE_READ_CHUNK_BYTES) {
+            red_q150.push_chunk(std::str::from_utf8(part).unwrap(), &mut out_q150);
+        }
+        assert!(red_q150.discarding_oversized_token);
+        red_q150.push_chunk(
+            ";still_secret_after_semi,after_comma)after_paren]after_bracket}after_brace>after_gt<after_lt\"}\nAFTER_150K_SECRET_OK\n",
+            &mut out_q150,
+        );
+        red_q150.finish(&mut out_q150);
+        for leaked in [
+            "Oversized150kSecretChunkABCD",
+            "still_secret_after_semi",
+            "after_comma",
+            "after_paren",
+            "after_bracket",
+            "after_brace",
+            "after_gt",
+            "after_lt",
+        ] {
+            assert!(
+                !out_q150.contains(leaked),
+                "150 KiB token leaked `{leaked}` after interior punctuation: {out_q150}"
+            );
+        }
+        assert!(out_q150.contains("AFTER_150K_SECRET_OK"), "{out_q150}");
+
+        // 5. `cap_run_output` with multi-byte UTF-8 (`🦀`, 4 bytes) straddling `output.len() - MAX_OUTPUT`:
+        //    `output.len() <= MAX_OUTPUT` MUST hold strictly for every 1..=4 byte offset!
+        for extra in 1..=8 {
+            let mut s = "🦀".repeat(MAX_OUTPUT / 4); // exactly 200,000 bytes (divisible by 4)
+            assert_eq!(s.len(), MAX_OUTPUT);
+            s.push_str(&"z".repeat(extra)); // `s.len() - MAX_OUTPUT == extra` (1, 2, 3 land mid-`🦀`!)
+            cap_run_output(&mut s);
+            assert!(
+                s.len() <= MAX_OUTPUT,
+                "cap_run_output exceeded MAX_OUTPUT ({MAX_OUTPUT}) for extra={extra}: got {}",
+                s.len()
+            );
+        }
     }
 }

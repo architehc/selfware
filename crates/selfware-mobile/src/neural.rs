@@ -114,6 +114,15 @@ pub const ROUTER_CHAIN_MAX_TOKENS: usize = 256;
 /// Hard upper bound on sequential tool calls permitted in a single voice utterance.
 pub const MAX_CHAIN_STEPS: usize = 3;
 
+/// Default minimum decode token headroom reserved for LFM3 Micro-App JSON synthesis (`P2 #10a`, `AGENTS.md` Rule 4).
+pub const DEFAULT_SYNTHESIS_DECODE_RESERVE_TOKENS: usize = 256;
+
+/// Minimum decode token headroom reserved for FunctionGemma 270M voice tool routing (`P2 #10a`, `AGENTS.md` Rule 4).
+pub const DEFAULT_ROUTER_DECODE_RESERVE_TOKENS: usize = 32;
+
+/// Minimum decode token headroom reserved for MedGemma 2 E4B clinical triage/overview generation (`P2 #10a`, `AGENTS.md` Rule 4).
+pub const DEFAULT_MEDGEMMA_DECODE_RESERVE_TOKENS: usize = 64;
+
 /// KV-cache precision for the Tier 1 FunctionGemma 270M IT router (`n_head_kv = 1`).
 ///
 /// FunctionGemma-270M is a single-KV-head MQA model whose entire `Q8_0` KV cache
@@ -281,6 +290,41 @@ pub struct AppliedEngineClamp {
     /// MedGemma engines are evicted and barred from reloading or executing (`P0 #4`).
     #[serde(default)]
     pub evict_tier2_builder: bool,
+}
+
+/// Alias matching [`ThermalInferenceClamp::for_state`] across policy documentation (`P1 #5`).
+pub type ThermalInferenceClamp = AppliedEngineClamp;
+
+impl AppliedEngineClamp {
+    /// Deterministic thermal inference clamp for a [`ThermalState`] (`P1 #5`).
+    pub const fn for_state(state: ThermalState) -> Self {
+        match state {
+            ThermalState::Nominal => Self {
+                max_context_tokens: 32_768,
+                max_decode_tokens: 2_048,
+                max_loop_depth: 4,
+                evict_tier2_builder: false,
+            },
+            ThermalState::Fair => Self {
+                max_context_tokens: 16_384,
+                max_decode_tokens: 1_400,
+                max_loop_depth: 3,
+                evict_tier2_builder: false,
+            },
+            ThermalState::Serious => Self {
+                max_context_tokens: 2_048,
+                max_decode_tokens: 512,
+                max_loop_depth: 2,
+                evict_tier2_builder: false,
+            },
+            ThermalState::Critical => Self {
+                max_context_tokens: 1_024,
+                max_decode_tokens: 128,
+                max_loop_depth: 1,
+                evict_tier2_builder: true,
+            },
+        }
+    }
 }
 
 impl Default for AppliedEngineClamp {
@@ -1142,6 +1186,11 @@ impl MobileNeuralRuntime {
         self.thermal_code
     }
 
+    /// Alias returning the active measured OS thermal code (`0 = Nominal`, `1 = Fair`, `2 = Serious`, `>= 3 = Critical`).
+    pub const fn current_thermal_code(&self) -> u8 {
+        self.thermal_code
+    }
+
     /// Update whether an active desktop-acknowledged (`desktop_ack_verified == true`)
     /// paired LAN session is currently authenticated (`P0 #4`).
     pub fn set_authenticated_lan_session(&mut self, active: bool) {
@@ -1839,7 +1888,7 @@ impl MobileNeuralRuntime {
 
     /// Returns `true` **iff** local Tier 2 LFM3-1.7B builder execution is permitted under
     /// foreground lifecycle, FD-bound SHA-256 verification, active model tier (`Tier2Builder*`),
-    /// and non-Critical thermal posture (`P0 #4`, `AGENTS.md` Rule 3 & Rule 5).
+    /// and non-Critical thermal posture (`P0 #4`, `P1 #5`, `AGENTS.md` Rule 3 & Rule 5).
     pub fn is_builder_execution_permitted(&self) -> bool {
         !self.is_backgrounded()
             && self.has_builder()
@@ -1848,8 +1897,34 @@ impl MobileNeuralRuntime {
                 self.active_tier,
                 ModelTier::Tier2Builder1Gb | ModelTier::Tier2BuilderSlq1_6Gb
             )
-            && self.thermal_code < 3
+            && self.current_thermal_code() < 3
             && !self.applied_thermal_clamp.evict_tier2_builder
+    }
+
+    /// Returns `true` **iff** local MedGemma 2 E4B execution is permitted under foreground
+    /// lifecycle, FD-bound SHA-256 verification, `active_tier == ModelTier::MedGemma2E4b`,
+    /// and non-Critical thermal posture (`P1 #5`).
+    pub fn is_medgemma_execution_permitted(&self) -> bool {
+        !self.is_backgrounded()
+            && self.has_health_engine()
+            && self.health_fd_sha256_verified
+            && self.active_tier == ModelTier::MedGemma2E4b
+            && self.current_thermal_code() < 3
+            && !self.applied_thermal_clamp.evict_tier2_builder
+    }
+
+    /// Zeroize any ephemeral session, release weight pages, and evict `self.health_engine = None` (`P1 #5`).
+    pub fn evict_health_engine(&mut self) -> bool {
+        self.health_ephemeral_active = false;
+        if let Some(mut health) = self.health_engine.take() {
+            health.burn_ephemeral_session();
+            health.set_ephemeral_cpu_only(false);
+            let _ = health.advise_release_weight_pages();
+            drop(health);
+            true
+        } else {
+            false
+        }
     }
 
     /// Current RAM residency policy.
@@ -2412,22 +2487,31 @@ impl MobileNeuralRuntime {
         gguf_path: &Path,
         kv_precision: KvPrecision,
     ) -> Result<(), NeuralError> {
-        if self.is_backgrounded() {
-            return Err(NeuralError::BuilderUnavailable(
-                "GPU paused while app is backgrounded".to_string(),
-            ));
-        }
-        if self.thermal_code >= 3 || self.applied_thermal_clamp.evict_tier2_builder {
-            return Err(NeuralError::BuilderUnavailable(
-                "LFM3-1.7B builder load blocked under Critical thermal posture".to_string(),
-            ));
-        }
         if let Some(fname) = gguf_path.file_name().and_then(|s| s.to_str()) {
             if let Err(q_err) =
                 crate::model_compatibility::enforce_model_execution_not_quarantined(fname)
             {
                 return Err(NeuralError::BuilderUnavailable(q_err));
             }
+        }
+        if self.is_backgrounded() {
+            return Err(NeuralError::BuilderUnavailable(
+                "GPU paused while app is backgrounded".to_string(),
+            ));
+        }
+        if self.current_thermal_code() >= 3 || self.applied_thermal_clamp.evict_tier2_builder {
+            return Err(NeuralError::BuilderUnavailable(
+                "LFM3-1.7B builder load blocked under Critical thermal posture".to_string(),
+            ));
+        }
+        if !matches!(
+            self.active_tier,
+            ModelTier::Tier2Builder1Gb | ModelTier::Tier2BuilderSlq1_6Gb
+        ) {
+            return Err(NeuralError::BuilderUnavailable(format!(
+                "LFM3-1.7B builder load blocked while active_tier is {:?}",
+                self.active_tier
+            )));
         }
         let (mut file, file_len) = open_regular_gguf_nofollow(gguf_path).map_err(|err| {
             NeuralError::BuilderUnavailable(format!(
@@ -2758,6 +2842,29 @@ impl MobileNeuralRuntime {
             .as_mut()
             .ok_or_else(|| NeuralError::Engine("FunctionGemma engine missing".to_string()))?;
 
+        let base_router_max_tokens = if is_v44_chain {
+            ROUTER_CHAIN_MAX_TOKENS
+        } else {
+            ROUTER_MAX_TOKENS
+        };
+        let requested_router_max_tokens =
+            base_router_max_tokens.min(self.applied_thermal_clamp.max_decode_tokens.max(1));
+        let router_ctx_limit = NativeCausalModel::max_context(engine).min(self.router_max_context);
+        let measured_router_prompt_tokens = engine.tokenizer().encode(&prompt).len();
+        let min_router_decode_reserve =
+            DEFAULT_ROUTER_DECODE_RESERVE_TOKENS.min(requested_router_max_tokens);
+        if measured_router_prompt_tokens.saturating_add(min_router_decode_reserve)
+            > router_ctx_limit
+        {
+            return Err(NeuralError::ContextOverflow {
+                measured_prompt_tokens: measured_router_prompt_tokens,
+                min_decode_tokens: min_router_decode_reserve,
+                builder_max_context: router_ctx_limit,
+            });
+        }
+        let router_max_tokens = requested_router_max_tokens
+            .min(router_ctx_limit.saturating_sub(measured_router_prompt_tokens));
+
         // Pin the static `<developer>` + 8-tool-declarations KV checkpoint once (or the tiny
         // promptless user-turn header on v4) so every subsequent distinct voice turn restores
         // the static prefix across Gemma 3's 512-token SWA ring in < 1 ms.
@@ -2768,14 +2875,6 @@ impl MobileNeuralRuntime {
                 warn!(error = %err, "FunctionGemma static tool-schema prefix pin skipped");
             }
         }
-
-        let base_router_max_tokens = if is_v44_chain {
-            ROUTER_CHAIN_MAX_TOKENS
-        } else {
-            ROUTER_MAX_TOKENS
-        };
-        let router_max_tokens =
-            base_router_max_tokens.min(self.applied_thermal_clamp.max_decode_tokens.max(1));
         let max_chain_steps =
             MAX_CHAIN_STEPS.min(self.applied_thermal_clamp.max_loop_depth.max(1) as usize);
         let cancel_token = Arc::clone(&self.cancel_token);
@@ -3301,12 +3400,14 @@ impl MobileNeuralRuntime {
             .as_str()
             .to_string();
 
-        // Measure full prompt tokens with the loaded tokenizer (`P2 #9`, `AGENTS.md` Rule 4).
+        // Measure full prompt tokens with the loaded tokenizer (`P2 #9`, `P2 #10a`, `AGENTS.md` Rule 4).
+        let min_decode_tokens = DEFAULT_SYNTHESIS_DECODE_RESERVE_TOKENS
+            .min(self.applied_thermal_clamp.max_decode_tokens.max(64));
         let measured_prompt_tokens_1 = engine.tokenizer().encode(&chat_prompt).len();
-        if measured_prompt_tokens_1.saturating_add(64) > self.builder_max_context {
+        if measured_prompt_tokens_1.saturating_add(min_decode_tokens) > self.builder_max_context {
             return Err(NeuralError::ContextOverflow {
                 measured_prompt_tokens: measured_prompt_tokens_1,
-                min_decode_tokens: 64,
+                min_decode_tokens,
                 builder_max_context: self.builder_max_context,
             });
         }
@@ -3411,14 +3512,14 @@ impl MobileNeuralRuntime {
         let mut repair_prompt = format_chat_prompt_for_arch("lfm3", &repair_messages, None);
         repair_prompt.push_str(LFM3_JSON_PRIME);
 
-        // Measure full repair prompt tokens BEFORE Attempt 2 (`P2 #9`, `AGENTS.md` Rule 4).
+        // Measure full repair prompt tokens BEFORE Attempt 2 (`P2 #9`, `P2 #10a`, `AGENTS.md` Rule 4).
         let measured_repair_tokens = engine.tokenizer().encode(&repair_prompt).len();
-        if measured_repair_tokens.saturating_add(64) > self.builder_max_context {
+        if measured_repair_tokens.saturating_add(min_decode_tokens) > self.builder_max_context {
             self.last_grammar_stats = stats1;
             self.cumulative_grammar_stats.merge(stats1);
             return Err(NeuralError::ContextOverflow {
                 measured_prompt_tokens: measured_repair_tokens,
-                min_decode_tokens: 64,
+                min_decode_tokens,
                 builder_max_context: self.builder_max_context,
             });
         }
@@ -3746,8 +3847,14 @@ impl MobileNeuralRuntime {
             }
             ThermalState::Critical => {
                 self.thermal_code = 3;
-                self.applied_thermal_clamp.evict_tier2_builder = true;
-                self.builder_max_context = 2_048;
+                self.applied_thermal_clamp =
+                    ThermalInferenceClamp::for_state(ThermalState::Critical);
+                self.residency_policy = ResidencyPolicy::SingleResidentSwap;
+                self.builder_max_context = self.applied_thermal_clamp.max_context_tokens;
+                self.router_max_context =
+                    ROUTER_MAX_CONTEXT.min(self.applied_thermal_clamp.max_context_tokens);
+                let _ = self.evict_builder_after_coder_swap();
+                let _ = self.evict_health_engine();
                 self.on_memory_warning()
             }
         }
@@ -3770,6 +3877,7 @@ impl MobileNeuralRuntime {
                     let _ = builder.advise_release_weight_pages();
                 }
                 self.builder_grammar_vocab = None;
+                let _ = self.evict_health_engine();
                 self.active_tier = ModelTier::Tier1RouterOnly;
                 Ok(ModelTierSwitchReport {
                     active_tier: self.active_tier,
@@ -3867,6 +3975,7 @@ impl MobileNeuralRuntime {
                 {
                     let _ = self.evict_builder_after_coder_swap();
                 }
+                let _ = self.evict_health_engine();
                 self.active_tier = ModelTier::Tier2Builder1Gb;
                 Ok(ModelTierSwitchReport {
                     active_tier: self.active_tier,
@@ -3964,6 +4073,7 @@ impl MobileNeuralRuntime {
                 {
                     let _ = self.evict_builder_after_coder_swap();
                 }
+                let _ = self.evict_health_engine();
                 self.active_tier = ModelTier::Tier2BuilderSlq1_6Gb;
                 Ok(ModelTierSwitchReport {
                     active_tier: self.active_tier,
@@ -3991,6 +4101,7 @@ impl MobileNeuralRuntime {
                             .to_string(),
                     });
                 }
+                let _ = self.evict_health_engine();
                 self.active_tier = ModelTier::PairedLanOffload;
                 Ok(ModelTierSwitchReport {
                     active_tier: self.active_tier,
@@ -4013,7 +4124,7 @@ impl MobileNeuralRuntime {
                     });
                 }
                 if device.thermal_state == ThermalState::Critical
-                    || self.thermal_code >= 3
+                    || self.current_thermal_code() >= 3
                     || self.applied_thermal_clamp.evict_tier2_builder
                 {
                     return Err(NeuralError::TierSwitchRejected {
@@ -4021,11 +4132,20 @@ impl MobileNeuralRuntime {
                             .to_string(),
                     });
                 }
-                if !self.has_health_engine() {
-                    return Err(NeuralError::TierSwitchRejected {
-                        reason: "verified MedGemma 2 E4B health engine weights are not loaded"
-                            .to_string(),
-                    });
+                let thermal_level = match device.thermal_state {
+                    ThermalState::Nominal => MobileThermalLevel::Nominal,
+                    ThermalState::Fair => MobileThermalLevel::Fair,
+                    ThermalState::Serious => MobileThermalLevel::Serious,
+                    ThermalState::Critical => MobileThermalLevel::Critical,
+                };
+                let cap = assess_medgemma_e4b_capability(
+                    device.total_ram_mb,
+                    device.available_ram_mb,
+                    false,
+                    thermal_level,
+                );
+                if !cap.supported && !self.has_health_engine() {
+                    return Err(NeuralError::TierSwitchRejected { reason: cap.reason });
                 }
                 self.active_tier = ModelTier::MedGemma2E4b;
                 Ok(ModelTierSwitchReport {
@@ -4068,6 +4188,9 @@ impl MobileNeuralRuntime {
                 ModelTier::Tier2BuilderSlq1_6Gb
             }
             "paired_lan_offload" => ModelTier::PairedLanOffload,
+            "medgemma_2_e4b" | "medgemma2_e4b" | "medgemma-2-e4b-it" | "medgemma" => {
+                ModelTier::MedGemma2E4b
+            }
             _ => {
                 return Err(NeuralError::TierSwitchRejected {
                     reason: format!("unknown mobile model tier or slug '{trimmed}'"),
@@ -4175,6 +4298,25 @@ impl MobileNeuralRuntime {
         ledger: &mut PrivacyLedger,
         device: &MobileDeviceProfile,
     ) -> Result<MedGemmaE4bCapability, NeuralError> {
+        if self.is_backgrounded() {
+            return Err(NeuralError::BuilderUnavailable(
+                "MedGemma 2 E4B load blocked while app is backgrounded".to_string(),
+            ));
+        }
+        if self.current_thermal_code() >= 3
+            || self.applied_thermal_clamp.evict_tier2_builder
+            || device.thermal_state == ThermalState::Critical
+        {
+            return Err(NeuralError::BuilderUnavailable(
+                "MedGemma 2 E4B load blocked under Critical thermal posture".to_string(),
+            ));
+        }
+        if self.active_tier != ModelTier::MedGemma2E4b {
+            return Err(NeuralError::BuilderUnavailable(format!(
+                "MedGemma 2 E4B load blocked while active_tier is {:?} (expected MedGemma2E4b)",
+                self.active_tier
+            )));
+        }
         let thermal_level = match device.thermal_state {
             ThermalState::Nominal => MobileThermalLevel::Nominal,
             ThermalState::Fair => MobileThermalLevel::Fair,
@@ -4192,25 +4334,37 @@ impl MobileNeuralRuntime {
             return Err(NeuralError::BuilderUnavailable(cap.reason));
         }
 
-        let (mut verified_file, verified_size, explicit_sha, is_sha_verified) =
-            if let Some((expected_sha, expected_size)) = expected_sha256_and_size {
-                let (file, badge) = open_and_verify_model_file_against_digest(
-                    MEDGEMMA_E4B_MODEL_ID,
-                    "gemma4",
-                    "RotatedQ4_0",
-                    path,
-                    expected_sha,
-                    expected_size,
-                )?;
-                let sz = badge.size_bytes;
-                let ok_sha = badge.sha256_verified;
-                ledger.register_verified_model(badge);
-                (file, sz, Some(expected_sha.to_string()), ok_sha)
-            } else {
-                let (file, sz) = open_regular_gguf_nofollow(path)
-                    .map_err(|e| NeuralError::Engine(format!("MedGemma GGUF open failed: {e}")))?;
-                (file, sz, None, false)
-            };
+        let resolved_sha_and_size = expected_sha256_and_size.or_else(|| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(crate::privacy::find_pinned_model_or_alias)
+                .map(|p| (p.sha256, p.size_bytes))
+        });
+        let Some((expected_sha, expected_size)) = resolved_sha_and_size else {
+            return Err(NeuralError::BuilderUnavailable(
+                "MedGemma 2 E4B requires FD-bound SHA-256 verification (expected_sha256_and_size or pinned catalog match)"
+                    .to_string(),
+            ));
+        };
+        let (mut verified_file, verified_size, explicit_sha, is_sha_verified) = {
+            let (file, badge) = open_and_verify_model_file_against_digest(
+                MEDGEMMA_E4B_MODEL_ID,
+                "gemma4",
+                "RotatedQ4_0",
+                path,
+                expected_sha,
+                expected_size,
+            )?;
+            let sz = badge.size_bytes;
+            let ok_sha = badge.sha256_verified;
+            if !ok_sha {
+                return Err(NeuralError::BuilderUnavailable(
+                    "MedGemma 2 E4B artifact failed FD-bound SHA-256 verification".to_string(),
+                ));
+            }
+            ledger.register_verified_model(badge);
+            (file, sz, Some(expected_sha.to_string()), ok_sha)
+        };
 
         let preflight = inspect_gguf_verified_file(&mut verified_file)
             .map_err(|e| NeuralError::Engine(format!("MedGemma GGUF preflight failed: {e}")))?;
@@ -4335,23 +4489,50 @@ impl MobileNeuralRuntime {
                 "GPU/neural runtime paused while app is backgrounded".to_string(),
             ));
         }
-        if self.thermal_code >= 3 || self.applied_thermal_clamp.evict_tier2_builder {
+        if self.current_thermal_code() >= 3 || self.applied_thermal_clamp.evict_tier2_builder {
             return Err(NeuralError::BuilderUnavailable(
                 "MedGemma 2 E4B execution blocked under Critical thermal posture".to_string(),
+            ));
+        }
+        if self.active_tier != ModelTier::MedGemma2E4b {
+            return Err(NeuralError::BuilderUnavailable(format!(
+                "MedGemma 2 E4B execution blocked while active_tier is {:?} (expected MedGemma2E4b)",
+                self.active_tier
+            )));
+        }
+        if !self.health_fd_sha256_verified {
+            return Err(NeuralError::BuilderUnavailable(
+                "HealthEngineUnverified: MedGemma 2 E4B artifact has not passed FD-bound SHA-256 verification"
+                    .to_string(),
             ));
         }
         self.ensure_health_engine_loaded()?;
         let clamped_max_tokens =
             max_tokens.min(self.applied_thermal_clamp.max_decode_tokens.max(1));
+        let min_medgemma_reserve = clamped_max_tokens.min(
+            DEFAULT_MEDGEMMA_DECODE_RESERVE_TOKENS
+                .min(self.applied_thermal_clamp.max_decode_tokens.max(1)),
+        );
         let engine = self
             .health_engine
             .as_mut()
             .ok_or_else(|| NeuralError::BuilderUnavailable("MedGemma engine unavailable".into()))?;
+        let max_ctx = NativeCausalModel::max_context(engine);
+        let measured_prompt_tokens = engine.tokenizer().encode(prompt).len();
+        if measured_prompt_tokens.saturating_add(min_medgemma_reserve) > max_ctx {
+            return Err(NeuralError::ContextOverflow {
+                measured_prompt_tokens,
+                min_decode_tokens: min_medgemma_reserve,
+                builder_max_context: max_ctx,
+            });
+        }
+        let effective_max_tokens =
+            clamped_max_tokens.min(max_ctx.saturating_sub(measured_prompt_tokens));
         let guard =
             EphemeralMedGemmaGuard::new(engine, &mut self.health_ephemeral_active, ephemeral);
         guard
             .engine
-            .generate_deterministic(prompt, clamped_max_tokens, seed, true)
+            .generate_deterministic(prompt, effective_max_tokens, seed, true)
             .map_err(|e| NeuralError::Engine(e.to_string()))
     }
 
@@ -4377,23 +4558,66 @@ impl MobileNeuralRuntime {
                 "GPU/neural runtime paused while app is backgrounded".to_string(),
             ));
         }
-        if self.thermal_code >= 3 || self.applied_thermal_clamp.evict_tier2_builder {
+        if self.current_thermal_code() >= 3 || self.applied_thermal_clamp.evict_tier2_builder {
             return Err(NeuralError::BuilderUnavailable(
                 "MedGemma 2 E4B execution blocked under Critical thermal posture".to_string(),
+            ));
+        }
+        if self.active_tier != ModelTier::MedGemma2E4b {
+            return Err(NeuralError::BuilderUnavailable(format!(
+                "MedGemma 2 E4B execution blocked while active_tier is {:?} (expected MedGemma2E4b)",
+                self.active_tier
+            )));
+        }
+        if !self.health_fd_sha256_verified {
+            return Err(NeuralError::BuilderUnavailable(
+                "HealthEngineUnverified: MedGemma 2 E4B artifact has not passed FD-bound SHA-256 verification"
+                    .to_string(),
             ));
         }
         self.ensure_health_engine_loaded()?;
         let clamped_max_tokens =
             max_tokens.min(self.applied_thermal_clamp.max_decode_tokens.max(1));
+        let min_medgemma_reserve = clamped_max_tokens.min(
+            DEFAULT_MEDGEMMA_DECODE_RESERVE_TOKENS
+                .min(self.applied_thermal_clamp.max_decode_tokens.max(1)),
+        );
         let engine = self
             .health_engine
             .as_mut()
             .ok_or_else(|| NeuralError::BuilderUnavailable("MedGemma engine unavailable".into()))?;
+        let max_ctx = NativeCausalModel::max_context(engine);
+        let text_tokens = engine.tokenizer().encode(&input.prompt_text).len();
+        let image_soft_tokens = input
+            .image
+            .as_ref()
+            .map(|img| img.max_soft_tokens)
+            .unwrap_or(0);
+        let audio_soft_tokens = input
+            .audio
+            .as_ref()
+            .map(|aud| {
+                ((aud.pcm_samples.len().saturating_mul(25)) / (aud.sample_rate_hz.max(1) as usize))
+                    .max(1)
+            })
+            .unwrap_or(0);
+        let measured_prompt_tokens = text_tokens
+            .saturating_add(image_soft_tokens)
+            .saturating_add(audio_soft_tokens);
+        if measured_prompt_tokens.saturating_add(min_medgemma_reserve) > max_ctx {
+            return Err(NeuralError::ContextOverflow {
+                measured_prompt_tokens,
+                min_decode_tokens: min_medgemma_reserve,
+                builder_max_context: max_ctx,
+            });
+        }
+        let effective_max_tokens =
+            clamped_max_tokens.min(max_ctx.saturating_sub(measured_prompt_tokens));
         let guard =
             EphemeralMedGemmaGuard::new(engine, &mut self.health_ephemeral_active, ephemeral);
         guard
             .engine
-            .generate_multimodal_embeddings(input, clamped_max_tokens, seed, true)
+            .generate_multimodal_embeddings(input, effective_max_tokens, seed, true)
             .map_err(|e| NeuralError::Engine(e.to_string()))
     }
 
@@ -4411,9 +4635,26 @@ impl MobileNeuralRuntime {
     }
 
     fn ensure_health_engine_loaded(&mut self) -> Result<(), NeuralError> {
-        if self.thermal_code >= 3 || self.applied_thermal_clamp.evict_tier2_builder {
+        if self.is_backgrounded() {
+            return Err(NeuralError::BuilderUnavailable(
+                "MedGemma 2 E4B reload blocked while app is backgrounded".to_string(),
+            ));
+        }
+        if self.current_thermal_code() >= 3 || self.applied_thermal_clamp.evict_tier2_builder {
             return Err(NeuralError::BuilderUnavailable(
                 "MedGemma 2 E4B reload blocked under Critical thermal posture".to_string(),
+            ));
+        }
+        if self.active_tier != ModelTier::MedGemma2E4b {
+            return Err(NeuralError::BuilderUnavailable(format!(
+                "MedGemma 2 E4B reload blocked while active_tier is {:?} (expected MedGemma2E4b)",
+                self.active_tier
+            )));
+        }
+        if !self.health_fd_sha256_verified {
+            return Err(NeuralError::BuilderUnavailable(
+                "HealthEngineUnverified: MedGemma 2 E4B artifact has not passed FD-bound SHA-256 verification"
+                    .to_string(),
             ));
         }
         let (base_ctx, kv) = self

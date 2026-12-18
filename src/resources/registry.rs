@@ -180,6 +180,10 @@ struct Inner {
     corrupted_error: Option<String>,
     /// Resource ids this process created or changed.
     touched: HashSet<String>,
+    /// Untouched live (`!is_released()`) resource ids retained in memory when
+    /// `resources.json` disappeared unexpectedly mid-session, preserved across
+    /// reads and re-persisted unless superseded on disk.
+    retained_from_missing: HashSet<String>,
     session_recorded: bool,
     /// Last observed disk metadata stamp for `path`.
     last_disk_stamp: Option<DiskStamp>,
@@ -290,7 +294,7 @@ impl ResourceRegistry {
         let Some(path) = &self.path else {
             return RegistryHealthStatus::InMemory;
         };
-        refresh_from_disk(path, &mut inner, false);
+        refresh_from_disk(path, &mut inner, false, &self.session.id);
         if let Some(reason) = &inner.corrupted_error {
             return RegistryHealthStatus::Corrupted(RegistryCorruptionError {
                 path: path.clone(),
@@ -317,7 +321,7 @@ impl ResourceRegistry {
             || inner.last_disk_stamp.as_ref() != Some(&stamp);
         if needs_reload {
             inner.loaded = true;
-            refresh_from_disk(path, &mut inner, first_load);
+            refresh_from_disk(path, &mut inner, first_load, &self.session.id);
         }
         inner
     }
@@ -759,7 +763,7 @@ impl ResourceRegistry {
     pub fn try_snapshot(&self) -> std::result::Result<RegistryFile, RegistryCorruptionError> {
         let mut inner = self.lock();
         if let Some(path) = &self.path {
-            refresh_from_disk(path, &mut inner, false);
+            refresh_from_disk(path, &mut inner, false, &self.session.id);
             if let Some(reason) = &inner.corrupted_error {
                 return Err(RegistryCorruptionError {
                     path: path.clone(),
@@ -776,7 +780,7 @@ impl ResourceRegistry {
     pub fn snapshot(&self) -> RegistryFile {
         let mut inner = self.lock();
         if let Some(path) = &self.path {
-            refresh_from_disk(path, &mut inner, false);
+            refresh_from_disk(path, &mut inner, false, &self.session.id);
         }
         inner.file.clone()
     }
@@ -819,9 +823,9 @@ impl ResourceRegistry {
             .open(&lock_path)
             .with_context(|| format!("open {}", lock_path.display()))?;
         lock.lock().context("lock resource registry")?;
-        let disk = match load_registry_file(path) {
-            RegistryLoadState::Clean(file) => file,
-            RegistryLoadState::Missing => RegistryFile::default(),
+        let (disk, disk_was_missing) = match load_registry_file(path) {
+            RegistryLoadState::Clean(file) => (file, false),
+            RegistryLoadState::Missing => (RegistryFile::default(), true),
             RegistryLoadState::Corrupted(reason) => {
                 inner.corrupted_error = Some(reason.clone());
                 inner.last_disk_stamp = Some(stat_disk_stamp(path));
@@ -832,14 +836,28 @@ impl ResourceRegistry {
                 );
             }
         };
+        let mut retained = inner.retained_from_missing.clone();
+        if disk_was_missing
+            && matches!(
+                inner.last_disk_stamp,
+                Some(DiskStamp::Present { .. } | DiskStamp::Missing)
+            )
+        {
+            for r in &inner.file.resources {
+                if !inner.touched.contains(&r.id) && !r.state.is_released() {
+                    retained.insert(r.id.clone());
+                }
+            }
+        }
         let mut merged = inner.file.clone();
-        merge_into_file(&mut merged, &inner.touched, disk);
+        merge_into_file(&mut merged, &inner.touched, &retained, disk);
         prune(&mut merged, &self.session.id);
         merged.version = 1;
         let json = serde_json::to_string_pretty(&merged)?;
         crate::session::checkpoint::write_bytes_atomically(path, json.as_bytes(), 0o600)
             .with_context(|| format!("atomically write {}", path.display()))?;
         inner.file = merged;
+        inner.retained_from_missing.clear();
         inner.corrupted_error = None;
         inner.last_disk_stamp = Some(stat_disk_stamp(path));
         let _ = lock.unlock();
@@ -847,14 +865,56 @@ impl ResourceRegistry {
     }
 }
 
-fn refresh_from_disk(path: &Path, inner: &mut Inner, first_load: bool) {
+fn retain_live_records_on_missing(inner: &mut Inner, current_session_id: &str) {
+    let active_touched: HashSet<String> = inner
+        .file
+        .resources
+        .iter()
+        .filter(|r| inner.touched.contains(&r.id) && !r.state.is_released())
+        .map(|r| r.id.clone())
+        .collect();
+    let retained_untouched_live: HashSet<String> = inner
+        .file
+        .resources
+        .iter()
+        .filter(|r| !active_touched.contains(&r.id) && !r.state.is_released())
+        .map(|r| r.id.clone())
+        .collect();
+    inner.touched = active_touched;
+    inner.retained_from_missing = retained_untouched_live;
+    inner.file.resources.retain(|r| !r.state.is_released());
+    if inner.file.resources.is_empty() {
+        inner.session_recorded = false;
+        inner.file.sessions.clear();
+    } else {
+        let referenced: HashSet<String> = inner
+            .file
+            .resources
+            .iter()
+            .map(|r| r.session.clone())
+            .collect();
+        let keep_current = inner.session_recorded;
+        inner
+            .file
+            .sessions
+            .retain(|s| referenced.contains(&s.id) || (keep_current && s.id == current_session_id));
+    }
+}
+
+fn refresh_from_disk(path: &Path, inner: &mut Inner, first_load: bool, current_session_id: &str) {
     let stamp = stat_disk_stamp(path);
     match load_registry_file(path) {
         RegistryLoadState::Clean(disk) => {
             inner.corrupted_error = None;
             if first_load {
                 inner.file = disk;
+                inner.retained_from_missing.clear();
             } else {
+                let disk_ids: HashSet<&str> =
+                    disk.resources.iter().map(|r| r.id.as_str()).collect();
+                inner
+                    .retained_from_missing
+                    .retain(|id| !disk_ids.contains(id.as_str()));
                 merge_into(inner, disk);
             }
             inner.last_disk_stamp = Some(stat_disk_stamp(path));
@@ -863,20 +923,9 @@ fn refresh_from_disk(path: &Path, inner: &mut Inner, first_load: bool) {
             inner.corrupted_error = None;
             if first_load {
                 inner.file = RegistryFile::default();
+                inner.retained_from_missing.clear();
             } else {
-                let active_touched: HashSet<String> = inner
-                    .file
-                    .resources
-                    .iter()
-                    .filter(|r| inner.touched.contains(&r.id) && !r.state.is_released())
-                    .map(|r| r.id.clone())
-                    .collect();
-                inner.touched = active_touched;
-                if inner.touched.is_empty() {
-                    inner.session_recorded = false;
-                    inner.file.sessions.clear();
-                }
-                merge_into(inner, RegistryFile::default());
+                retain_live_records_on_missing(inner, current_session_id);
             }
             inner.last_disk_stamp = Some(DiskStamp::Missing);
         }
@@ -949,17 +998,34 @@ fn stat_disk_stamp(path: &Path) -> DiskStamp {
     }
 }
 
-/// Merge the on-disk state into memory: our touched entries win, everything
-/// else is taken from disk (another session may have changed or pruned it).
+/// Merge the on-disk state into memory: our touched entries win, retained
+/// untouched live entries from an unexpected mid-session disappearance survive
+/// unless superseded on disk, and everything else is taken from disk.
 fn merge_into(inner: &mut Inner, disk: RegistryFile) {
-    merge_into_file(&mut inner.file, &inner.touched, disk);
+    merge_into_file(
+        &mut inner.file,
+        &inner.touched,
+        &inner.retained_from_missing,
+        disk,
+    );
 }
 
-fn merge_into_file(file: &mut RegistryFile, touched: &HashSet<String>, disk: RegistryFile) {
+fn merge_into_file(
+    file: &mut RegistryFile,
+    touched: &HashSet<String>,
+    retained_from_missing: &HashSet<String>,
+    disk: RegistryFile,
+) {
+    let disk_ids: HashSet<String> = disk.resources.iter().map(|r| r.id.clone()).collect();
     let mut resources: Vec<Resource> = file
         .resources
         .iter()
-        .filter(|r| touched.contains(&r.id))
+        .filter(|r| {
+            touched.contains(&r.id)
+                || (retained_from_missing.contains(&r.id)
+                    && !r.state.is_released()
+                    && !disk_ids.contains(&r.id))
+        })
         .cloned()
         .collect();
     for r in disk.resources {

@@ -16,10 +16,10 @@ Add custom key bindings in `~/.config/helix/config.toml`:
 
 ```toml
 [keys.normal.space.c]
-m = ":sh cargo run --bin codegraph -- --format summary"
-f = ":sh cargo run --bin codegraph -- --focus %{filename} --format summary"
-a = ":sh cargo run --bin codegraph -- --focus agent --format summary"
-d = ":sh cargo run --bin codegraph -- --focus agent --deps --format list"
+m = ":sh selfware graph ."
+f = ":sh selfware graph . --focus %{filename}"
+a = ":sh selfware graph . --focus agent"
+d = ":sh selfware graph . --focus agent --depth 1"
 ```
 
 ## Usage
@@ -33,15 +33,15 @@ d = ":sh cargo run --bin codegraph -- --focus agent --deps --format list"
 
 ## How it works
 
-Each binding shells out to the `codegraph` binary which reads `codegraph.json`
-(or regenerates it) and prints a text summary to the Helix command output area.
+Each binding shells out to `selfware graph` to render a workspace or focused
+subgraph summary in the Helix command output area.
 
-For a richer experience, run the codegraph CLI in a separate terminal pane
+For a richer experience, run `selfware graph` in a separate terminal pane
 (e.g. via tmux/zellij) and use Helix's `:sh` to trigger refreshes.
 
 ## Generating the graph
 
 ```sh
-cargo run --bin codegraph
+selfware graph . --json > codegraph.json
 # produces codegraph.json in the project root
 ```

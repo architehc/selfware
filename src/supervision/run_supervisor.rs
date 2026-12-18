@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, RwLock as SyncRwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{Notify, RwLock, Semaphore};
+use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::agent::tui_events::{AgentEvent, EventEmitter};
@@ -529,6 +529,10 @@ struct RunTelemetry {
     tier: Option<CascadeTier>,
     session_taint: Arc<SyncRwLock<crate::safety::taint_airlock::SessionTaintState>>,
     parent_taint_sink: Option<Arc<SyncRwLock<crate::safety::taint_airlock::SessionTaintState>>>,
+    spawn_declassification_gen: AtomicU64,
+    supervisor_declassification_gen: SyncMutex<Option<Arc<AtomicU64>>>,
+    active_runs_counter: SyncMutex<Option<Arc<AtomicUsize>>>,
+    settled_flag: AtomicBool,
     started_at: Instant,
     finished_at: SyncMutex<Option<Instant>>,
     tool_calls: AtomicUsize,
@@ -582,6 +586,10 @@ impl RunTelemetry {
             tier,
             session_taint: Arc::new(SyncRwLock::new(initial_taint)),
             parent_taint_sink,
+            spawn_declassification_gen: AtomicU64::new(0),
+            supervisor_declassification_gen: SyncMutex::new(None),
+            active_runs_counter: SyncMutex::new(None),
+            settled_flag: AtomicBool::new(false),
             started_at: Instant::now(),
             finished_at: SyncMutex::new(None),
             tool_calls: AtomicUsize::new(0),
@@ -602,22 +610,65 @@ impl RunTelemetry {
         }
     }
 
+    fn bind_supervisor_lifecycle(
+        &self,
+        spawn_gen: u64,
+        supervisor_gen: Arc<AtomicU64>,
+        active_counter: Arc<AtomicUsize>,
+    ) {
+        self.spawn_declassification_gen
+            .store(spawn_gen, Ordering::Release);
+        *self
+            .supervisor_declassification_gen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(supervisor_gen);
+        active_counter.fetch_add(1, Ordering::AcqRel);
+        *self
+            .active_runs_counter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(active_counter);
+    }
+
+    fn is_same_declassification_generation(&self) -> bool {
+        self.supervisor_declassification_gen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_none_or(|sup_gen| {
+                sup_gen.load(Ordering::Acquire)
+                    == self.spawn_declassification_gen.load(Ordering::Acquire)
+            })
+    }
+
     fn set_finished_now(&self) {
+        if !self.settled_flag.swap(true, Ordering::AcqRel) {
+            if let Some(ref counter) = *self
+                .active_runs_counter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+            {
+                counter.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         let mut finished = self.finished_at.lock().unwrap_or_else(|e| e.into_inner());
         if finished.is_none() {
             *finished = Some(Instant::now());
         }
-        if let Some(ref parent_sink) = self.parent_taint_sink {
-            let child_taint = self
-                .session_taint
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if child_taint.is_tainted() {
-                parent_sink
-                    .write()
+        // Generation fence (`P0 #2b`): never merge pre-declassification taint from a
+        // stale/older generation child back into a post-declassification parent sink.
+        if self.is_same_declassification_generation() {
+            if let Some(ref parent_sink) = self.parent_taint_sink {
+                let child_taint = self
+                    .session_taint
+                    .read()
                     .unwrap_or_else(|e| e.into_inner())
-                    .merge(&child_taint);
+                    .clone();
+                if child_taint.is_tainted() {
+                    parent_sink
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .merge(&child_taint);
+                }
             }
         }
     }
@@ -782,6 +833,7 @@ impl RunTelemetry {
             | AgentEvent::SpinnerUpdate { .. }
             | AgentEvent::SpinnerStop
             | AgentEvent::PermissionRequested { .. }
+            | AgentEvent::PermissionDismissed
             | AgentEvent::ModeChangeRequested { .. } => {}
         }
     }
@@ -820,11 +872,14 @@ impl RunTelemetry {
                 .clone(),
             error: self.error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             tier: self.tier,
-            session_taint: self
-                .session_taint
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+            session_taint: if self.is_same_declassification_generation() {
+                self.session_taint
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            } else {
+                crate::safety::taint_airlock::SessionTaintState::default()
+            },
         }
     }
 
@@ -860,11 +915,14 @@ impl RunTelemetry {
                 .clone(),
             error: self.error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             tier: self.tier,
-            session_taint: self
-                .session_taint
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+            session_taint: if self.is_same_declassification_generation() {
+                self.session_taint
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            } else {
+                crate::safety::taint_airlock::SessionTaintState::default()
+            },
         }
     }
 }
@@ -991,11 +1049,16 @@ struct RunHandle {
 }
 
 struct SupervisorState {
-    runs: RwLock<HashMap<RunId, RunHandle>>,
+    runs: SyncRwLock<HashMap<RunId, RunHandle>>,
     next_id: AtomicU64,
     max_concurrent: Option<Arc<Semaphore>>,
+    active_runs: Arc<AtomicUsize>,
+    declassification_generation: Arc<AtomicU64>,
     taint_cells: SyncMutex<
-        Vec<std::sync::Weak<SyncRwLock<crate::safety::taint_airlock::SessionTaintState>>>,
+        Vec<(
+            u64,
+            std::sync::Weak<SyncRwLock<crate::safety::taint_airlock::SessionTaintState>>,
+        )>,
     >,
 }
 
@@ -1021,9 +1084,11 @@ impl RunSupervisor {
     pub fn new() -> Self {
         Self {
             state: Arc::new(SupervisorState {
-                runs: RwLock::new(HashMap::new()),
+                runs: SyncRwLock::new(HashMap::new()),
                 next_id: AtomicU64::new(1),
                 max_concurrent: None,
+                active_runs: Arc::new(AtomicUsize::new(0)),
+                declassification_generation: Arc::new(AtomicU64::new(0)),
                 taint_cells: SyncMutex::new(Vec::new()),
             }),
         }
@@ -1035,12 +1100,38 @@ impl RunSupervisor {
     pub fn with_max_concurrent(max_concurrent: usize) -> Self {
         Self {
             state: Arc::new(SupervisorState {
-                runs: RwLock::new(HashMap::new()),
+                runs: SyncRwLock::new(HashMap::new()),
                 next_id: AtomicU64::new(1),
                 max_concurrent: Some(Arc::new(Semaphore::new(max_concurrent.max(1)))),
+                active_runs: Arc::new(AtomicUsize::new(0)),
+                declassification_generation: Arc::new(AtomicU64::new(0)),
                 taint_cells: SyncMutex::new(Vec::new()),
             }),
         }
+    }
+
+    /// Count all supervised runs currently in a non-terminal state (`Starting`,
+    /// `Running`, or `Paused`). Synchronous and fail-closed (`P0 #2b`).
+    pub fn active_running_count(&self) -> usize {
+        let atomic_count = self.state.active_runs.load(Ordering::Acquire);
+        let runs = self.state.runs.read().unwrap_or_else(|e| e.into_inner());
+        let map_count = runs
+            .values()
+            .filter(|h| {
+                !h.status
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_terminal()
+            })
+            .count();
+        atomic_count.max(map_count)
+    }
+
+    /// Current monotonic interactive declassification generation (`P0 #2b`).
+    pub fn declassification_generation(&self) -> u64 {
+        self.state
+            .declassification_generation
+            .load(Ordering::Acquire)
     }
 
     /// Create an `Arc<RunSupervisor>` sharing the exact same underlying
@@ -1180,6 +1271,15 @@ impl RunSupervisor {
         F: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
         let id = RunId(self.state.next_id.fetch_add(1, Ordering::Relaxed));
+        let spawn_gen = self
+            .state
+            .declassification_generation
+            .load(Ordering::Acquire);
+        telemetry.bind_supervisor_lifecycle(
+            spawn_gen,
+            Arc::clone(&self.state.declassification_generation),
+            Arc::clone(&self.state.active_runs),
+        );
         let status = Arc::new(SyncRwLock::new(RunStatus::Running));
         let terminal_notify = Arc::new(Notify::new());
 
@@ -1300,10 +1400,10 @@ impl RunSupervisor {
                 .taint_cells
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cells.retain(|w| w.strong_count() > 0);
-            cells.push(Arc::downgrade(&telemetry.session_taint));
+            cells.retain(|(_, w)| w.strong_count() > 0);
+            cells.push((spawn_gen, Arc::downgrade(&telemetry.session_taint)));
             if let Some(ref sink) = telemetry.parent_taint_sink {
-                cells.push(Arc::downgrade(sink));
+                cells.push((spawn_gen, Arc::downgrade(sink)));
             }
         }
 
@@ -1324,7 +1424,11 @@ impl RunSupervisor {
             events: event_tx,
         };
 
-        self.state.runs.write().await.insert(id, handle);
+        self.state
+            .runs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, handle);
         id
     }
 
@@ -1474,11 +1578,17 @@ impl RunSupervisor {
                         checkpoint_error = Some(error);
                     }
                 }
+                let mut lifecycle_error = None;
                 if forced_cancel {
-                    agent.finish_forced_cancel(&result).await;
+                    lifecycle_error = agent.finish_forced_cancel(&result).await;
                 }
                 if let Some(error) = checkpoint_error {
                     return Err(error);
+                }
+                if let Some(log_err) = lifecycle_error {
+                    if result.is_ok() {
+                        return Err(log_err);
+                    }
                 }
                 result
             },
@@ -1726,11 +1836,17 @@ impl RunSupervisor {
                             checkpoint_error = Some(error);
                         }
                     }
+                    let mut lifecycle_error = None;
                     if forced_cancel {
-                        agent.finish_forced_cancel(&result).await;
+                        lifecycle_error = agent.finish_forced_cancel(&result).await;
                     }
                     if let Some(error) = checkpoint_error {
                         return Err(error);
+                    }
+                    if let Some(log_err) = lifecycle_error {
+                        if result.is_ok() {
+                            return Err(log_err);
+                        }
                     }
                     result
                     }),
@@ -1746,7 +1862,7 @@ impl RunSupervisor {
     /// already-settled run preserves its final status and event.
     pub async fn abort(&self, id: &RunId) -> bool {
         let (status, abort_handle, emitter, cooperative_grace, terminal_notify, telemetry) = {
-            let runs = self.state.runs.read().await;
+            let runs = self.state.runs.read().unwrap_or_else(|e| e.into_inner());
             let Some(handle) = runs.get(id) else {
                 return false;
             };
@@ -1817,7 +1933,7 @@ impl RunSupervisor {
     /// sorted deterministically.
     pub async fn abort_all(&self) -> Vec<RunId> {
         let active_ids: Vec<RunId> = {
-            let runs = self.state.runs.read().await;
+            let runs = self.state.runs.read().unwrap_or_else(|e| e.into_inner());
             let mut ids: Vec<RunId> = runs
                 .iter()
                 .filter(|(_, h)| {
@@ -1842,14 +1958,14 @@ impl RunSupervisor {
 
     /// Read the current [`RunStatus`] of a run, or `None` if it doesn't exist.
     pub async fn status(&self, id: &RunId) -> Option<RunStatus> {
-        let runs = self.state.runs.read().await;
+        let runs = self.state.runs.read().unwrap_or_else(|e| e.into_inner());
         runs.get(id)
             .map(|h| *h.status.read().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Read a detailed [`SubagentSnapshot`] for `id`, or `None` if unknown.
     pub async fn status_detailed(&self, id: &RunId) -> Option<SubagentSnapshot> {
-        let runs = self.state.runs.read().await;
+        let runs = self.state.runs.read().unwrap_or_else(|e| e.into_inner());
         runs.get(id).map(|h| {
             h.telemetry.snapshot(
                 *id,
@@ -1861,7 +1977,7 @@ impl RunSupervisor {
 
     /// Snapshot of all runs and their current statuses.
     pub async fn list(&self) -> Vec<(RunId, RunStatus)> {
-        let runs = self.state.runs.read().await;
+        let runs = self.state.runs.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::with_capacity(runs.len());
         for (id, handle) in runs.iter() {
             out.push((
@@ -1874,7 +1990,7 @@ impl RunSupervisor {
 
     /// Detailed snapshots of all runs, sorted deterministically by [`RunId`].
     pub async fn list_detailed(&self) -> Vec<SubagentSnapshot> {
-        let runs = self.state.runs.read().await;
+        let runs = self.state.runs.read().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<SubagentSnapshot> = runs
             .iter()
             .map(|(id, h)| {
@@ -1897,7 +2013,7 @@ impl RunSupervisor {
     /// Return the most recent `tail` log entries for `id` along with ring-buffer
     /// drop, tail-omission, and per-message character-truncation metadata.
     pub async fn logs_with_meta(&self, id: &RunId, tail: usize) -> Option<SubagentLogsSnapshot> {
-        let runs = self.state.runs.read().await;
+        let runs = self.state.runs.read().unwrap_or_else(|e| e.into_inner());
         let handle = runs.get(id)?;
         let logs = handle
             .telemetry
@@ -1945,7 +2061,7 @@ impl RunSupervisor {
         }
 
         let action = {
-            let runs = self.state.runs.read().await;
+            let runs = self.state.runs.read().unwrap_or_else(|e| e.into_inner());
             let handle = runs
                 .get(id)
                 .ok_or_else(|| anyhow::anyhow!("unknown run id: {id}"))?;
@@ -2046,12 +2162,17 @@ impl RunSupervisor {
                             handle.task, trimmed
                         ),
                     };
-                    let inherited_taint = handle
-                        .telemetry
-                        .session_taint
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
+                    let inherited_taint = if handle.telemetry.is_same_declassification_generation()
+                    {
+                        handle
+                            .telemetry
+                            .session_taint
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone()
+                    } else {
+                        crate::safety::taint_airlock::SessionTaintState::default()
+                    };
                     Action::FollowUp(Box::new(SubagentStartSpec {
                         task: follow_up_task,
                         config: follow_up.config,
@@ -2105,7 +2226,7 @@ impl RunSupervisor {
     /// [`wait_for_terminal`](Self::wait_for_terminal) rather than blocking
     /// on `recv()`.
     pub async fn attach(&self, id: &RunId) -> Option<tokio::sync::broadcast::Receiver<AgentEvent>> {
-        let runs = self.state.runs.read().await;
+        let runs = self.state.runs.read().unwrap_or_else(|e| e.into_inner());
         runs.get(id).map(|h| h.events.subscribe())
     }
 
@@ -2126,7 +2247,7 @@ impl RunSupervisor {
         mut on_event: impl FnMut(AgentEvent),
     ) -> Option<RunStatus> {
         let (status_arc, terminal_notify) = {
-            let runs = self.state.runs.read().await;
+            let runs = self.state.runs.read().unwrap_or_else(|e| e.into_inner());
             let handle = runs.get(id)?;
             (
                 Arc::clone(&handle.status),
@@ -2172,7 +2293,7 @@ impl RunSupervisor {
         timeout: Option<Duration>,
     ) -> anyhow::Result<SubagentOutcome> {
         let (status_arc, terminal_notify, telemetry) = {
-            let runs = self.state.runs.read().await;
+            let runs = self.state.runs.read().unwrap_or_else(|e| e.into_inner());
             let handle = runs
                 .get(id)
                 .ok_or_else(|| anyhow::anyhow!("unknown run id: {id}"))?;
@@ -2216,7 +2337,7 @@ impl RunSupervisor {
         let target_ids: Vec<RunId> = match ids {
             Some(slice) => slice.to_vec(),
             None => {
-                let runs = self.state.runs.read().await;
+                let runs = self.state.runs.read().unwrap_or_else(|e| e.into_inner());
                 let mut all: Vec<RunId> = runs.keys().copied().collect();
                 all.sort();
                 all
@@ -2247,7 +2368,7 @@ impl RunSupervisor {
     /// Returns an error if the run does not exist or has already settled into
     /// a terminal status. Calling `pause` on an already-paused run is idempotent.
     pub async fn pause(&self, id: &RunId) -> anyhow::Result<()> {
-        let runs = self.state.runs.read().await;
+        let runs = self.state.runs.read().unwrap_or_else(|e| e.into_inner());
         let handle = runs
             .get(id)
             .ok_or_else(|| anyhow::anyhow!("unknown run id: {id}"))?;
@@ -2283,7 +2404,7 @@ impl RunSupervisor {
     /// Returns an error if the run does not exist, has already settled into a
     /// terminal status, or is not currently [`RunStatus::Paused`].
     pub async fn resume(&self, id: &RunId) -> anyhow::Result<()> {
-        let runs = self.state.runs.read().await;
+        let runs = self.state.runs.read().unwrap_or_else(|e| e.into_inner());
         let handle = runs
             .get(id)
             .ok_or_else(|| anyhow::anyhow!("unknown run id: {id}"))?;
@@ -2319,7 +2440,7 @@ impl RunSupervisor {
     /// Returns `Ok(None)` if unknown, `Ok(Some(status))` if removed, or `Err`
     /// if the run is still active (`Running` or `Paused`).
     pub async fn remove(&self, id: &RunId) -> anyhow::Result<Option<RunStatus>> {
-        let mut runs = self.state.runs.write().await;
+        let mut runs = self.state.runs.write().unwrap_or_else(|e| e.into_inner());
         let Some(handle) = runs.get(id) else {
             return Ok(None);
         };
@@ -2333,7 +2454,7 @@ impl RunSupervisor {
 
     /// Drain and return all terminal run handles from the supervisor.
     pub async fn reap_terminal(&self) -> Vec<(RunId, RunStatus)> {
-        let mut runs = self.state.runs.write().await;
+        let mut runs = self.state.runs.write().unwrap_or_else(|e| e.into_inner());
         let mut reaped = Vec::new();
         runs.retain(|id, handle| {
             let status = *handle.status.read().unwrap_or_else(|e| e.into_inner());
@@ -2358,7 +2479,7 @@ impl RunSupervisor {
     /// Returns `true` if the run existed, `false` otherwise.
     #[allow(dead_code)]
     pub(crate) async fn emit_event(&self, id: &RunId, event: AgentEvent) -> bool {
-        let runs = self.state.runs.read().await;
+        let runs = self.state.runs.read().unwrap_or_else(|e| e.into_inner());
         match runs.get(id) {
             Some(h) => {
                 h.emitter.emit(event);
@@ -2373,26 +2494,34 @@ impl RunSupervisor {
         &self,
         id: &RunId,
     ) -> Option<crate::safety::taint_airlock::SessionTaintState> {
-        let runs = self.state.runs.read().await;
+        let runs = self.state.runs.read().unwrap_or_else(|e| e.into_inner());
         runs.get(id).map(|h| {
-            h.telemetry
-                .session_taint
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
+            if h.telemetry.is_same_declassification_generation() {
+                h.telemetry
+                    .session_taint
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            } else {
+                crate::safety::taint_airlock::SessionTaintState::default()
+            }
         })
     }
 
     /// Monotonically merge `taint` into run `id` (and propagate to its `parent_taint_sink` if already settled).
+    /// Ignores taint updates from stale runs whose `declassification_generation` no longer matches the supervisor.
     pub async fn record_run_taint(
         &self,
         id: &RunId,
         taint: &crate::safety::taint_airlock::SessionTaintState,
     ) -> bool {
-        let runs = self.state.runs.read().await;
+        let runs = self.state.runs.read().unwrap_or_else(|e| e.into_inner());
         let Some(handle) = runs.get(id) else {
             return false;
         };
+        if !handle.telemetry.is_same_declassification_generation() {
+            return false;
+        }
         handle
             .telemetry
             .session_taint
@@ -2416,43 +2545,62 @@ impl RunSupervisor {
     }
 
     /// Synchronously snapshot the monotonic union of all live/retained subagent taint cells
-    /// tracked by this supervisor.
+    /// from the current `declassification_generation` tracked by this supervisor.
     pub fn recorded_session_taint(&self) -> crate::safety::taint_airlock::SessionTaintState {
+        let current_gen = self.declassification_generation();
         let mut combined = crate::safety::taint_airlock::SessionTaintState::default();
-        let mut cells = self
-            .state
-            .taint_cells
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        cells.retain(|weak| {
-            if let Some(cell) = weak.upgrade() {
-                let guard = cell.read().unwrap_or_else(|e| e.into_inner());
-                combined.merge(&guard);
-                true
-            } else {
-                false
+        {
+            let mut cells = self
+                .state
+                .taint_cells
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cells.retain(|(cell_gen, weak)| {
+                if *cell_gen < current_gen {
+                    return false;
+                }
+                if let Some(cell) = weak.upgrade() {
+                    let guard = cell.read().unwrap_or_else(|e| e.into_inner());
+                    combined.merge(&guard);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        let runs = self.state.runs.read().unwrap_or_else(|e| e.into_inner());
+        for handle in runs.values() {
+            if handle
+                .telemetry
+                .spawn_declassification_gen
+                .load(Ordering::Acquire)
+                < current_gen
+            {
+                continue;
             }
-        });
-        if let Ok(runs) = self.state.runs.try_read() {
-            for handle in runs.values() {
-                let guard = handle
-                    .telemetry
-                    .session_taint
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner());
-                combined.merge(&guard);
-            }
+            let guard = handle
+                .telemetry
+                .session_taint
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            combined.merge(&guard);
         }
         combined
     }
 
-    /// Atomically clear inherited/recorded supervised-subagent taint across all tracked
-    /// runs and parent sinks on this supervisor upon an explicit foreground interactive
-    /// `/taint clear`. Strictly no-ops if invoked from inside a supervised subagent scope.
+    /// Atomically advance `declassification_generation` and clear inherited/recorded
+    /// supervised-subagent taint across all tracked runs and parent sinks on this supervisor
+    /// upon an explicit foreground interactive `/taint clear` (`P0 #2b`).
+    /// Strictly no-ops if invoked from inside a supervised subagent scope.
     pub fn declassify_session_taint_by_interactive_user(&self) -> usize {
         if is_in_supervised_subagent_scope() {
             return 0;
         }
+        let next_gen = self
+            .state
+            .declassification_generation
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
         let mut cleared = 0usize;
         {
             let mut cells = self
@@ -2460,36 +2608,35 @@ impl RunSupervisor {
                 .taint_cells
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cells.retain(|weak| {
+            cells.retain(|(cell_gen, weak)| {
                 if let Some(cell) = weak.upgrade() {
                     let mut guard = cell.write().unwrap_or_else(|e| e.into_inner());
                     if guard.is_tainted() || !guard.provenance.is_empty() {
                         guard.declassify_by_interactive_user();
                         cleared += 1;
                     }
-                    true
+                    *cell_gen >= next_gen
                 } else {
                     false
                 }
             });
         }
-        if let Ok(runs) = self.state.runs.try_read() {
-            for handle in runs.values() {
-                let mut guard = handle
-                    .telemetry
-                    .session_taint
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                if guard.is_tainted() || !guard.provenance.is_empty() {
-                    guard.declassify_by_interactive_user();
+        let runs = self.state.runs.read().unwrap_or_else(|e| e.into_inner());
+        for handle in runs.values() {
+            let mut guard = handle
+                .telemetry
+                .session_taint
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.is_tainted() || !guard.provenance.is_empty() {
+                guard.declassify_by_interactive_user();
+                cleared += 1;
+            }
+            if let Some(ref sink) = handle.telemetry.parent_taint_sink {
+                let mut sink_guard = sink.write().unwrap_or_else(|e| e.into_inner());
+                if sink_guard.is_tainted() || !sink_guard.provenance.is_empty() {
+                    sink_guard.declassify_by_interactive_user();
                     cleared += 1;
-                }
-                if let Some(ref sink) = handle.telemetry.parent_taint_sink {
-                    let mut sink_guard = sink.write().unwrap_or_else(|e| e.into_inner());
-                    if sink_guard.is_tainted() || !sink_guard.provenance.is_empty() {
-                        sink_guard.declassify_by_interactive_user();
-                        cleared += 1;
-                    }
                 }
             }
         }
@@ -2758,6 +2905,92 @@ mod cascade_and_taint_tests {
 
         let merged_parent = parent_sink.read().unwrap().clone();
         assert!(merged_parent.has_combined_external_and_personal_taint());
+    }
+
+    #[tokio::test]
+    async fn active_running_count_and_declassification_generation_fence_stale_child_settlement() {
+        let sup = RunSupervisor::new();
+        assert_eq!(sup.active_running_count(), 0);
+        assert_eq!(sup.declassification_generation(), 0);
+
+        let parent_sink = Arc::new(SyncRwLock::new(SessionTaintState::default()));
+        parent_sink.write().unwrap().mark(
+            TaintKind::UntrustedExternalIngested,
+            "http_request(https://pre-clear.example)",
+        );
+
+        let notify = Arc::new(Notify::new());
+        let notify_wait = Arc::clone(&notify);
+        let run_id = sup
+            .spawn("long-child".to_string(), async move {
+                notify_wait.notified().await;
+                Ok(())
+            })
+            .await;
+        assert_eq!(sup.active_running_count(), 1);
+
+        // Bind a stale generation-0 telemetry with `parent_sink` to simulate a late child
+        // settling after `declassify_session_taint_by_interactive_user()` bumped generation.
+        let stale_telemetry = RunTelemetry::new_with_cascade_and_taint(
+            Some("worker".to_string()),
+            1,
+            None,
+            None,
+            None,
+            parent_sink.read().unwrap().clone(),
+            Some(Arc::clone(&parent_sink)),
+        );
+        let dummy_active = Arc::new(AtomicUsize::new(0));
+        stale_telemetry.bind_supervisor_lifecycle(
+            sup.declassification_generation(),
+            Arc::clone(&sup.state.declassification_generation),
+            Arc::clone(&dummy_active),
+        );
+        assert_eq!(dummy_active.load(Ordering::Acquire), 1);
+
+        // Advance declassification generation (`0 -> 1`) and clear `parent_sink`.
+        sup.declassify_session_taint_by_interactive_user();
+        parent_sink
+            .write()
+            .unwrap()
+            .declassify_by_interactive_user();
+        assert_eq!(sup.declassification_generation(), 1);
+        assert!(!parent_sink.read().unwrap().is_tainted());
+
+        // Late settlement from generation-0 child MUST NOT merge pre-declassification taint back!
+        stale_telemetry.set_finished_now();
+        assert_eq!(dummy_active.load(Ordering::Acquire), 0);
+        assert!(
+            !parent_sink.read().unwrap().is_tainted(),
+            "stale pre-declassification child settlement must be fenced from post-clear parent_sink"
+        );
+        assert!(
+            !stale_telemetry
+                .outcome(RunId(999), RunStatus::Completed)
+                .session_taint
+                .is_tainted(),
+            "RunTelemetry::outcome must fence stale generation taint"
+        );
+        let mut late_taint = SessionTaintState::default();
+        late_taint.mark(
+            TaintKind::UntrustedExternalIngested,
+            "http_request(https://stale-run.example)",
+        );
+        assert!(
+            !sup.record_run_taint(&run_id, &late_taint).await,
+            "record_run_taint must ignore taint updates from stale declassification generation runs"
+        );
+        assert!(
+            !sup.recorded_session_taint().is_tainted(),
+            "stale pre-declassification runs must be fenced from recorded_session_taint"
+        );
+
+        // Release `run_id` and verify `active_running_count` drops back to 0.
+        notify.notify_one();
+        sup.wait_result(&run_id, Some(Duration::from_secs(2)))
+            .await
+            .expect("run_id settles");
+        assert_eq!(sup.active_running_count(), 0);
     }
 }
 

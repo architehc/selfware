@@ -28,7 +28,7 @@ use crate::tools::ToolRegistry;
 // ---------------------------------------------------------------------------
 
 /// Incoming JSON-RPC 2.0 request (or notification when `id` is `None`).
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct JsonRpcRequest {
     pub jsonrpc: String,
     #[serde(default)]
@@ -38,8 +38,28 @@ pub struct JsonRpcRequest {
     pub params: Option<Value>,
 }
 
+impl std::fmt::Debug for JsonRpcRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsonRpcRequest")
+            .field("jsonrpc", &self.jsonrpc)
+            .field("id", &self.id)
+            .field(
+                "method",
+                &crate::api::usage::redact_and_bound_preview(&self.method, 120),
+            )
+            .field(
+                "params",
+                &self
+                    .params
+                    .as_ref()
+                    .map(crate::api::usage::redact_json_value_secrets),
+            )
+            .finish()
+    }
+}
+
 /// Outgoing JSON-RPC 2.0 response.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct JsonRpcResponse {
     pub jsonrpc: &'static str,
     pub id: Value,
@@ -49,8 +69,25 @@ pub struct JsonRpcResponse {
     pub error: Option<JsonRpcError>,
 }
 
+impl std::fmt::Debug for JsonRpcResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsonRpcResponse")
+            .field("jsonrpc", &self.jsonrpc)
+            .field("id", &self.id)
+            .field(
+                "result",
+                &self
+                    .result
+                    .as_ref()
+                    .map(crate::api::usage::redact_json_value_secrets),
+            )
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
 /// JSON-RPC 2.0 error object.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct JsonRpcError {
     pub code: i64,
     pub message: String,
@@ -58,9 +95,40 @@ pub struct JsonRpcError {
     pub data: Option<Value>,
 }
 
+impl std::fmt::Debug for JsonRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsonRpcError")
+            .field("code", &self.code)
+            .field(
+                "message",
+                &crate::api::usage::redact_and_bound_preview(&self.message, 400),
+            )
+            .field(
+                "data",
+                &self
+                    .data
+                    .as_ref()
+                    .map(crate::api::usage::redact_json_value_secrets),
+            )
+            .finish()
+    }
+}
+
 impl std::fmt::Display for JsonRpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "JSON-RPC error {}: {}", self.code, self.message)
+        let safe_msg = crate::api::usage::redact_and_bound_preview(&self.message, 400);
+        if let Some(ref data) = self.data {
+            let safe_data = crate::api::usage::redact_json_value_secrets(data);
+            let safe_data_preview =
+                crate::api::usage::redact_and_bound_preview(&safe_data.to_string(), 300);
+            write!(
+                f,
+                "JSON-RPC error {}: {} (data: {})",
+                self.code, safe_msg, safe_data_preview
+            )
+        } else {
+            write!(f, "JSON-RPC error {}: {}", self.code, safe_msg)
+        }
     }
 }
 
@@ -166,7 +234,7 @@ fn load_mcp_configs(
         Err(e) => {
             tracing::warn!(
                 "MCP server: failed to load selfware config ({}), using default safety settings",
-                e
+                crate::api::usage::redact_and_bound_preview(&e.to_string(), 300)
             );
             (
                 crate::config::SafetyConfig::default(),
@@ -428,7 +496,7 @@ impl McpServer {
                     code: INVALID_REQUEST,
                     message: format!(
                         "Method '{}' requires an 'initialize' request first",
-                        request.method
+                        crate::api::usage::redact_and_bound_preview(&request.method, 120)
                     ),
                     data: None,
                 }),
@@ -452,7 +520,10 @@ impl McpServer {
                 None,
                 Some(JsonRpcError {
                     code: METHOD_NOT_FOUND,
-                    message: format!("Method not found: {}", request.method),
+                    message: format!(
+                        "Method not found: {}",
+                        crate::api::usage::redact_and_bound_preview(&request.method, 120)
+                    ),
                     data: None,
                 }),
             ),
@@ -475,14 +546,23 @@ impl McpServer {
             "notifications/cancelled" => {
                 if let Some(params) = &request.params {
                     let request_id = params.get("requestId");
-                    debug!("Client cancelled request: {:?}", request_id);
+                    debug!(
+                        "Client cancelled request: {}",
+                        crate::api::usage::redact_and_bound_preview(
+                            &format!("{request_id:?}"),
+                            120
+                        )
+                    );
                 }
             }
             "notifications/exit" => {
                 info!("MCP client sent exit notification");
             }
             _ => {
-                debug!("Unhandled notification: {}", request.method);
+                debug!(
+                    "Unhandled notification: {}",
+                    crate::api::usage::redact_and_bound_preview(&request.method, 120)
+                );
             }
         }
     }
@@ -501,7 +581,7 @@ impl McpServer {
                 if client_version != MCP_PROTOCOL_VERSION {
                     tracing::warn!(
                         "MCP client requested protocol version '{}', we support '{}'",
-                        client_version,
+                        crate::api::usage::redact_and_bound_preview(client_version, 64),
                         MCP_PROTOCOL_VERSION
                     );
                 }
@@ -603,7 +683,12 @@ impl McpServer {
             Some(v) => v.clone(),
         };
 
-        debug!("tools/call: {} with args: {}", tool_name, arguments);
+        let safe_tool_name = crate::api::usage::redact_and_bound_preview(tool_name, 120);
+        debug!(
+            "tools/call: {} with args: {}",
+            safe_tool_name,
+            crate::mcp::tool_bridge::format_mcp_tool_args_preview(&arguments)
+        );
 
         // Validate the provided arguments against the tool's declared input
         // schema *before* executing.  Without this, a client could call a
@@ -628,10 +713,13 @@ impl McpServer {
                             None,
                             Some(JsonRpcError {
                                 code: INVALID_PARAMS,
-                                message: e.to_string(),
+                                message: crate::api::usage::redact_and_bound_preview(
+                                    &e.to_string(),
+                                    400,
+                                ),
                                 data: Some(serde_json::json!({
-                                    "tool": tool_name,
-                                    "arguments": arguments,
+                                    "tool": safe_tool_name,
+                                    "arguments": crate::api::usage::redact_json_value_secrets(&arguments),
                                 })),
                             }),
                         );
@@ -653,7 +741,10 @@ impl McpServer {
                 "content": [
                     {
                         "type": "text",
-                        "text": format!("Blocked by safety checker: {}", e)
+                        "text": format!(
+                            "Blocked by safety checker: {}",
+                            crate::api::usage::redact_and_bound_preview(&e.to_string(), 400)
+                        )
                     }
                 ],
                 "isError": true
@@ -755,11 +846,13 @@ impl McpServer {
                 (Some(response), None)
             }
             Err(err) => {
+                let safe_err =
+                    crate::api::usage::redact_and_bound_preview(&format!("{err:#}"), 1024);
                 let response = serde_json::json!({
                     "content": [
                         {
                             "type": "text",
-                            "text": format!("Error: {}", err)
+                            "text": format!("Error: {safe_err}")
                         }
                     ],
                     "isError": true
@@ -820,7 +913,10 @@ impl McpServer {
                 None,
                 Some(JsonRpcError {
                     code: INVALID_PARAMS,
-                    message: format!("Unknown prompt: {name}"),
+                    message: format!(
+                        "Unknown prompt: {}",
+                        crate::api::usage::redact_and_bound_preview(name, 120)
+                    ),
                     data: None,
                 }),
             );
@@ -861,7 +957,10 @@ impl McpServer {
                         None,
                         Some(JsonRpcError {
                             code: INVALID_PARAMS,
-                            message: format!("invalid max_tokens integer '{s}'"),
+                            message: format!(
+                                "invalid max_tokens integer '{}'",
+                                crate::api::usage::redact_and_bound_preview(s, 64)
+                            ),
                             data: None,
                         }),
                     );
@@ -925,7 +1024,7 @@ impl McpServer {
                 None,
                 Some(JsonRpcError {
                     code: INVALID_PARAMS,
-                    message: e.to_string(),
+                    message: crate::api::usage::redact_and_bound_preview(&e.to_string(), 300),
                     data: None,
                 }),
             ),
@@ -1045,7 +1144,10 @@ impl McpServer {
                         crate::config::model::redact_config_secrets(&mut value);
                         serde_json::to_string_pretty(&value).unwrap_or_default()
                     }
-                    Err(e) => serde_json::json!({ "error": e.to_string() }).to_string(),
+                    Err(e) => serde_json::json!({
+                        "error": crate::api::usage::redact_and_bound_preview(&e.to_string(), 300)
+                    })
+                    .to_string(),
                 };
                 (
                     Some(serde_json::json!({
@@ -1066,7 +1168,10 @@ impl McpServer {
                         None,
                         Some(JsonRpcError {
                             code: INVALID_PARAMS,
-                            message: format!("Unknown resource URI: {}", uri),
+                            message: format!(
+                                "Unknown resource URI: {}",
+                                crate::api::usage::redact_and_bound_preview(uri, 240)
+                            ),
                             data: None,
                         }),
                     )
@@ -1892,7 +1997,10 @@ where
         while let Some((body, framing)) = rx.recv().await {
             // Ignore write errors — there's nothing we can do if the output is broken.
             if let Err(e) = write_framed_message(&mut out, &body, framing).await {
-                eprintln!("MCP server: write error: {}", e);
+                eprintln!(
+                    "MCP server: write error: {}",
+                    crate::api::usage::redact_and_bound_preview(&e.to_string(), 200)
+                );
             }
         }
     });
@@ -1909,7 +2017,10 @@ where
             Err(e) => {
                 // I/O error on the input stream itself — nothing sensible we
                 // can answer, so shut down rather than spin.
-                debug!("MCP server: input read error: {}", e);
+                debug!(
+                    "MCP server: input read error: {}",
+                    crate::api::usage::redact_and_bound_preview(&e.to_string(), 200)
+                );
                 break;
             }
         };
@@ -1933,7 +2044,10 @@ where
                     result: None,
                     error: Some(JsonRpcError {
                         code: PARSE_ERROR,
-                        message: format!("Failed to read message: {}", e),
+                        message: format!(
+                            "Failed to read message: {}",
+                            crate::api::usage::redact_and_bound_preview(&e.to_string(), 240)
+                        ),
                         data: None,
                     }),
                 };
@@ -1954,7 +2068,10 @@ where
                     result: None,
                     error: Some(JsonRpcError {
                         code: PARSE_ERROR,
-                        message: format!("Invalid JSON: {}", e),
+                        message: format!(
+                            "Invalid JSON: {}",
+                            crate::api::usage::redact_and_bound_preview(&e.to_string(), 240)
+                        ),
                         data: None,
                     }),
                 };
@@ -1966,8 +2083,9 @@ where
         };
 
         debug!(
-            "MCP server received: {} (id={:?})",
-            request.method, request.id
+            "MCP server received: {} (id={})",
+            crate::api::usage::redact_and_bound_preview(&request.method, 120),
+            crate::api::usage::redact_and_bound_preview(&format!("{:?}", request.id), 120)
         );
 
         // Check if this is a shutdown request or exit notification.
@@ -2058,3 +2176,62 @@ struct ProjectFilesListing {
 #[cfg(test)]
 #[path = "../../tests/unit/mcp/server/server_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod server_redaction_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mcp_server_redacts_json_rpc_error_display_debug_and_schema_rejection_args() {
+        let err = JsonRpcError {
+            code: INVALID_PARAMS,
+            message: "failed auth https://admin:srv_pw_111@mcp.local/v1?api_key=srv_k_222 Bearer srv_tok_333 sk-1234567890abcdef".to_string(),
+            data: Some(serde_json::json!({
+                "arguments": {
+                    "api_key": "srv_arg_secret_444",
+                    "headers": {"Authorization": "Bearer srv_hdr_555"}
+                }
+            })),
+        };
+        for rendered in [err.to_string(), format!("{err:?}")] {
+            for leaked in [
+                "srv_pw_111",
+                "srv_k_222",
+                "srv_tok_333",
+                "1234567890abcdef",
+                "srv_arg_secret_444",
+                "srv_hdr_555",
+            ] {
+                assert!(
+                    !rendered.contains(leaked),
+                    "server::JsonRpcError leaked `{leaked}`: {rendered}"
+                );
+            }
+        }
+
+        // Schema validation error on `tools/call` must redact secrets inside `error.data.arguments`
+        let srv = McpServer::with_explicit_safety_config(crate::config::SafetyConfig::default());
+        srv.initialized.store(true, Ordering::SeqCst);
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(7)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "file_read",
+                "arguments": {
+                    "path": 12345,
+                    "api_key": "schema_leak_secret_999",
+                    "headers": {"Authorization": "Bearer schema_hdr_888"}
+                }
+            })),
+        };
+        let req_dbg = format!("{req:?}");
+        assert!(!req_dbg.contains("schema_leak_secret_999"), "{req_dbg}");
+        assert!(!req_dbg.contains("schema_hdr_888"), "{req_dbg}");
+
+        let resp = srv.handle_request(&req).await.expect("response");
+        let resp_json = serde_json::to_string(&resp).unwrap();
+        assert!(!resp_json.contains("schema_leak_secret_999"), "{resp_json}");
+        assert!(!resp_json.contains("schema_hdr_888"), "{resp_json}");
+    }
+}

@@ -534,9 +534,8 @@ pub fn classify_tool_metadata(tool_name: &str) -> Option<ToolMetadata> {
         "access_set" => ToolMetadata::custom(false, false, RiskLevel::High, false, false),
 
         // Model discovery, selection, verified download, atomic upgrade & behavior audit tools.
-        "models_search" | "models_test" => {
-            ToolMetadata::custom(true, false, RiskLevel::Low, true, false)
-        }
+        "models_search" => ToolMetadata::custom(true, false, RiskLevel::Low, true, false),
+        "models_test" => ToolMetadata::custom(false, false, RiskLevel::Medium, true, false),
         "models_select" => ToolMetadata::read_only(),
         "models_download" => ToolMetadata::custom(false, false, RiskLevel::High, true, false),
         "models_upgrade" => ToolMetadata::custom(false, true, RiskLevel::High, true, false),

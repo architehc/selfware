@@ -161,63 +161,410 @@ public struct DeviceLibraryAndEndpointProbeView: View {
         return results
     }
 
-    nonisolated private static func probeLoopback() -> [String: Any] {
+    private final class ProbeNoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        var blockedRedirectStatusCode: Int?
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            blockedRedirectStatusCode = response.statusCode
+            completionHandler(nil)
+        }
+    }
+
+    nonisolated private static func recordProbeOutcomeHonest(
+        client: (any SelfwareSubstrateManaging)?,
+        outcome: NetworkSocketOutcome
+    ) {
+        guard let client else { return }
+        do {
+            let ledger = try client.recordNetworkOutcome(outcome)
+            if let ledger, ledger.ledgerDegraded || ledger.isFailClosedBlocked {
+                client.markPrivacyLedgerDegraded(true)
+            }
+        } catch {
+            client.markPrivacyLedgerDegraded(true)
+        }
+    }
+
+    /// Gated loopback HTTP probe (`P1 #9a`):
+    /// - Fails immediately with `0 B` TX when `policyController.airGapHardLocked == true`
+    /// - Strictly validates URL via `URLComponents(url:)` requiring host in `{"127.0.0.1", "::1", "localhost"}` with zero userinfo
+    /// - Blocks HTTP redirects via `URLSessionTaskDelegate` and guarantees `defer { session.invalidateAndCancel() }`.
+    nonisolated public static func probeLoopback(
+        _ urlString: String = "http://127.0.0.1/",
+        policyController: AirGapPolicyController = .shared,
+        client: (any SelfwareSubstrateManaging)? = nil
+    ) -> [String: Any] {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("@"),
+              let parsedUrl = URL(string: trimmed),
+              var components = URLComponents(url: parsedUrl, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              components.user == nil,
+              components.password == nil,
+              let rawHost = components.host
+        else {
+            recordProbeOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: "endpoint_probe",
+                    url: urlString,
+                    method: "GET",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: "invalid_loopback_url",
+                    hardLocked: policyController.airGapHardLocked
+                )
+            )
+            return ["reachable": false, "blocked": true, "tx_bytes": 0, "error": "invalid_loopback_url"]
+        }
+        if let port = components.port, port <= 0 || port > 65535 {
+            return ["reachable": false, "blocked": true, "tx_bytes": 0, "error": "invalid_loopback_port"]
+        }
+        var cleanHost = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") && cleanHost.count >= 2 {
+            cleanHost = String(cleanHost.dropFirst().dropLast())
+        }
+        guard cleanHost == "127.0.0.1" || cleanHost == "::1" || cleanHost == "localhost" else {
+            recordProbeOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: "endpoint_probe",
+                    url: urlString,
+                    method: "GET",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: "disallowed_loopback_host",
+                    hardLocked: policyController.airGapHardLocked
+                )
+            )
+            return ["reachable": false, "blocked": true, "tx_bytes": 0, "error": "disallowed_loopback_host"]
+        }
+
+        if policyController.airGapHardLocked {
+            recordProbeOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: "endpoint_probe",
+                    url: urlString,
+                    method: "GET",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: "air_gap_hard_locked",
+                    hardLocked: true
+                )
+            )
+            return ["reachable": false, "blocked": true, "tx_bytes": 0, "error": "air_gap_hard_locked"]
+        }
+
         let t0 = CFAbsoluteTimeGetCurrent()
-        let sfd = socket(AF_INET, SOCK_STREAM, 0)
-        guard sfd >= 0 else { return ["reachable": false, "error": "socket_failed"] }
-        defer { close(sfd) }
-
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = 0
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-
-        let bindOk = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                Darwin.bind(sfd, sa, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+        var ephemeralServerFd: Int32 = -1
+        var boundSelfPort: Int?
+        if components.port == nil && scheme == "http" && cleanHost != "::1" {
+            let sfd = socket(AF_INET, SOCK_STREAM, 0)
+            guard sfd >= 0 else { return ["reachable": false, "error": "socket_failed"] }
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = 0
+            addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+            let bindOk = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.bind(sfd, sa, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                }
+            }
+            guard bindOk, listen(sfd, 1) == 0 else {
+                close(sfd)
+                return ["reachable": false, "error": "bind_or_listen_failed"]
+            }
+            var bound = sockaddr_in()
+            var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            _ = withUnsafeMutablePointer(to: &bound) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    getsockname(sfd, sa, &boundLen)
+                }
+            }
+            let port = Int(UInt16(bigEndian: bound.sin_port))
+            ephemeralServerFd = sfd
+            boundSelfPort = port
+            components.port = port
+            if components.path.isEmpty {
+                components.path = "/"
+            }
+            DispatchQueue.global(qos: .utility).async {
+                var peer = sockaddr_in()
+                var peerLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let accepted = withUnsafeMutablePointer(to: &peer) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.accept(sfd, sa, &peerLen)
+                    }
+                }
+                if accepted >= 0 {
+                    var drain = [UInt8](repeating: 0, count: 512)
+                    _ = Darwin.read(accepted, &drain, drain.count)
+                    let okHttp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    _ = okHttp.withCString { Darwin.write(accepted, $0, okHttp.utf8.count) }
+                    close(accepted)
+                }
             }
         }
-        guard bindOk, listen(sfd, 1) == 0 else {
-            return ["reachable": false, "error": "bind_or_listen_failed"]
-        }
-
-        var bound = sockaddr_in()
-        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-        _ = withUnsafeMutablePointer(to: &bound) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                getsockname(sfd, sa, &boundLen)
+        defer {
+            if ephemeralServerFd >= 0 {
+                close(ephemeralServerFd)
             }
         }
-        let port = Int(UInt16(bigEndian: bound.sin_port))
-        let cfd = socket(AF_INET, SOCK_STREAM, 0)
-        guard cfd >= 0 else { return ["reachable": false, "port": port, "error": "client_socket_failed"] }
-        defer { close(cfd) }
 
-        let connectOk = withUnsafePointer(to: &bound) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                Darwin.connect(cfd, sa, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
-            }
+        guard let targetUrl = components.url else {
+            return ["reachable": false, "blocked": true, "tx_bytes": 0, "error": "invalid_loopback_url"]
         }
-        let ms = ((CFAbsoluteTimeGetCurrent() - t0) * 1000.0 * 10.0).rounded() / 10.0
-        return ["reachable": connectOk, "port": port, "latency_ms": ms]
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 1.5
+        cfg.timeoutIntervalForResource = 2.0
+        cfg.waitsForConnectivity = false
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.urlCache = nil
+        let delegate = ProbeNoRedirectDelegate()
+        let ownerKey = "DeviceLoopbackProbe.\(UUID().uuidString)"
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        policyController.registerSession(session, ownerKey: ownerKey)
+        defer {
+            policyController.unregisterSession(ownerKey: ownerKey)
+            session.invalidateAndCancel()
+        }
+
+        var req = URLRequest(url: targetUrl)
+        req.httpMethod = "GET"
+        req.httpShouldHandleCookies = false
+        let txBreakdown = AirGapNetworkController.estimateHttpRequestTxBreakdown(for: req)
+
+        let sem = DispatchSemaphore(value: 0)
+        var out: [String: Any] = ["reachable": false, "error": "timeout"]
+        final class LoopbackTokenBox: @unchecked Sendable {
+            var token: UUID?
+        }
+        let tokenBox = LoopbackTokenBox()
+
+        let task = session.dataTask(with: req) { data, response, error in
+            policyController.completeTask(tokenBox.token)
+            let ms = ((CFAbsoluteTimeGetCurrent() - t0) * 1000.0 * 10.0).rounded() / 10.0
+            let rxBytes = UInt64(data?.count ?? 0)
+            let statusCode = (response as? HTTPURLResponse)?.statusCode
+            if policyController.airGapHardLocked {
+                out = ["reachable": false, "blocked": true, "latency_ms": ms, "error": "air_gap_hard_locked"]
+                recordProbeOutcomeHonest(
+                    client: client,
+                    outcome: NetworkSocketOutcome(
+                        purpose: "endpoint_probe",
+                        url: targetUrl.absoluteString,
+                        resolvedIp: cleanHost == "localhost" ? "127.0.0.1" : cleanHost,
+                        method: "GET",
+                        statusCode: statusCode,
+                        txBytes: txBreakdown.totalBytes,
+                        estimatedHeaderTxBytes: txBreakdown.headerBytes,
+                        measuredBodyTxBytes: txBreakdown.bodyBytes,
+                        rxBytes: rxBytes,
+                        txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                        blocked: true,
+                        blockReason: "cancelled_by_hard_lock",
+                        hardLocked: true
+                    )
+                )
+            } else if let redirCode = delegate.blockedRedirectStatusCode {
+                out = ["reachable": false, "blocked": true, "http_status": redirCode, "latency_ms": ms, "error": "redirect_blocked_\(redirCode)"]
+                recordProbeOutcomeHonest(
+                    client: client,
+                    outcome: NetworkSocketOutcome(
+                        purpose: "endpoint_probe",
+                        url: targetUrl.absoluteString,
+                        resolvedIp: cleanHost == "localhost" ? "127.0.0.1" : cleanHost,
+                        method: "GET",
+                        statusCode: redirCode,
+                        txBytes: txBreakdown.totalBytes,
+                        estimatedHeaderTxBytes: txBreakdown.headerBytes,
+                        measuredBodyTxBytes: txBreakdown.bodyBytes,
+                        rxBytes: rxBytes,
+                        txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                        blocked: true,
+                        blockReason: "redirect_blocked_\(redirCode)",
+                        hardLocked: false
+                    )
+                )
+            } else if let http = response as? HTTPURLResponse {
+                if (300..<400).contains(http.statusCode) {
+                    out = ["reachable": false, "blocked": true, "http_status": http.statusCode, "latency_ms": ms, "error": "redirect_blocked_\(http.statusCode)"]
+                    recordProbeOutcomeHonest(
+                        client: client,
+                        outcome: NetworkSocketOutcome(
+                            purpose: "endpoint_probe",
+                            url: targetUrl.absoluteString,
+                            resolvedIp: cleanHost == "localhost" ? "127.0.0.1" : cleanHost,
+                            method: "GET",
+                            statusCode: http.statusCode,
+                            txBytes: txBreakdown.totalBytes,
+                            estimatedHeaderTxBytes: txBreakdown.headerBytes,
+                            measuredBodyTxBytes: txBreakdown.bodyBytes,
+                            rxBytes: rxBytes,
+                            txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                            blocked: true,
+                            blockReason: "redirect_blocked_\(http.statusCode)",
+                            hardLocked: false
+                        )
+                    )
+                } else {
+                    var okOut: [String: Any] = [
+                        "reachable": (200..<300).contains(http.statusCode),
+                        "http_status": http.statusCode,
+                        "latency_ms": ms,
+                    ]
+                    if let port = boundSelfPort ?? components.port {
+                        okOut["port"] = port
+                    }
+                    out = okOut
+                    recordProbeOutcomeHonest(
+                        client: client,
+                        outcome: NetworkSocketOutcome(
+                            purpose: "endpoint_probe",
+                            url: targetUrl.absoluteString,
+                            resolvedIp: cleanHost == "localhost" ? "127.0.0.1" : cleanHost,
+                            method: "GET",
+                            statusCode: http.statusCode,
+                            txBytes: txBreakdown.totalBytes,
+                            estimatedHeaderTxBytes: txBreakdown.headerBytes,
+                            measuredBodyTxBytes: txBreakdown.bodyBytes,
+                            rxBytes: rxBytes,
+                            txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                            blocked: false,
+                            hardLocked: false
+                        )
+                    )
+                }
+            } else if let error {
+                out = ["reachable": false, "latency_ms": ms, "error": error.localizedDescription]
+                recordProbeOutcomeHonest(
+                    client: client,
+                    outcome: NetworkSocketOutcome(
+                        purpose: "endpoint_probe",
+                        url: targetUrl.absoluteString,
+                        resolvedIp: cleanHost == "localhost" ? "127.0.0.1" : cleanHost,
+                        method: "GET",
+                        statusCode: statusCode,
+                        txBytes: txBreakdown.totalBytes,
+                        estimatedHeaderTxBytes: txBreakdown.headerBytes,
+                        measuredBodyTxBytes: txBreakdown.bodyBytes,
+                        rxBytes: rxBytes,
+                        txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                        blocked: false,
+                        blockReason: error.localizedDescription,
+                        hardLocked: false
+                    )
+                )
+            }
+            sem.signal()
+        }
+
+        guard let token = policyController.authorizeAndRegisterTask(
+            task: task,
+            purpose: .authorizedEndpointProbe,
+            url: targetUrl,
+            session: session,
+            ownerKey: ownerKey
+        ) else {
+            task.cancel()
+            recordProbeOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: "endpoint_probe",
+                    url: targetUrl.absoluteString,
+                    method: "GET",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: "air_gap_hard_locked",
+                    hardLocked: true
+                )
+            )
+            return ["reachable": false, "blocked": true, "tx_bytes": 0, "error": "air_gap_hard_locked"]
+        }
+        tokenBox.token = token
+        task.resume()
+        _ = sem.wait(timeout: .now() + 2.5)
+        policyController.completeTask(token)
+        return out
     }
 
     nonisolated public static func probeHttpsHead(
         _ urlString: String,
         policyController: AirGapPolicyController = .shared,
-        client: (any SelfwareSubstrateManaging)? = nil
+        client: (any SelfwareSubstrateManaging)? = nil,
+        dnsResolver: AirGapNetworkController.DnsResolver? = nil
     ) -> [String: Any] {
-        guard let url = URL(string: urlString) else {
-            return ["reachable": false, "error": "bad_url"]
-        }
-        if policyController.airGapHardLocked {
-            _ = try? client?.recordNetworkOutcome(
-                NetworkSocketOutcome(
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("@"),
+              let url = URL(string: trimmed),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https",
+              components.user == nil,
+              components.password == nil,
+              let rawHost = components.host,
+              !rawHost.isEmpty
+        else {
+            recordProbeOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
                     purpose: "endpoint_probe",
                     url: urlString,
                     method: "HEAD",
                     txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: "bad_url",
+                    hardLocked: policyController.airGapHardLocked
+                )
+            )
+            return ["reachable": false, "blocked": true, "error": "bad_url"]
+        }
+        if let port = components.port, port <= 0 || port > 65535 {
+            return ["reachable": false, "blocked": true, "error": "bad_url"]
+        }
+
+        if policyController.airGapHardLocked {
+            recordProbeOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: "endpoint_probe",
+                    url: urlString,
+                    method: "HEAD",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
                     rxBytes: 0,
                     txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
                     blocked: true,
@@ -228,17 +575,67 @@ public struct DeviceLibraryAndEndpointProbeView: View {
             return ["reachable": false, "blocked": true, "error": "air_gap_hard_locked"]
         }
 
+        var cleanHost = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") && cleanHost.count >= 2 {
+            cleanHost = String(cleanHost.dropFirst().dropLast())
+        }
+
+        // P1 #9b: Resolve host & enforce globally routable public unicast IP before IP-pinned TLS connect!
+        let resolver = dnsResolver ?? { host in
+            try AirGapNetworkController.resolveHostWithGetAddrInfo(host)
+        }
+        let resolvedIps: [String]
+        do {
+            if SovereignIpPinnedHttpsURLProtocol.isNumericIpLiteral(cleanHost) {
+                resolvedIps = [cleanHost]
+            } else {
+                resolvedIps = try resolver(cleanHost)
+            }
+            guard !resolvedIps.isEmpty else {
+                throw AirGapNetworkError.dnsResolutionFailed(host: cleanHost, detail: "Zero IPv4/IPv6 records")
+            }
+            for ip in resolvedIps {
+                guard HuggingFaceRedirectValidator.isGloballyRoutablePublicIp(ip) else {
+                    throw AirGapNetworkError.disallowedResolvedIp(host: cleanHost, ip: ip)
+                }
+            }
+        } catch {
+            recordProbeOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
+                    purpose: "endpoint_probe",
+                    url: urlString,
+                    method: "HEAD",
+                    txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
+                    rxBytes: 0,
+                    txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
+                    blocked: true,
+                    blockReason: error.localizedDescription,
+                    hardLocked: false
+                )
+            )
+            return ["reachable": false, "blocked": true, "error": error.localizedDescription]
+        }
+
+        guard let firstIp = resolvedIps.first,
+              let canonicalPinnedIp = AirGapNetworkController.canonicalizeIpAddress(firstIp)
+        else {
+            return ["reachable": false, "blocked": true, "error": "dns_canonicalization_failed"]
+        }
+
         let sem = DispatchSemaphore(value: 0)
         var out: [String: Any] = ["reachable": false, "error": "timeout"]
         let t0 = CFAbsoluteTimeGetCurrent()
 
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 3.5
-        cfg.timeoutIntervalForResource = 4.0
-        cfg.httpShouldSetCookies = false
-        cfg.urlCache = nil
+        let cfg = SovereignIpPinnedHttpsURLProtocol.makePinnedSessionConfiguration(
+            timeoutIntervalForRequest: 3.5,
+            timeoutIntervalForResource: 4.0
+        )
+        let delegate = ProbeNoRedirectDelegate()
         let ownerKey = "DeviceEndpointProbe.\(UUID().uuidString)"
-        let session = URLSession(configuration: cfg)
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
         policyController.registerSession(session, ownerKey: ownerKey)
         defer {
             policyController.unregisterSession(ownerKey: ownerKey)
@@ -247,8 +644,22 @@ public struct DeviceLibraryAndEndpointProbeView: View {
 
         var req = URLRequest(url: url)
         req.httpMethod = "HEAD"
+        req.httpShouldHandleCookies = false
         req.setValue("SelfwareDeviceProbe/0.9.17", forHTTPHeaderField: "User-Agent")
-        let txBytes = AirGapNetworkController.estimateHttpRequestTxBytes(for: req)
+        let txBreakdown = AirGapNetworkController.estimateHttpRequestTxBreakdown(for: req)
+        let resolvedPort: UInt16 = {
+            if let p = components.port, p > 0, p <= 65535 {
+                return UInt16(p)
+            }
+            return 443
+        }()
+        SovereignIpPinnedHttpsURLProtocol.pin(
+            &req,
+            validatedIp: canonicalPinnedIp,
+            originalHostname: cleanHost,
+            port: resolvedPort,
+            allowRedirects: false
+        )
 
         final class ProbeTokenBox: @unchecked Sendable {
             var token: UUID?
@@ -262,13 +673,17 @@ public struct DeviceLibraryAndEndpointProbeView: View {
             let statusCode = (response as? HTTPURLResponse)?.statusCode
             if policyController.airGapHardLocked {
                 out = ["reachable": false, "blocked": true, "latency_ms": ms, "error": "air_gap_hard_locked"]
-                _ = try? client?.recordNetworkOutcome(
-                    NetworkSocketOutcome(
+                recordProbeOutcomeHonest(
+                    client: client,
+                    outcome: NetworkSocketOutcome(
                         purpose: "endpoint_probe",
                         url: urlString,
+                        resolvedIp: canonicalPinnedIp,
                         method: "HEAD",
                         statusCode: statusCode,
-                        txBytes: txBytes,
+                        txBytes: txBreakdown.totalBytes,
+                        estimatedHeaderTxBytes: txBreakdown.headerBytes,
+                        measuredBodyTxBytes: txBreakdown.bodyBytes,
                         rxBytes: rxBytes,
                         txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
                         blocked: true,
@@ -276,30 +691,80 @@ public struct DeviceLibraryAndEndpointProbeView: View {
                         hardLocked: true
                     )
                 )
-            } else if let http = response as? HTTPURLResponse {
-                out = ["reachable": true, "http_status": http.statusCode, "latency_ms": ms]
-                _ = try? client?.recordNetworkOutcome(
-                    NetworkSocketOutcome(
+            } else if let redirCode = delegate.blockedRedirectStatusCode {
+                out = ["reachable": false, "blocked": true, "http_status": redirCode, "latency_ms": ms, "error": "redirect_blocked_\(redirCode)"]
+                recordProbeOutcomeHonest(
+                    client: client,
+                    outcome: NetworkSocketOutcome(
                         purpose: "endpoint_probe",
                         url: urlString,
+                        resolvedIp: canonicalPinnedIp,
                         method: "HEAD",
-                        statusCode: http.statusCode,
-                        txBytes: txBytes,
+                        statusCode: redirCode,
+                        txBytes: txBreakdown.totalBytes,
+                        estimatedHeaderTxBytes: txBreakdown.headerBytes,
+                        measuredBodyTxBytes: txBreakdown.bodyBytes,
                         rxBytes: rxBytes,
                         txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
-                        blocked: false,
+                        blocked: true,
+                        blockReason: "redirect_blocked_\(redirCode)",
                         hardLocked: false
                     )
                 )
+            } else if let http = response as? HTTPURLResponse {
+                if (300..<400).contains(http.statusCode) {
+                    out = ["reachable": false, "blocked": true, "http_status": http.statusCode, "latency_ms": ms, "error": "redirect_blocked_\(http.statusCode)"]
+                    recordProbeOutcomeHonest(
+                        client: client,
+                        outcome: NetworkSocketOutcome(
+                            purpose: "endpoint_probe",
+                            url: urlString,
+                            resolvedIp: canonicalPinnedIp,
+                            method: "HEAD",
+                            statusCode: http.statusCode,
+                            txBytes: txBreakdown.totalBytes,
+                            estimatedHeaderTxBytes: txBreakdown.headerBytes,
+                            measuredBodyTxBytes: txBreakdown.bodyBytes,
+                            rxBytes: rxBytes,
+                            txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                            blocked: true,
+                            blockReason: "redirect_blocked_\(http.statusCode)",
+                            hardLocked: false
+                        )
+                    )
+                } else {
+                    out = ["reachable": true, "http_status": http.statusCode, "resolved_ip": canonicalPinnedIp, "latency_ms": ms]
+                    recordProbeOutcomeHonest(
+                        client: client,
+                        outcome: NetworkSocketOutcome(
+                            purpose: "endpoint_probe",
+                            url: urlString,
+                            resolvedIp: canonicalPinnedIp,
+                            method: "HEAD",
+                            statusCode: http.statusCode,
+                            txBytes: txBreakdown.totalBytes,
+                            estimatedHeaderTxBytes: txBreakdown.headerBytes,
+                            measuredBodyTxBytes: txBreakdown.bodyBytes,
+                            rxBytes: rxBytes,
+                            txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
+                            blocked: false,
+                            hardLocked: false
+                        )
+                    )
+                }
             } else if let error {
                 out = ["reachable": false, "latency_ms": ms, "error": error.localizedDescription]
-                _ = try? client?.recordNetworkOutcome(
-                    NetworkSocketOutcome(
+                recordProbeOutcomeHonest(
+                    client: client,
+                    outcome: NetworkSocketOutcome(
                         purpose: "endpoint_probe",
                         url: urlString,
+                        resolvedIp: canonicalPinnedIp,
                         method: "HEAD",
                         statusCode: statusCode,
-                        txBytes: txBytes,
+                        txBytes: txBreakdown.totalBytes,
+                        estimatedHeaderTxBytes: txBreakdown.headerBytes,
+                        measuredBodyTxBytes: txBreakdown.bodyBytes,
                         rxBytes: rxBytes,
                         txAccountingBasis: NetworkSocketOutcome.estimatedHeadersMeasuredBodyBasis,
                         blocked: false,
@@ -319,12 +784,15 @@ public struct DeviceLibraryAndEndpointProbeView: View {
             ownerKey: ownerKey
         ) else {
             task.cancel()
-            _ = try? client?.recordNetworkOutcome(
-                NetworkSocketOutcome(
+            recordProbeOutcomeHonest(
+                client: client,
+                outcome: NetworkSocketOutcome(
                     purpose: "endpoint_probe",
                     url: urlString,
                     method: "HEAD",
                     txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
                     rxBytes: 0,
                     txAccountingBasis: NetworkSocketOutcome.blockedPreConnectBasis,
                     blocked: true,
@@ -566,7 +1034,7 @@ public struct DeviceLibraryAndEndpointProbeView: View {
 
         // 6. Optional Network & Endpoint Reachability Probe (strictly after Air-Gap 0 B check and gated by AirGapPolicyController.shared)
         let networkSection: [String: Any] = [
-            "loopback_127_0_0_1": probeLoopback(),
+            "loopback_127_0_0_1": probeLoopback(client: probeClientForNetworkAccounting),
             "huggingface_co": probeHttpsHead("https://huggingface.co", client: probeClientForNetworkAccounting),
             "api_hubapi_com": probeHttpsHead("https://api.hubapi.com", client: probeClientForNetworkAccounting),
             "dns_google": probeHttpsHead("https://dns.google", client: probeClientForNetworkAccounting),

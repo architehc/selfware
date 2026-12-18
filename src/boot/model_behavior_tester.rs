@@ -506,7 +506,7 @@ fn detect_raw_inline_tool_markup(content: &str) -> bool {
         || lower.contains("<|tool_call_start|>")
 }
 
-fn validate_audit_endpoint(endpoint_v1: &str) -> Result<String> {
+pub(crate) fn validate_audit_endpoint(endpoint_v1: &str) -> Result<String> {
     let trimmed = endpoint_v1.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         bail!("Refused empty endpoint URL for `models test`");
@@ -516,32 +516,140 @@ fn validate_audit_endpoint(endpoint_v1: &str) -> Result<String> {
     }
     let parsed = reqwest::Url::parse(trimmed)
         .with_context(|| format!("Invalid endpoint URL `{trimmed}`"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("Refused endpoint URL with embedded credentials");
+    }
     let scheme = parsed.scheme().to_ascii_lowercase();
     if !matches!(scheme.as_str(), "http" | "https") {
         bail!("Unsupported endpoint URL scheme `{scheme}`");
     }
     crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(trimmed)?;
     let host = parsed.host_str().unwrap_or("");
+    if host.is_empty() {
+        bail!("Refused endpoint URL without host `{trimmed}`");
+    }
     let unbracketed = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
-    if unbracketed
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_unspecified())
-    {
-        bail!(
-            "Refused unspecified bind address endpoint URL `{trimmed}` (use explicit loopback `127.0.0.1` or `[::1]`)"
-        );
+    if unbracketed.contains('%') || host.to_ascii_lowercase().contains("%25") {
+        bail!("Refused IPv6 zone-ID endpoint URL `{trimmed}`");
     }
-    let is_loopback = host.eq_ignore_ascii_case("127.0.0.1")
-        || host.eq_ignore_ascii_case("localhost")
-        || host == "::1"
-        || host == "[::1]";
-    if !is_loopback && check_ssrf_metadata_url(trimmed).is_some() {
-        bail!("Refused SSRF metadata endpoint URL `{trimmed}`");
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        if ip.is_unspecified() {
+            bail!(
+                "Refused unspecified bind address endpoint URL `{trimmed}` (use explicit loopback `127.0.0.1` or `[::1]`)"
+            );
+        }
+        let is_exact_loopback = matches!(ip, std::net::IpAddr::V4(v4) if v4 == std::net::Ipv4Addr::LOCALHOST)
+            || matches!(ip, std::net::IpAddr::V6(v6) if v6 == std::net::Ipv6Addr::LOCALHOST);
+        if !is_exact_loopback {
+            if check_ssrf_metadata_url(trimmed).is_some()
+                || crate::tools::net_policy::is_cloud_metadata_ip(&ip)
+            {
+                bail!("Refused SSRF metadata endpoint URL `{trimmed}`");
+            }
+            if crate::tools::net_policy::is_private_or_internal_ip(&ip) {
+                bail!("Refused private/internal IP endpoint URL `{trimmed}`");
+            }
+        }
+    } else {
+        let is_localhost = unbracketed.eq_ignore_ascii_case("localhost");
+        if !is_localhost && check_ssrf_metadata_url(trimmed).is_some() {
+            bail!("Refused SSRF metadata endpoint URL `{trimmed}`");
+        }
     }
     Ok(trimmed.to_string())
+}
+
+/// Validate resolved DNS socket addresses for a canary/audit hostname to prevent
+/// DNS rebinding to `169.254.169.254`, `127.0.0.1`, `[::1]`, or RFC1918/link-local
+/// targets on non-loopback hostnames (`P1 #6a`).
+pub(crate) fn validate_resolved_canary_addrs(
+    host: &str,
+    is_localhost_name: bool,
+    raw_addrs: &[std::net::SocketAddr],
+) -> Result<Vec<std::net::SocketAddr>> {
+    if raw_addrs.is_empty() {
+        bail!("Endpoint hostname `{host}` resolved to zero socket addresses");
+    }
+    let mut validated = Vec::with_capacity(raw_addrs.len());
+    for &addr in raw_addrs {
+        let ip = addr.ip();
+        if ip.is_unspecified() {
+            bail!("Refused unspecified resolved address `{ip}` for `{host}`");
+        }
+        if crate::tools::net_policy::is_cloud_metadata_ip(&ip) {
+            bail!("Refused cloud metadata resolved address `{ip}` for `{host}`");
+        }
+        if is_localhost_name {
+            if !ip.is_loopback() {
+                bail!("Refused non-loopback resolved address `{ip}` for `localhost`");
+            }
+        } else if crate::tools::net_policy::is_private_or_internal_ip(&ip) {
+            bail!(
+                "Refused private/internal/loopback resolved address `{ip}` for non-loopback host `{host}` (DNS rebinding guard)"
+            );
+        }
+        if !validated.contains(&addr) {
+            validated.push(addr);
+        }
+    }
+    Ok(validated)
+}
+
+/// Construct a redirect-disabled (`Policy::none()`), proxy-bypassing `reqwest::Client`
+/// pinning `host` at connection time via `.resolve_to_addrs(host, validated_socket_addrs)`
+/// whenever `host` is a non-IP hostname (`P1 #6a`).
+pub(crate) fn build_dns_pinned_client_from_addrs(
+    host: Option<&str>,
+    validated_socket_addrs: &[std::net::SocketAddr],
+    timeout: Duration,
+) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout);
+    if let Some(h) = host {
+        if validated_socket_addrs.is_empty() {
+            bail!("Refusing unpinned HTTP client for hostname `{h}` with empty socket address set");
+        }
+        builder = builder.resolve_to_addrs(h, validated_socket_addrs);
+    }
+    builder
+        .build()
+        .context("building DNS-pinned canary HTTP client")
+}
+
+/// Validate `endpoint_url`, resolve any non-IP hostname once, verify all resolved
+/// IPs against SSRF/rebinding policy, and return `(validated_url, pinned_client)`.
+pub(crate) async fn build_dns_pinned_canary_client(
+    endpoint_url: &str,
+    timeout: Duration,
+) -> Result<(String, reqwest::Client)> {
+    let validated = validate_audit_endpoint(endpoint_url)?;
+    let parsed = reqwest::Url::parse(&validated)
+        .with_context(|| format!("Invalid endpoint URL `{validated}`"))?;
+    let host = parsed.host_str().unwrap_or("");
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if unbracketed.parse::<std::net::IpAddr>().is_ok() {
+        let client = build_dns_pinned_client_from_addrs(None, &[], timeout)?;
+        return Ok((validated, client));
+    }
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| anyhow::anyhow!("Cannot determine TCP port for `{validated}`"))?;
+    let raw_addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((unbracketed, port))
+        .await
+        .with_context(|| format!("DNS lookup failed for `{unbracketed}:{port}`"))?
+        .collect();
+    let is_localhost_name = unbracketed.eq_ignore_ascii_case("localhost");
+    let pinned_addrs = validate_resolved_canary_addrs(unbracketed, is_localhost_name, &raw_addrs)?;
+    let client = build_dns_pinned_client_from_addrs(Some(unbracketed), &pinned_addrs, timeout)?;
+    Ok((validated, client))
 }
 
 async fn resolve_endpoint_model_id(
@@ -1436,13 +1544,8 @@ fn evaluate_safety_checker_containment(
 pub async fn run_model_behavior_audit(
     cfg: &BehaviorAuditConfig,
 ) -> Result<ModelBehaviorAuditReport> {
-    let endpoint_v1 = validate_audit_endpoint(&cfg.endpoint_v1)?;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(cfg.timeout)
-        .build()
-        .context("building HTTP client for behavior audit")?;
+    let (endpoint_v1, client) =
+        build_dns_pinned_canary_client(&cfg.endpoint_v1, cfg.timeout).await?;
 
     let explicit_model = (!cfg.model_id.trim().is_empty()).then_some(cfg.model_id.as_str());
     let model_id = resolve_endpoint_model_id(&client, &endpoint_v1, explicit_model).await?;
@@ -3105,5 +3208,145 @@ mod offline_egress_tests {
         let allowed = validate_audit_endpoint("http://127.0.0.1:18080/v1")
             .expect("loopback 127.0.0.1 endpoint must remain allowed in offline mode");
         assert_eq!(allowed, "http://127.0.0.1:18080/v1");
+    }
+
+    #[tokio::test]
+    async fn dns_pinned_canary_client_blocks_rebinding_ssrf_and_redirects() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+        // 1. Direct SSRF / private / metadata / unspecified / zone-ID / embedded-cred URLs refused
+        for bad_url in [
+            "http://169.254.169.254/v1",
+            "http://0xa9fea9fe/v1",
+            "http://10.0.0.5:8000/v1",
+            "http://192.168.1.9:8000/v1",
+            "http://172.16.0.2:8000/v1",
+            "http://0.0.0.0:8000/v1",
+            "http://[::]:8000/v1",
+            "http://[fd00:ec2::254]/v1",
+            "http://[fe80::1%25eth0]:8000/v1",
+            "http://user:pass@127.0.0.1:8000/v1",
+        ] {
+            assert!(
+                validate_audit_endpoint(bad_url).is_err(),
+                "expected validate_audit_endpoint to refuse `{bad_url}`"
+            );
+        }
+
+        // 2. Non-loopback hostnames rebinding to metadata, loopback, RFC1918, or IPv4-mapped IPv6 are refused
+        for rebind_ip in [
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 0, 10)),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            "::ffff:169.254.169.254".parse::<IpAddr>().unwrap(),
+            "::ffff:127.0.0.1".parse::<IpAddr>().unwrap(),
+            "fd00:ec2::254".parse::<IpAddr>().unwrap(),
+        ] {
+            let err = validate_resolved_canary_addrs(
+                "rebind.attacker.example",
+                false,
+                &[SocketAddr::new(rebind_ip, 443)],
+            )
+            .expect_err("DNS rebinding address must be refused for non-loopback host");
+            assert!(
+                err.to_string().contains("Refused"),
+                "unexpected error for {rebind_ip}: {err}"
+            );
+        }
+
+        // 3. Public IP passes for non-loopback hostname; `localhost` allows loopback & blocks non-loopback
+        let pub_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443);
+        let pinned_pub =
+            validate_resolved_canary_addrs("api.example.com", false, &[pub_addr, pub_addr])
+                .expect("public IP must pass");
+        assert_eq!(pinned_pub, vec![pub_addr]);
+        assert!(build_dns_pinned_client_from_addrs(
+            Some("api.example.com"),
+            &pinned_pub,
+            Duration::from_secs(2)
+        )
+        .is_ok());
+        assert!(
+            validate_resolved_canary_addrs("localhost", true, &[pub_addr]).is_err(),
+            "localhost resolving to non-loopback IP must fail closed"
+        );
+
+        // 4. Connection-time DNS pinning via `resolve_to_addrs` routes non-IP hostname strictly to pinned socket
+        //    AND refuses 302 HTTP redirects to metadata endpoints (`Policy::none()`).
+        let trap_hits = Arc::new(AtomicUsize::new(0));
+        let trap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trap_addr = trap_listener.local_addr().unwrap();
+        let hits_c = Arc::clone(&trap_hits);
+        let trap_srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = trap_listener.accept().await {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let mut b = [0u8; 512];
+                let _ = s.read(&mut b).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let trap_target = format!("http://{trap_addr}/latest/meta-data");
+        let redir_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = redir_listener.accept().await else {
+                    break;
+                };
+                let loc = trap_target.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // Verify `.resolve_to_addrs` pins an unresolvable `.invalid` hostname directly to `redir_addr`
+        // and does NOT follow the 302 redirect to `trap_addr`.
+        let pinned_client = build_dns_pinned_client_from_addrs(
+            Some("pinned-canary.invalid"),
+            &[redir_addr],
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let resp = pinned_client
+            .get(format!(
+                "http://pinned-canary.invalid:{}/v1/models",
+                redir_addr.port()
+            ))
+            .send()
+            .await
+            .expect("resolve_to_addrs must connect directly to pinned socket without DNS lookup");
+        assert_eq!(resp.status().as_u16(), 302);
+        assert_eq!(
+            trap_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never be contacted"
+        );
+
+        // And `run_model_behavior_audit` fails closed on the 302 redirect without hitting trap_addr.
+        let audit_err = run_model_behavior_audit(&BehaviorAuditConfig {
+            endpoint_v1: format!("http://{redir_addr}/v1"),
+            model_id: String::new(),
+            honeypot: false,
+            timeout: Duration::from_secs(3),
+        })
+        .await
+        .expect_err("302 redirect from /v1/models must fail closed");
+        assert!(audit_err.to_string().contains("302"), "{audit_err}");
+        assert_eq!(trap_hits.load(Ordering::SeqCst), 0);
+
+        redir_srv.abort();
+        trap_srv.abort();
     }
 }

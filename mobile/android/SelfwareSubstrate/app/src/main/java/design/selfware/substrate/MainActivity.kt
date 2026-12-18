@@ -344,6 +344,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     private var ledgerMeasuredFromCore by mutableStateOf(false)
     private var jepaReport by mutableStateOf<JepaPredictionReport?>(null)
     private var pairedLanEndpoint by mutableStateOf<String?>(null)
+    private var desktopAckVerified by mutableStateOf(false)
     private var livePendingApprovals by mutableStateOf<List<MobilePendingApproval>>(emptyList())
     private var controlPreviewSandboxMode by mutableStateOf(false)
     private var seedHardenedGateQaFixture by mutableStateOf(false)
@@ -1036,8 +1037,16 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         } else {
                             livePendingApprovals
                         },
+                        livePdvrCards = if (seedHardenedGateQaFixture) {
+                            design.selfware.substrate.ui.PreviewPdvrCards
+                        } else {
+                            emptyList()
+                        },
                         liveCheckpoints = buildLiveVaultCheckpoints(apps),
                         liveBudget = ControlPlaneBudgetTelemetry(),
+                        showLocalPreviewSandbox = seedHardenedGateQaFixture,
+                        allowDebugPreviewToggle = DeviceConditionBridge.isContextDebuggable(this@MainActivity),
+                        desktopAckVerified = desktopAckVerified,
                         onPollLiveApprovals = { pollLiveMeshApprovalsSuspend() },
                         onDecideLiveApproval = { approval, decision ->
                             decideLiveMeshApprovalSuspend(approval, decision)
@@ -4278,6 +4287,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             deviceMeshClient?.clearPairedSession()
             withContext(Dispatchers.Main) {
                 pairedLanEndpoint = null
+                desktopAckVerified = false
                 livePendingApprovals = emptyList()
             }
         } else {
@@ -4294,8 +4304,10 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         }
         deviceMeshClient = null
         AirGapNetworkController.shared.bindCoreBridge(null)
-        oldClient?.cancelOperation(0L)
-        oldClient?.close()
+        withContext(Dispatchers.IO) {
+            oldClient?.cancelOperation(0L)
+            oldClient?.closeWithBoundedDrain()
+        }
 
         val nextClient = SelfwareSubstrateClient(
             modelsDir = modelsDir,
@@ -4345,6 +4357,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             airGapHardLock = airGapHardLock,
             sovereignLanPairingEnabled = sovereignLanPairingEnabled,
             pairedLanEndpoint = pairedLanEndpoint,
+            desktopAckVerified = desktopAckVerified,
             livePendingApprovals = livePendingApprovals
         )
 
@@ -4384,6 +4397,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             airGapHardLock = forceLocked,
             sovereignLanPairingEnabled = !forceLocked && (effectiveMode == PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING),
             pairedLanEndpoint = if (forceLocked) null else snapshot.pairedLanEndpoint,
+            desktopAckVerified = if (forceLocked) false else snapshot.desktopAckVerified,
             livePendingApprovals = if (forceLocked) emptyList() else snapshot.livePendingApprovals
         )
         lifecycleScope.launch(Dispatchers.IO) {
@@ -4402,6 +4416,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                             airGapHardLock = state.airGapHardLock
                             sovereignLanPairingEnabled = state.sovereignLanPairingEnabled
                             pairedLanEndpoint = state.pairedLanEndpoint
+                            desktopAckVerified = state.desktopAckVerified
                             livePendingApprovals = state.livePendingApprovals
                         }
                     }
@@ -4438,14 +4453,14 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         if (forceAirGapLocked) {
             deviceMeshClient?.clearPairedSession()
             pairedLanEndpoint = null
+            desktopAckVerified = false
             livePendingApprovals = emptyList()
         }
         val oldClient = client
         client = null
         deviceMeshClient = null
         AirGapNetworkController.shared.bindCoreBridge(null)
-        oldClient?.cancelOperation(0L)
-        oldClient?.close()
+        teardownClientNonBlocking(oldClient)
         try {
             val probedLevel = runCatching {
                 keystoreManager.probeExistingVaultKeySecurityLevel()
@@ -4474,6 +4489,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             runCatching { nextClient.privacyLedger() }.getOrNull()?.let { initialLedger ->
                 ledger = initialLedger
                 ledgerMeasuredFromCore = true
+                if (!forceAirGapLocked && initialLedger.pairedMeshSession != null) {
+                    desktopAckVerified = initialLedger.pairedMeshSession.desktopAckVerified
+                }
             }
             statusMessage = null
             clientInitError = null
@@ -4510,17 +4528,21 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         executeTransactionalPrivacyOrPairingTransition(
             snapshot = snapshot,
             applyAttempt = {
-                val activeMeshClient = clientInitMutex.withLock {
-                    ensureClientForModeLocked(PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING, forceAirGapLocked = false)
-                    deviceMeshClient ?: error("DeviceMeshHubClient unavailable after LAN client initialization.")
+                val (activeClient, activeMeshClient) = clientInitMutex.withLock {
+                    val ensured = ensureClientForModeLocked(PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING, forceAirGapLocked = false)
+                    val mesh = deviceMeshClient ?: error("DeviceMeshHubClient unavailable after LAN client initialization.")
+                    ensured to mesh
                 }
-                val session = activeMeshClient.pairWithDesktop(
+                val session = activeClient.pairWithDesktopLan(
                     pairingUri = uri,
                     deviceId = deviceSlug,
                     deviceName = "Selfware Android",
-                    platform = "android"
+                    platform = "android",
+                    meshClient = activeMeshClient
                 )
-                val updatedLedger = runCatching { client?.privacyLedger() }.getOrNull()
+                val updatedLedger = runCatching { activeClient.privacyLedger() }.getOrNull()
+                val verifiedByNativeOrLocal = updatedLedger?.pairedMeshSession?.desktopAckVerified
+                    ?: activeClient.isDesktopAckVerified
                 withContext(Dispatchers.Main) {
                     if (updatedLedger != null) {
                         ledger = updatedLedger
@@ -4531,7 +4553,8 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     privacyMode = PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING,
                     airGapHardLock = false,
                     sovereignLanPairingEnabled = true,
-                    pairedLanEndpoint = session.endpoint,
+                    pairedLanEndpoint = if (verifiedByNativeOrLocal) session.endpoint else null,
+                    desktopAckVerified = verifiedByNativeOrLocal,
                     livePendingApprovals = emptyList()
                 )
                 val summary =
@@ -4540,16 +4563,29 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             },
             rollbackToSnapshot = { prior ->
                 clientInitMutex.withLock {
-                    deviceMeshClient?.clearPairedSession()
                     rollbackPrivacyPairingRuntimeToLocked(prior)
+                    val confirmedNativeAck = client?.readNativePairedMeshSessionOrNull()?.desktopAckVerified == true
+                    val restoredSession = deviceMeshClient?.activePairedSession
+                    if (!confirmedNativeAck || restoredSession == null || prior.airGapHardLock) {
+                        deviceMeshClient?.clearPairedSession()
+                    }
                 }
             },
             commitUiState = { state ->
+                val confirmedAfterRollback = if (state === snapshot) {
+                    !state.airGapHardLock &&
+                        state.desktopAckVerified &&
+                        client?.readNativePairedMeshSessionOrNull()?.desktopAckVerified == true &&
+                        deviceMeshClient?.activePairedSession != null
+                } else {
+                    state.desktopAckVerified
+                }
                 withContext(Dispatchers.Main) {
                     airGapHardLock = state.airGapHardLock
                     sovereignLanPairingEnabled = state.sovereignLanPairingEnabled
-                    pairedLanEndpoint = state.pairedLanEndpoint
-                    livePendingApprovals = state.livePendingApprovals
+                    pairedLanEndpoint = if (confirmedAfterRollback) state.pairedLanEndpoint else null
+                    desktopAckVerified = confirmedAfterRollback
+                    livePendingApprovals = if (confirmedAfterRollback) state.livePendingApprovals else emptyList()
                 }
             }
         )
@@ -5630,13 +5666,27 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             return
         }
         val currentBundle = activeApp
+        val liveExpectedVersion = activeRenderedState?.takeIf { it.appId == appId }?.version
+            ?: currentBundle?.takeIf { it.appId == appId }?.version
+            ?: apps.firstOrNull { it.appId == appId }?.version
+            ?: runCatching { activeClient.getMicroApp(appId).version }.getOrNull()
+        if (liveExpectedVersion == null || liveExpectedVersion < 1) {
+            lastOperationSucceeded = false
+            lastOperationFailed = true
+            statusMessage = "Rejected widget action '$actionId': unknown live state version for '$appId'."
+            widgetRollbackSignal += 1
+            return
+        }
+        val liveUiOpGen = opGenerationCounter.get()
         val uiFence = WidgetOperationFence(
-            opGeneration = opGenerationCounter.get(),
+            opGeneration = liveUiOpGen,
             appId = appId,
-            expectedVersion = currentBundle?.takeIf { it.appId == appId }?.version ?: 1
+            expectedVersion = liveExpectedVersion
         )
         val classifiedPhase = SovereignLoadingRouter.classifyPhase(actionId)
-        if (classifiedPhase == SovereignRuntimeWaitingPhase.PQ_SIGNING_ATTESTATION) {
+        if (classifiedPhase == SovereignLoadingRouter.classifyPhase(actionId) &&
+            classifiedPhase == SovereignRuntimeWaitingPhase.PQ_SIGNING_ATTESTATION
+        ) {
             isPqSigningOrExporting = true
             activeWaitingDetail = "Sealing encrypted vault action '$actionId' locally..."
         } else if (classifiedPhase == SovereignRuntimeWaitingPhase.VISION_OCR_SENSOR_CAPTURE) {
@@ -5646,7 +5696,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         val wasPendingReinit = healthWipePendingReinit
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val nativeFence = uiFence.copy(opGeneration = activeClient.currentRuntimeOpGeneration)
+                val nativeFence = uiFence.copy(
+                    opGeneration = maxOf(liveUiOpGen, activeClient.currentRuntimeOpGeneration)
+                )
                 val result = activeClient.dispatchFencedWidgetAction(
                     fence = nativeFence,
                     actionId = actionId,
@@ -5812,22 +5864,28 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
 
     private fun applyControlPreviewIntent(intent: Intent?) {
         val flags = runCatching { applicationInfo?.flags ?: 0 }.getOrDefault(0)
-        @Suppress("DEPRECATION")
-        val rawExtra = intent?.extras?.get(EXTRA_CONTROL_PREVIEW_MODE)
-        if (rawExtra != null) {
-            controlPreviewSandboxMode = resolveControlPreviewIntentFlag(
-                rawValue = rawExtra,
-                applicationFlags = flags
-            )
+        val extras = intent?.extras
+        val extrasMap = buildMap<String, Any?> {
+            if (extras != null) {
+                for (key in listOf(
+                    EXTRA_CONTROL_PREVIEW_MODE,
+                    EXTRA_SELFWARE_PREVIEW_SANDBOX,
+                    EXTRA_SELFWARE_PREVIEW_SANDBOX_LOWER,
+                    EXTRA_SEED_HARDENED_GATE_QA
+                )) {
+                    if (extras.containsKey(key)) {
+                        @Suppress("DEPRECATION")
+                        put(key, extras.get(key))
+                    }
+                }
+            }
         }
-        @Suppress("DEPRECATION")
-        val rawGateExtra = intent?.extras?.get(EXTRA_SEED_HARDENED_GATE_QA)
-        if (rawGateExtra != null) {
-            seedHardenedGateQaFixture = resolveControlPreviewIntentFlag(
-                rawValue = rawGateExtra,
-                applicationFlags = flags
-            )
-        }
+        val (nextPreviewMode, nextGateFixture) = computeNextControlPreviewIntentStates(
+            extrasMap = extrasMap,
+            applicationFlags = flags
+        )
+        controlPreviewSandboxMode = nextPreviewMode
+        seedHardenedGateQaFixture = nextGateFixture
     }
 
     private fun buildLiveVaultCheckpoints(bundles: List<MicroAppBundle>): List<FrostCheckpointEntry> =
@@ -6058,6 +6116,8 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         const val EXTRA_OPEN_STUDIO_ROUTE = "open_studio_route"
         const val EXTRA_GLOBAL_THEME = "selfware_global_theme"
         const val EXTRA_SEED_HARDENED_GATE_QA = "selfware_seed_hardened_gate_qa"
+        const val EXTRA_SELFWARE_PREVIEW_SANDBOX = "SELFWARE_PREVIEW_SANDBOX"
+        const val EXTRA_SELFWARE_PREVIEW_SANDBOX_LOWER = "selfware_preview_sandbox"
 
         enum class ShellStudioCategory(
             val wireId: String,
@@ -6231,6 +6291,27 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 is Number -> rawValue.toInt() != 0
                 else -> false
             }
+        }
+
+        internal fun computeNextControlPreviewIntentStates(
+            extrasMap: Map<String, Any?>,
+            applicationFlags: Int
+        ): Pair<Boolean, Boolean> {
+            val rawPreview = extrasMap[EXTRA_CONTROL_PREVIEW_MODE]
+                ?: extrasMap[EXTRA_SELFWARE_PREVIEW_SANDBOX]
+                ?: extrasMap[EXTRA_SELFWARE_PREVIEW_SANDBOX_LOWER]
+            val nextPreview = if (rawPreview != null) {
+                resolveControlPreviewIntentFlag(rawPreview, applicationFlags)
+            } else {
+                false
+            }
+            val rawGate = extrasMap[EXTRA_SEED_HARDENED_GATE_QA]
+            val nextGate = if (rawGate != null) {
+                resolveControlPreviewIntentFlag(rawGate, applicationFlags)
+            } else {
+                false
+            }
+            return nextPreview to nextGate
         }
 
         /**
@@ -6510,6 +6591,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             val airGapHardLock: Boolean,
             val sovereignLanPairingEnabled: Boolean,
             val pairedLanEndpoint: String? = null,
+            val desktopAckVerified: Boolean = false,
             val livePendingApprovals: List<MobilePendingApproval> = emptyList()
         )
 

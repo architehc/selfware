@@ -21,8 +21,10 @@ use thiserror::Error;
 use crate::layout::AppLayoutTemplate;
 use crate::micro_app::{
     check_identifier_field_for_runtime, check_safe_text_for_runtime, compute_local_summary,
-    evaluate_guardrails_with_records, validate_app_id, ExportFormat, MicroAppBundle, MicroAppError,
-    SwlAction, UiNode,
+    evaluate_guardrails_with_records, validate_action_json_depth_and_fields, validate_app_id,
+    ExportFormat, MicroAppBundle, MicroAppError, SwlAction, UiNode,
+    DEFAULT_MAX_RECORDS_PER_COLLECTION, MAX_ACTION_FIELDS, MAX_COLLECTIONS_PER_APP,
+    MAX_STATE_KV_ENTRIES,
 };
 use crate::peripherals::{
     PeripheralCommand, PeripheralInterface, PeripheralPolicyEngine, PeripheralPolicyError,
@@ -318,6 +320,18 @@ pub fn execute_fenced_action_with_peripherals(
     }
 
     let req = &fenced.request;
+    if req.inputs.len() > MAX_ACTION_FIELDS {
+        return Err(RuntimeError::InvalidInput {
+            field: "inputs".to_string(),
+            reason: format!(
+                "action inputs count ({}) exceeds MAX_ACTION_FIELDS ({MAX_ACTION_FIELDS})",
+                req.inputs.len()
+            ),
+        });
+    }
+    for (k, v) in &req.inputs {
+        validate_action_json_depth_and_fields(&format!("inputs.{k}"), v)?;
+    }
     if bundle.id == crate::medical_templates::MedicalTemplateId::ElderEobScamShield.as_str() {
         if let Err(crate::medical_templates::MedicalTemplateError::HalFirewallBlocked {
             target,
@@ -408,6 +422,17 @@ pub fn execute_fenced_action_with_peripherals(
                 record_map.insert("completed".to_string(), Value::Bool(true));
             }
 
+            if !store.records.contains_key(collection)
+                && store.records.len() >= MAX_COLLECTIONS_PER_APP
+            {
+                return Err(RuntimeError::MicroApp(MicroAppError::GuardrailRejected {
+                    rule_id: "max_collections_per_app".to_string(),
+                    reason: format!(
+                        "micro-app '{}' reached MAX_COLLECTIONS_PER_APP ({MAX_COLLECTIONS_PER_APP})",
+                        bundle.id
+                    ),
+                }));
+            }
             let existing_records = store
                 .records
                 .get(collection)
@@ -420,6 +445,24 @@ pub fn execute_fenced_action_with_peripherals(
                 existing_records,
                 None,
             )?;
+            if existing_records.len() >= DEFAULT_MAX_RECORDS_PER_COLLECTION
+                && !bundle.swl_workflow.guardrails.iter().any(|r| {
+                    matches!(
+                        &r.check,
+                        crate::micro_app::GuardrailCheck::MaxRecordsPerCollection {
+                            collection: target,
+                            ..
+                        } if target == collection
+                    )
+                })
+            {
+                return Err(RuntimeError::MicroApp(MicroAppError::GuardrailRejected {
+                    rule_id: "default_max_records_per_collection".to_string(),
+                    reason: format!(
+                        "collection '{collection}' reached default max limit of {DEFAULT_MAX_RECORDS_PER_COLLECTION} records"
+                    ),
+                }));
+            }
 
             store
                 .records
@@ -614,6 +657,15 @@ pub fn execute_fenced_action_with_peripherals(
                     field: value_field.clone(),
                     reason: "SetStateValue requires value_field in inputs".to_string(),
                 })?;
+            if !store.kv.contains_key(key) && store.kv.len() >= MAX_STATE_KV_ENTRIES {
+                return Err(RuntimeError::MicroApp(MicroAppError::GuardrailRejected {
+                    rule_id: "max_state_kv_entries".to_string(),
+                    reason: format!(
+                        "micro-app '{}' reached MAX_STATE_KV_ENTRIES ({MAX_STATE_KV_ENTRIES})",
+                        bundle.id
+                    ),
+                }));
+            }
             store.kv.insert(key.clone(), val);
             store.revision = store.revision.saturating_add(1);
             mutated = true;
@@ -635,6 +687,15 @@ pub fn execute_fenced_action_with_peripherals(
                 .and_then(Value::as_str)
                 .or_else(|| infer_numeric_field(bundle, source_collection, target_metric));
             let val = compute_local_summary(records, numeric_field, *operation);
+            if !store.kv.contains_key(target_metric) && store.kv.len() >= MAX_STATE_KV_ENTRIES {
+                return Err(RuntimeError::MicroApp(MicroAppError::GuardrailRejected {
+                    rule_id: "max_state_kv_entries".to_string(),
+                    reason: format!(
+                        "micro-app '{}' reached MAX_STATE_KV_ENTRIES ({MAX_STATE_KV_ENTRIES})",
+                        bundle.id
+                    ),
+                }));
+            }
             store.kv.insert(target_metric.clone(), Value::from(val));
             store.revision = store.revision.saturating_add(1);
             mutated = true;
@@ -764,6 +825,15 @@ pub fn execute_fenced_action_with_peripherals(
             }
 
             if let Some(state_key) = target_state_key {
+                if !store.kv.contains_key(state_key) && store.kv.len() >= MAX_STATE_KV_ENTRIES {
+                    return Err(RuntimeError::MicroApp(MicroAppError::GuardrailRejected {
+                        rule_id: "max_state_kv_entries".to_string(),
+                        reason: format!(
+                            "micro-app '{}' reached MAX_STATE_KV_ENTRIES ({MAX_STATE_KV_ENTRIES})",
+                            bundle.id
+                        ),
+                    }));
+                }
                 store.kv.insert(
                     state_key.clone(),
                     serde_json::json!({

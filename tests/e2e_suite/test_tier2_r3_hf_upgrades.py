@@ -212,8 +212,6 @@ class TestTier2R3HfUpgrades(unittest.TestCase):
                     "--yes",
                     "--dir",
                     str(dl_dir),
-                    "--simulate-free-disk-mb",
-                    "50000",
                     "--json",
                 ],
                 env=env,
@@ -238,11 +236,11 @@ class TestTier2R3HfUpgrades(unittest.TestCase):
 
     @r1_r4_meta(tier=2, req="R3", feature_id="F6", test_id="T2-R3-F6-02")
     def test_models_download_disk_reserve_4096_mib_violation_fails_closed(self) -> None:
-        """models download with --simulate-free-disk-mb violating 4096 MiB reserve fails closed."""
+        """models download with --simulate-free-disk-mb requires --dry-run and violating 4096 MiB reserve fails closed."""
         with IsolatedEnv("t2_r3_f6_02") as env:
             dl_dir = env.workdir / "dl"
             dl_dir.mkdir(parents=True, exist_ok=True)
-            res = run_cli(
+            live_sim = run_cli(
                 [
                     "models",
                     "download",
@@ -251,11 +249,32 @@ class TestTier2R3HfUpgrades(unittest.TestCase):
                     "--dir",
                     str(dl_dir),
                     "--simulate-free-disk-mb",
+                    "50000",
+                    "--json",
+                ],
+                env=env,
+            )
+            self.assertNotEqual(live_sim.returncode, 0, live_sim.stdout + live_sim.stderr)
+            _assert_typed_refusal(self, live_sim, "Live download with --simulate-free-disk-mb rejected")
+            self.assertIn("simulated_inputs_require_dry_run", live_sim.stdout + live_sim.stderr)
+            self.assertEqual([p for p in dl_dir.iterdir() if p.suffix == ".gguf"], [])
+
+            res = run_cli(
+                [
+                    "models",
+                    "download",
+                    "gemma",
+                    "--yes",
+                    "--dry-run",
+                    "--dir",
+                    str(dl_dir),
+                    "--simulate-free-disk-mb",
                     "4095",
                     "--json",
                 ],
                 env=env,
             )
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
             _assert_typed_refusal(self, res, "Disk reserve < 4096 MiB")
             self.assertIn("4096", res.stdout + res.stderr)
             self.assertEqual([p for p in dl_dir.iterdir() if p.suffix == ".gguf"], [])

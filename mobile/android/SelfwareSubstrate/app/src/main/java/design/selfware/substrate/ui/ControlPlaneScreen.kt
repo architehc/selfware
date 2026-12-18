@@ -81,6 +81,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import design.selfware.substrate.bridge.AirGapTransferPolicyController
+import design.selfware.substrate.bridge.DeviceConditionBridge
 import design.selfware.substrate.bridge.HardwareApprovalAssertion
 import design.selfware.substrate.bridge.MeshRemoteApprovalCard
 import design.selfware.substrate.bridge.SelfwareJsonParser
@@ -1057,7 +1058,7 @@ class RemoteApprovalTransactionCoordinator(
                 requestedDecision = cleanDecision,
                 approvalExpiresAtUnixMs = approval.expiresAtUnixMs,
                 approvalCreatedAtUnixMs = approval.createdAtMs.takeIf { it > 0L },
-                nowUnixMs = nowUnixMs,
+                nowUnixMs = maxOf(nowUnixMs, System.currentTimeMillis()),
                 expectedDeviceId = expectedDeviceId,
                 expectedDesktopPublicKeyHex = expectedDesktopPublicKeyHex,
                 requireDesktopSignature = !expectedDesktopPublicKeyHex.isNullOrBlank()
@@ -1399,7 +1400,7 @@ class ControlPlaneCoordinator(
                     requestedDecision = canonical,
                     approvalExpiresAtUnixMs = approval.expiresAtUnixMs,
                     approvalCreatedAtUnixMs = approval.createdAtMs.takeIf { it > 0L },
-                    nowUnixMs = nowUnixMs,
+                    nowUnixMs = maxOf(nowUnixMs, clockMs()),
                     expectedDeviceId = resolvedExpectedDeviceId,
                     expectedDesktopPublicKeyHex = resolvedExpectedDesktopPk
                 )
@@ -1485,6 +1486,12 @@ class ControlPlaneCoordinator(
  * Turnkey modal overlay wrapper so `MainActivity.kt` can mount the hardened Control Plane
  * with both `DeviceMeshHubClient` live callbacks and segregated preview sandbox support.
  */
+internal fun shouldRenderControlPreviewModeToggle(
+    allowDebugPreviewToggle: Boolean?,
+    isContextDebuggable: Boolean,
+    initialPreviewSandboxMode: Boolean = false
+): Boolean = allowDebugPreviewToggle ?: (isContextDebuggable || initialPreviewSandboxMode)
+
 @Composable
 fun ControlPlaneModalOverlay(
     visible: Boolean,
@@ -1497,7 +1504,8 @@ fun ControlPlaneModalOverlay(
     livePdvrCards: List<PdvrTraceCardModel> = emptyList(),
     liveCheckpoints: List<FrostCheckpointEntry> = emptyList(),
     liveBudget: ControlPlaneBudgetTelemetry = ControlPlaneBudgetTelemetry(),
-    showLocalPreviewSandbox: Boolean = true,
+    showLocalPreviewSandbox: Boolean = false,
+    allowDebugPreviewToggle: Boolean? = null,
     onPollLiveApprovals: (suspend () -> Result<List<MobilePendingApproval>>)? = null,
     onDecideLiveApproval: (suspend (MobilePendingApproval, String) -> TransactionalDecisionOutcome)? = null,
     onAbortActiveOperation: (() -> Int)? = null,
@@ -1566,6 +1574,7 @@ fun ControlPlaneModalOverlay(
                     liveCheckpoints = liveCheckpoints,
                     liveBudget = liveBudget,
                     showLocalPreviewSandbox = showLocalPreviewSandbox,
+                    allowDebugPreviewToggle = allowDebugPreviewToggle,
                     lanSessionKey = lanSessionKey,
                     onPollLiveApprovals = onPollLiveApprovals,
                     onDecideLiveApproval = onDecideLiveApproval,
@@ -1597,7 +1606,8 @@ fun ControlPlaneScreen(
     livePdvrCards: List<PdvrTraceCardModel> = emptyList(),
     liveCheckpoints: List<FrostCheckpointEntry> = emptyList(),
     liveBudget: ControlPlaneBudgetTelemetry = ControlPlaneBudgetTelemetry(),
-    showLocalPreviewSandbox: Boolean = true,
+    showLocalPreviewSandbox: Boolean = false,
+    allowDebugPreviewToggle: Boolean? = null,
     lanSessionKey: ByteArray? = null,
     onPollLiveApprovals: (suspend () -> Result<List<MobilePendingApproval>>)? = null,
     onDecideLiveApproval: (suspend (MobilePendingApproval, String) -> TransactionalDecisionOutcome)? = null,
@@ -1721,8 +1731,13 @@ fun ControlPlaneScreen(
         var isSubmittingDecision by remember { mutableStateOf(false) }
         var blockedBanner by remember { mutableStateOf<String?>(null) }
         var previewSandboxBanner by remember { mutableStateOf<String?>(null) }
-        var expandedCards by remember { mutableStateOf(setOf("pdvr-2")) }
+        var expandedCards by remember { mutableStateOf(emptySet<String>()) }
         var showCheckpoints by remember { mutableStateOf(false) }
+        val effectiveAllowDebugPreviewToggle = shouldRenderControlPreviewModeToggle(
+            allowDebugPreviewToggle = allowDebugPreviewToggle,
+            isContextDebuggable = DeviceConditionBridge.isContextDebuggable(context),
+            initialPreviewSandboxMode = initialPreviewSandboxMode
+        )
 
         val liveLifecycleStates = remember {
             mutableStateMapOf<String, LiveApprovalLifecycleState>().apply {
@@ -1978,36 +1993,38 @@ fun ControlPlaneScreen(
                             }
                         )
 
-                        FilterChip(
-                            selected = previewMode,
-                            onClick = {
-                                SelfwareHaptics.selection(view)
-                                activeSheetApproval = null
-                                coordinator.setPreviewMode(!previewMode)
-                                bumpUi()
-                            },
-                            label = {
-                                Text(
-                                    if (previewMode) "Exit Preview" else "Preview Mode",
-                                    style = SelfwareTypography.MonoBadge
-                                )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                containerColor = SelfwareColors.SurfaceElevated,
-                                labelColor = SelfwareColors.OledTextSecondary,
-                                selectedContainerColor = SelfwareColors.StateApproval.copy(alpha = 0.20f),
-                                selectedLabelColor = SelfwareColors.StateApproval
-                            ),
-                            border = FilterChipDefaults.filterChipBorder(
-                                enabled = true,
+                        if (effectiveAllowDebugPreviewToggle) {
+                            FilterChip(
                                 selected = previewMode,
-                                borderColor = SelfwareColors.OledHairline,
-                                selectedBorderColor = SelfwareColors.StateApproval
-                            ),
-                            modifier = Modifier
-                                .m3TouchTarget()
-                                .testTag("control_preview_mode_toggle")
-                        )
+                                onClick = {
+                                    SelfwareHaptics.selection(view)
+                                    activeSheetApproval = null
+                                    coordinator.setPreviewMode(!previewMode)
+                                    bumpUi()
+                                },
+                                label = {
+                                    Text(
+                                        if (previewMode) "Exit Preview" else "Preview Mode",
+                                        style = SelfwareTypography.MonoBadge
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = SelfwareColors.SurfaceElevated,
+                                    labelColor = SelfwareColors.OledTextSecondary,
+                                    selectedContainerColor = SelfwareColors.StateApproval.copy(alpha = 0.20f),
+                                    selectedLabelColor = SelfwareColors.StateApproval
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = previewMode,
+                                    borderColor = SelfwareColors.OledHairline,
+                                    selectedBorderColor = SelfwareColors.StateApproval
+                                ),
+                                modifier = Modifier
+                                    .m3TouchTarget()
+                                    .testTag("control_preview_mode_toggle")
+                            )
+                        }
                     }
 
                     Text(

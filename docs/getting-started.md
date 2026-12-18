@@ -14,7 +14,7 @@ signature before extracting, and keep the bundled `bin/llama-server` runtime and
 `models/` GGUF weights co-located with `selfware` so offline `selfware boot` and
 `selfware guide` work immediately.
 
-**Linux & macOS:**
+**Linux & macOS** (requires `curl`, `tar`/`unzip`, `sha256sum` or `shasum`, and Sigstore `cosign` v2+ for keyless OIDC signature verification — or pair an explicit `--sha256 <64-hex>` with `--allow-unverified-cosign`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.sh | bash
@@ -24,22 +24,22 @@ Pinned, SHA-256-verified, or custom-directory options:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.sh | bash -s -- \
-  --version v0.9.20 \
+  --version v0.9.21 \
   --sha256 <64-hex-sha256> \
   --install-dir "$HOME/.local/share/selfware" \
   --dry-run
 ```
 
-**Windows (PowerShell, x86_64):**
+**Windows (PowerShell, x86_64)** (requires Windows 10/11 or Windows Server 2019+ `x86_64`, Windows PowerShell 5.1+ or PowerShell 7+ `pwsh`, TLS 1.2 outbound HTTPS to GitHub Releases, built-in `Get-FileHash` & `Expand-Archive` from `Microsoft.PowerShell.Utility` / `Microsoft.PowerShell.Archive`, and Sigstore `cosign.exe` v2+ on `PATH` — or pair an explicit `-Sha256 <64-hex>` with `-AllowUnverifiedCosign`, or use `-AllowUnverified` for air-gapped `-FromArchive` installs without reachable manifests):
 
 ```powershell
 irm https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.ps1 | iex
 ```
 
-Or run locally with explicit parameters:
+Or run locally with explicit parameters (add `-AllowUnverifiedCosign` when `cosign.exe` v2+ is not installed on `PATH`):
 
 ```powershell
-.\scripts\install.ps1 -Version v0.9.20 -Sha256 <64-hex-sha256> -InstallDir "$env:LOCALAPPDATA\selfware" -DryRun
+.\scripts\install.ps1 -Version v0.9.21 -Sha256 <64-hex-sha256> -InstallDir "$env:LOCALAPPDATA\selfware" -DryRun
 ```
 
 ### Compile from source
@@ -126,9 +126,7 @@ Selfware looks for configuration in this order:
 3. `selfware.toml` in the current directory
 4. `~/.config/selfware/config.toml`
 
-If no config file is found, built-in model profile defaults are used. For
-OpenRouter or a local backend, write a config file pointing at it. For
-recommended settings on supported models, see
+If no config file is found, `Config::default()` compiles in `endpoint = "https://llm.selfware.design/v1"` and `model = "deepseek-v4.1-flash"`. For OpenRouter or a local loopback backend, write a config file (or run `selfware boot` / `selfware init`) pointing at it; pass `--offline` (or `SELFWARE_OFFLINE=1`) to enforce strict loopback-only zero internet egress. For recommended settings on supported models, see
 [Built-in Model Profiles](../README.md#built-in-model-profiles).
 
 ### Create your config

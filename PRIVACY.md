@@ -1,6 +1,6 @@
 # Privacy Policy
 
-**Selfware is local-first by default: it runs on your machine, collects zero analytics or usage telemetry, and makes outbound network connections only to endpoints and services you explicitly configure or invoke.**
+**Selfware runs on your machine, collects zero analytics or usage telemetry, and makes outbound network connections only to your active LLM endpoint (or zero external hosts in `--offline` mode) and services you explicitly invoke.**
 
 ## Default Local-First Guarantees
 
@@ -20,8 +20,8 @@
 
 When not running in `--offline` mode, Selfware makes outbound network requests **only** for actions you configure or trigger:
 
-1. **Configured LLM endpoint** — Defaults to local loopback (`http://127.0.0.1:8000/v1` / `http://127.0.0.1:8787/v1`). Prompts and tool context are sent to a remote provider (such as OpenRouter, OpenAI, or an enterprise gateway) only when you explicitly configure a remote `endpoint`.
-2. **Explicit model or runtime downloads** — Commands that fetch local GGUF weights or runtime packs (such as `selfware boot`, `selfware guide --use`, `selfware models pull`, or `selfware init --with-boot-assistant`) download SHA-256-verified artifacts from Hugging Face (`huggingface.co`) or GitHub Releases (`github.com`).
+1. **Active LLM endpoint** — When no config file or `SELFWARE_ENDPOINT` override is present, `Config::default()` points `endpoint` to the hosted Selfware inference endpoint (`https://llm.selfware.design/v1`, `model = "deepseek-v4.1-flash"`, with `[agent] max_iterations = 400`), so running tasks without configuring a local endpoint sends prompts and tool context to `https://llm.selfware.design/v1` (with automatic failover to local FunctionGemma / GGUF if unreachable when `agent.auto_offline_fallback = true`). To keep inference strictly on your machine, configure a local loopback `endpoint` (`http://127.0.0.1:8000/v1`, `http://127.0.0.1:11434/v1`, or `http://127.0.0.1:8787/v1` via `selfware boot`, `selfware init`, or `selfware.toml`) or pass `--offline` / `SELFWARE_OFFLINE=1`.
+2. **Explicit model or runtime downloads** — Commands that fetch local GGUF weights or runtime packs (such as `selfware boot`, `selfware guide --use`, `selfware models download`, or `selfware init --with-boot-assistant`) download SHA-256-verified artifacts from Hugging Face (`huggingface.co`) or GitHub Releases (`github.com`).
 3. **Explicitly configured MCP servers & network tools** — Remote MCP servers you configure and network-capable agent tools (`http_request`, `web_search`, `browser_*`) connect to external hosts only when invoked under your active execution-mode, permission, and SSRF-guardrail policy.
 4. **Explicitly configured OTLP collector** — Only if you set `OTEL_EXPORTER_OTLP_ENDPOINT` / OTLP telemetry export.
 
@@ -29,8 +29,8 @@ When not running in `--offline` mode, Selfware makes outbound network requests *
 
 Passing `--offline` (or setting `SELFWARE_OFFLINE=1` or `[agent] offline_mode = true`) enforces **loopback-only zero internet egress**:
 
-- Only loopback endpoints (`127.0.0.1`, `::1`, `localhost`) are permitted.
-- All non-loopback LLM requests, Hugging Face / runtime downloads, remote endpoint probes, and non-loopback OTLP exports fail closed before DNS resolution or socket connection (`offline_egress_blocked`).
+- Only loopback endpoints (`127.0.0.1`, `::1`, `localhost`) are permitted, activating local FunctionGemma / GGUF fallback when no local server is configured.
+- All non-loopback LLM requests (including the default hosted `https://llm.selfware.design/v1` endpoint), Hugging Face / runtime downloads, remote endpoint probes, and non-loopback OTLP exports fail closed before DNS resolution or socket connection (`offline_egress_blocked`).
 
 ## Encryption at Rest
 

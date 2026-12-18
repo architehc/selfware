@@ -6,7 +6,6 @@
 
 use crate::safety::git_exec::{GitScope, SanitizedGitExt};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -267,17 +266,39 @@ pub fn emit_event(event: &HeadlessEvent) {
     }
 }
 
+/// Emit the final session result as JSON to `writer`, returning `Err` if
+/// serialization, validation, `writeln!`, or `flush()` fails.
+pub fn try_emit_result_to<W: std::io::Write>(
+    mut writer: W,
+    result: &SessionResult,
+    grounding: Option<&crate::agent::citation_check::GroundingStatus>,
+) -> anyhow::Result<String> {
+    let json = session_result_json(result, grounding)
+        .and_then(validated_jsonl_line)
+        .ok_or_else(|| anyhow::anyhow!("failed to serialize headless structured session result"))?;
+    writeln!(writer, "{json}")?;
+    writer.flush()?;
+    Ok(json)
+}
+
+/// Emit the final session result as JSON to stdout, returning `Err` on
+/// serialization, `writeln!`, or `flush()` failure.
+pub fn try_emit_result(
+    result: &SessionResult,
+    grounding: Option<&crate::agent::citation_check::GroundingStatus>,
+) -> anyhow::Result<String> {
+    let stdout = std::io::stdout();
+    try_emit_result_to(stdout.lock(), result, grounding)
+}
+
 /// Emit the final session result as JSON to stdout, with the citation
 /// check attached as `grounding` when one ran (see [`session_result_json`]).
+/// Returns `None` if serialization, `writeln!`, or `flush()` fails.
 pub fn emit_result(
     result: &SessionResult,
     grounding: Option<&crate::agent::citation_check::GroundingStatus>,
 ) -> Option<String> {
-    let json = session_result_json(result, grounding).and_then(validated_jsonl_line)?;
-    let stdout = std::io::stdout();
-    let mut lock = stdout.lock();
-    let _ = writeln!(lock, "{}", json);
-    Some(json)
+    try_emit_result(result, grounding).ok()
 }
 
 /// Serialize a [`SessionResult`] with the run's deterministic citation check
@@ -593,12 +614,15 @@ pub struct JsonlProgressEmitter {
     /// Pending assistant text not yet written; the mutex also serializes
     /// every stdout write of this stream.
     text: Arc<Mutex<String>>,
+    /// First stdout write/flush I/O error observed during streaming.
+    io_error: Arc<Mutex<Option<std::io::Error>>>,
 }
 
 impl JsonlProgressEmitter {
     pub fn new() -> Self {
         Self {
             text: Arc::new(Mutex::new(String::new())),
+            io_error: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -609,6 +633,7 @@ impl JsonlProgressEmitter {
     pub fn text_emitter(&self, inner: Arc<dyn EventEmitter>) -> StreamJsonTextEmitter {
         StreamJsonTextEmitter {
             text: Arc::clone(&self.text),
+            io_error: Arc::clone(&self.io_error),
             inner,
         }
     }
@@ -617,7 +642,21 @@ impl JsonlProgressEmitter {
     /// object).
     pub fn flush_text(&self) {
         let mut pending = self.text.lock().unwrap_or_else(|e| e.into_inner());
-        write_pending_text(&mut pending, true);
+        write_pending_text(&mut pending, true, &self.io_error);
+    }
+
+    /// Return and clear any stdout write or flush error latched during this run.
+    pub fn take_io_error(&self) -> anyhow::Result<()> {
+        let mut guard = self.io_error.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.take() {
+            Some(err) => Err(anyhow::Error::new(err).context("stream-json stdout write failed")),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_line_to_for_test<W: std::io::Write>(&self, writer: W, line: &str) {
+        write_jsonl_line_latching_error(writer, line, &self.io_error);
     }
 }
 
@@ -651,16 +690,34 @@ pub fn text_delta_ready(pending: &str, force: bool) -> usize {
 
 /// Write the due part of `pending` as one `text_delta` line (caller holds
 /// the stream lock) and drop it from the buffer.
-fn write_pending_text(pending: &mut String, force: bool) {
+fn write_jsonl_line_latching_error<W: std::io::Write>(
+    mut writer: W,
+    line: &str,
+    io_error: &Mutex<Option<std::io::Error>>,
+) {
+    {
+        let guard = io_error.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
+            return;
+        }
+    }
+    if let Err(err) = writeln!(writer, "{line}").and_then(|()| writer.flush()) {
+        let mut guard = io_error.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(err);
+        }
+    }
+}
+
+fn write_pending_text(pending: &mut String, force: bool, io_error: &Mutex<Option<std::io::Error>>) {
     let n = text_delta_ready(pending, force);
     if n == 0 {
         return;
     }
     let chunk: String = pending.drain(..n).collect();
     if let Some(line) = text_delta_line(&chunk).and_then(validated_jsonl_line) {
-        let mut stdout = std::io::stdout().lock();
-        let _ = writeln!(stdout, "{}", line);
-        let _ = stdout.flush();
+        let stdout = std::io::stdout();
+        write_jsonl_line_latching_error(stdout.lock(), &line, io_error);
     }
 }
 
@@ -670,6 +727,7 @@ fn write_pending_text(pending: &mut String, force: bool) {
 /// double the stream's volume.
 pub struct StreamJsonTextEmitter {
     text: Arc<Mutex<String>>,
+    io_error: Arc<Mutex<Option<std::io::Error>>>,
     inner: Arc<dyn EventEmitter>,
 }
 
@@ -680,10 +738,10 @@ impl EventEmitter for StreamJsonTextEmitter {
             match &event {
                 AgentEvent::AssistantDelta { text } => {
                     pending.push_str(text);
-                    write_pending_text(&mut pending, false);
+                    write_pending_text(&mut pending, false, &self.io_error);
                 }
                 // Anything else marks a boundary: the text so far is complete.
-                _ => write_pending_text(&mut pending, true),
+                _ => write_pending_text(&mut pending, true, &self.io_error),
             }
         }
         self.inner.emit(event);
@@ -692,7 +750,7 @@ impl EventEmitter for StreamJsonTextEmitter {
     fn emit_terminal(&self, event: AgentEvent) {
         {
             let mut pending = self.text.lock().unwrap_or_else(|e| e.into_inner());
-            write_pending_text(&mut pending, true);
+            write_pending_text(&mut pending, true, &self.io_error);
         }
         self.inner.emit_terminal(event);
     }
@@ -833,11 +891,63 @@ impl ProgressEmitter for JsonlProgressEmitter {
         if let Some(line) = Self::event_json_line(event).and_then(validated_jsonl_line) {
             let mut pending = self.text.lock().unwrap_or_else(|e| e.into_inner());
             // Text streamed before this event belongs before it.
-            write_pending_text(&mut pending, true);
-            let mut stdout = std::io::stdout().lock();
-            let _ = writeln!(stdout, "{}", line);
-            let _ = stdout.flush();
+            write_pending_text(&mut pending, true, &self.io_error);
+            let stdout = std::io::stdout();
+            write_jsonl_line_latching_error(stdout.lock(), &line, &self.io_error);
         }
+    }
+}
+
+#[cfg(test)]
+mod audit18_io_error_tests {
+    use super::*;
+
+    struct FailingWriter;
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("simulated ENOSPC"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn jsonl_progress_emitter_and_try_emit_result_propagate_stdout_write_errors() {
+        let emitter = JsonlProgressEmitter::new();
+        assert!(emitter.take_io_error().is_ok());
+
+        emitter.write_line_to_for_test(FailingWriter, r#"{"event":"step_started"}"#);
+        let err = emitter
+            .take_io_error()
+            .expect_err("latched stdout error must surface");
+        assert!(format!("{err:#}").contains("simulated ENOSPC"));
+        assert!(emitter.take_io_error().is_ok());
+
+        let result = SessionResult {
+            session_id: "io-err-test".to_string(),
+            exit_status: 0,
+            stop_reason: "completed".to_string(),
+            num_turns: 1,
+            patch_bytes: 0,
+            patch_lines: 0,
+            usage: TokenUsage::default(),
+            model: "test".to_string(),
+            duration_ms: 1,
+            failure_mode: None,
+            artifact_dir: None,
+            outcome: "completed".to_string(),
+            files_changed: 0,
+            patch_baseline: "head".to_string(),
+            answer: None,
+            requirements_audit: None,
+            partial: None,
+            resources: None,
+            task_edited: None,
+            review_coverage: None,
+            done_check: None,
+        };
+        assert!(try_emit_result_to(FailingWriter, &result, None).is_err());
     }
 }
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import pathlib
 import re
@@ -318,10 +319,16 @@ def parse_wave20_logs(log_texts: Sequence[str]) -> Dict[str, Any]:
     receipts: List[Dict[str, Any]] = []
     seen_cases: set[str] = set()
 
+    instr_marker = RECEIPT_MARKER[:-1] + "=" if RECEIPT_MARKER.endswith(":") else RECEIPT_MARKER + "="
     for line in combined.splitlines():
-        if RECEIPT_MARKER not in line:
+        matched_marker = (
+            RECEIPT_MARKER
+            if RECEIPT_MARKER in line
+            else (instr_marker if instr_marker in line else None)
+        )
+        if matched_marker is None:
             continue
-        raw_json = line.split(RECEIPT_MARKER, 1)[1].strip()
+        raw_json = line.split(matched_marker, 1)[1].strip()
         end_brace = raw_json.rfind("}")
         if end_brace > 0:
             raw_json = raw_json[: end_brace + 1]
@@ -782,6 +789,44 @@ def build_wave20_summary(
         if isinstance(coverage_plan, Mapping)
         else []
     )
+    sessions_summary: List[Dict[str, Any]] = []
+    tot_executed = 0
+    tot_passed = 0
+    tot_failed = 0
+    for r in records:
+        st = str(r.get("session_status") or r.get("status") or "").lower()
+        assertions_map = r.get("assertions")
+        bool_vals = (
+            [v for v in assertions_map.values() if isinstance(v, bool)]
+            if isinstance(assertions_map, Mapping)
+            else []
+        )
+        viol_cnt = len(r.get("violations") or [])
+        if bool_vals:
+            ex_c = len(bool_vals)
+            false_c = sum(1 for v in bool_vals if v is False)
+            if st == "passed" and viol_cnt == 0 and false_c == 0 and r.get("all_wave20_assertions_verified") is True:
+                pa_c, fa_c = ex_c, 0
+            else:
+                fa_c = max(1, false_c, min(ex_c, viol_cnt))
+                pa_c = max(0, ex_c - fa_c)
+        else:
+            ex_c, pa_c, fa_c = 0, 0, (1 if st == "failed" else 0)
+        tot_executed += ex_c
+        tot_passed += pa_c
+        tot_failed += fa_c
+        sessions_summary.append(
+            {
+                "device_key": r.get("device_key"),
+                "platform": r.get("platform"),
+                "session_id": r.get("session_id"),
+                "status": r.get("session_status") or r.get("status"),
+                "executed_tests": ex_c,
+                "passed_tests": pa_c,
+                "failed_tests": fa_c,
+            }
+        )
+
     return {
         "schema_version": SCHEMA_VERSION,
         "suite": SUITE_NAME,
@@ -789,6 +834,9 @@ def build_wave20_summary(
         "mode": mode,
         "execution_scope": "ui_and_visual_contract_only_no_bundled_gguf_live_inference",
         "trust_state": trust_state,
+        "executed_tests": tot_executed,
+        "passed_tests": tot_passed,
+        "failed_tests": tot_failed,
         "batch_size": batch_size,
         "expected_milestones_per_device": len(EXPECTED_WAVE20_MILESTONES),
         "expected_milestones": list(EXPECTED_WAVE20_MILESTONES),
@@ -803,7 +851,186 @@ def build_wave20_summary(
             suite_visual_audit.get("verdict") if isinstance(suite_visual_audit, Mapping) else None
         ),
         "builds": list(builds),
+        "sessions": sessions_summary,
         "devices": list(records),
+    }
+
+
+def render_wave20_master_board(
+    device_records: Sequence[Mapping[str, Any]],
+    output_path: pathlib.Path,
+    *,
+    mode: str,
+    timestamp_utc: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Compose pure-Python stdlib 8-column PNG contact sheet (`wave20_continuous_master_board.png`)."""
+    ts = timestamp_utc or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    cols_per_device = len(EXPECTED_WAVE20_MILESTONES)
+    tile_w, tile_h = 220, 360
+    pad_x, pad_y = 14, 16
+    row_header_h = 44
+    row_h = row_header_h + tile_h + 36
+    margin_x = 24
+    header_h = 114
+    width = margin_x * 2 + cols_per_device * tile_w + (cols_per_device - 1) * pad_x
+    rows = max(1, len(device_records))
+    height = header_h + rows * (row_h + pad_y) + 48
+
+    bg = (11, 15, 22)
+    panel = (20, 26, 36)
+    tile_bg = (28, 36, 48)
+    border = (78, 104, 142)
+    fg = (241, 245, 249)
+    muted = (160, 174, 192)
+    green = (45, 200, 148)
+    amber = (232, 182, 78)
+    rose = (232, 102, 98)
+
+    c = wave9._Canvas(width, height, bg)
+    c.fill_rect(margin_x, 18, width - margin_x, 98, panel)
+    c.stroke_rect(margin_x, 18, width - margin_x, 98, border, t=1)
+    expected_total_frames = len(device_records) * cols_per_device
+    title_str = (
+        f"SELFWARE WAVE 20 CONTINUOUS REAL-DEVICE VISUAL BOARD: "
+        f"{len(device_records)} DEVICES ({expected_total_frames} FRAMES)"
+    )
+    c.draw_text(
+        margin_x + 18,
+        30,
+        title_str,
+        fg,
+        scale=2,
+        max_px=width - 80,
+    )
+    pass_cnt = sum(
+        1
+        for r in device_records
+        if str(r.get("session_status") or r.get("status") or "").lower() == "passed"
+    )
+    zero_cnt = sum(1 for r in device_records if r.get("zero_egress_verified"))
+    total_shots = sum(
+        len([p for p in (r.get("screenshot_paths") or []) if pathlib.Path(p).is_file()])
+        for r in device_records
+    )
+    sub = (
+        f"MODE: {mode.upper()} | {pass_cnt}/{len(device_records)} PASS | "
+        f"FRAMES: {total_shots}/{expected_total_frames} | "
+        f"0 B EGRESS: {zero_cnt}/{len(device_records)} | {ts}"
+    )
+    all_green = bool(
+        device_records and pass_cnt == len(device_records) and zero_cnt == len(device_records)
+    )
+    c.draw_text(
+        margin_x + 18,
+        64,
+        sub,
+        green if all_green else amber,
+        scale=2,
+        max_px=width - 80,
+    )
+
+    for r_idx, rec in enumerate(device_records):
+        ry = header_h + r_idx * (row_h + pad_y)
+        c.fill_rect(margin_x, ry, width - margin_x, ry + row_h, panel)
+        c.stroke_rect(margin_x, ry, width - margin_x, ry + row_h, border, t=1)
+
+        dev_label = str(rec.get("device_key") or rec.get("resolved_device") or "UNKNOWN")
+        plat = str(rec.get("platform") or "").upper()
+        ff = str(rec.get("form_factor") or "phone").upper()
+        st = str(rec.get("session_status") or rec.get("status") or "planned").upper()
+        st_col = green if st == "PASSED" else (rose if st == "FAILED" else amber)
+        luma_delta = rec.get("day_night_luma_delta")
+        luma_str = f" | D-N dLUMA={luma_delta}" if luma_delta is not None else ""
+        c.draw_text(
+            margin_x + 16,
+            ry + 14,
+            f"{plat} ({ff}) | {dev_label}{luma_str}",
+            fg,
+            scale=2,
+            max_px=width - 520,
+        )
+        shots = [
+            pathlib.Path(p)
+            for p in (rec.get("screenshot_paths") or [])
+            if pathlib.Path(p).is_file()
+        ]
+        eg_txt = "0 B EGRESS" if rec.get("zero_egress_verified") else "EGRESS PENDING"
+        c.draw_text(
+            width - margin_x - 420,
+            ry + 14,
+            f"{st} | {len(shots)}/{cols_per_device} PNGS | {eg_txt}",
+            st_col,
+            scale=2,
+            max_px=404,
+        )
+
+        by_stem = {sp.stem.lower(): sp for sp in shots}
+        for col_idx, expected_name in enumerate(EXPECTED_WAVE20_MILESTONES):
+            tx = margin_x + col_idx * (tile_w + pad_x)
+            ty = ry + row_header_h
+            c.fill_rect(tx, ty, tx + tile_w, ty + tile_h, tile_bg)
+            c.stroke_rect(tx, ty, tx + tile_w, ty + tile_h, border, t=1)
+
+            sp = by_stem.get(expected_name.lower())
+            if sp is not None:
+                try:
+                    decoded = wave9.crop_black_pillarbox(
+                        wave9.decode_png_bytes(sp.read_bytes())
+                    )
+                    scale_fit = min((tile_w - 8) / decoded.width, (tile_h - 8) / decoded.height)
+                    nw = max(1, int(round(decoded.width * scale_fit)))
+                    nh = max(1, int(round(decoded.height * scale_fit)))
+                    thumb = wave9.resize_rgb_image(decoded, nw, nh)
+                    ox = tx + (tile_w - nw) // 2
+                    oy = ty + (tile_h - nh) // 2
+                    c.blit(ox, oy, thumb)
+                except Exception:
+                    c.draw_text(
+                        tx + 12,
+                        ty + tile_h // 2,
+                        "DECODE ERR",
+                        rose,
+                        scale=1,
+                        max_px=tile_w - 24,
+                    )
+            else:
+                placeholder = "PLANNED" if mode == "dry_run" else "MISSING"
+                c.draw_text(
+                    tx + 28,
+                    ty + tile_h // 2,
+                    placeholder,
+                    muted if mode == "dry_run" else rose,
+                    scale=2,
+                    max_px=tile_w - 40,
+                )
+            short_label = expected_name.replace("_v0920_", "_")
+            c.draw_text(
+                tx + 6,
+                ty + tile_h + 10,
+                short_label,
+                muted,
+                scale=1,
+                max_px=tile_w - 12,
+            )
+
+    c.draw_text(
+        margin_x,
+        height - 30,
+        f"SCHEMA {SCHEMA_VERSION} | BATCH_SIZE <= {MAX_CONCURRENT_SESSIONS} | 8 WAVE-20 MILESTONES | 0 B EGRESS",
+        muted,
+        scale=2,
+        max_px=width - 2 * margin_x,
+    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    png_bytes = c.to_png_bytes()
+    output_path.write_bytes(png_bytes)
+    w_chk, h_chk = wave9.inspect_png_header(png_bytes)
+    return {
+        "path": str(output_path),
+        "width": w_chk,
+        "height": h_chk,
+        "size_bytes": len(png_bytes),
+        "sha256": hashlib.sha256(png_bytes).hexdigest(),
     }
 
 
@@ -1000,7 +1227,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         merged_records[wave9.normalize_device_key(str(rec["device_key"]))] = rec
     ordered_records = list(merged_records.values())
 
-    wave18.render_wave18_master_board(
+    render_wave20_master_board(
         ordered_records,
         args.output_dir / MASTER_BOARD_FILENAME,
         mode="live",

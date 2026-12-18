@@ -63,6 +63,13 @@ pub enum GrammarMaskError {
         /// 1-based decode step index.
         step: usize,
     },
+    /// Model backend does not implement logit-level constrained decoding when a grammar mask was required.
+    UnsupportedModel {
+        /// Model identifier of the engine that lacked grammar-mask support.
+        model_id: String,
+        /// GGUF architecture family of the engine.
+        architecture: String,
+    },
 }
 
 impl fmt::Display for GrammarMaskError {
@@ -84,6 +91,15 @@ impl fmt::Display for GrammarMaskError {
                 write!(
                     f,
                     "grammar mask produced an empty allowed finite token set at step {step}"
+                )
+            }
+            Self::UnsupportedModel {
+                model_id,
+                architecture,
+            } => {
+                write!(
+                    f,
+                    "model `{model_id}` (architecture `{architecture}`) does not support logit-level grammar masking"
                 )
             }
         }
@@ -2851,7 +2867,7 @@ impl FunctionGemmaCallGrammarMask {
         !self.desynced && self.state.is_eog_allowed(&self.policy())
     }
 
-    /// Returns `true` if a fail-open step emitted bytes outside the grammar.
+    /// Returns `true` if grammar masking failed or encountered an out-of-grammar transition.
     #[inline]
     pub fn is_desynced(&self) -> bool {
         self.desynced
@@ -2934,26 +2950,28 @@ impl FunctionGemmaCallGrammarMask {
         }
     }
 
+    fn record_desync(&mut self, detail: impl Into<String>) {
+        self.desynced = true;
+        if self.mask_error.is_none() {
+            self.mask_error = Some(GrammarMaskError::Desynced {
+                step: self.stats.total_steps,
+                detail: detail.into(),
+            });
+        }
+    }
+
     /// Advance the grammar automaton by a sampled vocabulary token ID.
     pub fn advance_token(&mut self, token_id: u32) -> bool {
         if self.desynced {
-            if self.mask_error.is_none() {
-                self.mask_error = Some(GrammarMaskError::Desynced {
-                    step: self.stats.total_steps,
-                    detail: "grammar mask already desynced".to_string(),
-                });
-            }
+            self.record_desync("grammar mask already desynced");
             return false;
         }
         let idx = token_id as usize;
         if idx >= self.vocab.meta.len() {
-            self.desynced = true;
-            if self.mask_error.is_none() {
-                self.mask_error = Some(GrammarMaskError::Desynced {
-                    step: self.stats.total_steps,
-                    detail: format!("token_id {token_id} out of vocab bounds"),
-                });
-            }
+            self.record_desync(format!(
+                "sampled token_id {token_id} out of vocabulary range {}",
+                self.vocab.meta.len()
+            ));
             return false;
         }
         let m = self.vocab.meta[idx];
@@ -2961,13 +2979,7 @@ impl FunctionGemmaCallGrammarMask {
             if self.is_complete() {
                 return true;
             }
-            self.desynced = true;
-            if self.mask_error.is_none() {
-                self.mask_error = Some(GrammarMaskError::Desynced {
-                    step: self.stats.total_steps,
-                    detail: "sampled EOG token before terminal grammar state".to_string(),
-                });
-            }
+            self.record_desync("sampled EOG token before grammar reached a valid terminal state");
             return false;
         }
         let bytes = self.vocab.token_bytes(token_id);
@@ -2991,13 +3003,10 @@ impl FunctionGemmaCallGrammarMask {
             self.state = next;
             true
         } else {
-            self.desynced = true;
-            if self.mask_error.is_none() {
-                self.mask_error = Some(GrammarMaskError::Desynced {
-                    step: self.stats.total_steps,
-                    detail: format!("token_id {token_id} violated constrained grammar"),
-                });
-            }
+            self.record_desync(format!(
+                "token_id {token_id} ({:?}) violated constrained grammar",
+                String::from_utf8_lossy(bytes)
+            ));
             false
         }
     }
@@ -3006,6 +3015,7 @@ impl FunctionGemmaCallGrammarMask {
     /// `` `<start_function_call>call:` `` prompt prefix).
     pub fn advance_bytes(&mut self, bytes: &[u8]) -> bool {
         if self.desynced {
+            self.record_desync("grammar mask already desynced");
             return false;
         }
         let policy = self.policy();
@@ -3014,50 +3024,117 @@ impl FunctionGemmaCallGrammarMask {
             self.state = next;
             true
         } else {
-            self.desynced = true;
-            if self.mask_error.is_none() {
-                self.mask_error = Some(GrammarMaskError::Desynced {
-                    step: self.stats.total_steps,
-                    detail: "primed bytes violated constrained grammar".to_string(),
-                });
-            }
+            self.record_desync(format!(
+                "primed byte prefix ({:?}) violated constrained grammar",
+                String::from_utf8_lossy(bytes)
+            ));
             false
         }
     }
 
-    /// Per-step logit-mask hook: advances parser state with `last_sampled` (when `Some`),
-    /// then masks `logits` in place for the current state.
-    pub fn apply_logits(&mut self, logits: &mut [f32], last_sampled: Option<u32>) {
+    /// Fail-closed per-step logit-mask hook: advances parser state with `last_sampled`
+    /// (when `Some`), then masks `logits` in place, returning `Err(GrammarMaskError)`
+    /// and zeroing all finite logits (`-inf`) on any desync, non-finite input logits,
+    /// or empty allowed token set.
+    pub fn apply_logits_checked(
+        &mut self,
+        logits: &mut [f32],
+        last_sampled: Option<u32>,
+    ) -> std::result::Result<(), GrammarMaskError> {
         if let Some(prev_tok) = last_sampled {
-            let _ = self.advance_token(prev_tok);
+            if !self.advance_token(prev_tok) {
+                logits.fill(f32::NEG_INFINITY);
+                let err = self
+                    .mask_error
+                    .clone()
+                    .unwrap_or_else(|| GrammarMaskError::Desynced {
+                        step: self.stats.total_steps,
+                        detail: format!("failed advancing grammar on token {prev_tok}"),
+                    });
+                self.mask_error = Some(err.clone());
+                return Err(err);
+            }
         }
-        self.mask_logits_for_current_state(logits);
+        self.mask_logits_for_current_state_checked(logits)
     }
 
-    /// Mask `logits` in place for the current grammar state, setting forbidden token
-    /// logits to `f32::NEG_INFINITY` with an automatic fail-open guard.
+    /// Per-step logit-mask hook compatible with infallible engine callbacks.
+    ///
+    /// Fails closed (never leaves unconstrained content tokens finite!): on mask
+    /// failure, records [`Self::mask_error`], masks all content tokens to `-inf`,
+    /// and leaves only an EOG sentinel token finite so external decode loops halt
+    /// immediately on the failing step before `execute_model_generation` surfaces
+    /// [`NativeInferenceError::GrammarMaskFailed`].
+    pub fn apply_logits(&mut self, logits: &mut [f32], last_sampled: Option<u32>) {
+        if self.apply_logits_checked(logits, last_sampled).is_err() {
+            if let Some(&eog) = self
+                .vocab
+                .eog_ids
+                .first()
+                .filter(|&&id| (id as usize) < logits.len())
+            {
+                logits[eog as usize] = 0.0;
+            }
+        }
+    }
+
+    /// Mask `logits` in place for the current grammar state, failing closed on any
+    /// desync, non-finite logits, or empty allowed token set.
     pub fn mask_logits_for_current_state(&mut self, logits: &mut [f32]) {
+        let _ = self.mask_logits_for_current_state_checked(logits);
+    }
+
+    /// Fail-closed logit masking for the current grammar state: sets all forbidden
+    /// token logits to `f32::NEG_INFINITY` and returns `Err(GrammarMaskError)`
+    /// (with `logits` filled with `-inf`) instead of ever failing open.
+    pub fn mask_logits_for_current_state_checked(
+        &mut self,
+        logits: &mut [f32],
+    ) -> std::result::Result<(), GrammarMaskError> {
         self.stats.total_steps += 1;
-        if self.desynced || logits.is_empty() {
-            return;
+        let step = self.stats.total_steps;
+
+        if self.desynced {
+            let err = self
+                .mask_error
+                .clone()
+                .unwrap_or_else(|| GrammarMaskError::Desynced {
+                    step,
+                    detail: "grammar mask already desynced".to_string(),
+                });
+            self.mask_error = Some(err.clone());
+            logits.fill(f32::NEG_INFINITY);
+            return Err(err);
         }
 
         let vocab_len = logits.len().min(self.vocab.vocab_size());
-        if vocab_len == 0 {
-            return;
+        if logits.is_empty() || vocab_len == 0 {
+            let err = GrammarMaskError::EmptyLogits { step };
+            self.desynced = true;
+            self.mask_error = Some(err.clone());
+            logits.fill(f32::NEG_INFINITY);
+            return Err(err);
         }
 
         let mut top1_idx = 0usize;
         let mut top1_val = f32::NEG_INFINITY;
+        let mut saw_invalid_nonfinite = false;
         for (i, &v) in logits[..vocab_len].iter().enumerate() {
+            if v.is_nan() || v == f32::INFINITY {
+                saw_invalid_nonfinite = true;
+                break;
+            }
             if v > top1_val {
                 top1_val = v;
                 top1_idx = i;
             }
         }
-        if !top1_val.is_finite() {
-            self.stats.fail_open_steps += 1;
-            return;
+        if saw_invalid_nonfinite || !top1_val.is_finite() {
+            let err = GrammarMaskError::NonFiniteLogits { step };
+            self.desynced = true;
+            self.mask_error = Some(err.clone());
+            logits.fill(f32::NEG_INFINITY);
+            return Err(err);
         }
 
         if matches!(self.state.phase, FgPhase::InToolName { .. }) {
@@ -3080,8 +3157,11 @@ impl FunctionGemmaCallGrammarMask {
                 idx < vocab_len && logits[idx].is_finite()
             });
             if !any_eog_finite {
-                self.stats.fail_open_steps += 1;
-                return;
+                let err = GrammarMaskError::EmptyAllowedSet { step };
+                self.desynced = true;
+                self.mask_error = Some(err.clone());
+                logits.fill(f32::NEG_INFINITY);
+                return Err(err);
             }
             let padded_beat_top1 = logits[vocab_len..].iter().any(|&v| v > top1_val);
             let top1_is_eog = self.vocab.eog_ids.contains(&(top1_idx as u32));
@@ -3105,7 +3185,7 @@ impl FunctionGemmaCallGrammarMask {
             if !top1_is_eog || padded_beat_top1 {
                 self.stats.top1_overrides += 1;
             }
-            return;
+            return Ok(());
         }
 
         let words_needed = vocab_len.div_ceil(64);
@@ -3116,18 +3196,28 @@ impl FunctionGemmaCallGrammarMask {
 
         {
             let policy = self.policy();
-            let require_terminal_chip_step = match self.state.phase {
+            let remaining_chip_steps_after = match self.state.phase {
                 FgPhase::FastChip { tokens_used, .. } => {
                     let max_tok = policy.fast_chip_max_tokens.unwrap_or(2);
-                    tokens_used.saturating_add(1) >= max_tok
+                    Some(max_tok.saturating_sub(tokens_used.saturating_add(1)))
                 }
-                _ => false,
+                _ => None,
             };
 
             let token_is_valid = |tid: u32| -> bool {
                 let mut next = self.state;
-                next.feed_bytes(self.vocab.token_bytes(tid), &policy)
-                    && (!require_terminal_chip_step || next.is_eog_allowed(&policy))
+                if !next.feed_bytes(self.vocab.token_bytes(tid), &policy) {
+                    return false;
+                }
+                match remaining_chip_steps_after {
+                    None => true,
+                    Some(0) => next.is_eog_allowed(&policy),
+                    Some(1) => {
+                        next.is_eog_allowed(&policy)
+                            || self.fast_chip_has_one_token_completion(&next, vocab_len, &policy)
+                    }
+                    Some(_) => true,
+                }
             };
 
             if self.state.is_plain_escape_body_ready() {
@@ -3191,8 +3281,11 @@ impl FunctionGemmaCallGrammarMask {
         }
 
         if !any_finite_allowed {
-            self.stats.fail_open_steps += 1;
-            return;
+            let err = GrammarMaskError::EmptyAllowedSet { step };
+            self.desynced = true;
+            self.mask_error = Some(err.clone());
+            logits.fill(f32::NEG_INFINITY);
+            return Err(err);
         }
 
         let padded_had_finite = logits[vocab_len..].iter().any(|v| v.is_finite());
@@ -3212,6 +3305,7 @@ impl FunctionGemmaCallGrammarMask {
         if !top1_kept || padded_beat_top1 {
             self.stats.top1_overrides += 1;
         }
+        Ok(())
     }
 
     fn narrow_candidate_first_bytes(&self, policy: &FgGrammarPolicy<'_>) -> Option<Vec<u8>> {
@@ -3273,6 +3367,70 @@ impl FunctionGemmaCallGrammarMask {
             }
             _ => None,
         }
+    }
+
+    /// Check whether a non-terminal `FastChip` prefix state can reach a valid
+    /// terminal chip state (`is_eog_allowed`) in a single additional token, preventing
+    /// step-0 subword prefixes from dead-ending on step 1 of a 2-token budget.
+    fn fast_chip_has_one_token_completion(
+        &self,
+        after_first: &FgCallGrammarState,
+        vocab_len: usize,
+        policy: &FgGrammarPolicy<'_>,
+    ) -> bool {
+        let FgPhase::FastChip {
+            len,
+            escape_close_pos,
+            finished,
+            ..
+        } = after_first.phase
+        else {
+            return false;
+        };
+        if finished || after_first.is_eog_allowed(policy) {
+            return true;
+        }
+        if escape_close_pos > 0 {
+            let idx = escape_close_pos as usize;
+            if idx >= FG_ESCAPE_TAG.len() {
+                return false;
+            }
+            let needed = &FG_ESCAPE_TAG[idx..];
+            return self.vocab.tokens_by_first_byte[needed[0] as usize]
+                .iter()
+                .any(|&tid| {
+                    (tid as usize) < vocab_len && self.vocab.token_bytes(tid) == needed && {
+                        let mut s2 = *after_first;
+                        s2.feed_bytes(needed, policy) && s2.is_eog_allowed(policy)
+                    }
+                });
+        }
+        let cur = &after_first.ident_buf[..len as usize];
+        for allowed in policy.allowed_names {
+            if allowed.len() > cur.len() && allowed.starts_with(cur) {
+                let rem = &allowed[cur.len()..];
+                let mut rem_with_esc = Vec::with_capacity(rem.len() + FG_ESCAPE_TAG.len());
+                rem_with_esc.extend_from_slice(rem);
+                rem_with_esc.extend_from_slice(FG_ESCAPE_TAG);
+                let found = self.vocab.tokens_by_first_byte[rem[0] as usize]
+                    .iter()
+                    .any(|&tid| {
+                        if (tid as usize) >= vocab_len {
+                            return false;
+                        }
+                        let tb = self.vocab.token_bytes(tid);
+                        if tb != rem && tb != rem_with_esc.as_slice() {
+                            return false;
+                        }
+                        let mut s2 = *after_first;
+                        s2.feed_bytes(tb, policy) && s2.is_eog_allowed(policy)
+                    });
+                if found {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 

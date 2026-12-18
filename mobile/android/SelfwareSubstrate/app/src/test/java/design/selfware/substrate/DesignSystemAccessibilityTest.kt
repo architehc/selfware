@@ -430,6 +430,7 @@ class DesignSystemAccessibilityTest {
                                 put("hardware_attestation_verified", false)
                                 put("biometric_verified", false)
                                 put("toctou_verified", true)
+                                put("decided_by_device_id", deviceId)
                                 put("decided_at_unix_ms", decidedAtMs)
                                 put("desktop_public_key_hex", desktopPkHex)
                                 put("desktop_fingerprint_hex", desktopFpHex)
@@ -449,6 +450,7 @@ class DesignSystemAccessibilityTest {
                                 put("hardware_attestation_verified", true)
                                 put("biometric_verified", true)
                                 put("toctou_verified", true)
+                                put("decided_by_device_id", deviceId)
                                 put("decided_at_unix_ms", decidedAtMs)
                                 put("desktop_public_key_hex", desktopPkHex)
                                 put("desktop_fingerprint_hex", desktopFpHex)
@@ -1023,6 +1025,8 @@ class DesignSystemAccessibilityTest {
             SelfwareCoreJni.buildWidgetActionJson(
                 appId = "sprint_board",
                 actionId = "move_task",
+                expectedVersion = 2,
+                opGeneration = 5L,
                 inputs = mapOf("url" to "http://169.254.169.254/latest/meta-data")
             )
         }

@@ -15,7 +15,7 @@ settings:
   base:
     SWIFT_VERSION: "5.9"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-    MARKETING_VERSION: "0.9.20"
+    MARKETING_VERSION: "0.9.21"
     CURRENT_PROJECT_VERSION: "1"
     "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
 
@@ -72,7 +72,7 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.9"
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-        MARKETING_VERSION: "0.9.20"
+        MARKETING_VERSION: "0.9.21"
         INFOPLIST_FILE: Info.plist
         GENERATE_INFOPLIST_FILE: false
         SUPPORTS_MACCATALYST: false
@@ -82,8 +82,13 @@ targets:
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) SELFWARE_IOS_APP_ENTRY"
         ENABLE_USER_SCRIPT_SANDBOXING: false
         ENABLE_DEBUG_DYLIB: false
+        DEAD_CODE_STRIPPING: false
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
-        OTHER_LDFLAGS: "$(inherited) -ObjC -Wl,-export_dynamic -Wl,-u,_sw_mobile_cancel_active -Wl,-u,_sw_mobile_notify_lifecycle_urgent -Wl,-u,_sw_mobile_voice_command_v2 -Wl,-u,_sw_mobile_voice_command_with_context_v2 -Wl,-u,_sw_mobile_build_or_edit_micro_app_v2 -Wl,-u,_sw_mobile_cancel_operation -Wl,-u,_sw_mobile_sign_mesh_poll_headers -Wl,-u,_sw_mobile_record_network_outcome -Wl,-u,_sw_mobile_build_widget_action_json"
+        SELFWARE_XCFRAMEWORK_SIM_LIB: "$(PROJECT_DIR)/Frameworks/SelfwareCore.xcframework/ios-arm64-simulator/libselfware_mobile.a"
+        SELFWARE_XCFRAMEWORK_IOS_LIB: "$(PROJECT_DIR)/Frameworks/SelfwareCore.xcframework/ios-arm64/libselfware_mobile.a"
+        OTHER_LDFLAGS: "$(inherited) -ObjC -Wl,-export_dynamic"
+        "OTHER_LDFLAGS[sdk=iphonesimulator*]": "$(inherited) -ObjC -Wl,-export_dynamic -Wl,-force_load,$(SELFWARE_XCFRAMEWORK_SIM_LIB)"
+        "OTHER_LDFLAGS[sdk=iphoneos*]": "$(inherited) -ObjC -Wl,-export_dynamic -Wl,-force_load,$(SELFWARE_XCFRAMEWORK_IOS_LIB)"
     dependencies:
       - package: SelfwareSubstrate
         product: SelfwareCoreBridge
@@ -115,7 +120,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: design.selfware.substrate.tests
         SWIFT_VERSION: "5.9"
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-        MARKETING_VERSION: "0.9.20"
+        MARKETING_VERSION: "0.9.21"
         GENERATE_INFOPLIST_FILE: true
         CODE_SIGN_STYLE: Automatic
         ENABLE_USER_SCRIPT_SANDBOXING: false
@@ -136,7 +141,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: design.selfware.substrate.uitests
         SWIFT_VERSION: "5.9"
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-        MARKETING_VERSION: "0.9.20"
+        MARKETING_VERSION: "0.9.21"
         GENERATE_INFOPLIST_FILE: true
         CODE_SIGN_STYLE: Automatic
         ENABLE_USER_SCRIPT_SANDBOXING: false
@@ -157,7 +162,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: design.selfware.substrate.realdeviceuitests
         SWIFT_VERSION: "5.9"
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-        MARKETING_VERSION: "0.9.20"
+        MARKETING_VERSION: "0.9.21"
         GENERATE_INFOPLIST_FILE: true
         CODE_SIGN_STYLE: Automatic
         ENABLE_USER_SCRIPT_SANDBOXING: false

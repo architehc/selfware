@@ -445,7 +445,7 @@ class Wave18HardenedControlPlaneInstrumentedTest {
             .put("milestones", mArr)
         val receiptJson = receipt.toString()
         Log.i(LOG_TAG, "SELFWARE_WAVE18_RECEIPT:$receiptJson")
-        val chunks = receiptJson.chunked(1800)
+        val chunks = receiptJson.chunked(900)
         val totalChunks = chunks.size
         chunks.forEachIndexed { idx, chunk ->
             Log.i(LOG_TAG, "SELFWARE_WAVE18_RECEIPT_PART:${idx + 1}/$totalChunks:$chunk")

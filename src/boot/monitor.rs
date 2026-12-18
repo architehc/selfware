@@ -906,6 +906,25 @@ pub fn render_monitor_snapshot_text(snap: &DeviceMonitorSnapshot) -> String {
     lines.join("\n")
 }
 
+fn write_monitor_output_line_to<W: std::io::Write>(
+    mut writer: W,
+    line: &str,
+) -> std::io::Result<()> {
+    writeln!(writer, "{line}")?;
+    writer.flush()
+}
+
+fn finish_monitor_io_result(io_err: Option<std::io::Error>) -> Result<()> {
+    if let Some(err) = io_err {
+        if err.kind() != std::io::ErrorKind::BrokenPipe {
+            return Err(
+                anyhow::Error::new(err).context("failed writing monitor snapshot to stdout")
+            );
+        }
+    }
+    Ok(())
+}
+
 /// CLI monitoring loop (`selfware boot --monitor` and `selfware engine monitor`).
 pub async fn run_monitor_cli_loop(config: DeviceMonitorConfig) -> Result<()> {
     let mut service = DeviceMonitorService::new(config.clone());
@@ -935,6 +954,7 @@ pub async fn run_monitor_cli_loop(config: DeviceMonitorConfig) -> Result<()> {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut ticks = 0u64;
+    let mut loop_io_err: Option<std::io::Error> = None;
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -949,10 +969,14 @@ pub async fn run_monitor_cli_loop(config: DeviceMonitorConfig) -> Result<()> {
             _ = ticker.tick() => {
                 let mut tracker = load_tracker_best_effort(&store_path);
                 let snap = service.sample_once(&mut tracker, &mut enforcer, &mut presence, 0).await;
-                if config.json_output {
-                    println!("{}", serde_json::to_string(&snap)?);
+                let line = if config.json_output {
+                    serde_json::to_string(&snap)?
                 } else {
-                    println!("{}\n", render_monitor_snapshot_text(&snap));
+                    format!("{}\n", render_monitor_snapshot_text(&snap))
+                };
+                if let Err(err) = write_monitor_output_line_to(std::io::stdout().lock(), &line) {
+                    loop_io_err = Some(err);
+                    break;
                 }
                 ticks += 1;
                 if config.max_ticks.is_some_and(|cap| ticks >= cap) {
@@ -968,7 +992,7 @@ pub async fn run_monitor_cli_loop(config: DeviceMonitorConfig) -> Result<()> {
         let _ = reg.transition(rid, ResourceEvent::Drain, "cli monitor exited", None);
         let _ = reg.transition(rid, ResourceEvent::Stopped, "cli monitor released", None);
     }
-    Ok(())
+    finish_monitor_io_result(loop_io_err)
 }
 
 #[cfg(test)]
@@ -1066,5 +1090,39 @@ mod tests {
             .resources
             .iter()
             .any(|r| r.id == rid && r.state.is_released()));
+    }
+
+    #[test]
+    fn monitor_stdout_broken_pipe_exits_cleanly_while_non_pipe_errors_propagate() {
+        struct PipeWriter;
+        impl std::io::Write for PipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed pipe",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct EnospcFlushWriter;
+        impl std::io::Write for EnospcFlushWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("ENOSPC"))
+            }
+        }
+
+        let pipe_err = write_monitor_output_line_to(PipeWriter, "{}").err();
+        assert!(pipe_err.is_some());
+        assert!(finish_monitor_io_result(pipe_err).is_ok());
+
+        let enospc_err = write_monitor_output_line_to(EnospcFlushWriter, "{}").err();
+        assert!(enospc_err.is_some());
+        assert!(finish_monitor_io_result(enospc_err).is_err());
     }
 }

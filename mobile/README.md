@@ -1,16 +1,16 @@
-# Selfware Mobile Substrate v0.9.20 (iOS 17.0+ & Android 10+ / API 29+)
+# Selfware Mobile Substrate v0.9.21 (iOS 17.0+ & Android 10+ / API 29+)
 
-**Selfware Substrate (`v0.9.20`)** is a strictly local-first, voice-guided mobile substrate (`crates/selfware-mobile` `"0.9.20"`) that lets you create, iterate, and use personal micro-apps and Wave 1–11 Sovereign Studios entirely on your own phone or iPad — with **zero cloud inference**, **zero cloud speech recognition**, **AES-256-GCM hardware-key encrypted storage**, **one-tap atomic version rollback**, and an optional **Sovereign `DeviceMeshHub` Control Plane** over loopback / private LAN.
+**Selfware Substrate (`v0.9.21`)** is a strictly local-first, voice-guided mobile substrate (`crates/selfware-mobile` `"0.9.21"`) that lets you create, iterate, and use personal micro-apps and Wave 1–11 Sovereign Studios entirely on your own phone or iPad — with **zero cloud inference**, **zero cloud speech recognition**, **AES-256-GCM hardware-key encrypted storage**, **one-tap atomic version rollback**, and an optional **Sovereign `DeviceMeshHub` Control Plane** over loopback / private LAN.
 
 ---
 
 ## Quick-Start Testing & Sideloading
 
-Try the full 27-widget Voice Morph loop immediately on Apple Silicon, in your terminal, on any ARM64 Android phone, or on an iPhone via Xcode / TestFlight:
+Try the full 28-widget Voice Morph loop immediately on Apple Silicon, in your terminal, on any ARM64 Android phone, or on an iPhone via Xcode / TestFlight:
 
 ### 1. Live macOS SwiftUI Preview App (Apple Silicon Metal)
 
-Runs the real SwiftUI 27-widget Voice Morph Canvas linked directly against `libselfware_mobile.a` — executing on-device **FunctionGemma 270M + LFM3-1.7B GSQ-RCO** on Apple Metal with zero Xcode project setup:
+Runs the real SwiftUI 28-widget Voice Morph Canvas linked directly against `libselfware_mobile.a` — executing on-device **FunctionGemma 270M + LFM3-1.7B GSQ-RCO** on Apple Metal with zero Xcode project setup:
 
 ```bash
 ./mobile/ios/run_macos_preview.sh
@@ -31,7 +31,7 @@ cargo run --release -p selfware-mobile --example voice_morph_harness -- --intera
 
 ### 3. 1-Command Android APK Sideload (ARM64 Android 10+ / API 29+)
 
-Every CI run of `.github/workflows/mobile-ci.yml` verifies exact `146`-symbol C99 ABI / `146` JNI exports parity and `v0.9.20` (`versionCode = 920`) / `iOS 17.0+` / `Android API 29+` (`minSdk = 29`, `targetSdk = 35`) contracts, compiles both `libselfware_mobile.so` and `libselfware_mobile_jni.so`, runs JVM unit tests (`:app:testDebugUnitTest`), installs the exact staged `arm64-v8a` `.apk` + `androidTest.apk` onto an ARM64 emulator with pre- and post-test on-device `pm path` SHA-256 verification, executes connected instrumentation directly via `adb shell am instrument -w -r`, and publishes SHA-256 artifact-bound APKs (`android-arm64-v8a-apk`):
+Every CI run of `.github/workflows/mobile-ci.yml` verifies exact `146`-symbol C99 ABI / `146` JNI exports parity and `v0.9.21` (`versionCode = 921`) / `iOS 17.0+` / `Android API 29+` (`minSdk = 29`, `targetSdk = 35`) contracts, compiles both `libselfware_mobile.so` and `libselfware_mobile_jni.so`, runs JVM unit tests (`:app:testDebugUnitTest`), installs the exact staged `arm64-v8a` `.apk` + `androidTest.apk` onto an ARM64 emulator with pre- and post-test on-device `pm path` SHA-256 verification, executes connected instrumentation directly via `adb shell am instrument -w -r`, and publishes SHA-256 artifact-bound APKs (`android-arm64-v8a-apk`):
 
 ```bash
 # Download the latest sideloadable arm64-v8a debug APK from GitHub Actions
@@ -55,7 +55,7 @@ adb shell 'run-as design.selfware.substrate mkdir -p no_backup/models && \
 
 ### 4. 1-Click iPhone Xcode / TestFlight Build (iOS 17.0+)
 
-`mobile/ios/SelfwareSubstrateApp/project.yml` (`MARKETING_VERSION = "0.9.20"`, `IPHONEOS_DEPLOYMENT_TARGET = "17.0"`) generates a ready-to-sign Xcode project linking `SelfwareCore.xcframework` and the `SelfwareSubstrate` Swift package:
+`mobile/ios/SelfwareSubstrateApp/project.yml` (`MARKETING_VERSION = "0.9.21"`, `IPHONEOS_DEPLOYMENT_TARGET = "17.0"`) generates a ready-to-sign Xcode project linking `SelfwareCore.xcframework` and the `SelfwareSubstrate` Swift package:
 
 ```bash
 # Option A: Download pre-built SelfwareCore.xcframework + SelfwareSubstrate.xcodeproj from CI
@@ -84,7 +84,7 @@ open mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj
 │  • Hero Voice Morph Canvas ("Speak to become any app") + Voice Morph Orb   │
 │  • 100% On-Device Speech (Apple Speech requiresOnDeviceRecognition=true /  │
 │    Android API 31+ createOnDeviceSpeechRecognizer + 16 kHz PCM on API 29+) │
-│  • Native 27-Widget Declarative Renderer (15 base + 12 interactive:         │
+│  • Native 28-Widget Declarative Renderer (16 base incl. Grid + 12 interactive:│
 │    TabGroup, Slider, ProgressBar, BarChart, Checklist, NumberInput,        │
 │    SegmentedControl, DatePicker, SearchBar, SuggestionChips, KanbanBoard,  │
 │    FlashcardDeck) + dynamic accent_hex morphing — ZERO WebView, ZERO JIT   │
@@ -94,7 +94,7 @@ open mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj
                             │  Stable C99 ABI (146 exports in selfware_mobile.h) / JNI (146 exports)
                             ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
-│ Rust Core (`crates/selfware-mobile`, release `v0.9.20`)                    │
+│ Rust Core (`crates/selfware-mobile`, release `v0.9.21`)                    │
 │  • Voice Intent Router: FunctionGemma 270M (`UD-Q6_K_XL`, 18L 5:1 SWA)     │
 │  • Micro-App Builder:   LFM3-1.7B GSQ-RCO (`IQ4_XS_RCO`, 24L Hybrid)       │
 │  • Live Voice Morph Loop (`sw_mobile_load_models`, `sw_mobile_voice_command`│
@@ -126,7 +126,7 @@ Both native shells bind to the unified **`146`-symbol C99 ABI (`sw_mobile_*`)** 
 | 10 | `sw_mobile_build_or_edit_micro_app_v2(handle, prompt_utf8, target_app_id_utf8, neural_bundle_json_utf8, on_token_v2, user_data)` | `nativeBuildOrEditMicroAppV2` | Cancellable Micro-App synthesis/morph entrypoint accepting `SwMobileTokenCallbackV2` (returning `int32_t`: `> 0` = continue, `0` or `< 0` = cancel immediately) and returning a caller-visible `"op_id"` field bound to a per-operation shared `Arc<AtomicBool>` cancellation flag for deterministic `sw_mobile_cancel_operation(handle, op_id)` preemption. |
 | 11 | `sw_mobile_cancel_operation(handle, operation_id)` | `nativeCancelOperation` | Atomically trips the per-operation shared cancellation flag for a specific caller-visible `"op_id"` (`operation_id > 0`), or cancels all active operations on `handle` when `operation_id == 0` during user abort, backgrounding, or Air-Gap lock quiescence. |
 | 12 | `sw_mobile_list_micro_apps_json(handle)` | `nativeListMicroAppsJson` | Lists encrypted micro-app summaries stored inside the `SWMV` AES-256-GCM vault. |
-| 13 | `sw_mobile_get_micro_app_json(handle, app_id_utf8)` | `nativeGetMicroAppJson` | Decrypts and returns a Micro-App bundle, `manifest.swl`, private `data.enc`, rollback versions, and live 27-widget `rendered_state`. |
+| 13 | `sw_mobile_get_micro_app_json(handle, app_id_utf8)` | `nativeGetMicroAppJson` | Decrypts and returns a Micro-App bundle, `manifest.swl`, private `data.enc`, rollback versions, and live 28-widget `rendered_state`. |
 | 14 | `sw_mobile_rollback_micro_app(handle, app_id_utf8, target_version)` | `nativeRollbackMicroApp` | Atomically reverts a micro-app to its previous snapshot (`target_version == 0`) or a specific immutable snapshot version (`target_version > 0`). |
 | 15 | `sw_mobile_privacy_ledger_json(handle)` | `nativePrivacyLedgerJson` | Returns real-time egress & block counters (`cloud_bytes_sent`, `lan_bytes_sent`, `lan_bytes_received`, `egress_blocks`, plus separately labeled measured body vs estimated HTTP header TX byte accounting), `on_device_voice_only`, and SHA-256 verified weights. |
 | 16 | `sw_mobile_record_network_outcome(handle, outcome_json_utf8)` | `nativeRecordNetworkOutcome` | Records native platform socket outcomes into the Rust Sovereign Privacy Ledger, keeping exact measured HTTP request/response body bytes distinct from explicitly labeled estimated HTTP header TX bytes (`AGENTS.md` Rules 3 & 4). |
@@ -277,17 +277,17 @@ The mobile **Control Plane** tab (`ControlPlaneView.swift` / `ControlPlaneScreen
 - **Production Default (Live / Honest Empty State)**: Launches with **`Preview Mode` OFF**, `0` synthetic pending approvals, `0` fabricated PDVR trace cards, and `0` mock Frost checkpoints. Until paired with a reachable `DeviceMeshHub` over loopback or private LAN, connection and remote telemetry badges render honestly as `UNPAIRED` / `UNMEASURED` with an explicit pairing prompt (`selfware://mesh/pair?...`).
 - **Explicit `Preview Mode` (Opt-In Local Fixtures Only)**: Sample PDVR swarm cards, Frost checkpoints, and the sample `isLocalPreview = true` approval card appear **only** when the user explicitly activates **`Preview Mode`**. Preview cards display a prominent `LOCAL PREVIEW` badge and resolve strictly in memory without signing or transmitting fake decisions to any network endpoint.
 
-### 27 Pre-Compiled Native Interactive Widgets & Live Morphing Loop
+### 28 Pre-Compiled Native Interactive Widgets & Live Morphing Loop
 
-Both SwiftUI (`SubstrateRendererView.swift`) and Material 3 Jetpack Compose (`SubstrateRenderer.kt`) render **27 strictly declarative, pre-compiled native widgets** at 120 Hz:
+Both SwiftUI (`SubstrateRendererView.swift`) and Material 3 Jetpack Compose (`SubstrateRenderer.kt`) render **28 strictly declarative, pre-compiled native widgets** (`WidgetKind`) at 120 Hz:
 
-- **15 Base Widgets**: `VStack`, `HStack`, `Card`, `Text`, `Markdown`, `Metric`, `LineChart`, `List`, `Table`, `Form`, `TextInput`, `Toggle`, `Button`, `Timer`, `VoicePromptButton`.
+- **16 Base & Layout Widgets**: `VStack`, `HStack`, `Grid`, `Card`, `Text`, `Markdown`, `Metric`, `LineChart`, `List`, `Table`, `Form`, `TextInput`, `Toggle`, `Button`, `Timer`, `VoicePromptButton`.
 - **9 Phase 4 Interactive Widgets**: `TabGroup` (multi-tab switcher), `Slider` (min/max/step + live unit readout), `ProgressBar` (goal & custom `accent_hex`), `BarChart` (collection-backed native Path/Canvas bars), `Checklist` (tap-to-toggle + inline quick-add), `NumberInput` (numeric field + `-`/`+` steppers), `SegmentedControl` (iOS `.segmented` Picker / Compose `SingleChoiceSegmentedButtonRow`), `DatePicker` (date or date+time ISO-8601), and `SearchBar` (live collection filtering + search action dispatch).
 - **3 Phase 5 / Top-100 Widgets**: `SuggestionChips` (tappable prompt/filter chip bar), `KanbanBoard` (adaptive status-column board), and `FlashcardDeck` (interactive flip & study deck).
 - **Dynamic Accent Morphing**: Each `MicroAppBundle` and `RenderedAppState` can carry an optional `accent_hex` (`#RRGGBB`, safely falling back to Selfware Amber `#E07A24`) so the app's accent color morphs immediately on voice command.
 - **Voice Morph Loop**:
   1. Launch (or post-download) calls `sw_mobile_load_models(handle, models_dir)` to verify and load FunctionGemma 270M + LFM3-1.7B GSQ-RCO weights.
-  2. Tapping the floating **Voice Morph Orb** (or any example chip on the *"Speak to become any app"* canvas) invokes `sw_mobile_voice_command`, streaming LFM3 tokens into the live morph banner, rendering the resulting 27-widget app + `RenderedAppState`, displaying an honest **`Neural Live`** vs **`Offline Deterministic`** badge, speaking `spoken_reply` via offline TTS, and offering 1-tap **Undo / Rollback**.
+  2. Tapping the floating **Voice Morph Orb** (or any example chip on the *"Speak to become any app"* canvas) invokes `sw_mobile_voice_command`, streaming LFM3 tokens into the live morph banner, rendering the resulting 28-widget app + `RenderedAppState`, displaying an honest **`Neural Live`** vs **`Offline Deterministic`** badge, speaking `spoken_reply` via offline TTS, and offering 1-tap **Undo / Rollback**.
   3. Every interactive control (`Button`, `Form`, `Checklist`, `Slider`, `SegmentedControl`, `Timer`, `SearchBar`, `TabGroup`) dispatches directly to `sw_mobile_dispatch_action`, updating `RenderedAppState` in place with zero cloud egress.
 
 ### Animated Mascot Phi (Φ) — Parametric Fox, 12 Moods & 10-Viseme Lip-Sync
@@ -306,9 +306,9 @@ Both native apps embed **Phi (Φ) the Fox** as a 100% native vector companion re
   - `rest` (closed neutral), `mbp` (M/B/P bilabial closure), `fv` (F/V labiodental), `l_th` (L/TH/DH lingual-dental), `wq` (W/Q tight pucker), `ai` (A/I/AY/AW open jaw), `e` (E/EE/EH/IH wide smile), `o` (O/OH/OW/AO open round), `u` (U/OO/UW pursed round), and `etc` (alveolar/velar consonants).
   - Driven locally in real time by on-device speech synthesis (`AVSpeechSynthesizer` on iOS/macOS SwiftUI and Android `TextToSpeech` `UtteranceProgressListener` on Jetpack Compose) using the shared 9-parameter continuous mouth topology (lip outline, cavity, teeth, and tongue) so interrupted utterances never snap or pop.
 
-### P0 / P1 Hardened Mobile Security & Artifact-Bound Evidence Guarantees (`v0.9.20`)
+### P0 / P1 Hardened Mobile Security & Artifact-Bound Evidence Guarantees (`v0.9.21`)
 
-Every `v0.9.20` mobile build enforces the formally verified `MS1..MS8` invariants (`formal/MobileSubstrateP0P1SafetyInvariants.lean`):
+Every `v0.9.21` mobile build enforces the formally verified `MS1..MS8` invariants (`formal/MobileSubstrateP0P1SafetyInvariants.lean`):
 
 - **Operation Identity, Per-Operation Cancellation & Non-ABA Monotonic Opaque Handles (`MS1` / `P0 #4`)**: `LIVE_HANDLES` maps non-reused monotonic opaque `SwMobileHandle*` integer tokens (never raw heap addresses, eliminating ABA pointer-reuse hazards across `sw_mobile_init` / `sw_mobile_destroy`) to reference-counted `Arc<SwMobileHandleInner>` instances. Cancellable `v2` synthesis APIs (`sw_mobile_voice_command_v2` / `nativeVoiceCommandV2` and `sw_mobile_build_or_edit_micro_app_v2` / `nativeBuildOrEditMicroAppV2`) take `SwMobileTokenCallbackV2` (returning C ABI `int32_t`: `> 0` = continue, `0` or `< 0` = cancel immediately), allocate a dedicated per-operation shared `Arc<AtomicBool>` cancellation flag, and return a caller-visible `"op_id"` field so `sw_mobile_cancel_operation(handle, op_id)` preempts the exact target operation without cross-cancelling sibling work (while `op_id == 0` cancels all active operations on the handle).
 - **`AirGapNetworkController` Transfer Quiescence & Measured-vs-Estimated Byte Accounting (`MS2` / `P1 #5`)**: Engaging Air-Gap Hard Lock (`PrivacyMode::SovereignDeviceOnly`) synchronously cancels and quiesces in-flight weight downloads and clears LAN pairing state before sealing; platform socket accounting labels exact **measured HTTP body bytes** separately from **estimated HTTP header TX bytes**; iOS privacy badges report OS per-UID TX bytes honestly as `UNMEASURED (No iOS UID API)` (never an unverified green badge), and simulator biometric hooks report `Simulated (matched)` rather than hardware `Face ID`.
@@ -316,17 +316,17 @@ Every `v0.9.20` mobile build enforces the formally verified `MS1..MS8` invariant
 - **RFC-1918 / Tailscale LAN Ed25519 + Hardware-Attested P-256 Pairing (`MS4` / `P1 #5`)**: Private LAN pairing uses **RFC-1918 / Tailscale LAN Ed25519 + Hardware-Attested P-256 Pairing (TLS SNI preserved, zero redirects on `/api/mesh/*`, validated `<=3`-hop HTTPS redirects on Hugging Face model downloads)** alongside pinned resolved peer IP + port verification, eliminating DNS-rebinding TOCTOU windows, redirect-based SSRF, cloud IMDS link-local probes (`169.254.169.254`), and cleartext fallbacks.
 - **FD-Bound `O_NOFOLLOW` Model Verify-and-Load (`MS6`)**: On-device GGUF/ONNX weights are opened with `O_NOFOLLOW`, SHA-256 verified directly over the open file descriptor (`open_and_verify_pinned_model_fd`), and mapped without path re-resolution (`Neural Live` mode is blocked unless FD-bound digest verification succeeds).
 - **Vault OS `flock` & CAS Version Fencing (`MS7`)**: Encrypted `SWMV` AES-256-GCM vault operations coordinate through advisory OS file locks (`<vault_root>/.vault.lock` via `VaultFlockGuard` `LOCK_SH` / `LOCK_EX`), `O_NOFOLLOW` file opens, and compare-and-swap (`CAS`) version fencing across concurrent mutations and rollbacks.
-- **Artifact-Hash-Bound Release & CI Evidence (`MS8` / `P1 #9`)**: [`scripts/verify_mobile_artifact_bound_evidence.py`](../scripts/verify_mobile_artifact_bound_evidence.py) verifies byte-identical C99 headers, `146` C99 exports / `146` JNI exports parity, `v0.9.20` (`versionCode = 920`) version alignment across root `Cargo.toml`, `crates/selfware-mobile/Cargo.toml`, `project.yml`, and `build.gradle.kts`, `iOS 17.0+` and `Android API 29+` (`minSdk = 29`, `targetSdk = 35`) deployment targets, outcome-derived receipts (`--derive-outcomes-from-json` / `--derive-outcomes-from-junit`), and fail-closed SHA-256 receipt binding across `.apk`, `androidTest.apk`, `.ipa`, and `.xcframework` artifacts.
+- **Artifact-Hash-Bound Release & CI Evidence (`MS8` / `P1 #9`)**: [`scripts/verify_mobile_artifact_bound_evidence.py`](../scripts/verify_mobile_artifact_bound_evidence.py) verifies byte-identical C99 headers, `146` C99 exports / `146` JNI exports parity, `v0.9.21` (`versionCode = 921`) version alignment across root `Cargo.toml`, `crates/selfware-mobile/Cargo.toml`, `project.yml`, and `build.gradle.kts`, `iOS 17.0+` and `Android API 29+` (`minSdk = 29`, `targetSdk = 35`) deployment targets, outcome-derived receipts (`--derive-outcomes-from-json` / `--derive-outcomes-from-junit`), and fail-closed SHA-256 receipt binding across `.apk`, `androidTest.apk`, `.ipa`, and `.xcframework` artifacts.
 
 ### Directory Layout
 
 - `mobile/ios/SelfwareSubstrate/` — Swift 5.9+ / SwiftUI iOS 17.0+ & macOS 14+ Swift Package (`CSelfwareMobileABI`, `SelfwareCoreBridge`, `SelfwareSubstrateUI` including `PhiMascotView.swift` & `DeviceConditionMonitor.swift`, `SelfwareSubstrateMacApp`, `SelfwareSubstrateUITests`).
-- `mobile/ios/SelfwareSubstrateApp/` — XcodeGen iOS 17.0+ App wrapper (`project.yml` @ `MARKETING_VERSION = "0.9.20"`, `Info.plist`, `Resources/PrivacyInfo.xcprivacy`, `Sources/AppEntry.swift`, `SelfwareSubstrateTests`, `UITests/SelfwareSubstrateUITests.swift`) linking `SelfwareCore.xcframework` for 1-click Xcode, iOS Simulator XCTest/XCUITest, & TestFlight builds.
+- `mobile/ios/SelfwareSubstrateApp/` — XcodeGen iOS 17.0+ App wrapper (`project.yml` @ `MARKETING_VERSION = "0.9.21"`, `Info.plist`, `Resources/PrivacyInfo.xcprivacy`, `Sources/AppEntry.swift`, `SelfwareSubstrateTests`, `UITests/SelfwareSubstrateUITests.swift`) linking `SelfwareCore.xcframework` for 1-click Xcode, iOS Simulator XCTest/XCUITest, & TestFlight builds.
 - `mobile/ios/run_macos_preview.sh` — One-command Apple Silicon Metal live preview launcher.
-- `mobile/android/SelfwareSubstrate/` — Gradle KTS / Kotlin / Material 3 Jetpack Compose Android app (`versionName = "0.9.20"`, `versionCode = 920`, `minSdk = 29` — Android 10+, with API 31+ guard on `SpeechRecognizer.createOnDeviceSpeechRecognizer` and 16 kHz local PCM fallback on API 29–30 — `targetSdk = 35`, `arm64-v8a`, including `PhiMascot.kt`) + CMake C99 JNI shim (`app/src/main/cpp/selfware_jni.c` -> `146`-symbol `libselfware_mobile_jni.so`, auto-skipped when a prebuilt `.so` is already staged in `jniLibs/arm64-v8a/`).
+- `mobile/android/SelfwareSubstrate/` — Gradle KTS / Kotlin / Material 3 Jetpack Compose Android app (`versionName = "0.9.21"`, `versionCode = 921`, `minSdk = 29` — Android 10+, with API 31+ guard on `SpeechRecognizer.createOnDeviceSpeechRecognizer` and 16 kHz local PCM fallback on API 29–30 — `targetSdk = 35`, `arm64-v8a`, including `PhiMascot.kt`) + CMake C99 JNI shim (`app/src/main/cpp/selfware_jni.c` -> `146`-symbol `libselfware_mobile_jni.so`, auto-skipped when a prebuilt `.so` is already staged in `jniLibs/arm64-v8a/`).
 - `scripts/mobile_simulator_validation.sh` — Standard 5-Stage Simulator & Physical-Device Validation Suite (Rust Core, macOS SwiftUI Preview, iOS Simulator/iPhone S1–S3 with atomic backup/restore of any pre-existing `SelfwareCore.xcframework` and `SelfwareSubstrate.xcodeproj`, Android Emulator/Device S1–S3 with on-device `pm path` SHA-256 verification, and outcome-derived JSON/Markdown/receipt reporting).
-- `scripts/verify_mobile_artifact_bound_evidence.py` — Pure-stdlib repo contract & `MS8` artifact-hash-bound CI/release receipt verifier (`146` C99 exports, `146` JNI exports, `v0.9.20` / `versionCode = 920` version parity, `iOS 17.0+` and `Android API 29+` target checks, raw `am instrument -w -r` JUnit/JSON parser, `--derive-outcomes-from-json` / `--derive-outcomes-from-junit`, and `.apk` / `androidTest.apk` / `.ipa` / `.xcframework` SHA-256 receipt binding).
-- `.github/workflows/mobile-ci.yml` — Automated repo contract & ABI parity gate (`146` C99 exports / `146` JNI exports, `v0.9.20`, `iOS >= 17.0`, `minSdk = 29` / `targetSdk = 35`), Rust host tests + validation script syntax check, macOS SwiftPM tests (`swift test`) + iOS `SelfwareCore.xcframework` + XcodeGen `.xcodeproj` + `SelfwareSubstrateTests` & `SelfwareSubstrateUITests`, and Android `arm64-v8a` `libselfware_mobile.so` + `146`-symbol `libselfware_mobile_jni.so` + `:app:testDebugUnitTest` + connected ARM64 emulator `adb shell am instrument -w -r` bound by pre- and post-test on-device `pm path` SHA-256 verification to the exact staged `.apk`, `androidTest.apk`, and `.xcframework`.
+- `scripts/verify_mobile_artifact_bound_evidence.py` — Pure-stdlib repo contract & `MS8` artifact-hash-bound CI/release receipt verifier (`146` C99 exports, `146` JNI exports, `v0.9.21` / `versionCode = 921` version parity, `iOS 17.0+` and `Android API 29+` target checks, raw `am instrument -w -r` JUnit/JSON parser, `--derive-outcomes-from-json` / `--derive-outcomes-from-junit`, and `.apk` / `androidTest.apk` / `.ipa` / `.xcframework` SHA-256 receipt binding).
+- `.github/workflows/mobile-ci.yml` — Automated repo contract & ABI parity gate (`146` C99 exports / `146` JNI exports, `v0.9.21`, `iOS >= 17.0`, `minSdk = 29` / `targetSdk = 35`), Rust host tests + validation script syntax check, macOS SwiftPM tests (`swift test`) + iOS `SelfwareCore.xcframework` + XcodeGen `.xcodeproj` + `SelfwareSubstrateTests` & `SelfwareSubstrateUITests`, and Android `arm64-v8a` `libselfware_mobile.so` + `146`-symbol `libselfware_mobile_jni.so` + `:app:testDebugUnitTest` + connected ARM64 emulator `adb shell am instrument -w -r` bound by pre- and post-test on-device `pm path` SHA-256 verification to the exact staged `.apk`, `androidTest.apk`, and `.xcframework`.
 
 ---
 
@@ -483,8 +483,8 @@ Both Apple App Store Review Guideline **2.5.2** (prohibiting downloading or exec
 
 Selfware Substrate is architected to comply by construction:
 
-1. **Zero Executable Code Generation or JIT**: Micro-apps are **pure declarative JSON data** (`ui.json` containing only the 27 static `UiNodeKind` enum variants) plus an AES-256 encrypted key-value state dictionary. No Swift, Kotlin, WebAssembly, JavaScript, Python, or native machine code is ever generated, downloaded, or `eval()`'d.
-2. **Pre-Compiled Native Widget Set**: Every widget (`VStack`, `HStack`, `Card`, `Text`, `Markdown`, `Metric`, `LineChart`, `List`, `Table`, `Form`, `TextInput`, `Toggle`, `Button`, `Timer`, `VoicePromptButton`, `TabGroup`, `Slider`, `ProgressBar`, `BarChart`, `Checklist`, `NumberInput`, `SegmentedControl`, `DatePicker`, `SearchBar`, `SuggestionChips`, `KanbanBoard`, `FlashcardDeck`) is statically compiled into the signed iOS/Android binary at submission time and bounded by a hard recursion depth limit (`MAX_RENDER_DEPTH = 24`).
+1. **Zero Executable Code Generation or JIT**: Micro-apps are **pure declarative JSON data** (`ui.json` containing only the 28 static `WidgetKind` / `UiNodeKind` enum variants) plus an AES-256 encrypted key-value state dictionary. No Swift, Kotlin, WebAssembly, JavaScript, Python, or native machine code is ever generated, downloaded, or `eval()`'d.
+2. **Pre-Compiled Native Widget Set**: Every widget (`VStack`, `HStack`, `Grid`, `Card`, `Text`, `Markdown`, `Metric`, `LineChart`, `List`, `Table`, `Form`, `TextInput`, `Toggle`, `Button`, `Timer`, `VoicePromptButton`, `TabGroup`, `Slider`, `ProgressBar`, `BarChart`, `Checklist`, `NumberInput`, `SegmentedControl`, `DatePicker`, `SearchBar`, `SuggestionChips`, `KanbanBoard`, `FlashcardDeck`) is statically compiled into the signed iOS/Android binary at submission time and bounded by a hard recursion depth limit (`MAX_RENDER_DEPTH = 24`).
 3. **No Remote Micro-App Store**: Micro-apps are created strictly by the device owner on their own hardware and stored locally inside the backup-excluded encrypted vault (`isExcludedFromBackup = true` on iOS; `allowBackup="false"` + `data_extraction_rules.xml` on Android).
 4. **Honest Permission Minimization**:
    - iOS: Microphone + On-Device Speech Recognition (`requiresOnDeviceRecognition = true`) only. No ATT, no IDFA, no background location, no analytics SDKs.

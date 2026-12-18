@@ -508,6 +508,7 @@ fn test_models_tools_metadata_parity_and_yolo_gates() {
     let registry = crate::tools::ToolRegistry::new();
     for (name, ro, destr, risk, net, shell) in [
         ("models_search", true, false, RiskLevel::Low, true, false),
+        ("models_test", false, false, RiskLevel::Medium, true, false),
         ("models_select", true, false, RiskLevel::Low, false, false),
         (
             "models_download",
@@ -529,10 +530,22 @@ fn test_models_tools_metadata_parity_and_yolo_gates() {
         assert_eq!(classified, registered, "{name} registry parity");
     }
 
-    // With allow_network = false in YOLO mode, models_search / models_download / models_upgrade must prompt
+    // models_test is write-capable / Medium risk and must require confirmation in Normal mode
+    assert!(normal_mode_needs_confirmation(
+        "models_test",
+        &[],
+        &no_grants()
+    ));
+
+    // With allow_network = false in YOLO mode, models_search / models_test / models_download / models_upgrade must prompt
     let mut no_net = PermissionChecker::new(ExecutionMode::Yolo);
     no_net.allow_network = false;
-    for net_tool in ["models_search", "models_download", "models_upgrade"] {
+    for net_tool in [
+        "models_search",
+        "models_test",
+        "models_download",
+        "models_upgrade",
+    ] {
         let meta = classify_tool_metadata(net_tool).unwrap();
         assert!(
             matches!(

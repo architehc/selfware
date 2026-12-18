@@ -14,47 +14,135 @@ pub use crate::api::usage::{
     scrub_endpoint_url,
 };
 
+/// Default JSONL event log filename written at `<repo_root>/.evolution-log.jsonl`.
+pub const EVOLUTION_EVENT_LOG_FILENAME: &str = ".evolution-log.jsonl";
+
+fn sanitize_evolution_fields_recursive(value: serde_json::Value) -> serde_json::Value {
+    use serde_json::{Map, Value};
+
+    match value {
+        Value::Array(arr) => Value::Array(
+            arr.into_iter()
+                .map(sanitize_evolution_fields_recursive)
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                let key_lower = k.to_ascii_lowercase();
+                let cleaned = match (key_lower.as_str(), v) {
+                    (
+                        "endpoint" | "url" | "uri" | "upstream_endpoint" | "primary_endpoint",
+                        Value::String(s),
+                    ) => Value::String(scrub_endpoint_url(&s)),
+                    (
+                        "args" | "model_args" | "command_args" | "cli_args" | "extra_args" | "argv",
+                        Value::Array(arr),
+                    ) => {
+                        let strings: Option<Vec<String>> = arr
+                            .iter()
+                            .map(|item| item.as_str().map(str::to_string))
+                            .collect();
+                        match strings {
+                            Some(argv) => Value::Array(
+                                redact_command_args_for_log(&argv)
+                                    .into_iter()
+                                    .map(Value::String)
+                                    .collect(),
+                            ),
+                            None => Value::Array(
+                                arr.into_iter()
+                                    .map(sanitize_evolution_fields_recursive)
+                                    .collect(),
+                            ),
+                        }
+                    }
+                    (
+                        "model"
+                        | "error"
+                        | "reason"
+                        | "detail"
+                        | "config"
+                        | "command"
+                        | "git_tag_error"
+                        | "committed_anchor_error",
+                        Value::String(s),
+                    ) => Value::String(redact_and_bound_preview(&s, 512)),
+                    (_, other) => sanitize_evolution_fields_recursive(other),
+                };
+                out.insert(k, cleaned);
+            }
+            Value::Object(out)
+        }
+        other => other,
+    }
+}
+
 /// Scrub credential-bearing URLs, CLI/model arguments, environment maps, headers,
 /// `access_set.value`, and error/config strings in evolution `run_start` / `start`
 /// and lifecycle telemetry JSON events before logging or persisting.
 pub fn sanitize_evolution_telemetry_event(event: &serde_json::Value) -> serde_json::Value {
-    use serde_json::{Map, Value};
-
     let base = redact_json_value_secrets(event);
-    let Value::Object(map) = base else {
-        return base;
-    };
-    let mut out = Map::with_capacity(map.len());
-    for (k, v) in map {
-        let key_lower = k.to_ascii_lowercase();
-        let cleaned = match (key_lower.as_str(), v) {
-            (
-                "endpoint" | "url" | "uri" | "upstream_endpoint" | "primary_endpoint",
-                Value::String(s),
-            ) => Value::String(scrub_endpoint_url(&s)),
-            ("args" | "model_args" | "command_args", Value::Array(arr)) => {
-                let strings: Option<Vec<String>> = arr
-                    .iter()
-                    .map(|item| item.as_str().map(str::to_string))
-                    .collect();
-                match strings {
-                    Some(argv) => Value::Array(
-                        redact_command_args_for_log(&argv)
-                            .into_iter()
-                            .map(Value::String)
-                            .collect(),
-                    ),
-                    None => Value::Array(arr),
-                }
-            }
-            ("model" | "error" | "reason" | "detail" | "config" | "command", Value::String(s)) => {
-                Value::String(redact_and_bound_preview(&s, 512))
-            }
-            (_, other) => other,
-        };
-        out.insert(k, cleaned);
+    sanitize_evolution_fields_recursive(base)
+}
+
+/// Sanitize `event`, deliver the sanitized payload to `on_sanitized` (for in-memory
+/// subscribers), and durably append it as a single JSONL line to `log_path`.
+///
+/// Rejects symlinks and non-regular files and propagates any open, serialization,
+/// write, or flush error explicitly instead of swallowing persistence failures.
+pub fn record_evolution_event_to_path<F>(
+    log_path: &Path,
+    event: &serde_json::Value,
+    mut on_sanitized: F,
+) -> std::io::Result<serde_json::Value>
+where
+    F: FnMut(&serde_json::Value),
+{
+    use std::io::Write;
+
+    let sanitized = sanitize_evolution_telemetry_event(event);
+    on_sanitized(&sanitized);
+
+    match std::fs::symlink_metadata(log_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing symlink or non-regular evolution event log {}",
+                    log_path.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
     }
-    Value::Object(out)
+
+    let mut line = serde_json::to_vec(&sanitized)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    line.push(b'\n');
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
+    }
+    let mut file = opts.open(log_path)?;
+    file.write_all(&line)?;
+    file.flush()?;
+    Ok(sanitized)
+}
+
+/// Sanitize and append an evolution telemetry event to `<repo_root>/.evolution-log.jsonl`.
+pub fn append_evolution_event(
+    repo_root: &Path,
+    event: &serde_json::Value,
+) -> std::io::Result<serde_json::Value> {
+    record_evolution_event_to_path(&repo_root.join(EVOLUTION_EVENT_LOG_FILENAME), event, |_| {})
 }
 
 #[derive(Debug, Clone)]
@@ -1180,5 +1268,76 @@ mod strict_summary_tests {
                 "evolution run_start event leaked `{leaked}`: {safe_json}"
             );
         }
+
+        // Verify the actual disk + subscriber sink (`record_evolution_event_to_path` /
+        // `append_evolution_event`) scrubs secrets BEFORE serializing to disk or subscribers
+        // and surfaces persistence errors explicitly when the target path is invalid.
+        let dir = tempfile::tempdir().unwrap();
+        let mut subscriber_events = Vec::new();
+        let log_path = dir.path().join(EVOLUTION_EVENT_LOG_FILENAME);
+        let nested_event = serde_json::json!({
+            "event": "start",
+            "run_id": "run_sink_001",
+            "endpoint": "https://user:sink_pw_1@llm.local:8443/v1?api_key=sink_key_2",
+            "nested": {
+                "upstream_endpoint": "https://u:sink_pw_3@up.local/v1?token=sink_tok_4",
+                "command_args": ["--api-key", "sink_arg_5"]
+            },
+            "reason": "Bearer sink_bearer_6"
+        });
+        record_evolution_event_to_path(&log_path, &nested_event, |ev| {
+            subscriber_events.push(ev.clone());
+        })
+        .unwrap();
+        assert_eq!(subscriber_events.len(), 1);
+        let persisted = std::fs::read_to_string(&log_path).unwrap();
+        let subscriber_str = subscriber_events[0].to_string();
+        for secret in [
+            "sink_pw_1",
+            "sink_key_2",
+            "sink_pw_3",
+            "sink_tok_4",
+            "sink_arg_5",
+            "sink_bearer_6",
+        ] {
+            assert!(
+                !persisted.contains(secret),
+                "persisted .evolution-log.jsonl leaked `{secret}`: {persisted}"
+            );
+            assert!(
+                !subscriber_str.contains(secret),
+                "in-memory subscriber event leaked `{secret}`: {subscriber_str}"
+            );
+        }
+
+        // Replace `.evolution-log.jsonl` with a directory: `append_evolution_event` must return `Err`.
+        std::fs::remove_file(&log_path).unwrap();
+        std::fs::create_dir(&log_path).unwrap();
+        assert!(
+            append_evolution_event(dir.path(), &nested_event).is_err(),
+            "append_evolution_event must propagate persistence errors instead of swallowing them"
+        );
+
+        // Regression (Audit-02 #6): adjacent boolean CLI flag before `--api-key` + PGP PEM with interior `"`.
+        let tricky_event = serde_json::json!({
+            "event": "run_start",
+            "command_args": ["--auth", "--api-key", "evo_adjacent_flag_secret"],
+            "detail": "-----BEGIN PGP PRIVATE KEY BLOCK-----\nComment: \"prod\"\nlQdGBGZSecretPgpBody123==\n-----END PGP PRIVATE KEY BLOCK----- trailing_ok"
+        });
+        let safe_tricky = sanitize_evolution_telemetry_event(&tricky_event);
+        assert_eq!(
+            safe_tricky["command_args"],
+            serde_json::json!(["--auth", "--api-key", "[REDACTED]"])
+        );
+        let safe_tricky_str = safe_tricky.to_string();
+        assert!(
+            !safe_tricky_str.contains("evo_adjacent_flag_secret"),
+            "{safe_tricky_str}"
+        );
+        assert!(
+            !safe_tricky_str.contains("SecretPgpBody123"),
+            "{safe_tricky_str}"
+        );
+        assert!(safe_tricky_str.contains("trailing_ok"), "{safe_tricky_str}");
     }
 }

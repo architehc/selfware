@@ -67,7 +67,8 @@ impl SubagentTool {
         workspace_root: WorkspaceRoot,
         parent_id: Option<RunId>,
     ) -> Self {
-        let initial_taint = current_inherited_subagent_taint().unwrap_or_default();
+        let mut initial_taint = current_inherited_subagent_taint().unwrap_or_default();
+        initial_taint.merge(&supervisor.recorded_session_taint());
         Self {
             supervisor,
             config,
@@ -103,13 +104,15 @@ impl SubagentTool {
         self
     }
 
-    /// Snapshot the effective `SessionTaintState` (merging any active task-local subagent taint).
+    /// Snapshot the effective `SessionTaintState` (merging live supervisor-recorded
+    /// sibling subagent taint and any active task-local subagent taint).
     pub fn session_taint(&self) -> SessionTaintState {
         let mut snap = self
             .session_taint
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        snap.merge(&self.supervisor.recorded_session_taint());
         if let Some(active) = current_inherited_subagent_taint() {
             snap.merge(&active);
         }
@@ -883,6 +886,88 @@ mod tier_and_taint_schema_tests {
             "wait(all) must withhold all_succeeded when any run is CompletedWithCaveat: {waited_all}"
         );
         let _ = clean_id;
+    }
+
+    #[tokio::test]
+    async fn sibling_in_flight_taint_and_registry_rebind_prevent_taint_laundering() {
+        use crate::safety::taint_airlock::TaintKind;
+
+        let sup = Arc::new(RunSupervisor::new());
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let hold_c = Arc::clone(&hold);
+        let child_a = sup
+            .spawn("in-flight-child-a".to_string(), async move {
+                hold_c.notified().await;
+                Ok(())
+            })
+            .await;
+
+        let mut registry = crate::tools::ToolRegistry::new();
+        let seeded_taint = Arc::new(SyncRwLock::new(SessionTaintState::default()));
+        registry.configure_subagent_tool_with_taint(
+            Arc::clone(&sup),
+            Config::default(),
+            0,
+            2,
+            None,
+            Some(Arc::clone(&seeded_taint)),
+        );
+
+        // Child A ingests external taint while still running (`wait: false`).
+        let mut live_child_taint = SessionTaintState::default();
+        live_child_taint.mark(
+            TaintKind::UntrustedExternalIngested,
+            "http_request(https://child-a.example)",
+        );
+        assert!(sup.record_run_taint(&child_a, &live_child_taint).await);
+
+        let tool_before_rebind = SubagentTool::with_runtime(
+            Arc::clone(&sup),
+            Config::default(),
+            0,
+            2,
+            WorkspaceRoot::follow_process_cwd(),
+            None,
+        )
+        .with_session_taint_handle(Arc::clone(&seeded_taint));
+        assert!(
+            tool_before_rebind
+                .session_taint()
+                .untrusted_external_ingested,
+            "spawning Child B while Child A is still running must inherit Child A's live taint"
+        );
+
+        // Also seed personal taint on the shared handle, then call `configure_subagent_tool`
+        // (with `None`) to simulate a runtime rebind: neither taint axis may be laundered away.
+        seeded_taint.write().unwrap().mark(
+            TaintKind::PersonalOutsideWorkspaceIngested,
+            "file_read(/tmp/outside.txt)",
+        );
+        registry.configure_subagent_tool(Arc::clone(&sup), Config::default(), 0, 2, None);
+
+        let retained_handle = registry
+            .subagent_taint_handle_for(&sup)
+            .expect("configure_subagent_tool must preserve shared taint handle on same supervisor");
+        let tool_after_rebind = SubagentTool::with_runtime(
+            Arc::clone(&sup),
+            Config::default(),
+            0,
+            2,
+            WorkspaceRoot::follow_process_cwd(),
+            None,
+        )
+        .with_session_taint_handle(retained_handle);
+        assert!(
+            tool_after_rebind
+                .session_taint()
+                .has_combined_external_and_personal_taint(),
+            "rebind must preserve both parent taint handle and live sibling supervisor taint"
+        );
+
+        hold.notify_one();
+        let _ = sup
+            .wait_result(&child_a, Some(Duration::from_secs(2)))
+            .await;
     }
 }
 

@@ -5,7 +5,7 @@ metadata:
   namespace: selfware
   labels:
     app.kubernetes.io/name: selfware
-    app.kubernetes.io/version: "0.9.20"
+    app.kubernetes.io/version: "0.9.21"
     app.kubernetes.io/component: toolbox
 spec:
   replicas: 1
@@ -16,19 +16,55 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: selfware
-        app.kubernetes.io/version: "0.9.20"
+        app.kubernetes.io/version: "0.9.21"
         app.kubernetes.io/component: toolbox
     spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
+        runAsGroup: 1000
         fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: selfware
-          image: selfware:latest
+          image: ghcr.io/architehc/selfware:v0.9.21
           imagePullPolicy: IfNotPresent
           workingDir: /workspace
-          command: ["sleep", "infinity"]
+          # Keep the CLI toolbox pod running and exit cleanly on SIGTERM/SIGINT;
+          # override `command`/`args` for dedicated workloads (e.g. `["selfware", "mcp-server"]`).
+          command:
+            - sh
+            - -c
+            - "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"
+          readinessProbe:
+            exec:
+              command: ["selfware", "--version"]
+            initialDelaySeconds: 2
+            periodSeconds: 15
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["selfware", "--version"]
+            initialDelaySeconds: 5
+            periodSeconds: 30
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 1000
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: home
+              mountPath: /home/selfware
+            - name: tmp
+              mountPath: /tmp
+            - name: workspace
+              mountPath: /workspace
           resources:
             requests:
               cpu: 100m
@@ -36,3 +72,13 @@ spec:
             limits:
               cpu: "1"
               memory: 512Mi
+      volumes:
+        - name: home
+          emptyDir:
+            sizeLimit: 512Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: workspace
+          emptyDir:
+            sizeLimit: 1Gi

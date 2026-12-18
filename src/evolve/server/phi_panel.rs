@@ -187,6 +187,8 @@ async fn phi_agents_list_handler(
     let mut caveated = 0usize;
     let mut failed = 0usize;
     let mut aborted = 0usize;
+    let mut any_row_degraded = false;
+    let mut any_row_warning = false;
 
     let mut rows = Vec::with_capacity(snapshots.len());
     for snap in snapshots {
@@ -197,6 +199,20 @@ async fn phi_agents_list_handler(
             RunStatus::Failed => failed += 1,
             RunStatus::Aborted => aborted += 1,
         }
+        let row_signal_state = if !snap.token_accounting_complete {
+            any_row_degraded = true;
+            "degraded"
+        } else if matches!(
+            snap.status,
+            RunStatus::CompletedWithCaveat | RunStatus::Failed | RunStatus::Aborted
+        ) || snap.caveat.is_some()
+            || snap.error.is_some()
+        {
+            any_row_warning = true;
+            "warning"
+        } else {
+            "observed_signals"
+        };
         let logs = server
             .run_supervisor
             .logs(&snap.id, 8)
@@ -233,6 +249,7 @@ async fn phi_agents_list_handler(
             "task": redact_secrets(&snap.task).into_owned(),
             "tier": effective_tier.map(|t| t.as_str().to_string()),
             "status": snap.status.as_str(),
+            "signal_state": row_signal_state,
             "caveat": snap.caveat.as_deref().map(|c| redact_secrets(c).into_owned()),
             "error": snap.error.as_deref().map(|e| redact_secrets(e).into_owned()),
             "final_output": snap.final_output.as_deref().map(|o| redact_secrets(o).into_owned()),
@@ -257,6 +274,14 @@ async fn phi_agents_list_handler(
         .map_err(|_| internal_error("phi policy lock poisoned"))?
         .clone();
 
+    let fleet_signal_state = if any_row_degraded {
+        "degraded"
+    } else if any_row_warning {
+        "warning"
+    } else {
+        "observed_signals"
+    };
+
     Ok(Json(json!({
         "total": rows.len(),
         "active": active,
@@ -264,6 +289,7 @@ async fn phi_agents_list_handler(
         "caveated": caveated,
         "failed": failed,
         "aborted": aborted,
+        "signal_state": fleet_signal_state,
         "max_parallel_agents": policy.max_parallel_agents,
         "agents": rows,
     })))
@@ -372,6 +398,13 @@ async fn phi_agents_spawn_handler(
         .filter(|s| !s.is_empty())
         .unwrap_or("coder")
         .to_string();
+
+    let spawn_ws_path = ws_root.path();
+    super::device_mesh::DeviceMeshHub::register_active_for_workspace(
+        &spawn_ws_path,
+        server.device_mesh_hub(),
+    );
+    super::register_active_approval_broker_for_workspace(&spawn_ws_path, server.approval_broker());
 
     let mut spec = SubagentStartSpec::new(goal.to_string(), cfg)
         .with_role(role_clean.clone())
@@ -488,6 +521,14 @@ async fn dispatch_targeted_verifier(
         .map(|id| id.to_string())
         .unwrap_or_else(|| "none".to_string());
     let goal = format!("Verify caveat for {parent_label} (task: {task_summary}): {caveat_note}");
+    super::device_mesh::DeviceMeshHub::register_active_for_workspace(
+        &server.project_root,
+        server.device_mesh_hub(),
+    );
+    super::register_active_approval_broker_for_workspace(
+        &server.project_root,
+        server.approval_broker(),
+    );
     let mut spec = SubagentStartSpec::new(goal, cfg)
         .with_role("verifier")
         .with_read_only(true)
@@ -2466,7 +2507,9 @@ mod tests {
             serde_json::from_slice(&to_bytes(list_resp.into_body(), 1024 * 1024).await.unwrap())
                 .unwrap();
         assert_eq!(list_json["caveated"], 1);
+        assert_eq!(list_json["signal_state"], "warning");
         assert_eq!(list_json["agents"][0]["status"], "completed_with_caveat");
+        assert_eq!(list_json["agents"][0]["signal_state"], "warning");
 
         // Re-route Tier -> updates agent tier cleanly
         let reroute_resp = server

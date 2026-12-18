@@ -2333,24 +2333,33 @@ pub fn execute_delegate_coder(
         }
     }
 
-    // 2. Escalate CargoTest / CargoCheck (and explicit PairedLan target) honestly to paired_lan.
+    // 2. Escalate CargoTest / CargoCheck (and explicit PairedLan target) honestly to paired_lan,
+    //    requiring BOTH `AllowPrivateLanPairing` AND `neural.has_authenticated_lan_session()` (`P1 #5`).
     if is_lan_request {
-        let lan_allowed = privacy_mode == PrivacyMode::AllowPrivateLanPairing;
-        let (ok, status, msg) = if lan_allowed {
-            (
-                true,
-                "delegation_staged_lan".to_string(),
-                format!(
-                    "Escalated verify_cmd='{}' to target='paired_lan' ({VERIFICATION_SCOPE_PAIRED_LAN}); 0 local mutations applied",
-                    request.verify_cmd.as_str()
-                ),
-            )
-        } else {
+        let (ok, status, msg) = if privacy_mode != PrivacyMode::AllowPrivateLanPairing {
             (
                 false,
                 "requires_lan_pairing".to_string(),
                 format!(
                     "verify_cmd='{}' / target='paired_lan' requires AllowPrivateLanPairing (mobile OS sandboxes forbid local rustc/cargo); 0 local mutations applied",
+                    request.verify_cmd.as_str()
+                ),
+            )
+        } else if !neural.has_authenticated_lan_session() {
+            (
+                false,
+                "lan_offload_staged_unauthenticated".to_string(),
+                format!(
+                    "REFUSED[lan_offload_staged_unauthenticated]: verify_cmd='{}' / target='paired_lan' requires an authenticated paired LAN session (desktop_ack_verified == true); 0 local mutations applied",
+                    request.verify_cmd.as_str()
+                ),
+            )
+        } else {
+            (
+                true,
+                "delegation_staged_lan".to_string(),
+                format!(
+                    "Escalated verify_cmd='{}' to target='paired_lan' ({VERIFICATION_SCOPE_PAIRED_LAN}); 0 local mutations applied",
                     request.verify_cmd.as_str()
                 ),
             )
@@ -2369,6 +2378,58 @@ pub fn execute_delegate_coder(
             pq_signed_commit_id: None,
             rolled_back: false,
             diagnostics: vec![msg],
+            neural_model_id: None,
+            neural_backend: None,
+            neural_decode_tps: None,
+            neural_generated_tokens: 0,
+            cloud_egress_bytes: 0,
+        };
+    }
+
+    // 2b. Enforce foreground + non-Critical thermal posture on `neural` before any residency swap (`P1 #5`).
+    if neural.is_backgrounded() {
+        return DelegateCoderReceipt {
+            ok: false,
+            status: "refused_backgrounded".to_string(),
+            workspace_id: request.workspace_id.clone(),
+            ephemeral_branch: None,
+            residency_mode: CoderResidencyMode::RefusedInsufficientHeadroom,
+            router_evicted_for_swap: false,
+            verification_scope: VERIFICATION_SCOPE_ON_DEVICE_STATIC.to_string(),
+            iterations_run: 0,
+            patches_applied: 0,
+            context_mismatch_repairs: 0,
+            pq_signed_commit_id: None,
+            rolled_back: false,
+            diagnostics: vec![
+                "REFUSED[backgrounded]: local coder execution blocked while app is backgrounded"
+                    .to_string(),
+            ],
+            neural_model_id: None,
+            neural_backend: None,
+            neural_decode_tps: None,
+            neural_generated_tokens: 0,
+            cloud_egress_bytes: 0,
+        };
+    }
+    if neural.current_thermal_code() >= 3 {
+        return DelegateCoderReceipt {
+            ok: false,
+            status: "refused_insufficient_headroom".to_string(),
+            workspace_id: request.workspace_id.clone(),
+            ephemeral_branch: None,
+            residency_mode: CoderResidencyMode::RefusedInsufficientHeadroom,
+            router_evicted_for_swap: false,
+            verification_scope: VERIFICATION_SCOPE_ON_DEVICE_STATIC.to_string(),
+            iterations_run: 0,
+            patches_applied: 0,
+            context_mismatch_repairs: 0,
+            pq_signed_commit_id: None,
+            rolled_back: false,
+            diagnostics: vec![
+                "REFUSED[thermal_critical]: local coder execution blocked under Critical thermal posture"
+                    .to_string(),
+            ],
             neural_model_id: None,
             neural_backend: None,
             neural_decode_tps: None,
@@ -2414,19 +2475,35 @@ pub fn execute_delegate_coder(
         };
     }
 
+    // Check `neural.is_builder_execution_permitted()` BEFORE calling `evict_router_for_coder_swap()`
+    // so an inactive tier (`Tier1RouterOnly` / `MedGemma2E4b` / `PairedLanOffload`) or unverified
+    // builder artifact never evicts the resident FunctionGemma router or enters neural synthesis (`P1 #5`).
+    let builder_permitted = neural.is_builder_execution_permitted();
+    let should_swap_evict_router = if working_proposals.is_empty() {
+        builder_permitted && !request.spec.trim().is_empty()
+    } else if neural.has_builder() {
+        builder_permitted
+    } else {
+        true
+    };
+
     let (residency_mode, router_evicted_for_swap) = match residency_decision.tier {
         Track4bResidencyTier::DualResident => (CoderResidencyMode::DualResident, false),
         Track4bResidencyTier::SingleResidentSwap => {
-            let evicted = neural.evict_router_for_coder_swap();
+            let evicted = if should_swap_evict_router {
+                neural.evict_router_for_coder_swap()
+            } else {
+                false
+            };
             (CoderResidencyMode::SingleResidentSwap, evicted)
         }
         Track4bResidencyTier::RouterOnly => unreachable!("handled by !allow_local_coder above"),
     };
 
-    // 4. Empty `proposals`: execute real neural GSQ Liquid loop when Tier 2 LFM3 is ready,
-    //    or fall back cleanly to read-only static audit / staging when no weights are loaded.
+    // 4. Empty `proposals`: execute real neural GSQ Liquid loop ONLY when `is_builder_execution_permitted()`
+    //    passes, or fall back cleanly to read-only static audit / staging without loading/evicting weights.
     if working_proposals.is_empty() {
-        if neural.builder_is_ready() && !request.spec.trim().is_empty() {
+        if builder_permitted && !request.spec.trim().is_empty() {
             return execute_neural_delegate_coder_loop(
                 scm,
                 neural,
@@ -3846,7 +3923,30 @@ fun InjectedCard() {
             assert_eq!(airgapped.verification_scope, VERIFICATION_SCOPE_PAIRED_LAN);
             assert_eq!(airgapped.cloud_egress_bytes, 0);
 
-            // Under AllowPrivateLanPairing -> delegation_staged_lan.
+            // Under AllowPrivateLanPairing WITHOUT authenticated LAN session -> fails closed with lan_offload_staged_unauthenticated!
+            neural.set_authenticated_lan_session(false);
+            let staged_unauth = execute_delegate_coder(
+                &scm,
+                &mut neural,
+                PrivacyMode::AllowPrivateLanPairing,
+                Some(&pq_id),
+                DelegateResidencyInput::default(),
+                &req,
+            );
+            assert!(!staged_unauth.ok);
+            assert_eq!(staged_unauth.status, "lan_offload_staged_unauthenticated");
+            assert_eq!(
+                staged_unauth.residency_mode,
+                CoderResidencyMode::EscalatedPairedLan
+            );
+            assert_eq!(
+                staged_unauth.verification_scope,
+                VERIFICATION_SCOPE_PAIRED_LAN
+            );
+            assert_eq!(staged_unauth.cloud_egress_bytes, 0);
+
+            // Under AllowPrivateLanPairing WITH authenticated LAN session -> delegation_staged_lan.
+            neural.set_authenticated_lan_session(true);
             let paired = execute_delegate_coder(
                 &scm,
                 &mut neural,
@@ -3863,6 +3963,7 @@ fun InjectedCard() {
             );
             assert_eq!(paired.verification_scope, VERIFICATION_SCOPE_PAIRED_LAN);
             assert_eq!(paired.cloud_egress_bytes, 0);
+            neural.set_authenticated_lan_session(false);
         }
     }
 

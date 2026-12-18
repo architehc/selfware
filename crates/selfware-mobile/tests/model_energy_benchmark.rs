@@ -507,6 +507,12 @@ fn medgemma_ud_q4_k_xl_real_measured_telemetry() {
     let mut ledger = PrivacyLedger::default();
     let device = probe_host_device_profile(PrivacyMode::SovereignDeviceOnly);
     let mut rt = MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly);
+    rt.switch_model_tier(
+        selfware_mobile::ModelTier::MedGemma2E4b,
+        &device,
+        &mut ledger,
+    )
+    .expect("activate MedGemma2E4b tier before loading verified weights");
 
     let load_t0 = Instant::now();
     let cap = rt

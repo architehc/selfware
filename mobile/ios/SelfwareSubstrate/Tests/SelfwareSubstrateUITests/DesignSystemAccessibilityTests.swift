@@ -248,9 +248,17 @@ private final class SpySubstrateClient: SelfwareSubstrateManaging, @unchecked Se
     var shouldFailWidgetDispatch = false
     var widgetDispatchDelayMs: UInt64 = 0
     var apps: [MicroAppBundle] = []
+    var simulatedQrPinnedSession: QrPinnedMeshSession? = nil
 
     var vaultKeyBackedByKeychain: Bool { true }
     var vaultKeyProvenance: KeyOriginProvenance { .keychainSoftware }
+    var currentQrPinnedSession: QrPinnedMeshSession? {
+        withLock { simulatedQrPinnedSession }
+    }
+
+    func reloadNativePairedMeshSession() -> QrPinnedMeshSession? {
+        currentQrPinnedSession
+    }
 
     private func withLock<T>(_ body: () -> T) -> T {
         lock.lock()
@@ -327,7 +335,8 @@ private final class SpySubstrateClient: SelfwareSubstrateManaging, @unchecked Se
         actionId: String,
         inputs: [String: JsonValue],
         searchQuery: String?,
-        activeTab: String?
+        activeTab: String?,
+        widgetKind: String? = nil
     ) throws -> ActionDispatchResult {
         _ = try SelfwareSubstrateClient.buildWidgetActionJson(
             appId: appId,
@@ -336,7 +345,8 @@ private final class SpySubstrateClient: SelfwareSubstrateManaging, @unchecked Se
             actionId: actionId,
             inputs: inputs,
             searchQuery: searchQuery,
-            activeTab: activeTab
+            activeTab: activeTab,
+            widgetKind: widgetKind
         )
         let delay = withLock { widgetDispatchDelayMs }
         if delay > 0 {
@@ -367,11 +377,20 @@ private final class SpySubstrateClient: SelfwareSubstrateManaging, @unchecked Se
     }
 
     func cancelOperation(_ operationId: UInt64) -> Int32 {
+        guard operationId > 0 else { return -1 }
         withLock {
             cancelCallCount += 1
             lastCancelledOpId = operationId
         }
         return 1
+    }
+
+    func cancelActiveOperation() -> Bool {
+        withLock {
+            cancelCallCount += 1
+            lastCancelledOpId = 0
+        }
+        return true
     }
 
     func listMicroApps() throws -> [MicroAppBundle] {
@@ -486,7 +505,18 @@ private final class SpySubstrateClient: SelfwareSubstrateManaging, @unchecked Se
             "cloud_bytes_sent": 0,
         ]
         let data = try JSONSerialization.data(withJSONObject: jsonObj)
-        return try JSONDecoder().decode(MeshPairHandshakeBundle.self, from: data)
+        let bundle = try JSONDecoder().decode(MeshPairHandshakeBundle.self, from: data)
+        withLock {
+            simulatedQrPinnedSession = QrPinnedMeshSession(
+                endpoint: endpoint,
+                desktopPubkeyHex: desktopPubHex,
+                desktopFingerprintHex: desktopFingerprintHex,
+                deviceId: deviceId,
+                pinnedAtUnixMs: ts,
+                desktopAckVerified: false
+            )
+        }
+        return bundle
     }
 
     func signMeshPollHeaders(
@@ -546,6 +576,21 @@ private final class SpySubstrateClient: SelfwareSubstrateManaging, @unchecked Se
     func recordNetworkOutcome(_ outcome: NetworkSocketOutcome) throws -> PrivacyLedger? {
         withLock {
             networkOutcomes.append(outcome)
+            if outcome.purpose == "mesh_pair",
+               !outcome.blocked,
+               let status = outcome.statusCode,
+               (200...299).contains(status),
+               let pending = simulatedQrPinnedSession
+            {
+                simulatedQrPinnedSession = QrPinnedMeshSession(
+                    endpoint: pending.endpoint,
+                    desktopPubkeyHex: pending.desktopPubkeyHex,
+                    desktopFingerprintHex: pending.desktopFingerprintHex,
+                    deviceId: pending.deviceId,
+                    pinnedAtUnixMs: pending.pinnedAtUnixMs,
+                    desktopAckVerified: true
+                )
+            }
         }
         return try privacyLedger()
     }
@@ -598,6 +643,7 @@ private final class SpySubstrateClient: SelfwareSubstrateManaging, @unchecked Se
             "approvals": approvals,
             "count": approvals.count,
             "polled_at_ms": polledAtUnixMs,
+            "polled_at_unix_ms": polledAtUnixMs,
             "approvals_digest_sha256": digest,
             "desktop_public_key_hex": desktopPubHex,
             "desktop_fingerprint_hex": desktopFingerprintHex,
@@ -633,6 +679,7 @@ private final class SpySubstrateClient: SelfwareSubstrateManaging, @unchecked Se
         let payload: [String: Any] = [
             "status": "decided",
             "approval_id": approvalId,
+            "decided_by_device_id": deviceId,
             "decision": decision,
             "permission_answer": permissionAnswer,
             "payload_sha256": payloadSha256,
@@ -640,6 +687,8 @@ private final class SpySubstrateClient: SelfwareSubstrateManaging, @unchecked Se
             "biometric_key_signature_valid": biometricKeySignatureValid,
             "hardware_attestation_verified": hardwareAttestationVerified,
             "biometric_verified": biometricVerified,
+            "server_commit_timestamp_ms": decidedAtUnixMs,
+            "decided_at_unix_ms": decidedAtUnixMs,
             "decided_at_ms": decidedAtUnixMs,
             "desktop_public_key_hex": desktopPubHex,
             "desktop_fingerprint_hex": desktopFingerprintHex,

@@ -98,10 +98,10 @@ class TestTier1A5Download(unittest.TestCase):
         spec = BOOT_CATALOG_SPECS["boot-assistant"]
         with IsolatedEnv("t1_a5_04") as env:
             dl_dir = env.workdir / "custom_models"
-            dl_dir.mkdir(parents=True, exist_ok=True)
-            dl_extra_env = seed_or_allow_verified_gemma_download(dl_dir)
 
-            data = run_cli(
+            # 1. Live download with --simulate-free-disk-mb (without --dry-run) MUST fail closed
+            #    before creating target directories or touching the network.
+            sim_live = run_cli(
                 [
                     "models",
                     "download",
@@ -114,14 +114,65 @@ class TestTier1A5Download(unittest.TestCase):
                     "--json",
                 ],
                 env=env,
+            )
+            self.assertNotEqual(sim_live.returncode, 0, sim_live.stdout + sim_live.stderr)
+            self.assertNotEqual(sim_live.returncode, 2, sim_live.stderr)
+            sim_live_data = sim_live.json()
+            self.assertIs(sim_live_data.get("ok"), False, sim_live_data)
+            self.assertEqual(sim_live_data.get("error_code"), "simulated_inputs_require_dry_run", sim_live_data)
+            self.assertIn(
+                "simulated_inputs_require_dry_run",
+                sim_live_data.get("guardrails_triggered", []),
+                sim_live_data,
+            )
+            self.assertFalse(dl_dir.exists(), "Rejected simulated live download must not create target directory")
+
+            # 2. Explicit --dry-run planning mode allows --simulate-free-disk-mb without mutating disk.
+            dry_plan = run_cli(
+                [
+                    "models",
+                    "download",
+                    "gemma",
+                    "--dry-run",
+                    "--dir",
+                    str(dl_dir),
+                    "--simulate-free-disk-mb",
+                    "20000",
+                    "--json",
+                ],
+                env=env,
+            ).assert_ok().json()
+            self.assertTrue(dry_plan.get("ok"), dry_plan)
+            self.assertIs(dry_plan.get("dry_run"), True, dry_plan)
+            self.assertEqual(dry_plan.get("action"), "dry_run_plan", dry_plan)
+            self.assertIs(dry_plan.get("disk_measured"), False, dry_plan)
+            self.assertIs(dry_plan.get("disk_simulated"), True, dry_plan)
+            self.assertIs(dry_plan.get("simulated"), True, dry_plan)
+            self.assertFalse(dl_dir.exists(), "Dry-run plan must perform zero filesystem mutations")
+
+            # 3. Live download against real measured host disk capacity succeeds into custom --dir.
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            dl_extra_env = seed_or_allow_verified_gemma_download(dl_dir)
+
+            data = run_cli(
+                [
+                    "models",
+                    "download",
+                    "gemma",
+                    "--yes",
+                    "--dir",
+                    str(dl_dir),
+                    "--json",
+                ],
+                env=env,
                 extra_env=dl_extra_env,
                 timeout_s=60.0,
             ).assert_ok().json()
             cache_verified_gemma_download(dl_dir)
             self.assertTrue(data.get("ok"), data)
-            self.assertIs(data.get("disk_measured"), False, data)
-            self.assertIs(data.get("disk_simulated"), True, data)
-            self.assertIs(data.get("simulated"), True, data)
+            self.assertIs(data.get("disk_measured"), True, data)
+            self.assertIs(data.get("disk_simulated"), False, data)
+            self.assertIs(data.get("simulated"), False, data)
             self.assertTrue((dl_dir / spec["file_name"]).is_file())
 
     @e2e_meta(tier=1, feature="F4", area="A5", milestone="M0_BASELINE", test_id="T1-A5-05")

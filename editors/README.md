@@ -5,7 +5,7 @@ All editors share the same data source: `codegraph.json`
 ## Generate the graph
 
 ```sh
-cargo run --bin codegraph
+selfware graph . --json > codegraph.json
 ```
 
 ## Editors
@@ -22,10 +22,10 @@ cargo run --bin codegraph
 ## Architecture
 
 ```
-codegraph.rs --> codegraph.json --> editor plugin --> webview/canvas
+selfware graph . --json --> codegraph.json --> editor plugin --> webview/canvas
 ```
 
-The `codegraph` binary parses the Rust source tree and emits a JSON graph
+`selfware graph . --json` parses the workspace source tree and emits a JSON graph
 (`codegraph.json`) containing nodes (modules, structs, functions) with
 token counts and dependency edges.  Each editor plugin reads this file and
 presents it through the editor's native UI -- telescope for Neovim, JCEF

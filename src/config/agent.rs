@@ -127,14 +127,18 @@ pub struct AgentConfig {
     pub post_edit_test_command: Option<String>,
 
     /// Hard limit: stop when total prompt+completion tokens exceed this.
+    /// `None` / `Some(0)` = uncapped.
     #[serde(default)]
     pub max_budget_tokens: Option<usize>,
 
     /// Hard limit: stop after this many wall-clock seconds.
+    /// `None` / `Some(0)` = uncapped.
     #[serde(default)]
     pub max_wall_secs: Option<u64>,
 
     /// Hard limit: stop when accumulated provider-reported USD cost exceeds this.
+    /// `None` / `Some(0.0)` = uncapped; negative or non-finite values (`< 0.0`,
+    /// `NaN`, `±inf`) are rejected with [`super::BudgetValidationError`].
     #[serde(default)]
     pub max_cost_usd: Option<f64>,
 
@@ -237,6 +241,28 @@ pub fn default_prompt_profile() -> String {
 }
 pub fn default_max_subagent_depth() -> usize {
     2
+}
+
+/// Validate and normalize a programmatic or runtime USD cost cap under unified
+/// zero semantics:
+/// - `None` or `Some(0.0)` (`c == 0.0`, including `-0.0`) normalizes to `Ok(None)` (uncapped).
+/// - Any non-finite (`NaN`, `+inf`, `-inf`) or negative (`< 0.0`) value is rejected
+///   with a typed [`super::BudgetValidationError`] rather than silently becoming uncapped.
+pub fn validate_cost_cap_usd(
+    max_cost_usd: Option<f64>,
+) -> Result<Option<f64>, super::BudgetValidationError> {
+    match max_cost_usd {
+        None | Some(0.0) => Ok(None),
+        Some(c) if !c.is_finite() => Err(super::BudgetValidationError::new(
+            "agent.max_cost_usd",
+            format!("agent.max_cost_usd must be a finite number, got: {c}"),
+        )),
+        Some(c) if c < 0.0 => Err(super::BudgetValidationError::new(
+            "agent.max_cost_usd",
+            format!("agent.max_cost_usd must be non-negative (0 means uncapped), got: {c}"),
+        )),
+        Some(c) => Ok(Some(c)),
+    }
 }
 
 #[cfg(test)]

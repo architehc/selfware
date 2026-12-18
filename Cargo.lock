@@ -4210,7 +4210,7 @@ dependencies = [
 
 [[package]]
 name = "selfware"
-version = "0.9.20"
+version = "0.9.21"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4286,7 +4286,7 @@ dependencies = [
 
 [[package]]
 name = "selfware-mobile"
-version = "0.9.20"
+version = "0.9.21"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4305,7 +4305,7 @@ dependencies = [
 
 [[package]]
 name = "selfware-web"
-version = "0.10.0-alpha.1"
+version = "0.9.21"
 dependencies = [
  "aes-gcm",
  "hex",

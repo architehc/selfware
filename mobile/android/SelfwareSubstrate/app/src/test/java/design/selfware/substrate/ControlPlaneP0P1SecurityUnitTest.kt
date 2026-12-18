@@ -658,7 +658,7 @@ class ControlPlaneP0P1SecurityUnitTest {
             onSubmitRemoteDecision = { _, _, _, _ ->
                 VerifiedLanHttpResponse(
                     statusCode = 200,
-                    bodyUtf8 = """{"status":"decided","approval_id":"${card.approvalId}","decision":"once","permission_answer":"once","payload_sha256":"${card.payloadSha256}","toctou_verified":true,"biometric_key_signature_valid":true,"hardware_attestation_verified":true,"biometric_verified":true,"decided_at_unix_ms":${System.currentTimeMillis()},"cloud_bytes_sent":0,"receipt":"Desktop committed appr_verified_200"}""",
+                    bodyUtf8 = """{"status":"decided","approval_id":"${card.approvalId}","decision":"once","permission_answer":"once","payload_sha256":"${card.payloadSha256}","toctou_verified":true,"biometric_key_signature_valid":true,"hardware_attestation_verified":true,"biometric_verified":true,"decided_by_device_id":"android-strongbox-01","decided_at_unix_ms":${System.currentTimeMillis()},"cloud_bytes_sent":0,"receipt":"Desktop committed appr_verified_200"}""",
                     bodySha256 = "c".repeat(64),
                     transcriptMacHex = "d".repeat(64),
                     pinnedIpLiteral = "192.168.1.10"
@@ -1431,7 +1431,7 @@ class ControlPlaneP0P1SecurityUnitTest {
             challengeNonceHex = challengeNonceHex
         )
 
-        // 0. Valid hardwareEnforced [504]=2 (HW_AUTH_BIOMETRIC) + [505]=15s + [2]={SIGN, VERIFY} -> accepted
+        // 0. Valid hardwareEnforced [1]={SIGN, VERIFY}, [2]=EC(3), [5]={SHA_2_256(4)}, [504]=2 (HW_AUTH_BIOMETRIC), [505]=0s, [702]=GENERATED(0) -> accepted (`P0 #1d`)
         val validChain = TestAndroidKeyAttestationChainBuilder.buildTwoCertChainDerHex(
             leafKp = leafKp,
             rootKp = rootKp,
@@ -1442,8 +1442,11 @@ class ControlPlaneP0P1SecurityUnitTest {
             notAfter = notAfter,
             hardwareEnforcedElements = listOf(
                 TestAndroidKeyAttestationChainBuilder.PURPOSE_SIGN_VERIFY_DER,
+                TestAndroidKeyAttestationChainBuilder.ALGORITHM_EC_DER,
+                TestAndroidKeyAttestationChainBuilder.DIGEST_SHA256_DER,
                 TestAndroidKeyAttestationChainBuilder.USER_AUTH_BIOMETRIC_DER,
-                TestAndroidKeyAttestationChainBuilder.AUTH_TIMEOUT_15S_DER
+                TestAndroidKeyAttestationChainBuilder.AUTH_TIMEOUT_0S_DER,
+                TestAndroidKeyAttestationChainBuilder.ORIGIN_GENERATED_DER
             )
         )
         val verified = StrongBoxKeystoreManager.validateHexDerCertificateChain(
@@ -1455,6 +1458,35 @@ class ControlPlaneP0P1SecurityUnitTest {
             validationTime = nowDate
         )
         assertEquals(StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_STRONGBOX, verified.attestationSecurityLevel)
+
+        // 0b. AUTH_TIMEOUT = 15s (> 0s) in hardwareEnforced -> rejected under per-operation P0 #1d rule!
+        val nonZeroTimeoutChain = TestAndroidKeyAttestationChainBuilder.buildTwoCertChainDerHex(
+            leafKp = leafKp,
+            rootKp = rootKp,
+            attestationChallenge = challenge,
+            attestationSecurityLevel = StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_STRONGBOX,
+            keyMintSecurityLevel = StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_STRONGBOX,
+            notBefore = notBefore,
+            notAfter = notAfter,
+            hardwareEnforcedElements = listOf(
+                TestAndroidKeyAttestationChainBuilder.PURPOSE_SIGN_VERIFY_DER,
+                TestAndroidKeyAttestationChainBuilder.ALGORITHM_EC_DER,
+                TestAndroidKeyAttestationChainBuilder.DIGEST_SHA256_DER,
+                TestAndroidKeyAttestationChainBuilder.USER_AUTH_BIOMETRIC_DER,
+                TestAndroidKeyAttestationChainBuilder.AUTH_TIMEOUT_15S_DER,
+                TestAndroidKeyAttestationChainBuilder.ORIGIN_GENERATED_DER
+            )
+        )
+        assertThrows(SecurityException::class.java) {
+            StrongBoxKeystoreManager.validateHexDerCertificateChain(
+                x509ChainDerHex = nonZeroTimeoutChain,
+                expectedEnrolledP256UncompressedHex = leafUncompressedHex,
+                deviceId = deviceId,
+                challengeNonceHex = challengeNonceHex,
+                requireEnrollmentSignature = false,
+                validationTime = nowDate
+            )
+        }
 
         // 1. NO_AUTH_REQUIRED ([503]) in hardwareEnforced -> rejected!
         val noAuthHwChain = TestAndroidKeyAttestationChainBuilder.buildTwoCertChainDerHex(
@@ -1751,6 +1783,7 @@ class ControlPlaneP0P1SecurityUnitTest {
             put("biometric_key_signature_valid", true)
             put("hardware_attestation_verified", true)
             put("biometric_verified", true)
+            put("decided_by_device_id", deviceId)
             put("decided_at_unix_ms", nowMs)
             put("desktop_public_key_hex", desktopPkHex)
             put("desktop_fingerprint_hex", desktopFpHex)
@@ -1792,6 +1825,7 @@ class ControlPlaneP0P1SecurityUnitTest {
             put("biometric_key_signature_valid", true)
             put("hardware_attestation_verified", true)
             put("biometric_verified", true)
+            put("decided_by_device_id", deviceId)
             put("decided_at_unix_ms", nowMs)
             put("desktop_public_key_hex", desktopPkHex)
             put("desktop_fingerprint_hex", desktopFpHex)
@@ -1836,14 +1870,24 @@ class ControlPlaneP0P1SecurityUnitTest {
             )
         }
 
-        // Skew > 120_000 ms or decided_at_unix_ms >= expiresAtMs -> rejected!
+        // Future clock skew > 120_000 ms (decided_at_unix_ms > nowUnixMs + 120_000) or decided_at_unix_ms >= expiresAtMs -> rejected!
+        // Delayed HTTP arrival (nowUnixMs > decided_at_unix_ms, even after expiresAtMs) succeeds when decided_at_unix_ms < expiresAtMs (`P0 #2b`)!
+        verifiedDenyAck.verifyForCommit(
+            expectedApprovalId = approvalId,
+            expectedPayloadSha256 = payloadSha,
+            requestedDecision = "deny",
+            approvalExpiresAtUnixMs = expiresAtMs,
+            nowUnixMs = expiresAtMs + 65_000L,
+            expectedDesktopPublicKeyHex = desktopPkHex,
+            expectedDeviceId = deviceId
+        )
         assertThrows(IllegalStateException::class.java) {
             verifiedDenyAck.verifyForCommit(
                 expectedApprovalId = approvalId,
                 expectedPayloadSha256 = payloadSha,
                 requestedDecision = "deny",
                 approvalExpiresAtUnixMs = expiresAtMs,
-                nowUnixMs = nowMs + 125_000L,
+                nowUnixMs = nowMs - 125_000L,
                 expectedDesktopPublicKeyHex = desktopPkHex,
                 expectedDeviceId = deviceId
             )
@@ -2127,12 +2171,16 @@ class ControlPlaneP0P1SecurityUnitTest {
         assertEquals(10, framesB.size)
         assertFalse("Omitted seedHex must generate fresh random proof material per call", framesA.first() == framesB.first())
 
-        // Explicit seedHex remains 100% deterministic for reproducible test vectors
-        val fixedSeed = "aa".repeat(32)
+        // Explicit high-entropy seedHex remains 100% deterministic for reproducible test vectors,
+        // while weak/all-same-byte/example seeds are rejected (`P2 #10b`).
+        val fixedSeed = "9f4c2e71b8053da6c1794e208b53f61ad4827c093e156fb270a4d91c8e352b67"
         assertEquals(
             Swpqp1MultiQrEngine.generateTenQrFrames(seedHex = fixedSeed),
             Swpqp1MultiQrEngine.generateTenQrFrames(seedHex = fixedSeed)
         )
+        assertThrows(IllegalArgumentException::class.java) {
+            Swpqp1MultiQrEngine.generateTenQrFrames(seedHex = "aa".repeat(32))
+        }
 
         // 2. Canonical FSRS-5 review inputs & WidgetActionBuildRequest fields
         val cardRec = mapOf<String, Any?>(

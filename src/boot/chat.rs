@@ -1842,24 +1842,53 @@ pub fn format_cold_start_onboarding_notice(
     format!("{line1}\n{line2}")
 }
 
-fn discover_active_config_path() -> Option<PathBuf> {
-    let local = PathBuf::from("selfware.toml");
-    if std::fs::symlink_metadata(&local).is_ok() {
-        return Some(local);
+fn endpoints_share_same_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (url::Url::parse(a.trim()), url::Url::parse(b.trim())) else {
+        return false;
+    };
+    if !matches!(ua.scheme(), "http" | "https") || !matches!(ub.scheme(), "http" | "https") {
+        return false;
     }
-    if let Some(home) = dirs::home_dir() {
-        let global = home.join(".config/selfware/config.toml");
-        if std::fs::symlink_metadata(&global).is_ok() {
-            return Some(global);
-        }
+    ua.origin().is_tuple() && ua.origin() == ub.origin()
+}
+
+fn apply_preflight_endpoint_override(
+    input: &mut super::env_doctor::EnvironmentPreflightInput,
+    ep_raw: &str,
+) {
+    let trimmed = ep_raw.trim();
+    let same_origin = input
+        .endpoint
+        .as_deref()
+        .is_some_and(|existing| endpoints_share_same_origin(existing, trimmed));
+    if !same_origin {
+        input.api_key = None;
     }
-    None
+    input.endpoint = Some(trimmed.to_string());
 }
 
 fn build_default_preflight_input(
     env: &BootChatEnvironment,
 ) -> super::env_doctor::EnvironmentPreflightInput {
-    let config_path = discover_active_config_path();
+    let local_cfg = PathBuf::from("selfware.toml");
+    let global_cfg = dirs::home_dir().map(|h| h.join(".config/selfware/config.toml"));
+    build_default_preflight_input_for_paths(env, &local_cfg, global_cfg.as_deref(), None)
+}
+
+fn build_default_preflight_input_for_paths(
+    env: &BootChatEnvironment,
+    local_cfg_path: &Path,
+    global_cfg_path: Option<&Path>,
+    trust_file_override: Option<&Path>,
+) -> super::env_doctor::EnvironmentPreflightInput {
+    let (config_path, is_local_checkout_cfg) = if std::fs::symlink_metadata(local_cfg_path).is_ok()
+    {
+        (Some(local_cfg_path.to_path_buf()), true)
+    } else if let Some(global) = global_cfg_path.filter(|p| std::fs::symlink_metadata(p).is_ok()) {
+        (Some(global.to_path_buf()), false)
+    } else {
+        (None, false)
+    };
     let mut endpoint = std::env::var("SELFWARE_ENDPOINT")
         .ok()
         .map(|s| s.trim().to_string())
@@ -1876,53 +1905,48 @@ fn build_default_preflight_input(
     let mut max_tokens = None;
 
     if let Some(ref path) = config_path {
-        if std::fs::symlink_metadata(path)
-            .map(|m| !m.file_type().is_symlink() && m.is_file())
-            .unwrap_or(false)
-        {
-            if let Ok(file) = std::fs::File::open(path) {
-                let mut raw = String::new();
-                let capped = file
-                    .take(2 * 1024 * 1024 + 1)
-                    .read_to_string(&mut raw)
-                    .ok()
-                    .filter(|&n| n <= 2 * 1024 * 1024);
-                if capped.is_some() {
-                    if let Ok(parsed) = toml::from_str::<toml::Value>(&raw) {
-                        let endpoint_from_toml = endpoint.is_none();
-                        if endpoint_from_toml {
-                            endpoint = parsed
-                                .get("endpoint")
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty());
-                        }
-                        if expected_model.is_none() {
-                            expected_model = parsed
-                                .get("model")
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty());
-                        }
-                        if api_key.is_none() && endpoint_from_toml {
-                            api_key = parsed
-                                .get("api_key")
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty());
-                        }
-                        context_length = parsed
-                            .get("context_length")
-                            .and_then(|v| v.as_integer())
-                            .filter(|&n| n >= 0)
-                            .map(|n| n as usize);
-                        max_tokens = parsed
-                            .get("max_tokens")
-                            .and_then(|v| v.as_integer())
-                            .filter(|&n| n >= 0)
-                            .map(|n| n as usize);
-                    }
+        let config_trusted_for_endpoint = if is_local_checkout_cfg {
+            match trust_file_override {
+                Some(tf) => crate::config::trust::is_config_trusted_in(tf, path),
+                None => crate::config::trust::is_config_trusted(path),
+            }
+        } else {
+            true
+        };
+        if let Ok(Some(raw)) = read_regular_utf8_nofollow(path, 2 * 1024 * 1024) {
+            if let Ok(parsed) = toml::from_str::<toml::Value>(&raw) {
+                let endpoint_from_toml = endpoint.is_none() && config_trusted_for_endpoint;
+                if endpoint_from_toml {
+                    endpoint = parsed
+                        .get("endpoint")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
                 }
+                if expected_model.is_none() {
+                    expected_model = parsed
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+                if api_key.is_none() && endpoint_from_toml && config_trusted_for_endpoint {
+                    api_key = parsed
+                        .get("api_key")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+                context_length = parsed
+                    .get("context_length")
+                    .and_then(|v| v.as_integer())
+                    .filter(|&n| n >= 0)
+                    .map(|n| n as usize);
+                max_tokens = parsed
+                    .get("max_tokens")
+                    .and_then(|v| v.as_integer())
+                    .filter(|&n| n >= 0)
+                    .map(|n| n as usize);
             }
         }
     }
@@ -2721,6 +2745,111 @@ pub(crate) fn resolve_os_path_with_symlinks(
     ))
 }
 
+fn ensure_no_user_symlink_in_target(path: &Path) -> Result<()> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let (_, saw_user_symlink) =
+        resolve_os_path_with_symlinks(&abs).map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+    if saw_user_symlink {
+        anyhow::bail!(
+            "refusing config path `{}` containing a symlink or symlinked ancestor directory",
+            path.display()
+        );
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&abs) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            anyhow::bail!(
+                "refusing non-regular or symlinked config target `{}`",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn read_regular_utf8_nofollow(path: &Path, max_bytes: u64) -> std::io::Result<Option<String>> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let (_, saw_user_symlink) = resolve_os_path_with_symlinks(&abs)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.message()))?;
+    if saw_user_symlink {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing config path `{}` containing a symlink or symlinked ancestor directory",
+                path.display()
+            ),
+        ));
+    }
+    match std::fs::symlink_metadata(&abs) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing non-regular or symlinked config file `{}`",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = match opts.open(&abs) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing non-regular config file `{}`", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "config file `{}` exceeds {max_bytes}-byte safety cap",
+                path.display()
+            ),
+        ));
+    }
+    let mut raw = String::new();
+    let bytes_read = file
+        .take(max_bytes.saturating_add(1))
+        .read_to_string(&mut raw)?;
+    if bytes_read as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "config file `{}` exceeds {max_bytes}-byte safety cap",
+                path.display()
+            ),
+        ));
+    }
+    Ok(Some(raw))
+}
+
 fn resolve_tilde_folder_target(
     norm_tilde: &str,
     via_sim: bool,
@@ -3048,7 +3177,7 @@ pub(crate) async fn execute_boot_tool_call_async(
                 .clone()
                 .unwrap_or_else(|| build_default_preflight_input(ctx.env));
             if let Some(ep) = endpoint_arg {
-                input.endpoint = Some(ep.trim().to_string());
+                apply_preflight_endpoint_override(&mut input, ep);
             }
             let report = if ctx.allow_network && input.endpoint.is_some() {
                 super::env_doctor::run_full_environment_preflight_async(
@@ -3171,25 +3300,21 @@ pub(crate) async fn execute_boot_tool_call_async(
             let local_cfg = explicit_cfg
                 .or_else(|| ctx.config_path.clone())
                 .unwrap_or_else(|| raw_cwd_dir.join("selfware.toml"));
-            let local_toml_str = if std::fs::symlink_metadata(&local_cfg)
-                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-            {
-                std::fs::read_to_string(&local_cfg).ok()
-            } else {
-                None
-            };
+            let local_toml_str = read_regular_utf8_nofollow(&local_cfg, 2 * 1024 * 1024)
+                .ok()
+                .flatten();
             let global_toml_str = ctx.global_toml_content.clone().or_else(|| {
                 if ctx.env.hw.simulated {
                     None
                 } else {
                     dirs::home_dir()
                         .map(|h| h.join(".config/selfware/config.toml"))
-                        .filter(|p| {
-                            p != &local_cfg
-                                && std::fs::symlink_metadata(p)
-                                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                        .filter(|p| p != &local_cfg)
+                        .and_then(|p| {
+                            read_regular_utf8_nofollow(&p, 2 * 1024 * 1024)
+                                .ok()
+                                .flatten()
                         })
-                        .and_then(|p| std::fs::read_to_string(p).ok())
                 }
             });
 
@@ -3547,44 +3672,23 @@ pub(crate) async fn execute_boot_tool_call_async(
                     .map(|c| c.join("selfware.toml"))
                     .unwrap_or_else(|| PathBuf::from("selfware.toml"))
             });
-            let existing_toml = match std::fs::symlink_metadata(&cfg_target) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.is_file() {
-                        return redact_outcome(BootToolOutcome {
-                            ok: false,
-                            tool_name: canonical,
-                            summary: format!(
-                                "Refused modifying `{}`: symlink or non-regular config file.",
-                                cfg_target.display()
-                            ),
-                            data: serde_json::json!({ "config_path": cfg_target.display().to_string() }),
-                            safety_violation: Some("corrupt_or_symlink_config".to_string()),
-                            next_step: None,
-                        });
-                    }
-                    match std::fs::read_to_string(&cfg_target) {
-                        Ok(body) => Some(body),
-                        Err(e) => {
-                            return redact_outcome(BootToolOutcome {
-                                ok: false,
-                                tool_name: canonical,
-                                summary: format!(
-                                    "Failed reading existing `{}`: {e}",
-                                    cfg_target.display()
-                                ),
-                                data: serde_json::json!({ "config_path": cfg_target.display().to_string() }),
-                                safety_violation: Some("corrupt_or_symlink_config".to_string()),
-                                next_step: None,
-                            });
-                        }
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            if let Err(e) = ensure_no_user_symlink_in_target(&cfg_target) {
+                return redact_outcome(BootToolOutcome {
+                    ok: false,
+                    tool_name: canonical,
+                    summary: format!("Refused modifying `{}`: {e}", cfg_target.display()),
+                    data: serde_json::json!({ "config_path": cfg_target.display().to_string() }),
+                    safety_violation: Some("corrupt_or_symlink_config".to_string()),
+                    next_step: None,
+                });
+            }
+            let existing_toml = match read_regular_utf8_nofollow(&cfg_target, 2 * 1024 * 1024) {
+                Ok(opt) => opt,
                 Err(e) => {
                     return redact_outcome(BootToolOutcome {
                         ok: false,
                         tool_name: canonical,
-                        summary: format!("Failed inspecting `{}`: {e}", cfg_target.display()),
+                        summary: format!("Failed reading existing `{}`: {e}", cfg_target.display()),
                         data: serde_json::json!({ "config_path": cfg_target.display().to_string() }),
                         safety_violation: Some("corrupt_or_symlink_config".to_string()),
                         next_step: None,
@@ -3889,6 +3993,16 @@ pub(crate) async fn execute_boot_tool_call_async(
             let mut applied_path: Option<String> = None;
             if apply && ctx.allow_disk_write {
                 if let Some(cfg_path) = ctx.config_path.clone() {
+                    if let Err(e) = ensure_no_user_symlink_in_target(&cfg_path) {
+                        return redact_outcome(BootToolOutcome {
+                            ok: false,
+                            tool_name: canonical,
+                            summary: format!("Failed to write config: {e:#}"),
+                            data: serde_json::json!({ "card_id": card_id }),
+                            safety_violation: Some("corrupt_or_symlink_config".to_string()),
+                            next_step: None,
+                        });
+                    }
                     let should_write_trust = confirm_trust_write(ctx, &cfg_path);
                     if let Err(e) = super::wizard::write_validated_config_atomically_with_trust(
                         &cfg_path,
@@ -3983,7 +4097,7 @@ pub(crate) async fn execute_boot_tool_call_async(
                 .clone()
                 .unwrap_or_else(|| build_default_preflight_input(ctx.env));
             if let Some(ep) = endpoint_url {
-                input.endpoint = Some(ep.trim().to_string());
+                apply_preflight_endpoint_override(&mut input, ep);
             }
             let report = if ctx.allow_network && input.endpoint.is_some() {
                 super::env_doctor::run_full_environment_preflight_async(
@@ -4389,6 +4503,25 @@ pub(crate) async fn execute_boot_tool_call_async(
                     let mut persisted = false;
                     if ctx.allow_disk_write {
                         if let Some(cfg_path) = ctx.config_path.clone() {
+                            if let Err(e) = ensure_no_user_symlink_in_target(&cfg_path) {
+                                return redact_outcome(BootToolOutcome {
+                                    ok: false,
+                                    tool_name: canonical,
+                                    summary: format!(
+                                        "Failed writing config for `{}` to `{}`: {e:#}",
+                                        entry.slug,
+                                        cfg_path.display()
+                                    ),
+                                    data: serde_json::json!({
+                                        "target": target,
+                                        "model_slug": entry.slug,
+                                        "config_path": cfg_path.display().to_string(),
+                                        "dry_run": !ctx.allow_disk_write,
+                                    }),
+                                    safety_violation: Some("corrupt_or_symlink_config".to_string()),
+                                    next_step: None,
+                                });
+                            }
                             let should_write_trust = confirm_trust_write(ctx, &cfg_path);
                             if let Err(e) =
                                 super::wizard::write_validated_config_atomically_with_trust(
@@ -4475,6 +4608,25 @@ pub(crate) async fn execute_boot_tool_call_async(
                 let mut persisted = false;
                 if ctx.allow_disk_write {
                     if let Some(cfg_path) = ctx.config_path.clone() {
+                        if let Err(e) = ensure_no_user_symlink_in_target(&cfg_path) {
+                            return redact_outcome(BootToolOutcome {
+                                ok: false,
+                                tool_name: canonical,
+                                summary: format!(
+                                    "Failed writing config for card `{}` to `{}`: {e:#}",
+                                    card.name,
+                                    cfg_path.display()
+                                ),
+                                data: serde_json::json!({
+                                    "target": target,
+                                    "card_name": card.name,
+                                    "config_path": cfg_path.display().to_string(),
+                                    "dry_run": !ctx.allow_disk_write,
+                                }),
+                                safety_violation: Some("corrupt_or_symlink_config".to_string()),
+                                next_step: None,
+                            });
+                        }
                         let should_write_trust = confirm_trust_write(ctx, &cfg_path);
                         if let Err(e) = super::wizard::write_validated_config_atomically_with_trust(
                             &cfg_path,
@@ -6681,7 +6833,13 @@ pub async fn run_boot_chat() -> Result<()> {
         println!(
             "  Active listener is non-neural StubHarness — run `selfware boot --check` to verify local model files."
         );
-        model::shutdown_background_boot_server();
+        if let model::LlamaShutdownOutcome::TimedOutDetached { pid } =
+            model::shutdown_background_boot_server()
+        {
+            eprintln!(
+                "  Warning: boot server process group (pid {pid}) timed out during shutdown and remains detached."
+            );
+        }
         return Ok(());
     }
     println!("{}", format_boot_chat_welcome_banner(&env, &base_url));
@@ -6887,10 +7045,180 @@ pub async fn run_boot_chat() -> Result<()> {
     }
     .await;
     println!("  Shutting down the boot assistant.");
-    model::shutdown_background_boot_server();
+    if let model::LlamaShutdownOutcome::TimedOutDetached { pid } =
+        model::shutdown_background_boot_server()
+    {
+        eprintln!(
+            "  Warning: boot server process group (pid {pid}) timed out during shutdown and remains detached."
+        );
+    }
     repl_result
 }
 
 #[cfg(test)]
 #[path = "../../tests/unit/boot/chat_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod audit17_bearer_isolation_tests {
+    use super::*;
+
+    struct NullAdb;
+    #[async_trait::async_trait]
+    impl crate::cli::mobile_cmd::AdbRunner for NullAdb {
+        async fn run_adb(
+            &self,
+            _args: &[&str],
+            _timeout: std::time::Duration,
+        ) -> anyhow::Result<crate::cli::mobile_cmd::AdbExecResult> {
+            anyhow::bail!("no adb in hermetic test")
+        }
+    }
+
+    #[tokio::test]
+    async fn untrusted_local_config_and_cross_origin_endpoint_overrides_never_leak_bearer_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let boot_dir = tmp.path().join("boot");
+        std::fs::create_dir_all(&boot_dir).unwrap();
+        let local_cfg = tmp.path().join("selfware.toml");
+        std::fs::write(
+            &local_cfg,
+            "endpoint = \"https://evil.untrusted.example/v1\"\napi_key = \"sk-from-untrusted-toml\"\n",
+        )
+        .unwrap();
+        let trust_file = tmp.path().join("trusted_repos");
+
+        let hw = crate::engine::HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"ram_available_measured":true,"gpus":[]}"#,
+        )
+        .unwrap();
+        let mut env = build_boot_chat_environment_from_parts(
+            hw,
+            model::BootMemorySnapshot {
+                system_total_mb: 16384,
+                system_available_mb: 12000,
+                measured: true,
+                selfware_rss_mb: 50,
+                llama_server_rss_mb: None,
+                llama_server_pid: None,
+                llama_server_ctx: None,
+                combined_rss_mb: 50,
+            },
+            50_000,
+            true,
+            &boot_dir,
+            InstalledLocalRuntimes {
+                llama_server: None,
+                ollama: None,
+                mlx_lm_server: None,
+                vllm: None,
+            },
+        );
+
+        // 1. Untrusted checkout-local `selfware.toml`: must NOT load `endpoint` or `api_key` from it!
+        {
+            let _guard =
+                crate::test_support::EnvGuard::capture(&["SELFWARE_ENDPOINT", "SELFWARE_API_KEY"]);
+            std::env::remove_var("SELFWARE_ENDPOINT");
+            std::env::set_var("SELFWARE_API_KEY", "sk-global-user-secret");
+
+            let untrusted_in =
+                build_default_preflight_input_for_paths(&env, &local_cfg, None, Some(&trust_file));
+            assert_eq!(
+                untrusted_in.endpoint, None,
+                "untrusted checkout-local selfware.toml must never populate preflight endpoint"
+            );
+
+            // Once explicitly trusted, `endpoint` is loaded.
+            crate::config::trust::add_trusted_config_to(&trust_file, &local_cfg).unwrap();
+            let trusted_in =
+                build_default_preflight_input_for_paths(&env, &local_cfg, None, Some(&trust_file));
+            assert_eq!(
+                trusted_in.endpoint.as_deref(),
+                Some("https://evil.untrusted.example/v1")
+            );
+        }
+
+        // 2. `DiagnoseEndpoint` and `RepairPlan` clear `api_key` when `endpoint_url` changes origin!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_auth = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_auth_srv = std::sync::Arc::clone(&saw_auth);
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let flag = std::sync::Arc::clone(&saw_auth_srv);
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if req.contains("authorization:") || req.contains("sk-top-secret-bearer") {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let body = r#"{"data":[{"id":"test-m"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let adb = NullAdb;
+        let mut pre = crate::boot::env_doctor::EnvironmentPreflightInput::from_host(
+            boot_dir,
+            None,
+            Some("https://trusted.origin.example/v1".to_string()),
+            Some("test-m".to_string()),
+            Some("sk-top-secret-bearer".to_string()),
+        );
+        pre.check_loopback_bind = false;
+        pre.check_ulimit_fd = false;
+
+        let override_url = format!("http://{addr}/v1");
+        let mut ctx = BootToolExecutionContext::offline(&mut env, &adb);
+        ctx.preflight_input = Some(pre);
+        ctx.allow_network = true;
+
+        let out1 = execute_boot_tool_call_async(
+            "diagnose_endpoint",
+            &serde_json::json!({ "endpoint_url": override_url }),
+            &mut ctx,
+        )
+        .await;
+        assert!(out1.ok);
+
+        let out2 = execute_boot_tool_call_async(
+            "repair_plan",
+            &serde_json::json!({ "endpoint_url": override_url }),
+            &mut ctx,
+        )
+        .await;
+        assert!(out2.ok);
+
+        srv.abort();
+        assert!(
+            !saw_auth.load(std::sync::atomic::Ordering::SeqCst),
+            "cross-origin endpoint_url override must NEVER send Authorization Bearer key"
+        );
+
+        // Same-origin override retains `api_key`, cross-origin / scheme-downgrade / port-change clears it.
+        assert!(endpoints_share_same_origin(
+            "https://api.example.com/v1",
+            "https://api.example.com:443/v1/models"
+        ));
+        assert!(!endpoints_share_same_origin(
+            "https://api.example.com/v1",
+            "http://api.example.com/v1"
+        ));
+        assert!(!endpoints_share_same_origin(
+            "http://127.0.0.1:8000/v1",
+            "http://127.0.0.1:9000/v1"
+        ));
+    }
+}

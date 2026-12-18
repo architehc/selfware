@@ -142,6 +142,17 @@ internal fun resolveAuthoritativeLanByteAccounting(
             accountingSource = "fail_closed_blocked"
         )
     }
+    if (ledger.ledgerDegraded || socketTelemetry.ledgerDegraded) {
+        return AuthoritativeLanByteAccounting(
+            lanTxBytes = maxOf(ledger.lanBytesSent.coerceAtLeast(0L), socketTelemetry.lanTxBytes.coerceAtLeast(0L)),
+            lanRxBytes = maxOf(ledger.lanBytesReceived.coerceAtLeast(0L), socketTelemetry.lanRxBytes.coerceAtLeast(0L)),
+            modelDownloadRxBytes = socketTelemetry.modelDownloadRxBytes.coerceAtLeast(0L),
+            measured = false,
+            failClosedBlocked = false,
+            txAccountingBasis = NetworkSocketOutcome.TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY,
+            accountingSource = "ledger_degraded"
+        )
+    }
     if (ledgerMeasured && hasCoreBridgeBound) {
         return AuthoritativeLanByteAccounting(
             lanTxBytes = ledger.lanBytesSent.coerceAtLeast(0L),
@@ -233,7 +244,8 @@ internal fun resolvePrivacyLedgerBadge(
     sovereignLanPairingEnabled: Boolean,
     uidTxBytes: Long,
     ledgerMeasured: Boolean = true,
-    decodeState: PrivacyDecodeState? = null
+    decodeState: PrivacyDecodeState? = null,
+    ledgerDegraded: Boolean = ledger.ledgerDegraded
 ): AirGapBadgeState {
     if (decodeState is PrivacyDecodeState.UnknownBlocked) {
         return AirGapBadgeState(decodeState.badgeLabel, HonestStatusLevel.BLOCKED)
@@ -246,6 +258,8 @@ internal fun resolvePrivacyLedgerBadge(
             AirGapBadgeState("UNEXPECTED EGRESS", HonestStatusLevel.BLOCKED)
         airGapHardLock && uidTxBytes > 0L ->
             AirGapBadgeState("OS EGRESS OBSERVED", HonestStatusLevel.BLOCKED)
+        effectiveLedger.ledgerDegraded || ledgerDegraded ->
+            AirGapBadgeState("LEDGER DEGRADED", HonestStatusLevel.PARTIAL)
         airGapHardLock && effectiveLedger.lanBytesSent == 0L && (!ledgerMeasured || uidTxBytes < 0L) ->
             AirGapBadgeState("AIR-GAP UNMEASURED", HonestStatusLevel.PARTIAL)
         airGapHardLock && effectiveLedger.lanBytesSent == 0L && ledgerMeasured && uidTxBytes == 0L ->
@@ -741,6 +755,8 @@ fun PrivacyLedgerModalOverlay(
     val activeTransfers = transferPolicyController.activeCount
     val honestAirGapZero =
         airGapHardLock &&
+            !ledger.ledgerDegraded &&
+            !networkController.isLedgerDegraded &&
             ledger.cloudBytesSent == 0L &&
             liveUidTx >= 0L &&
             activeTransfers == 0
@@ -958,7 +974,8 @@ fun PrivacyLedgerScreen(
         sovereignLanPairingEnabled = sovereignLanPairingEnabled,
         uidTxBytes = effectiveUidTxBytes,
         ledgerMeasured = ledgerMeasured,
-        decodeState = effectiveDecodeState
+        decodeState = effectiveDecodeState,
+        ledgerDegraded = effectiveLedger.ledgerDegraded || socketTelemetry.ledgerDegraded
     )
     val badgeLabel = badgeState.label
     val badgeLevel = badgeState.level

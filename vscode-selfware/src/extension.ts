@@ -2,20 +2,30 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import { ContextManager, CodeGraph } from './contextManager';
+import { buildCsp, makeNonce, serializeForHtmlScript } from './htmlSafe';
 import { getWebviewContent } from './webview';
+
+const MAX_CODEGRAPH_BYTES = 32 * 1024 * 1024;
 
 let contextManager: ContextManager;
 let codeMapPanel: vscode.WebviewPanel | undefined;
+let codeMapProvider: CodeMapViewProvider | undefined;
 
 export function activate(context: vscode.ExtensionContext) {
     contextManager = new ContextManager(1_000_000);
 
-    // Try to load codegraph.json from workspace root
-    const workspaceFolders = vscode.workspace.workspaceFolders;
-    if (workspaceFolders) {
-        const graphPath = path.join(workspaceFolders[0].uri.fsPath, 'codegraph.json');
-        loadGraph(graphPath);
-    }
+    // Register sidebar webview view provider for `selfware.codeMap`
+    codeMapProvider = new CodeMapViewProvider(context.subscriptions);
+    context.subscriptions.push(
+        vscode.window.registerWebviewViewProvider(
+            'selfware.codeMap',
+            codeMapProvider,
+            { webviewOptions: { retainContextWhenHidden: true } }
+        )
+    );
+
+    // Try to load codegraph.json from workspace root (or .selfware/codegraph.json)
+    loadWorkspaceGraph();
 
     // Register commands
     context.subscriptions.push(
@@ -31,14 +41,17 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.commands.registerCommand('selfware.buildNew', () => buildNewPrompt()),
     );
 
-    // Watch for codegraph.json changes
-    if (workspaceFolders) {
-        const watcher = vscode.workspace.createFileSystemWatcher(
-            new vscode.RelativePattern(workspaceFolders[0], 'codegraph.json')
-        );
-        watcher.onDidChange(uri => loadGraph(uri.fsPath));
-        watcher.onDidCreate(uri => loadGraph(uri.fsPath));
-        context.subscriptions.push(watcher);
+    // Watch for codegraph.json changes within the workspace
+    const workspaceFolders = vscode.workspace.workspaceFolders;
+    if (workspaceFolders && workspaceFolders.length > 0) {
+        for (const relPattern of ['codegraph.json', '.selfware/codegraph.json']) {
+            const watcher = vscode.workspace.createFileSystemWatcher(
+                new vscode.RelativePattern(workspaceFolders[0], relPattern)
+            );
+            watcher.onDidChange(uri => loadGraphFromWorkspace(workspaceFolders[0].uri.fsPath, uri.fsPath));
+            watcher.onDidCreate(uri => loadGraphFromWorkspace(workspaceFolders[0].uri.fsPath, uri.fsPath));
+            context.subscriptions.push(watcher);
+        }
     }
 
     // Context tree data provider for the sidebar
@@ -55,19 +68,147 @@ export function activate(context: vscode.ExtensionContext) {
     );
 }
 
-function loadGraph(graphPath: string): void {
+export function resolveContainedWorkspaceFile(workspaceRoot: string, candidatePath: string): string | null {
     try {
-        if (fs.existsSync(graphPath)) {
-            const raw = fs.readFileSync(graphPath, 'utf-8');
-            const graph: CodeGraph = JSON.parse(raw);
-            contextManager.setGraph(graph);
-            vscode.window.showInformationMessage(
-                `Code map loaded: ${graph.nodes.length} nodes, ${graph.edges.length} edges`
-            );
-            updateWebview();
+        const rawRoot = path.resolve(workspaceRoot);
+        const rootLstat = fs.lstatSync(rawRoot);
+        if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+            return null;
         }
+        const rootReal = fs.realpathSync(rawRoot);
+        const rawCandidate = path.resolve(candidatePath);
+
+        let rel = path.relative(rootReal, rawCandidate);
+        if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
+            rel = path.relative(rawRoot, rawCandidate);
+        }
+        if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
+            return null;
+        }
+
+        const segments = rel.split(path.sep).filter(Boolean);
+        if (segments.length === 0 || segments.some(seg => seg === '.' || seg === '..')) {
+            return null;
+        }
+
+        let cur = rootReal;
+        for (let i = 0; i < segments.length; i++) {
+            cur = path.join(cur, segments[i]);
+            const st = fs.lstatSync(cur);
+            if (st.isSymbolicLink()) {
+                return null;
+            }
+            if (i < segments.length - 1 && !st.isDirectory()) {
+                return null;
+            }
+            if (i === segments.length - 1) {
+                if (!st.isFile() || st.size > MAX_CODEGRAPH_BYTES) {
+                    return null;
+                }
+            }
+        }
+
+        const targetReal = fs.realpathSync(cur);
+        const realRel = path.relative(rootReal, targetReal);
+        if (realRel === '' || realRel.startsWith('..') || path.isAbsolute(realRel)) {
+            return null;
+        }
+        return targetReal;
+    } catch {
+        return null;
+    }
+}
+
+function loadWorkspaceGraph(): void {
+    const workspaceFolders = vscode.workspace.workspaceFolders;
+    if (!workspaceFolders || workspaceFolders.length === 0) {
+        return;
+    }
+    const rootPath = workspaceFolders[0].uri.fsPath;
+    const candidates = [
+        path.join(rootPath, 'codegraph.json'),
+        path.join(rootPath, '.selfware', 'codegraph.json'),
+    ];
+    for (const candidate of candidates) {
+        if (resolveContainedWorkspaceFile(rootPath, candidate)) {
+            loadGraphFromWorkspace(rootPath, candidate);
+            return;
+        }
+    }
+}
+
+function loadGraphFromWorkspace(workspaceRoot: string, candidatePath: string): void {
+    try {
+        const safePath = resolveContainedWorkspaceFile(workspaceRoot, candidatePath);
+        if (!safePath) {
+            return;
+        }
+        const raw = fs.readFileSync(safePath, 'utf-8');
+        const parsed = JSON.parse(raw);
+        if (!parsed || !Array.isArray(parsed.nodes) || !Array.isArray(parsed.edges)) {
+            throw new Error('codegraph.json must contain "nodes" and "edges" arrays');
+        }
+        const graph: CodeGraph = parsed;
+        contextManager.setGraph(graph);
+        vscode.window.showInformationMessage(
+            `Code map loaded: ${graph.nodes.length} nodes, ${graph.edges.length} edges`
+        );
+        updateWebview();
     } catch (err) {
         vscode.window.showErrorMessage(`Failed to load codegraph.json: ${err}`);
+    }
+}
+
+class CodeMapViewProvider implements vscode.WebviewViewProvider {
+    public static readonly viewType = 'selfware.codeMap';
+    private view: vscode.WebviewView | undefined;
+
+    constructor(private readonly subscriptions: vscode.Disposable[]) {}
+
+    public resolveWebviewView(
+        webviewView: vscode.WebviewView,
+        _context: vscode.WebviewViewResolveContext,
+        _token: vscode.CancellationToken
+    ): void {
+        this.view = webviewView;
+        webviewView.webview.options = {
+            enableScripts: true,
+            localResourceRoots: [],
+        };
+
+        renderIntoWebview(webviewView.webview);
+
+        webviewView.webview.onDidReceiveMessage(
+            (message: { type?: string; action?: string; nodeId?: string }) => {
+                handleIncomingWebviewMessage(message);
+            },
+            undefined,
+            this.subscriptions
+        );
+
+        webviewView.onDidDispose(() => {
+            if (this.view === webviewView) {
+                this.view = undefined;
+            }
+        });
+    }
+
+    public refresh(): void {
+        if (this.view) {
+            renderIntoWebview(this.view.webview);
+        }
+    }
+}
+
+function handleIncomingWebviewMessage(message: { type?: string; action?: string; nodeId?: string }): void {
+    if (!message || typeof message.type !== 'string') {
+        return;
+    }
+    if (message.type === 'action' && typeof message.action === 'string' && typeof message.nodeId === 'string') {
+        handleWebviewAction(message.action, message.nodeId);
+    } else if (message.type === 'refresh') {
+        loadWorkspaceGraph();
+        updateWebview();
     }
 }
 
@@ -90,10 +231,8 @@ function openCodeMap(context: vscode.ExtensionContext): void {
 
     // Handle messages from webview
     codeMapPanel.webview.onDidReceiveMessage(
-        (message: { type: string; action: string; nodeId: string }) => {
-            if (message.type === 'action') {
-                handleWebviewAction(message.action, message.nodeId);
-            }
+        (message: { type?: string; action?: string; nodeId?: string }) => {
+            handleIncomingWebviewMessage(message);
         },
         undefined,
         context.subscriptions
@@ -141,28 +280,64 @@ function handleWebviewAction(action: string, nodeId: string): void {
     }
 }
 
-function updateWebview(): void {
-    if (!codeMapPanel) {
-        return;
-    }
+function renderEmptyStateHtml(webview: vscode.Webview): string {
+    const nonce = makeNonce();
+    const csp = buildCsp(webview.cspSource, nonce);
+    const payload = serializeForHtmlScript({ action: 'refresh' });
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta http-equiv="Content-Security-Policy" content="${csp}"/>
+<style nonce="${nonce}">
+body { background: #1e1e1e; color: #ccc; padding: 24px; font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 13px; line-height: 1.5; }
+h2 { color: #eee; margin-bottom: 8px; font-size: 15px; }
+code { background: #2d2d2d; padding: 1px 4px; border-radius: 3px; }
+button { margin-top: 12px; background: #0e639c; color: #fff; border: none; padding: 6px 12px; border-radius: 3px; cursor: pointer; font-size: 12px; }
+button:hover { background: #1177bb; }
+</style>
+</head>
+<body>
+<h2>No code graph loaded</h2>
+<p>Create <code>.selfware/codegraph.json</code> (or <code>codegraph.json</code>) in your workspace root:</p>
+<p><code>selfware graph . --json &gt; .selfware/codegraph.json</code></p>
+<button id="refresh-btn" type="button">Reload Code Graph</button>
+<script type="application/json" id="empty-cfg" nonce="${nonce}">${payload}</script>
+<script nonce="${nonce}">
+(function() {
+  const vscode = acquireVsCodeApi();
+  const btn = document.getElementById('refresh-btn');
+  if (btn) {
+    btn.addEventListener('click', () => vscode.postMessage({ type: 'refresh' }));
+  }
+})();
+</script>
+</body>
+</html>`;
+}
+
+function renderIntoWebview(webview: vscode.Webview): void {
     const graph = contextManager.getGraph();
     if (!graph) {
-        codeMapPanel.webview.html = `<!DOCTYPE html><html><body style="background:#1e1e1e;color:#ccc;padding:40px;font-family:sans-serif;">
-            <h2>No code graph loaded</h2>
-            <p>Create a <code>codegraph.json</code> in your workspace root.</p>
-            <p>Expected format: <code>{ "nodes": [...], "edges": [...] }</code></p>
-            <p>Each node: <code>{ "id", "label", "kind", "tokens", "path?", "fusion_group?", "children?", "deps?" }</code></p>
-            <p>Each edge: <code>{ "source", "target", "kind" }</code></p>
-        </body></html>`;
+        webview.html = renderEmptyStateHtml(webview);
         return;
     }
 
-    codeMapPanel.webview.html = getWebviewContent(
-        codeMapPanel.webview,
+    webview.html = getWebviewContent(
+        webview,
         graph,
         contextManager.getContextNodeIds(),
         contextManager.getTokenBudget()
     );
+}
+
+function updateWebview(): void {
+    if (codeMapPanel) {
+        renderIntoWebview(codeMapPanel.webview);
+    }
+    if (codeMapProvider) {
+        codeMapProvider.refresh();
+    }
 }
 
 async function contextAddPrompt(): Promise<void> {

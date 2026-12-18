@@ -960,7 +960,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                     thermalThrottled: true,
                     viewportOverride: vp,
                     appState: .constant([:]),
-                    onDispatchAction: { _, _, _, _ in },
+                    onDispatchAction: { _, _, _, _, _ in },
                     onVoicePrompt: { _ in },
                     onRollback: { _ in }
                 ),
@@ -1018,7 +1018,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: emptyBundle,
                 viewportOverride: ViewportMetrics(width: 375, height: 812),
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1079,7 +1079,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: nestedBundle,
                 viewportOverride: ViewportMetrics(width: 402, height: 874),
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1110,7 +1110,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: negGridBundle,
                 viewportOverride: ViewportMetrics(width: 375, height: 812),
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1155,7 +1155,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: makeBundle(id: "hs_wrap_375", name: "HStack Wrap 375", ui: threeChildren),
                 viewportOverride: vp375,
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1181,7 +1181,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                     bundle: makeBundle(id: "hs_wide_\(Int(widerVp.width))", name: "HStack Wide", ui: threeChildren),
                     viewportOverride: widerVp,
                     appState: .constant([:]),
-                    onDispatchAction: { _, _, _, _ in },
+                    onDispatchAction: { _, _, _, _, _ in },
                     onVoicePrompt: { _ in },
                     onRollback: { _ in }
                 ),
@@ -1219,7 +1219,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: makeBundle(id: "hs_fixed_402", name: "HStack Fixed 402", ui: twoFixed),
                 viewportOverride: vp402,
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1277,7 +1277,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                     bundle: b,
                     viewportOverride: vp,
                     appState: .constant([:]),
-                    onDispatchAction: { _, _, _, _ in },
+                    onDispatchAction: { _, _, _, _, _ in },
                     onVoicePrompt: { _ in },
                     onRollback: { _ in }
                 ),
@@ -1321,7 +1321,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                     bundle: dash12,
                     viewportOverride: vp,
                     appState: .constant([:]),
-                    onDispatchAction: { _, _, _, _ in },
+                    onDispatchAction: { _, _, _, _, _ in },
                     onVoicePrompt: { _ in },
                     onRollback: { _ in }
                 ),
@@ -1364,7 +1364,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: splitBundle,
                 viewportOverride: ViewportMetrics(width: 375, height: 812),
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1384,7 +1384,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: splitBundle,
                 viewportOverride: ViewportMetrics(width: 1024, height: 1366),
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1414,7 +1414,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: singleSplitBundle,
                 viewportOverride: ViewportMetrics(width: 1024, height: 1366),
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1492,7 +1492,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                     bundle: b,
                     viewportOverride: vp,
                     appState: .constant([:]),
-                    onDispatchAction: { _, _, _, _ in },
+                    onDispatchAction: { _, _, _, _, _ in },
                     onVoicePrompt: { _ in },
                     onRollback: { _ in }
                 ),
@@ -1573,7 +1573,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: all25Bundle,
                 viewportOverride: ViewportMetrics(width: 402, height: 874),
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1661,7 +1661,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: makeBundle(id: "t3_01_fold", name: "Foldable 3-col", template: .dashboardGrid, ui: dashGridNode),
                 viewportOverride: foldableVp,
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1797,7 +1797,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                     bundle: makeBundle(id: "t3_03_hw_\(Int(hwW))", name: "HW Console", template: .hardwareConsole, ui: hwGridNode),
                     viewportOverride: hwVp,
                     appState: .constant([:]),
-                    onDispatchAction: { _, _, _, _ in },
+                    onDispatchAction: { _, _, _, _, _ in },
                     onVoicePrompt: { _ in },
                     onRollback: { _ in }
                 ),
@@ -1851,7 +1851,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: nestedContainer,
                 viewportOverride: vp375,
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -1920,7 +1920,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                     bundle: splitSearchBundle,
                     viewportOverride: ViewportMetrics(width: w, height: h),
                     appState: .constant([:]),
-                    onDispatchAction: { _, _, _, _ in },
+                    onDispatchAction: { _, _, _, _, _ in },
                     onVoicePrompt: { _ in },
                     onRollback: { _ in }
                 ),
@@ -2076,7 +2076,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: stressBundle,
                 viewportOverride: vp402,
                 appState: .constant([:]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),
@@ -2711,7 +2711,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 bundle: bundle,
                 viewportOverride: vp,
                 appState: .constant(["logs": "query"]),
-                onDispatchAction: { _, _, _, _ in },
+                onDispatchAction: { _, _, _, _, _ in },
                 onVoicePrompt: { _ in },
                 onRollback: { _ in }
             ),

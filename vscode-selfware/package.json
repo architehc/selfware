@@ -6,7 +6,17 @@
   "icon": "media/icon.png",
   "engines": { "vscode": "^1.85.0" },
   "categories": ["Visualization"],
-  "activationEvents": ["onCommand:selfware.openCodeMap"],
+  "activationEvents": [
+    "onCommand:selfware.openCodeMap",
+    "onCommand:selfware.contextAdd",
+    "onCommand:selfware.contextRemove",
+    "onCommand:selfware.contextClear",
+    "onCommand:selfware.inspect",
+    "onCommand:selfware.buildNew",
+    "onView:selfware.codeMap",
+    "onView:selfware.context",
+    "onView:selfware.actions"
+  ],
   "main": "./out/extension.js",
   "contributes": {
     "commands": [

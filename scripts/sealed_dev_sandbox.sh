@@ -16,8 +16,12 @@ MEMORY="2g"
 CPUS="2"
 PIDS="512"
 INTERACTIVE=""
-ALLOW_DEFAULT="npmjs.org npmjs.com nodejs.org pypi.org pythonhosted.org files.pythonhosted.org ghcr.io github.com githubusercontent.com pytorch.org download.pytorch.org huggingface.co"
-ALLOW_EXTRA=""
+ALLOW_DEFAULT_DOMAINS=(
+  npmjs.org npmjs.com nodejs.org pypi.org pythonhosted.org
+  files.pythonhosted.org ghcr.io github.com githubusercontent.com
+  pytorch.org download.pytorch.org huggingface.co
+)
+ALLOW_EXTRA_ARGS=()
 SELFTEST=""
 TEARDOWN=""
 
@@ -47,7 +51,7 @@ while [ $# -gt 0 ]; do
       EGRESS="$2"; shift 2 ;;
     --allow)
       [ $# -ge 2 ] || { echo "missing argument for --allow" >&2; exit 2; }
-      ALLOW_EXTRA="$2"; shift 2 ;;
+      ALLOW_EXTRA_ARGS+=("$2"); shift 2 ;;
     --memory)
       [ $# -ge 2 ] || { echo "missing argument for --memory" >&2; exit 2; }
       MEMORY="$2"; shift 2 ;;
@@ -294,11 +298,25 @@ if ! [[ "$MEMORY" =~ ^([1-9][0-9]*)([bkmgBKMG])$ ]]; then
   echo "invalid --memory: $MEMORY" >&2; exit 2
 fi
 
-# Validate allow domain names
-for dom in $ALLOW_EXTRA; do
-  if [[ "$dom" =~ [^a-zA-Z0-9.-] ]]; then
-    echo "invalid domain in --allow: $dom" >&2; exit 2
+# Validate allow domain names without glob expansion against strict DNS label syntax.
+DNS_DOMAIN_REGEX='^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$'
+ALLOW_EXTRA_DOMAINS=()
+for raw_allow in ${ALLOW_EXTRA_ARGS[@]+"${ALLOW_EXTRA_ARGS[@]}"}; do
+  if [[ "$raw_allow" == *$'\n'* ]] || [[ "$raw_allow" == *$'\r'* ]]; then
+    echo "invalid domain in --allow: $raw_allow" >&2; exit 2
   fi
+  set -f
+  IFS=$' \t' read -r -a _allow_tokens <<< "$raw_allow"
+  set +f
+  if [ "${#_allow_tokens[@]}" -eq 0 ]; then
+    echo "invalid domain in --allow: $raw_allow" >&2; exit 2
+  fi
+  for dom in "${_allow_tokens[@]}"; do
+    if [ "${#dom}" -gt 253 ] || ! [[ "$dom" =~ $DNS_DOMAIN_REGEX ]]; then
+      echo "invalid domain in --allow: $dom" >&2; exit 2
+    fi
+    ALLOW_EXTRA_DOMAINS+=("$dom")
+  done
 done
 
 # Resolve UID and GID strictly
@@ -381,7 +399,11 @@ if [ -n "$TEARDOWN" ]; then
   exit 0
 fi
 
-NORMALIZED_DOMAINS="$(printf '%s\n' $ALLOW_DEFAULT $ALLOW_EXTRA | sort -u | tr '\n' ' ' | sed 's/ $//')"
+NORMALIZED_DOMAIN_LIST=()
+while IFS= read -r _norm_dom; do
+  [ -n "$_norm_dom" ] && NORMALIZED_DOMAIN_LIST+=("$_norm_dom")
+done < <(printf '%s\n' "${ALLOW_DEFAULT_DOMAINS[@]}" ${ALLOW_EXTRA_DOMAINS[@]+"${ALLOW_EXTRA_DOMAINS[@]}"} | sort -u)
+NORMALIZED_DOMAINS="${NORMALIZED_DOMAIN_LIST[*]}"
 
 ensure_proxy() {
   local existing_images
@@ -443,8 +465,9 @@ ensure_proxy() {
       echo 'Filter "/etc/tinyproxy/filter"'; echo 'ConnectPort 443'; echo 'ConnectPort 563';
     } > "$d/tinyproxy.conf"
     : > "$d/filter"
-    for h in $NORMALIZED_DOMAINS; do
-      printf '(^|\\.)%s$\n' "$(echo "$h" | sed 's/\./\\./g')" >> "$d/filter"
+    for h in "${NORMALIZED_DOMAIN_LIST[@]}"; do
+      escaped_h="$(printf '%s\n' "$h" | sed 's/\./\\./g')"
+      printf '(^|\\.)%s$\n' "$escaped_h" >> "$d/filter"
     done
     printf 'FROM docker.io/library/alpine:latest\nRUN apk add --no-cache tinyproxy\nCOPY tinyproxy.conf /etc/tinyproxy/tinyproxy.conf\nCOPY filter /etc/tinyproxy/filter\nCMD ["tinyproxy","-d","-c","/etc/tinyproxy/tinyproxy.conf"]\n' > "$d/Dockerfile"
     local format_args=()

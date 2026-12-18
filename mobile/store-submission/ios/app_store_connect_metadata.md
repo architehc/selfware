@@ -3,8 +3,8 @@
 Ready-to-paste submission copy, Privacy Nutrition Label answers, Export Compliance guidance, and App Store Review Notes (specifically addressing **App Review Guideline 2.5.2**).
 
 > **Bundle Identifier:** `design.selfware.substrate`  
-> **Release Version:** `0.9.20` (`MARKETING_VERSION = "0.9.20"`, `CFBundleShortVersionString = "$(MARKETING_VERSION)"`)  
-> **Minimum iOS:** `17.0`  
+> **Release Version:** `0.9.21` (`MARKETING_VERSION = "0.9.21"`, `CFBundleShortVersionString = "$(MARKETING_VERSION)"`)  
+> **Minimum iOS:** `17.0` (`146` C99 exports via `SelfwareCore.xcframework` / `146` JNI exports parity on Android)  
 > **Device Family Note:** `project.yml` currently sets `TARGETED_DEVICE_FAMILY: "1,2"` (iPhone + iPad). Either upload 13" iPad Pro screenshots (`2064x2752`) alongside iPhone screenshots, or switch `TARGETED_DEVICE_FAMILY` to `"1"` before archiving if shipping iPhone-first.
 
 ---
@@ -57,7 +57,7 @@ Describe a tracker, timer, checklist, budget log, or private journal with your v
 
 HOW IT WORKS
 • Speak or Type to Morph: Tap the Voice Morph Orb and say what you need — for example, "Become a private migraine tracker," "Become a Pomodoro focus timer," or "Become an encrypted expense log."
-• 25 Pre-Compiled Native SwiftUI Widgets: Every micro-app renders with native 120 Hz SwiftUI components (cards, metrics, line and bar charts, sliders, checklists, timers, forms, numeric steppers, segmented controls, date pickers, search bars, responsive grids, and multi-tab layouts).
+• 28 Pre-Compiled Native SwiftUI Widgets: Every micro-app renders with native 120 Hz SwiftUI components (cards, metrics, line and bar charts, sliders, checklists, timers, forms, numeric steppers, segmented controls, date pickers, search bars, suggestion chips, Kanban boards, flashcard decks, responsive grids, and multi-tab layouts).
 • Safe Local Workflows & Guardrails: Micro-apps run a closed set of 9 strictly local actions (add, update, toggle, increment, delete, summarize, speak locally, set state, and export local CSV/JSON/Markdown files) protected by deterministic validation rules.
 • One-Tap Atomic Rollback: Every edit saves an immutable encrypted snapshot first. If you change your mind after morphing a layout, revert cleanly in one tap.
 
@@ -82,8 +82,8 @@ OPEN & HONEST
 
 ### What's New in This Version (Release Notes)
 ```text
-Initial release of Selfware v0.9.20 for iOS (iOS 17.0+):
-• Voice-guided declarative micro-app creation across 25 native SwiftUI widgets
+Initial release of Selfware v0.9.21 for iOS (iOS 17.0+):
+• Voice-guided declarative micro-app creation across 28 native SwiftUI widgets
 • Local AES-256-GCM encrypted vault with Keychain-isolated keys and one-tap atomic version rollback
 • Live Sovereign Privacy Ledger with Air-Gap Hard Lock (0 B cloud egress)
 • Built-in Model Manager with SHA-256 verified on-device GGUF installs and 4-bit RotatedQ4_0 KV memory budgeting
@@ -128,7 +128,7 @@ Selfware requires no sign-in, no account, and no internet connection. Every feat
 
 2. Strict Compliance with App Review Guideline 2.5.2 (No Downloaded or Interpreted Executable Code):
 Selfware allows users to create personal "micro-apps" via voice or text, but micro-apps are 100% declarative JSON data bundles—never executable code:
-• Closed Native Widget Catalog: Every micro-app UI is decoded into a closed Rust/Swift enum of 25 pre-compiled native SwiftUI widgets (VStack, HStack, Grid, Card, Text, Markdown, Metric, LineChart, List, Table, Form, TextInput, Toggle, Button, Timer, VoicePromptButton, TabGroup, Slider, ProgressBar, BarChart, Checklist, NumberInput, SegmentedControl, DatePicker, SearchBar) bounded to max tree depth 12 and max 256 nodes.
+• Closed Native Widget Catalog: Every micro-app UI is decoded into a closed Rust/Swift enum of 28 pre-compiled native SwiftUI widgets (VStack, HStack, Grid, Card, Text, Markdown, Metric, LineChart, List, Table, Form, TextInput, Toggle, Button, Timer, VoicePromptButton, TabGroup, Slider, ProgressBar, BarChart, Checklist, NumberInput, SegmentedControl, DatePicker, SearchBar, SuggestionChips, KanbanBoard, FlashcardDeck) bounded to max tree depth 12 and max 256 nodes.
 • Closed Local Workflow Actions: Every interaction dispatches to a closed set of 9 strictly local data operations (AppendRecord, UpdateRecord, DeleteRecord, ToggleRecordField, IncrementField, SetStateValue, ComputeSummary, SpeakText, ExportLocalFile) validated against deterministic guardrails (field length, numeric ranges, max collection size, ForbidNetworkEgress, RequireLocalStorageOnly).
 • Zero Scripts, Zero WebViews, Zero JIT: The app binary contains zero WKWebView instances, zero JavaScriptCore / JS engines, zero eval/JIT compilers, and zero dynamic library loading. The built-in validator (crates/selfware-mobile/src/micro_app.rs::check_safe_text) actively rejects any <script>, <iframe>, javascript:, eval(, fetch(, shell command, or external URL payloads.
 • Optional GGUF Files Are Inert Data Weights: In the Models tab, users may optionally download open-weight GGUF model files (FunctionGemma 270M and LFM3-1.7B GSQ-RCO) over HTTPS when Air-Gap Hard Lock is toggled off. These files are pure numerical tensor weights (not executable binaries or scripts) and are verified against hardcoded SHA-256 digests before loading into the pre-compiled Metal/CPU inference engine bundled in the app.

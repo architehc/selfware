@@ -289,13 +289,14 @@ public struct DefaultAppScaffoldsShowcaseView: View {
                     thermalThrottled: thermalThrottled,
                     viewportOverride: nil,
                     appState: $appState,
-                    onDispatchAction: { actionId, inputs, searchQuery, activeTab in
+                    onDispatchAction: { actionId, inputs, searchQuery, activeTab, widgetKind in
                         dispatchLiveAction(
                             appId: bundle.appId,
                             actionId: actionId,
                             inputs: inputs,
                             searchQuery: searchQuery,
-                            activeTab: activeTab
+                            activeTab: activeTab,
+                            widgetKind: widgetKind
                         )
                     },
                     onVoicePrompt: { prompt in
@@ -419,16 +420,26 @@ public struct DefaultAppScaffoldsShowcaseView: View {
         actionId: String,
         inputs: [String: Any],
         searchQuery: String?,
-        activeTab: String?
+        activeTab: String?,
+        widgetKind: String?
     ) {
         guard let activeClient = client else { return }
+        let liveVersion = activeRendered?.version ?? activeBundle?.version ?? 0
+        guard liveVersion >= 1 else {
+            self.statusBanner = "Guardrail: missing live micro-app version"
+            return
+        }
         do {
-            let res = try activeClient.dispatchAction(
+            let typedInputs = inputs.mapValues { JsonValue.fromAny($0) }
+            let res = try activeClient.dispatchFencedWidgetAction(
                 appId: appId,
+                expectedVersion: liveVersion,
+                opGeneration: activeClient.currentRuntimeOpGeneration,
                 actionId: actionId,
-                inputs: inputs,
+                inputs: typedInputs,
                 searchQuery: searchQuery,
-                activeTab: activeTab
+                activeTab: activeTab,
+                widgetKind: widgetKind
             )
             self.activeRendered = res.renderedState
             self.statusBanner = "Action '\(actionId)' ok · v\(res.renderedState.version)"

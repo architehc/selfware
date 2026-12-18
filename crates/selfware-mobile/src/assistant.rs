@@ -1956,8 +1956,7 @@ pub fn execute_assistant_turn(
     } else if req.allow_neural_synthesis
         && !requires_explicit_confirmation
         && !tools_disabled
-        && ctx.neural.has_builder()
-        && !ctx.neural.is_backgrounded()
+        && ctx.neural.is_builder_execution_permitted()
     {
         let policy_sys = build_sacred_space_safe_policy_prompt(ctx.ledger.privacy_mode);
         let sys_prompt = format!(

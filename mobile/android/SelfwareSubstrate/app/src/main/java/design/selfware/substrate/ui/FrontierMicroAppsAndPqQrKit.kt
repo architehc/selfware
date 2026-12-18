@@ -539,10 +539,60 @@ object Swpqp1MultiQrEngine {
         return sha256Hex(msg.toByteArray(StandardCharsets.UTF_8))
     }
 
+    private val DISALLOWED_EXAMPLE_SEED_HEX: Set<String> = setOf(
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+        "1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100",
+        "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        "cafebabecafebabecafebabecafebabecafebabecafebabecafebabecafebabe"
+    )
+
+    internal fun validateNonWeakSeedHexOrThrow(rawSeedHex: String): String {
+        val clean = rawSeedHex.trim().lowercase(Locale.US)
+        require(clean.length >= 64 && clean.length % 2 == 0) {
+            "SWPQP1 seedHex must be at least 32 bytes (64 even hex chars), got length ${clean.length}"
+        }
+        require(clean.all { it in '0'..'9' || it in 'a'..'f' }) {
+            "SWPQP1 seedHex contains non-hexadecimal characters"
+        }
+        require(clean !in DISALLOWED_EXAMPLE_SEED_HEX &&
+            !clean.startsWith("000102030405060708090a0b0c0d0e0f")
+        ) {
+            "Rejected weak or public example SWPQP1 seedHex"
+        }
+        val bytes = ByteArray(clean.length / 2) { i ->
+            clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+        val distinctValues = bytes.map { it.toInt() and 0xFF }.toSet()
+        require(distinctValues.size >= 8) {
+            "Rejected low-entropy SWPQP1 seedHex (${distinctValues.size} distinct byte value(s); >= 8 required)"
+        }
+        // Reject constant-stride arithmetic sequences (ascending 00..1f, descending ff..e0, etc.)
+        val firstStep = ((bytes[1].toInt() and 0xFF) - (bytes[0].toInt() and 0xFF)) and 0xFF
+        val isArithmeticProgression = (0 until bytes.size - 1).all { idx ->
+            val step = ((bytes[idx + 1].toInt() and 0xFF) - (bytes[idx].toInt() and 0xFF)) and 0xFF
+            step == firstStep
+        }
+        require(!isArithmeticProgression) {
+            "Rejected sequential arithmetic-progression SWPQP1 seedHex"
+        }
+        return clean
+    }
+
     internal fun generateRandomSeedHex(numBytes: Int = 32): String {
-        val bytes = ByteArray(numBytes.coerceAtLeast(32))
-        java.security.SecureRandom().nextBytes(bytes)
-        return bytesToHex(bytes)
+        val rng = java.security.SecureRandom()
+        val byteLen = numBytes.coerceAtLeast(32)
+        repeat(8) {
+            val bytes = ByteArray(byteLen)
+            rng.nextBytes(bytes)
+            val candidate = bytesToHex(bytes)
+            if (runCatching { validateNonWeakSeedHexOrThrow(candidate) }.isSuccess) {
+                return candidate
+            }
+        }
+        val fallback = ByteArray(byteLen)
+        rng.nextBytes(fallback)
+        return validateNonWeakSeedHexOrThrow(bytesToHex(fallback))
     }
 
     fun generateTenQrFrames(
@@ -552,6 +602,7 @@ object Swpqp1MultiQrEngine {
         difficultyKib: Int = 512,
         mixingRounds: Int = 3
     ): List<String> {
+        val validatedSeedHex = validateNonWeakSeedHexOrThrow(seedHex)
         require(claims.size == FrontierAndPqQrConstants.SWPQP1_TOTAL_CLAIMS) {
             "Expected 8 claims for blinded Merkle tree, got ${claims.size}"
         }
@@ -560,14 +611,14 @@ object Swpqp1MultiQrEngine {
         }
 
         // Difficult-key seed mixing (rounds passes) -> swpqvk1 Bech32m-style fingerprint
-        var mixedKey = sha256Bytes("swpqp1-dkey|$seedHex|$difficultyKib".toByteArray(StandardCharsets.UTF_8))
+        var mixedKey = sha256Bytes("swpqp1-dkey|$validatedSeedHex|$difficultyKib".toByteArray(StandardCharsets.UTF_8))
         repeat(mixingRounds) { r ->
             mixedKey = sha256Bytes(mixedKey + "round=$r|kib=$difficultyKib".toByteArray(StandardCharsets.UTF_8))
         }
         val vkFingerprint = "swpqvk1_" + bytesToHex(mixedKey).take(24)
 
         val salts = List(8) { idx ->
-            sha256Bytes("swpqp1-leaf-salt-v1|$seedHex|$idx".toByteArray(StandardCharsets.UTF_8))
+            sha256Bytes("swpqp1-leaf-salt-v1|$validatedSeedHex|$idx".toByteArray(StandardCharsets.UTF_8))
         }
         val level0 = List(8) { idx ->
             val c = claims[idx]

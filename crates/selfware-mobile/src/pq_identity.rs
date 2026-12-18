@@ -761,7 +761,29 @@ impl PostQuantumRecoveryProvider for Fips203Fips204PqRecoveryProvider {
             open_portable_backup(&identity, &env)
                 .map_err(|e| HealthDiagnosticsError::Recovery(e.to_string()))
         } else {
-            HkdfSha256AesGcmPqAdapter.open_snapshot(trimmed_key, trimmed_sealed)
+            crate::health_diagnostics::open_pq_recovery_snapshot_with_legacy_migration(
+                trimmed_key,
+                trimmed_sealed,
+            )
+            .map(|(pt, _)| pt)
+        }
+    }
+
+    fn open_snapshot_with_migration(
+        &self,
+        recovery_key: &str,
+        sealed: &str,
+    ) -> Result<(Zeroizing<Vec<u8>>, Option<String>), HealthDiagnosticsError> {
+        let trimmed_key = recovery_key.trim();
+        let trimmed_sealed = sealed.trim();
+        if trimmed_sealed.starts_with(&format!("{SWPQ2_SNAPSHOT_PREFIX}:")) {
+            self.open_snapshot(trimmed_key, trimmed_sealed)
+                .map(|pt| (pt, None))
+        } else {
+            crate::health_diagnostics::open_pq_recovery_snapshot_with_legacy_migration(
+                trimmed_key,
+                trimmed_sealed,
+            )
         }
     }
 }

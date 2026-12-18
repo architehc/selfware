@@ -5643,7 +5643,12 @@ fn probe_llc_amdgcn() -> (Option<PathBuf>, Option<u32>) {
     };
     let mut cmd = Command::new(&llc);
     crate::safety::process_env::sanitize_std_command_env_for_gpu_engine(&mut cmd);
-    let Ok(out) = cmd.arg("--version").output() else {
+    cmd.arg("--version");
+    let Ok(out) = crate::tools::process_guard::std_output_bounded_in_process_group(
+        &mut cmd,
+        std::time::Duration::from_secs(5),
+        64 * 1024,
+    ) else {
         return (None, None);
     };
     if !out.status.success() {

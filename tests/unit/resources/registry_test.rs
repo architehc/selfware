@@ -769,19 +769,122 @@ async fn typed_corruption_on_reads_mid_session_deletion_repair_and_reaper_banner
         .expect("repaired resources.json must accept writes again");
     assert!(reg.try_get(&recovered_id).unwrap().is_some());
 
-    // 5. Mid-session deletion while an active in-memory entry is tracked preserves the active
-    //    in-memory entry while dropping untouched entries from the deleted disk file.
-    let ext2 = writer
+    // 5. Mid-session deletion while live in-memory entries are tracked preserves ALL live
+    //    (`!is_released()`) entries (both touched and untouched sibling-session entries) while
+    //    clearing released entries from the deleted disk file.
+    let ext_live = writer
         .register_owned(port(7474), "task-ext-2".into(), None)
         .unwrap();
-    assert!(reg.try_get(&ext2).unwrap().is_some());
+    let ext_released = writer
+        .register_owned(port(7575), "task-ext-released".into(), None)
+        .unwrap();
+    assert!(writer.release(&ext_released, "completed before unlink"));
+    assert!(reg.try_get(&ext_live).unwrap().is_some());
+    assert!(reg
+        .try_get(&ext_released)
+        .unwrap()
+        .unwrap()
+        .state
+        .is_released());
     std::fs::remove_file(&path).unwrap();
     assert!(
         reg.try_get(&recovered_id).unwrap().is_some(),
         "active unreleased entry touched by this session must survive mid-session file deletion"
     );
     assert!(
-        reg.try_get(&ext2).unwrap().is_none(),
-        "untouched external entry from deleted file must be cleared"
+        reg.try_get(&ext_live).unwrap().is_some(),
+        "untouched live entry from sibling session must survive unexpected mid-session file deletion"
+    );
+    assert!(
+        reg.try_get(&ext_released).unwrap().is_none(),
+        "released external entry from deleted file must be cleared"
+    );
+}
+
+#[test]
+fn untouched_live_record_survives_unexpected_mid_session_unlink_and_repersists() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state").join("resources.json");
+
+    // Session A registers a live container/process record and a released record.
+    let session_a = ResourceRegistry::at_path_as(&path, session("session-a"));
+    let live_a = session_a
+        .register_owned(
+            NewResource::new(
+                ResourceKind::Container,
+                ResourceHandle::Container {
+                    runtime: "docker".into(),
+                    id: "ctr-live-session-a".into(),
+                    task_label: "task-a".into(),
+                    run_label: None,
+                },
+                "worker-container",
+            ),
+            "task-a".into(),
+            Some("agent-a".into()),
+        )
+        .unwrap();
+    let released_a = session_a
+        .register_owned(port(6161), "task-a-done".into(), None)
+        .unwrap();
+    assert!(session_a.release(&released_a, "test: finished"));
+
+    // Session B loads `resources.json` without touching `live_a`.
+    let session_b = ResourceRegistry::at_path_as(&path, session("session-b"));
+    assert_eq!(
+        session_b.try_get(&live_a).unwrap().unwrap().state,
+        ResourceState::Live
+    );
+    assert!(session_b
+        .try_get(&released_a)
+        .unwrap()
+        .unwrap()
+        .state
+        .is_released());
+
+    // `resources.json` disappears unexpectedly mid-session.
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(
+        session_b.health_status(),
+        RegistryHealthStatus::Missing { path: path.clone() }
+    );
+
+    // Session B reads (`try_list` / `try_unreleased` / `try_get`) still preserve `live_a`
+    // while pruning the already-released `released_a`.
+    assert_eq!(session_b.try_unreleased().unwrap().len(), 1);
+    assert_eq!(session_b.try_list().unwrap().len(), 1);
+    assert_eq!(
+        session_b.try_get(&live_a).unwrap().unwrap().owner_task,
+        "task-a"
+    );
+    assert!(session_b.try_get(&released_a).unwrap().is_none());
+
+    // Session B subsequently persists its own resource: `resources.json` is recreated on disk
+    // WITH Session A's untouched live record and session metadata intact!
+    let live_b = session_b
+        .register_owned(port(6262), "task-b".into(), None)
+        .unwrap();
+
+    let session_c = ResourceRegistry::at_path_as(&path, session("session-c"));
+    let from_disk_a = session_c
+        .try_get(&live_a)
+        .unwrap()
+        .expect("session A's untouched live record must be re-persisted by session B");
+    assert_eq!(from_disk_a.state, ResourceState::Live);
+    assert_eq!(from_disk_a.session, "session-a");
+    assert_eq!(
+        session_c.try_get(&live_b).unwrap().unwrap().state,
+        ResourceState::Live
+    );
+    let session_ids: Vec<_> = session_c
+        .snapshot()
+        .sessions
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert!(
+        session_ids.iter().any(|id| id == "session-a")
+            && session_ids.iter().any(|id| id == "session-b"),
+        "expected both session-a and session-b in re-persisted sessions: {session_ids:?}"
     );
 }

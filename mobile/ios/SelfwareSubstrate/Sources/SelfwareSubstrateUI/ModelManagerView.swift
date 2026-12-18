@@ -378,6 +378,8 @@ private enum ModelWriterLockTable {
     }
 }
 
+public typealias ModelDownloadManager = LocalModelInstaller
+
 /// Resumable, SHA-256 verified GGUF installer managed through both `AirGapNetworkController` (`P0 #3` / `P0 #4`)
 /// and `AirGapTransferPolicyController` (`P0 #2`) so engaging Air-Gap Hard Lock cancels all in-flight
 /// downloads and invalidates sessions immediately.
@@ -411,8 +413,8 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
     public init(modelsDirectory: URL) {
         self.modelsDirectory = modelsDirectory
         self.transferPolicy = .shared
-        self.networkController = AirGapNetworkController(initiallyHardLocked: false)
-        self.enforcesTransferPolicyGate = false
+        self.networkController = .shared
+        self.enforcesTransferPolicyGate = true
         super.init()
         self.hardLockObserverId = transferPolicy.addHardLockObserver { [weak self] in
             Task { @MainActor [weak self] in
@@ -428,7 +430,9 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
     ) {
         self.modelsDirectory = modelsDirectory
         self.transferPolicy = transferPolicy
-        self.networkController = AirGapNetworkController(initiallyHardLocked: transferPolicy.airGapHardLocked)
+        self.networkController = (transferPolicy === AirGapTransferPolicyController.shared)
+            ? .shared
+            : AirGapNetworkController(initiallyHardLocked: transferPolicy.airGapHardLocked)
         self.enforcesTransferPolicyGate = true
         super.init()
         self.hardLockObserverId = transferPolicy.addHardLockObserver { [weak self] in
@@ -444,16 +448,15 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         networkController: AirGapNetworkController,
         transferPolicy: AirGapTransferPolicyController? = nil
     ) {
+        let resolvedPolicy = transferPolicy ?? .shared
         self.modelsDirectory = modelsDirectory
-        self.transferPolicy = transferPolicy ?? .shared
+        self.transferPolicy = resolvedPolicy
         self.networkController = networkController
-        self.enforcesTransferPolicyGate = (transferPolicy != nil)
+        self.enforcesTransferPolicyGate = true
         super.init()
-        if let transferPolicy {
-            self.hardLockObserverId = transferPolicy.addHardLockObserver { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.handleAirGapHardLockEngaged()
-                }
+        self.hardLockObserverId = resolvedPolicy.addHardLockObserver { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleAirGapHardLockEngaged()
             }
         }
         scanInstalledModels(catalog: MobileModelCatalogItem.defaultCohort)
@@ -534,6 +537,31 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         }
     }
 
+    /// Deterministic `.part` file path (`sw-stream-\(sanitizedModelId).gguf.part`) inside `modelsDirectory` (`P1 #9e`).
+    /// Preserved across pause, cancel, Air-Gap Hard Lock, and transient network errors so byte-range `Range: bytes=<N>-`
+    /// downloads resume without losing already downloaded bytes.
+    public nonisolated func deterministicPartFileURL(forModelId modelId: String) -> URL {
+        let sanitized = modelId.filter { ch in
+            ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-" || ch == "_" || ch == ".")
+        }
+        let safeId = sanitized.isEmpty ? "model" : sanitized
+        return modelsDirectory.appendingPathComponent("sw-stream-\(safeId).gguf.part", isDirectory: false)
+    }
+
+    /// Returns measured regular-file byte length of any preserved `.part` file for `modelId` (`0` if absent or symlink).
+    public nonisolated func existingPartBytes(forModelId modelId: String) -> UInt64 {
+        let partURL = deterministicPartFileURL(forModelId: modelId)
+        guard !Self.isSymbolicLink(at: partURL) else { return 0 }
+        var st = Darwin.stat()
+        guard Darwin.lstat(partURL.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0
+        else {
+            return 0
+        }
+        return UInt64(st.st_size)
+    }
+
     /// Starts or resumes a user-initiated GGUF download through `AirGapNetworkController` and
     /// `AirGapTransferPolicyController`. Fails closed if Air-Gap Hard Lock is active or if the
     /// catalog entry has no pinned SHA-256 digest.
@@ -547,6 +575,8 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                     url: item.downloadURL.absoluteString,
                     method: "GET",
                     txBytes: 0,
+                    estimatedHeaderTxBytes: 0,
+                    measuredBodyTxBytes: 0,
                     rxBytes: 0,
                     blocked: true,
                     blockReason: "air_gap_hard_locked",
@@ -572,11 +602,14 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         if activeTasks[modelId] != nil {
             return
         }
+        _ = try? SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: modelsDirectory)
         pausedByUserModelIds.remove(modelId)
         let resumeData = resumeDataByModelId.removeValue(forKey: modelId)
-        networkController.setHardLocked(false)
-        let streamingPartURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("sw-stream-\(modelId)-\(UUID().uuidString).gguf.part")
+        let streamingPartURL = deterministicPartFileURL(forModelId: modelId)
+        let priorBytes = existingPartBytes(forModelId: modelId)
+        let initialProgress: Double = (item.expectedSizeBytes > 0 && priorBytes > 0)
+            ? min(max(Double(priorBytes) / Double(item.expectedSizeBytes), 0.0), 1.0)
+            : 0.0
 
         let callbacks = AirGapNetworkController.DownloadCallbacks(
             onProgress: { [weak self] totalWritten, totalExpected in
@@ -593,13 +626,16 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
             onFinishedFile: { [weak self] location, _ in
                 Task { @MainActor [weak self] in
                     let stageResult: Result<URL, Error> = await ModelInstallWriteCoordinator.shared.runSerialized(key: modelId) {
-                        let partURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(modelId).gguf.part")
                         do {
-                            try Self.stageIncomingDownload(from: location, to: partURL)
-                            Self.deleteRegularFileNoFollow(at: location)
-                            return .success(partURL)
+                            try Self.stageIncomingDownload(from: location, to: streamingPartURL)
+                            if location.standardizedFileURL != streamingPartURL.standardizedFileURL {
+                                Self.deleteRegularFileNoFollow(at: location)
+                            }
+                            return .success(streamingPartURL)
                         } catch {
-                            Self.deleteRegularFileNoFollow(at: location)
+                            if location.standardizedFileURL != streamingPartURL.standardizedFileURL {
+                                Self.deleteRegularFileNoFollow(at: location)
+                            }
                             return .failure(error)
                         }
                     }
@@ -650,6 +686,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                 modelId: modelId,
                 url: item.downloadURL,
                 expectedSizeBytes: item.expectedSizeBytes,
+                expectedSha256: expected,
                 partFileURL: streamingPartURL,
                 resumeData: resumeData,
                 callbacks: callbacks
@@ -668,7 +705,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                 activeTransferTokens[modelId] = token
             }
             activeTasks[modelId] = task
-            setState(.downloading(progress: 0.0, resumable: true), forModelId: modelId)
+            setState(.downloading(progress: initialProgress, resumable: true), forModelId: modelId)
         } catch {
             setState(.failed(reason: error.localizedDescription), forModelId: modelId)
         }
@@ -680,6 +717,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         }
         guard let task = activeTasks.removeValue(forKey: modelId) else { return }
         pausedByUserModelIds.insert(modelId)
+        let catalogItem = MobileModelCatalogItem.allCatalogItems.first(where: { $0.id == modelId })
         if let dlTask = task as? URLSessionDownloadTask {
             dlTask.cancel { [weak self] resumeData in
                 Task { @MainActor [weak self] in
@@ -687,13 +725,39 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                     if let resumeData {
                         self.resumeDataByModelId[modelId] = resumeData
                     }
-                    self.setState(.downloading(progress: 0.0, resumable: resumeData != nil), forModelId: modelId)
+                    let savedBytes = self.existingPartBytes(forModelId: modelId)
+                    let totalBytes = catalogItem?.expectedSizeBytes ?? 0
+                    let progress = (totalBytes > 0 && savedBytes > 0)
+                        ? min(max(Double(savedBytes) / Double(totalBytes), 0.0), 1.0)
+                        : 0.0
+                    self.setState(
+                        .downloading(progress: progress, resumable: savedBytes > 0 || resumeData != nil),
+                        forModelId: modelId
+                    )
                 }
             }
         } else {
             task.cancel()
-            setState(.downloading(progress: 0.0, resumable: false), forModelId: modelId)
+            let savedBytes = existingPartBytes(forModelId: modelId)
+            let totalBytes = catalogItem?.expectedSizeBytes ?? 0
+            let progress = (totalBytes > 0 && savedBytes > 0)
+                ? min(max(Double(savedBytes) / Double(totalBytes), 0.0), 1.0)
+                : 0.0
+            setState(.downloading(progress: progress, resumable: savedBytes > 0), forModelId: modelId)
         }
+    }
+
+    /// Cancels an active download while preserving any deterministic `.part` file on disk (`P1 #9e`)
+    /// so a subsequent `startOrResumeDownload` resumes via `Range: bytes=<existingBytes>-`.
+    public func cancelDownload(modelId: String) {
+        if let token = activeTransferTokens.removeValue(forKey: modelId) {
+            transferPolicy.completeTransfer(token)
+        }
+        pausedByUserModelIds.insert(modelId)
+        if let task = activeTasks.removeValue(forKey: modelId) {
+            task.cancel()
+        }
+        setState(.notInstalled, forModelId: modelId)
     }
 
     /// Checks both `URLResourceValues.isSymbolicLink` and `lstat(2)` so live and dangling symlinks are refused.
@@ -1042,7 +1106,8 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         tempLocation: URL,
         fsyncStagedFile: (URL) throws -> Void,
         promoteStagedItem: (URL, URL) throws -> Void,
-        fsyncModelsDirectory: (URL) throws -> Void
+        fsyncModelsDirectory: (URL) throws -> Void,
+        applyBackupExclusion: (URL) throws -> Bool = SelfwareKeychainVaultKey.applyAndMeasureBackupExclusion(at:)
     ) -> ModelInstallState {
         let destURL = modelsDirectory.appendingPathComponent(item.filename)
         return ModelWriterLockTable.withExclusivePathLock(for: destURL) {
@@ -1150,17 +1215,17 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                 }
                 try Self.fsyncRegularFile(at: destURL)
                 try fsyncModelsDirectory(modelsDirectory)
-                if hadDurableBackup {
-                    Self.deleteRegularFileNoFollow(at: backupURL)
-                    try? Self.fsyncDirectory(at: modelsDirectory)
-                    hadDurableBackup = false
-                }
 
-                let measuredExcluded = try SelfwareKeychainVaultKey.applyAndMeasureBackupExclusion(at: destURL)
+                let measuredExcluded = try applyBackupExclusion(destURL)
                 guard measuredExcluded else {
                     throw SelfwareCoreError.keyProvisioningLockFailed(
                         "Measured isExcludedFromBackup returned false on '\(destURL.lastPathComponent)'."
                     )
+                }
+                if hadDurableBackup {
+                    Self.deleteRegularFileNoFollow(at: backupURL)
+                    try? Self.fsyncDirectory(at: modelsDirectory)
+                    hadDurableBackup = false
                 }
                 return .installed(sha256Hex: installedDigest, matchesExpected: true)
             } catch {
@@ -1267,7 +1332,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
             transferPolicy.completeTransfer(token)
         }
         if networkController.isHardLocked || (enforcesTransferPolicyGate && transferPolicy.airGapHardLocked) {
-            Self.deleteRegularFileNoFollow(at: tempLocation)
+            // P1 #9e: Preserve `.part` on Hard Lock cancellation — only unlink on explicit purge or SHA-256 mismatch!
             setState(.failed(reason: "Cancelled by Air-Gap Hard Lock before commit."), forModelId: modelId)
             return
         }
@@ -1538,22 +1603,24 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                 guard !isSymbolicLink(at: destURL),
                       Darwin.lstat(destURL.path, &finalStat) == 0,
                       (finalStat.st_mode & S_IFMT) == S_IFREG,
-                      UInt64(max(0, finalStat.st_size)) == totalBytes
+                      UInt64(max(0, finalStat.st_size)) == totalBytes,
+                      let installedDigest = computeSha256Hex(forFileAt: destURL),
+                      installedDigest.caseInsensitiveCompare(computedSha256) == .orderedSame
                 else {
                     throw ModelSideloadPurgeError.stagingWriteFailed(rawFilename, errno: EIO)
                 }
 
                 try fsyncRegularFile(at: destURL)
                 try fsyncDirectory(at: modelsDirectory)
-                if hadDurableBackup {
-                    deleteRegularFileNoFollow(at: backupURL)
-                    try? fsyncDirectory(at: modelsDirectory)
-                    hadDurableBackup = false
-                }
 
                 let measuredExcluded = try SelfwareKeychainVaultKey.applyAndMeasureBackupExclusion(at: destURL)
                 guard measuredExcluded else {
                     throw ModelSideloadPurgeError.backupExclusionFailed(rawFilename)
+                }
+                if hadDurableBackup {
+                    deleteRegularFileNoFollow(at: backupURL)
+                    try? fsyncDirectory(at: modelsDirectory)
+                    hadDurableBackup = false
                 }
 
                 let catalogMatch = MobileModelCatalogItem.allCatalogItems.first(where: { $0.filename == rawFilename })
@@ -1774,19 +1841,26 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         }
     }
 
-    /// Purges an installed catalog model weight file inside `self.modelsDirectory`, resetting its state to `.notInstalled`
-    /// and recording exact reclaimed bytes.
+    /// Purges an installed catalog model weight file (and any preserved resumable `.part` file) inside `self.modelsDirectory`,
+    /// resetting its state to `.notInstalled` and recording exact reclaimed bytes.
     @discardableResult
     public func purgeModel(for item: MobileModelCatalogItem) throws -> UInt64 {
         do {
-            pauseDownload(modelId: item.id)
+            cancelDownload(modelId: item.id)
             resumeDataByModelId.removeValue(forKey: item.id)
+            var reclaimedTotal: UInt64 = 0
+            let partURL = deterministicPartFileURL(forModelId: item.id)
+            if FileManager.default.fileExists(atPath: partURL.path) || Self.isSymbolicLink(at: partURL) {
+                reclaimedTotal += try Self.purgeInstalledModel(at: partURL, within: modelsDirectory)
+            }
             let modelURL = modelsDirectory.appendingPathComponent(item.filename, isDirectory: false)
-            let reclaimed = try Self.purgeInstalledModel(at: modelURL, within: modelsDirectory)
+            if FileManager.default.fileExists(atPath: modelURL.path) || Self.isSymbolicLink(at: modelURL) || reclaimedTotal == 0 {
+                reclaimedTotal += try Self.purgeInstalledModel(at: modelURL, within: modelsDirectory)
+            }
             setState(.notInstalled, forModelId: item.id)
-            lastPurgedBytesReceipt = "Purged \(item.filename) · Reclaimed \(Self.formatByteCount(reclaimed))"
+            lastPurgedBytesReceipt = "Purged \(item.filename) · Reclaimed \(Self.formatByteCount(reclaimedTotal))"
             lastSideloadOrPurgeError = nil
-            return reclaimed
+            return reclaimedTotal
         } catch {
             lastSideloadOrPurgeError = error.localizedDescription
             throw error

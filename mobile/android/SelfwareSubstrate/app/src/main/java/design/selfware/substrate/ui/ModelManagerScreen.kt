@@ -360,27 +360,30 @@ internal fun recoverInterruptedModelInstallIfNeeded(
         return false
     }
 
-    val destExists = Files.exists(dest, LinkOption.NOFOLLOW_LINKS)
-    if (destExists && !Files.isRegularFile(dest, LinkOption.NOFOLLOW_LINKS)) {
+    val destIsSymlink = Files.isSymbolicLink(dest)
+    val destExists = destIsSymlink || Files.exists(dest, LinkOption.NOFOLLOW_LINKS)
+    if (destExists && !destIsSymlink && Files.isDirectory(dest, LinkOption.NOFOLLOW_LINKS)) {
         return false
     }
-    if (destExists && Files.isSameFile(dest, backupPath)) {
+    if (destExists && !destIsSymlink && Files.isSameFile(dest, backupPath)) {
         return false
     }
 
     val minBytes = maxOf(1L, expectedMinBytes)
     val expectedTrimmed = expectedSha256?.trim().orEmpty()
-    val destSize = if (destExists) Files.size(dest) else -1L
-    val destMatchesExpectedSha = destExists &&
+    val destIsRegular = destExists && !destIsSymlink && Files.isRegularFile(dest, LinkOption.NOFOLLOW_LINKS)
+    val destSize = if (destIsRegular) Files.size(dest) else -1L
+    val destMatchesExpectedSha = destIsRegular &&
         destSize >= minBytes &&
         expectedTrimmed.isNotEmpty() &&
-        isExpectedSha256Matched(expectedTrimmed, computeFileSha256Hex(dest))
+        runCatching { isExpectedSha256Matched(expectedTrimmed, computeFileSha256Hex(dest)) }.getOrDefault(false)
 
     val needsRestore = when {
         !destExists -> true
+        !destIsRegular -> true
         destSize <= 0L -> true
         destSize < minBytes -> true
-        expectedTrimmed.isNotEmpty() -> !destMatchesExpectedSha && destSize < backupBytes
+        expectedTrimmed.isNotEmpty() -> !destMatchesExpectedSha
         else -> destSize < backupBytes
     }
 
@@ -390,13 +393,24 @@ internal fun recoverInterruptedModelInstallIfNeeded(
         return false
     }
 
+    if (destExists) {
+        Files.deleteIfExists(dest)
+    }
     fsyncRegularFile(backupPath)
-    Files.move(
-        backupPath,
-        dest,
-        StandardCopyOption.REPLACE_EXISTING,
-        StandardCopyOption.ATOMIC_MOVE
-    )
+    try {
+        Files.move(
+            backupPath,
+            dest,
+            StandardCopyOption.REPLACE_EXISTING,
+            StandardCopyOption.ATOMIC_MOVE
+        )
+    } catch (_: AtomicMoveNotSupportedException) {
+        Files.move(
+            backupPath,
+            dest,
+            StandardCopyOption.REPLACE_EXISTING
+        )
+    }
     fsyncDirectoryBestEffort(parentPath)
     return true
 }
@@ -527,13 +541,18 @@ internal fun verifyAndInstallDownloadedPartFile(
             !Files.isSymbolicLink(backupPath) &&
             Files.isRegularFile(backupPath, LinkOption.NOFOLLOW_LINKS)
         ) {
-            check(!Files.isSymbolicLink(finalPath)) {
-                "Refusing rollback over symbolic link at ${finalPath.fileName}"
-            }
-            if (Files.exists(finalPath, LinkOption.NOFOLLOW_LINKS)) {
-                check(!Files.isSameFile(finalPath, backupPath)) {
-                    "Refusing rollback from aliased backup path ${backupPath.fileName}"
+            val finalIsSymlink = Files.isSymbolicLink(finalPath)
+            val finalExists = finalIsSymlink || Files.exists(finalPath, LinkOption.NOFOLLOW_LINKS)
+            if (finalExists) {
+                check(finalIsSymlink || !Files.isDirectory(finalPath, LinkOption.NOFOLLOW_LINKS)) {
+                    "Refusing rollback over directory at ${finalPath.fileName}"
                 }
+                if (!finalIsSymlink) {
+                    check(!Files.isSameFile(finalPath, backupPath)) {
+                        "Refusing rollback from aliased backup path ${backupPath.fileName}"
+                    }
+                }
+                Files.deleteIfExists(finalPath)
             }
             fsyncRegularFile(backupPath)
             try {
@@ -568,8 +587,23 @@ internal fun verifyAndInstallDownloadedPartFile(
     } catch (_: AtomicMoveNotSupportedException) {
         val siblingTmpPath = finalPath.resolveSibling("${finalPath.fileName}.install-${UUID.randomUUID()}.tmp")
         if (Files.isSymbolicLink(siblingTmpPath) || Files.exists(siblingTmpPath, LinkOption.NOFOLLOW_LINKS)) {
-            deleteRegularFileNoFollow(backupPath)
             deleteRegularFileNoFollow(stagedPath)
+            if (hadExisting &&
+                !Files.isSymbolicLink(backupPath) &&
+                Files.isRegularFile(backupPath, LinkOption.NOFOLLOW_LINKS)
+            ) {
+                val liveIntact = !Files.isSymbolicLink(finalPath) &&
+                    Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS) &&
+                    Files.size(finalPath) == Files.size(backupPath) &&
+                    runCatching {
+                        computeFileSha256Hex(finalPath).equals(computeFileSha256Hex(backupPath), ignoreCase = true)
+                    }.getOrDefault(false)
+                if (liveIntact) {
+                    deleteRegularFileNoFollow(backupPath)
+                } else {
+                    restoreBackupToFinalOnFailure()
+                }
+            }
             throw IllegalStateException("Staged sibling path collision or symlink at ${siblingTmpPath.fileName}")
         }
 
@@ -641,29 +675,40 @@ internal fun verifyAndInstallDownloadedPartFile(
         throw t
     }
 
-    // Re-verify regular file, exact expectedSizeBytes, and SHA-256 over the relocated destination file (`P0 #3` & `P1 #7`),
-    // keeping `backupPath` intact on disk until `relocatedSha256Hex.equals(expected, ignoreCase = true)` succeeds!
-    if (Files.isSymbolicLink(finalPath) || !Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS)) {
-        if (!Files.isSymbolicLink(finalPath)) {
+    // Re-verify regular file, exact expectedSizeBytes, and SHA-256 over the relocated destination file (`P0 #3`, `P1 #7`, `P1 #8c`),
+    // keeping `backupPath` intact on disk until post-relocation size + SHA-256 verification 100% succeeds!
+    val relocatedSha256Hex = try {
+        if (Files.isSymbolicLink(finalPath) || !Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS)) {
+            if (Files.isSymbolicLink(finalPath) || !Files.isDirectory(finalPath, LinkOption.NOFOLLOW_LINKS)) {
+                runCatching { Files.deleteIfExists(finalPath) }
+            }
+            restoreBackupToFinalOnFailure()
+            return@withLock ModelDownloadState.Failed("Relocated destination ${entry.filename} is not a regular file.")
+        }
+        val relocatedSize = Files.size(finalPath)
+        if (entry.expectedSizeBytes > 0L && relocatedSize != entry.expectedSizeBytes) {
             deleteRegularFileNoFollow(finalPath)
             restoreBackupToFinalOnFailure()
+            return@withLock ModelDownloadState.Failed(
+                "Relocated destination size ($relocatedSize B) != expectedSizeBytes (${entry.expectedSizeBytes} B)."
+            )
         }
-        return@withLock ModelDownloadState.Failed("Relocated destination ${entry.filename} is not a regular file.")
-    }
-    val relocatedSize = Files.size(finalPath)
-    if (entry.expectedSizeBytes > 0L && relocatedSize != entry.expectedSizeBytes) {
-        deleteRegularFileNoFollow(finalPath)
-        restoreBackupToFinalOnFailure()
+        val computedSha = computeFileSha256Hex(finalPath)
+        if (!computedSha.equals(expected, ignoreCase = true)) {
+            deleteRegularFileNoFollow(finalPath)
+            restoreBackupToFinalOnFailure()
+            return@withLock ModelDownloadState.Failed(
+                "Post-relocation SHA-256 verification failed on destination ${entry.filename}; file rejected and prior model restored."
+            )
+        }
+        computedSha
+    } catch (verifyErr: Throwable) {
+        if (Files.isSymbolicLink(finalPath) || !Files.isDirectory(finalPath, LinkOption.NOFOLLOW_LINKS)) {
+            runCatching { Files.deleteIfExists(finalPath) }
+        }
+        runCatching { restoreBackupToFinalOnFailure() }
         return@withLock ModelDownloadState.Failed(
-            "Relocated destination size ($relocatedSize B) != expectedSizeBytes (${entry.expectedSizeBytes} B)."
-        )
-    }
-    val relocatedSha256Hex = computeFileSha256Hex(finalPath)
-    if (!relocatedSha256Hex.equals(expected, ignoreCase = true)) {
-        deleteRegularFileNoFollow(finalPath)
-        restoreBackupToFinalOnFailure()
-        return@withLock ModelDownloadState.Failed(
-            "Post-relocation SHA-256 verification failed on destination ${entry.filename}; file rejected and prior model restored."
+            "Post-relocation verification threw ${verifyErr.javaClass.simpleName}: ${verifyErr.message}"
         )
     }
 
@@ -960,10 +1005,23 @@ fun sideloadLocalGgufStream(
             fun restoreBackupOnFailure() {
                 if (hadExisting &&
                     !Files.isSymbolicLink(backupPath) &&
-                    Files.isRegularFile(backupPath, LinkOption.NOFOLLOW_LINKS) &&
-                    !Files.isSymbolicLink(finalPath)
+                    Files.isRegularFile(backupPath, LinkOption.NOFOLLOW_LINKS)
                 ) {
                     runCatching {
+                        val finalIsSymlink = Files.isSymbolicLink(finalPath)
+                        val finalExists = finalIsSymlink || Files.exists(finalPath, LinkOption.NOFOLLOW_LINKS)
+                        if (finalExists) {
+                            check(finalIsSymlink || !Files.isDirectory(finalPath, LinkOption.NOFOLLOW_LINKS)) {
+                                "Refusing rollback over directory at ${finalPath.fileName}"
+                            }
+                            if (!finalIsSymlink) {
+                                check(!Files.isSameFile(finalPath, backupPath)) {
+                                    "Refusing rollback from aliased backup path ${backupPath.fileName}"
+                                }
+                            }
+                            Files.deleteIfExists(finalPath)
+                        }
+                        fsyncRegularFile(backupPath)
                         try {
                             Files.move(
                                 backupPath,
@@ -1003,39 +1061,43 @@ fun sideloadLocalGgufStream(
                 throw moveErr
             }
 
-            // Re-verify regular file, confinement, GGUF magic bytes, exact size, and SHA-256 post-rename.
-            if (Files.isSymbolicLink(finalPath) ||
-                !Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS) ||
-                finalPath.toRealPath(LinkOption.NOFOLLOW_LINKS).parent != realModelsDir
-            ) {
-                if (!Files.isSymbolicLink(finalPath)) {
-                    deleteRegularFileNoFollow(finalPath)
+            // Re-verify regular file, confinement, GGUF magic bytes, exact size, and SHA-256 post-rename (`P1 #8c`),
+            // keeping `backupPath` intact until post-relocation size + SHA-256 verification 100% succeeds!
+            val (relocatedSize, relocatedShaHex) = try {
+                if (Files.isSymbolicLink(finalPath) ||
+                    !Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS) ||
+                    finalPath.toRealPath(LinkOption.NOFOLLOW_LINKS).parent != realModelsDir
+                ) {
+                    throw SecurityException("Post-promotion confinement check failed for '$cleanFileName'.")
+                }
+
+                val postMoveMagic = ByteArray(4)
+                val postMoveMagicLen = Files.newInputStream(finalPath, LinkOption.NOFOLLOW_LINKS).use { verifyIn ->
+                    var off = 0
+                    while (off < 4) {
+                        val r = verifyIn.read(postMoveMagic, off, 4 - off)
+                        if (r < 0) break
+                        off += r
+                    }
+                    off
+                }
+                val sizeAfterMove = Files.size(finalPath)
+                val shaAfterMove = computeFileSha256Hex(finalPath)
+                val expectedFailure = !hasGgufMagicBytes(postMoveMagic, postMoveMagicLen) ||
+                    sizeAfterMove != totalWritten ||
+                    !shaAfterMove.equals(streamedShaHex, ignoreCase = true) ||
+                    (expectedNormalized != null && !shaAfterMove.equals(expectedNormalized, ignoreCase = true))
+
+                if (expectedFailure) {
+                    throw SecurityException("Post-promotion GGUF/SHA-256 verification failed for '$cleanFileName'.")
+                }
+                sizeAfterMove to shaAfterMove
+            } catch (verifyErr: Throwable) {
+                if (Files.isSymbolicLink(finalPath) || !Files.isDirectory(finalPath, LinkOption.NOFOLLOW_LINKS)) {
+                    runCatching { Files.deleteIfExists(finalPath) }
                 }
                 restoreBackupOnFailure()
-                throw SecurityException("Post-promotion confinement check failed for '$cleanFileName'.")
-            }
-
-            val postMoveMagic = ByteArray(4)
-            val postMoveMagicLen = Files.newInputStream(finalPath, LinkOption.NOFOLLOW_LINKS).use { verifyIn ->
-                var off = 0
-                while (off < 4) {
-                    val r = verifyIn.read(postMoveMagic, off, 4 - off)
-                    if (r < 0) break
-                    off += r
-                }
-                off
-            }
-            val relocatedSize = Files.size(finalPath)
-            val relocatedShaHex = computeFileSha256Hex(finalPath)
-            val expectedFailure = !hasGgufMagicBytes(postMoveMagic, postMoveMagicLen) ||
-                relocatedSize != totalWritten ||
-                !relocatedShaHex.equals(streamedShaHex, ignoreCase = true) ||
-                (expectedNormalized != null && !relocatedShaHex.equals(expectedNormalized, ignoreCase = true))
-
-            if (expectedFailure) {
-                deleteRegularFileNoFollow(finalPath)
-                restoreBackupOnFailure()
-                throw SecurityException("Post-promotion GGUF/SHA-256 verification failed for '$cleanFileName'.")
+                throw verifyErr
             }
 
             if (hadExisting && !Files.isSymbolicLink(backupPath)) {
@@ -1409,6 +1471,9 @@ fun ModelManagerScreen(
     val effectivePairedEndpoint = pairedEndpoint ?: localPairedEndpoint
 
     fun launchControlledModelDownload(entry: AndroidModelCatalogEntry) {
+        if (!airGapHardLock && AirGapNetworkController.isAllowedModelDownloadUrl(entry.downloadUrl)) {
+            networkController.unlockVerifiedDownloadWindow()
+        }
         scope.launch {
             downloadResumableSha256(
                 entry = entry,
@@ -2501,6 +2566,9 @@ internal suspend fun downloadResumableSha256(
                     return@executeTransfer
                 }
 
+                if (!networkController.isHardLocked && AirGapNetworkController.isAllowedModelDownloadUrl(entry.downloadUrl)) {
+                    networkController.unlockVerifiedDownloadWindow()
+                }
                 tx.ensurePermittedOrThrow()
                 networkController.downloadPinnedModelToFile(
                     modelId = entry.id,
@@ -2611,7 +2679,7 @@ internal suspend fun downloadResumableSha256(
         var outcomeRecorded = false
 
         fun emitSingleOutcome(
-            urlForOutcome: String = entry.downloadUrl,
+            finalUrlForOutcome: String? = null,
             statusCode: Int? = null,
             blocked: Boolean = false,
             blockReason: String? = null,
@@ -2624,10 +2692,13 @@ internal suspend fun downloadResumableSha256(
             } else {
                 design.selfware.substrate.bridge.NetworkSocketOutcome.TX_ACCOUNTING_BASIS_ESTIMATED_HEADERS_MEASURED_BODY
             }
+            val authorizedPinnedDownload = !blocked &&
+                !hardLockedFlag &&
+                AirGapNetworkController.isAllowedModelDownloadUrl(entry.downloadUrl)
             onRecordNetworkOutcome?.invoke(
                 design.selfware.substrate.bridge.NetworkSocketOutcome(
                     purpose = "verified_model_download",
-                    url = urlForOutcome,
+                    url = entry.downloadUrl,
                     resolvedIp = lastResolvedIp,
                     method = "GET",
                     statusCode = statusCode,
@@ -2638,7 +2709,10 @@ internal suspend fun downloadResumableSha256(
                     hardLocked = hardLockedFlag,
                     estimatedHeaderTxBytes = estimatedHeaderTx,
                     measuredBodyTxBytes = 0L,
-                    txAccountingBasis = basis
+                    txAccountingBasis = basis,
+                    osSocketMeasured = false,
+                    unlockVerifiedDownloadWindow = authorizedPinnedDownload,
+                    finalUrl = finalUrlForOutcome
                 )
             )
         }
@@ -2651,7 +2725,7 @@ internal suspend fun downloadResumableSha256(
                 }
                 if (!AirGapNetworkController.isAllowedModelDownloadUrl(entry.downloadUrl)) {
                     emitSingleOutcome(
-                        urlForOutcome = entry.downloadUrl,
+                        finalUrlForOutcome = entry.downloadUrl,
                         blocked = true,
                         blockReason = "unpinned_model_download_url"
                     )
@@ -2706,7 +2780,7 @@ internal suspend fun downloadResumableSha256(
                         val hopHost = AirGapNetworkController.stripIpv6Brackets(currentTargetUrl.host ?: "").trim()
                         if (hopHost.isEmpty() || !AirGapNetworkController.isAllowedHuggingFaceRedirectHost(hopHost)) {
                             emitSingleOutcome(
-                                urlForOutcome = currentTargetUrl.toString(),
+                                finalUrlForOutcome = currentTargetUrl.toString(),
                                 blocked = true,
                                 blockReason = "untrusted_redirect_host"
                             )
@@ -2717,7 +2791,7 @@ internal suspend fun downloadResumableSha256(
                                 AirGapNetworkController.validateAllResolvedGlobalUnicastOrThrow(hopHost, effectiveDnsResolver)
                             } catch (dnsErr: Throwable) {
                                 emitSingleOutcome(
-                                    urlForOutcome = currentTargetUrl.toString(),
+                                    finalUrlForOutcome = currentTargetUrl.toString(),
                                     blocked = true,
                                     blockReason = dnsErr.message ?: "disallowed_wan_dns"
                                 )
@@ -2763,12 +2837,14 @@ internal suspend fun downloadResumableSha256(
                         tx.attachConnection(opened)
 
                         tx.ensurePermittedOrThrow()
-                        val code = opened.responseCode
+                        // Compute estimatedHeaderTx BEFORE opened.responseCode so failed/4xx/5xx/disconnected
+                        // HTTP attempts still account for transmitted request headers.
                         estimatedHeaderTx += estimateHttpRequestTxBytes(
                             method = "GET",
                             url = currentTargetUrl,
                             headers = hopHeaders
                         )
+                        val code = opened.responseCode
                         if (code in 300..399) {
                             val location = opened.getHeaderField("Location")
                             runCatching { opened.disconnect() }
@@ -2778,7 +2854,7 @@ internal suspend fun downloadResumableSha256(
                                 hops >= effectiveMaxHops
                             ) {
                                 emitSingleOutcome(
-                                    urlForOutcome = currentTargetUrl.toString(),
+                                    finalUrlForOutcome = currentTargetUrl.toString(),
                                     statusCode = code,
                                     blocked = true,
                                     blockReason = "redirect_blocked_$code"
@@ -2789,7 +2865,7 @@ internal suspend fun downloadResumableSha256(
                                 currentTargetUrl.toURI().resolve(location.trim()).toString()
                             } catch (err: Exception) {
                                 emitSingleOutcome(
-                                    urlForOutcome = location,
+                                    finalUrlForOutcome = location,
                                     statusCode = code,
                                     blocked = true,
                                     blockReason = "malformed_redirect_location"
@@ -2798,7 +2874,7 @@ internal suspend fun downloadResumableSha256(
                             }
                             if (!AirGapNetworkController.isAllowedHuggingFaceCdnRedirectUrl(resolvedRedirect)) {
                                 emitSingleOutcome(
-                                    urlForOutcome = resolvedRedirect,
+                                    finalUrlForOutcome = resolvedRedirect,
                                     statusCode = code,
                                     blocked = true,
                                     blockReason = "untrusted_redirect_host"
@@ -2823,7 +2899,7 @@ internal suspend fun downloadResumableSha256(
                     val append = (code == HttpURLConnection.HTTP_PARTIAL && existingBytes > 0L)
                     if (code != HttpURLConnection.HTTP_OK && code != HttpURLConnection.HTTP_PARTIAL) {
                         emitSingleOutcome(
-                            urlForOutcome = currentTargetUrl.toString(),
+                            finalUrlForOutcome = currentTargetUrl.toString(),
                             statusCode = code,
                             blocked = false,
                             blockReason = "http_$code"
@@ -2885,7 +2961,7 @@ internal suspend fun downloadResumableSha256(
                     }
 
                     emitSingleOutcome(
-                        urlForOutcome = currentTargetUrl.toString(),
+                        finalUrlForOutcome = currentTargetUrl.toString(),
                         statusCode = code,
                         blocked = false,
                         hardLockedFlag = false

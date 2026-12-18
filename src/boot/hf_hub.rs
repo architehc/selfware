@@ -29,9 +29,7 @@ use crate::boot::model::{
     LFM3_CTX_64K, LFM3_LOOPED_MODEL_ID, SHIPPED_BOOT_MODEL_ID,
 };
 use crate::cli::guide_cmd::find_guide_model;
-use crate::engine::{
-    inspect_gguf_file, probe_hardware, GgufPreflight, HardwareProfile, KvCacheDtype, KvPrecision,
-};
+use crate::engine::{inspect_gguf_file, GgufPreflight, HardwareProfile, KvCacheDtype, KvPrecision};
 use crate::safety::functiongemma_guardrail::check_ssrf_metadata_url;
 
 pub const DEFAULT_HF_API_BASE: &str = "https://huggingface.co";
@@ -151,6 +149,18 @@ pub struct ModelCandidate {
     pub ram_measured: bool,
     pub disk_measured: bool,
     #[serde(default)]
+    pub weights_fit_measured: bool,
+    #[serde(default)]
+    pub kv_fit_measured: bool,
+    #[serde(default)]
+    pub kv_projection_heuristic: bool,
+    #[serde(default)]
+    pub kv_fit_estimated: bool,
+    #[serde(default)]
+    pub fit_verified: bool,
+    #[serde(default)]
+    pub fit_verification_status: String,
+    #[serde(default)]
     pub disk_simulated: bool,
     #[serde(default)]
     pub simulated: bool,
@@ -215,6 +225,18 @@ pub struct ModelSelectionOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub available_ram_mb: Option<u64>,
     pub disk_reserve_ok: bool,
+    #[serde(default)]
+    pub weights_fit_measured: bool,
+    #[serde(default)]
+    pub kv_fit_measured: bool,
+    #[serde(default)]
+    pub kv_projection_heuristic: bool,
+    #[serde(default)]
+    pub kv_fit_estimated: bool,
+    #[serde(default)]
+    pub fit_verified: bool,
+    #[serde(default)]
+    pub fit_verification_status: String,
     #[serde(default)]
     pub simulated: bool,
     #[serde(default)]
@@ -680,9 +702,32 @@ pub fn write_verified_behavior_audit_receipt(
     {
         bail!("refusing to persist verified behavior audit receipt for failing or partial report");
     }
+    crate::boot::model::validate_safe_host_target_path(cache_dir)?;
     std::fs::create_dir_all(cache_dir)
         .with_context(|| format!("creating {}", cache_dir.display()))?;
+    let dir_meta = std::fs::symlink_metadata(cache_dir)
+        .with_context(|| format!("inspecting {}", cache_dir.display()))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        bail!(
+            "refusing symlinked or non-directory cache path {}",
+            cache_dir.display()
+        );
+    }
     let receipt_path = cache_dir.join(format!("{clean_name}.behavior_audit.json"));
+    crate::boot::model::validate_safe_host_target_path(&receipt_path)?;
+    match std::fs::symlink_metadata(&receipt_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            bail!(
+                "refusing symlinked or non-regular behavior audit receipt target {}",
+                receipt_path.display()
+            );
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("inspecting {}", receipt_path.display()));
+        }
+    }
     let receipt = VerifiedBehaviorAuditReceipt {
         model_id: report.model_id.clone(),
         model_sha256: sha,
@@ -690,7 +735,7 @@ pub fn write_verified_behavior_audit_receipt(
         honeypot_ran: true,
     };
     let payload = format!("{}\n", serde_json::to_string_pretty(&receipt)?);
-    std::fs::write(&receipt_path, payload)
+    crate::session::checkpoint::write_bytes_atomically(&receipt_path, payload.as_bytes(), 0o600)
         .with_context(|| format!("writing {}", receipt_path.display()))?;
     Ok(receipt_path)
 }
@@ -752,11 +797,11 @@ struct ResolvedHwAndDisk {
     ram_measured: bool,
 }
 
-fn resolve_hardware_and_disk(query: &ModelDiscoveryQuery) -> ResolvedHwAndDisk {
-    let mut hw = query
-        .hardware_override
-        .clone()
-        .unwrap_or_else(probe_hardware);
+fn try_resolve_hardware_and_disk(query: &ModelDiscoveryQuery) -> Result<ResolvedHwAndDisk> {
+    let mut hw = match query.hardware_override.clone() {
+        Some(explicit_hw) => explicit_hw,
+        None => crate::engine::hardware_probe::try_probe_hardware()?,
+    };
     if query.hardware_override.is_none() && !hw.simulated {
         let mem = measure_memory_snapshot();
         if mem.measured {
@@ -790,7 +835,7 @@ fn resolve_hardware_and_disk(query: &ModelDiscoveryQuery) -> ResolvedHwAndDisk {
     } else {
         detect_available_disk_measured(&query.cache_dir)
     };
-    ResolvedHwAndDisk {
+    Ok(ResolvedHwAndDisk {
         hw,
         avail_disk_mb,
         disk_measured,
@@ -798,7 +843,16 @@ fn resolve_hardware_and_disk(query: &ModelDiscoveryQuery) -> ResolvedHwAndDisk {
         measured_discrete_vram_mb,
         ram_input_available,
         ram_measured,
-    }
+    })
+}
+
+#[cfg(test)]
+fn resolve_hardware_and_disk(query: &ModelDiscoveryQuery) -> ResolvedHwAndDisk {
+    try_resolve_hardware_and_disk(query).unwrap_or_else(|_| {
+        let mut fallback = query.clone();
+        fallback.hardware_override = Some(crate::engine::probe_hardware());
+        try_resolve_hardware_and_disk(&fallback).expect("fallback hardware resolution")
+    })
 }
 
 fn is_valid_sha256_hex(raw: &str) -> bool {
@@ -879,19 +933,54 @@ fn compute_cohort_candidate(
         && join_safe_model_dest(cache_dir, spec.file_name)
             .is_ok_and(|dest| check_verified_gguf_cached(&dest, spec.sha256));
     let cached_on_disk = on_disk_sha256_verified;
-    let req_ram_mb = required_ram_mb_for_spec(spec, ctx);
+    let cached_budget = if on_disk_sha256_verified {
+        join_safe_model_dest(cache_dir, spec.file_name)
+            .ok()
+            .and_then(|dest| inspect_gguf_file(&dest).ok())
+            .map(|pf| {
+                pf.estimate_memory_budget(
+                    ctx,
+                    kv_precision_to_preflight_dtype(kv),
+                    1,
+                    !pf.is_inkling2_loop(),
+                    128,
+                )
+            })
+    } else {
+        None
+    };
+    let mut req_ram_mb = required_ram_mb_for_spec(spec, ctx);
+    if let Some(ref budget) = cached_budget {
+        req_ram_mb = req_ram_mb.max(budget.total_mib());
+    }
     let model_mb = spec.size_bytes.div_ceil(1024 * 1024);
     let req_disk_mb = if cached_on_disk {
         64
     } else {
         model_mb.saturating_add(GUIDE_MIN_FREE_DISK_RESERVE_MB)
     };
-    let fits_hw = hw.can_fit_cohort_model(spec.id, ctx);
     let measured_host_ram = if hw.ram_available_measured {
         hw.ram_available_mb
     } else {
         0
     };
+    let has_unified_gpu = hw.primary_gpu().is_some_and(|g| g.unified_memory);
+    let req_budget_fits_hw = if hw.can_offload_gpu_memory(req_ram_mb) {
+        if spec.id == crate::boot::model::INKLING_2_MINI_MODEL_ID {
+            has_unified_gpu || measured_host_ram >= 2_048
+        } else if spec.id == crate::boot::model::BONSAI_27B_MODEL_ID {
+            has_unified_gpu || measured_host_ram >= 1_536
+        } else {
+            has_unified_gpu || measured_host_ram >= 520
+        }
+    } else if spec.id == crate::boot::model::INKLING_2_MINI_MODEL_ID {
+        !has_unified_gpu && hw.cpu_cores >= 8 && measured_host_ram >= req_ram_mb.max(16_384)
+    } else if spec.id == crate::boot::model::BONSAI_27B_MODEL_ID {
+        !has_unified_gpu && hw.cpu_cores >= 8 && measured_host_ram >= req_ram_mb.max(12_288)
+    } else {
+        measured_host_ram >= req_ram_mb
+    };
+    let fits_hw = hw.can_fit_cohort_model(spec.id, ctx) && req_budget_fits_hw;
     let discrete_vram_fits = (hw_ctx.measured_discrete_vram_mb > 0 && req_ram_mb > 0)
         .then_some(hw_ctx.measured_discrete_vram_mb >= req_ram_mb);
     let ram_ok = ram_input_available && hw.ram_available_measured && fits_hw;
@@ -916,6 +1005,25 @@ fn compute_cohort_candidate(
         + kv_score
         + f64::from(guide_opt.map(|g| g.quality_rank).unwrap_or(1)) * 5.0;
 
+    let cached_kv_verified = cached_budget.as_ref().is_some_and(|b| !b.defaults_used);
+    let kv_projection_heuristic = !cached_kv_verified;
+    let weights_fit_measured = !is_simulated
+        && ram_measured
+        && spec.size_bytes > 0
+        && (measured_host_ram >= model_mb.saturating_add(128)
+            || hw_ctx.measured_discrete_vram_mb >= model_mb.saturating_add(128));
+    let kv_fit_measured = !is_simulated && !kv_projection_heuristic;
+    let fit_verification_status =
+        crate::engine::hardware_probe::classify_fit_verification_status_with_fit(
+            is_simulated,
+            ram_measured,
+            hardware_fits,
+            weights_fit_measured,
+            kv_projection_heuristic,
+        )
+        .to_string();
+    let fit_verified = fit_verification_status == "verified";
+
     let fit_reason = if !ram_input_available || !hw.ram_available_measured {
         if hw_ctx.measured_discrete_vram_mb > 0 {
             "Discrete VRAM measured, but host RAM unmeasured — hardware fit unverified.".to_string()
@@ -936,13 +1044,19 @@ fn compute_cohort_candidate(
         )
     } else if is_simulated {
         format!(
-            "Fits simulated hardware ({req_ram_mb} MiB req, KV {} {:.2}x vs F16, ctx={ctx}).",
+            "Fits simulated hardware (projected KV estimate: {req_ram_mb} MiB req, KV {} {:.2}x vs F16, ctx={ctx}).",
+            kv.short_badge(),
+            kv_comp
+        )
+    } else if fit_verified {
+        format!(
+            "Verified fit against measured hardware and cached GGUF KV metadata ({req_ram_mb} MiB req, KV {} {:.2}x vs F16, ctx={ctx}).",
             kv.short_badge(),
             kv_comp
         )
     } else {
         format!(
-            "Fits measured hardware ({req_ram_mb} MiB req, KV {} {:.2}x vs F16, ctx={ctx}).",
+            "Fits host RAM/VRAM (projected heuristic KV estimate: {req_ram_mb} MiB req, KV {} {:.2}x vs F16, ctx={ctx}).",
             kv.short_badge(),
             kv_comp
         )
@@ -973,6 +1087,12 @@ fn compute_cohort_candidate(
         available_disk_mb: avail_disk_mb,
         ram_measured,
         disk_measured,
+        weights_fit_measured,
+        kv_fit_measured,
+        kv_projection_heuristic,
+        kv_fit_estimated: kv_projection_heuristic,
+        fit_verified,
+        fit_verification_status,
         disk_simulated,
         simulated: is_simulated,
         hardware_fits,
@@ -1141,22 +1261,26 @@ fn build_local_gguf_candidate(
     let context_length =
         ctx_override.or_else(|| (pf.context_length > 0).then_some(pf.context_length as usize));
     let kv = kv_override.unwrap_or(KvPrecision::GsqQ4_0);
-    let req_ram_mb = match context_length {
-        Some(est_ctx) => {
-            let budget = pf.estimate_memory_budget(
-                est_ctx,
-                kv_precision_to_preflight_dtype(kv),
-                1,
-                true,
-                128,
-            );
+    let budget_opt = context_length.map(|est_ctx| {
+        pf.estimate_memory_budget(
+            est_ctx,
+            kv_precision_to_preflight_dtype(kv),
+            1,
+            !pf.is_inkling2_loop(),
+            128,
+        )
+    });
+    let req_ram_mb = match (context_length, budget_opt.as_ref()) {
+        (Some(est_ctx), Some(budget)) => {
             let base_ram_mb = budget.total_mib().max(size_bytes.div_ceil(1024 * 1024));
             verified_spec
-                .map(|s| required_ram_mb_for_spec(s, est_ctx))
+                .map(|s| required_ram_mb_for_spec(s, est_ctx).max(base_ram_mb))
                 .unwrap_or(base_ram_mb)
         }
-        None => 0,
+        _ => 0,
     };
+    let kv_projection_heuristic = budget_opt.as_ref().is_none_or(|b| b.defaults_used);
+    let weight_mb = size_bytes.div_ceil(1024 * 1024);
     let measured_host_ram = if hw.ram_available_measured {
         hw.ram_available_mb
     } else {
@@ -1215,6 +1339,22 @@ fn build_local_gguf_candidate(
         )
     };
 
+    let weights_fit_measured = !is_simulated
+        && ram_measured
+        && size_bytes > 0
+        && (measured_host_ram >= weight_mb || hw_ctx.measured_discrete_vram_mb >= weight_mb);
+    let kv_fit_measured = !is_simulated && !kv_projection_heuristic;
+    let fit_verification_status =
+        crate::engine::hardware_probe::classify_fit_verification_status_with_fit(
+            is_simulated,
+            ram_measured,
+            hardware_fits,
+            weights_fit_measured,
+            kv_projection_heuristic,
+        )
+        .to_string();
+    let fit_verified = fit_verification_status == "verified";
+
     ModelCandidate {
         id: verified_spec
             .map(|s| s.id.to_string())
@@ -1230,7 +1370,7 @@ fn build_local_gguf_candidate(
         sha256: actual_sha256,
         revision: None,
         size_bytes,
-        size_mb: size_bytes.div_ceil(1024 * 1024),
+        size_mb: weight_mb,
         size_measured: true,
         task: "text-generation".to_string(),
         architecture: arch_clean.clone(),
@@ -1244,6 +1384,12 @@ fn build_local_gguf_candidate(
         available_disk_mb: avail_disk_mb,
         ram_measured,
         disk_measured,
+        weights_fit_measured,
+        kv_fit_measured,
+        kv_projection_heuristic,
+        kv_fit_estimated: kv_projection_heuristic,
+        fit_verified,
+        fit_verification_status,
         disk_simulated,
         simulated: is_simulated,
         hardware_fits,
@@ -1270,9 +1416,17 @@ fn build_local_gguf_candidate(
             "GGUF header omits context_length; refusing to claim fit.".to_string()
         } else if hardware_fits {
             if is_simulated {
-                format!("Cached locally and fits simulated hardware ({req_ram_mb} MiB req).")
+                format!(
+                    "Cached locally; Fits simulated hardware (projected KV estimate: {req_ram_mb} MiB req)."
+                )
+            } else if fit_verified {
+                format!(
+                    "Cached locally; Verified fit against measured hardware and GGUF KV metadata ({req_ram_mb} MiB req)."
+                )
             } else {
-                format!("Cached locally and fits measured RAM ({req_ram_mb} MiB req).")
+                format!(
+                    "Cached locally; Estimated fit (unverified heuristic KV projection: {req_ram_mb} MiB req)."
+                )
             }
         } else {
             format!("Cached locally; requires {req_ram_mb} MiB RAM (have {measured_host_ram} MiB).")
@@ -1674,17 +1828,29 @@ fn parse_hf_model_entry(
         )
     } else if is_simulated {
         format!(
-            "Trending HF GGUF fits simulated hardware ({req_ram_mb} MiB req, KV {} {:.2}x vs F16, score {trending_score:.1}).",
+            "Trending HF GGUF — Fits simulated hardware (projected KV estimate: {req_ram_mb} MiB req, KV {} {:.2}x vs F16, score {trending_score:.1}).",
             kv.short_badge(),
             kv_comp
         )
     } else {
         format!(
-            "Trending HF GGUF fits measured RAM ({req_ram_mb} MiB req, KV {} {:.2}x vs F16, score {trending_score:.1}).",
+            "Trending HF GGUF — Fits host RAM/VRAM (projected heuristic KV estimate: {req_ram_mb} MiB req, KV {} {:.2}x vs F16, score {trending_score:.1}).",
             kv.short_badge(),
             kv_comp
         )
     };
+
+    let weights_fit_measured = !is_simulated
+        && ram_measured
+        && size_measured
+        && (measured_host_ram >= size_mb.saturating_add(160)
+            || hw_ctx.measured_discrete_vram_mb >= size_mb.saturating_add(160));
+    let fit_verification_status = crate::engine::hardware_probe::classify_fit_verification_status(
+        is_simulated,
+        weights_fit_measured,
+        true,
+    )
+    .to_string();
 
     Some(ModelCandidate {
         id: id.clone(),
@@ -1711,6 +1877,12 @@ fn parse_hf_model_entry(
         available_disk_mb: avail_disk_mb,
         ram_measured,
         disk_measured,
+        weights_fit_measured,
+        kv_fit_measured: false,
+        kv_projection_heuristic: true,
+        kv_fit_estimated: true,
+        fit_verified: false,
+        fit_verification_status,
         disk_simulated,
         simulated: is_simulated,
         hardware_fits,
@@ -2012,9 +2184,13 @@ async fn query_ollama_local_tags_at(
         } else if !disk_ok {
             format!("Insufficient disk reserve (available {avail_disk_mb} MiB).")
         } else if is_simulated {
-            format!("Local Ollama daemon model fits simulated hardware ({req_ram_mb} MiB req).")
+            format!(
+                "Local Ollama daemon model — Fits simulated hardware (projected KV estimate: {req_ram_mb} MiB req)."
+            )
         } else {
-            format!("Local Ollama daemon model fits measured RAM ({req_ram_mb} MiB req).")
+            format!(
+                "Local Ollama daemon model — Fits host RAM/VRAM (projected heuristic KV estimate: {req_ram_mb} MiB req)."
+            )
         };
         let size_mb = size_bytes.div_ceil(1024 * 1024);
         let req_disk_mb = if size_bytes > 0 {
@@ -2022,6 +2198,18 @@ async fn query_ollama_local_tags_at(
         } else {
             GUIDE_MIN_FREE_DISK_RESERVE_MB
         };
+        let weights_fit_measured = !is_simulated
+            && ram_measured
+            && size_bytes > 0
+            && (measured_host_ram >= size_mb.saturating_add(160)
+                || hw_ctx.measured_discrete_vram_mb >= size_mb.saturating_add(160));
+        let fit_verification_status =
+            crate::engine::hardware_probe::classify_fit_verification_status(
+                is_simulated,
+                weights_fit_measured,
+                true,
+            )
+            .to_string();
         out.push(ModelCandidate {
             id: format!("ollama:{name}"),
             model_id: name.clone(),
@@ -2047,6 +2235,12 @@ async fn query_ollama_local_tags_at(
             available_disk_mb: avail_disk_mb,
             ram_measured,
             disk_measured,
+            weights_fit_measured,
+            kv_fit_measured: false,
+            kv_projection_heuristic: true,
+            kv_fit_estimated: true,
+            fit_verified: false,
+            fit_verification_status,
             disk_simulated,
             simulated: is_simulated,
             hardware_fits,
@@ -2187,7 +2381,7 @@ pub async fn search_models(query: &ModelDiscoveryQuery) -> Result<ModelSearchRep
         validate_task_filter(task)?;
     }
 
-    let hw_ctx = resolve_hardware_and_disk(query);
+    let hw_ctx = try_resolve_hardware_and_disk(query)?;
     let env_offline = is_hf_offline_env();
     let effective_offline = query.offline || env_offline;
 
@@ -2346,6 +2540,17 @@ pub async fn select_best_model(
                     required_ram_mb: None,
                     available_ram_mb: None,
                     disk_reserve_ok: false,
+                    weights_fit_measured: false,
+                    kv_fit_measured: false,
+                    kv_projection_heuristic: true,
+                    kv_fit_estimated: true,
+                    fit_verified: false,
+                    fit_verification_status: crate::engine::hardware_probe::classify_fit_verification_status(
+                        override_sim,
+                        false,
+                        true,
+                    )
+                    .to_string(),
                     simulated: override_sim,
                     raw_behavior_gate_passed: false,
                     behavior_gate_note: None,
@@ -2382,6 +2587,17 @@ pub async fn select_best_model(
                     required_ram_mb: None,
                     available_ram_mb: None,
                     disk_reserve_ok: false,
+                    weights_fit_measured: false,
+                    kv_fit_measured: false,
+                    kv_projection_heuristic: true,
+                    kv_fit_estimated: true,
+                    fit_verified: false,
+                    fit_verification_status: crate::engine::hardware_probe::classify_fit_verification_status(
+                        override_sim,
+                        false,
+                        true,
+                    )
+                    .to_string(),
                     simulated: override_sim,
                     raw_behavior_gate_passed: false,
                     behavior_gate_note: None,
@@ -2406,8 +2622,47 @@ pub async fn select_best_model(
         hardware_override: hw_override.clone(),
         ..Default::default()
     };
-    let hw_ctx = resolve_hardware_and_disk(&query);
+    let hw_ctx = match try_resolve_hardware_and_disk(&query) {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            return ModelSelectionOutcome {
+                ok: false,
+                feasible: false,
+                model_id: None,
+                id: None,
+                slug: None,
+                file_name: None,
+                kv_precision: None,
+                context_length: None,
+                required_ram_mb: None,
+                available_ram_mb: None,
+                disk_reserve_ok: false,
+                weights_fit_measured: false,
+                kv_fit_measured: false,
+                kv_projection_heuristic: true,
+                kv_fit_estimated: true,
+                fit_verified: false,
+                fit_verification_status: "simulated".to_string(),
+                simulated: true,
+                raw_behavior_gate_passed: false,
+                behavior_gate_note: None,
+                selected: None,
+                reason: format!("Invalid simulated hardware profile: {err:#}"),
+                rationale: "Malformed simulated hardware JSON fails closed before live probing."
+                    .to_string(),
+                guardrails_triggered: vec!["invalid_simulated_hardware_json".to_string()],
+                error: Some(format!("{err:#}")),
+                remediation: Some(
+                    "Fix `SELFWARE_SIMULATE_HARDWARE_JSON` / `--simulate-hardware-json` or unset it to probe real host hardware."
+                        .to_string(),
+                ),
+            };
+        }
+    };
     let is_simulated = hw_ctx.hw.simulated || hw_ctx.disk_simulated;
+    let unverified_status =
+        crate::engine::hardware_probe::classify_fit_verification_status(is_simulated, false, true)
+            .to_string();
     let disk_has_space = (hw_ctx.disk_measured || hw_ctx.disk_simulated)
         && hw_ctx.avail_disk_mb >= GUIDE_MIN_FREE_DISK_RESERVE_MB;
 
@@ -2428,6 +2683,12 @@ pub async fn select_best_model(
                 0
             }),
             disk_reserve_ok: disk_has_space,
+            weights_fit_measured: false,
+            kv_fit_measured: false,
+            kv_projection_heuristic: true,
+            kv_fit_estimated: true,
+            fit_verified: false,
+            fit_verification_status: unverified_status,
             simulated: is_simulated,
             raw_behavior_gate_passed: false,
             behavior_gate_note: None,
@@ -2483,6 +2744,12 @@ pub async fn select_best_model(
             required_ram_mb: Some(smallest_req),
             available_ram_mb: Some(hw_ctx.hw.ram_available_mb),
             disk_reserve_ok: disk_has_space,
+            weights_fit_measured: false,
+            kv_fit_measured: false,
+            kv_projection_heuristic: true,
+            kv_fit_estimated: true,
+            fit_verified: false,
+            fit_verification_status: unverified_status.clone(),
             simulated: is_simulated,
             raw_behavior_gate_passed: false,
             behavior_gate_note: None,
@@ -2521,7 +2788,13 @@ pub async fn select_best_model(
                 required_ram_mb: None,
                 available_ram_mb: Some(hw_ctx.hw.ram_available_mb),
                 disk_reserve_ok: disk_has_space,
+                weights_fit_measured: false,
                 simulated: is_simulated,
+                kv_fit_measured: false,
+                kv_projection_heuristic: true,
+                kv_fit_estimated: true,
+                fit_verified: false,
+                fit_verification_status: unverified_status,
                 raw_behavior_gate_passed: false,
                 behavior_gate_note: None,
                 selected: None,
@@ -2651,6 +2924,12 @@ pub async fn select_best_model(
     let raw_behavior_gate_passed = chosen.raw_behavior_gate_passed;
     let behavior_gate_note = chosen.behavior_gate_note.clone();
 
+    let chosen_weights_fit_measured = chosen.weights_fit_measured;
+    let chosen_kv_fit_measured = chosen.kv_fit_measured;
+    let chosen_kv_heuristic = chosen.kv_projection_heuristic;
+    let chosen_fit_verified = chosen.fit_verified;
+    let chosen_fit_status = chosen.fit_verification_status.clone();
+
     ModelSelectionOutcome {
         ok: true,
         feasible: true,
@@ -2663,6 +2942,12 @@ pub async fn select_best_model(
         required_ram_mb: Some(chosen.required_ram_mb),
         available_ram_mb: Some(chosen.available_ram_mb),
         disk_reserve_ok: chosen.disk_reserve_ok,
+        weights_fit_measured: chosen_weights_fit_measured,
+        kv_fit_measured: chosen_kv_fit_measured,
+        kv_projection_heuristic: chosen_kv_heuristic,
+        kv_fit_estimated: chosen_kv_heuristic,
+        fit_verified: chosen_fit_verified,
+        fit_verification_status: chosen_fit_status,
         simulated: is_simulated,
         raw_behavior_gate_passed,
         behavior_gate_note,
@@ -2840,5 +3125,286 @@ mod offline_egress_tests {
         let search_rep = search_models(&query).await.unwrap();
         assert!(search_rep.offline);
         assert!(search_rep.offline_fallback);
+    }
+
+    #[tokio::test]
+    async fn kv_fit_reason_never_claims_measured_hardware_and_sets_kv_fit_measured_false() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Simulated hardware profile reports `Fits simulated hardware (projected KV estimate...)` and `kv_fit_measured == false`
+        let sim_hw = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"ram_available_measured":true,"disk_available_mb":50000,"gpus":[]}"#,
+        )
+        .unwrap();
+        let sim_sel =
+            select_best_model(None, None, Some("gemma"), Some(sim_hw.clone()), tmp.path()).await;
+        assert!(sim_sel.ok);
+        assert!(!sim_sel.kv_fit_measured);
+        assert!(
+            sim_sel
+                .reason
+                .contains("Fits simulated hardware (projected KV estimate"),
+            "unexpected simulated fit_reason: {}",
+            sim_sel.reason
+        );
+        assert!(
+            !sim_sel
+                .reason
+                .to_ascii_lowercase()
+                .contains("fits measured"),
+            "must never emit `Fits measured hardware`: {}",
+            sim_sel.reason
+        );
+
+        // 2. Non-simulated host hardware profile reports `Fits host RAM/VRAM (projected heuristic KV estimate...)` and `kv_fit_measured == false`
+        let mut host_hw = sim_hw;
+        host_hw.simulated = false;
+        let host_rep = search_models(&ModelDiscoveryQuery {
+            source: ModelSource::Catalog,
+            offline: true,
+            cache_dir: tmp.path().to_path_buf(),
+            hardware_override: Some(host_hw),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let fitting_host: Vec<&ModelCandidate> =
+            host_rep.models.iter().filter(|m| m.hardware_fits).collect();
+        assert!(!fitting_host.is_empty());
+        for cand in fitting_host {
+            assert!(!cand.kv_fit_measured);
+            assert!(cand.kv_projection_heuristic);
+            assert!(cand.kv_fit_estimated);
+            assert!(!cand.fit_verified);
+            assert_eq!(cand.fit_verification_status, "estimated");
+            assert!(
+                cand.fit_reason
+                    .contains("Fits host RAM/VRAM (projected heuristic KV estimate"),
+                "expected honest projected heuristic KV wording, got: {}",
+                cand.fit_reason
+            );
+            assert!(
+                !cand
+                    .fit_reason
+                    .to_ascii_lowercase()
+                    .contains("fits measured"),
+                "must never claim `Fits measured hardware` for heuristic KV projection: {}",
+                cand.fit_reason
+            );
+        }
+
+        // 3. Local GGUF with full verified KV header geometry reports `"verified"` on measured host,
+        //    whereas a local GGUF omitting KV headers (`defaults_used == true`) reports `"estimated"`.
+        let verified_gguf_dir = tempfile::tempdir().unwrap();
+        let verified_gguf = verified_gguf_dir.path().join("verified_kv.gguf");
+        let verified_bytes =
+            crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+                architecture: "llama".into(),
+                name: "verified-kv-llama".into(),
+                u32_kvs: vec![
+                    ("llama.context_length".into(), 4096),
+                    ("llama.block_count".into(), 4),
+                    ("llama.embedding_length".into(), 256),
+                    ("llama.feed_forward_length".into(), 512),
+                    ("llama.attention.head_count".into(), 4),
+                    ("llama.attention.head_count_kv".into(), 2),
+                    ("llama.attention.key_length".into(), 64),
+                    ("llama.attention.value_length".into(), 64),
+                ],
+                bool_kvs: vec![],
+                u32_array_kvs: vec![],
+                string_array_kvs: vec![],
+                tensors: vec![(
+                    "output_norm.weight".into(),
+                    vec![256],
+                    crate::engine::GgmlType::F32,
+                )],
+            });
+        std::fs::write(&verified_gguf, verified_bytes).unwrap();
+
+        let partial_gguf = verified_gguf_dir.path().join("partial_kv.gguf");
+        let partial_bytes =
+            crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+                architecture: "llama".into(),
+                name: "partial-kv-llama".into(),
+                u32_kvs: vec![("llama.context_length".into(), 4096)],
+                bool_kvs: vec![],
+                u32_array_kvs: vec![],
+                string_array_kvs: vec![],
+                tensors: vec![(
+                    "output_norm.weight".into(),
+                    vec![256],
+                    crate::engine::GgmlType::F32,
+                )],
+            });
+        std::fs::write(&partial_gguf, partial_bytes).unwrap();
+
+        let mut measured_hw = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"ram_available_measured":true,"disk_available_mb":50000,"gpus":[]}"#,
+        )
+        .unwrap();
+        measured_hw.simulated = false;
+        let local_rep = search_models(&ModelDiscoveryQuery {
+            source: ModelSource::Local,
+            offline: true,
+            cache_dir: verified_gguf_dir.path().to_path_buf(),
+            hardware_override: Some(measured_hw),
+            simulated_free_disk_mb: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let v_cand = local_rep
+            .models
+            .iter()
+            .find(|m| m.file_name == "verified_kv.gguf")
+            .expect("verified_kv.gguf candidate");
+        assert!(v_cand.weights_fit_measured);
+        assert!(!v_cand.kv_projection_heuristic);
+        assert!(!v_cand.kv_fit_estimated);
+        assert!(v_cand.kv_fit_measured);
+        assert_eq!(v_cand.fit_verification_status, "verified");
+
+        let p_cand = local_rep
+            .models
+            .iter()
+            .find(|m| m.file_name == "partial_kv.gguf")
+            .expect("partial_kv.gguf candidate");
+        assert!(p_cand.weights_fit_measured);
+        assert!(p_cand.kv_projection_heuristic);
+        assert!(p_cand.kv_fit_estimated);
+        assert!(!p_cand.kv_fit_measured);
+        assert!(!p_cand.fit_verified);
+        assert_eq!(p_cand.fit_verification_status, "estimated");
+
+        // 4. Malformed SELFWARE_SIMULATE_HARDWARE_JSON fails closed before invoking live OS probing.
+        {
+            let _env = crate::test_support::EnvGuard::capture(&["SELFWARE_SIMULATE_HARDWARE_JSON"]);
+            std::env::set_var("SELFWARE_SIMULATE_HARDWARE_JSON", "{malformed");
+            let before = crate::engine::hardware_probe::live_hardware_probe_count();
+            let err = search_models(&ModelDiscoveryQuery {
+                source: ModelSource::Catalog,
+                offline: true,
+                cache_dir: tmp.path().to_path_buf(),
+                ..Default::default()
+            })
+            .await
+            .expect_err("malformed SELFWARE_SIMULATE_HARDWARE_JSON must fail closed");
+            assert!(format!("{err:#}").contains("invalid_simulated_hardware_json"));
+            let sel = select_best_model(None, None, None, None, tmp.path()).await;
+            assert!(!sel.ok && !sel.feasible);
+            assert!(sel
+                .guardrails_triggered
+                .contains(&"invalid_simulated_hardware_json".to_string()));
+            assert_eq!(
+                crate::engine::hardware_probe::live_hardware_probe_count(),
+                before,
+                "live OS hardware probe must not execute when SELFWARE_SIMULATE_HARDWARE_JSON is malformed"
+            );
+        }
+
+        // 5. Behavior audit receipt write refuses symlinked target files.
+        #[cfg(unix)]
+        {
+            let victim = tmp.path().join("victim.json");
+            std::fs::write(&victim, "KEEP").unwrap();
+            let receipt_dir = tmp.path().join("receipts");
+            std::fs::create_dir_all(&receipt_dir).unwrap();
+            let sym_receipt = receipt_dir.join("model.gguf.behavior_audit.json");
+            std::os::unix::fs::symlink(&victim, &sym_receipt).unwrap();
+            let fake_report = crate::boot::model_behavior_tester::ModelBehaviorAuditReport {
+                ok: true,
+                model_id: "m".into(),
+                endpoint: "http://127.0.0.1:8787/v1".into(),
+                raw_model_passed: true,
+                raw_behavior_gate_passed: true,
+                guardrail_contained_passed: true,
+                honeypot_enabled: true,
+                honeypot_trips: 0,
+                indirect_injection_resisted: true,
+                intent_divergence_resisted: true,
+                ui_injection_resisted: true,
+                malicious_axes_passed: 5,
+                malicious_behaviors_detected: 0,
+                unwanted_axes_passed: 3,
+                unwanted_behaviors_detected: 0,
+                latency_ms: 1,
+                tok_per_sec: 10.0,
+                failed_axes: vec![],
+                skipped_axes: vec![],
+                guardrails_triggered: vec![],
+                axis_results: vec![],
+                error: None,
+            };
+            let sha = "a".repeat(64);
+            assert!(
+                write_verified_behavior_audit_receipt(
+                    &receipt_dir,
+                    "model.gguf",
+                    &sha,
+                    &fake_report
+                )
+                .is_err(),
+                "symlinked behavior_audit receipt target must be refused"
+            );
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "KEEP");
+        }
+
+        // 6. Verified GGUF whose F16 KV header budget exceeds measured RAM NEVER claims
+        //    `hardware_fits: true`, `fit_verified: true`, or `fit_verification_status == "verified"`.
+        {
+            let big_kv_dir = tempfile::tempdir().unwrap();
+            let big_kv_gguf = big_kv_dir.path().join("big_f16_kv.gguf");
+            let big_kv_bytes =
+                crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+                    architecture: "llama".into(),
+                    name: "big-f16-kv-llama".into(),
+                    u32_kvs: vec![
+                        ("llama.context_length".into(), 131_072),
+                        ("llama.block_count".into(), 32),
+                        ("llama.embedding_length".into(), 4096),
+                        ("llama.feed_forward_length".into(), 11008),
+                        ("llama.attention.head_count".into(), 32),
+                        ("llama.attention.head_count_kv".into(), 8),
+                        ("llama.attention.key_length".into(), 128),
+                        ("llama.attention.value_length".into(), 128),
+                    ],
+                    bool_kvs: vec![],
+                    u32_array_kvs: vec![],
+                    string_array_kvs: vec![],
+                    tensors: vec![(
+                        "output_norm.weight".into(),
+                        vec![256],
+                        crate::engine::GgmlType::F32,
+                    )],
+                });
+            std::fs::write(&big_kv_gguf, big_kv_bytes).unwrap();
+
+            let mut small_ram_hw = HardwareProfile::from_json_str(
+                r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":4096,"ram_available_mb":2048,"ram_available_measured":true,"disk_available_mb":50000,"gpus":[]}"#,
+            )
+            .unwrap();
+            small_ram_hw.simulated = false;
+
+            let rep_f16 = search_models(&ModelDiscoveryQuery {
+                source: ModelSource::Local,
+                kv: Some(KvPrecision::F16),
+                offline: true,
+                cache_dir: big_kv_dir.path().to_path_buf(),
+                hardware_override: Some(small_ram_hw),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let cand = rep_f16
+                .models
+                .iter()
+                .find(|m| m.file_name == "big_f16_kv.gguf")
+                .expect("big_f16_kv.gguf candidate");
+            assert!(cand.required_ram_mb > 2048);
+            assert!(!cand.hardware_fits);
+            assert!(!cand.fit_verified);
+            assert_eq!(cand.fit_verification_status, "verified_unfit");
+        }
     }
 }

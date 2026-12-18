@@ -2147,6 +2147,19 @@ fn log_and_append_attempt(
     Ok(())
 }
 
+/// Run the evolution daemon, failing with `Err` whenever the run aborts or
+/// persisting the terminal `run_end` event to `.evolution-log.jsonl` fails.
+pub async fn try_evolve(
+    config: EvolutionConfig,
+    repo_root: &Path,
+) -> anyhow::Result<EvolutionResult> {
+    let result = evolve(config, repo_root).await;
+    if let Some(ref reason) = result.aborted {
+        anyhow::bail!("Evolution run failed: {reason}");
+    }
+    Ok(result)
+}
+
 /// Run the evolution daemon
 pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResult {
     let start = Instant::now();
@@ -2246,24 +2259,21 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
             let reason_str = $reason;
             let initial_sab_json: Option<f64> = sab_scores_measured.then_some(initial_sab);
             let final_sab_json: Option<f64> = sab_scores_measured.then_some($final_sab);
-            log_event(
-                repo_root,
-                &serde_json::json!({
-                    "event": "run_end",
-                    "kind": "run_end",
-                    "timestamp": chrono_now(),
-                    "run_id": &run_id,
-                    "outcome": "aborted",
-                    "reason": &reason_str,
-                    "generations_run": $gen_count,
-                    "initial_sab_score": initial_sab_json,
-                    "final_sab_score": final_sab_json,
-                    "sab_evaluated": sab_evaluated,
-                    "evaluation_mode": evaluation_mode,
-                    "duration_secs": start.elapsed().as_secs_f64(),
-                }),
-            );
-            return EvolutionResult {
+            let run_end_event = serde_json::json!({
+                "event": "run_end",
+                "kind": "run_end",
+                "timestamp": chrono_now(),
+                "run_id": &run_id,
+                "outcome": "aborted",
+                "reason": &reason_str,
+                "generations_run": $gen_count,
+                "initial_sab_score": initial_sab_json,
+                "final_sab_score": final_sab_json,
+                "sab_evaluated": sab_evaluated,
+                "evaluation_mode": evaluation_mode,
+                "duration_secs": start.elapsed().as_secs_f64(),
+            });
+            let result = EvolutionResult {
                 generations_run: $gen_count,
                 improvements: $hof,
                 final_sab_score: if sab_scores_measured { $final_sab } else { 0.0 },
@@ -2275,6 +2285,7 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                 sab_evaluated,
                 sab_scores_measured,
             };
+            return finalize_evolution_with_run_end(repo_root, &run_end_event, result);
         }};
     }
 
@@ -2440,24 +2451,21 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                     log_warning(
                         "SAB baseline build interrupted by shutdown request; halting cleanly",
                     );
-                    log_event(
-                        repo_root,
-                        &serde_json::json!({
-                            "event": "run_end",
-                            "kind": "run_end",
-                            "timestamp": chrono_now(),
-                            "run_id": &run_id,
-                            "outcome": "killed",
-                            "reason": "shutdown requested during baseline release build",
-                            "generations_run": 0,
-                            "initial_sab_score": serde_json::Value::Null,
-                            "final_sab_score": serde_json::Value::Null,
-                            "sab_evaluated": false,
-                            "evaluation_mode": evaluation_mode,
-                            "duration_secs": start.elapsed().as_secs_f64(),
-                        }),
-                    );
-                    return EvolutionResult {
+                    let run_end_event = serde_json::json!({
+                        "event": "run_end",
+                        "kind": "run_end",
+                        "timestamp": chrono_now(),
+                        "run_id": &run_id,
+                        "outcome": "killed",
+                        "reason": "shutdown requested during baseline release build",
+                        "generations_run": 0,
+                        "initial_sab_score": serde_json::Value::Null,
+                        "final_sab_score": serde_json::Value::Null,
+                        "sab_evaluated": false,
+                        "evaluation_mode": evaluation_mode,
+                        "duration_secs": start.elapsed().as_secs_f64(),
+                    });
+                    let result = EvolutionResult {
                         generations_run: 0,
                         improvements: Vec::new(),
                         final_sab_score: 0.0,
@@ -2471,6 +2479,7 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                         sab_evaluated: false,
                         sab_scores_measured: false,
                     };
+                    return finalize_evolution_with_run_end(repo_root, &run_end_event, result);
                 }
                 Err(e) => {
                     abort_run!(
@@ -2540,24 +2549,21 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                     log_warning(
                         "Baseline measurement interrupted by shutdown request; halting cleanly",
                     );
-                    log_event(
-                        repo_root,
-                        &serde_json::json!({
-                            "event": "run_end",
-                            "kind": "run_end",
-                            "timestamp": chrono_now(),
-                            "run_id": &run_id,
-                            "outcome": "killed",
-                            "reason": "shutdown requested during baseline benchmark",
-                            "generations_run": 0,
-                            "initial_sab_score": serde_json::Value::Null,
-                            "final_sab_score": serde_json::Value::Null,
-                            "sab_evaluated": false,
-                            "evaluation_mode": evaluation_mode,
-                            "duration_secs": start.elapsed().as_secs_f64(),
-                        }),
-                    );
-                    return EvolutionResult {
+                    let run_end_event = serde_json::json!({
+                        "event": "run_end",
+                        "kind": "run_end",
+                        "timestamp": chrono_now(),
+                        "run_id": &run_id,
+                        "outcome": "killed",
+                        "reason": "shutdown requested during baseline benchmark",
+                        "generations_run": 0,
+                        "initial_sab_score": serde_json::Value::Null,
+                        "final_sab_score": serde_json::Value::Null,
+                        "sab_evaluated": false,
+                        "evaluation_mode": evaluation_mode,
+                        "duration_secs": start.elapsed().as_secs_f64(),
+                    });
+                    let result = EvolutionResult {
                         generations_run: 0,
                         improvements: Vec::new(),
                         final_sab_score: 0.0,
@@ -2569,6 +2575,7 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                         sab_evaluated: false,
                         sab_scores_measured: false,
                     };
+                    return finalize_evolution_with_run_end(repo_root, &run_end_event, result);
                 }
                 log_warning(&format!(
                     "SAB baseline failed ({e}); refusing to evolve against an unmeasured baseline"
@@ -2622,24 +2629,21 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                     log_warning(
                         "Baseline measurement interrupted by shutdown request; halting cleanly",
                     );
-                    log_event(
-                        repo_root,
-                        &serde_json::json!({
-                            "event": "run_end",
-                            "kind": "run_end",
-                            "timestamp": chrono_now(),
-                            "run_id": &run_id,
-                            "outcome": "killed",
-                            "reason": "shutdown requested during baseline benchmark",
-                            "generations_run": 0,
-                            "initial_sab_score": serde_json::Value::Null,
-                            "final_sab_score": serde_json::Value::Null,
-                            "sab_evaluated": false,
-                            "evaluation_mode": evaluation_mode,
-                            "duration_secs": start.elapsed().as_secs_f64(),
-                        }),
-                    );
-                    return EvolutionResult {
+                    let run_end_event = serde_json::json!({
+                        "event": "run_end",
+                        "kind": "run_end",
+                        "timestamp": chrono_now(),
+                        "run_id": &run_id,
+                        "outcome": "killed",
+                        "reason": "shutdown requested during baseline benchmark",
+                        "generations_run": 0,
+                        "initial_sab_score": serde_json::Value::Null,
+                        "final_sab_score": serde_json::Value::Null,
+                        "sab_evaluated": false,
+                        "evaluation_mode": evaluation_mode,
+                        "duration_secs": start.elapsed().as_secs_f64(),
+                    });
+                    let result = EvolutionResult {
                         generations_run: 0,
                         improvements: Vec::new(),
                         final_sab_score: 0.0,
@@ -2651,6 +2655,7 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                         sab_evaluated: false,
                         sab_scores_measured: false,
                     };
+                    return finalize_evolution_with_run_end(repo_root, &run_end_event, result);
                 }
                 log_warning(&format!(
                     "Compile/test baseline failed ({e}); refusing to evolve against an \
@@ -2958,13 +2963,20 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                                     created_at: chrono_now(),
                                 };
                                 total_infrastructure_failures += 1;
-                                let _ = log_and_append_attempt(
+                                if let Err(err) = log_and_append_attempt(
                                     &attempts_file,
                                     &node,
                                     repo_root,
                                     generation,
                                     gen_start,
-                                );
+                                ) {
+                                    abort_run!(
+                                        format!("attempt logging failed: {err}"),
+                                        generation.saturating_sub(1),
+                                        current_baseline_metrics.sab_score,
+                                        hall_of_fame
+                                    );
+                                }
                                 continue;
                             }
                         };
@@ -3033,13 +3045,20 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                                     created_at: chrono_now(),
                                 };
                                 total_infrastructure_failures += 1;
-                                let _ = log_and_append_attempt(
+                                if let Err(err) = log_and_append_attempt(
                                     &attempts_file,
                                     &node,
                                     repo_root,
                                     generation,
                                     gen_start,
-                                );
+                                ) {
+                                    abort_run!(
+                                        format!("attempt logging failed: {err}"),
+                                        generation.saturating_sub(1),
+                                        current_baseline_metrics.sab_score,
+                                        hall_of_fame
+                                    );
+                                }
                                 continue;
                             }
                         };
@@ -3690,13 +3709,20 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                             "Shutdown requested during candidate fmt auto-fix; halting cleanly",
                         );
                         let node = make_cancelled_node("fmt fix");
-                        let _ = log_and_append_attempt(
+                        if let Err(err) = log_and_append_attempt(
                             &attempts_file,
                             &node,
                             repo_root,
                             generation,
                             gen_start,
-                        );
+                        ) {
+                            abort_run!(
+                                format!("attempt logging failed during shutdown: {err}"),
+                                generation.saturating_sub(1),
+                                current_baseline_metrics.sab_score,
+                                hall_of_fame
+                            );
+                        }
                         break;
                     }
                     Err(RustfmtTargetsError::Failed(fmt_tail)) => {
@@ -4149,13 +4175,20 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                         "Shutdown requested during candidate release build; halting cleanly",
                     );
                     let node = make_cancelled_node("release build");
-                    let _ = log_and_append_attempt(
+                    if let Err(err) = log_and_append_attempt(
                         &attempts_file,
                         &node,
                         repo_root,
                         generation,
                         gen_start,
-                    );
+                    ) {
+                        abort_run!(
+                            format!("attempt logging failed during shutdown: {err}"),
+                            generation.saturating_sub(1),
+                            current_baseline_metrics.sab_score,
+                            hall_of_fame
+                        );
+                    }
                     break;
                 }
                 let (build_failed, build_status, build_reason, build_tail) = match &build {
@@ -4287,13 +4320,20 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                                 "Shutdown requested during SAB benchmark; halting candidate loop cleanly",
                             );
                             let node = make_cancelled_node("SAB benchmark");
-                            let _ = log_and_append_attempt(
+                            if let Err(err) = log_and_append_attempt(
                                 &attempts_file,
                                 &node,
                                 repo_root,
                                 generation,
                                 gen_start,
-                            );
+                            ) {
+                                abort_run!(
+                                    format!("attempt logging failed during shutdown: {err}"),
+                                    generation.saturating_sub(1),
+                                    current_baseline_metrics.sab_score,
+                                    hall_of_fame
+                                );
+                            }
                             break;
                         }
                         log_warning(&format!("  SAB failed: {}", e));
@@ -4357,13 +4397,20 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                             "Shutdown requested during candidate release build; halting cleanly",
                         );
                         let node = make_cancelled_node("release build");
-                        let _ = log_and_append_attempt(
+                        if let Err(err) = log_and_append_attempt(
                             &attempts_file,
                             &node,
                             repo_root,
                             generation,
                             gen_start,
-                        );
+                        ) {
+                            abort_run!(
+                                format!("attempt logging failed during shutdown: {err}"),
+                                generation.saturating_sub(1),
+                                current_baseline_metrics.sab_score,
+                                hall_of_fame
+                            );
+                        }
                         break;
                     }
                     Err(SubprocessError::Timeout) => {
@@ -4865,36 +4912,45 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                         active_parent_id = Some(winner.attempt_id.clone());
 
                         let new_head = ast_tools::get_git_head_commit(repo_root);
-                        if let Some(ref head_sha) = new_head {
+                        let committed_anchor_error = if let Some(ref head_sha) = new_head {
                             expected_head_commit = Some(head_sha.clone());
                             if let Err(e) = AttemptTree::record_committed_commit(
                                 &attempts_file,
                                 &winner.attempt_id,
                                 head_sha,
                             ) {
-                                log_error(&format!(
-                                "Failed to record committed_commit anchor for attempt '{}' at {}: {e}",
-                                winner.attempt_id, head_sha
-                            ));
+                                let msg = format!(
+                                    "Failed to record committed_commit anchor for attempt '{}' at {}: {e}",
+                                    winner.attempt_id, head_sha
+                                );
+                                log_error(&msg);
+                                Some(msg)
+                            } else {
+                                None
                             }
                         } else {
-                            log_error(&format!(
+                            let msg = format!(
                                 "Failed to resolve git HEAD commit after committing winner '{}'",
                                 winner.attempt_id
-                            ));
-                        }
+                            );
+                            log_error(&msg);
+                            Some(msg)
+                        };
 
-                        let git_tag = if generation.is_multiple_of(config.checkpoint_interval) {
-                            let tag = format!("evolve-gen-{}", generation);
-                            let mut git_cmd = evolution_git_command(repo_root);
-                            let _ = git_cmd
-                                .env_remove("GIT_INDEX_FILE")
-                                .args(["tag", &tag])
-                                .current_dir(repo_root)
-                                .output();
-                            Some(tag)
+                        let (git_tag, git_tag_error) = if config.checkpoint_interval > 0
+                            && generation.is_multiple_of(config.checkpoint_interval)
+                        {
+                            match create_checkpoint_git_tag(repo_root, generation) {
+                                Ok(tag) => (Some(tag), None),
+                                Err(err) => {
+                                    log_warning(&format!(
+                                        "Checkpoint git tag failed at generation {generation}: {err}"
+                                    ));
+                                    (None, Some(err))
+                                }
+                            }
                         } else {
-                            None
+                            (None, None)
                         };
 
                         let mut run_id = None;
@@ -4927,7 +4983,7 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                             // The tested diff actually committed (incl. fmt fixes),
                             // not the raw LLM patch.
                             patch: winner.tested_diff.clone(),
-                            git_tag,
+                            git_tag: git_tag.clone(),
                             run_id: run_id.clone(),
                             binary_sha256: binary_sha256.clone(),
                             report_path: report_path.clone(),
@@ -4949,6 +5005,9 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
                                 "composite": winner.composite,
                                 "duration_secs": gen_start.elapsed().as_secs_f64(),
                                 "improvements_total": hall_of_fame.len(),
+                                "git_tag": git_tag,
+                                "git_tag_error": git_tag_error,
+                                "committed_anchor_error": committed_anchor_error,
                                 "run_id": run_id,
                                 "binary_sha256": binary_sha256,
                                 "report_path": report_path.as_ref().map(|p| p.to_string_lossy().to_string()),
@@ -5076,26 +5135,23 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
         total_infrastructure_failures,
     );
 
-    log_event(
-        repo_root,
-        &serde_json::json!({
-            "event": "run_end",
-            "kind": "run_end",
-            "timestamp": chrono_now(),
-            "run_id": &run_id,
-            "outcome": &outcome,
-            "stop_reason": &stop_reason,
-            "generations_run": generation,
-            "candidates_attempted": total_candidates_attempted,
-            "candidates_evaluated": total_candidates_evaluated,
-            "infrastructure_failures": total_infrastructure_failures,
-            "initial_sab_score": initial_sab,
-            "final_sab_score": current_baseline_metrics.sab_score,
-            "sab_evaluated": sab_evaluated,
-            "evaluation_mode": evaluation_mode,
-            "duration_secs": start.elapsed().as_secs_f64(),
-        }),
-    );
+    let run_end_event = serde_json::json!({
+        "event": "run_end",
+        "kind": "run_end",
+        "timestamp": chrono_now(),
+        "run_id": &run_id,
+        "outcome": &outcome,
+        "stop_reason": &stop_reason,
+        "generations_run": generation,
+        "candidates_attempted": total_candidates_attempted,
+        "candidates_evaluated": total_candidates_evaluated,
+        "infrastructure_failures": total_infrastructure_failures,
+        "initial_sab_score": initial_sab,
+        "final_sab_score": current_baseline_metrics.sab_score,
+        "sab_evaluated": sab_evaluated,
+        "evaluation_mode": evaluation_mode,
+        "duration_secs": start.elapsed().as_secs_f64(),
+    });
 
     signal_handle.abort();
 
@@ -5105,7 +5161,7 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
         None
     };
 
-    EvolutionResult {
+    let result = EvolutionResult {
         generations_run: generation,
         improvements: hall_of_fame,
         final_sab_score: current_baseline_metrics.sab_score,
@@ -5116,7 +5172,8 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
         stop_reason,
         sab_evaluated,
         sab_scores_measured,
-    }
+    };
+    finalize_evolution_with_run_end(repo_root, &run_end_event, result)
 }
 
 // ═══════════════════════════════════════════════════════
@@ -8264,16 +8321,104 @@ fn chrono_now() -> String {
     format!("{}.{:03}", d.as_secs(), d.subsec_millis())
 }
 
-/// Append a structured JSONL event to .evolution-log.jsonl for real-time visualization.
+/// Create an evolution checkpoint git tag (`evolve-gen-<generation>`) with bounded
+/// output capture, surfacing any git spawn or non-zero exit error explicitly so
+/// callers never record a phantom `Some(tag)` when `git tag` failed (AGENTS.md Rule 3).
+pub(crate) fn create_checkpoint_git_tag(
+    repo_root: &Path,
+    generation: usize,
+) -> Result<String, String> {
+    let tag = format!("evolve-gen-{generation}");
+    let mut git_cmd = evolution_git_command(repo_root);
+    git_cmd
+        .env_remove("GIT_INDEX_FILE")
+        .args(["tag", &tag])
+        .current_dir(repo_root);
+    match crate::tools::process_guard::std_output_retry_etxtbsy(&mut git_cmd) {
+        Ok(out) if out.status.success() => Ok(tag),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let detail = stderr.trim();
+            if detail.is_empty() {
+                Err(format!("git tag '{tag}' exited with {}", out.status))
+            } else {
+                Err(format!(
+                    "git tag '{tag}' failed ({}): {}",
+                    out.status,
+                    telemetry::redact_and_bound_preview(detail, 240)
+                ))
+            }
+        }
+        Err(err) => Err(format!(
+            "failed to execute git tag '{tag}': {}",
+            telemetry::redact_and_bound_preview(&err.to_string(), 240)
+        )),
+    }
+}
+
+/// Sanitize and durably append a structured JSONL event to `.evolution-log.jsonl`,
+/// returning any persistence error explicitly instead of swallowing it.
+pub(crate) fn try_log_event(repo_root: &Path, event: &serde_json::Value) -> std::io::Result<()> {
+    telemetry::append_evolution_event(repo_root, event).map(|_| ())
+}
+
+/// Persist the terminal `run_end` event durably to `.evolution-log.jsonl`.
+///
+/// On persistence failure, downgrades `result` from clean completion
+/// (`"completed"` / `"policy_stopped"`) to `"failed"` with `aborted` populated
+/// and returns `Err((degraded_result, io_err))` so terminal durability failures
+/// never surface as clean completion (`AGENTS.md` Rule 3).
+pub(crate) fn persist_terminal_run_end(
+    repo_root: &Path,
+    run_end_event: &serde_json::Value,
+    mut result: EvolutionResult,
+) -> Result<EvolutionResult, Box<(EvolutionResult, std::io::Error)>> {
+    match try_log_event(repo_root, run_end_event) {
+        Ok(()) => Ok(result),
+        Err(err) => {
+            let log_path = repo_root.join(telemetry::EVOLUTION_EVENT_LOG_FILENAME);
+            let durability_msg = format!(
+                "failed to persist terminal run_end event to {}: {err}",
+                log_path.display()
+            );
+            log_error(&durability_msg);
+            if result.outcome != "killed" {
+                result.outcome = "failed".to_string();
+            }
+            result.aborted = Some(match result.aborted.take() {
+                Some(prev) => format!("{prev}; {durability_msg}"),
+                None => durability_msg.clone(),
+            });
+            result.stop_reason = Some(match result.stop_reason.take() {
+                Some(prev) => format!("{prev}; {durability_msg}"),
+                None => durability_msg,
+            });
+            Err(Box::new((result, err)))
+        }
+    }
+}
+
+fn finalize_evolution_with_run_end(
+    repo_root: &Path,
+    run_end_event: &serde_json::Value,
+    result: EvolutionResult,
+) -> EvolutionResult {
+    match persist_terminal_run_end(repo_root, run_end_event, result) {
+        Ok(ok_res) => ok_res,
+        Err(boxed) => boxed.0,
+    }
+}
+
+/// Append a sanitized JSONL event to `.evolution-log.jsonl` for real-time visualization,
+/// surfacing an explicit warning whenever persistence fails.
 fn log_event(repo_root: &Path, event: &serde_json::Value) {
-    use std::io::Write;
-    let log_path = repo_root.join(".evolution-log.jsonl");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)
-    {
-        let _ = writeln!(f, "{}", event);
+    if let Err(err) = try_log_event(repo_root, event) {
+        log_warning(&format!(
+            "Failed to persist evolution event to {}: {err}",
+            repo_root
+                .join(telemetry::EVOLUTION_EVENT_LOG_FILENAME)
+                .display()
+        ));
     }
 }
 
@@ -8502,8 +8647,9 @@ pub fn sweep_orphaned_runs(repo_root: &Path) -> usize {
             _ => 0.0,
         };
 
-        // Write recovered honest run_end event
-        log_event(
+        // Write recovered honest run_end event; only unlink the dead run lock and
+        // count the orphan closed when `.evolution-log.jsonl` persistence succeeds!
+        if let Err(err) = try_log_event(
             repo_root,
             &serde_json::json!({
                 "event": "run_end",
@@ -8517,7 +8663,13 @@ pub fn sweep_orphaned_runs(repo_root: &Path) -> usize {
                 "best_attempted_score": progress.best_attempted_score,
                 "duration_secs": duration_secs,
             }),
-        );
+        ) {
+            log_warning(&format!(
+                "Startup sweep: failed to persist run_end for orphaned run '{run_id}' in {}: {err}",
+                log_path.display()
+            ));
+            continue;
+        }
 
         // Remove leftover lock file only if it still resolves to the exact unheld (dev, ino)
         #[cfg(unix)]
@@ -9180,5 +9332,161 @@ mod unified_sab_score_tests {
             }
         }
         assert!(saw_unmeasured && saw_zero);
+    }
+
+    #[test]
+    fn log_event_sanitizes_secrets_in_sink_and_checkpoint_git_tag_surfaces_failures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = tmp.path();
+
+        // 1. `log_event` / `try_log_event` scrubs credentials & endpoints inside the sink
+        //    before writing `.evolution-log.jsonl`.
+        try_log_event(
+            repo_root,
+            &serde_json::json!({
+                "event": "start",
+                "run_id": "run_sec_01",
+                "endpoint": "https://admin:daemon_pw_secret@llm.example:8443/v1?api_key=daemon_key_99",
+                "model": "qwen --token=daemon_model_tok_88",
+                "reason": "Authorization: Bearer daemon_bearer_77",
+            }),
+        )
+        .unwrap();
+        let log_path = repo_root.join(".evolution-log.jsonl");
+        let raw_log = std::fs::read_to_string(&log_path).unwrap();
+        for secret in [
+            "daemon_pw_secret",
+            "daemon_key_99",
+            "daemon_model_tok_88",
+            "daemon_bearer_77",
+        ] {
+            assert!(
+                !raw_log.contains(secret),
+                "daemon log_event sink leaked `{secret}`: {raw_log}"
+            );
+        }
+
+        // 2. Event-log persistence failure returns explicit `Err` from `try_log_event`.
+        std::fs::remove_file(&log_path).unwrap();
+        std::fs::create_dir(&log_path).unwrap();
+        assert!(
+            try_log_event(repo_root, &serde_json::json!({"event": "generation_end"})).is_err(),
+            "try_log_event must surface persistence failure instead of swallowing it"
+        );
+        std::fs::remove_dir(&log_path).unwrap();
+
+        // 3. `create_checkpoint_git_tag` fails honestly on a non-git directory (`Err`, never `Ok(tag)`),
+        //    succeeds once in an initialized git repository, and returns an explicit `Err` on duplicate
+        //    tag collision instead of claiming `Some("evolve-gen-5")` succeeded.
+        assert!(
+            create_checkpoint_git_tag(repo_root, 5).is_err(),
+            "checkpoint git tagging must fail on non-git repo instead of returning phantom tag"
+        );
+
+        let git_ok = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo_root)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if git_ok {
+            let _ = Command::new("git")
+                .args(["config", "user.email", "evo@test.local"])
+                .current_dir(repo_root)
+                .output();
+            let _ = Command::new("git")
+                .args(["config", "user.name", "Evo Test"])
+                .current_dir(repo_root)
+                .output();
+            std::fs::write(repo_root.join("README.md"), "seed\n").unwrap();
+            let _ = Command::new("git")
+                .args(["add", "README.md"])
+                .current_dir(repo_root)
+                .output();
+            let committed = Command::new("git")
+                .args(["commit", "-q", "-m", "init"])
+                .current_dir(repo_root)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if committed {
+                let created = create_checkpoint_git_tag(repo_root, 5).unwrap();
+                assert_eq!(created, "evolve-gen-5");
+                let dup_err = create_checkpoint_git_tag(repo_root, 5)
+                    .expect_err("duplicate checkpoint tag must return Err");
+                assert!(
+                    dup_err.contains("evolve-gen-5"),
+                    "expected tag name in error, got: {dup_err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_run_end_persistence_failure_downgrades_clean_completion_to_failed_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path();
+
+        // Poison `.evolution-log.jsonl` with a directory so writing `run_end` fails
+        // deterministically (even when tests run as root).
+        let log_path = repo_root.join(telemetry::EVOLUTION_EVENT_LOG_FILENAME);
+        std::fs::create_dir(&log_path).unwrap();
+
+        let run_end = serde_json::json!({
+            "event": "run_end",
+            "kind": "run_end",
+            "timestamp": "1700000000.000",
+            "run_id": "run_durability_check",
+            "outcome": "completed",
+            "generations_run": 2,
+        });
+        let clean_candidate = EvolutionResult {
+            generations_run: 2,
+            improvements: Vec::new(),
+            final_sab_score: 100.0,
+            initial_sab_score: 95.0,
+            total_duration: std::time::Duration::from_secs(12),
+            aborted: None,
+            outcome: "completed".to_string(),
+            stop_reason: None,
+            sab_evaluated: false,
+            sab_scores_measured: true,
+        };
+
+        let (degraded, io_err) = *persist_terminal_run_end(repo_root, &run_end, clean_candidate)
+            .expect_err("unwritable .evolution-log.jsonl must fail persist_terminal_run_end");
+        assert!(!io_err.to_string().is_empty());
+        assert_eq!(
+            degraded.outcome, "failed",
+            "failed terminal run_end write must never report outcome == 'completed'"
+        );
+        let abort_msg = degraded
+            .aborted
+            .expect("failed terminal run_end write must populate aborted reason");
+        assert!(
+            abort_msg.contains("failed to persist terminal run_end event"),
+            "{abort_msg}"
+        );
+        assert!(degraded
+            .stop_reason
+            .as_deref()
+            .is_some_and(|s| s.contains("failed to persist terminal run_end event")));
+
+        // Verify writable `.evolution-log.jsonl` succeeds and preserves `"completed"`.
+        std::fs::remove_dir(&log_path).unwrap();
+        let ok_candidate = EvolutionResult {
+            generations_run: 2,
+            improvements: Vec::new(),
+            final_sab_score: 100.0,
+            initial_sab_score: 95.0,
+            total_duration: std::time::Duration::from_secs(12),
+            aborted: None,
+            outcome: "completed".to_string(),
+            stop_reason: None,
+            sab_evaluated: false,
+            sab_scores_measured: true,
+        };
+        let persisted = persist_terminal_run_end(repo_root, &run_end, ok_candidate)
+            .expect("writable .evolution-log.jsonl persists terminal run_end cleanly");
+        assert_eq!(persisted.outcome, "completed");
+        assert!(persisted.aborted.is_none());
     }
 }

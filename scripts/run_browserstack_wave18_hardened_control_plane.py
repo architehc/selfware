@@ -1008,6 +1008,11 @@ def parse_wave18_logs(
     combined = newline.join(t for t in log_texts if t)
     raw_receipts = wave9.extract_balanced_json_after(combined, RECEIPT_MARKER)
     if not raw_receipts:
+        instr_marker = (
+            RECEIPT_MARKER[:-1] + "=" if RECEIPT_MARKER.endswith(":") else RECEIPT_MARKER + "="
+        )
+        raw_receipts = wave9.extract_balanced_json_after(combined, instr_marker)
+    if not raw_receipts:
         raw_receipts = _reassemble_chunked_receipts(combined)
     traffic_deltas = [int(m.group(1)) for m in wave9.TRAFFICSTATS_RE.finditer(combined)]
 
@@ -1344,16 +1349,53 @@ def build_wave18_summary(
         trust = "live_real_device_verified" if all_ok else "live_partial_or_failed"
         bs_outcome = "passed" if all_ok else "failed"
 
-    sessions_summary = [
-        {
-            "slot_id": r.get("slot_id"),
-            "platform": r.get("platform"),
-            "device_key": r.get("device_key"),
-            "session_id": r.get("session_id"),
-            "status": r.get("session_status"),
-        }
-        for r in records
-    ]
+    def _session_measured_counts(r: Mapping[str, Any]) -> Tuple[int, int, int]:
+        st = str(r.get("session_status") or "").lower()
+        tc_tot = r.get("testcases_total")
+        tc_pass = r.get("testcases_passed")
+        viol_cnt = len(r.get("violations") or [])
+        if isinstance(tc_tot, int) and not isinstance(tc_tot, bool) and tc_tot > 0:
+            p_cnt = int(tc_pass or 0) if (st == "passed" and viol_cnt == 0) else 0
+            f_cnt = max(0, tc_tot - p_cnt) if (st == "passed" and viol_cnt == 0) else max(1, tc_tot - p_cnt)
+            return tc_tot, p_cnt, f_cnt
+        receipts_list = r.get("receipts") or []
+        assertions_map = r.get("assertions")
+        bool_vals = (
+            [v for v in assertions_map.values() if isinstance(v, bool)]
+            if isinstance(assertions_map, Mapping)
+            else []
+        )
+        if receipts_list or bool_vals:
+            exec_cnt = len(bool_vals) if bool_vals else len(receipts_list)
+            false_cnt = sum(1 for v in bool_vals if v is False)
+            if st == "passed" and viol_cnt == 0 and false_cnt == 0:
+                return exec_cnt, exec_cnt, 0
+            f_cnt = max(1, false_cnt, min(exec_cnt, viol_cnt))
+            p_cnt = max(0, exec_cnt - f_cnt)
+            return exec_cnt, p_cnt, f_cnt
+        return 0, 0, (1 if st == "failed" else 0)
+
+    sessions_summary = []
+    tot_executed = 0
+    tot_passed = 0
+    tot_failed = 0
+    for r in records:
+        ex_c, pa_c, fa_c = _session_measured_counts(r)
+        tot_executed += ex_c
+        tot_passed += pa_c
+        tot_failed += fa_c
+        sessions_summary.append(
+            {
+                "slot_id": r.get("slot_id"),
+                "platform": r.get("platform"),
+                "device_key": r.get("device_key"),
+                "session_id": r.get("session_id"),
+                "status": r.get("session_status"),
+                "executed_tests": ex_c,
+                "passed_tests": pa_c,
+                "failed_tests": fa_c,
+            }
+        )
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -1362,6 +1404,9 @@ def build_wave18_summary(
         "mode": mode,
         "trust_state": trust,
         "browserstack_outcome": bs_outcome,
+        "executed_tests": tot_executed,
+        "passed_tests": tot_passed,
+        "failed_tests": tot_failed,
         "android_tests_passed": android_passed if android_recs else (mode == "audit" and all_ok),
         "ios_tests_passed": ios_passed if ios_recs else (mode == "audit" and all_ok),
         "catalog_source": catalog_source,
