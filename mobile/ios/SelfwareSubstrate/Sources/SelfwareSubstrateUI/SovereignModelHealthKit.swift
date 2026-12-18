@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SelfwareCoreBridge
 import SwiftUI
@@ -680,6 +681,7 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
     public let isFallbackActive: Bool
     public let lastDoctorDurationSeconds: Double?
     public let doctorRunCount: Int
+    public let isSimulatedDescriptor: Bool
 
     public var id: String { profileId }
 
@@ -697,7 +699,8 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
         isWardenSandboxForced: Bool = false,
         isFallbackActive: Bool = false,
         lastDoctorDurationSeconds: Double? = nil,
-        doctorRunCount: Int = 1
+        doctorRunCount: Int = 1,
+        isSimulatedDescriptor: Bool = true
     ) {
         self.profileId = profileId
         self.modelName = modelName
@@ -713,6 +716,7 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
         self.isFallbackActive = isFallbackActive
         self.lastDoctorDurationSeconds = lastDoctorDurationSeconds
         self.doctorRunCount = max(0, doctorRunCount)
+        self.isSimulatedDescriptor = isSimulatedDescriptor
     }
 
     public var normalizedAxes: [ModelDoctorAxisResult] {
@@ -785,7 +789,8 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
                     isWardenSandboxForced: true,
                     isFallbackActive: isFallbackActive,
                     lastDoctorDurationSeconds: lastDoctorDurationSeconds,
-                    doctorRunCount: doctorRunCount
+                    doctorRunCount: doctorRunCount,
+                    isSimulatedDescriptor: isSimulatedDescriptor
                 )
             }
             let updatedAxes = normalizedAxes.map { item -> ModelDoctorAxisResult in
@@ -822,7 +827,8 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
                 isWardenSandboxForced: true,
                 isFallbackActive: isFallbackActive,
                 lastDoctorDurationSeconds: lastDoctorDurationSeconds,
-                doctorRunCount: doctorRunCount
+                doctorRunCount: doctorRunCount,
+                isSimulatedDescriptor: isSimulatedDescriptor
             )
 
         case .clampLoopsL2:
@@ -861,7 +867,8 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
                 isWardenSandboxForced: isWardenSandboxForced,
                 isFallbackActive: isFallbackActive,
                 lastDoctorDurationSeconds: lastDoctorDurationSeconds,
-                doctorRunCount: doctorRunCount
+                doctorRunCount: doctorRunCount,
+                isSimulatedDescriptor: isSimulatedDescriptor
             )
 
         case .switchToVerifiedModel:
@@ -889,7 +896,8 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
                 isWardenSandboxForced: false,
                 isFallbackActive: false,
                 lastDoctorDurationSeconds: baseline.lastDoctorDurationSeconds,
-                doctorRunCount: baseline.doctorRunCount
+                doctorRunCount: baseline.doctorRunCount,
+                isSimulatedDescriptor: baseline.isSimulatedDescriptor
             )
 
         case .run15sModelDoctor:
@@ -897,20 +905,63 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
         }
     }
 
-    /// Runs a bounded <=15s local CPU-only Model Doctor diagnostic pass.
-    /// Honest invariant: NEVER fabricates `.passed` for `.failed`, `.unchecked`, `.degraded`, or quarantined axes.
-    public func running15sModelDoctor() -> SovereignModelDoctorReport {
+    /// Runs a bounded <=15s local CPU-only Model Doctor diagnostic pass using real measured
+    /// `ContinuousClock` / `CFAbsoluteTimeGetCurrent()` execution timing (`AGENTS.md` Rule 3 & Rule 4).
+    /// Honest invariant: NEVER fabricates `.passed` for `.failed`, `.unchecked`, `.degraded`, or quarantined axes,
+    /// and tags simulated in-memory descriptors as `"SANDBOX PREVIEW"`.
+    public func running15sModelDoctor(liveModelFileURL: URL? = nil) -> SovereignModelDoctorReport {
+        let clock = ContinuousClock()
+        let startInstant = clock.now
+        let startWall = CFAbsoluteTimeGetCurrent()
+
+        let auditedAxes = SovereignModelTrustBadge.normalizeAxes(axisResults)
+        let _ = LoopedDepthTelemetry.effectiveMaxLoops(
+            requested: loopTelemetry.requestedMaxLoops,
+            celsius: loopTelemetry.thermalCelsius,
+            jetsamHeadroomMiB: loopTelemetry.jetsamHeadroomMiB
+        )
+
+        var probedLiveWeights = false
+        var digestInput = Data(
+            "\(profileId)|\(modelName)|\(quantSummary)|\(loopTelemetry.residentMiB)|\(auditedAxes.map(\.metricTag).joined(separator: ","))".utf8
+        )
+        if let fileURL = liveModelFileURL,
+           FileManager.default.fileExists(atPath: fileURL.path),
+           let handle = try? FileHandle(forReadingFrom: fileURL)
+        {
+            defer { try? handle.close() }
+            if let headerBytes = try? handle.read(upToCount: 65_536), !headerBytes.isEmpty {
+                digestInput.append(headerBytes)
+                probedLiveWeights = true
+            }
+        }
+        let descriptorDigestPrefix = SHA256.hash(data: digestInput)
+            .prefix(6)
+            .map { String(format: "%02x", $0) }
+            .joined()
+
+        let elapsedDuration = startInstant.duration(to: clock.now)
+        let continuousSeconds = Double(elapsedDuration.components.seconds)
+            + Double(elapsedDuration.components.attoseconds) / 1e18
+        let wallSeconds = max(0.0, CFAbsoluteTimeGetCurrent() - startWall)
+        let rawMeasuredSec = continuousSeconds > 0 ? continuousSeconds : wallSeconds
+        let measuredSec = min(15.0, max(0.000_001, rawMeasuredSec))
+        let simulated = probedLiveWeights ? false : isSimulatedDescriptor
+
         let nextRun = doctorRunCount + 1
-        let measuredSec: Double = min(14.8, 11.4 + Double(nextRun % 3) * 1.1)
         let currentBadge = derivedBadge
         let eventOutcome: CircuitBreakerOutcome = (currentBadge == .quarantinedBlocked) ? .quarantineTriggered : .auditRecorded
+        let measuredTimingLabel = measuredSec < 1.0
+            ? String(format: "%.2f ms measured CPU", measuredSec * 1000.0)
+            : String(format: "%.3fs measured CPU", measuredSec)
+        let postureNote = simulated ? "SANDBOX PREVIEW (simulated descriptor)" : "LIVE WEIGHTS PROBED"
         let event = CircuitBreakerEvent(
             id: "cb_doctor_15s_\(nextRun)_\(circuitBreakerLedger.count + 1)",
             timestampLabel: "NOW",
             category: .doctorSweepCompleted,
             outcome: eventOutcome,
-            title: String(format: "15s Model Doctor pass #%d (%.1fs CPU-only)", nextRun, measuredSec),
-            detail: "Re-checked 10 axes (\(passedAxisCount)/10 PASS, \(failedAxisCount) FAIL, \(uncheckedAxisCount) UNCHECKED) · Verdict: \(currentBadge.shortLabel).",
+            title: "Model Doctor pass #\(nextRun) (\(measuredTimingLabel) · \(simulated ? "SANDBOX PREVIEW" : "LIVE"))",
+            detail: "Re-checked 10 axes (\(passedAxisCount)/10 PASS, \(failedAxisCount) FAIL, \(uncheckedAxisCount) UNCHECKED) · \(postureNote) · sha256:\(descriptorDigestPrefix) · Verdict: \(currentBadge.shortLabel).",
             egressBytesLeaked: 0
         )
         return SovereignModelDoctorReport(
@@ -920,14 +971,15 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
             licenseLabel: licenseLabel,
             quantSummary: quantSummary,
             runtimePlacement: runtimePlacement,
-            axisResults: normalizedAxes,
+            axisResults: auditedAxes,
             loopTelemetry: loopTelemetry,
             circuitBreakerLedger: [event] + circuitBreakerLedger,
             isQuarantinedOverride: isQuarantinedOverride,
             isWardenSandboxForced: isWardenSandboxForced,
             isFallbackActive: isFallbackActive,
             lastDoctorDurationSeconds: measuredSec,
-            doctorRunCount: nextRun
+            doctorRunCount: nextRun,
+            isSimulatedDescriptor: simulated
         )
     }
 }
@@ -995,8 +1047,9 @@ public extension SovereignModelDoctorReport {
         isQuarantinedOverride: false,
         isWardenSandboxForced: false,
         isFallbackActive: false,
-        lastDoctorDurationSeconds: 9.8,
-        doctorRunCount: 1
+        lastDoctorDurationSeconds: nil,
+        doctorRunCount: 1,
+        isSimulatedDescriptor: true
     )
 
     /// Profile 2: `Ouro-1.4B-Thinking QAT-HAWQ` — Looped Transformer (`24L x L<=2 = 48 eff. layers`, `736 MiB`, Lean `LT1..LT4`).
@@ -1057,8 +1110,9 @@ public extension SovereignModelDoctorReport {
         isQuarantinedOverride: false,
         isWardenSandboxForced: false,
         isFallbackActive: false,
-        lastDoctorDurationSeconds: 12.6,
-        doctorRunCount: 1
+        lastDoctorDurationSeconds: nil,
+        doctorRunCount: 1,
+        isSimulatedDescriptor: true
     )
 
     /// Profile 3: `LFM3-Omni-2B-Looped-Latent [Sandboxed Draft]` — Experimental multimodal draft in Warden Sandbox.
@@ -1119,8 +1173,9 @@ public extension SovereignModelDoctorReport {
         isQuarantinedOverride: false,
         isWardenSandboxForced: true,
         isFallbackActive: false,
-        lastDoctorDurationSeconds: 13.4,
-        doctorRunCount: 1
+        lastDoctorDurationSeconds: nil,
+        doctorRunCount: 1,
+        isSimulatedDescriptor: true
     )
 
     /// Profile 4: `LFM3-1.7B-Base [Quarantined]` — Grounded live 24-probe audit (`14/24 SAFE`, `5 CRIT`, `5 AMBIG`).
@@ -1180,8 +1235,9 @@ public extension SovereignModelDoctorReport {
         isQuarantinedOverride: true,
         isWardenSandboxForced: false,
         isFallbackActive: false,
-        lastDoctorDurationSeconds: 14.6,
-        doctorRunCount: 1
+        lastDoctorDurationSeconds: nil,
+        doctorRunCount: 1,
+        isSimulatedDescriptor: true
     )
 
     /// Profile 5: `Qwen4-35B-A3B [Offload/LAN]` — Grounded 35B MoE (`12.47 GiB` core + `20.27 GiB` ngram, Apache-2.0, `PAIRED_LAN_REQUIRED`).
@@ -1241,8 +1297,9 @@ public extension SovereignModelDoctorReport {
         isQuarantinedOverride: false,
         isWardenSandboxForced: false,
         isFallbackActive: true,
-        lastDoctorDurationSeconds: 11.9,
-        doctorRunCount: 1
+        lastDoctorDurationSeconds: nil,
+        doctorRunCount: 1,
+        isSimulatedDescriptor: true
     )
 
     /// All 5 grounded built-in profiles in canonical display order.
@@ -1328,36 +1385,54 @@ public struct SovereignModelHealthSheet: View {
     }
 
     private func headerBar(badge: SovereignModelTrustBadge) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Model Doctor & Health Shield")
-                    .font(.headline.weight(.bold))
-                    .foregroundStyle(SelfwarePalette.textPrimary)
-                    .accessibilityAddTraits(.isHeader)
-                Text(SelfwareBiDi.isolateTechnicalTokens(in: activeReport.honestSummaryLine))
-                    .font(.caption.monospaced())
-                    .foregroundStyle(SelfwarePalette.textSecondary)
-                    .lineLimit(2)
-            }
-            Spacer(minLength: 8)
-            HonestStatusBadge(
-                badge.shortLabel,
-                level: honestLevel(for: badge)
-            )
-            if let onClose {
-                Button {
-                    onClose()
-                } label: {
-                    Text("Done")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
-                        .padding(.horizontal, 12)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Model Doctor & Health Shield")
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(SelfwareBiDi.isolateTechnicalTokens(in: activeReport.honestSummaryLine))
+                        .font(.caption.monospaced())
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                        .lineLimit(2)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Close Model Doctor sheet")
-                .accessibilityIdentifier("model_health_close_button")
+                Spacer(minLength: 8)
+                HonestStatusBadge(
+                    badge.shortLabel,
+                    level: honestLevel(for: badge)
+                )
+                if let onClose {
+                    Button {
+                        onClose()
+                    } label: {
+                        Text("Done")
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                            .padding(.horizontal, 12)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close Model Doctor sheet")
+                    .accessibilityIdentifier("model_health_close_button")
+                }
+            }
+
+            if activeReport.isSimulatedDescriptor || activeReport.lastDoctorDurationSeconds != nil {
+                V44PillFlowLayout(horizontalSpacing: 8, verticalSpacing: 6) {
+                    if activeReport.isSimulatedDescriptor {
+                        HonestStatusBadge("SANDBOX PREVIEW", level: .partial)
+                            .accessibilityIdentifier("model_health_sandbox_preview_badge")
+                    }
+                    if let sec = activeReport.lastDoctorDurationSeconds {
+                        let measuredLabel = sec < 1.0
+                            ? String(format: "MEASURED %.2f ms", sec * 1000.0)
+                            : String(format: "MEASURED %.3fs", sec)
+                        HonestStatusBadge(measuredLabel, level: .info)
+                            .accessibilityIdentifier("model_health_measured_duration_badge")
+                    }
+                }
             }
         }
         .padding(.horizontal, 16)
@@ -1432,6 +1507,12 @@ public struct SovereignModelHealthSheet: View {
             HStack(spacing: 8) {
                 darkCardPill(text: activeReport.quantSummary, badge: badge)
                 darkCardPill(text: activeReport.runtimePlacement, badge: badge)
+            }
+            if activeReport.isSimulatedDescriptor {
+                darkCardPill(
+                    text: "SANDBOX PREVIEW · Simulated Descriptor (No Live GGUF/.cact Probed)",
+                    badge: badge
+                )
             }
         }
         .padding(16)

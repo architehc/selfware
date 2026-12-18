@@ -1,6 +1,7 @@
 package design.selfware.substrate
 
 import android.app.Instrumentation
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.graphics.Rect
@@ -468,7 +469,11 @@ class Wave18HardenedControlPlaneInstrumentedTest {
         val touchViolations = mutableListOf<String>()
         val clipped = mutableListOf<String>()
 
-        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+        val launchIntent = Intent(
+            InstrumentationRegistry.getInstrumentation().targetContext,
+            MainActivity::class.java
+        ).putExtra(MainActivity.EXTRA_SEED_HARDENED_GATE_QA, true)
+        ActivityScenario.launch<MainActivity>(launchIntent).use { scenario ->
             // Frame 1: Root Hero Canvas & Hardened Control Plane Launcher
             waitForTag("open_hardened_control_plane_btn", 30_000L)
             waitForTag("open_hardened_models_quick_btn", 15_000L)

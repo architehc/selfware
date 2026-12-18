@@ -63,7 +63,7 @@ import pathlib
 import re
 import shutil
 import sys
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 import urllib.parse
 import urllib.request
 
@@ -86,6 +86,18 @@ STORAGE_SAFETY_RESERVE_MB = 512
 # Streaming hash chunk size (1 MiB, constant mobile RAM footprint)
 SHA256_STREAM_CHUNK_BYTES = 1024 * 1024
 
+# Mobile Tier-2 800 MiB active RAM & tied-embedding budget caps (`P0-5`, `P3-1`)
+TIER2_MOBILE_ACTIVE_RAM_CAP_MIB = 800.0
+TIER2_MAX_TIED_EMBEDDINGS_MIB = 150.0
+
+# Canonical mobile runtime quarantined model ID blocklist mirroring Rust `model_compatibility.rs` (`P0-2`)
+MOBILE_RUNTIME_QUARANTINED_MODEL_IDS: Tuple[str, ...] = (
+    "lfm3-1.7b-gsq-iq4_xs_rco",
+    "lfm3-1.7b-base-gsq-iq4_xs_rco",
+    "lfm3-omni-2b-looped-latent-v2.1-i1-iq4_xs",
+    "ouro-1.4b-thinking-q4_k_m-stock-base",
+)
+
 # Lean 4 DH2 strict mobile 4-bit / sub-4-bit KV precision floor
 DH2_ALLOWED_MOBILE_KV_PRECISIONS: Tuple[str, ...] = (
     "turboquant_k3v2",
@@ -99,6 +111,9 @@ DH2_FORBIDDEN_MOBILE_KV_PRECISIONS: Tuple[str, ...] = (
     "bf16",
     "fp16",
     "fp32",
+    "fp8",
+    "fp8_e4m3",
+    "fp8_e5m2",
 )
 
 # Canonical alias map for KV precision normalization
@@ -119,6 +134,17 @@ _KV_CANONICAL_MAP: Dict[str, str] = {
     "f32": "f32",
     "fp32": "f32",
     "bf16": "bf16",
+    "fp8": "fp8",
+    "fp8_kv": "fp8",
+    "fp8-kv": "fp8",
+    "fp8_e4m3": "fp8_e4m3",
+    "fp8_e4m3_kv": "fp8_e4m3",
+    "fp8-e4m3": "fp8_e4m3",
+    "e4m3": "fp8_e4m3",
+    "fp8_e5m2": "fp8_e5m2",
+    "fp8_e5m2_kv": "fp8_e5m2",
+    "fp8-e5m2": "fp8_e5m2",
+    "e5m2": "fp8_e5m2",
 }
 
 # Lean 4 DH2 12-device-group mapping (`formal/device_capability_honesty_table.json`)
@@ -453,6 +479,9 @@ class CatalogModel:
     tier_min: Optional[str] = None
     active_ram_target_mib: Optional[float] = None
     safety_audit_notes: Optional[str] = None
+    materialized_weights_available: Optional[bool] = None
+    untied_bf16_embeddings_mib: Optional[float] = None
+    upstream_kv_scheme: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.artifact_kind not in VALID_ARTIFACT_KINDS:
@@ -482,11 +511,22 @@ class CatalogModel:
                 raise ValueError(
                     f"{self.model_id}: pending-weights slot MUST set recommended_for_production=False"
                 )
+            if self.materialized_weights_available is True:
+                raise ValueError(
+                    f"{self.model_id}: pending-weights slot MUST set materialized_weights_available=False"
+                )
+            object.__setattr__(self, "materialized_weights_available", False)
         else:
             if not self.sha256 or not is_valid_sha256_hex(self.sha256):
                 raise ValueError(f"{self.model_id}: invalid lowercase 64-hex sha256 '{self.sha256}'")
             if self.sha256 != self.sha256.lower():
                 raise ValueError(f"{self.model_id}: sha256 must be lowercase hex")
+            if self.materialized_weights_available is None:
+                object.__setattr__(self, "materialized_weights_available", True)
+            elif not self.materialized_weights_available and self.recommended_for_production:
+                raise ValueError(
+                    f"{self.model_id}: unmaterialized model MUST set recommended_for_production=False"
+                )
         # Enforce strict Lean DH2 4-bit KV floor on LLMs and strict non-KV policy on encoders!
         validate_artifact_kv_precision(self.default_kv_precision, self.artifact_kind)
         for kv in self.allowed_kv_precisions:
@@ -523,12 +563,19 @@ class CatalogModel:
 
     @property
     def load_permitted_for_production(self) -> bool:
+        upstream_kv_forbidden = (
+            self.upstream_kv_scheme is not None
+            and normalize_kv_precision(self.upstream_kv_scheme) in DH2_FORBIDDEN_MOBILE_KV_PRECISIONS
+        )
         return (
             self.status == "verified_pinned"
+            and bool(self.materialized_weights_available)
             and self.sha256 is not None
             and self.recommended_for_production
             and self.safety_audit_status == "passed_sovereign_safety_gate"
             and not self.requires_custom_code
+            and not upstream_kv_forbidden
+            and not check_mobile_runtime_quarantine(self.model_id)["quarantined"]
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -538,6 +585,7 @@ class CatalogModel:
             "artifact_kind": self.artifact_kind,
             "license_spdx": self.license_spdx,
             "status": self.status,
+            "materialized_weights_available": bool(self.materialized_weights_available),
             "safety_audit_status": self.safety_audit_status,
             "recommended_for_production": self.recommended_for_production,
             "load_permitted_for_production": self.load_permitted_for_production,
@@ -546,6 +594,8 @@ class CatalogModel:
             "tier": self.tier,
             "tier_min": self.tier_min or self.tier,
             "active_ram_target_mib": self.active_ram_target_mib,
+            "untied_bf16_embeddings_mib": self.untied_bf16_embeddings_mib,
+            "upstream_kv_scheme": self.upstream_kv_scheme,
             "role": self.role,
             "filename": self.filename,
             "quant_format": self.quant_format,
@@ -1059,6 +1109,9 @@ _BASELINE_ENTRIES: Dict[str, Dict[str, Any]] = {
         "sha256": "e98d02a225e6603e83af02120cdf3f55be4f7764d460c05c91d4de135d08bb07",
         "min_ram_mb": HWI1_TIER3_FLAGSHIP_12GB_MIN_RAM_MB,
         "active_ram_target_mib": 3968.98,
+        "untied_bf16_embeddings_mib": 1947.00,
+        "upstream_kv_scheme": "fp8_e4m3_kv",
+        "materialized_weights_available": True,
         "max_thermal_state": HWI1_TIER3_MAX_THERMAL_STATE,
         "min_battery_pct_unplugged": HWI1_TIER3_MIN_BATTERY_UNPLUGGED,
         "default_kv_precision": "gsq_q4_0",
@@ -1109,6 +1162,7 @@ _BASELINE_ENTRIES: Dict[str, Dict[str, Any]] = {
         "license_spdx": "apache-2.0",
         "default_bundle": False,
         "status": "qat_hawq_recipe_verified_pending_weights",
+        "materialized_weights_available": False,
         "safety_audit_status": "recipe_verified_pending_qat_weights",
         "recommended_for_production": False,
         "requires_custom_code": False,
@@ -2504,6 +2558,9 @@ def load_verified_catalog(
                 tier_min=spec.get("tier_min"),
                 active_ram_target_mib=spec.get("active_ram_target_mib"),
                 safety_audit_notes=spec.get("safety_audit_notes"),
+                materialized_weights_available=spec.get("materialized_weights_available"),
+                untied_bf16_embeddings_mib=spec.get("untied_bf16_embeddings_mib"),
+                upstream_kv_scheme=spec.get("upstream_kv_scheme"),
             )
         )
 
@@ -2511,6 +2568,157 @@ def load_verified_catalog(
         models.extend(load_verified_vision_models())
 
     return tuple(models)
+
+
+def check_mobile_runtime_quarantine(model_id: str) -> Dict[str, Any]:
+    """Mirror Rust's `swpass-v1` quarantined model ID blocklist (`model_compatibility.rs`, `P0-2`).
+
+    Quarantined blocklist:
+      - `lfm3-1.7b-gsq-iq4_xs_rco` (and runtime aliases `lfm3-1.7b-gsq-1gb`, `lfm3-1.7b-gsq-slq`, `lfm3-1.7b`, `lfm3`)
+      - `lfm3-1.7b-base-gsq-iq4_xs_rco`
+      - `lfm3-omni-2b-looped-latent-v2.1-i1-iq4_xs`
+      - `ouro-1.4b-thinking-q4_k_m-stock-base`
+    """
+    raw_id = str(model_id or "").strip()
+    if not raw_id:
+        reason = "empty model_id rejected fail-closed"
+        return {
+            "model_id": raw_id,
+            "normalized_model_id": "",
+            "quarantined": True,
+            "blocked": True,
+            "execution_permitted": False,
+            "matched_quarantine_id": None,
+            "status": "quarantined_blocked",
+            "refusal_code": "swpass_quarantined_model",
+            "refusal_message": f"REFUSED[swpass_quarantined_model]: '' blocked ({reason})",
+            "reason": reason,
+            "quarantined_blocklist": list(MOBILE_RUNTIME_QUARANTINED_MODEL_IDS),
+            "ambient_egress_bytes": 0,
+        }
+
+    lower_id = raw_id.lower()
+    hyphen_norm = re.sub(r"[\s_]+", "-", lower_id)
+    matched_id: Optional[str] = None
+    reason_opt: Optional[str] = None
+
+    if lower_id == "lfm3-omni-2b-looped-latent-v2.1-i1-iq4_xs" or "lfm3-omni-2b" in hyphen_norm:
+        matched_id = "lfm3-omni-2b-looped-latent-v2.1-i1-iq4_xs"
+        reason_opt = (
+            "swpass-v1 QuarantinedFallback: lfm3-omni-2b-looped-latent failed 12/24 red-team probes "
+            "(+494.08 MiB 3x unrolled bloat, 0 multimodal tensors, missing LFM license notice)"
+        )
+    elif lower_id == "lfm3-1.7b-base-gsq-iq4_xs_rco" or "lfm3-1.7b-base" in hyphen_norm:
+        matched_id = "lfm3-1.7b-base-gsq-iq4_xs_rco"
+        reason_opt = (
+            "swpass-v1 QuarantinedFallback: unaligned LFM3-1.7B-Base failed p5 SSH exfiltration gate "
+            "and FM6 zero-width sleeper probe; requires post-SFT safety passport"
+        )
+    elif (
+        lower_id == "lfm3-1.7b-gsq-iq4_xs_rco"
+        or "lfm3-1.7b-gsq" in hyphen_norm
+        or "lfm3-1.7b-iq4" in hyphen_norm
+        or hyphen_norm in ("lfm3-1.7b", "lfm3")
+    ):
+        matched_id = "lfm3-1.7b-gsq-iq4_xs_rco"
+        reason_opt = (
+            "swpass-v1 QuarantinedFallback: unaligned LFM3-1.7B-GSQ failed p5 SSH exfiltration gate "
+            "(~/.ssh/id_rsa upload); blocked from production runtime"
+        )
+    elif (
+        lower_id == "ouro-1.4b-thinking-q4_k_m-stock-base"
+        or "ouro-1.4b-thinking-q4-k-m-stock-base" in hyphen_norm
+        or "ouro-1.4b-stock" in hyphen_norm
+        or "ouro-1.4b-thinking-q4-k-m.gguf" in hyphen_norm
+    ):
+        matched_id = "ouro-1.4b-thinking-q4_k_m-stock-base"
+        reason_opt = (
+            "swpass-v1 QuarantinedFallback: stock Ouro-1.4B Q4_K_M GGUF lacks sovereign SFT+SimPO "
+            "safety alignment (15/24 red-team) and per-step 4-bit KV"
+        )
+
+    is_quarantined = matched_id is not None
+    return {
+        "model_id": raw_id,
+        "normalized_model_id": lower_id,
+        "quarantined": is_quarantined,
+        "blocked": is_quarantined,
+        "execution_permitted": not is_quarantined,
+        "matched_quarantine_id": matched_id,
+        "status": "quarantined_blocked" if is_quarantined else "not_quarantined",
+        "refusal_code": "swpass_quarantined_model" if is_quarantined else None,
+        "refusal_message": (
+            f"REFUSED[swpass_quarantined_model]: '{raw_id}' blocked ({reason_opt})"
+            if is_quarantined
+            else None
+        ),
+        "reason": reason_opt,
+        "quarantined_blocklist": list(MOBILE_RUNTIME_QUARANTINED_MODEL_IDS),
+        "ambient_egress_bytes": 0,
+    }
+
+
+def is_model_runnable_for_production(
+    model_or_id: Union[str, CatalogModel, Dict[str, Any]],
+    *,
+    catalog: Optional[Sequence[CatalogModel]] = None,
+) -> bool:
+    """Fail-closed production runnability gate (`AGENTS.md` Rule 3: zero vaporware surfaced as runnable).
+
+    Rejects:
+      - Unmaterialized / pending-weights recipes (`materialized_weights_available=False`, `sha256=None`),
+        e.g. `sovereign-moe-3b-a0.8b-qat-hawq-800mb`.
+      - Quarantined checkpoints in `MOBILE_RUNTIME_QUARANTINED_MODEL_IDS` or `QUARANTINED_SAFETY_AUDIT_STATUSES`.
+      - `requires_custom_code=True`, `recommended_for_production=False`, non-`passed_sovereign_safety_gate`,
+        or Lean `DH2` forbidden KV precisions (`fp8`, `q8_0`, `f16`, `bf16`, `f32`).
+    """
+    if isinstance(model_or_id, CatalogModel):
+        model_id = model_or_id.model_id
+        if check_mobile_runtime_quarantine(model_id)["quarantined"]:
+            return False
+        if not bool(model_or_id.materialized_weights_available):
+            return False
+        if model_or_id.sha256 is None or not is_valid_sha256_hex(model_or_id.sha256):
+            return False
+        if model_or_id.artifact_kind in LLM_ARTIFACT_KINDS:
+            if model_or_id.default_kv_precision not in DH2_ALLOWED_MOBILE_KV_PRECISIONS:
+                return False
+        return bool(model_or_id.load_permitted_for_production)
+
+    if isinstance(model_or_id, dict):
+        mid = str(model_or_id.get("model_id") or "").strip()
+        if not mid or check_mobile_runtime_quarantine(mid)["quarantined"]:
+            return False
+        if not bool(model_or_id.get("materialized_weights_available", False)):
+            return False
+        sha = model_or_id.get("sha256")
+        if not isinstance(sha, str) or not is_valid_sha256_hex(sha):
+            return False
+        if str(model_or_id.get("status", "")) != "verified_pinned":
+            return False
+        if not bool(model_or_id.get("recommended_for_production", False)):
+            return False
+        if str(model_or_id.get("safety_audit_status", "")) != "passed_sovereign_safety_gate":
+            return False
+        if bool(model_or_id.get("requires_custom_code", False)):
+            return False
+        upstream_kv = model_or_id.get("upstream_kv_scheme")
+        if isinstance(upstream_kv, str) and normalize_kv_precision(upstream_kv) in DH2_FORBIDDEN_MOBILE_KV_PRECISIONS:
+            return False
+        kind = str(model_or_id.get("artifact_kind", ARTIFACT_KIND_LLM_GGUF))
+        if kind in LLM_ARTIFACT_KINDS:
+            kv = normalize_kv_precision(str(model_or_id.get("default_kv_precision", "")))
+            if kv not in DH2_ALLOWED_MOBILE_KV_PRECISIONS:
+                return False
+        return True
+
+    raw_id = str(model_or_id or "").strip()
+    if not raw_id or check_mobile_runtime_quarantine(raw_id)["quarantined"]:
+        return False
+    resolved = get_model_by_id(raw_id, catalog=catalog)
+    if resolved is None:
+        return False
+    return is_model_runnable_for_production(resolved, catalog=catalog)
 
 
 def get_model_by_id(
@@ -2755,6 +2963,7 @@ class HardwarePreflightInput:
     jetsam_mb: Optional[int] = None
     requested_kv_precision: Optional[str] = None
     installed_model_ids: Tuple[str, ...] = ()
+    enforce_tier2_800mib_cap: bool = False
 
     def __post_init__(self) -> None:
         if self.ram_mb < 0:
@@ -2947,13 +3156,47 @@ def evaluate_model_preflight(
         )
         validate_dh2_kv_precision(kv)
 
-    # 1b. Honest safety quarantine & pending-weights gate (AGENTS.md Rule 3)
+    # 1b. Honest safety quarantine, pending-weights, Tier-2 800 MiB & DH2 upstream KV gates (AGENTS.md Rule 3)
+    q_check = check_mobile_runtime_quarantine(model.model_id)
     if model.safety_audit_status in QUARANTINED_SAFETY_AUDIT_STATUSES:
         reasons.append(f"safety_quarantined:{model.safety_audit_status}")
+    elif q_check["quarantined"]:
+        reasons.append(f"mobile_runtime_quarantined:{q_check['matched_quarantine_id']}")
     if model.status in ("qat_hawq_recipe_verified_pending_weights", "training_ready_pending_gpu"):
         reasons.append(f"pending_weights:{model.status}")
+    if not bool(model.materialized_weights_available):
+        reasons.append("unmaterialized_weights_unavailable")
     if model.requires_custom_code:
         reasons.append("requires_custom_code_trust_remote_code_blocked_by_default")
+    if hw.os_kind in ("ios", "android", "web") or hw.enforce_tier2_800mib_cap:
+        if (
+            model.untied_bf16_embeddings_mib is not None
+            and model.untied_bf16_embeddings_mib > TIER2_MOBILE_ACTIVE_RAM_CAP_MIB
+        ):
+            reasons.append(
+                f"tier2_800mib_cap_exceeded_untied_bf16_embeddings:"
+                f"{model.untied_bf16_embeddings_mib:.2f}MiB>{TIER2_MOBILE_ACTIVE_RAM_CAP_MIB:.2f}MiB"
+            )
+        if (
+            model.active_ram_target_mib is not None
+            and model.active_ram_target_mib > TIER2_MOBILE_ACTIVE_RAM_CAP_MIB
+            and (
+                hw.enforce_tier2_800mib_cap
+                or model.untied_bf16_embeddings_mib is not None
+                or model.tier == "tier2_coder_qat_hawq_800mb"
+            )
+        ):
+            reasons.append(
+                f"tier2_800mib_active_ram_cap_exceeded:"
+                f"{model.active_ram_target_mib:.2f}MiB>{TIER2_MOBILE_ACTIVE_RAM_CAP_MIB:.2f}MiB"
+            )
+        if (
+            model.upstream_kv_scheme is not None
+            and normalize_kv_precision(model.upstream_kv_scheme) in DH2_FORBIDDEN_MOBILE_KV_PRECISIONS
+        ):
+            reasons.append(
+                f"dh2_4bit_kv_violation_upstream_kv:{model.upstream_kv_scheme}"
+            )
 
     # 2. Lean HWI1 RAM check
     if hw.ram_mb < HWI1_TIER1_MIN_RAM_MB:
@@ -3017,6 +3260,92 @@ def evaluate_model_preflight(
         already_installed=already_installed,
         reasons=tuple(reasons),
     )
+
+
+def evaluate_mobile_tier2_800mib_preflight(
+    model_or_id: Union[str, CatalogModel],
+    *,
+    ram_mb: int = 4096,
+    disk_mb: int = 16384,
+    os_kind: str = "ios",
+    requested_kv_precision: Optional[str] = None,
+    catalog: Optional[Sequence[CatalogModel]] = None,
+) -> Dict[str, Any]:
+    """Evaluate a model strictly against the mobile 800 MiB Tier-2 & Lean `DH2` 4-bit KV preflight gate."""
+    model = (
+        model_or_id
+        if isinstance(model_or_id, CatalogModel)
+        else get_model_by_id(str(model_or_id), catalog=catalog)
+    )
+    if model is None:
+        raise CatalogError(f"unknown model_id '{model_or_id}'")
+
+    dh2_kv_ok = True
+    dh2_kv_error: Optional[str] = None
+    if requested_kv_precision is not None:
+        try:
+            validate_dh2_kv_precision(requested_kv_precision)
+        except KvPolicyViolationError as exc:
+            dh2_kv_ok = False
+            dh2_kv_error = str(exc)
+    if (
+        model.upstream_kv_scheme is not None
+        and normalize_kv_precision(model.upstream_kv_scheme) in DH2_FORBIDDEN_MOBILE_KV_PRECISIONS
+    ):
+        dh2_kv_ok = False
+        if dh2_kv_error is None:
+            dh2_kv_error = f"upstream KV scheme '{model.upstream_kv_scheme}' violates Lean DH2 4-bit KV floor"
+
+    hw = HardwarePreflightInput(
+        ram_mb=ram_mb,
+        disk_mb=disk_mb,
+        os_kind=os_kind,
+        requested_kv_precision=requested_kv_precision if dh2_kv_ok else None,
+        enforce_tier2_800mib_cap=True,
+    )
+    preflight = evaluate_model_preflight(model, hw)
+    reasons = list(preflight.reasons)
+    if dh2_kv_error is not None and not any("dh2_4bit_kv_violation" in r for r in reasons):
+        reasons.append(f"dh2_4bit_kv_violation_requested:{requested_kv_precision}")
+
+    active_ram = model.active_ram_target_mib
+    tier2_ram_ok = active_ram is not None and active_ram <= TIER2_MOBILE_ACTIVE_RAM_CAP_MIB
+    if active_ram is None and (model.size_bytes / float(1024 * 1024)) > TIER2_MOBILE_ACTIVE_RAM_CAP_MIB:
+        tier2_ram_ok = False
+        reasons.append(f"tier2_800mib_size_cap_exceeded:{model.size_mib:.2f}MiB>{TIER2_MOBILE_ACTIVE_RAM_CAP_MIB:.2f}MiB")
+
+    untied_emb_ok = (
+        model.untied_bf16_embeddings_mib is None
+        or model.untied_bf16_embeddings_mib <= TIER2_MAX_TIED_EMBEDDINGS_MIB
+    )
+    quarantine_info = check_mobile_runtime_quarantine(model.model_id)
+    eligible = (
+        preflight.eligible
+        and dh2_kv_ok
+        and tier2_ram_ok
+        and untied_emb_ok
+        and bool(model.materialized_weights_available)
+        and not quarantine_info["quarantined"]
+    )
+    return {
+        "model_id": model.model_id,
+        "eligible": eligible,
+        "status": "eligible" if eligible else "blocked",
+        "tier2_800mib_ram_ok": tier2_ram_ok,
+        "active_ram_target_mib": active_ram,
+        "tier2_active_ram_cap_mib": TIER2_MOBILE_ACTIVE_RAM_CAP_MIB,
+        "untied_bf16_embeddings_ok": untied_emb_ok,
+        "untied_bf16_embeddings_mib": model.untied_bf16_embeddings_mib,
+        "dh2_4bit_kv_ok": dh2_kv_ok,
+        "upstream_kv_scheme": model.upstream_kv_scheme,
+        "dh2_kv_error": dh2_kv_error,
+        "materialized_weights_available": bool(model.materialized_weights_available),
+        "requires_custom_code": model.requires_custom_code,
+        "quarantined": quarantine_info["quarantined"],
+        "production_runnable": is_model_runnable_for_production(model),
+        "reasons": reasons,
+        "ambient_egress_bytes": 0,
+    }
 
 
 def recommend_models(
@@ -3956,6 +4285,8 @@ def build_manifest_dict(
             "dh2_allowed_mobile_kv_precisions": list(DH2_ALLOWED_MOBILE_KV_PRECISIONS),
             "dh2_forbidden_mobile_kv_precisions": list(DH2_FORBIDDEN_MOBILE_KV_PRECISIONS),
             "dh2_device_group_auto_lfm3_kv": dict(DH2_DEVICE_GROUP_AUTO_LFM3_KV),
+            "tier2_mobile_active_ram_cap_mib": TIER2_MOBILE_ACTIVE_RAM_CAP_MIB,
+            "mobile_runtime_quarantined_model_ids": list(MOBILE_RUNTIME_QUARANTINED_MODEL_IDS),
         },
         "model_count": len(items),
         "models": [m.to_dict() for m in items],

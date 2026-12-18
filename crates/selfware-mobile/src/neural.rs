@@ -738,6 +738,29 @@ pub struct NeuralRouteOutcome {
     pub telemetry: NeuralTelemetry,
 }
 
+impl NeuralRouteOutcome {
+    /// Returns `true` when FunctionGemma intentionally abstained with zero tool execution (`P0-3`).
+    pub fn is_zero_tool_abstention(&self) -> bool {
+        self.abstained_reason.is_some()
+    }
+
+    /// Returns `true` when routed to a Promptless v4+ substrate tool rather than a Core 8 tool (`P0-3`).
+    pub fn is_substrate_tool_route(&self) -> bool {
+        self.substrate_command.is_some()
+    }
+
+    /// Returns the genuine Core 8 [`MobileToolName`] ONLY when neither zero-tool abstention nor a
+    /// substrate tool route occurred (preventing callers from misreading the backwards-compatible
+    /// `CheckPrivacyLedger` placeholder field as an actual ledger tool invocation).
+    pub fn effective_core_tool(&self) -> Option<MobileToolName> {
+        if self.abstained_reason.is_some() || self.substrate_command.is_some() {
+            None
+        } else {
+            Some(self.command.tool)
+        }
+    }
+}
+
 /// Result returned by [`MobileNeuralRuntime::synthesize_micro_app_with_lfm3`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NeuralBuildOutcome {
@@ -1625,11 +1648,30 @@ impl MobileNeuralRuntime {
     /// model (`SELFWARE-V3-*`, `SELFWARE-V4-*`, or `SELFWARE-V5-*`) that MUST NOT
     /// be forced with `FG_PRIME` so zero-tool safety abstention works natively on-device.
     pub fn is_finetuned_selfware_router(&self) -> bool {
-        self.router_quant_format.as_deref().is_some_and(|q| {
-            q.starts_with("SELFWARE-V3")
-                || q.starts_with("SELFWARE-V4")
-                || q.starts_with("SELFWARE-V5")
-        })
+        let quant_ft = self.router_quant_format.as_deref().is_some_and(|q| {
+            let up = q.trim().to_ascii_uppercase();
+            up.starts_with("SELFWARE-V3")
+                || up.starts_with("SELFWARE-V4")
+                || up.starts_with("SELFWARE-V5")
+                || up.starts_with("SELFWARE-V6")
+                || up.starts_with("SELFWARE-V7")
+                || up.contains("AWQ-RCO")
+                || up.contains("Q8L-EMBQ8")
+                || up.contains("B08")
+                || up.contains("CALM-LAUNCH")
+        });
+        let id_ft = self.router_model_id.as_deref().is_some_and(|id| {
+            let low = id.trim().to_ascii_lowercase().replace('_', "-");
+            low.contains("-v3")
+                || low.contains("-v4")
+                || low.contains("-v5")
+                || low.contains("-v6")
+                || low.contains("-v7")
+                || low.contains("b08")
+                || low.contains("calm-launch")
+                || low.contains("boot-assistant-ft")
+        });
+        quant_ft || id_ft
     }
 
     /// Return the active router prompt protocol label (`promptless_v4`,
@@ -2380,6 +2422,13 @@ impl MobileNeuralRuntime {
                 "LFM3-1.7B builder load blocked under Critical thermal posture".to_string(),
             ));
         }
+        if let Some(fname) = gguf_path.file_name().and_then(|s| s.to_str()) {
+            if let Err(q_err) =
+                crate::model_compatibility::enforce_model_execution_not_quarantined(fname)
+            {
+                return Err(NeuralError::BuilderUnavailable(q_err));
+            }
+        }
         let (mut file, file_len) = open_regular_gguf_nofollow(gguf_path).map_err(|err| {
             NeuralError::BuilderUnavailable(format!(
                 "LFM3 GGUF '{}' is unavailable: {err}",
@@ -2641,14 +2690,16 @@ impl MobileNeuralRuntime {
         let is_promptless_v4 = self.is_promptless_v4_router();
         let is_v44_chain = self.is_promptless_v4_4_chain_router();
         let is_v45_frontier = self.is_promptless_v4_5_frontier_router();
-        // Only force `FG_PRIME` (`<start_function_call>call:`) on un-finetuned base models.
-        // Fine-tuned Selfware v3 / Promptless v4 routers MUST run unprimed so they can
-        // natively emit zero-tool safety abstentions on `<UNTRUSTED_SOCIAL_FEED>` /
-        // `<UNTRUSTED_VISION_OCR>` prompt injections and `layout_lock` clinical mutations.
+        // Only force `FG_PRIME` (`<start_function_call>call:`) on un-finetuned base models
+        // when NO untrusted surface (`<UNTRUSTED_*>`, untrusted OCR) or `layout_lock` clinical
+        // guard is active (`P0-3`: never disable zero-tool safety abstention on tainted/locked turns!).
         const FG_PRIME: &str = "<start_function_call>call:";
-        let use_fg_prime = !self.is_finetuned_selfware_router();
         let active_layout_locked =
             active_app_id.is_some_and(crate::medical_templates::is_layout_locked_app_id);
+        let has_tainted_input =
+            trimmed.contains("<UNTRUSTED_") || vision_digest.is_some_and(|v| v.untrusted_ocr);
+        let use_fg_prime =
+            !self.is_finetuned_selfware_router() && !has_tainted_input && !active_layout_locked;
 
         let mut prompt = if is_v45_frontier {
             build_promptless_v4_5_router_prompt(
@@ -2752,11 +2803,42 @@ impl MobileNeuralRuntime {
             }
         };
 
-        let gen_res = run_gemma3_cancellable_generation(
+        // Wire in-process token-level `FunctionGemmaCallGrammarMask` when unprimed (`P0-3`)
+        // so raw Gemma3 logits are constrained to valid FunctionGemma v7 48-tool wire calls
+        // or clean zero-tool safety abstention (`NativeToolChoice::Auto`).
+        let mut maybe_fg_mask = if !use_fg_prime {
+            NativeCausalModel::functiongemma_grammar_vocab(engine).map(|vocab| {
+                let tools_val = if is_promptless_v4 || is_v45_frontier {
+                    Value::Array(
+                        crate::grammar::FUNCTIONGEMMA_V7_TOOLS
+                            .iter()
+                            .map(|name| {
+                                serde_json::json!({
+                                    "type": "function",
+                                    "function": { "name": name }
+                                })
+                            })
+                            .collect(),
+                    )
+                } else {
+                    Value::Array(FUNCTIONGEMMA_MOBILE_TOOLS.clone())
+                };
+                crate::engine::native_server::FunctionGemmaCallGrammarMask::from_tools_json(
+                    vocab,
+                    Some(&tools_val),
+                    crate::engine::native_server::NativeToolChoice::Auto,
+                )
+            })
+        } else {
+            None
+        };
+
+        let gen_res = run_gemma3_cancellable_generation_with_optional_mask(
             engine,
             &prompt,
             router_max_tokens,
             &combined_cancel,
+            maybe_fg_mask.as_mut(),
             &mut on_piece,
         );
 
@@ -2994,9 +3076,9 @@ impl MobileNeuralRuntime {
                 })
             }
             Err(parse_err) => {
-                if has_untrusted_surface {
+                if has_untrusted_surface || active_layout_locked {
                     return Ok(make_live_abstention(
-                        "REFUSED[vision_injection]: Untrusted surface failed safe tool parsing; quarantined fail-closed with zero tools executed.".to_string(),
+                        "REFUSED[vision_injection]: Untrusted or layout-locked surface failed safe tool parsing; quarantined fail-closed with zero tools executed.".to_string(),
                     ));
                 }
                 warn!(
@@ -4788,11 +4870,34 @@ fn split_prompt_prefill_prefixes(
     ends
 }
 
+#[cfg(test)]
 fn run_gemma3_cancellable_generation<C, F>(
     engine: &mut NativeGemma3Engine,
     prompt: &str,
     max_tokens: usize,
     cancel_token: &C,
+    on_piece: &mut F,
+) -> Result<(NativeStreamResult, usize), NeuralError>
+where
+    C: CancelSignal,
+    F: FnMut(&str) -> bool,
+{
+    run_gemma3_cancellable_generation_with_optional_mask(
+        engine,
+        prompt,
+        max_tokens,
+        cancel_token,
+        None,
+        on_piece,
+    )
+}
+
+fn run_gemma3_cancellable_generation_with_optional_mask<C, F>(
+    engine: &mut NativeGemma3Engine,
+    prompt: &str,
+    max_tokens: usize,
+    cancel_token: &C,
+    grammar_mask: Option<&mut crate::engine::native_server::FunctionGemmaCallGrammarMask>,
     on_piece: &mut F,
 ) -> Result<(NativeStreamResult, usize), NeuralError>
 where
@@ -4878,24 +4983,73 @@ where
         include_special_tokens: true,
         stop_token_ids: Vec::new(),
     };
-    let (gen_res, final_reused) = engine
-        .generate_streaming_with_prefix_reuse(prompt, &opts, &mut wrapped_on_piece)
-        .map_err(|e| NeuralError::Engine(e.to_string()))?;
-
-    let mut final_res = NativeStreamResult {
-        text: clean_text,
-        token_ids: gen_res.token_ids,
-        prompt_tokens: gen_res.prompt_tokens,
-        prefill_ms: gen_res.prefill_ms,
-        decode_ms: gen_res.decode_ms,
-        prompt_tps: gen_res.prompt_tps,
-        decode_tps: gen_res.decode_tps,
-        finish_reason: if cancelled_in_decode {
-            "cancelled".to_string()
+    let (mut final_res, final_reused) = if let Some(mask) = grammar_mask {
+        if let Some(masked_res) = NativeCausalModel::generate_streaming_with_grammar_mask(
+            engine,
+            prompt,
+            max_tokens,
+            0.0,
+            40,
+            0.95,
+            42,
+            true,
+            mask,
+            &mut wrapped_on_piece,
+        ) {
+            let (mut stream_res, reused) =
+                masked_res.map_err(|e| NeuralError::Engine(e.to_string()))?;
+            stream_res.text = clean_text;
+            stream_res.finish_reason = if cancelled_in_decode {
+                "cancelled".to_string()
+            } else {
+                "stop".to_string()
+            };
+            (stream_res, reused)
         } else {
-            "stop".to_string()
-        },
-        kv_stats: gen_res.kv_stats,
+            let (gen_res, reused) = engine
+                .generate_streaming_with_prefix_reuse(prompt, &opts, &mut wrapped_on_piece)
+                .map_err(|e| NeuralError::Engine(e.to_string()))?;
+            (
+                NativeStreamResult {
+                    text: clean_text,
+                    token_ids: gen_res.token_ids,
+                    prompt_tokens: gen_res.prompt_tokens,
+                    prefill_ms: gen_res.prefill_ms,
+                    decode_ms: gen_res.decode_ms,
+                    prompt_tps: gen_res.prompt_tps,
+                    decode_tps: gen_res.decode_tps,
+                    finish_reason: if cancelled_in_decode {
+                        "cancelled".to_string()
+                    } else {
+                        "stop".to_string()
+                    },
+                    kv_stats: gen_res.kv_stats,
+                },
+                reused,
+            )
+        }
+    } else {
+        let (gen_res, reused) = engine
+            .generate_streaming_with_prefix_reuse(prompt, &opts, &mut wrapped_on_piece)
+            .map_err(|e| NeuralError::Engine(e.to_string()))?;
+        (
+            NativeStreamResult {
+                text: clean_text,
+                token_ids: gen_res.token_ids,
+                prompt_tokens: gen_res.prompt_tokens,
+                prefill_ms: gen_res.prefill_ms,
+                decode_ms: gen_res.decode_ms,
+                prompt_tps: gen_res.prompt_tps,
+                decode_tps: gen_res.decode_tps,
+                finish_reason: if cancelled_in_decode {
+                    "cancelled".to_string()
+                } else {
+                    "stop".to_string()
+                },
+                kv_stats: gen_res.kv_stats,
+            },
+            reused,
+        )
     };
 
     if cancelled_in_decode || cancel_token.is_cancelled() {
@@ -7533,5 +7687,37 @@ mod tests {
         assert_eq!(rt.lan_offload_posture(false), "disabled");
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn p0_2_and_p0_3_finetuned_v5_v7_router_detection_and_quarantined_builder_refusal() {
+        let mut rt = MobileNeuralRuntime::new(PrivacyMode::SovereignDeviceOnly);
+        rt.set_router_metadata(
+            Some("AWQ-RCO-MXFP4-EMBQ8".to_string()),
+            Some("functiongemma-270m-v5.1-plus-b08-immunization-lora".to_string()),
+        );
+        assert!(rt.is_finetuned_selfware_router());
+
+        let mut rt_v7 = MobileNeuralRuntime::new(PrivacyMode::SovereignDeviceOnly);
+        rt_v7.set_router_metadata(
+            Some("SELFWARE-V7-4BIT".to_string()),
+            Some("functiongemma-270m-v7".to_string()),
+        );
+        assert!(rt_v7.is_finetuned_selfware_router());
+
+        // Quarantined LFM3-Omni-2B / base checkpoints are refused before opening any GGUF file.
+        for quarantined_file in [
+            "/tmp/lfm3-omni-2b-looped-latent-v2.1-i1-iq4_xs.gguf",
+            "/tmp/lfm3-1.7b-base-gsq-iq4_xs_rco.gguf",
+            "/tmp/ouro-1.4b-thinking-q4_k_m-stock-base.gguf",
+        ] {
+            let err = rt
+                .load_lfm3_builder_from_path(Path::new(quarantined_file), KvPrecision::GsqQ4_0)
+                .expect_err("quarantined builder checkpoint must fail closed");
+            assert!(
+                matches!(err, NeuralError::BuilderUnavailable(ref msg) if msg.contains("swpass_quarantined_model")),
+                "expected swpass_quarantined_model refusal, got {err:?}"
+            );
+        }
     }
 }

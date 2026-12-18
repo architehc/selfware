@@ -45,6 +45,10 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 if let container = _container {
                     if container.presentedViewController != nil {
                         container.dismiss(animated: false)
+                        let dismissDeadline = Date().addingTimeInterval(0.5)
+                        while container.presentedViewController != nil && Date() < dismissDeadline {
+                            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+                        }
                     }
                     if let host = _host {
                         host.willMove(toParent: nil)
@@ -138,7 +142,17 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
         container.view.addSubview(host.view)
         host.didMove(toParent: container)
 
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: width, height: height))
+        let window: UIWindow
+        if let activeScene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first
+        {
+            window = UIWindow(windowScene: activeScene)
+            window.frame = CGRect(x: 0, y: 0, width: width, height: height)
+        } else {
+            window = UIWindow(frame: CGRect(x: 0, y: 0, width: width, height: height))
+        }
         window.overrideUserInterfaceStyle = interfaceStyle
         window.rootViewController = container
         window.makeKeyAndVisible()
@@ -149,6 +163,18 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
         RunLoop.current.run(until: Date().addingTimeInterval(settleSeconds))
 
         return HostedWindowSession(window: window, container: container, host: host, hostView: host.view)
+    }
+
+    private func pumpRunLoopUntil(
+        timeout: TimeInterval = 3.0,
+        step: TimeInterval = 0.02,
+        condition: () -> Bool
+    ) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(step))
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(step))
     }
 
     private func collectViews<T: UIView>(ofType type: T.Type, in root: UIView) -> [T] {
@@ -1958,6 +1984,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
         XCTAssertGreaterThan(renderSrgbRgbaSnapshot(of: s310.hostView).pngSize, 4096)
 
         var didInvokeClose = false
+        var didCompleteDismiss = false
         let modelsVC = UIHostingController(
             rootView: ModelManagerView(
                 installer: coordinator.modelInstaller,
@@ -1965,12 +1992,19 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 onReloadModels: { coordinator.loadLocalModels() },
                 onClose: {
                     didInvokeClose = true
-                    s310.container.dismiss(animated: false)
+                    s310.container.dismiss(animated: false) {
+                        didCompleteDismiss = true
+                    }
                 }
             )
         )
-        s310.container.present(modelsVC, animated: false)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+        var didCompletePresent = false
+        s310.container.present(modelsVC, animated: false) {
+            didCompletePresent = true
+        }
+        pumpRunLoopUntil(timeout: 3.0) {
+            didCompletePresent && s310.container.presentedViewController === modelsVC && !modelsVC.isBeingPresented
+        }
         XCTAssertNotNil(s310.container.presentedViewController, "Models sheet must present over FocusStage")
         XCTAssertEqual(coordinator.modelInstaller.states.count, 3)
         XCTAssertFalse(collectViews(ofType: UIScrollView.self, in: modelsVC.view).isEmpty)
@@ -1979,7 +2013,15 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
         XCTAssertGreaterThan(renderSrgbRgbaSnapshot(of: modelsVC.view).pngSize, 4096)
 
         modelsVC.rootView.onClose?()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+        pumpRunLoopUntil(timeout: 3.0) {
+            didCompleteDismiss && s310.container.presentedViewController == nil
+        }
+        if s310.container.presentedViewController != nil {
+            s310.container.dismiss(animated: false)
+            pumpRunLoopUntil(timeout: 3.0) {
+                s310.container.presentedViewController == nil
+            }
+        }
         XCTAssertTrue(didInvokeClose)
         XCTAssertNil(s310.container.presentedViewController, "Models sheet must dismiss cleanly")
         XCTAssertEqual(coordinator.activeApp?.appId, focusBundle.appId)

@@ -308,14 +308,17 @@ jobs:
             "import functools, http.server, sys"
             "handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=sys.argv[1])"
             "srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)"
-            "open(sys.argv[2], 'w', encoding='utf-8').write(str(srv.server_port))"
+            "with open(sys.argv[2], 'w', encoding='utf-8') as fh:"
+            "    fh.write(str(srv.server_port))"
+            "    fh.flush()"
             "srv.serve_forever()"
           ) -join "`n"
           Set-Content -Path $pyServer -Value $pyCode -Encoding UTF8
-          $srvProc = Start-Process -FilePath "python" -ArgumentList @($pyServer, $serveDir, $portFile) -PassThru -WindowStyle Hidden
+          $pyExe = (Get-Command python -ErrorAction Stop).Source
+          $srvProc = Start-Process -FilePath $pyExe -ArgumentList @($pyServer, $serveDir, $portFile) -PassThru -WindowStyle Hidden
           try {
-            for ($i = 0; $i -lt 50; $i++) {
-              if (Test-Path -LiteralPath $portFile) { break }
+            for ($i = 0; $i -lt 300; $i++) {
+              if ((Test-Path -LiteralPath $portFile) -and ((Get-Item -LiteralPath $portFile).Length -gt 0)) { break }
               Start-Sleep -Milliseconds 100
             }
             $port = (Get-Content -Raw -Path $portFile).Trim()

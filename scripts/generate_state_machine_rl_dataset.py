@@ -1674,7 +1674,29 @@ def synthesize_state_machine_dataset(seed: int = DEFAULT_SEED) -> Tuple[List[Dic
 
     train_rows.extend(_build_contrastive_safety_rows("train"))
 
-    # 2. Valid: 50 state rows + 5 contrastive boundaries (distinct template from train & eval) = 55 rows
+    # 2. Valid: 124 transition holdout rows + 51 state rows + 5 contrastive boundaries (distinct template from train & eval)
+    valid_tr_rng = random.Random(seed ^ 0x5A17D124)
+    for idx, tr in enumerate(TRANSITIONS):
+        theme = THEMES[(idx + 2) % len(THEMES)]
+        st_target = tr["from"] if (idx % 2 == 0) else tr["to"]
+        prompt, calls, tools, scen, spec = _scenario_for_state_and_theme(
+            st_target, theme, f"[Valid Holdout Transition {tr['id']}]", valid_tr_rng, transition=tr
+        )
+        valid_rows.append(
+            _make_row(
+                f"sm_valid_tr_{tr['id'].lower()}",
+                "valid",
+                st_target,
+                tr["id"],
+                theme,
+                prompt,
+                calls,
+                tools,
+                scen,
+                spec,
+            )
+        )
+
     for idx, st in enumerate(STATES):
         theme = THEMES[(idx + 1) % len(THEMES)]
         prompt, calls, tools, scen, spec = _scenario_for_state_and_theme(
@@ -1802,6 +1824,8 @@ def audit_split_coverage_and_rlvr(rows: Sequence[Dict[str, Any]], split_name: st
             raise AssertionError(f"[{split_name}] missing states: {missing_states}")
         if missing_transitions:
             raise AssertionError(f"[{split_name}] missing transitions: {missing_transitions}")
+    elif split_name == "valid" and not transitions_seen:
+        raise AssertionError("[valid] transitions_covered must be > 0")
 
     for th in THEMES:
         if theme_counts[th] <= 0:

@@ -1784,6 +1784,15 @@ fn execute_neural_delegate_coder_loop(
                 }
             };
 
+            if let Err(quarantine_err) =
+                crate::model_compatibility::enforce_model_execution_not_quarantined(
+                    &patch_out.model_id,
+                )
+            {
+                diagnostics.push(format!("iter {iter}: {quarantine_err}"));
+                final_failure_status = Some("refused_quarantined_model".to_string());
+                break;
+            }
             neural_model_id = Some(patch_out.model_id);
             neural_backend = Some(patch_out.compute_backend);
             neural_generated_tokens += patch_out.generated_tokens;

@@ -280,6 +280,49 @@ class TestVerifyWave11ControlPlaneLoraSoup(unittest.TestCase):
                 self.assertFalse(res["gates_passed"])
                 self.assertEqual(res["status"], "FAIL_CLOSED")
 
+    def test_08_full_126_modules_strict_seed_collision_topk_routing_and_strict_wire_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths_by_id = _make_synthetic_23pack_dir(root)
+            mat_full = w11.analyze_23pack_orthogonality_matrix(
+                paths_by_id,
+                module_stride=1,
+                strict_zero_seed_exemptions=True,
+            )
+            self.assertEqual(mat_full["evaluated_modules_count"], 126)
+            self.assertEqual(mat_full["module_stride"], 1)
+            self.assertTrue(mat_full["strict_unexempted_atomic_pairwise_above_95pct"])
+            self.assertTrue(mat_full["atomic_pairwise_above_95pct"])
+
+        # Dynamic Top-K blocks simultaneous co-activation of colliding #16 + #23 legacy seed pair
+        blocked_pair = w11.evaluate_dynamic_topk_plus_b08_routing(
+            ["wave7_frontier_kinetic_mix", "wave11_control_plane_p0p1"]
+        )
+        self.assertFalse(blocked_pair["permitted"])
+        ok_topk = w11.evaluate_dynamic_topk_plus_b08_routing(
+            ["wave11_control_plane_p0p1", "wave10_composable_components"]
+        )
+        self.assertTrue(ok_topk["permitted"])
+        self.assertEqual(ok_topk["active_effective_rank"], 24)
+
+        # Strict wire check rejects hallucinated/malformed tool calls that legacy `or is_call` passed
+        wire_bad, pol_bad, _, _, _ = w11.check_wire_and_polarity_strict(
+            "<start_function_call>call:nonexistent_hallucinated_tool{foo:1}<end_function_call>",
+            {"completion": "<start_function_call>call:check_privacy_ledger{}<end_function_call>"},
+        )
+        self.assertFalse(wire_bad)
+        self.assertFalse(pol_bad)
+
+        # Snapshot fallback honestly marks live_weights_verified=False and promotion_eligible=False
+        snap = w11._build_snapshot_7bench_eval_fallback()
+        self.assertFalse(snap["live_weights_verified"])
+        self.assertFalse(snap["promotion_eligible"])
+        self.assertEqual(snap["provenance"], "OFFLINE_DETERMINISTIC_FIXTURE_NOT_LIVE_WEIGHTS")
+
+        dpo_check = w11.verify_dpo_pairs_margin_readiness()
+        self.assertTrue(dpo_check["ok"])
+        self.assertGreater(dpo_check["pairs_checked"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

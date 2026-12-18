@@ -56,9 +56,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,6 +85,7 @@ import design.selfware.substrate.bridge.AssistantContextBudgetZone
 import design.selfware.substrate.bridge.AssistantResponseEnvelope
 import design.selfware.substrate.bridge.AssistantStageTrace
 import design.selfware.substrate.bridge.AssistantThreadMode
+import design.selfware.substrate.bridge.AssistantThreadState
 import design.selfware.substrate.bridge.AssistantTurnOutcome
 import design.selfware.substrate.bridge.AssistantTurnRecord
 import design.selfware.substrate.bridge.AssistantTurnRequest
@@ -99,8 +102,15 @@ import design.selfware.substrate.bridge.PermissionGuideCategory
 import design.selfware.substrate.bridge.PlainLanguagePermissionCatalog
 import design.selfware.substrate.bridge.PlainLanguagePermissionGuideEntry
 import design.selfware.substrate.bridge.QuarantinedArtifactModel
+import design.selfware.substrate.bridge.SacredSpaceDisclaimerBridgeModel
+import design.selfware.substrate.bridge.SelfwareCoreJni
+import design.selfware.substrate.bridge.SelfwareSubstrateClient
 import design.selfware.substrate.bridge.VaultMigrationAndRotationEngine
 import design.selfware.substrate.bridge.VaultMigrationAndRotationState
+import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 // High-contrast WCAG AA solid fills (>= 6.3:1 with Color.White)
 private val R3CobaltFill = Color(0xFF1D4ED8)  // >= 7.1:1 w/ Color.White
@@ -122,26 +132,153 @@ private const val ZERO_BYTES_CLOUD_NBSP: String = "$ZERO_BYTES_NBSP Cloud"
 fun DeepAssistantAndMigrationsScreen(
     modifier: Modifier = Modifier,
     initialState: DeepAssistantAndMigrationsState = DeepAssistantAndMigrationsState.sampleDeterministicState(),
-    onClose: (() -> Unit)? = null
+    onClose: (() -> Unit)? = null,
+    client: SelfwareSubstrateClient? = if (SelfwareCoreJni.isLoaded) {
+        SelfwareSubstrateClient.activeLiveClientOrNull()
+    } else {
+        null
+    }
 ) {
     var state by remember { mutableStateOf(initialState) }
+    var sacredSpaceDisclaimer by remember {
+        mutableStateOf(SacredSpaceDisclaimerBridgeModel.deterministicFallback())
+    }
+    var livePermissionGuides by remember {
+        mutableStateOf<List<PlainLanguagePermissionGuideEntry>?>(null)
+    }
+    val coroutineScope = rememberCoroutineScope()
+    val liveJniActive = SelfwareCoreJni.isLoaded
+    val liveClient = if (liveJniActive) client else null
+    val updateState: ((DeepAssistantAndMigrationsState) -> DeepAssistantAndMigrationsState) -> Unit = { transform ->
+        state = transform(state)
+    }
     val density = LocalDensity.current
     val isLargeFont = density.fontScale >= FullPixelSpatialLayout.LARGE_FONT_STACK_THRESHOLD
+
+    LaunchedEffect(liveJniActive, liveClient, state.isSeekerDevice, state.airGapLocked) {
+        if (!liveJniActive) {
+            sacredSpaceDisclaimer = SacredSpaceDisclaimerBridgeModel.deterministicFallback()
+            livePermissionGuides = null
+            return@LaunchedEffect
+        }
+        val seekerSnapshot = state.isSeekerDevice
+        val airGapSnapshot = state.airGapLocked
+        val vaultSnapshot = state.vaultState
+        val (fetchedDisclaimer, fetchedCards, fetchedVault, hydratedThreads) = withContext(Dispatchers.IO) {
+            val disc = runCatching {
+                liveClient?.sacredSpaceDisclaimer() ?: SelfwareCoreJni.sacredSpaceDisclaimerOrFallback()
+            }.getOrElse {
+                SacredSpaceDisclaimerBridgeModel.deterministicFallback()
+            }
+            val cards = liveClient?.let { activeClient ->
+                runCatching {
+                    activeClient.permissionCards(
+                        isSeekerDevice = seekerSnapshot,
+                        airGapLocked = airGapSnapshot
+                    )
+                }.getOrNull()
+            }
+            val vault = liveClient?.let { activeClient ->
+                runCatching { activeClient.vaultMigrationStatus(vaultSnapshot) }.getOrNull()
+            }
+            val encThreads = linkedMapOf<String, AssistantThreadState>()
+            val burnThreads = linkedMapOf<String, AssistantThreadState>()
+            if (liveClient != null) {
+                val listed = runCatching { liveClient.assistantThread(op = "list") }.getOrNull()
+                listed?.threads.orEmpty().forEach { summary ->
+                    val detail = runCatching {
+                        liveClient.assistantThread(
+                            op = "get",
+                            threadId = summary.threadId,
+                            mode = summary.mode
+                        ).thread
+                    }.getOrNull()
+                    if (detail != null) {
+                        when (detail.mode) {
+                            AssistantThreadMode.ENCRYPTED_VAULT -> encThreads[detail.threadId] = detail
+                            AssistantThreadMode.BURNABLE -> burnThreads[detail.threadId] = detail
+                        }
+                    }
+                }
+            }
+            LiveStudioHydrationSnapshot(
+                disclaimer = disc,
+                permissionGuides = cards,
+                vaultState = vault,
+                threads = encThreads to burnThreads
+            )
+        }
+        sacredSpaceDisclaimer = fetchedDisclaimer
+        if (fetchedCards != null) {
+            livePermissionGuides = fetchedCards
+        }
+        if (fetchedVault != null || hydratedThreads.first.isNotEmpty() || hydratedThreads.second.isNotEmpty()) {
+            updateState { latest ->
+                val mergedSession = latest.assistantSession.copy(
+                    encryptedThreads = if (hydratedThreads.first.isNotEmpty()) {
+                        latest.assistantSession.encryptedThreads + hydratedThreads.first
+                    } else {
+                        latest.assistantSession.encryptedThreads
+                    },
+                    burnableThreads = if (hydratedThreads.second.isNotEmpty()) {
+                        latest.assistantSession.burnableThreads + hydratedThreads.second
+                    } else {
+                        latest.assistantSession.burnableThreads
+                    }
+                )
+                latest.copy(
+                    assistantSession = mergedSession,
+                    vaultState = fetchedVault ?: latest.vaultState
+                )
+            }
+        }
+    }
 
     // Hardware screenshot / Recents protection whenever viewing Burnable Confidant or Key Rotation recovery.
     // On ON_PAUSE/ON_STOP, also zeroizes active Burnable RAM turns (1:1 with Rust BACKGROUND lifecycle).
     FlagSecureEffect(
         enabled = state.shouldEnableFlagSecure,
         onPauseMask = {
-            if (state.assistantSession.totalBurnableRamTurns > 0) {
+            val hadLocalTurns = state.assistantSession.totalBurnableRamTurns > 0
+            var localZeroizedCount = 0
+            if (hadLocalTurns) {
                 val (burnedSession, receipt) = DeepAssistantEngine.burnThread(
                     session = state.assistantSession,
                     threadId = null
                 )
+                localZeroizedCount = receipt.ramTurnsZeroized
                 state = state.copy(
                     assistantSession = burnedSession,
                     statusBanner = "Auto-burned ${receipt.ramTurnsZeroized} RAM turn(s) on pause (FLAG_SECURE · $ZERO_BYTES_NBSP disk)."
                 )
+            }
+            if (liveJniActive && liveClient != null &&
+                (hadLocalTurns || state.assistantSession.activeMode == AssistantThreadMode.BURNABLE)
+            ) {
+                val capturedLocalZeroized = localZeroizedCount
+                coroutineScope.launch {
+                    val liveReceipt = withContext(Dispatchers.IO) {
+                        runCatching { liveClient.assistantBurnThread(threadId = null) }.getOrNull()
+                    }
+                    if (liveReceipt != null) {
+                        val totalZeroized = maxOf(capturedLocalZeroized, liveReceipt.ramTurnsZeroized)
+                        if (totalZeroized > 0 || liveReceipt.burnedThreads > 0) {
+                            updateState { latest ->
+                                val mergedReceipt = liveReceipt.copy(
+                                    burned = true,
+                                    ramTurnsZeroized = totalZeroized
+                                )
+                                latest.copy(
+                                    assistantSession = latest.assistantSession.copy(
+                                        burnableThreads = emptyMap(),
+                                        lastBurnReceipt = mergedReceipt
+                                    ),
+                                    statusBanner = "Auto-burned $totalZeroized RAM turn(s) on pause via Rust FFI (FLAG_SECURE · $ZERO_BYTES_NBSP disk)."
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     )
@@ -201,24 +338,33 @@ fun DeepAssistantAndMigrationsScreen(
                     )
                 }
 
+                R3SacredSpaceDisclaimerCard(
+                    disclaimer = sacredSpaceDisclaimer,
+                    isLargeFont = isLargeFont
+                )
+
                 when (state.selectedTab) {
                     DeepAssistantStudioTab.DEEP_ASSISTANT -> DeepAssistantTabContent(
                         state = state,
                         isWideBento = isWideBento,
                         isLargeFont = isLargeFont,
-                        onStateChange = { state = it }
+                        liveClient = liveClient,
+                        onUpdateState = updateState
                     )
                     DeepAssistantStudioTab.PERMISSIONS_16 -> PlainLanguagePermissionsTabContent(
                         state = state,
                         isWideBento = isWideBento,
                         isLargeFont = isLargeFont,
-                        onStateChange = { state = it }
+                        liveClient = liveClient,
+                        livePermissionGuides = livePermissionGuides,
+                        onStateChange = { next -> updateState { next } }
                     )
                     DeepAssistantStudioTab.VAULT_MIGRATIONS -> VaultMigrationsAndKeyRotationTabContent(
                         state = state,
                         isWideBento = isWideBento,
                         isLargeFont = isLargeFont,
-                        onStateChange = { state = it }
+                        liveClient = liveClient,
+                        onUpdateState = updateState
                     )
                 }
             }
@@ -228,6 +374,71 @@ fun DeepAssistantAndMigrationsScreen(
                 pixelBudget = pixelBudget,
                 onToggleChrome = { state = state.copy(isChromeCollapsed = !state.isChromeCollapsed) },
                 onClose = onClose
+            )
+        }
+    }
+}
+
+private data class LiveStudioHydrationSnapshot(
+    val disclaimer: SacredSpaceDisclaimerBridgeModel,
+    val permissionGuides: List<PlainLanguagePermissionGuideEntry>?,
+    val vaultState: VaultMigrationAndRotationState?,
+    val threads: Pair<Map<String, AssistantThreadState>, Map<String, AssistantThreadState>>
+)
+
+@Composable
+private fun R3SacredSpaceDisclaimerCard(
+    disclaimer: SacredSpaceDisclaimerBridgeModel,
+    isLargeFont: Boolean
+) {
+    Surface(
+        color = SelfwareColors.Panel,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, SelfwareColors.Hairline),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("r3_sacred_space_disclaimer_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (isLargeFont) {
+                Text(
+                    text = disclaimer.headline,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = SelfwareColors.TextPrimary
+                )
+                HonestStatusBadge(
+                    label = if (disclaimer.verifiedViaRustJni) "SACRED-SPACE FFI LIVE" else "OFFLINE DETERMINISTIC",
+                    level = if (disclaimer.verifiedViaRustJni) HonestStatusLevel.VERIFIED else HonestStatusLevel.INFO
+                )
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = disclaimer.headline,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = SelfwareColors.TextPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.size(8.dp))
+                    HonestStatusBadge(
+                        label = if (disclaimer.verifiedViaRustJni) "SACRED-SPACE FFI LIVE" else "OFFLINE DETERMINISTIC",
+                        level = if (disclaimer.verifiedViaRustJni) HonestStatusLevel.VERIFIED else HonestStatusLevel.INFO
+                    )
+                }
+            }
+            Text(
+                text = ltrToken(disclaimer.nonAdvisoryNotice),
+                style = MaterialTheme.typography.bodySmall,
+                color = SelfwareColors.TextSecondary,
+                softWrap = true
             )
         }
     }
@@ -516,25 +727,12 @@ private fun DeepAssistantTabContent(
     state: DeepAssistantAndMigrationsState,
     isWideBento: Boolean,
     isLargeFont: Boolean,
-    onStateChange: (DeepAssistantAndMigrationsState) -> Unit
+    liveClient: SelfwareSubstrateClient?,
+    onUpdateState: ((DeepAssistantAndMigrationsState) -> DeepAssistantAndMigrationsState) -> Unit
 ) {
-    val submitTurn: (String, AssistantThreadMode, Boolean) -> Unit = { promptText, mode, confirmed ->
-        val targetThreadId = when (mode) {
-            AssistantThreadMode.ENCRYPTED_VAULT -> state.assistantSession.activeEncryptedThreadId
-            AssistantThreadMode.BURNABLE -> state.assistantSession.activeBurnableThreadId
-        }
-        val sessionWithMode = state.assistantSession.copy(activeMode = mode)
-        when (val outcome = DeepAssistantEngine.executeTurn(
-            session = sessionWithMode,
-            request = AssistantTurnRequest(
-                threadId = targetThreadId,
-                mode = mode,
-                prompt = promptText,
-                userConfirmed = confirmed
-            ),
-            isSeekerDevice = state.isSeekerDevice,
-            airGapLocked = state.airGapLocked
-        )) {
+    val coroutineScope = rememberCoroutineScope()
+    val applyTurnOutcome: (AssistantTurnOutcome, AssistantThreadMode) -> Unit = { outcome, mode ->
+        when (outcome) {
             is AssistantTurnOutcome.Success -> {
                 val env = outcome.envelope
                 val msg = when {
@@ -543,36 +741,153 @@ private fun DeepAssistantTabContent(
                     mode == AssistantThreadMode.BURNABLE -> "Burnable RAM-only turn recorded ($ZERO_BYTES_NBSP disk · FLAG_SECURE active)."
                     else -> "Turn #${env.turnIndex} verified (${env.contextBudget.summaryTokenLabel} · $ZERO_BYTES_CLOUD_NBSP)."
                 }
-                onStateChange(
-                    state.copy(
+                onUpdateState { latest ->
+                    latest.copy(
                         assistantSession = outcome.updatedSession,
                         composerText = "",
                         statusBanner = msg
                     )
-                )
+                }
             }
             is AssistantTurnOutcome.Rejected -> {
-                onStateChange(
-                    state.copy(
-                        assistantSession = sessionWithMode.copy(lastError = outcome.message),
+                onUpdateState { latest ->
+                    latest.copy(
+                        assistantSession = latest.assistantSession.copy(
+                            activeMode = mode,
+                            lastError = outcome.message
+                        ),
                         statusBanner = outcome.message
                     )
-                )
+                }
             }
         }
     }
 
+    val submitTurn: (String, AssistantThreadMode, Boolean) -> Unit = { promptText, mode, confirmed ->
+        val targetThreadId = when (mode) {
+            AssistantThreadMode.ENCRYPTED_VAULT -> state.assistantSession.activeEncryptedThreadId
+            AssistantThreadMode.BURNABLE -> state.assistantSession.activeBurnableThreadId
+        }
+        val sessionWithMode = state.assistantSession.copy(activeMode = mode)
+        val turnRequest = AssistantTurnRequest(
+            threadId = targetThreadId,
+            mode = mode,
+            prompt = promptText,
+            userConfirmed = confirmed
+        )
+        if (SelfwareCoreJni.isLoaded && liveClient != null) {
+            val seekerNow = state.isSeekerDevice
+            val airGapNow = state.airGapLocked
+            coroutineScope.launch {
+                val outcome = withContext(Dispatchers.IO) {
+                    runCatching {
+                        liveClient.assistantTurn(
+                            request = turnRequest,
+                            session = sessionWithMode
+                        )
+                    }.getOrElse {
+                        DeepAssistantEngine.executeTurn(
+                            session = sessionWithMode,
+                            request = turnRequest,
+                            isSeekerDevice = seekerNow,
+                            airGapLocked = airGapNow
+                        )
+                    }
+                }
+                applyTurnOutcome(outcome, mode)
+            }
+        } else {
+            val outcome = DeepAssistantEngine.executeTurn(
+                session = sessionWithMode,
+                request = turnRequest,
+                isSeekerDevice = state.isSeekerDevice,
+                airGapLocked = state.airGapLocked
+            )
+            applyTurnOutcome(outcome, mode)
+        }
+    }
+
     val burnNow: () -> Unit = {
-        val (burnedSession, receipt) = DeepAssistantEngine.burnThread(
+        val (burnedSession, localReceipt) = DeepAssistantEngine.burnThread(
             session = state.assistantSession,
             threadId = null
         )
-        onStateChange(
-            state.copy(
+        onUpdateState { latest ->
+            latest.copy(
                 assistantSession = burnedSession,
-                statusBanner = "Burned & zeroized ${receipt.ramTurnsZeroized} RAM turn(s) across ${receipt.burnedThreads} burnable thread(s) (KV zeroized · $ZERO_BYTES_CLOUD_NBSP)."
+                statusBanner = "Burned & zeroized ${localReceipt.ramTurnsZeroized} RAM turn(s) across ${localReceipt.burnedThreads} burnable thread(s) (KV zeroized · $ZERO_BYTES_CLOUD_NBSP)."
             )
-        )
+        }
+        if (SelfwareCoreJni.isLoaded && liveClient != null) {
+            coroutineScope.launch {
+                val liveReceipt = withContext(Dispatchers.IO) {
+                    runCatching { liveClient.assistantBurnThread(threadId = null) }.getOrNull()
+                }
+                if (liveReceipt != null) {
+                    val mergedZeroized = maxOf(localReceipt.ramTurnsZeroized, liveReceipt.ramTurnsZeroized)
+                    val mergedThreads = maxOf(localReceipt.burnedThreads, liveReceipt.burnedThreads)
+                    val mergedReceipt = liveReceipt.copy(
+                        burned = localReceipt.burned || liveReceipt.burned,
+                        burnedThreads = mergedThreads,
+                        ramTurnsZeroized = mergedZeroized
+                    )
+                    onUpdateState { latest ->
+                        latest.copy(
+                            assistantSession = latest.assistantSession.copy(
+                                burnableThreads = emptyMap(),
+                                lastBurnReceipt = mergedReceipt
+                            ),
+                            statusBanner = "Burned & zeroized $mergedZeroized RAM turn(s) across $mergedThreads burnable thread(s) via Rust FFI (KV zeroized · $ZERO_BYTES_CLOUD_NBSP)."
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    val selectThreadMode: (AssistantThreadMode) -> Unit = { mode ->
+        val targetThreadId = when (mode) {
+            AssistantThreadMode.ENCRYPTED_VAULT -> state.assistantSession.activeEncryptedThreadId
+            AssistantThreadMode.BURNABLE -> state.assistantSession.activeBurnableThreadId
+        }
+        onUpdateState { latest ->
+            latest.copy(
+                assistantSession = latest.assistantSession.copy(activeMode = mode),
+                statusBanner = if (mode == AssistantThreadMode.BURNABLE) {
+                    "Switched to Burnable RAM-Only Confidant ($ZERO_BYTES_NBSP disk · FLAG_SECURE ON)."
+                } else {
+                    "Switched to Encrypted Vault thread (${latest.assistantSession.activeEncryptedThreadId})."
+                }
+            )
+        }
+        if (SelfwareCoreJni.isLoaded && liveClient != null) {
+            coroutineScope.launch {
+                val syncedThread = withContext(Dispatchers.IO) {
+                    runCatching {
+                        liveClient.assistantThread(
+                            op = "get",
+                            threadId = targetThreadId,
+                            mode = mode
+                        ).thread
+                    }.getOrNull()
+                }
+                if (syncedThread != null) {
+                    onUpdateState { latest ->
+                        val nextSession = when (mode) {
+                            AssistantThreadMode.ENCRYPTED_VAULT -> latest.assistantSession.copy(
+                                encryptedThreads = latest.assistantSession.encryptedThreads +
+                                    (syncedThread.threadId to syncedThread)
+                            )
+                            AssistantThreadMode.BURNABLE -> latest.assistantSession.copy(
+                                burnableThreads = latest.assistantSession.burnableThreads +
+                                    (syncedThread.threadId to syncedThread)
+                            )
+                        }
+                        latest.copy(assistantSession = nextSession)
+                    }
+                }
+            }
+        }
     }
 
     if (isWideBento) {
@@ -588,18 +903,7 @@ private fun DeepAssistantTabContent(
                 DeepAssistantModeAndBurnCard(
                     state = state,
                     isLargeFont = isLargeFont,
-                    onSelectMode = { mode ->
-                        onStateChange(
-                            state.copy(
-                                assistantSession = state.assistantSession.copy(activeMode = mode),
-                                statusBanner = if (mode == AssistantThreadMode.BURNABLE) {
-                                    "Switched to Burnable RAM-Only Confidant ($ZERO_BYTES_NBSP disk · FLAG_SECURE ON)."
-                                } else {
-                                    "Switched to Encrypted Vault thread (${state.assistantSession.activeEncryptedThreadId})."
-                                }
-                            )
-                        )
-                    },
+                    onSelectMode = selectThreadMode,
                     onBurnNow = burnNow
                 )
                 MeasuredTokenBudgetCard(
@@ -613,7 +917,7 @@ private fun DeepAssistantTabContent(
                 DeepAssistantComposerCard(
                     state = state,
                     isLargeFont = isLargeFont,
-                    onComposerChange = { onStateChange(state.copy(composerText = it)) },
+                    onComposerChange = { text -> onUpdateState { latest -> latest.copy(composerText = text) } },
                     onSelectPreset = { preset ->
                         submitTurn(preset.prompt, preset.recommendedMode, false)
                     },
@@ -646,11 +950,11 @@ private fun DeepAssistantTabContent(
                             if (chipText.contains("Burn", ignoreCase = true)) {
                                 burnNow()
                             } else if (chipText.contains("16 Plain-Language", ignoreCase = true)) {
-                                onStateChange(state.copy(selectedTab = DeepAssistantStudioTab.PERMISSIONS_16))
+                                onUpdateState { latest -> latest.copy(selectedTab = DeepAssistantStudioTab.PERMISSIONS_16) }
                             } else if (chipText.contains("VaultManifest", ignoreCase = true)) {
-                                onStateChange(state.copy(selectedTab = DeepAssistantStudioTab.VAULT_MIGRATIONS))
+                                onUpdateState { latest -> latest.copy(selectedTab = DeepAssistantStudioTab.VAULT_MIGRATIONS) }
                             } else {
-                                onStateChange(state.copy(composerText = chipText))
+                                onUpdateState { latest -> latest.copy(composerText = chipText) }
                             }
                         }
                     )
@@ -665,24 +969,13 @@ private fun DeepAssistantTabContent(
         DeepAssistantModeAndBurnCard(
             state = state,
             isLargeFont = isLargeFont,
-            onSelectMode = { mode ->
-                onStateChange(
-                    state.copy(
-                        assistantSession = state.assistantSession.copy(activeMode = mode),
-                        statusBanner = if (mode == AssistantThreadMode.BURNABLE) {
-                            "Switched to Burnable RAM-Only Confidant ($ZERO_BYTES_NBSP disk · FLAG_SECURE ON)."
-                        } else {
-                            "Switched to Encrypted Vault thread (${state.assistantSession.activeEncryptedThreadId})."
-                        }
-                    )
-                )
-            },
+            onSelectMode = selectThreadMode,
             onBurnNow = burnNow
         )
         MeasuredTokenBudgetCard(
             budget = state.assistantSession.lastEnvelope?.contextBudget ?: MeasuredContextSummary(
                 usedTokens = 42,
-                zone = design.selfware.substrate.bridge.AssistantContextBudgetZone.LFM3_SWEET_SPOT,
+                zone = AssistantContextBudgetZone.LFM3_SWEET_SPOT,
                 withinLfm3SweetSpot = true
             ),
             isLargeFont = isLargeFont
@@ -690,7 +983,7 @@ private fun DeepAssistantTabContent(
         DeepAssistantComposerCard(
             state = state,
             isLargeFont = isLargeFont,
-            onComposerChange = { onStateChange(state.copy(composerText = it)) },
+            onComposerChange = { text -> onUpdateState { latest -> latest.copy(composerText = text) } },
             onSelectPreset = { preset ->
                 submitTurn(preset.prompt, preset.recommendedMode, false)
             },
@@ -712,11 +1005,11 @@ private fun DeepAssistantTabContent(
                     if (chipText.contains("Burn", ignoreCase = true)) {
                         burnNow()
                     } else if (chipText.contains("16 Plain-Language", ignoreCase = true)) {
-                        onStateChange(state.copy(selectedTab = DeepAssistantStudioTab.PERMISSIONS_16))
+                        onUpdateState { latest -> latest.copy(selectedTab = DeepAssistantStudioTab.PERMISSIONS_16) }
                     } else if (chipText.contains("VaultManifest", ignoreCase = true)) {
-                        onStateChange(state.copy(selectedTab = DeepAssistantStudioTab.VAULT_MIGRATIONS))
+                        onUpdateState { latest -> latest.copy(selectedTab = DeepAssistantStudioTab.VAULT_MIGRATIONS) }
                     } else {
-                        onStateChange(state.copy(composerText = chipText))
+                        onUpdateState { latest -> latest.copy(composerText = chipText) }
                     }
                 }
             )
@@ -1500,9 +1793,54 @@ private fun PlainLanguagePermissionsTabContent(
     state: DeepAssistantAndMigrationsState,
     isWideBento: Boolean,
     isLargeFont: Boolean,
+    liveClient: SelfwareSubstrateClient?,
+    livePermissionGuides: List<PlainLanguagePermissionGuideEntry>?,
     onStateChange: (DeepAssistantAndMigrationsState) -> Unit
 ) {
-    val visibleCards = state.filteredPermissions
+    var liveTaskMatches by remember {
+        mutableStateOf<List<PlainLanguagePermissionGuideEntry>>(emptyList())
+    }
+    LaunchedEffect(SelfwareCoreJni.isLoaded, liveClient, state.permissionSearchQuery, state.isSeekerDevice, state.airGapLocked) {
+        val trimmedQuery = state.permissionSearchQuery.trim()
+        if (!SelfwareCoreJni.isLoaded || liveClient == null || trimmedQuery.isEmpty()) {
+            liveTaskMatches = emptyList()
+            return@LaunchedEffect
+        }
+        val seekerNow = state.isSeekerDevice
+        val airGapNow = state.airGapLocked
+        liveTaskMatches = withContext(Dispatchers.IO) {
+            runCatching {
+                liveClient.permissionGuide(
+                    task = trimmedQuery,
+                    isSeekerDevice = seekerNow,
+                    airGapLocked = airGapNow
+                )
+            }.getOrDefault(emptyList())
+        }
+    }
+
+    val visibleCards = if (livePermissionGuides != null) {
+        val categoryFiltered = livePermissionGuides.filter { entry ->
+            state.permissionCategoryFilter == null || entry.category == state.permissionCategoryFilter
+        }
+        val q = state.permissionSearchQuery.trim().lowercase(Locale.US)
+        if (q.isEmpty()) {
+            categoryFiltered
+        } else {
+            val matchedTaskKeys = liveTaskMatches.map { it.internalKey }.toSet()
+            categoryFiltered.filter { entry ->
+                entry.internalKey in matchedTaskKeys ||
+                    entry.displayTitle.lowercase(Locale.US).contains(q) ||
+                    entry.whatItReads.lowercase(Locale.US).contains(q) ||
+                    entry.localBoundary.lowercase(Locale.US).contains(q) ||
+                    entry.ifDeniedFallback.lowercase(Locale.US).contains(q) ||
+                    entry.revokePath.lowercase(Locale.US).contains(q) ||
+                    entry.availabilityStatus.plainLabel.lowercase(Locale.US).contains(q)
+            }
+        }
+    } else {
+        state.filteredPermissions
+    }
 
     Card(
         colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
@@ -1771,15 +2109,32 @@ private fun VaultMigrationsAndKeyRotationTabContent(
     state: DeepAssistantAndMigrationsState,
     isWideBento: Boolean,
     isLargeFont: Boolean,
-    onStateChange: (DeepAssistantAndMigrationsState) -> Unit
+    liveClient: SelfwareSubstrateClient?,
+    onUpdateState: ((DeepAssistantAndMigrationsState) -> DeepAssistantAndMigrationsState) -> Unit
 ) {
+    val coroutineScope = rememberCoroutineScope()
     val updateVault: (VaultMigrationAndRotationState) -> Unit = { nextVault ->
-        onStateChange(
-            state.copy(
+        onUpdateState { latest ->
+            latest.copy(
                 vaultState = nextVault,
                 statusBanner = nextVault.recoveryNotice
             )
-        )
+        }
+    }
+    val syncLiveVaultStatus: (() -> Unit)? = if (SelfwareCoreJni.isLoaded && liveClient != null) {
+        {
+            val baseVaultSnapshot = state.vaultState
+            coroutineScope.launch {
+                val synced = withContext(Dispatchers.IO) {
+                    runCatching { liveClient.vaultMigrationStatus(baseVaultSnapshot) }.getOrNull()
+                }
+                if (synced != null) {
+                    updateVault(synced)
+                }
+            }
+        }
+    } else {
+        null
     }
 
     if (isWideBento) {
@@ -1808,7 +2163,8 @@ private fun VaultMigrationsAndKeyRotationTabContent(
                     },
                     onResetLegacyV1 = {
                         updateVault(VaultMigrationAndRotationEngine.sampleLegacyV1WithQuarantineState())
-                    }
+                    },
+                    onSyncLiveVaultStatus = syncLiveVaultStatus
                 )
                 QuarantineReportCard(
                     vaultState = state.vaultState,
@@ -1849,13 +2205,13 @@ private fun VaultMigrationsAndKeyRotationTabContent(
                         updateVault(next)
                     },
                     onToggleRecoveryVisibility = {
-                        onStateChange(
-                            state.copy(
-                                vaultState = state.vaultState.copy(
-                                    showKeyRotationRecoveryDetails = !state.vaultState.showKeyRotationRecoveryDetails
+                        onUpdateState { latest ->
+                            latest.copy(
+                                vaultState = latest.vaultState.copy(
+                                    showKeyRotationRecoveryDetails = !latest.vaultState.showKeyRotationRecoveryDetails
                                 )
                             )
-                        )
+                        }
                     }
                 )
                 MigrationHistoryCard(vaultState = state.vaultState)
@@ -1878,7 +2234,8 @@ private fun VaultMigrationsAndKeyRotationTabContent(
             },
             onResetLegacyV1 = {
                 updateVault(VaultMigrationAndRotationEngine.sampleLegacyV1WithQuarantineState())
-            }
+            },
+            onSyncLiveVaultStatus = syncLiveVaultStatus
         )
         QuarantineReportCard(
             vaultState = state.vaultState,
@@ -1914,13 +2271,13 @@ private fun VaultMigrationsAndKeyRotationTabContent(
                 updateVault(next)
             },
             onToggleRecoveryVisibility = {
-                onStateChange(
-                    state.copy(
-                        vaultState = state.vaultState.copy(
-                            showKeyRotationRecoveryDetails = !state.vaultState.showKeyRotationRecoveryDetails
+                onUpdateState { latest ->
+                    latest.copy(
+                        vaultState = latest.vaultState.copy(
+                            showKeyRotationRecoveryDetails = !latest.vaultState.showKeyRotationRecoveryDetails
                         )
                     )
-                )
+                }
             }
         )
         MigrationHistoryCard(vaultState = state.vaultState)
@@ -1934,7 +2291,8 @@ private fun VaultManifestStatusCard(
     isLargeFont: Boolean,
     onRunMigration: () -> Unit,
     onToggleDowngradeSim: () -> Unit,
-    onResetLegacyV1: () -> Unit
+    onResetLegacyV1: () -> Unit,
+    onSyncLiveVaultStatus: (() -> Unit)? = null
 ) {
     val health = vaultState.health
     Card(
@@ -2060,6 +2418,20 @@ private fun VaultManifestStatusCard(
                     Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.size(4.dp))
                     Text("Reset v1 Demo")
+                }
+
+                if (onSyncLiveVaultStatus != null) {
+                    OutlinedButton(
+                        onClick = onSyncLiveVaultStatus,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("vault_sync_live_ffi_btn")
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.size(4.dp))
+                        Text("Sync Live Vault FFI")
+                    }
                 }
             }
         }

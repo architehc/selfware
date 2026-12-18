@@ -55,6 +55,200 @@ public enum KaleidoArchivalConstants {
     public static let idVerifyLedgerBtn: String = "kaleido_verify_ledger_btn"
     public static let idChronometerStepBtn: String = "kaleido_chronometer_step_btn"
     public static let idApplyEditionBtn: String = "kaleido_apply_edition_btn"
+    public static let idRestoreOledDarkBtn: String = "kaleido_restore_oled_dark_btn"
+
+    /// Persistent `UserDefaults` keys and `NotificationCenter` broadcast for global theme palette selection.
+    public static let globalThemePaletteDefaultsKey: String = "selfware.globalThemePalette"
+    public static let globalThemeSubPlateDefaultsKey: String = "selfware.globalThemeSubPlate"
+    public static let globalThemeDidChangeNotification: Notification.Name =
+        Notification.Name("selfware.globalThemePaletteDidChange")
+}
+
+// MARK: - 1B. Global Theme Palette Contract & Persistence (`oled_dark`, `kaleido_day`, `nocturne_night`)
+
+/// App-wide persisted theme palette governing color scheme and root canvas tint across launches.
+public enum SelfwareGlobalThemePalette: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
+    case oledDark = "oled_dark"
+    case kaleidoDay = "kaleido_day"
+    case nocturneNight = "nocturne_night"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .oledDark:
+            return "OLED Dark"
+        case .kaleidoDay:
+            return "Kaleido Archival Day"
+        case .nocturneNight:
+            return "Nocturne Intaglio Night"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .oledDark:
+            return "OLED"
+        case .kaleidoDay:
+            return "Kaleido Day"
+        case .nocturneNight:
+            return "Nocturne"
+        }
+    }
+
+    public var sfSymbol: String {
+        switch self {
+        case .oledDark:
+            return "moon.fill"
+        case .kaleidoDay:
+            return "sun.max.fill"
+        case .nocturneNight:
+            return "moon.stars.fill"
+        }
+    }
+
+    public var preferredColorScheme: ColorScheme {
+        switch self {
+        case .kaleidoDay:
+            return .light
+        case .oledDark, .nocturneNight:
+            return .dark
+        }
+    }
+
+    public var shellCanvasHex: String {
+        switch self {
+        case .oledDark:
+            return SelfwarePalette.darkCanvasHex.hex
+        case .kaleidoDay:
+            return KaleidoPaletteTokens.resolve(mode: .archivalDay).canvasHex
+        case .nocturneNight:
+            return KaleidoPaletteTokens.resolve(mode: .nocturneNight).canvasHex
+        }
+    }
+
+    public var shellCanvasColor: Color {
+        switch self {
+        case .oledDark:
+            return SelfwarePalette.canvas
+        case .kaleidoDay:
+            return KaleidoPaletteTokens.resolve(mode: .archivalDay).canvasColor
+        case .nocturneNight:
+            return KaleidoPaletteTokens.resolve(mode: .nocturneNight).canvasColor
+        }
+    }
+
+    public var kaleidoEditionMode: KaleidoEditionMode? {
+        switch self {
+        case .oledDark:
+            return nil
+        case .kaleidoDay:
+            return .archivalDay
+        case .nocturneNight:
+            return .nocturneNight
+        }
+    }
+
+    public static func from(editionMode: KaleidoEditionMode) -> SelfwareGlobalThemePalette {
+        switch editionMode {
+        case .archivalDay:
+            return .kaleidoDay
+        case .nocturneNight:
+            return .nocturneNight
+        }
+    }
+
+    public static func parse(_ raw: String?) -> SelfwareGlobalThemePalette {
+        guard let raw else { return .oledDark }
+        let normalized = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+        switch normalized {
+        case "kaleido_day", "archival_day", "day", "light":
+            return .kaleidoDay
+        case "nocturne_night", "kaleido_night", "nocturne", "night":
+            return .nocturneNight
+        case "oled_dark", "oled", "dark":
+            return .oledDark
+        default:
+            return .oledDark
+        }
+    }
+}
+
+/// Centralized `UserDefaults.standard` + `NotificationCenter` persistence store for global theme polarity.
+public enum KaleidoGlobalThemePersistence {
+    public static let paletteDefaultsKey: String = KaleidoArchivalConstants.globalThemePaletteDefaultsKey
+    public static let subPlateDefaultsKey: String = KaleidoArchivalConstants.globalThemeSubPlateDefaultsKey
+    public static let didChangeNotification: Notification.Name =
+        KaleidoArchivalConstants.globalThemeDidChangeNotification
+
+    public static func currentPalette(defaults: UserDefaults = .standard) -> SelfwareGlobalThemePalette {
+        SelfwareGlobalThemePalette.parse(defaults.string(forKey: paletteDefaultsKey))
+    }
+
+    public static func currentSubPlate(defaults: UserDefaults = .standard) -> KaleidoAccentSubPlate {
+        KaleidoAccentSubPlate.parse(defaults.string(forKey: subPlateDefaultsKey)) ?? .florentineLetterpress
+    }
+
+    public static func resolvedEditionMode(
+        fallback: KaleidoEditionMode = .archivalDay,
+        defaults: UserDefaults = .standard
+    ) -> KaleidoEditionMode {
+        currentPalette(defaults: defaults).kaleidoEditionMode ?? fallback
+    }
+
+    @discardableResult
+    public static func persistPalette(
+        _ palette: SelfwareGlobalThemePalette,
+        subPlate: KaleidoAccentSubPlate? = nil,
+        defaults: UserDefaults = .standard
+    ) -> SelfwareGlobalThemePalette {
+        defaults.set(palette.rawValue, forKey: paletteDefaultsKey)
+        if let subPlate {
+            defaults.set(subPlate.rawValue, forKey: subPlateDefaultsKey)
+        }
+        NotificationCenter.default.post(
+            name: didChangeNotification,
+            object: nil,
+            userInfo: ["palette": palette.rawValue]
+        )
+        return palette
+    }
+
+    @discardableResult
+    public static func persistEditionMode(
+        _ mode: KaleidoEditionMode,
+        subPlate: KaleidoAccentSubPlate? = nil,
+        defaults: UserDefaults = .standard
+    ) -> SelfwareGlobalThemePalette {
+        persistPalette(
+            SelfwareGlobalThemePalette.from(editionMode: mode),
+            subPlate: subPlate,
+            defaults: defaults
+        )
+    }
+
+    @discardableResult
+    public static func persistSelection(
+        _ selection: KaleidoStudioSelection,
+        defaults: UserDefaults = .standard
+    ) -> SelfwareGlobalThemePalette {
+        persistEditionMode(selection.mode, subPlate: selection.subPlate, defaults: defaults)
+    }
+
+    public static func persistSubPlate(
+        _ subPlate: KaleidoAccentSubPlate,
+        defaults: UserDefaults = .standard
+    ) {
+        defaults.set(subPlate.rawValue, forKey: subPlateDefaultsKey)
+        NotificationCenter.default.post(
+            name: didChangeNotification,
+            object: nil,
+            userInfo: ["subPlate": subPlate.rawValue]
+        )
+    }
 }
 
 // MARK: - 2. Primary Day / Night Edition Mode & Switchable Sub-Plates
@@ -1299,11 +1493,15 @@ public struct KaleidoArchivalDayNightStudioSheet: View {
     #endif
 
     @State private var studioState: KaleidoStudioState
+    @State private var activeGlobalPalette: SelfwareGlobalThemePalette
 
     private let scrollable: Bool
     private let syncColorScheme: Bool
+    private let persistGlobalTheme: Bool
+    private let showOledResetStamp: Bool
     private let onModeChanged: ((KaleidoEditionMode) -> Void)?
     private let onApplyEdition: ((KaleidoStudioSelection) -> Void)?
+    private let onGlobalPaletteChanged: ((SelfwareGlobalThemePalette) -> Void)?
     private let onClose: (() -> Void)?
 
     public init(
@@ -1311,17 +1509,26 @@ public struct KaleidoArchivalDayNightStudioSheet: View {
         initialSubPlate: KaleidoAccentSubPlate = .florentineLetterpress,
         scrollable: Bool = true,
         syncColorScheme: Bool = true,
+        persistGlobalTheme: Bool = true,
+        showOledResetStamp: Bool = false,
         onModeChanged: ((KaleidoEditionMode) -> Void)? = nil,
         onApplyEdition: ((KaleidoStudioSelection) -> Void)? = nil,
+        onGlobalPaletteChanged: ((SelfwareGlobalThemePalette) -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
         self._studioState = State(
             initialValue: KaleidoStudioState(mode: initialMode, subPlate: initialSubPlate)
         )
+        self._activeGlobalPalette = State(
+            initialValue: KaleidoGlobalThemePersistence.currentPalette()
+        )
         self.scrollable = scrollable
         self.syncColorScheme = syncColorScheme
+        self.persistGlobalTheme = persistGlobalTheme
+        self.showOledResetStamp = showOledResetStamp
         self.onModeChanged = onModeChanged
         self.onApplyEdition = onApplyEdition
+        self.onGlobalPaletteChanged = onGlobalPaletteChanged
         self.onClose = onClose
     }
 
@@ -1359,6 +1566,9 @@ public struct KaleidoArchivalDayNightStudioSheet: View {
                 prefersDarkStatusBarIcons: tokens.prefersDarkStatusBarIcons
             )
         )
+        .onReceive(NotificationCenter.default.publisher(for: KaleidoGlobalThemePersistence.didChangeNotification)) { _ in
+            activeGlobalPalette = KaleidoGlobalThemePersistence.currentPalette()
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KaleidoArchivalConstants.idStudioSheet)
     }
@@ -1508,6 +1718,14 @@ public struct KaleidoArchivalDayNightStudioSheet: View {
                         accessibilityText: "Switch to Kaleido Archival Day edition"
                     ) {
                         studioState.selectMode(.archivalDay)
+                        if persistGlobalTheme {
+                            let persisted = KaleidoGlobalThemePersistence.persistEditionMode(
+                                .archivalDay,
+                                subPlate: studioState.subPlate
+                            )
+                            activeGlobalPalette = persisted
+                            onGlobalPaletteChanged?(persisted)
+                        }
                         onModeChanged?(.archivalDay)
                     }
 
@@ -1520,6 +1738,14 @@ public struct KaleidoArchivalDayNightStudioSheet: View {
                         accessibilityText: "Switch to Nocturne Intaglio Night edition"
                     ) {
                         studioState.selectMode(.nocturneNight)
+                        if persistGlobalTheme {
+                            let persisted = KaleidoGlobalThemePersistence.persistEditionMode(
+                                .nocturneNight,
+                                subPlate: studioState.subPlate
+                            )
+                            activeGlobalPalette = persisted
+                            onGlobalPaletteChanged?(persisted)
+                        }
                         onModeChanged?(.nocturneNight)
                     }
                 }
@@ -1543,6 +1769,9 @@ public struct KaleidoArchivalDayNightStudioSheet: View {
                         accessibilityText: "Select Florentine Letterpress accent sub-plate"
                     ) {
                         studioState.selectSubPlate(.florentineLetterpress)
+                        if persistGlobalTheme {
+                            KaleidoGlobalThemePersistence.persistSubPlate(.florentineLetterpress)
+                        }
                     }
 
                     KaleidoSharpStampButton(
@@ -1556,21 +1785,51 @@ public struct KaleidoArchivalDayNightStudioSheet: View {
                         accessibilityText: "Select Horological Observatory accent sub-plate"
                     ) {
                         studioState.selectSubPlate(.horologicalObservatory)
+                        if persistGlobalTheme {
+                            KaleidoGlobalThemePersistence.persistSubPlate(.horologicalObservatory)
+                        }
                     }
                 }
 
+                let isGloballyStamped = !showOledResetStamp
+                    ? studioState.isCurrentSelectionApplied
+                    : (studioState.isCurrentSelectionApplied
+                        && activeGlobalPalette == SelfwareGlobalThemePalette.from(editionMode: studioState.mode))
+
                 KaleidoSharpStampButton(
-                    label: studioState.isCurrentSelectionApplied
+                    label: isGloballyStamped
                         ? "Edition Stamped · \(studioState.mode.shortLabel)"
                         : "Stamp Active Folio Edition",
                     sfSymbol: "checkmark.seal.fill",
                     tokens: tokens,
-                    isSelected: true,
+                    isSelected: isGloballyStamped,
                     identifier: KaleidoArchivalConstants.idApplyEditionBtn,
                     accessibilityText: "Stamp and apply \(studioState.mode.displayName) with \(studioState.subPlate.displayName)"
                 ) {
                     let applied = studioState.applyEdition()
+                    if persistGlobalTheme {
+                        let persisted = KaleidoGlobalThemePersistence.persistSelection(applied)
+                        activeGlobalPalette = persisted
+                        onGlobalPaletteChanged?(persisted)
+                    }
                     onApplyEdition?(applied)
+                }
+
+                if showOledResetStamp {
+                    KaleidoSharpStampButton(
+                        label: activeGlobalPalette == .oledDark
+                            ? "Global Shell · OLED Dark Active"
+                            : "Restore OLED Dark Shell",
+                        sfSymbol: SelfwareGlobalThemePalette.oledDark.sfSymbol,
+                        tokens: tokens,
+                        isSelected: activeGlobalPalette == .oledDark,
+                        identifier: KaleidoArchivalConstants.idRestoreOledDarkBtn,
+                        accessibilityText: "Restore global app shell palette to OLED Dark"
+                    ) {
+                        let persisted = KaleidoGlobalThemePersistence.persistPalette(.oledDark)
+                        activeGlobalPalette = persisted
+                        onGlobalPaletteChanged?(persisted)
+                    }
                 }
             }
         }

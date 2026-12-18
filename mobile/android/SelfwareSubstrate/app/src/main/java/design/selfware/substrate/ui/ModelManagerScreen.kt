@@ -2,6 +2,10 @@ package design.selfware.substrate.ui
 
 import android.app.ActivityManager
 import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -11,14 +15,20 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -29,7 +39,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -69,9 +81,11 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URL
+import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
@@ -685,6 +699,484 @@ private fun fsyncDirectoryBestEffort(dirPath: Path) {
     }
 }
 
+private val GGUF_MAGIC_ASCII = byteArrayOf(0x47, 0x47, 0x55, 0x46) // "GGUF"
+private val SHA256_HEX_REGEX = Regex("^[0-9a-fA-F]{64}$")
+
+/**
+ * Verified receipt returned by [sideloadLocalGgufStream] (`P1-2`).
+ * Air-gapped local stream ingestion performs strictly `0 B` network egress and works under Air-Gap Hard Lock.
+ */
+data class SideloadGgufReceipt(
+    val installedFile: File,
+    val fileName: String,
+    val sizeBytes: Long,
+    val sha256Hex: String,
+    val sha256VerifiedAgainstExpected: Boolean,
+    val matchedCatalogModelId: String? = null,
+    val networkEgressBytes: Long = 0L
+)
+
+data class LocalSideloadedGgufSummary(
+    val fileName: String,
+    val sizeBytes: Long,
+    val sha256Hex: String
+)
+
+private data class PendingModelPurgeTarget(
+    val catalogModelId: String?,
+    val displayName: String,
+    val file: File,
+    val sizeBytes: Long
+)
+
+internal fun hasGgufMagicBytes(header: ByteArray, availableLength: Int = header.size): Boolean =
+    availableLength >= 4 &&
+        header[0] == GGUF_MAGIC_ASCII[0] &&
+        header[1] == GGUF_MAGIC_ASCII[1] &&
+        header[2] == GGUF_MAGIC_ASCII[2] &&
+        header[3] == GGUF_MAGIC_ASCII[3]
+
+/**
+ * Extracts a clean basename from Android SAF `OpenableColumns.DISPLAY_NAME` or `Uri.lastPathSegment`
+ * (e.g. `"primary:Download/functiongemma-270m-it-UD-Q6_K_XL.gguf"` -> `"functiongemma-270m-it-UD-Q6_K_XL.gguf"`)
+ * before invoking [sideloadLocalGgufStream], which strictly rejects any remaining traversal tokens.
+ */
+fun extractSafeGgufPickerFileName(
+    rawDisplayName: String?,
+    fallbackUriLastSegment: String? = null
+): String {
+    val primary = rawDisplayName?.trim()?.takeIf { it.isNotEmpty() }
+        ?: fallbackUriLastSegment?.trim().orEmpty()
+    if (primary.isEmpty()) return ""
+    return primary
+        .substringAfterLast('/')
+        .substringAfterLast('\\')
+        .substringAfterLast(':')
+        .trim()
+}
+
+private fun validateStrictSingleGgufFileName(
+    rawName: String,
+    allowPartSuffix: Boolean = false
+): String {
+    val trimmed = rawName.trim()
+    if (trimmed.isEmpty() || trimmed == "." || trimmed == "..") {
+        throw SecurityException("Rejected empty or dot GGUF filename '$rawName'.")
+    }
+    if (trimmed.startsWith(".")) {
+        throw SecurityException("Rejected hidden dotfile GGUF filename '$rawName'.")
+    }
+    if (trimmed.contains('/') ||
+        trimmed.contains('\\') ||
+        trimmed.contains(':') ||
+        trimmed.contains('\u0000') ||
+        trimmed.contains("..") ||
+        trimmed.any { it.code < 0x20 }
+    ) {
+        throw SecurityException("Rejected path traversal or control characters in GGUF filename '$rawName'.")
+    }
+    val lower = trimmed.lowercase(Locale.US)
+    val validExt = if (allowPartSuffix) {
+        (lower.endsWith(".gguf") && trimmed.length > 5) ||
+            (lower.endsWith(".gguf.part") && trimmed.length > 10)
+    } else {
+        lower.endsWith(".gguf") && trimmed.length > 5
+    }
+    if (!validExt) {
+        throw SecurityException("Rejected non-GGUF filename '$rawName': must end with '.gguf'.")
+    }
+    val parsedFile = File(trimmed)
+    if (parsedFile.name != trimmed || parsedFile.parent != null) {
+        throw SecurityException("Rejected multi-segment filename '$rawName'.")
+    }
+    return trimmed
+}
+
+/**
+ * Air-gapped local `.gguf` sideload stream installer (`P1-2`):
+ * - Performs `0 B` network egress and works even while Air-Gap Hard Lock is active.
+ * - Rejects path traversal, multi-segment names, dotfiles, non-`.gguf` names, and symbolic links on
+ *   `targetModelsDir`, `.part`, `.bak`, or final destination.
+ * - Verifies `"GGUF"` (`0x47 0x47 0x55 0x46`) magic header bytes before writing any bytes to disk.
+ * - Streams to a confined atomic `.part` file inside [targetModelsDir] with `fsync` while computing SHA-256.
+ * - Verifies [expectedSha256Hex] when supplied (deleting `.part` and throwing [SecurityException] on mismatch).
+ * - Atomically promotes `.part` into place (preserving `.bak` rollback if replacing an existing `.gguf`) and
+ *   re-verifies `"GGUF"` magic bytes + SHA-256 on the promoted file.
+ */
+fun sideloadLocalGgufStream(
+    inputStream: InputStream,
+    targetModelsDir: File,
+    displayFileName: String,
+    expectedSha256Hex: String? = null
+): SideloadGgufReceipt {
+    val cleanFileName = validateStrictSingleGgufFileName(displayFileName, allowPartSuffix = false)
+    val expectedNormalized = expectedSha256Hex?.trim()?.takeIf { it.isNotEmpty() }?.also { candidate ->
+        if (!SHA256_HEX_REGEX.matches(candidate)) {
+            throw IllegalArgumentException(
+                "expectedSha256Hex must be a 64-character hexadecimal SHA-256 digest."
+            )
+        }
+    }
+
+    val modelsDirPath = targetModelsDir.toPath()
+    if (Files.isSymbolicLink(modelsDirPath)) {
+        throw SecurityException("Refusing symbolic link targetModelsDir '${targetModelsDir.path}'.")
+    }
+    if (Files.exists(modelsDirPath, LinkOption.NOFOLLOW_LINKS) &&
+        !Files.isDirectory(modelsDirPath, LinkOption.NOFOLLOW_LINKS)
+    ) {
+        throw SecurityException("targetModelsDir '${targetModelsDir.path}' is not a regular directory.")
+    }
+    if (!Files.exists(modelsDirPath, LinkOption.NOFOLLOW_LINKS)) {
+        Files.createDirectories(modelsDirPath)
+    }
+    if (Files.isSymbolicLink(modelsDirPath) ||
+        !Files.isDirectory(modelsDirPath, LinkOption.NOFOLLOW_LINKS)
+    ) {
+        throw SecurityException("Refusing non-directory or symbolic link targetModelsDir '${targetModelsDir.path}'.")
+    }
+
+    val realModelsDir = modelsDirPath.toRealPath()
+    val uncanonicalChild = modelsDirPath.resolve(cleanFileName)
+    val finalPath = realModelsDir.resolve(cleanFileName).normalize()
+    if (finalPath.parent != realModelsDir) {
+        throw SecurityException("Resolved destination '$finalPath' escaped targetModelsDir.")
+    }
+    if (Files.isSymbolicLink(uncanonicalChild) || Files.isSymbolicLink(finalPath)) {
+        throw SecurityException("Refusing symbolic link at destination '$cleanFileName'.")
+    }
+    if (Files.exists(finalPath, LinkOption.NOFOLLOW_LINKS) &&
+        !Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS)
+    ) {
+        throw SecurityException("Destination '$cleanFileName' exists and is not a regular file.")
+    }
+
+    // Verify 4-byte "GGUF" magic header before creating any .part file on disk.
+    val magicBuf = ByteArray(4)
+    var magicRead = 0
+    while (magicRead < 4) {
+        val n = inputStream.read(magicBuf, magicRead, 4 - magicRead)
+        if (n < 0) break
+        magicRead += n
+    }
+    if (!hasGgufMagicBytes(magicBuf, magicRead)) {
+        throw IllegalArgumentException(
+            "Invalid GGUF header for '$cleanFileName': missing 'GGUF' magic bytes."
+        )
+    }
+
+    val partPath = realModelsDir.resolve(".${cleanFileName}.sideload-${UUID.randomUUID()}.part").normalize()
+    if (partPath.parent != realModelsDir ||
+        Files.isSymbolicLink(partPath) ||
+        Files.exists(partPath, LinkOption.NOFOLLOW_LINKS)
+    ) {
+        throw SecurityException("Refusing unsafe or colliding sideload .part path for '$cleanFileName'.")
+    }
+
+    val shaDigest = MessageDigest.getInstance("SHA-256")
+    var totalWritten = 0L
+
+    try {
+        FileChannel.open(
+            partPath,
+            StandardOpenOption.CREATE_NEW,
+            StandardOpenOption.WRITE,
+            LinkOption.NOFOLLOW_LINKS
+        ).use { channel ->
+            fun writeFully(bytes: ByteArray, length: Int) {
+                var offset = 0
+                while (offset < length) {
+                    offset += channel.write(ByteBuffer.wrap(bytes, offset, length - offset))
+                }
+            }
+
+            shaDigest.update(magicBuf, 0, 4)
+            writeFully(magicBuf, 4)
+            totalWritten += 4L
+
+            val chunk = ByteArray(128 * 1024)
+            while (true) {
+                val read = inputStream.read(chunk)
+                if (read < 0) break
+                if (read == 0) continue
+                shaDigest.update(chunk, 0, read)
+                writeFully(chunk, read)
+                totalWritten += read.toLong()
+            }
+            channel.force(true)
+        }
+    } catch (err: Throwable) {
+        deleteRegularFileNoFollow(partPath)
+        throw err
+    }
+
+    val streamedShaHex = shaDigest.digest().joinToString("") { "%02x".format(it) }
+    if (expectedNormalized != null && !streamedShaHex.equals(expectedNormalized, ignoreCase = true)) {
+        deleteRegularFileNoFollow(partPath)
+        throw SecurityException(
+            "SHA-256 verification failed for '$cleanFileName': expected ${expectedNormalized.lowercase(Locale.US)}, got $streamedShaHex."
+        )
+    }
+
+    return MODEL_INSTALL_PROMOTION_LOCK.withLock {
+        try {
+            if (Files.isSymbolicLink(modelsDirPath) ||
+                Files.isSymbolicLink(uncanonicalChild) ||
+                Files.isSymbolicLink(finalPath) ||
+                Files.isSymbolicLink(partPath)
+            ) {
+                deleteRegularFileNoFollow(partPath)
+                throw SecurityException("Refusing symbolic link detected during atomic promotion of '$cleanFileName'.")
+            }
+            if (!Files.isRegularFile(partPath, LinkOption.NOFOLLOW_LINKS)) {
+                throw IOException("Sideloaded .part file missing before promotion for '$cleanFileName'.")
+            }
+
+            val backupPath = finalPath.resolveSibling("${finalPath.fileName}.bak")
+            if (Files.isSymbolicLink(backupPath)) {
+                deleteRegularFileNoFollow(partPath)
+                throw SecurityException("Refusing symbolic link at backup path '${backupPath.fileName}'.")
+            }
+
+            val hadExisting = Files.exists(finalPath, LinkOption.NOFOLLOW_LINKS)
+            if (hadExisting) {
+                if (!Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS)) {
+                    deleteRegularFileNoFollow(partPath)
+                    throw SecurityException("Destination '$cleanFileName' is not a regular file.")
+                }
+                if (Files.exists(backupPath, LinkOption.NOFOLLOW_LINKS)) {
+                    Files.delete(backupPath)
+                }
+                Files.copy(
+                    finalPath,
+                    backupPath,
+                    StandardCopyOption.REPLACE_EXISTING,
+                    LinkOption.NOFOLLOW_LINKS
+                )
+                fsyncRegularFile(backupPath)
+                fsyncDirectoryBestEffort(realModelsDir)
+            }
+
+            fun restoreBackupOnFailure() {
+                if (hadExisting &&
+                    !Files.isSymbolicLink(backupPath) &&
+                    Files.isRegularFile(backupPath, LinkOption.NOFOLLOW_LINKS) &&
+                    !Files.isSymbolicLink(finalPath)
+                ) {
+                    runCatching {
+                        try {
+                            Files.move(
+                                backupPath,
+                                finalPath,
+                                StandardCopyOption.REPLACE_EXISTING,
+                                StandardCopyOption.ATOMIC_MOVE
+                            )
+                        } catch (_: AtomicMoveNotSupportedException) {
+                            Files.move(backupPath, finalPath, StandardCopyOption.REPLACE_EXISTING)
+                        }
+                        fsyncRegularFile(finalPath)
+                        fsyncDirectoryBestEffort(realModelsDir)
+                    }
+                }
+            }
+
+            try {
+                try {
+                    Files.move(
+                        partPath,
+                        finalPath,
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE
+                    )
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(
+                        partPath,
+                        finalPath,
+                        StandardCopyOption.REPLACE_EXISTING
+                    )
+                }
+                fsyncRegularFile(finalPath)
+                fsyncDirectoryBestEffort(realModelsDir)
+            } catch (moveErr: Throwable) {
+                deleteRegularFileNoFollow(partPath)
+                restoreBackupOnFailure()
+                throw moveErr
+            }
+
+            // Re-verify regular file, confinement, GGUF magic bytes, exact size, and SHA-256 post-rename.
+            if (Files.isSymbolicLink(finalPath) ||
+                !Files.isRegularFile(finalPath, LinkOption.NOFOLLOW_LINKS) ||
+                finalPath.toRealPath(LinkOption.NOFOLLOW_LINKS).parent != realModelsDir
+            ) {
+                if (!Files.isSymbolicLink(finalPath)) {
+                    deleteRegularFileNoFollow(finalPath)
+                }
+                restoreBackupOnFailure()
+                throw SecurityException("Post-promotion confinement check failed for '$cleanFileName'.")
+            }
+
+            val postMoveMagic = ByteArray(4)
+            val postMoveMagicLen = Files.newInputStream(finalPath, LinkOption.NOFOLLOW_LINKS).use { verifyIn ->
+                var off = 0
+                while (off < 4) {
+                    val r = verifyIn.read(postMoveMagic, off, 4 - off)
+                    if (r < 0) break
+                    off += r
+                }
+                off
+            }
+            val relocatedSize = Files.size(finalPath)
+            val relocatedShaHex = computeFileSha256Hex(finalPath)
+            val expectedFailure = !hasGgufMagicBytes(postMoveMagic, postMoveMagicLen) ||
+                relocatedSize != totalWritten ||
+                !relocatedShaHex.equals(streamedShaHex, ignoreCase = true) ||
+                (expectedNormalized != null && !relocatedShaHex.equals(expectedNormalized, ignoreCase = true))
+
+            if (expectedFailure) {
+                deleteRegularFileNoFollow(finalPath)
+                restoreBackupOnFailure()
+                throw SecurityException("Post-promotion GGUF/SHA-256 verification failed for '$cleanFileName'.")
+            }
+
+            if (hadExisting && !Files.isSymbolicLink(backupPath)) {
+                Files.deleteIfExists(backupPath)
+                fsyncDirectoryBestEffort(realModelsDir)
+            }
+
+            val matchedCatalog = AllPinnedModelCatalog.firstOrNull {
+                it.filename.equals(cleanFileName, ignoreCase = false)
+            }
+            val verifiedAgainstExpected = when {
+                expectedNormalized != null -> relocatedShaHex.equals(expectedNormalized, ignoreCase = true)
+                matchedCatalog != null && matchedCatalog.expectedSha256.isNotBlank() ->
+                    isExpectedSha256Matched(matchedCatalog.expectedSha256, relocatedShaHex)
+                else -> false
+            }
+
+            SideloadGgufReceipt(
+                installedFile = File(targetModelsDir, cleanFileName),
+                fileName = cleanFileName,
+                sizeBytes = relocatedSize,
+                sha256Hex = relocatedShaHex,
+                sha256VerifiedAgainstExpected = verifiedAgainstExpected,
+                matchedCatalogModelId = matchedCatalog?.id,
+                networkEgressBytes = 0L
+            )
+        } catch (err: Throwable) {
+            deleteRegularFileNoFollow(partPath)
+            throw err
+        }
+    }
+}
+
+/**
+ * Safely deletes an installed `.gguf` model file (and any regular non-symlink `.part` / `.bak`
+ * staging siblings) strictly confined within [targetModelsDir] (`P1-2`).
+ *
+ * Rejects symbolic links, path traversal (`..`), directories, non-`.gguf` files, and any path
+ * outside [targetModelsDir] with [SecurityException]. Returns total reclaimed bytes (`>= 0L`).
+ */
+fun purgeInstalledModelFile(
+    modelFile: File,
+    targetModelsDir: File
+): Long = MODEL_INSTALL_PROMOTION_LOCK.withLock {
+    val modelsDirPath = targetModelsDir.toPath()
+    if (Files.isSymbolicLink(modelsDirPath)) {
+        throw SecurityException("Refusing symbolic link targetModelsDir '${targetModelsDir.path}'.")
+    }
+    if (modelFile.path.isBlank()) {
+        throw SecurityException("Refusing blank modelFile path.")
+    }
+
+    val modelPath = modelFile.toPath()
+    if (modelPath.any { seg -> seg.toString() == ".." }) {
+        throw SecurityException("Rejected path traversal in modelFile '${modelFile.path}'.")
+    }
+    if (Files.isSymbolicLink(modelPath)) {
+        throw SecurityException("Refusing to purge symbolic link '${modelFile.path}'.")
+    }
+
+    val cleanFileName = validateStrictSingleGgufFileName(modelFile.name, allowPartSuffix = true)
+    val parentFile = modelFile.parentFile ?: modelFile.absoluteFile.parentFile
+        ?: throw SecurityException("Missing parent directory for '${modelFile.path}'.")
+    val parentPath = parentFile.toPath()
+    if (Files.isSymbolicLink(parentPath)) {
+        throw SecurityException("Refusing symbolic link parent directory '$parentPath'.")
+    }
+
+    if (!Files.exists(modelsDirPath, LinkOption.NOFOLLOW_LINKS)) {
+        val absModelsDir = modelsDirPath.toAbsolutePath().normalize()
+        val absParent = parentPath.toAbsolutePath().normalize()
+        if (absParent != absModelsDir) {
+            throw SecurityException(
+                "Refusing to purge '${modelFile.path}': outside targetModelsDir '${targetModelsDir.path}'."
+            )
+        }
+        return@withLock 0L
+    }
+
+    if (!Files.isDirectory(modelsDirPath, LinkOption.NOFOLLOW_LINKS)) {
+        throw SecurityException("targetModelsDir '${targetModelsDir.path}' is not a regular directory.")
+    }
+    if (!Files.exists(parentPath, LinkOption.NOFOLLOW_LINKS) ||
+        !Files.isDirectory(parentPath, LinkOption.NOFOLLOW_LINKS)
+    ) {
+        throw SecurityException(
+            "Refusing to purge '${modelFile.path}': parent directory does not match targetModelsDir."
+        )
+    }
+
+    val realModelsDir = modelsDirPath.toRealPath()
+    val realParentDir = parentPath.toRealPath()
+    if (realParentDir != realModelsDir) {
+        throw SecurityException(
+            "Refusing to purge '${modelFile.path}': confined strictly within '${targetModelsDir.path}'."
+        )
+    }
+
+    val uncanonicalChild = modelsDirPath.resolve(cleanFileName)
+    val canonicalTarget = realModelsDir.resolve(cleanFileName).normalize()
+    if (canonicalTarget.parent != realModelsDir) {
+        throw SecurityException("Resolved purge target '$canonicalTarget' escaped targetModelsDir.")
+    }
+    if (Files.isSymbolicLink(uncanonicalChild) || Files.isSymbolicLink(canonicalTarget)) {
+        throw SecurityException("Refusing to purge symbolic link '$cleanFileName'.")
+    }
+
+    var reclaimedBytes = 0L
+    if (Files.exists(canonicalTarget, LinkOption.NOFOLLOW_LINKS)) {
+        if (!Files.isRegularFile(canonicalTarget, LinkOption.NOFOLLOW_LINKS)) {
+            throw SecurityException("Refusing to purge non-regular file '$cleanFileName'.")
+        }
+        if (canonicalTarget.toRealPath(LinkOption.NOFOLLOW_LINKS).parent != realModelsDir) {
+            throw SecurityException("Real path of '$cleanFileName' escaped targetModelsDir.")
+        }
+        val sizeBytes = Files.size(canonicalTarget).coerceAtLeast(0L)
+        Files.delete(canonicalTarget)
+        reclaimedBytes += sizeBytes
+    }
+
+    if (cleanFileName.lowercase(Locale.US).endsWith(".gguf")) {
+        for (suffix in listOf(".part", ".bak")) {
+            val sibling = realModelsDir.resolve("$cleanFileName$suffix").normalize()
+            if (sibling.parent == realModelsDir &&
+                !Files.isSymbolicLink(sibling) &&
+                Files.isRegularFile(sibling, LinkOption.NOFOLLOW_LINKS)
+            ) {
+                val sibBytes = Files.size(sibling).coerceAtLeast(0L)
+                if (Files.deleteIfExists(sibling)) {
+                    reclaimedBytes += sibBytes
+                }
+            }
+        }
+    }
+
+    if (reclaimedBytes > 0L) {
+        fsyncDirectoryBestEffort(realModelsDir)
+    }
+    reclaimedBytes
+}
+
 /**
  * Android Model Manager combining:
  * - Endpoint & Hardware Pill (`models_endpoint_pill`), 4 Zero-Key Boot Recipe Cards (`models_recipe_*`),
@@ -726,6 +1218,13 @@ fun ModelManagerScreen(
     var isPairingInFlight by remember { mutableStateOf(false) }
     var localPairedEndpoint by remember(pairedEndpoint) { mutableStateOf(pairedEndpoint) }
     var recipeHintMessage by remember { mutableStateOf<String?>(null) }
+    var customSideloadedModels by remember { mutableStateOf<List<LocalSideloadedGgufSummary>>(emptyList()) }
+    var sideloadExpectedShaInput by remember { mutableStateOf("") }
+    var isSideloadingInFlight by remember { mutableStateOf(false) }
+    var sideloadOrPurgeStatus by remember { mutableStateOf<String?>(null) }
+    var sideloadOrPurgeIsError by remember { mutableStateOf(false) }
+    var pendingPurgeTarget by remember { mutableStateOf<PendingModelPurgeTarget?>(null) }
+    var localScanGeneration by remember { mutableStateOf(0) }
 
     // P0 #2: Authoritatively synchronize both AirGapNetworkController and AirGapTransferPolicyController.
     LaunchedEffect(airGapHardLock) {
@@ -782,10 +1281,11 @@ fun ModelManagerScreen(
         )
     }
 
-    LaunchedEffect(modelsDir) {
-        val scanned = withContext(Dispatchers.IO) {
+    LaunchedEffect(modelsDir, localScanGeneration) {
+        val (scannedCatalog, scannedCustom) = withContext(Dispatchers.IO) {
             val modelsDirPath = modelsDir.toPath()
-            AllPinnedModelCatalog.filter { it.downloadUrl.isNotBlank() }.associate { entry ->
+            val catalogFilenames = AllPinnedModelCatalog.map { it.filename }.toSet()
+            val catalogStates = AllPinnedModelCatalog.filter { it.downloadUrl.isNotBlank() }.associate { entry ->
                 val target = File(modelsDir, entry.filename)
                 val targetPath = target.toPath()
                 if (!Files.isSymbolicLink(modelsDirPath) && !Files.isSymbolicLink(targetPath)) {
@@ -809,8 +1309,98 @@ fun ModelManagerScreen(
                 }
                 entry.id to nextState
             }
+
+            val customEntries = mutableListOf<LocalSideloadedGgufSummary>()
+            if (!Files.isSymbolicLink(modelsDirPath) &&
+                Files.isDirectory(modelsDirPath, LinkOption.NOFOLLOW_LINKS)
+            ) {
+                runCatching {
+                    Files.newDirectoryStream(modelsDirPath).use { dirStream ->
+                        for (candidate in dirStream) {
+                            val name = candidate.fileName?.toString().orEmpty()
+                            if (name.startsWith(".") ||
+                                !name.lowercase(Locale.US).endsWith(".gguf") ||
+                                name in catalogFilenames ||
+                                Files.isSymbolicLink(candidate) ||
+                                !Files.isRegularFile(candidate, LinkOption.NOFOLLOW_LINKS)
+                            ) {
+                                continue
+                            }
+                            val size = runCatching { Files.size(candidate) }.getOrDefault(0L)
+                            val sha = runCatching { computeFileSha256Hex(candidate) }.getOrDefault("")
+                            customEntries.add(
+                                LocalSideloadedGgufSummary(
+                                    fileName = name,
+                                    sizeBytes = size,
+                                    sha256Hex = sha
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            catalogStates to customEntries.sortedBy { it.fileName.lowercase(Locale.US) }
         }
-        states.putAll(scanned)
+        states.clear()
+        states.putAll(scannedCatalog)
+        customSideloadedModels = scannedCustom
+    }
+
+    val sideloadDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { pickedUri: Uri? ->
+        if (pickedUri == null) return@rememberLauncherForActivityResult
+        val expectedShaSnapshot = sideloadExpectedShaInput.trim().takeIf { it.isNotEmpty() }
+        isSideloadingInFlight = true
+        sideloadOrPurgeIsError = false
+        sideloadOrPurgeStatus = "Verifying GGUF magic bytes & streaming local SHA-256 (0 B egress)…"
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                MODEL_INSTALL_WRITER_MUTEX.withLock {
+                    runCatching {
+                        val queriedDisplayName = runCatching {
+                            context.contentResolver.query(
+                                pickedUri,
+                                arrayOf(OpenableColumns.DISPLAY_NAME),
+                                null,
+                                null,
+                                null
+                            )?.use { cursor ->
+                                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
+                            }
+                        }.getOrNull()
+                        val safeFileName = extractSafeGgufPickerFileName(
+                            rawDisplayName = queriedDisplayName,
+                            fallbackUriLastSegment = pickedUri.lastPathSegment
+                        )
+                        val openedStream = context.contentResolver.openInputStream(pickedUri)
+                            ?: throw IOException("Unable to open selected document stream.")
+                        openedStream.use { stream ->
+                            sideloadLocalGgufStream(
+                                inputStream = stream,
+                                targetModelsDir = modelsDir,
+                                displayFileName = safeFileName,
+                                expectedSha256Hex = expectedShaSnapshot
+                            )
+                        }
+                    }
+                }
+            }
+            isSideloadingInFlight = false
+            result.onSuccess { receipt ->
+                SelfwareHaptics.milestoneVerified(view)
+                sideloadOrPurgeIsError = false
+                sideloadOrPurgeStatus =
+                    "Sideloaded ${receipt.fileName} (${formatBytes(receipt.sizeBytes)} · sha256 ${receipt.sha256Hex.take(16)}… · 0 B egress)"
+                localScanGeneration += 1
+                onModelsChanged()
+            }.onFailure { err ->
+                SelfwareHaptics.milestoneGuardrail(view)
+                sideloadOrPurgeIsError = true
+                sideloadOrPurgeStatus = "Blocked sideload: ${err.message ?: err.javaClass.simpleName}"
+            }
+        }
     }
 
     val compatById = remember(compatibilityReport) {
@@ -835,10 +1425,21 @@ fun ModelManagerScreen(
         }
     }
 
-    Column(
+    val opaqueModelsCanvas = SelfwareColors.Canvas.copy(alpha = 1f)
+    Surface(
+        color = opaqueModelsCanvas,
+        contentColor = SelfwareColors.TextPrimary,
         modifier = modifier
-            .imePadding()
+            .fillMaxSize()
+            .background(opaqueModelsCanvas)
+    ) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(opaqueModelsCanvas)
             .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
+            .imePadding()
             .padding(SelfwareMetrics.ScreenPadding),
         verticalArrangement = Arrangement.spacedBy(SelfwareMetrics.SectionSpacing)
     ) {
@@ -1122,8 +1723,178 @@ fun ModelManagerScreen(
                         onBlockedFailure = { reason ->
                             SelfwareHaptics.milestoneGuardrail(view)
                             states[entry.id] = ModelDownloadState.Failed(reason)
+                        },
+                        onRequestPurge = {
+                            val targetFile = File(modelsDir, entry.filename)
+                            val measuredBytes = runCatching {
+                                if (!Files.isSymbolicLink(targetFile.toPath()) &&
+                                    Files.isRegularFile(targetFile.toPath(), LinkOption.NOFOLLOW_LINKS)
+                                ) {
+                                    Files.size(targetFile.toPath())
+                                } else {
+                                    entry.approxSizeBytes
+                                }
+                            }.getOrDefault(entry.approxSizeBytes)
+                            pendingPurgeTarget = PendingModelPurgeTarget(
+                                catalogModelId = entry.id,
+                                displayName = entry.displayName,
+                                file = targetFile,
+                                sizeBytes = measuredBytes
+                            )
                         }
                     )
+                }
+            }
+        }
+
+        // 3B. Air-Gapped Local .gguf Sideload Picker & Custom Local Model Purge (`P1-2`, 0 B Egress)
+        Card(
+            colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+            border = BorderStroke(1.dp, SelfwareColors.Hairline),
+            shape = RoundedCornerShape(SelfwareMetrics.CardRadius),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("models_sideload_card")
+        ) {
+            Column(
+                modifier = Modifier.padding(SelfwareMetrics.CardPadding),
+                verticalArrangement = Arrangement.spacedBy(SelfwareMetrics.ElementSpacing)
+            ) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "AIR-GAPPED LOCAL .GGUF SIDELOAD",
+                        style = SelfwareTypography.SectionLabel,
+                        color = SelfwareColors.TextMuted,
+                        modifier = Modifier.align(Alignment.CenterVertically)
+                    )
+                    HonestStatusBadge(
+                        label = "0 B EGRESS · AIR-GAP READY",
+                        level = HonestStatusLevel.VERIFIED,
+                        modifier = Modifier.align(Alignment.CenterVertically)
+                    )
+                }
+                Text(
+                    text = "Import local .gguf weights from on-device storage or USB-C drive. Verifies 'GGUF' magic bytes, streams SHA-256 to an atomic .part file, and rejects symlinks/traversal with 0 B network egress.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SelfwareColors.TextSecondary
+                )
+                OutlinedTextField(
+                    value = sideloadExpectedShaInput,
+                    onValueChange = { sideloadExpectedShaInput = it },
+                    placeholder = {
+                        Text(
+                            "Optional expected SHA-256 (64-hex)",
+                            style = SelfwareTypography.MonoCode,
+                            color = SelfwareColors.TextMuted
+                        )
+                    },
+                    textStyle = SelfwareTypography.MonoCode.copy(color = SelfwareColors.TextPrimary),
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("models_sideload_expected_sha256_input")
+                )
+                Button(
+                    onClick = {
+                        SelfwareHaptics.tap(view)
+                        sideloadDocumentLauncher.launch(arrayOf("application/octet-stream", "*/*"))
+                    },
+                    enabled = !isSideloadingInFlight,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SelfwareColors.PhiAmber,
+                        contentColor = contrastContentColor(SelfwareColors.PhiAmber)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .m3TouchTarget()
+                        .testTag("models_sideload_gguf_button")
+                ) {
+                    Text(
+                        text = if (isSideloadingInFlight) "Verifying & Sideloading .gguf…" else "Sideload Local .gguf",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+
+                sideloadOrPurgeStatus?.let { statusText ->
+                    Text(
+                        text = statusText,
+                        style = SelfwareTypography.MonoCode,
+                        color = if (sideloadOrPurgeIsError) {
+                            HonestStatusLevel.BLOCKED.textColor()
+                        } else {
+                            HonestStatusLevel.VERIFIED.textColor()
+                        },
+                        modifier = Modifier.testTag("models_sideload_status_text")
+                    )
+                }
+
+                if (customSideloadedModels.isNotEmpty()) {
+                    Text(
+                        text = "SIDELOADED CUSTOM WEIGHTS (${customSideloadedModels.size})",
+                        style = SelfwareTypography.SectionLabel,
+                        color = SelfwareColors.TextMuted
+                    )
+                    customSideloadedModels.forEach { custom ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(SelfwareColors.PanelAlt, RoundedCornerShape(10.dp))
+                                .padding(12.dp)
+                                .testTag("models_custom_sideload_row_${custom.fileName}"),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = custom.fileName,
+                                    color = SelfwareColors.TextPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.align(Alignment.CenterVertically)
+                                )
+                                HonestStatusBadge(
+                                    label = "LOCAL GGUF · ${formatBytes(custom.sizeBytes)}",
+                                    level = HonestStatusLevel.INFO,
+                                    modifier = Modifier.align(Alignment.CenterVertically)
+                                )
+                            }
+                            if (custom.sha256Hex.isNotEmpty()) {
+                                Text(
+                                    text = "sha256: ${custom.sha256Hex.take(32)}…",
+                                    style = SelfwareTypography.MonoCode,
+                                    color = SelfwareColors.TextMuted
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    SelfwareHaptics.tap(view)
+                                    pendingPurgeTarget = PendingModelPurgeTarget(
+                                        catalogModelId = null,
+                                        displayName = custom.fileName,
+                                        file = File(modelsDir, custom.fileName),
+                                        sizeBytes = custom.sizeBytes
+                                    )
+                                },
+                                border = BorderStroke(1.dp, SelfwareColors.StatusBlocked.copy(alpha = 0.75f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .m3TouchTarget()
+                                    .testTag("model_purge_custom_btn_${custom.fileName}")
+                            ) {
+                                Text(
+                                    text = "Delete / Purge Model",
+                                    color = HonestStatusLevel.BLOCKED.textColor(),
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1254,6 +2025,24 @@ fun ModelManagerScreen(
                             onBlockedFailure = { reason ->
                                 SelfwareHaptics.milestoneGuardrail(view)
                                 states[entry.id] = ModelDownloadState.Failed(reason)
+                            },
+                            onRequestPurge = {
+                                val targetFile = File(modelsDir, entry.filename)
+                                val measuredBytes = runCatching {
+                                    if (!Files.isSymbolicLink(targetFile.toPath()) &&
+                                        Files.isRegularFile(targetFile.toPath(), LinkOption.NOFOLLOW_LINKS)
+                                    ) {
+                                        Files.size(targetFile.toPath())
+                                    } else {
+                                        entry.approxSizeBytes
+                                    }
+                                }.getOrDefault(entry.approxSizeBytes)
+                                pendingPurgeTarget = PendingModelPurgeTarget(
+                                    catalogModelId = entry.id,
+                                    displayName = entry.displayName,
+                                    file = targetFile,
+                                    sizeBytes = measuredBytes
+                                )
                             }
                         )
                     }
@@ -1261,19 +2050,115 @@ fun ModelManagerScreen(
             }
         }
     }
+    }
+
+    // P1-2: Delete / Purge Model Confirmation Dialog
+    pendingPurgeTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingPurgeTarget = null },
+            containerColor = SelfwareColors.Panel,
+            titleContentColor = SelfwareColors.TextPrimary,
+            textContentColor = SelfwareColors.TextSecondary,
+            modifier = Modifier.testTag("models_purge_confirm_dialog"),
+            title = {
+                Text(
+                    text = "Purge Local Model Weights?",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "${target.displayName} (${target.file.name} · ~${formatBytes(target.sizeBytes)})",
+                        style = SelfwareTypography.MonoCode,
+                        color = SelfwareColors.TextPrimary
+                    )
+                    Text(
+                        text = "Permanently deletes this local GGUF file from confined on-device model storage (0 B network egress). You can re-sideload or re-download it later.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SelfwareColors.TextSecondary
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingPurgeTarget = null },
+                    modifier = Modifier
+                        .m3TouchTarget()
+                        .testTag("models_purge_cancel_btn")
+                ) {
+                    Text("Cancel", color = SelfwareColors.TextSecondary)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingPurgeTarget = null
+                        scope.launch {
+                            val purgeOutcome = withContext(Dispatchers.IO) {
+                                MODEL_INSTALL_WRITER_MUTEX.withLock {
+                                    runCatching {
+                                        purgeInstalledModelFile(
+                                            modelFile = target.file,
+                                            targetModelsDir = modelsDir
+                                        )
+                                    }
+                                }
+                            }
+                            purgeOutcome.onSuccess { reclaimedBytes ->
+                                SelfwareHaptics.milestoneVerified(view)
+                                target.catalogModelId?.let { id ->
+                                    states[id] = ModelDownloadState.NotInstalled
+                                }
+                                sideloadOrPurgeIsError = false
+                                sideloadOrPurgeStatus =
+                                    "Purged ${target.file.name} · Reclaimed ${formatBytes(reclaimedBytes)}"
+                                localScanGeneration += 1
+                                onModelsChanged()
+                            }.onFailure { err ->
+                                SelfwareHaptics.milestoneGuardrail(view)
+                                sideloadOrPurgeIsError = true
+                                sideloadOrPurgeStatus =
+                                    "Blocked purge: ${err.message ?: err.javaClass.simpleName}"
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SelfwareColors.StatusBlocked,
+                        contentColor = contrastContentColor(SelfwareColors.StatusBlocked)
+                    ),
+                    modifier = Modifier
+                        .m3TouchTarget()
+                        .testTag("models_purge_confirm_btn")
+                ) {
+                    Text("Delete / Purge")
+                }
+            }
+        )
+    }
 
     // Pass C: Pair Desktop LAN Node Sheet (governed by AirGapNetworkController + AirGapTransferPolicyController + P0 #4 validator)
     if (showLanPairingSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+        val opaquePanel = SelfwareColors.Panel.copy(alpha = 1f)
         ModalBottomSheet(
             onDismissRequest = { showLanPairingSheet = false },
             sheetState = sheetState,
-            containerColor = SelfwareColors.Panel,
+            containerColor = opaquePanel,
             contentColor = SelfwareColors.TextPrimary
         ) {
+            Surface(
+                color = opaquePanel,
+                contentColor = SelfwareColors.TextPrimary,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(opaquePanel)
+            ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
                     .padding(horizontal = SelfwareMetrics.ScreenPadding, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -1379,6 +2264,7 @@ fun ModelManagerScreen(
                     )
                 }
             }
+            }
         }
     }
 }
@@ -1392,7 +2278,8 @@ private fun ModelDownloadActionArea(
     downloadBlocked: Boolean,
     modelsDir: File,
     onLaunchDownload: () -> Unit,
-    onBlockedFailure: (String) -> Unit
+    onBlockedFailure: (String) -> Unit,
+    onRequestPurge: (() -> Unit)? = null
 ) {
     when (state) {
         ModelDownloadState.NotInstalled -> {
@@ -1464,6 +2351,22 @@ private fun ModelDownloadActionArea(
                 style = SelfwareTypography.MonoCode,
                 color = SelfwareColors.TextMuted
             )
+            if (onRequestPurge != null) {
+                OutlinedButton(
+                    onClick = onRequestPurge,
+                    border = BorderStroke(1.dp, SelfwareColors.StatusBlocked.copy(alpha = 0.75f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .m3TouchTarget()
+                        .testTag("model_purge_btn_${entry.id}")
+                ) {
+                    Text(
+                        text = "Delete / Purge Model",
+                        color = HonestStatusLevel.BLOCKED.textColor(),
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            }
         }
 
         is ModelDownloadState.Failed -> {

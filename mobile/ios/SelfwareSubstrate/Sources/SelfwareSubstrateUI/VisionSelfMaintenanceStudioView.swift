@@ -29,6 +29,8 @@ public enum VisionStudioTokens {
     public static let zeroDiskZeroCloudNbsp: String = "0\u{00A0}B Disk · 0\u{00A0}B Cloud"
     public static let zeroDiskResidueNbsp: String = "0\u{00A0}B Disk Residue"
     public static let kvCache4BitLockedBadge: String = "4-bit KV Locked (GSQ Q4_0)"
+    public static let sandboxPreviewNoCactBadge: String = "SANDBOX PREVIEW (NO .CACT RUNTIME)"
+    public static let quarantinedUntrustedInputBadge: String = "Quarantined Untrusted Input"
     public static let quarantineOpenTag: String = "<UNTRUSTED_VISION_OCR>"
     public static let quarantineCloseTag: String = "</UNTRUSTED_VISION_OCR>"
     public static let privateLanMtlsEndpoint: String = "192.168.1.42:8443 (RFC-1918 mTLS)"
@@ -364,13 +366,42 @@ public enum VisionRoutingTier: String, CaseIterable, Codable, Identifiable, Hash
         }
     }
 
+    /// Honest default static posture (AGENTS.md Rule 3): without an attached live `.cact` runtime receipt,
+    /// static table routes render `.partial` rather than optimistic `.verified`.
     public var badgeLevel: HonestStatusBadge.Level {
+        honestBadgeLevel(hasLiveCactusRuntime: false)
+    }
+
+    public func honestBadgeLevel(hasLiveCactusRuntime: Bool) -> HonestStatusBadge.Level {
         switch self {
-        case .v0MirageUi22Mb: return .verified
-        case .v1OsOcr: return .info
-        case .v2OnDeviceVlm: return .verified
-        case .v2PrivateLanMtls: return .partial
+        case .v0MirageUi22Mb:
+            return hasLiveCactusRuntime ? .verified : .partial
+        case .v1OsOcr:
+            return .info
+        case .v2OnDeviceVlm:
+            return hasLiveCactusRuntime ? .verified : .partial
+        case .v2PrivateLanMtls:
+            return .partial
         }
+    }
+}
+
+/// Verifiable execution receipt attached only when a live on-device Cactus `.cact` vision archive ran.
+/// When absent (`nil`), all latency figures in the studio represent reference table budgets and render
+/// honestly as `.partial` / `"SANDBOX PREVIEW (NO .CACT RUNTIME)"` (`AGENTS.md` Rule 3).
+public struct VisionCactusRuntimeReceipt: Equatable, Hashable, Codable, Sendable {
+    public let archiveName: String
+    public let measuredPrepassMs: Int
+    public let weightsSha256Hex: String
+
+    public init(
+        archiveName: String,
+        measuredPrepassMs: Int,
+        weightsSha256Hex: String
+    ) {
+        self.archiveName = archiveName
+        self.measuredPrepassMs = max(1, measuredPrepassMs)
+        self.weightsSha256Hex = weightsSha256Hex
     }
 }
 
@@ -1359,6 +1390,7 @@ public struct VisionSelfMaintenanceStudioState: Equatable, Sendable, CustomStrin
     public var escalationConfig: VisionEscalationConfig
     public var selectedSafetyScenario: VisionSafetyScenario
     public var burnableZeroizeState: VisionBurnableZeroizeState
+    public var liveCactusRuntimeReceipt: VisionCactusRuntimeReceipt?
     public var statusBanner: String
 
     public init(
@@ -1369,7 +1401,8 @@ public struct VisionSelfMaintenanceStudioState: Equatable, Sendable, CustomStrin
         escalationConfig: VisionEscalationConfig = VisionEscalationConfig(),
         selectedSafetyScenario: VisionSafetyScenario = .screenshotPromptInjection,
         burnableZeroizeState: VisionBurnableZeroizeState = VisionBurnableZeroizeState(),
-        statusBanner: String = "Live Vision Studio ready · 16 programs · Mirage-UI 22 MB · \(VisionStudioTokens.zeroBytesCloudNbsp)"
+        liveCactusRuntimeReceipt: VisionCactusRuntimeReceipt? = nil,
+        statusBanner: String = "Live Vision Studio ready · 16 programs · Sandbox Preview (No .cact Runtime) · \(VisionStudioTokens.zeroBytesCloudNbsp)"
     ) {
         self.selectedTab = selectedTab
         self.domainFilter = domainFilter
@@ -1378,7 +1411,25 @@ public struct VisionSelfMaintenanceStudioState: Equatable, Sendable, CustomStrin
         self.escalationConfig = escalationConfig
         self.selectedSafetyScenario = selectedSafetyScenario
         self.burnableZeroizeState = burnableZeroizeState
+        self.liveCactusRuntimeReceipt = liveCactusRuntimeReceipt
         self.statusBanner = statusBanner
+    }
+
+    public var hasLiveCactusRuntime: Bool {
+        guard let receipt = liveCactusRuntimeReceipt else { return false }
+        let trimmed = receipt.archiveName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed.hasSuffix(".cact") && receipt.weightsSha256Hex.count == 64
+    }
+
+    public var runtimePostureBadgeLabel: String {
+        if let receipt = liveCactusRuntimeReceipt, hasLiveCactusRuntime {
+            return "LIVE .CACT RUNTIME · \(receipt.measuredPrepassMs) ms"
+        }
+        return VisionStudioTokens.sandboxPreviewNoCactBadge
+    }
+
+    public var runtimePostureBadgeLevel: HonestStatusBadge.Level {
+        hasLiveCactusRuntime ? .verified : .partial
     }
 
     public static func sampleDeterministicState(
@@ -1710,7 +1761,9 @@ public struct VisionSelfMaintenanceStudioView: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Text(
                         SelfwareBiDi.isolateTechnicalTokens(
-                            in: "Mirage-UI 22 MB (< 110 ms) · 4-bit KV Locked · \(VisionStudioTokens.zeroBytesCloudNbsp)"
+                            in: state.hasLiveCactusRuntime
+                                ? "Mirage-UI 22 MB (.cact Live) · 4-bit KV Locked · \(VisionStudioTokens.zeroBytesCloudNbsp)"
+                                : "Mirage-UI 22 MB (Ref. Table) · 4-bit KV Locked · \(VisionStudioTokens.zeroBytesCloudNbsp)"
                         )
                     )
                     .font(.caption.monospaced())
@@ -1738,8 +1791,16 @@ public struct VisionSelfMaintenanceStudioView: View {
                 }
             }
 
-            if dynamicTypeSize.isAccessibilitySize {
-                HonestStatusBadge(VisionStudioTokens.zeroBytesCloudNbsp, level: .verified)
+            V44PillFlowLayout(horizontalSpacing: 8, verticalSpacing: 6) {
+                HonestStatusBadge(
+                    state.runtimePostureBadgeLabel,
+                    level: state.runtimePostureBadgeLevel
+                )
+                .accessibilityIdentifier("vsm_runtime_posture_badge")
+
+                if dynamicTypeSize.isAccessibilitySize {
+                    HonestStatusBadge(VisionStudioTokens.zeroBytesCloudNbsp, level: .verified)
+                }
             }
 
             if state.isActiveProgramBurnable {
@@ -1847,8 +1908,8 @@ public struct VisionSelfMaintenanceStudioView: View {
         VStack(alignment: .leading, spacing: 10) {
             sectionHeaderRow(
                 title: "16 Real-Life Vision Programs",
-                badge: "Mirage-UI < 110 ms",
-                badgeLevel: .verified
+                badge: state.runtimePostureBadgeLabel,
+                badgeLevel: state.runtimePostureBadgeLevel
             )
 
             // Domain Filter Chips
@@ -1963,8 +2024,10 @@ public struct VisionSelfMaintenanceStudioView: View {
         return VStack(alignment: .leading, spacing: 12) {
             sectionHeaderRow(
                 title: program.title,
-                badge: decision.route.displayLabel,
-                badgeLevel: decision.route.badgeLevel
+                badge: state.hasLiveCactusRuntime
+                    ? decision.route.displayLabel
+                    : "\(decision.route.displayLabel) · PREVIEW",
+                badgeLevel: decision.route.honestBadgeLevel(hasLiveCactusRuntime: state.hasLiveCactusRuntime)
             )
 
             Text(program.summary)
@@ -2044,11 +2107,13 @@ public struct VisionSelfMaintenanceStudioView: View {
                 }
             }
 
-            // Mirage-UI < 110 ms Mask Classes
+            // Mirage-UI Mask Classes (honestly labeled as reference table when no .cact runtime receipt is attached)
             VStack(alignment: .leading, spacing: 6) {
                 Text(
                     SelfwareBiDi.isolateTechnicalTokens(
-                        in: "Mirage-UI Mask Classes (\(program.mirageEstimatedMs) ms < 110 ms)"
+                        in: state.hasLiveCactusRuntime
+                            ? "Mirage-UI Mask Classes (\(state.liveCactusRuntimeReceipt?.measuredPrepassMs ?? program.mirageEstimatedMs) ms Measured .cact)"
+                            : "Mirage-UI Mask Classes (Est. \(program.mirageEstimatedMs) ms Table · Sandbox Preview)"
                     )
                 )
                 .font(.caption.weight(.bold))
@@ -2152,8 +2217,8 @@ public struct VisionSelfMaintenanceStudioView: View {
         return VStack(alignment: .leading, spacing: 12) {
             sectionHeaderRow(
                 title: "3-Tier Vision Escalation Simulator",
-                badge: decision.route.displayLabel,
-                badgeLevel: decision.route.badgeLevel
+                badge: state.runtimePostureBadgeLabel,
+                badgeLevel: state.runtimePostureBadgeLevel
             )
 
             Text("Active Program: \(state.activeProgram.title)")
@@ -2270,9 +2335,17 @@ public struct VisionSelfMaintenanceStudioView: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 V44PillFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                    HonestStatusBadge("Mirage \(decision.miragePrepassMs) ms", level: .verified)
+                    if let receipt = state.liveCactusRuntimeReceipt, state.hasLiveCactusRuntime {
+                        HonestStatusBadge("Measured \(receipt.measuredPrepassMs) ms (.cact)", level: .verified)
+                    } else {
+                        HonestStatusBadge("Est. \(decision.miragePrepassMs) ms (Static Table)", level: .partial)
+                        HonestStatusBadge(VisionStudioTokens.sandboxPreviewNoCactBadge, level: .partial)
+                    }
                     HonestStatusBadge("\(decision.effectiveRamMb) MB RAM", level: .info)
-                    HonestStatusBadge(decision.kvPrecision.badgeLabel, level: .verified)
+                    HonestStatusBadge(
+                        decision.kvPrecision.badgeLabel,
+                        level: state.hasLiveCactusRuntime ? .verified : .partial
+                    )
                     HonestStatusBadge(VisionStudioTokens.zeroBytesCloudNbsp, level: .verified)
                 }
 
@@ -2383,11 +2456,11 @@ public struct VisionSelfMaintenanceStudioView: View {
             .background(SelfwarePalette.panelAlt)
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-            // Mandatory <UNTRUSTED_VISION_OCR> Quarantine Fence
+            // Mandatory <UNTRUSTED_VISION_OCR> Quarantine Fence (sanitized badge label in UI)
             VStack(alignment: .leading, spacing: 6) {
                 sectionHeaderRow(
                     title: "Quarantine Fence",
-                    badge: VisionStudioTokens.quarantineOpenTag,
+                    badge: VisionStudioTokens.quarantinedUntrustedInputBadge,
                     badgeLevel: .partial
                 )
                 Text(SelfwareBiDi.isolateTechnicalTokens(in: decision.quarantinedOcrEnvelope))

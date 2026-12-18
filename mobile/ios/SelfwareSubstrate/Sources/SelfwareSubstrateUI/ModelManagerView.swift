@@ -3,9 +3,97 @@ import Darwin
 import Foundation
 import SelfwareCoreBridge
 import SwiftUI
+import UniformTypeIdentifiers
 #if canImport(UIKit)
 import UIKit
 #endif
+
+/// Typed fail-closed errors for Air-Gapped local `.gguf` sideloading and confined model purging (`P1-2`).
+public enum ModelSideloadPurgeError: Error, LocalizedError, Equatable, Sendable {
+    case invalidFileUrl(String)
+    case invalidGgufFilename(String)
+    case symlinkRejected(String)
+    case invalidModelsDirectory(String)
+    case sourceEqualsDestination(String)
+    case unreadableSource(String, errno: Int32)
+    case nonRegularFile(String)
+    case invalidGgufMagic(String)
+    case invalidExpectedSha256Format(String)
+    case sha256Mismatch(expected: String, actual: String)
+    case stagingWriteFailed(String, errno: Int32)
+    case backupExclusionFailed(String)
+    case pathOutsideModelsDirectory(String)
+    case modelFileNotFound(String)
+    case unlinkFailed(String, errno: Int32)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidFileUrl(let raw):
+            return "Blocked local model operation: expected file URL, got '\(raw)'."
+        case .invalidGgufFilename(let name):
+            return "Blocked sideload: '\(name)' must be a regular '.gguf' filename without traversal characters."
+        case .symlinkRejected(let name):
+            return "Blocked local model operation: symbolic links are strictly forbidden ('\(name)')."
+        case .invalidModelsDirectory(let path):
+            return "Blocked local model operation: invalid models directory '\(path)'."
+        case .sourceEqualsDestination(let name):
+            return "Blocked sideload: source file '\(name)' already points to the destination path."
+        case .unreadableSource(let name, let code):
+            return "Blocked sideload: unable to open '\(name)' with O_NOFOLLOW (errno \(code))."
+        case .nonRegularFile(let name):
+            return "Blocked local model operation: '\(name)' is not a regular file."
+        case .invalidGgufMagic(let name):
+            return "Blocked sideload: '\(name)' failed 4-byte 'GGUF' magic header verification."
+        case .invalidExpectedSha256Format(let raw):
+            return "Blocked sideload: expected SHA-256 '\(raw)' is not a valid 64-character hex digest."
+        case .sha256Mismatch(let expected, let actual):
+            return "Blocked sideload: SHA-256 mismatch (expected \(expected.prefix(16))…, observed \(actual.prefix(16))…)."
+        case .stagingWriteFailed(let name, let code):
+            return "Sideload staging write failed for '\(name)' (errno \(code))."
+        case .backupExclusionFailed(let name):
+            return "Sideload failed: measured isExcludedFromBackup returned false for '\(name)'."
+        case .pathOutsideModelsDirectory(let path):
+            return "Blocked model purge: path '\(path)' escapes confined models directory."
+        case .modelFileNotFound(let name):
+            return "Model purge failed: '\(name)' does not exist in models directory."
+        case .unlinkFailed(let name, let code):
+            return "Model purge failed to unlink '\(name)' (errno \(code))."
+        }
+    }
+}
+
+/// Verified receipt returned after sideloading a local `.gguf` weight file with `0 B` network egress (`P1-2`).
+public struct SideloadedModelReceipt: Identifiable, Equatable, Sendable {
+    public var id: String { filename }
+    public let filename: String
+    public let destinationURL: URL
+    public let sizeBytes: UInt64
+    public let sha256Hex: String
+    public let matchedCatalogModelId: String?
+    public let sha256VerifiedAgainstExpected: Bool
+    public let isExcludedFromBackup: Bool
+    public let networkEgressBytes: UInt64
+
+    public init(
+        filename: String,
+        destinationURL: URL,
+        sizeBytes: UInt64,
+        sha256Hex: String,
+        matchedCatalogModelId: String? = nil,
+        sha256VerifiedAgainstExpected: Bool,
+        isExcludedFromBackup: Bool,
+        networkEgressBytes: UInt64 = 0
+    ) {
+        self.filename = filename
+        self.destinationURL = destinationURL
+        self.sizeBytes = sizeBytes
+        self.sha256Hex = sha256Hex
+        self.matchedCatalogModelId = matchedCatalogModelId
+        self.sha256VerifiedAgainstExpected = sha256VerifiedAgainstExpected
+        self.isExcludedFromBackup = isExcludedFromBackup
+        self.networkEgressBytes = networkEgressBytes
+    }
+}
 
 /// Descriptor for a locally installable GGUF model in Selfware's mobile cohort.
 public struct MobileModelCatalogItem: Identifiable, Equatable, Sendable {
@@ -299,12 +387,18 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
     @Published public private(set) var states: [String: ModelInstallState] = [:]
     /// Holds install states for extended cohorts (`medGemmaCohort`) without altering `states.count`.
     @Published public private(set) var extendedStates: [String: ModelInstallState] = [:]
+    /// Holds receipts for custom sideloaded `.gguf` weights outside the pinned catalog without altering `states.count`.
+    @Published public private(set) var customSideloadedModels: [SideloadedModelReceipt] = []
+    @Published public var lastSideloadReceipt: SideloadedModelReceipt? = nil
+    @Published public var lastPurgedBytesReceipt: String? = nil
+    @Published public var lastSideloadOrPurgeError: String? = nil
 
     /// Invoked on the main actor immediately after a model finishes downloading and passes SHA-256 verification.
     public var onModelInstalled: ((String) -> Void)?
 
     public let transferPolicy: AirGapTransferPolicyController
     public let networkController: AirGapNetworkController
+    public var modelsDirectoryURL: URL { modelsDirectory }
 
     private let modelsDirectory: URL
     private let enforcesTransferPolicyGate: Bool
@@ -1184,6 +1278,539 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
             onModelInstalled?(modelId)
         }
     }
+
+    // MARK: - P1-2: Air-Gapped Local `.gguf` Sideloading (`0 B` Egress) & Confined Model Purging
+
+    private nonisolated static func normalizeCanonicalPosixPath(_ raw: String) -> String {
+        var out = raw
+        while out.count > 1 && out.hasSuffix("/") {
+            out.removeLast()
+        }
+        return out
+    }
+
+    private nonisolated static func resolveRealPathString(at path: String) -> String? {
+        guard let cPtr = Darwin.realpath(path, nil) else {
+            return nil
+        }
+        defer { Darwin.free(cPtr) }
+        return normalizeCanonicalPosixPath(String(cString: cPtr))
+    }
+
+    private nonisolated static func isValidHexDigest64(_ raw: String) -> Bool {
+        guard raw.count == 64 else { return false }
+        return raw.allSatisfy { ch in
+            ch.isASCII && (ch.isNumber || ("a"..."f").contains(ch) || ("A"..."F").contains(ch))
+        }
+    }
+
+    private nonisolated static func writeAllBytes(
+        fd: Int32,
+        buffer: UnsafeRawBufferPointer,
+        filename: String
+    ) throws {
+        guard let base = buffer.baseAddress, buffer.count > 0 else { return }
+        var offset = 0
+        while offset < buffer.count {
+            let written = Darwin.write(fd, base.advanced(by: offset), buffer.count - offset)
+            if written > 0 {
+                offset += written
+            } else if written < 0 && errno == EINTR {
+                continue
+            } else {
+                throw ModelSideloadPurgeError.stagingWriteFailed(filename, errno: errno)
+            }
+        }
+    }
+
+    public nonisolated static func formatByteCount(_ bytes: UInt64) -> String {
+        if bytes >= 1024 * 1024 * 1024 {
+            return String(format: "%.2f GiB (%llu B)", Double(bytes) / Double(1024 * 1024 * 1024), bytes)
+        } else if bytes >= 1024 * 1024 {
+            return String(format: "%.1f MiB (%llu B)", Double(bytes) / Double(1024 * 1024), bytes)
+        } else if bytes >= 1024 {
+            return String(format: "%.1f KiB (%llu B)", Double(bytes) / 1024.0, bytes)
+        }
+        return "\(bytes) B"
+    }
+
+    /// Sideloads a local `.gguf` weight file into `modelsDirectory` with `0 B` network egress (permitted even under Air-Gap Hard Lock).
+    /// - Verifies 4-byte `"GGUF"` magic header (`0x47, 0x47, 0x55, 0x46`)
+    /// - Rejects live & dangling symlinks via `URLResourceValues.isSymbolicLink`, `lstat(2)`, and `open(O_NOFOLLOW)`
+    /// - Computes single-pass streaming SHA-256 over the opened descriptor (eliminating source TOCTOU)
+    /// - Atomically stages, `fsync`s, and renames into `modelsDirectory`
+    /// - Sets and measures `isExcludedFromBackup = true`
+    public nonisolated static func sideloadLocalGgufFile(
+        from sourceURL: URL,
+        into modelsDirectory: URL,
+        expectedSha256Hex: String? = nil
+    ) throws -> SideloadedModelReceipt {
+        guard sourceURL.isFileURL else {
+            throw ModelSideloadPurgeError.invalidFileUrl(sourceURL.absoluteString)
+        }
+        guard modelsDirectory.isFileURL else {
+            throw ModelSideloadPurgeError.invalidFileUrl(modelsDirectory.absoluteString)
+        }
+
+        let rawFilename = sourceURL.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawFilename.isEmpty,
+              rawFilename != ".",
+              rawFilename != "..",
+              !rawFilename.hasPrefix("."),
+              !rawFilename.contains("/"),
+              !rawFilename.contains("\\"),
+              !rawFilename.contains("\0"),
+              rawFilename.count > 5,
+              rawFilename.lowercased().hasSuffix(".gguf")
+        else {
+            throw ModelSideloadPurgeError.invalidGgufFilename(rawFilename)
+        }
+
+        let normalizedExpectedSha: String?
+        if let rawExpected = expectedSha256Hex?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawExpected.isEmpty
+        {
+            guard isValidHexDigest64(rawExpected) else {
+                throw ModelSideloadPurgeError.invalidExpectedSha256Format(rawExpected)
+            }
+            normalizedExpectedSha = rawExpected.lowercased()
+        } else {
+            normalizedExpectedSha = nil
+        }
+
+        guard !isSymbolicLink(at: sourceURL) else {
+            throw ModelSideloadPurgeError.symlinkRejected(sourceURL.lastPathComponent)
+        }
+        guard !isSymbolicLink(at: modelsDirectory) else {
+            throw ModelSideloadPurgeError.symlinkRejected(modelsDirectory.lastPathComponent)
+        }
+
+        _ = try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: modelsDirectory)
+        var dirStat = Darwin.stat()
+        guard !isSymbolicLink(at: modelsDirectory),
+              Darwin.lstat(modelsDirectory.path, &dirStat) == 0,
+              (dirStat.st_mode & S_IFMT) == S_IFDIR
+        else {
+            throw ModelSideloadPurgeError.invalidModelsDirectory(modelsDirectory.path)
+        }
+
+        let destURL = modelsDirectory.appendingPathComponent(rawFilename, isDirectory: false)
+        guard destURL.deletingLastPathComponent().standardizedFileURL.path == modelsDirectory.standardizedFileURL.path else {
+            throw ModelSideloadPurgeError.invalidGgufFilename(rawFilename)
+        }
+
+        return try ModelWriterLockTable.withExclusivePathLock(for: destURL) {
+            guard !isSymbolicLink(at: sourceURL) else {
+                throw ModelSideloadPurgeError.symlinkRejected(sourceURL.lastPathComponent)
+            }
+            guard !isSymbolicLink(at: destURL) else {
+                throw ModelSideloadPurgeError.symlinkRejected(destURL.lastPathComponent)
+            }
+
+            let srcFd = Darwin.open(sourceURL.path, O_RDONLY | O_NOFOLLOW)
+            if srcFd < 0 {
+                let code = errno
+                if code == ELOOP {
+                    throw ModelSideloadPurgeError.symlinkRejected(sourceURL.lastPathComponent)
+                }
+                throw ModelSideloadPurgeError.unreadableSource(sourceURL.lastPathComponent, errno: code)
+            }
+            defer { _ = Darwin.close(srcFd) }
+
+            var srcStat = Darwin.stat()
+            guard Darwin.fstat(srcFd, &srcStat) == 0 else {
+                throw ModelSideloadPurgeError.unreadableSource(sourceURL.lastPathComponent, errno: errno)
+            }
+            guard (srcStat.st_mode & S_IFMT) == S_IFREG else {
+                throw ModelSideloadPurgeError.nonRegularFile(sourceURL.lastPathComponent)
+            }
+            guard srcStat.st_size >= 4 else {
+                throw ModelSideloadPurgeError.invalidGgufMagic(sourceURL.lastPathComponent)
+            }
+
+            var existingDestStat = Darwin.stat()
+            if Darwin.lstat(destURL.path, &existingDestStat) == 0 {
+                if (existingDestStat.st_mode & S_IFMT) == S_IFLNK {
+                    throw ModelSideloadPurgeError.symlinkRejected(destURL.lastPathComponent)
+                }
+                guard (existingDestStat.st_mode & S_IFMT) == S_IFREG else {
+                    throw ModelSideloadPurgeError.nonRegularFile(destURL.lastPathComponent)
+                }
+                if existingDestStat.st_dev == srcStat.st_dev && existingDestStat.st_ino == srcStat.st_ino {
+                    throw ModelSideloadPurgeError.sourceEqualsDestination(destURL.lastPathComponent)
+                }
+            }
+
+            let stagedURL = modelsDirectory.appendingPathComponent(
+                ".\(rawFilename).sideload.\(UUID().uuidString).part",
+                isDirectory: false
+            )
+            let backupURL = destURL.appendingPathExtension("bak")
+            guard !isSymbolicLink(at: stagedURL), !isSymbolicLink(at: backupURL) else {
+                throw ModelSideloadPurgeError.symlinkRejected(rawFilename)
+            }
+
+            let stagedFd = Darwin.open(stagedURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+            guard stagedFd >= 0 else {
+                let code = errno
+                if code == ELOOP {
+                    throw ModelSideloadPurgeError.symlinkRejected(stagedURL.lastPathComponent)
+                }
+                throw ModelSideloadPurgeError.stagingWriteFailed(rawFilename, errno: code)
+            }
+
+            var stagedClosed = false
+            var hadDurableBackup = false
+            var promotionAttempted = false
+
+            do {
+                let chunkCapacity = 1024 * 1024
+                var buffer = [UInt8](repeating: 0, count: chunkCapacity)
+                var headerBytes: [UInt8] = []
+                headerBytes.reserveCapacity(4)
+                var hasher = SHA256()
+                var totalBytes: UInt64 = 0
+
+                while true {
+                    let readCount: Int = buffer.withUnsafeMutableBytes { rawBuf in
+                        guard let ptr = rawBuf.baseAddress else { return 0 }
+                        return Darwin.read(srcFd, ptr, chunkCapacity)
+                    }
+                    if readCount > 0 {
+                        if headerBytes.count < 4 {
+                            let needed = min(4 - headerBytes.count, readCount)
+                            headerBytes.append(contentsOf: buffer[0..<needed])
+                            if headerBytes.count == 4 && headerBytes != [0x47, 0x47, 0x55, 0x46] {
+                                throw ModelSideloadPurgeError.invalidGgufMagic(rawFilename)
+                            }
+                        }
+                        try buffer.withUnsafeBytes { rawBuf in
+                            let slice = UnsafeRawBufferPointer(rebasing: rawBuf[0..<readCount])
+                            hasher.update(bufferPointer: slice)
+                            try writeAllBytes(fd: stagedFd, buffer: slice, filename: rawFilename)
+                        }
+                        totalBytes += UInt64(readCount)
+                    } else if readCount == 0 {
+                        break
+                    } else if errno == EINTR {
+                        continue
+                    } else {
+                        throw ModelSideloadPurgeError.unreadableSource(rawFilename, errno: errno)
+                    }
+                }
+
+                guard headerBytes == [0x47, 0x47, 0x55, 0x46], totalBytes >= 4 else {
+                    throw ModelSideloadPurgeError.invalidGgufMagic(rawFilename)
+                }
+                guard totalBytes == UInt64(max(0, srcStat.st_size)) else {
+                    throw ModelSideloadPurgeError.stagingWriteFailed(rawFilename, errno: EIO)
+                }
+
+                if Darwin.fcntl(stagedFd, F_FULLFSYNC) != 0 {
+                    let code = errno
+                    if code != ENOTSUP && code != EINVAL {
+                        throw ModelSideloadPurgeError.stagingWriteFailed(rawFilename, errno: code)
+                    }
+                }
+                if Darwin.fsync(stagedFd) != 0 {
+                    throw ModelSideloadPurgeError.stagingWriteFailed(rawFilename, errno: errno)
+                }
+                _ = Darwin.close(stagedFd)
+                stagedClosed = true
+
+                let computedSha256 = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                if let expected = normalizedExpectedSha,
+                   computedSha256.caseInsensitiveCompare(expected) != .orderedSame
+                {
+                    deleteRegularFileNoFollow(at: stagedURL)
+                    throw ModelSideloadPurgeError.sha256Mismatch(expected: expected, actual: computedSha256)
+                }
+
+                hadDurableBackup = try stageDurableBackupCopy(
+                    of: destURL,
+                    to: backupURL,
+                    in: modelsDirectory
+                )
+                promotionAttempted = true
+                try atomicRenameRegularFile(from: stagedURL, to: destURL)
+
+                var finalStat = Darwin.stat()
+                guard !isSymbolicLink(at: destURL),
+                      Darwin.lstat(destURL.path, &finalStat) == 0,
+                      (finalStat.st_mode & S_IFMT) == S_IFREG,
+                      UInt64(max(0, finalStat.st_size)) == totalBytes
+                else {
+                    throw ModelSideloadPurgeError.stagingWriteFailed(rawFilename, errno: EIO)
+                }
+
+                try fsyncRegularFile(at: destURL)
+                try fsyncDirectory(at: modelsDirectory)
+                if hadDurableBackup {
+                    deleteRegularFileNoFollow(at: backupURL)
+                    try? fsyncDirectory(at: modelsDirectory)
+                    hadDurableBackup = false
+                }
+
+                let measuredExcluded = try SelfwareKeychainVaultKey.applyAndMeasureBackupExclusion(at: destURL)
+                guard measuredExcluded else {
+                    throw ModelSideloadPurgeError.backupExclusionFailed(rawFilename)
+                }
+
+                let catalogMatch = MobileModelCatalogItem.allCatalogItems.first(where: { $0.filename == rawFilename })
+                let verifiedAgainstExpected: Bool = {
+                    if normalizedExpectedSha != nil {
+                        return true
+                    }
+                    if let catalogMatch {
+                        return isExpectedSha256Matched(
+                            expectedSha256: catalogMatch.expectedSha256,
+                            actualSha256Hex: computedSha256
+                        )
+                    }
+                    return false
+                }()
+
+                return SideloadedModelReceipt(
+                    filename: rawFilename,
+                    destinationURL: destURL,
+                    sizeBytes: totalBytes,
+                    sha256Hex: computedSha256,
+                    matchedCatalogModelId: catalogMatch?.id,
+                    sha256VerifiedAgainstExpected: verifiedAgainstExpected,
+                    isExcludedFromBackup: measuredExcluded,
+                    networkEgressBytes: 0
+                )
+            } catch {
+                if !stagedClosed {
+                    _ = Darwin.close(stagedFd)
+                }
+                deleteRegularFileNoFollow(at: stagedURL)
+                if hadDurableBackup {
+                    if promotionAttempted {
+                        _ = restoreDurableBackupCopy(
+                            from: backupURL,
+                            to: destURL,
+                            in: modelsDirectory
+                        )
+                    } else {
+                        deleteRegularFileNoFollow(at: backupURL)
+                    }
+                } else if promotionAttempted {
+                    deleteRegularFileNoFollow(at: destURL)
+                }
+                throw error
+            }
+        }
+    }
+
+    /// Safely purges an installed model weight file strictly confined inside `modelsDirectory` (`P1-2`).
+    /// Refuses parent traversal (`..`), sibling prefix escapes, symlinks (leaf or intermediate), and non-regular files,
+    /// unlinks the weight file, `fsync`s the directory, and returns exact reclaimed bytes.
+    @discardableResult
+    public nonisolated static func purgeInstalledModel(
+        at modelURL: URL,
+        within modelsDirectory: URL
+    ) throws -> UInt64 {
+        guard modelURL.isFileURL else {
+            throw ModelSideloadPurgeError.invalidFileUrl(modelURL.absoluteString)
+        }
+        guard modelsDirectory.isFileURL else {
+            throw ModelSideloadPurgeError.invalidFileUrl(modelsDirectory.absoluteString)
+        }
+
+        let rawComponents = modelURL.pathComponents
+        if rawComponents.contains("..") {
+            throw ModelSideloadPurgeError.pathOutsideModelsDirectory(modelURL.path)
+        }
+        let leafName = modelURL.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !leafName.isEmpty, leafName != ".", leafName != ".." else {
+            throw ModelSideloadPurgeError.pathOutsideModelsDirectory(modelURL.path)
+        }
+
+        guard !isSymbolicLink(at: modelsDirectory) else {
+            throw ModelSideloadPurgeError.symlinkRejected(modelsDirectory.lastPathComponent)
+        }
+
+        var dirStat = Darwin.stat()
+        guard Darwin.lstat(modelsDirectory.path, &dirStat) == 0,
+              (dirStat.st_mode & S_IFMT) == S_IFDIR,
+              let canonicalModelsDir = resolveRealPathString(at: modelsDirectory.path)
+        else {
+            throw ModelSideloadPurgeError.invalidModelsDirectory(modelsDirectory.path)
+        }
+
+        // Check symlink on the un-canonicalized target BEFORE resolving parent realpath!
+        if isSymbolicLink(at: modelURL) {
+            throw ModelSideloadPurgeError.symlinkRejected(leafName)
+        }
+
+        let parentURL = modelURL.deletingLastPathComponent()
+        if isSymbolicLink(at: parentURL) {
+            throw ModelSideloadPurgeError.symlinkRejected(parentURL.lastPathComponent)
+        }
+
+        // Verify lexical parent before realpath so `modelsDir/sub/../../outside` or symlinked intermediate dirs cannot slip past.
+        guard let canonicalParent = resolveRealPathString(at: parentURL.path) else {
+            // Distinguish nonexistent parent outside `modelsDirectory` vs missing file inside `modelsDirectory`
+            let standardizedParent = normalizeCanonicalPosixPath(parentURL.standardizedFileURL.path)
+            let standardizedModels = normalizeCanonicalPosixPath(modelsDirectory.standardizedFileURL.path)
+            if standardizedParent != standardizedModels && !standardizedParent.hasPrefix(standardizedModels + "/") {
+                throw ModelSideloadPurgeError.pathOutsideModelsDirectory(modelURL.path)
+            }
+            throw ModelSideloadPurgeError.modelFileNotFound(leafName)
+        }
+
+        let isInsideModelsDir = (canonicalParent == canonicalModelsDir)
+            || canonicalParent.hasPrefix(canonicalModelsDir + "/")
+        guard isInsideModelsDir else {
+            throw ModelSideloadPurgeError.pathOutsideModelsDirectory(modelURL.path)
+        }
+
+        // Walk any nested subdirectories under `canonicalModelsDir` to ensure zero intermediate symlinks.
+        if canonicalParent != canonicalModelsDir {
+            let relSuffix = String(canonicalParent.dropFirst(canonicalModelsDir.count + 1))
+            var walkPath = canonicalModelsDir
+            for segment in relSuffix.split(separator: "/") {
+                walkPath += "/\(segment)"
+                if isSymbolicLink(at: URL(fileURLWithPath: walkPath)) {
+                    throw ModelSideloadPurgeError.symlinkRejected(String(segment))
+                }
+            }
+        }
+
+        let canonicalTargetPath = "\(canonicalParent)/\(leafName)"
+        guard canonicalTargetPath != canonicalModelsDir else {
+            throw ModelSideloadPurgeError.pathOutsideModelsDirectory(modelURL.path)
+        }
+
+        let canonicalTargetURL = URL(fileURLWithPath: canonicalTargetPath, isDirectory: false)
+        return try ModelWriterLockTable.withExclusivePathLock(for: canonicalTargetURL) {
+            guard !isSymbolicLink(at: canonicalTargetURL) else {
+                throw ModelSideloadPurgeError.symlinkRejected(leafName)
+            }
+
+            var targetStat = Darwin.stat()
+            guard Darwin.lstat(canonicalTargetPath, &targetStat) == 0 else {
+                let code = errno
+                if code == ENOENT {
+                    throw ModelSideloadPurgeError.modelFileNotFound(leafName)
+                }
+                throw ModelSideloadPurgeError.unlinkFailed(leafName, errno: code)
+            }
+            if (targetStat.st_mode & S_IFMT) == S_IFLNK {
+                throw ModelSideloadPurgeError.symlinkRejected(leafName)
+            }
+            guard (targetStat.st_mode & S_IFMT) == S_IFREG else {
+                throw ModelSideloadPurgeError.nonRegularFile(leafName)
+            }
+
+            let probeFd = Darwin.open(canonicalTargetPath, O_RDONLY | O_NOFOLLOW)
+            if probeFd < 0 {
+                let code = errno
+                if code == ELOOP {
+                    throw ModelSideloadPurgeError.symlinkRejected(leafName)
+                }
+            } else {
+                var fdStat = Darwin.stat()
+                let fstatOk = (Darwin.fstat(probeFd, &fdStat) == 0)
+                _ = Darwin.close(probeFd)
+                guard fstatOk,
+                      (fdStat.st_mode & S_IFMT) == S_IFREG,
+                      fdStat.st_dev == targetStat.st_dev,
+                      fdStat.st_ino == targetStat.st_ino
+                else {
+                    throw ModelSideloadPurgeError.nonRegularFile(leafName)
+                }
+            }
+
+            let reclaimedBytes = UInt64(max(0, targetStat.st_size))
+            guard Darwin.unlink(canonicalTargetPath) == 0 else {
+                throw ModelSideloadPurgeError.unlinkFailed(leafName, errno: errno)
+            }
+            try? fsyncDirectory(at: URL(fileURLWithPath: canonicalParent, isDirectory: true))
+            return reclaimedBytes
+        }
+    }
+
+    /// Applies a completed `SideloadedModelReceipt` to observable catalog or custom-sideloaded install states.
+    public func applySideloadedReceipt(_ receipt: SideloadedModelReceipt) {
+        if let catalogItem = MobileModelCatalogItem.allCatalogItems.first(where: { $0.filename == receipt.filename }) {
+            setState(
+                .installed(
+                    sha256Hex: receipt.sha256Hex,
+                    matchesExpected: receipt.sha256VerifiedAgainstExpected
+                ),
+                forModelId: catalogItem.id
+            )
+            if receipt.sha256VerifiedAgainstExpected {
+                onModelInstalled?(catalogItem.id)
+            }
+        } else {
+            customSideloadedModels.removeAll { $0.filename == receipt.filename }
+            customSideloadedModels.insert(receipt, at: 0)
+        }
+        lastSideloadReceipt = receipt
+        lastSideloadOrPurgeError = nil
+    }
+
+    /// Sideloads a local `.gguf` file into `self.modelsDirectory` (`0 B` network egress, permitted under Air-Gap Hard Lock)
+    /// and updates observable install states or `customSideloadedModels`.
+    @discardableResult
+    public func sideloadModel(
+        from sourceURL: URL,
+        expectedSha256Hex: String? = nil
+    ) throws -> SideloadedModelReceipt {
+        do {
+            let receipt = try Self.sideloadLocalGgufFile(
+                from: sourceURL,
+                into: modelsDirectory,
+                expectedSha256Hex: expectedSha256Hex
+            )
+            applySideloadedReceipt(receipt)
+            return receipt
+        } catch {
+            lastSideloadOrPurgeError = error.localizedDescription
+            throw error
+        }
+    }
+
+    /// Purges an installed catalog model weight file inside `self.modelsDirectory`, resetting its state to `.notInstalled`
+    /// and recording exact reclaimed bytes.
+    @discardableResult
+    public func purgeModel(for item: MobileModelCatalogItem) throws -> UInt64 {
+        do {
+            pauseDownload(modelId: item.id)
+            resumeDataByModelId.removeValue(forKey: item.id)
+            let modelURL = modelsDirectory.appendingPathComponent(item.filename, isDirectory: false)
+            let reclaimed = try Self.purgeInstalledModel(at: modelURL, within: modelsDirectory)
+            setState(.notInstalled, forModelId: item.id)
+            lastPurgedBytesReceipt = "Purged \(item.filename) · Reclaimed \(Self.formatByteCount(reclaimed))"
+            lastSideloadOrPurgeError = nil
+            return reclaimed
+        } catch {
+            lastSideloadOrPurgeError = error.localizedDescription
+            throw error
+        }
+    }
+
+    /// Purges a custom sideloaded `.gguf` weight file inside `self.modelsDirectory` and records reclaimed bytes.
+    @discardableResult
+    public func purgeCustomSideloadedModel(filename: String) throws -> UInt64 {
+        do {
+            let modelURL = modelsDirectory.appendingPathComponent(filename, isDirectory: false)
+            let reclaimed = try Self.purgeInstalledModel(at: modelURL, within: modelsDirectory)
+            customSideloadedModels.removeAll { $0.filename == filename }
+            if lastSideloadReceipt?.filename == filename {
+                lastSideloadReceipt = nil
+            }
+            lastPurgedBytesReceipt = "Purged \(filename) · Reclaimed \(Self.formatByteCount(reclaimed))"
+            lastSideloadOrPurgeError = nil
+            return reclaimed
+        } catch {
+            lastSideloadOrPurgeError = error.localizedDescription
+            throw error
+        }
+    }
 }
 
 /// Tappable zero-key hardware-fit recipe card (`selfware boot --cards`, Pass C).
@@ -1275,12 +1902,82 @@ public struct ModelManagerView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
+    private enum PendingPurgeTarget: Identifiable, Equatable {
+        case catalog(MobileModelCatalogItem)
+        case custom(SideloadedModelReceipt)
+
+        var id: String {
+            switch self {
+            case .catalog(let item):
+                return "catalog:\(item.id)"
+            case .custom(let receipt):
+                return "custom:\(receipt.filename)"
+            }
+        }
+
+        var displayTitle: String {
+            switch self {
+            case .catalog(let item):
+                return item.displayName
+            case .custom(let receipt):
+                return receipt.filename
+            }
+        }
+
+        var filename: String {
+            switch self {
+            case .catalog(let item):
+                return item.filename
+            case .custom(let receipt):
+                return receipt.filename
+            }
+        }
+    }
+
+    public nonisolated static var sideloadAllowedContentTypes: [UTType] {
+        var types: [UTType] = []
+        if let ggufType = UTType(filenameExtension: "gguf") {
+            types.append(ggufType)
+        }
+        types.append(.data)
+        types.append(.item)
+        return types
+    }
+
+    /// Programmatic Air-Gapped `.gguf` sideload helper forwarding to `LocalModelInstaller.sideloadLocalGgufFile` (`P1-2`).
+    public nonisolated static func sideloadLocalGgufFile(
+        from sourceURL: URL,
+        into modelsDirectory: URL,
+        expectedSha256Hex: String? = nil
+    ) throws -> SideloadedModelReceipt {
+        try LocalModelInstaller.sideloadLocalGgufFile(
+            from: sourceURL,
+            into: modelsDirectory,
+            expectedSha256Hex: expectedSha256Hex
+        )
+    }
+
+    /// Programmatic confined model purge helper forwarding to `LocalModelInstaller.purgeInstalledModel` (`P1-2`).
+    @discardableResult
+    public nonisolated static func purgeInstalledModel(
+        at modelURL: URL,
+        within modelsDirectory: URL
+    ) throws -> UInt64 {
+        try LocalModelInstaller.purgeInstalledModel(
+            at: modelURL,
+            within: modelsDirectory
+        )
+    }
+
     @State private var selectedRecipeId: String = "balanced-builder"
     @State private var showLanPairingSheet: Bool = false
     @State private var pairingUriInput: String = ""
     @State private var pairingStatusMessage: String? = nil
     @State private var pairingVerifiedSuccess: Bool = false
     @State private var isPairingInFlight: Bool = false
+    @State private var showGgufFileImporter: Bool = false
+    @State private var isSideloadInFlight: Bool = false
+    @State private var pendingPurgeTarget: PendingPurgeTarget? = nil
 
     public init(
         installer: LocalModelInstaller,
@@ -1338,6 +2035,34 @@ public struct ModelManagerView: View {
             lanPairingSheet
                 .selfwareResponsiveSheetPresentation(horizontalSizeClass: horizontalSizeClass)
         }
+        .fileImporter(
+            isPresented: $showGgufFileImporter,
+            allowedContentTypes: Self.sideloadAllowedContentTypes,
+            allowsMultipleSelection: false
+        ) { result in
+            handleSideloadImporterResult(result)
+        }
+        .confirmationDialog(
+            pendingPurgeTarget.map { "Delete \($0.displayTitle)?" } ?? "Delete Installed Model?",
+            isPresented: Binding(
+                get: { pendingPurgeTarget != nil },
+                set: { if !$0 { pendingPurgeTarget = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = pendingPurgeTarget {
+                Button("Delete / Purge \(target.filename)", role: .destructive) {
+                    confirmPurge(target)
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingPurgeTarget = nil
+            }
+        } message: {
+            if let target = pendingPurgeTarget {
+                Text("Removes '\(target.filename)' from confined on-device model storage and reclaims local flash capacity.")
+            }
+        }
     }
 
     private var sheetHeader: some View {
@@ -1371,10 +2096,11 @@ public struct ModelManagerView: View {
                 zeroKeyRecipesSection
                 deviceFitCard
                 compatibilityCheckerCard
+                airGappedSideloadCard
                 if let onReloadModels {
                     Button {
                         SelfwareHaptics.tap()
-                        installer.scanInstalledModels(catalog: MobileModelCatalogItem.defaultCohort)
+                        installer.scanInstalledModels(catalog: MobileModelCatalogItem.allCatalogItems)
                         onEvaluateCompatibility?()
                         onReloadModels()
                     } label: {
@@ -1384,6 +2110,15 @@ public struct ModelManagerView: View {
                     }
                     .buttonStyle(.bordered)
                     .tint(SelfwarePalette.chromeAccentInk)
+                }
+
+                if !installer.customSideloadedModels.isEmpty {
+                    Text("SIDELOADED LOCAL .GGUF WEIGHTS (0 B EGRESS)")
+                        .font(SelfwareTypography.sectionLabel)
+                        .foregroundStyle(SelfwarePalette.textMuted)
+                    ForEach(installer.customSideloadedModels) { receipt in
+                        customSideloadedModelCard(receipt)
+                    }
                 }
 
                 Text("4 GB SMALL-MODEL SUBSTRATE COHORT")
@@ -1402,6 +2137,173 @@ public struct ModelManagerView: View {
             }
             .selfwareCenteredColumn(maxWidth: SelfwareMetrics.wideContentMaxWidth)
             .padding(16)
+        }
+    }
+
+    // MARK: - P1-2: Air-Gapped Local `.gguf` Sideload Card & Handlers
+
+    private var airGappedSideloadCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("AIR-GAPPED LOCAL SIDELOAD")
+                    .font(SelfwareTypography.sectionLabel)
+                    .foregroundStyle(SelfwarePalette.textMuted)
+                Spacer(minLength: 4)
+                HonestStatusBadge("0 B EGRESS · OFFLINE", level: .info)
+            }
+
+            Text("Import pre-verified .gguf weights from Files, USB-C drive, or AirDrop with 0 B network egress — permitted even while Air-Gap Hard Lock is active.")
+                .font(SelfwareTypography.bodySecondary)
+                .foregroundStyle(SelfwarePalette.textSecondary)
+
+            Button {
+                SelfwareHaptics.tap()
+                showGgufFileImporter = true
+            } label: {
+                if isSideloadInFlight {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Verifying GGUF Magic & SHA-256…")
+                    }
+                    .font(SelfwareTypography.body.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+                } else {
+                    Label("Sideload Local .gguf", systemImage: "square.and.arrow.down.on.square.fill")
+                        .font(SelfwareTypography.body.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+                }
+            }
+            .buttonStyle(.bordered)
+            .tint(SelfwarePalette.chromeAccentInk)
+            .disabled(isSideloadInFlight)
+            .accessibilityHint("Imports a local .gguf model file with GGUF magic and streaming SHA-256 verification using 0 network bytes.")
+            .accessibilityIdentifier("sw.models.sideloadGgufButton")
+
+            if let receipt = installer.lastSideloadReceipt {
+                Text(
+                    "Sideloaded \(receipt.filename) · \(LocalModelInstaller.formatByteCount(receipt.sizeBytes)) · sha256 \(receipt.sha256Hex.prefix(16))… · 0 B egress"
+                )
+                .font(SelfwareTypography.monoCode)
+                .foregroundStyle(
+                    receipt.sha256VerifiedAgainstExpected
+                        ? SelfwarePalette.statusVerifiedInk
+                        : SelfwarePalette.textSecondary
+                )
+                .accessibilityIdentifier("sw.models.sideloadReceiptBanner")
+            }
+
+            if let purgeNote = installer.lastPurgedBytesReceipt {
+                Text(purgeNote)
+                    .font(SelfwareTypography.monoCode)
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+                    .accessibilityIdentifier("sw.models.purgeReceiptBanner")
+            }
+
+            if let errText = installer.lastSideloadOrPurgeError {
+                Text(errText)
+                    .font(SelfwareTypography.monoCode.weight(.medium))
+                    .foregroundStyle(SelfwarePalette.statusBlockedInk)
+                    .accessibilityIdentifier("sw.models.sideloadErrorBanner")
+            }
+        }
+        .selfwareCard()
+        .accessibilityIdentifier("sw.models.sideloadCard")
+    }
+
+    private func customSideloadedModelCard(_ receipt: SideloadedModelReceipt) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(receipt.filename)
+                        .font(SelfwareTypography.cardTitle)
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                    Text("\(LocalModelInstaller.formatByteCount(receipt.sizeBytes)) · Backup Excluded · 0 B Egress")
+                        .font(SelfwareTypography.monoCode)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                }
+                Spacer(minLength: 4)
+                HonestStatusBadge(
+                    receipt.sha256VerifiedAgainstExpected ? "SIDELOADED · PINNED SHA-256" : "SIDELOADED · LOCAL HASHED",
+                    level: receipt.sha256VerifiedAgainstExpected ? .verified : .info
+                )
+            }
+
+            Text("sha256: \(receipt.sha256Hex.prefix(32))…")
+                .font(SelfwareTypography.monoCode)
+                .foregroundStyle(SelfwarePalette.textMuted)
+
+            Button(role: .destructive) {
+                SelfwareHaptics.selection()
+                pendingPurgeTarget = .custom(receipt)
+            } label: {
+                Label("Delete / Purge Model", systemImage: "trash.fill")
+                    .font(SelfwareTypography.bodySecondary.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+            }
+            .buttonStyle(.bordered)
+            .tint(SelfwarePalette.stateGuardrail)
+            .accessibilityIdentifier("sw.models.purgeCustomButton.\(receipt.filename)")
+        }
+        .selfwareCard()
+    }
+
+    private func handleSideloadImporterResult(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let error):
+            SelfwareHaptics.milestoneGuardrail()
+            installer.lastSideloadOrPurgeError = "Sideload picker error: \(error.localizedDescription)"
+        case .success(let urls):
+            guard let pickedURL = urls.first else { return }
+            isSideloadInFlight = true
+            let destDir = installer.modelsDirectoryURL
+            Task { @MainActor in
+                defer { isSideloadInFlight = false }
+                let outcome: Result<SideloadedModelReceipt, Error> = await Task.detached(priority: .userInitiated) {
+                    let scoped = pickedURL.startAccessingSecurityScopedResource()
+                    defer {
+                        if scoped {
+                            pickedURL.stopAccessingSecurityScopedResource()
+                        }
+                    }
+                    do {
+                        let receipt = try LocalModelInstaller.sideloadLocalGgufFile(
+                            from: pickedURL,
+                            into: destDir
+                        )
+                        return .success(receipt)
+                    } catch {
+                        return .failure(error)
+                    }
+                }.value
+
+                switch outcome {
+                case .success(let receipt):
+                    installer.applySideloadedReceipt(receipt)
+                    SelfwareHaptics.milestoneVerified()
+                    onEvaluateCompatibility?()
+                    onReloadModels?()
+                case .failure(let error):
+                    installer.lastSideloadOrPurgeError = error.localizedDescription
+                    SelfwareHaptics.milestoneGuardrail()
+                }
+            }
+        }
+    }
+
+    private func confirmPurge(_ target: PendingPurgeTarget) {
+        pendingPurgeTarget = nil
+        do {
+            switch target {
+            case .catalog(let item):
+                _ = try installer.purgeModel(for: item)
+            case .custom(let receipt):
+                _ = try installer.purgeCustomSideloadedModel(filename: receipt.filename)
+            }
+            SelfwareHaptics.milestoneVerified()
+            onEvaluateCompatibility?()
+            onReloadModels?()
+        } catch {
+            SelfwareHaptics.milestoneGuardrail()
         }
     }
 
@@ -1903,7 +2805,7 @@ public struct ModelManagerView: View {
                     sha256Hex: sha256Hex,
                     matchesExpected: matches
                 )
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     HonestStatusBadge(
                         isVerified ? "INSTALLED · SHA-256 VERIFIED" : "SHA-256 CHECK REQUIRED",
                         level: isVerified ? .verified : .partial
@@ -1911,6 +2813,18 @@ public struct ModelManagerView: View {
                     Text("sha256: \(sha256Hex.prefix(32))…")
                         .font(SelfwareTypography.monoCode)
                         .foregroundStyle(SelfwarePalette.textMuted)
+                    Button(role: .destructive) {
+                        SelfwareHaptics.selection()
+                        pendingPurgeTarget = .catalog(item)
+                    } label: {
+                        Label("Delete / Purge Model", systemImage: "trash.fill")
+                            .font(SelfwareTypography.bodySecondary.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(SelfwarePalette.stateGuardrail)
+                    .accessibilityHint("Deletes \(item.filename) from local model storage and reclaims disk space.")
+                    .accessibilityIdentifier("sw.models.purgeButton.\(item.id)")
                 }
 
             case .failed(let reason):

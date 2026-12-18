@@ -27,6 +27,9 @@ public enum HardwareLabTokens {
     public static let zeroDiskResidueNbsp: String = "0\u{00A0}B Disk Residue"
     public static let kv4BitLockedBadge: String = "4-bit KV Locked"
     public static let rxOnlyRfInterlockBadge: String = "RX-Only RF Interlock"
+    public static let iosUsbRtlSdrUnsupportedGate: String =
+        "Unsupported on iOS without DriverKit (Use Paired LAN SDR Node)"
+    public static let quarantinedUntrustedInputBadge: String = "Quarantined Untrusted Input"
     public static let sensorQuarantineOpenTag: String = "<UNTRUSTED_SENSOR_PAYLOAD>"
     public static let sensorQuarantineCloseTag: String = "</UNTRUSTED_SENSOR_PAYLOAD>"
     public static let canonicalCatalogSha256Hex: String =
@@ -371,19 +374,22 @@ public struct LabSafetyGateConfig: Equatable, Hashable, Codable, Sendable {
     public var isCharging: Bool
     public var availableRamMb: Int
     public var isHardwareAttached: Bool
+    public var hasDriverKitUsbSdrEntitlement: Bool
 
     public init(
         thermalStateLevel: Int = 0,
         batteryPercent: Int = 84,
         isCharging: Bool = false,
         availableRamMb: Int = 4400,
-        isHardwareAttached: Bool = false
+        isHardwareAttached: Bool = false,
+        hasDriverKitUsbSdrEntitlement: Bool = false
     ) {
         self.thermalStateLevel = thermalStateLevel
         self.batteryPercent = batteryPercent
         self.isCharging = isCharging
         self.availableRamMb = availableRamMb
         self.isHardwareAttached = isHardwareAttached
+        self.hasDriverKitUsbSdrEntitlement = hasDriverKitUsbSdrEntitlement
     }
 
     public var isThermalSevere: Bool {
@@ -409,6 +415,8 @@ public struct LabSafetyGateDecision: Equatable, Hashable, Sendable {
     public let kv4BitLocked: Bool
     public let rxOnlyInterlockActive: Bool
     public let txBlockedFailClosed: Bool
+    public let iosDirectUsbRtlSdrSupported: Bool
+    public let iosUsbRtlSdrGateMessage: String?
     public let cloudEgressBytes: Int
     public let diskResidueBytes: Int
     public let rationale: String
@@ -864,6 +872,22 @@ public enum HardwareExperimentLabEngine {
         )
     }
 
+    /// Evaluates iOS direct USB RTL-SDR dongle capture capability (`AGENTS.md` Rule 3):
+    /// raw bulk USB endpoints on RTL2832U dongles cannot be claimed in iOS user space without DriverKit,
+    /// so iOS explicitly gates USB RTL-SDR capture in favor of a Paired LAN SDR Node or Replay Fixture.
+    public static func evaluateIosUsbRtlSdrGate(
+        for experiment: HardwareExperimentProgram,
+        hasDriverKitUsbSdrEntitlement: Bool = false
+    ) -> (supported: Bool, gateMessage: String?) {
+        guard experiment.isRtlSdrLab else {
+            return (true, nil)
+        }
+        if hasDriverKitUsbSdrEntitlement {
+            return (true, nil)
+        }
+        return (false, HardwareLabTokens.iosUsbRtlSdrUnsupportedGate)
+    }
+
     /// Wraps untrusted sensor / RF / audio payloads in `<UNTRUSTED_SENSOR_PAYLOAD>...</UNTRUSTED_SENSOR_PAYLOAD>`,
     /// stripping invisible zero-width, BiDi override, and Unicode tag smuggling scalars.
     public static func quarantineSensorPayload(_ raw: String) -> SensorQuarantineResult {
@@ -932,12 +956,27 @@ public enum HardwareExperimentLabEngine {
         let kvLocked = experiment.kvPrecision.isAllowed4BitLocked
         let rxInterlock = experiment.isRtlSdrLab && experiment.rxOnly
         let promotionPermitted = !trainingPaused && kvLocked
+        let iosUsbGate = evaluateIosUsbRtlSdrGate(
+            for: experiment,
+            hasDriverKitUsbSdrEntitlement: config.hasDriverKitUsbSdrEntitlement
+        )
 
         var reasons: [String] = []
+        if let usbMsg = iosUsbGate.gateMessage {
+            reasons.append("iOS USB RTL-SDR: \(usbMsg)")
+        }
         if fellBack {
-            reasons.append("Hardware detached — auto-switched to Replay Fixture (Bit-Exact)")
+            reasons.append(
+                experiment.isRtlSdrLab && !config.hasDriverKitUsbSdrEntitlement
+                    ? "Paired LAN SDR Node detached — auto-switched to Replay Fixture (Bit-Exact)"
+                    : "Hardware detached — auto-switched to Replay Fixture (Bit-Exact)"
+            )
         } else if effectiveSource == .liveHardware {
-            reasons.append("Live Hardware attached")
+            reasons.append(
+                experiment.isRtlSdrLab && !config.hasDriverKitUsbSdrEntitlement
+                    ? "Paired LAN SDR Node attached (direct iOS USB gated)"
+                    : "Live Hardware attached"
+            )
         } else {
             reasons.append("Deterministic Replay Fixture active")
         }
@@ -971,6 +1010,8 @@ public enum HardwareExperimentLabEngine {
             kv4BitLocked: kvLocked,
             rxOnlyInterlockActive: rxInterlock,
             txBlockedFailClosed: true,
+            iosDirectUsbRtlSdrSupported: iosUsbGate.supported,
+            iosUsbRtlSdrGateMessage: iosUsbGate.gateMessage,
             cloudEgressBytes: 0,
             diskResidueBytes: 0,
             rationale: reasons.joined(separator: " · ")
@@ -1171,6 +1212,12 @@ public struct HardwareExperimentLabStudioState: Equatable, Sendable, CustomStrin
     public mutating func toggleHardwareAttached() {
         safetyGateConfig.isHardwareAttached.toggle()
         let decision = activeGateDecision
+        if activeExperiment.isRtlSdrLab && !safetyGateConfig.hasDriverKitUsbSdrEntitlement {
+            statusBanner = safetyGateConfig.isHardwareAttached
+                ? "Paired LAN SDR Node Attached -> \(decision.effectiveSourceMode.honestBadgeLabel) (Direct USB: \(HardwareLabTokens.iosUsbRtlSdrUnsupportedGate))."
+                : "Paired LAN SDR Node Detached -> \(decision.effectiveSourceMode.honestBadgeLabel) (\(HardwareLabTokens.iosUsbRtlSdrUnsupportedGate))."
+            return
+        }
         statusBanner = safetyGateConfig.isHardwareAttached
             ? "Hardware Attached -> \(decision.effectiveSourceMode.honestBadgeLabel)."
             : "Hardware Detached -> Honest fallback: \(decision.effectiveSourceMode.honestBadgeLabel)."
@@ -2135,8 +2182,35 @@ public struct HardwareExperimentLabStudioView: View {
                 if gate.rxOnlyInterlockActive {
                     HonestStatusBadge(HardwareLabTokens.rxOnlyRfInterlockBadge, level: .verified)
                 }
-                HonestStatusBadge(HardwareLabTokens.sensorQuarantineOpenTag, level: .info)
+                if !gate.iosDirectUsbRtlSdrSupported {
+                    HonestStatusBadge("iOS USB SDR GATED", level: .blocked)
+                        .accessibilityIdentifier("hwlab_ios_usb_sdr_gated_badge")
+                }
+                HonestStatusBadge(HardwareLabTokens.quarantinedUntrustedInputBadge, level: .partial)
                 HonestStatusBadge(exp.privacyLevel.displayLabel, level: exp.privacyLevel.badgeLevel)
+            }
+
+            if let iosUsbNotice = gate.iosUsbRtlSdrGateMessage {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.callout.weight(.bold))
+                        .foregroundStyle(Color.white)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("iOS USB RTL-SDR Dongle Capture Gate")
+                            .font(.caption.weight(.bold))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(SelfwareBiDi.isolateTechnicalTokens(in: iosUsbNotice))
+                            .font(.caption2.monospaced().weight(.semibold))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .foregroundStyle(Color.white)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Self.amberFill)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .accessibilityIdentifier("hwlab_ios_usb_rtlsdr_gate_banner")
             }
 
             if let verdict = state.lastInterlockVerdict, verdict.experimentId == exp.id {
@@ -2174,7 +2248,10 @@ public struct HardwareExperimentLabStudioView: View {
 
             // Hardware Specs & Plain-Language Permissions
             VStack(alignment: .leading, spacing: 6) {
-                metricRow(label: "Hardware Interface", value: exp.hardwareInterfaceLabel)
+                metricRow(
+                    label: "Hardware Interface",
+                    value: gate.iosUsbRtlSdrGateMessage ?? exp.hardwareInterfaceLabel
+                )
                 metricRow(label: "Replay Fixture", value: exp.replayFixtureName)
                 metricRow(label: "Sample Rate / Span", value: "\(exp.sampleRateLabel) · \(exp.frequencyOrRangeLabel)")
             }
@@ -2373,11 +2450,19 @@ public struct HardwareExperimentLabStudioView: View {
 
                 conditionToggleButton(
                     id: "hwlab_gate_hw_attached",
-                    icon: "cable.connector",
-                    title: "USB-C / Sensor Hardware Attached",
-                    subtitle: cfg.isHardwareAttached
-                        ? "Physical hardware ready for Live stream"
-                        : "Detached — falls back honestly to Replay Fixture (Bit-Exact)",
+                    icon: state.activeExperiment.isRtlSdrLab && !cfg.hasDriverKitUsbSdrEntitlement
+                        ? "antenna.radiowaves.left.and.right"
+                        : "cable.connector",
+                    title: state.activeExperiment.isRtlSdrLab && !cfg.hasDriverKitUsbSdrEntitlement
+                        ? "Paired LAN SDR Node (Direct iOS USB Gated)"
+                        : "USB-C / Sensor Hardware Attached",
+                    subtitle: state.activeExperiment.isRtlSdrLab && !cfg.hasDriverKitUsbSdrEntitlement
+                        ? (cfg.isHardwareAttached
+                            ? "Paired LAN SDR Node active · USB: \(HardwareLabTokens.iosUsbRtlSdrUnsupportedGate)"
+                            : HardwareLabTokens.iosUsbRtlSdrUnsupportedGate)
+                        : (cfg.isHardwareAttached
+                            ? "Physical hardware ready for Live stream"
+                            : "Detached — falls back honestly to Replay Fixture (Bit-Exact)"),
                     isActive: cfg.isHardwareAttached,
                     activeColor: Self.emeraldFill
                 ) {

@@ -111,14 +111,14 @@ jobs:
       - name: Run unit tests on selfware-mobile
         run: cargo test -p selfware-mobile --verbose
 
-      - name: Verify 146 C99 FFI exports, 110 JNI exports, and iOS >= 17.0 deployment target parity
+      - name: Verify 146 C99 FFI exports, 146 JNI exports, and iOS >= 17.0 deployment target parity
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import pathlib, re, sys
 
           EXPECTED_C99_COUNT = 146
-          EXPECTED_JNI_COUNT = 110
+          EXPECTED_JNI_COUNT = 146
 
           REQUIRED_C99 = (
               "sw_mobile_init",
@@ -773,7 +773,7 @@ jobs:
           C99_EXPORT_COUNT="$(nm -D --defined-only "$SO_PATH" | grep -cE "[[:space:]]sw_mobile_")"
           test "$C99_EXPORT_COUNT" -eq 146
 
-      - name: Compile and link Android arm64-v8a JNI bridge (libselfware_mobile_jni.so, 110 JNI exports)
+      - name: Compile and link Android arm64-v8a JNI bridge (libselfware_mobile_jni.so, 146 JNI exports)
         run: |
           set -euo pipefail
           CLANG="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${NDK_API_LEVEL:-29}-clang"
@@ -823,7 +823,7 @@ jobs:
             nm -D --defined-only "$JNI_SO" | grep -Eq "[[:space:]]${sym}$"
           done
           JNI_EXPORT_COUNT="$(nm -D --defined-only "$JNI_SO" | grep -cE "[[:space:]]Java_design_selfware_substrate_bridge_SelfwareCoreJni_native")"
-          test "$JNI_EXPORT_COUNT" -eq 110
+          test "$JNI_EXPORT_COUNT" -eq 146
 
       - name: Validate Android XML manifests and resources
         run: |

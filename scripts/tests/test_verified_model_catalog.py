@@ -1842,6 +1842,129 @@ class TestLfm3QuarantineAndQatHawqCatalogEntries(unittest.TestCase):
         self.assertFalse(q35.recommended_for_production)
         self.assertFalse(q35.load_permitted_for_production)
 
+    def test_wave20_vaporware_rejection_nanbeige_preflight_and_rust_quarantine_mirror(self) -> None:
+        # 1. P3-1: sovereign-moe-3b-a0.8b-qat-hawq-800mb (sha256: None) explicitly tagged unmaterialized & rejected
+        moe = catalog.get_model_by_id("sovereign-moe-3b-a0.8b-qat-hawq-800mb")
+        assert moe is not None
+        self.assertIsNone(moe.sha256)
+        self.assertIs(moe.materialized_weights_available, False)
+        self.assertIs(moe.to_dict()["materialized_weights_available"], False)
+        self.assertFalse(catalog.is_model_runnable_for_production(moe))
+        self.assertFalse(catalog.is_model_runnable_for_production("sovereign-moe-3b-a0.8b-qat-hawq-800mb"))
+        self.assertFalse(catalog.is_model_runnable_for_production(moe.to_dict()))
+        self.assertFalse(catalog.is_model_runnable_for_production("does-not-exist-vaporware"))
+
+        # Pending weights model MUST reject materialized_weights_available=True fail-closed
+        with self.assertRaises(ValueError):
+            catalog.CatalogModel(
+                model_id="illegal-materialized-pending",
+                display_name="Illegal Pending",
+                tier="tier2_coder_qat_hawq_800mb",
+                role="test",
+                filename="pending.gguf",
+                quant_format="QAT-HAWQ",
+                size_bytes=1024,
+                sha256=None,
+                min_ram_mb=1800,
+                max_thermal_state=2,
+                min_battery_pct_unplugged=15,
+                default_kv_precision="gsq_q4_0",
+                allowed_kv_precisions=catalog.DH2_ALLOWED_MOBILE_KV_PRECISIONS,
+                download_url=None,
+                checksum_source="test",
+                status="qat_hawq_recipe_verified_pending_weights",
+                recommended_for_production=False,
+                materialized_weights_available=True,
+            )
+
+        # Verified production router passes is_model_runnable_for_production
+        fg50 = catalog.get_model_by_id("functiongemma-270m-v5.0-master")
+        assert fg50 is not None
+        self.assertIs(fg50.materialized_weights_available, True)
+        self.assertTrue(catalog.is_model_runnable_for_production(fg50))
+        self.assertTrue(catalog.is_model_runnable_for_production("functiongemma-270m-v5.0-master"))
+
+        # 2. P0-5 / P3-1: nanbeige4.3-3b-qat-hawq (3,968.98 MiB active RAM, 1,947 MiB untied BF16 embeddings, FP8 KV)
+        # explicitly fails mobile 800 MiB Tier-2 & Lean DH2 4-bit KV preflight checks
+        nanbeige = catalog.get_model_by_id("nanbeige4.3-3b-qat-hawq")
+        assert nanbeige is not None
+        self.assertEqual(nanbeige.active_ram_target_mib, 3968.98)
+        self.assertEqual(nanbeige.untied_bf16_embeddings_mib, 1947.00)
+        self.assertEqual(nanbeige.upstream_kv_scheme, "fp8_e4m3_kv")
+        self.assertFalse(catalog.is_model_runnable_for_production(nanbeige))
+        self.assertFalse(catalog.is_model_runnable_for_production("nanbeige4.3-3b-qat-hawq"))
+
+        for fp8_kv in ("fp8", "FP8", "fp8_kv", "fp8_e4m3", "fp8_e4m3_kv", "fp8_e5m2"):
+            with self.assertRaises(catalog.KvPolicyViolationError):
+                catalog.validate_dh2_kv_precision(fp8_kv)
+
+        mobile_flagship_hw = catalog.HardwarePreflightInput(
+            ram_mb=16384,
+            disk_mb=32768,
+            os_kind="ios",
+        )
+        nanb_pre = catalog.evaluate_model_preflight(nanbeige, mobile_flagship_hw)
+        self.assertFalse(nanb_pre.eligible)
+        self.assertEqual(nanb_pre.status, "blocked")
+        self.assertTrue(any("tier2_800mib_active_ram_cap_exceeded" in r for r in nanb_pre.reasons))
+        self.assertTrue(any("tier2_800mib_cap_exceeded_untied_bf16_embeddings" in r for r in nanb_pre.reasons))
+        self.assertTrue(any("dh2_4bit_kv_violation_upstream_kv" in r for r in nanb_pre.reasons))
+
+        t2_check = catalog.evaluate_mobile_tier2_800mib_preflight(
+            "nanbeige4.3-3b-qat-hawq",
+            requested_kv_precision="fp8",
+        )
+        self.assertFalse(t2_check["eligible"])
+        self.assertFalse(t2_check["tier2_800mib_ram_ok"])
+        self.assertFalse(t2_check["untied_bf16_embeddings_ok"])
+        self.assertFalse(t2_check["dh2_4bit_kv_ok"])
+
+        # 3. P0-2: check_mobile_runtime_quarantine mirrors Rust's quarantined model ID blocklist
+        canonical_quarantined = (
+            "lfm3-1.7b-gsq-iq4_xs_rco",
+            "lfm3-1.7b-base-gsq-iq4_xs_rco",
+            "lfm3-omni-2b-looped-latent-v2.1-i1-iq4_xs",
+            "ouro-1.4b-thinking-q4_k_m-stock-base",
+        )
+        self.assertEqual(catalog.MOBILE_RUNTIME_QUARANTINED_MODEL_IDS, canonical_quarantined)
+        for q_id in canonical_quarantined:
+            res = catalog.check_mobile_runtime_quarantine(q_id)
+            self.assertTrue(res["quarantined"], f"Expected {q_id} to be quarantined")
+            self.assertTrue(res["blocked"])
+            self.assertFalse(res["execution_permitted"])
+            self.assertEqual(res["matched_quarantine_id"], q_id)
+            self.assertEqual(res["refusal_code"], "swpass_quarantined_model")
+            self.assertIn("REFUSED[swpass_quarantined_model]", res["refusal_message"] or "")
+            self.assertEqual(res["ambient_egress_bytes"], 0)
+            self.assertFalse(catalog.is_model_runnable_for_production(q_id))
+
+        # Rust runtime aliases for quarantined checkpoints must also block fail-closed
+        for alias_id in (
+            "lfm3-1.7b-gsq-1gb",
+            "lfm3-1.7b-gsq-slq",
+            "lfm3-1.7b",
+            "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf",
+            "Ouro-1.4B-Thinking-Q4_K_M.gguf",
+            "",
+        ):
+            res_alias = catalog.check_mobile_runtime_quarantine(alias_id)
+            self.assertTrue(res_alias["quarantined"], f"Expected alias {alias_id!r} to be quarantined")
+            self.assertFalse(res_alias["execution_permitted"])
+
+        # Non-quarantined checkpoints must not match the quarantine blocklist
+        for clean_id in (
+            "functiongemma-270m-v5.0-master",
+            "functiongemma-270m-v5.1-promoted",
+            "ouro-1.4b-thinking-sovereign-v1",
+            "qwen3.5-0.8b-q4_k_m",
+            "medgemma-2-e4b-local",
+            "mirage-ui-51m-cact-q2",
+        ):
+            res_clean = catalog.check_mobile_runtime_quarantine(clean_id)
+            self.assertFalse(res_clean["quarantined"], f"Did not expect {clean_id} to be quarantined")
+            self.assertTrue(res_clean["execution_permitted"])
+            self.assertIsNone(res_clean["matched_quarantine_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

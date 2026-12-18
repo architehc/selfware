@@ -139,7 +139,7 @@ pub const PINNED_MOBILE_MODELS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/unsloth/functiongemma-270m-it-GGUF/resolve/main/functiongemma-270m-it-UD-Q6_K_XL.gguf",
         sha256: "906f29fc5343b33a8d7d5ccd7433a82d8d3cefe61893825ca0e504c402add759",
         size_bytes: 286_162_144,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: "lfm3-1.7b-gsq-1gb",
@@ -388,8 +388,24 @@ pub const PINNED_FUNCTIONGEMMA_ONNX_GQA_QUARTET: &[PinnedOnnxQuartetFile; 4] = &
     },
 ];
 
+/// Canonical quant format tag for `functiongemma-270m-v5.0-master` (`AWQ-RCO-MXFP4-EMBQ4`).
+pub const FUNCTIONGEMMA_V5_0_MASTER_QUANT_FORMAT: &str = "SELFWARE-V5_0-MASTER-AWQ-RCO-MXFP4-EMBQ4";
+
+/// Canonical quant format tag for `functiongemma-270m-v5.0-master` (`Q8L-EMBQ4`).
+pub const FUNCTIONGEMMA_V5_0_MASTER_Q8L_EMBQ4_QUANT_FORMAT: &str = "SELFWARE-V5_0-MASTER-Q8L-EMBQ4";
+
+/// Canonical quant format tag for `functiongemma-270m-v5.1-awq-rco-mxfp4-embq8`.
+pub const FUNCTIONGEMMA_V5_1_MXFP4_EMBQ8_QUANT_FORMAT: &str = "SELFWARE-V5_1-AWQ-RCO-MXFP4-EMBQ8";
+
+/// Canonical quant format tag for `functiongemma-270m-v5.1-q8l-embq4`.
+pub const FUNCTIONGEMMA_V5_1_Q8L_EMBQ4_QUANT_FORMAT: &str = "SELFWARE-V5_1-Q8L-EMBQ4";
+
+/// Canonical quant format tag for `functiongemma-270m-v5.1-q8l-embq8`.
+pub const FUNCTIONGEMMA_V5_1_Q8L_EMBQ8_QUANT_FORMAT: &str = "SELFWARE-V5_1-Q8L-EMBQ8";
+
 /// Pinned deterministic surgical GGUF bundles for FunctionGemma 270M staged inside iOS
-/// `.app/Models/` or Android `assets/models/` (`scripts/stage_bundled_functiongemma.sh`).
+/// `.app/Models/` or Android `assets/models/` (`scripts/stage_bundled_functiongemma.sh`,
+/// `scripts/verified_model_catalog.py`), enforcing Lean `DH2` 4-bit `"Q4_0"` KV precision.
 pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -397,7 +413,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/onnx-community/functiongemma-270m-it-ONNX-GQA/resolve/main/onnx/model_q4f16.onnx",
         sha256: "bdc090fddfcad12081bc415c0a007ccb49d581a38a1256f338dd70a9f32f8edc",
         size_bytes: 249_612_768,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -405,7 +421,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/onnx-community/functiongemma-270m-it-ONNX-GQA/resolve/main/onnx/model_q4f16.onnx",
         sha256: "9a686451669d94adffb93640f100c2a1b1a2ac6c35310cdcc12a675f4a218378",
         size_bytes: 165_726_688,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -413,7 +429,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/onnx-community/functiongemma-270m-it-ONNX-GQA/resolve/main/onnx/model_q4f16.onnx",
         sha256: "3a09d2d03dcc19e78ad9710a305a24594d78b5520523c383b9cbf2ebcf8477b0",
         size_bytes: 406_899_168,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -421,7 +437,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/unsloth/functiongemma-270m-it",
         sha256: "b307b9bedd1fe4f2d4f57f58ffe2cc55bba795dce334f5ca29a331115d53660e",
         size_bytes: 165_726_688,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -429,7 +445,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/unsloth/functiongemma-270m-it",
         sha256: "28a27299e84dc4637b8850b74ff958a5d45938bf619833574260c1494942b6e1",
         size_bytes: 165_726_688,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -437,7 +453,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/unsloth/functiongemma-270m-it",
         sha256: "672680bec7796859a998af4b181ccc19bd87ce878b977cbcf003186f72439a58",
         size_bytes: 215_861_728,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -445,7 +461,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/unsloth/functiongemma-270m-it",
         sha256: "2531e4147c6b819fd7017778b3f7df9ecf8e5b1b7f467ba98454ffcbbbd6134c",
         size_bytes: 215_861_728,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -453,7 +469,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/unsloth/functiongemma-270m-it",
         sha256: "07d8c94db9c5753ec87d951b1cfc7c508c3eadd305f228f23892d2f7928a88f6",
         size_bytes: 195_755_488,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -461,7 +477,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/unsloth/functiongemma-270m-it",
         sha256: "3217d5d585f3da1fcd4f824993756a844de9f0ea93e43e033a9ad2917a10bb68",
         size_bytes: 215_861_728,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -469,7 +485,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/unsloth/functiongemma-270m-it",
         sha256: "ee2c72d58363b18cf49a120c3a260a5760e99d8b6f4ee3af950800c85cbc4c44",
         size_bytes: 192_360_928,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -477,7 +493,7 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/unsloth/functiongemma-270m-it",
         sha256: "32c993823a9d3fb19cc5d177204b6481f3ac844c893c53fea49606d3111585c6",
         size_bytes: 215_861_728,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
     },
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
@@ -485,9 +501,91 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/unsloth/functiongemma-270m-it",
         sha256: "189437c06e4884a498c6d9ad7b1c6cf4924e63c19d501e512f1d15b45b4244d4",
         size_bytes: 193_753_568,
-        kv_precision: "Q8_0",
+        kv_precision: "Q4_0",
+    },
+    PinnedModelArtifact {
+        model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+        quant_format: FUNCTIONGEMMA_V5_0_MASTER_QUANT_FORMAT,
+        url: "https://huggingface.co/unsloth/functiongemma-270m-it",
+        sha256: "bb7a275603d52ade3ef86a4158ce762b14d8354f436707efcf1b2a8628c52202",
+        size_bytes: 190_794_208,
+        kv_precision: "Q4_0",
+    },
+    PinnedModelArtifact {
+        model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+        quant_format: FUNCTIONGEMMA_V5_0_MASTER_Q8L_EMBQ4_QUANT_FORMAT,
+        url: "https://huggingface.co/unsloth/functiongemma-270m-it",
+        sha256: "30361a77e08b2117d1c62400e8f62e677018fa7b570d91309f71defed6cbdd3e",
+        size_bytes: 215_861_728,
+        kv_precision: "Q4_0",
+    },
+    PinnedModelArtifact {
+        model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+        quant_format: FUNCTIONGEMMA_V5_1_MXFP4_EMBQ8_QUANT_FORMAT,
+        url: "https://huggingface.co/unsloth/functiongemma-270m-it",
+        sha256: "90b3d8b7b7142d19560d2b5d5aac6041210d6018b30b59a7be396da52105cf92",
+        size_bytes: 278_335_904,
+        kv_precision: "Q4_0",
+    },
+    PinnedModelArtifact {
+        model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+        quant_format: FUNCTIONGEMMA_V5_1_Q8L_EMBQ4_QUANT_FORMAT,
+        url: "https://huggingface.co/unsloth/functiongemma-270m-it",
+        sha256: "aed372650153c6757fadb6709d9fb27571c763804057dade836771e86a18aac9",
+        size_bytes: 215_861_664,
+        kv_precision: "Q4_0",
+    },
+    PinnedModelArtifact {
+        model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+        quant_format: FUNCTIONGEMMA_V5_1_Q8L_EMBQ8_QUANT_FORMAT,
+        url: "https://huggingface.co/unsloth/functiongemma-270m-it",
+        sha256: "792d9a7e9c872b9a0a4af6430f1c7bed5d336d17a053216b164c964ec93ac8dc",
+        size_bytes: 299_747_744,
+        kv_precision: "Q4_0",
     },
 ];
+
+/// Look up a pinned bundled FunctionGemma 270M variant by catalog slug
+/// (`functiongemma-270m-v5.0-master`, `functiongemma-270m-v5.1-awq-rco-mxfp4-embq8`,
+/// `functiongemma-270m-v5.1-q8l-embq8`, `functiongemma-270m-v5.1-q8l-embq4`),
+/// exact `quant_format`, GGUF filename, or lowercase SHA-256 digest.
+pub fn find_pinned_bundled_functiongemma_variant(
+    id_or_quant: &str,
+) -> Option<&'static PinnedModelArtifact> {
+    let trimmed = id_or_quant.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(exact) = PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS.iter().find(|v| {
+        v.quant_format.eq_ignore_ascii_case(trimmed) || v.sha256.eq_ignore_ascii_case(trimmed)
+    }) {
+        return Some(exact);
+    }
+    let target_quant = match trimmed.to_ascii_lowercase().as_str() {
+        "functiongemma-270m-v5.0-master"
+        | "functiongemma-270m-selfware-v5_0-master-awq-rco-mxfp4.gguf"
+        | "v5.0-master" => FUNCTIONGEMMA_V5_0_MASTER_QUANT_FORMAT,
+        "functiongemma-270m-v5.0-master-q8l-embq4"
+        | "functiongemma-270m-selfware-v5_0-master-q8layers-embq4.gguf" => {
+            FUNCTIONGEMMA_V5_0_MASTER_Q8L_EMBQ4_QUANT_FORMAT
+        }
+        "functiongemma-270m-v5.1-promoted"
+        | "functiongemma-270m-v5.1-awq-rco-mxfp4-embq8"
+        | "functiongemma-270m-selfware-v5_1-awq-rco-mxfp4-embq8.gguf"
+        | "v5.1-awq-rco-mxfp4-embq8" => FUNCTIONGEMMA_V5_1_MXFP4_EMBQ8_QUANT_FORMAT,
+        "functiongemma-270m-v5.1-q8l-embq4"
+        | "functiongemma-270m-selfware-v5_1-q8layers-embq4.gguf"
+        | "v5.1-q8l-embq4" => FUNCTIONGEMMA_V5_1_Q8L_EMBQ4_QUANT_FORMAT,
+        "functiongemma-270m-v5.1-q8l-embq8"
+        | "functiongemma-270m-selfware-v5_1-q8layers-embq8.gguf"
+        | "q8l-embq8"
+        | "v5.1-q8l-embq8" => FUNCTIONGEMMA_V5_1_Q8L_EMBQ8_QUANT_FORMAT,
+        _ => return None,
+    };
+    PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS
+        .iter()
+        .find(|v| v.quant_format == target_quant)
+}
 
 /// Canonical Selfware model identifier for MedGemma 2 4B (E4B).
 pub const MEDGEMMA_E4B_MODEL_ID: &str = "medgemma-2-e4b-it";
@@ -2323,7 +2421,7 @@ pub fn verify_functiongemma_onnx_gqa_dir(dir: &Path) -> Result<VerifiedModelBadg
         let badge = verify_model_file_against_digest(
             FUNCTIONGEMMA_ONNX_GQA_MODEL_ID,
             "ONNX-GQA-Q4F16",
-            "Q8_0",
+            "Q4_0",
             &candidate,
             entry.sha256,
             entry.size_bytes,
@@ -2336,7 +2434,7 @@ pub fn verify_functiongemma_onnx_gqa_dir(dir: &Path) -> Result<VerifiedModelBadg
         quant_format: "ONNX-GQA-Q4F16".to_string(),
         sha256_verified: all_verified,
         size_bytes: total_bytes,
-        kv_precision: "Q8_0".to_string(),
+        kv_precision: "Q4_0".to_string(),
     })
 }
 
@@ -2373,7 +2471,7 @@ pub fn open_and_verify_bundled_functiongemma_fd(
         return Err(PrivacyError::ChecksumMismatch {
             model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID.to_string(),
             expected:
-                "pinned FunctionGemma bundled size (249612768, 215861728, 165726688, or 406899168 bytes)"
+                "pinned FunctionGemma bundled size (165726688, 190794208, 192360928, 193753568, 195755488, 215861664, 215861728, 249612768, 278335904, 299747744, or 406899168 bytes)"
                     .to_string(),
             actual: format!("size mismatch ({size} bytes)"),
         });
@@ -14512,10 +14610,12 @@ mod tests {
         let expected_sha = hex::encode(Sha256::digest(expected_bytes));
         fs::write(&model_path, expected_bytes).expect("write test gguf");
 
+        // AGENTS.md Rule 2 note: updated FunctionGemma test badge kv_precision from "Q8_0"
+        // to Lean-DH2-compliant 4-bit "Q4_0" (`P0-3`).
         let (mut verified_fd, badge) = open_and_verify_model_file_against_digest(
             "functiongemma-270m-it",
             "UD-Q6_K_XL",
-            "Q8_0",
+            "Q4_0",
             &model_path,
             &expected_sha,
             expected_bytes.len() as u64,
@@ -14546,7 +14646,7 @@ mod tests {
                 open_and_verify_model_file_against_digest(
                     "functiongemma-270m-it",
                     "UD-Q6_K_XL",
-                    "Q8_0",
+                    "Q4_0",
                     &link_path,
                     &expected_sha,
                     expected_bytes.len() as u64,
@@ -16648,11 +16748,13 @@ mod airlock_tests {
         let staged_path = dir.join("staged.gguf");
         let final_path = dir.join("final.gguf");
 
+        // AGENTS.md Rule 2 note: updated capped/immutable FD test kv_precision arguments
+        // from "Q8_0" to Lean-DH2-compliant 4-bit "Q4_0" (`P0-3`).
         // Oversized stream (> expected_size_bytes) is rejected before replacing target.
         let over_err = write_and_verify_model_artifact_capped(
             "test-model",
             "Q6_K",
-            "Q8_0",
+            "Q4_0",
             &mut std::io::Cursor::new(b"GGUF-IMMUTABLE-PINNED-WEIGHTS-V1-EXTRA"),
             &staged_path,
             &expected_sha,
@@ -16665,7 +16767,7 @@ mod airlock_tests {
         write_and_verify_model_artifact_capped(
             "test-model",
             "Q6_K",
-            "Q8_0",
+            "Q4_0",
             &mut std::io::Cursor::new(payload.as_slice()),
             &staged_path,
             &expected_sha,
@@ -16676,7 +16778,7 @@ mod airlock_tests {
         let (_relocated_fd, relocated_badge) = relocate_and_reverify_model_file(
             "test-model",
             "Q6_K",
-            "Q8_0",
+            "Q4_0",
             &staged_path,
             &final_path,
             &expected_sha,
@@ -16689,7 +16791,7 @@ mod airlock_tests {
         let (immutable_buf, fd_badge) = read_and_verify_model_fd_immutable(
             "test-model",
             "Q6_K",
-            "Q8_0",
+            "Q4_0",
             &mut fd,
             &expected_sha,
             payload.len() as u64,
@@ -16712,5 +16814,76 @@ mod airlock_tests {
         assert_eq!(&*immutable_buf, payload.as_slice());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_functiongemma_v5_variants_and_lean_dh2_4bit_kv_enforced() {
+        let fg_it = find_pinned_model("functiongemma-270m-it").expect("functiongemma-270m-it");
+        assert_eq!(fg_it.kv_precision, "Q4_0");
+
+        for spec in PINNED_MOBILE_MODELS {
+            let low = spec.kv_precision.to_ascii_lowercase();
+            assert!(
+                !matches!(low.as_str(), "q8_0" | "f16" | "f32" | "bf16"),
+                "Lean DH2 violation in PINNED_MOBILE_MODELS[{}]: kv_precision='{}'",
+                spec.model_id,
+                spec.kv_precision
+            );
+        }
+
+        assert_eq!(PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS.len(), 17);
+        let mut seen_pairs = BTreeSet::new();
+        for variant in PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS {
+            assert_eq!(variant.model_id, FUNCTIONGEMMA_BUNDLED_MODEL_ID);
+            assert_eq!(variant.kv_precision, "Q4_0");
+            assert_eq!(variant.sha256.len(), 64);
+            assert!(variant
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+            assert!(
+                seen_pairs.insert((variant.quant_format, variant.size_bytes)),
+                "duplicate (quant_format, size_bytes) in PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: {:?}",
+                (variant.quant_format, variant.size_bytes)
+            );
+        }
+
+        let v50 = find_pinned_bundled_functiongemma_variant("functiongemma-270m-v5.0-master")
+            .expect("v5.0-master pinned");
+        assert_eq!(v50.quant_format, FUNCTIONGEMMA_V5_0_MASTER_QUANT_FORMAT);
+        assert_eq!(v50.size_bytes, 190_794_208);
+        assert_eq!(
+            v50.sha256,
+            "bb7a275603d52ade3ef86a4158ce762b14d8354f436707efcf1b2a8628c52202"
+        );
+        assert_eq!(v50.kv_precision, "Q4_0");
+
+        let v51_mxfp4 = find_pinned_bundled_functiongemma_variant(
+            "functiongemma-270m-v5.1-awq-rco-mxfp4-embq8",
+        )
+        .expect("v5.1 awq-rco-mxfp4-embq8 pinned");
+        assert_eq!(
+            v51_mxfp4.quant_format,
+            FUNCTIONGEMMA_V5_1_MXFP4_EMBQ8_QUANT_FORMAT
+        );
+        assert_eq!(v51_mxfp4.size_bytes, 278_335_904);
+        assert_eq!(
+            v51_mxfp4.sha256,
+            "90b3d8b7b7142d19560d2b5d5aac6041210d6018b30b59a7be396da52105cf92"
+        );
+        assert_eq!(v51_mxfp4.kv_precision, "Q4_0");
+
+        let v51_q8l =
+            find_pinned_bundled_functiongemma_variant("q8l-embq8").expect("v5.1 q8l-embq8 pinned");
+        assert_eq!(
+            v51_q8l.quant_format,
+            FUNCTIONGEMMA_V5_1_Q8L_EMBQ8_QUANT_FORMAT
+        );
+        assert_eq!(v51_q8l.size_bytes, 299_747_744);
+        assert_eq!(
+            v51_q8l.sha256,
+            "792d9a7e9c872b9a0a4af6430f1c7bed5d336d17a053216b164c964ec93ac8dc"
+        );
+        assert_eq!(v51_q8l.kv_precision, "Q4_0");
     }
 }

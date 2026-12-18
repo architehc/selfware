@@ -111,6 +111,9 @@ class TestStateMachineRlGeneratorAndDataset(unittest.TestCase):
         self.assertEqual(manifest["transition_count"], 124)
         self.assertEqual(manifest["splits"]["train"]["states_covered"], len(GEN.STATES))
         self.assertEqual(manifest["splits"]["train"]["transitions_covered"], 124)
+        self.assertEqual(manifest["splits"]["valid"]["states_covered"], len(GEN.STATES))
+        self.assertGreater(manifest["splits"]["valid"]["transitions_covered"], 0)
+        self.assertEqual(manifest["splits"]["valid"]["transitions_covered"], 124)
         self.assertEqual(manifest["splits"]["eval_sm_50_124"]["states_covered"], len(GEN.STATES))
         self.assertEqual(manifest["splits"]["eval_sm_50_124"]["transitions_covered"], 124)
 
@@ -132,7 +135,7 @@ class TestStateMachineRlGeneratorAndDataset(unittest.TestCase):
             self.assertEqual(themes_seen, set(GEN.THEMES), f"Missing themes in {fname}")
             self.assertTrue(all(r.get("simulated") is True for r in rows))
 
-            if fname in ("train.jsonl", "eval_sm_50_124.jsonl"):
+            if fname in ("train.jsonl", "valid.jsonl", "eval_sm_50_124.jsonl"):
                 self.assertEqual(states_seen, set(GEN.STATE_BY_ID.keys()))
                 self.assertEqual(transitions_seen, {f"T{i:02d}" for i in range(1, 125)})
 

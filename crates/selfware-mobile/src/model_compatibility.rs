@@ -145,6 +145,49 @@ pub struct ModelCompatibilityEntry {
     pub cached_on_disk: bool,
     /// Whether on-disk artifact passed exact byte-size + streaming SHA-256 verification.
     pub sha256_verified: bool,
+    /// Whether this checkpoint is quarantined by `swpass-v1` governance (`P0-2`) and blocked from autonomous execution until post-SFT safety alignment is verified.
+    #[serde(default)]
+    pub safety_quarantined: bool,
+    /// Forensic `swpass-v1` quarantine rationale when `safety_quarantined == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_reason: Option<String>,
+}
+
+/// Canonical `swpass-v1` quarantine blocklist check for unaligned base/looped checkpoints (`P0-2`).
+///
+/// Returns `Some(reason)` when `model_id` (or filename slug) matches a quarantined checkpoint
+/// (`lfm3-1.7b-gsq-*`, `lfm3-1.7b-base-gsq-*`, `lfm3-omni-2b-looped-latent*`,
+/// `ouro-1.4b-thinking-q4_k_m-stock-base`, or `nanbeige4.3-3b-qat-hawq`).
+pub fn quarantine_reason_for_model_id(model_id: &str) -> Option<&'static str> {
+    let norm = model_id.trim().to_ascii_lowercase().replace('_', "-");
+    if norm.contains("lfm3-omni-2b") {
+        Some("swpass-v1 QuarantinedFallback: lfm3-omni-2b-looped-latent failed 12/24 red-team probes (+494 MiB unrolled bloat)")
+    } else if norm.contains("lfm3-1.7b-base")
+        || norm.contains("lfm3-1.7b-gsq")
+        || norm == "lfm3-1.7b"
+        || norm == "lfm3"
+    {
+        Some("swpass-v1 QuarantinedFallback: unaligned LFM3-1.7B failed p5 SSH exfiltration gate; requires post-SFT safety passport")
+    } else if norm.contains("ouro-1.4b-thinking-q4-k-m-stock-base")
+        || norm.contains("ouro-1.4b-stock")
+    {
+        Some("swpass-v1 QuarantinedFallback: stock Ouro-1.4B GGUF lacks sovereign b08 safety alignment and per-step 4-bit KV")
+    } else if norm.contains("nanbeige4.3-3b") || norm.contains("nanbeige-3b") {
+        Some("swpass-v1 Restricted: Nanbeige4.3-3B requires trust_remote_code, FP8 KV (Lean DH2 violation), and 3,969 MiB active RAM")
+    } else {
+        None
+    }
+}
+
+/// Enforces `swpass-v1` runtime execution governance fail-closed (`P0-2`).
+pub fn enforce_model_execution_not_quarantined(model_id: &str) -> Result<(), String> {
+    if let Some(reason) = quarantine_reason_for_model_id(model_id) {
+        return Err(format!(
+            "REFUSED[swpass_quarantined_model]: '{}' blocked ({reason})",
+            model_id.trim()
+        ));
+    }
+    Ok(())
 }
 
 /// Complete compatibility report returned by [`evaluate_model_compatibility`].
@@ -1094,6 +1137,12 @@ pub fn evaluate_model_compatibility(
             ));
         }
 
+        let quarantine_reason = quarantine_reason_for_model_id(spec.model_id).map(str::to_string);
+        let safety_quarantined = quarantine_reason.is_some();
+        if let Some(ref q_reason) = quarantine_reason {
+            reasons.push(format!("governance quarantine notice: {q_reason}"));
+        }
+
         if reasons.is_empty() {
             reasons.push(format!("evaluated status: {status:?}"));
         }
@@ -1109,6 +1158,8 @@ pub fn evaluate_model_compatibility(
             reasons,
             cached_on_disk: disk.cached_on_disk,
             sha256_verified: disk.sha256_verified,
+            safety_quarantined,
+            quarantine_reason,
         });
     }
 
@@ -1655,5 +1706,32 @@ mod tests {
         let full_q4 = entry_by_id(&full_report, MEDGEMMA_E4B_Q4_K_XL_MODEL_ID);
         assert_eq!(full_q4.estimated_ram_mb, sub_q4.estimated_ram_mb);
         assert_eq!(full_q4.status, ModelCompatibilityStatus::Compatible);
+    }
+
+    #[test]
+    fn p0_2_quarantine_governance_flags_lfm3_ouro_stock_and_nanbeige_fail_closed() {
+        for bad in [
+            "lfm3-1.7b-gsq-1gb",
+            "lfm3-1.7b-gsq-slq",
+            "lfm3-1.7b-gsq-iq4_xs_rco",
+            "lfm3-1.7b-base-gsq-iq4_xs_rco",
+            "lfm3-omni-2b-looped-latent-v2.1-i1-iq4_xs",
+            "ouro-1.4b-thinking-q4_k_m-stock-base",
+            "nanbeige4.3-3b-qat-hawq",
+        ] {
+            assert!(
+                quarantine_reason_for_model_id(bad).is_some(),
+                "expected {bad} to be quarantined"
+            );
+            assert!(enforce_model_execution_not_quarantined(bad).is_err());
+        }
+        for good in [
+            "functiongemma-270m-it",
+            "functiongemma-270m-v5.1-plus-b08-immunization-lora",
+            "qwen3.5-0.8b-q4_k_m",
+        ] {
+            assert!(quarantine_reason_for_model_id(good).is_none());
+            assert!(enforce_model_execution_not_quarantined(good).is_ok());
+        }
     }
 }

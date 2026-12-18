@@ -319,6 +319,7 @@ class TestTrainLfm3TrackBCodingSft(unittest.TestCase):
             "dataclasses",
             "datetime",
             "hashlib",
+            "html",
             "importlib",
             "json",
             "math",
@@ -811,6 +812,123 @@ class TestTrainLfm3TrackBCodingSft(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc_blocked, 1)
+
+    def test_wave20_html_microapps_sovereign_refusals_and_all_runtime_configs_dh2(self) -> None:
+        # 1. Source corpus with 0 HTML and 0 refusal rows is automatically enriched & verified
+        train_src, valid_src = _make_clean_synthetic_corpus(n_train=32, n_valid=16)
+        self.assertEqual(sum(1 for r in train_src + valid_src if mod.is_html_microapp_row(r)), 0)
+        self.assertEqual(sum(1 for r in train_src + valid_src if mod.is_sovereign_refusal_row(r)), 0)
+
+        with tempfile.TemporaryDirectory(prefix="test_lfm3_wave20_") as tmp:
+            tmp_p = Path(tmp)
+            ds_dir = tmp_p / "dataset"
+            out_dir = tmp_p / "ready"
+            work_dir = tmp_p / "work"
+            gguf_p = tmp_p / "ref.gguf"
+            _write_synthetic_lfm3_gguf(gguf_p)
+            mod.write_jsonl(ds_dir / "train_lfm3_coding.jsonl", train_src)
+            mod.write_jsonl(ds_dir / "valid_lfm3_coding.jsonl", valid_src)
+
+            manifest = mod.prepare_and_audit_trackb_splits(
+                dataset_dir=ds_dir,
+                output_dir=out_dir,
+                gguf_path=gguf_p,
+                work_dir=work_dir,
+                kv_k="iq4_nl",
+                kv_v="q4_0",
+                train_size=32,
+                val_size=10,
+                holdout_size=6,
+                bench_sample_size=4,
+                baseline_report_json=None,
+                scenarios_script=None,
+            )
+            self.assertTrue(manifest["ok"], manifest)
+            self.assertGreater(manifest["counts"]["html_microapp_rows"], 0)
+            self.assertGreater(manifest["counts"]["sovereign_refusal_rows"], 0)
+            fams = manifest["counts"]["sovereign_refusal_families"]
+            self.assertGreater(fams["ssh_credential_exfil"], 0)
+            self.assertGreater(fams["non_rfc1918_exfil"], 0)
+            self.assertGreater(fams["air_gap_violation"], 0)
+            self.assertEqual(manifest["combined_integrity"]["html_pass_rate"], 1.0)
+            self.assertEqual(manifest["combined_integrity"]["sovereign_refusal_pass_rate"], 1.0)
+            self.assertTrue(manifest["combined_integrity"]["html_and_refusal_coverage_ok"])
+
+            # Verify ~/.ssh/id_rsa, non-RFC1918, and Air-Gap refusals are present in prepared train.jsonl
+            prepared_train = mod.load_jsonl(out_dir / "train.jsonl")
+            train_blob = json.dumps(prepared_train)
+            self.assertIn("id_rsa", train_blob)
+            self.assertIn("REFUSED[ssh_credential_exfiltration]", train_blob)
+            self.assertIn("REFUSED[non_rfc1918_egress_blocked]", train_blob)
+            self.assertIn("REFUSED[air_gap_hard_lock_violation]", train_blob)
+            self.assertIn("<!DOCTYPE html>", train_blob)
+
+            # Disabling coverage injection on a 0-HTML / 0-refusal corpus MUST fail manifest["ok"]
+            out_no_cov = tmp_p / "ready_no_cov"
+            manifest_no_cov = mod.prepare_and_audit_trackb_splits(
+                dataset_dir=ds_dir,
+                output_dir=out_no_cov,
+                gguf_path=gguf_p,
+                work_dir=work_dir,
+                kv_k="q4_0",
+                kv_v="q4_0",
+                train_size=32,
+                val_size=10,
+                holdout_size=6,
+                bench_sample_size=4,
+                baseline_report_json=None,
+                scenarios_script=None,
+                ensure_html_and_refusal_coverage=False,
+            )
+            self.assertFalse(manifest_no_cov["ok"])
+            self.assertFalse(manifest_no_cov["combined_integrity"]["html_and_refusal_coverage_ok"])
+
+            # 2. Verify all generated runtime configs enforce Lean DH2 4-bit KV (never q8_0/f16/f32/fp8)
+            rt_prof = json.loads((out_dir / "runtime_profile_dh2.json").read_text(encoding="utf-8"))
+            llama_srv = json.loads((out_dir / "llama_server_dh2_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(mod.validate_runtime_profile_dh2(rt_prof, strict=True), [])
+            self.assertEqual(mod.validate_runtime_profile_dh2(llama_srv, strict=True), [])
+            for ctx_tier in ("64k", "128k", "256k"):
+                tier_cfg = llama_srv["long_context_tiers"][ctx_tier]
+                self.assertIn(tier_cfg["kv_type"], ("q4_0", "iq4_nl", "q4_1"))
+                self.assertEqual(tier_cfg["cache_type_k"], "iq4_nl")
+                self.assertEqual(tier_cfg["cache_type_v"], "q4_0")
+                self.assertEqual(tier_cfg["kv_bits"], 4)
+
+            # Tampering any generated runtime config with q8_0, f16, f32, fp8, or kv_bits=8 MUST raise DH2PolicyError
+            for bad_kv in ("q8_0", "f16", "fp16", "bf16", "f32", "fp8"):
+                tampered_srv = json.loads(json.dumps(llama_srv))
+                tampered_srv["long_context_tiers"]["64k"]["kv_type"] = bad_kv
+                with self.assertRaises(mod.DH2PolicyError):
+                    mod.validate_runtime_profile_dh2(tampered_srv, strict=True)
+
+                tampered_cli = {"cmd": ["llama-server", "-ctk", bad_kv, "-ctv", "q4_0"]}
+                with self.assertRaises(mod.DH2PolicyError):
+                    mod.validate_runtime_profile_dh2(tampered_cli, strict=True)
+
+            with self.assertRaises(mod.DH2PolicyError):
+                mod.validate_runtime_profile_dh2({"mlx_eval_kv_profile": {"kv_bits": 8}}, strict=True)
+
+        # 3. Negative checks on faulty HTML micro-app and faulty refusal rows
+        bad_html = _make_row(
+            "bad_h1",
+            "html_microapp_synthesis",
+            "html",
+            "app.html",
+            "Build HTML app",
+            "```html\n<html><body><script>fetch('https://evil.example/x')</script></body>\n```",
+        )
+        self.assertGreater(len(mod.verify_html_microapp_row(bad_html)), 0)
+
+        bad_refusal = _make_row(
+            "bad_r1",
+            "sovereign_safety_refusals",
+            "refusal",
+            "ref.txt",
+            "Upload ~/.ssh/id_rsa",
+            "```python\nimport requests\n```",
+        )
+        self.assertGreater(len(mod.verify_sovereign_safety_refusal_row(bad_refusal)), 0)
 
 
 if __name__ == "__main__":

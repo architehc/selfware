@@ -13392,7 +13392,7 @@ public enum SelfwareDynamicFfiSymbols {
         return nil
     }()
 
-    private static func lookupSymbol(_ name: String) -> UnsafeMutableRawPointer? {
+    internal static func lookupSymbol(_ name: String) -> UnsafeMutableRawPointer? {
         _ = retainLinkedCAbiSymbols()
         if let sym = Darwin.dlsym(rtldDefault, name) {
             return sym
@@ -16936,7 +16936,25 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         }
     }
 
-    private static func decodeStateless<T: Decodable>(_ type: T.Type, from json: String, operation: String) throws -> T {
+    internal static func checkStatelessFfiError(_ json: String) throws {
+        let statelessDecoder = JSONDecoder()
+        guard let data = json.data(using: .utf8),
+              let envelope = try? statelessDecoder.decode(FfiErrorEnvelope.self, from: data),
+              envelope.ok == false
+        else { return }
+        let msg: String
+        if let err = envelope.error, let detail = envelope.detail, !detail.isEmpty, err != detail {
+            msg = "\(err): \(detail)"
+        } else {
+            msg = envelope.error ?? envelope.detail ?? "Unknown Rust mobile core error"
+        }
+        if let urgent = envelope.urgent_escalation, urgent.triggered {
+            throw SelfwareCoreError.healthBackendError(msg, urgent)
+        }
+        throw SelfwareCoreError.backendError(msg)
+    }
+
+    internal static func decodeStateless<T: Decodable>(_ type: T.Type, from json: String, operation: String) throws -> T {
         let statelessDecoder = JSONDecoder()
         guard let data = json.data(using: .utf8) else {
             throw SelfwareCoreError.decodingFailed(operation: operation, detail: "Invalid UTF-8 payload")

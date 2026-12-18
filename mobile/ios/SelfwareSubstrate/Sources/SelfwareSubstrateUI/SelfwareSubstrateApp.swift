@@ -3154,6 +3154,7 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
     case composableStudio = "composable_studio"
     case composableStudioNight = "composable_studio_night"
     case controlPlane = "control_plane"
+    case defaultAppsShowcase = "default_apps_showcase"
 
     public var id: String { rawValue }
 
@@ -3198,6 +3199,8 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
             return .composableStudioNight
         case "control_plane", "hardened_control_plane", "open_hardened_control_plane_btn":
             return .controlPlane
+        case "default_apps_showcase", "default_scaffolds", "scaffolds_showcase":
+            return .defaultAppsShowcase
         default: return Self(rawValue: raw)
         }
     }
@@ -3256,6 +3259,7 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .sovereignLanMesh, .sovereignLanMeshNight: return "Sovereign LAN P2P Mesh & Cross-Device Studio"
         case .composableStudio, .composableStudioNight: return "Composable Component Studio (16 Modules)"
         case .controlPlane: return "Hardened Control Plane"
+        case .defaultAppsShowcase: return "10 Default Phone App Scaffolds"
         }
     }
 
@@ -3291,6 +3295,7 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .sovereignLanMesh, .sovereignLanMeshNight: return "LAN Mesh"
         case .composableStudio, .composableStudioNight: return "Components"
         case .controlPlane: return "Control"
+        case .defaultAppsShowcase: return "Scaffolds"
         }
     }
 
@@ -3319,6 +3324,7 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .sovereignLanMesh, .sovereignLanMeshNight: return "ML-KEM-768 SAS · Airlock Drop · Duo CRDT · <150ms Silicon Booster"
         case .composableStudio, .composableStudioNight: return "Workflows · Reminders · Productivity · General Charts · 0 B Cloud"
         case .controlPlane: return "Execution Modes · PDVR Swarm · HW-Signed Diffs · Pinned LAN"
+        case .defaultAppsShowcase: return "10 Built-In Phone Apps · 30 Evolution Pathways · 0\u{00A0}B Cloud"
         default: return studioTitle
         }
     }
@@ -3355,6 +3361,7 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .sovereignLanMesh, .sovereignLanMeshNight: return "point.3.connected.trianglepath.dotted"
         case .composableStudio, .composableStudioNight: return "square.grid.2x2.fill"
         case .controlPlane: return "slider.horizontal.3"
+        case .defaultAppsShowcase: return "square.grid.2x2.fill"
         }
     }
 
@@ -3383,6 +3390,7 @@ public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, 
         case .sovereignLanMesh, .sovereignLanMeshNight: return "0\u{00A0}B WAN"
         case .composableStudio, .composableStudioNight: return "16\u{00A0}COMPS"
         case .controlPlane: return "HW-SIGNED"
+        case .defaultAppsShowcase: return "10\u{00A0}APPS"
         default: return "LOCAL"
         }
     }
@@ -3426,21 +3434,32 @@ public struct SubstrateThumbStudioCapsule: View {
         airGapLocked ? SelfwarePalette.statusVerified : SelfwarePalette.statusPartial
     }
 
+    private var expandedPillRow: some View {
+        HStack(spacing: 4) {
+            quietPulseToggleButton(showCollapsedLabel: false)
+            ForEach(SubstrateModalSheet.flagshipStudios) { studio in
+                compactStudioButton(studio)
+            }
+        }
+    }
+
     public var body: some View {
         let radius: CGFloat = dynamicTypeSize.isAccessibilitySize ? 18 : 24
         return Group {
             if isExpanded {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 4) {
+                if dynamicTypeSize.isAccessibilitySize {
+                    V44PillFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
                         quietPulseToggleButton(showCollapsedLabel: false)
                         ForEach(SubstrateModalSheet.flagshipStudios) { studio in
                             compactStudioButton(studio)
                         }
                     }
-                    V44PillFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                        quietPulseToggleButton(showCollapsedLabel: false)
-                        ForEach(SubstrateModalSheet.flagshipStudios) { studio in
-                            compactStudioButton(studio)
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        expandedPillRow
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            expandedPillRow
+                                .padding(.vertical, 1)
                         }
                     }
                 }
@@ -3489,6 +3508,7 @@ public struct SubstrateThumbStudioCapsule: View {
                         .font(.caption.weight(.bold))
                         .foregroundStyle(SelfwarePalette.textPrimary)
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     Image(systemName: "chevron.right")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(SelfwarePalette.textSecondary)
@@ -3502,10 +3522,12 @@ public struct SubstrateThumbStudioCapsule: View {
             }
             .padding(.horizontal, showCollapsedLabel ? 10 : 8)
             .frame(minWidth: 44, minHeight: 44)
+            .fixedSize(horizontal: true, vertical: false)
             .background(SelfwarePalette.panelAlt)
             .clipShape(Capsule())
         }
         .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
         .reportHigTouchTarget(id: "substrate_thumb_capsule_toggle")
         .accessibilityIdentifier("substrate_thumb_capsule_toggle")
         .accessibilityLabel(isExpanded ? "Collapse sovereign studios thumb capsule" : "Expand 4 sovereign studios")
@@ -3524,15 +3546,17 @@ public struct SubstrateThumbStudioCapsule: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(SelfwarePalette.textPrimary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 4)
-            .frame(minWidth: 48, minHeight: 44)
+            .frame(minWidth: 44, minHeight: 44)
+            .fixedSize(horizontal: true, vertical: false)
             .background(SelfwarePalette.panelAlt.opacity(0.72))
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
         .reportHigTouchTarget(id: "thumb_studio_\(studio.rawValue)")
         .accessibilityIdentifier("thumb_studio_\(studio.rawValue)")
         .accessibilityLabel("Open \(studio.studioTitle)")
@@ -3698,11 +3722,16 @@ public struct SubstrateRootView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.self) private var environment
     @FocusState private var isCommandFieldFocused: Bool
+    @AppStorage(KaleidoGlobalThemePersistence.paletteDefaultsKey)
+    private var globalThemePaletteRaw: String = SelfwareGlobalThemePalette.oledDark.rawValue
+    @AppStorage("selfware.useUnifiedTabShell")
+    private var useUnifiedTabShell: Bool = false
     @State private var activeSheet: SubstrateModalSheet?
     @State private var selectedTab: SubstrateTab = .canvas
     @State private var isThumbCapsuleExpanded: Bool = true
     @State private var heroHasInteracted: Bool = false
     @State private var heroIdleSeconds: Double = 0.0
+    @State private var studioSearchQuery: String = ""
 
     public init(
         coordinator: SubstrateAppCoordinator,
@@ -3803,15 +3832,118 @@ public struct SubstrateRootView: View {
         }
     }
 
-    private var isUiTestTabShellEnabled: Bool {
+    private var resolvedGlobalThemePalette: SelfwareGlobalThemePalette {
+        SelfwareGlobalThemePalette.parse(globalThemePaletteRaw)
+    }
+
+    private var resolvedShellCanvasColor: Color {
+        resolvedGlobalThemePalette.shellCanvasColor
+    }
+
+    private var resolvedPreferredColorScheme: ColorScheme {
+        resolvedGlobalThemePalette.preferredColorScheme
+    }
+
+    private var isUiTestSeedLaunch: Bool {
         ProcessInfo.processInfo.arguments.contains("-SELFWARE_UI_TEST_SEED")
     }
 
+    private var isUiTestTabShellEnabled: Bool {
+        isUiTestSeedLaunch || useUnifiedTabShell
+    }
+
     public var body: some View {
-        if isUiTestTabShellEnabled {
-            uiTestTabShellBody
-        } else {
-            zeroChromeOrbBody
+        Group {
+            if isUiTestTabShellEnabled {
+                uiTestTabShellBody
+            } else {
+                zeroChromeOrbBody
+            }
+        }
+        .preferredColorScheme(resolvedPreferredColorScheme)
+        .sheet(item: $activeSheet) { sheet in
+            if sheet == .controlPlane {
+                modalSheetContent(sheet)
+                    .tint(coordinator.dynamicAccentColor)
+                    .selfwareResponsiveSheetPresentation(horizontalSizeClass: horizontalSizeClass)
+            } else if sheet.usesAdaptivePageSheetSizing {
+                modalSheetContent(sheet)
+                    .tint(coordinator.dynamicAccentColor)
+                    .selfwareAdaptivePageSheetSizing()
+            } else {
+                modalSheetContent(sheet)
+                    .tint(coordinator.dynamicAccentColor)
+            }
+        }
+        .sheet(isPresented: $coordinator.showHealthDiagnosticsSheet) {
+            HealthDiagnosticsView(
+                client: coordinator.healthCoreClient,
+                airGapHardLock: coordinator.airGapHardLock,
+                onTimelineMutated: { coordinator.refreshFromCore() },
+                onClose: { coordinator.showHealthDiagnosticsSheet = false }
+            )
+            .tint(coordinator.dynamicAccentColor)
+        }
+        .sheet(isPresented: $coordinator.showCustomizeAppSheet) {
+            if let active = coordinator.activeApp {
+                CustomizeAppSheet(
+                    bundle: active,
+                    onApplyPatchJson: { appId, patchJson in
+                        coordinator.applyDirectCustomization(appId: appId, patchJson: patchJson)
+                    },
+                    onRollback: { appId in
+                        coordinator.rollbackApp(appId: appId)
+                    },
+                    onClose: { coordinator.showCustomizeAppSheet = false }
+                )
+                .tint(coordinator.dynamicAccentColor)
+            }
+        }
+        .sheet(item: $coordinator.activeVoiceClarification) { clarification in
+            Group {
+                #if os(iOS)
+                ClarificationSheetView(
+                    payload: clarification,
+                    accentColor: coordinator.dynamicAccentColor,
+                    onSelectOption: { option, proof in
+                        coordinator.resolveVoiceClarification(
+                            clarification,
+                            selectedOption: option,
+                            biometricProof: proof
+                        )
+                    },
+                    onCancel: {
+                        coordinator.activeVoiceClarification = nil
+                    }
+                )
+                .presentationDetents(clarification.isBiometricGated ? [.medium, .large] : [.height(300), .medium])
+                #else
+                ClarificationSheetView(
+                    payload: clarification,
+                    accentColor: coordinator.dynamicAccentColor,
+                    onSelectOption: { option, proof in
+                        coordinator.resolveVoiceClarification(
+                            clarification,
+                            selectedOption: option,
+                            biometricProof: proof
+                        )
+                    },
+                    onCancel: {
+                        coordinator.activeVoiceClarification = nil
+                    }
+                )
+                #endif
+            }
+            .tint(coordinator.dynamicAccentColor)
+        }
+        .onChangeCompat(of: coordinator.requestedModalSheet) { requested in
+            if let requested {
+                activeSheet = requested
+                coordinator.requestedModalSheet = nil
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: KaleidoGlobalThemePersistence.didChangeNotification)) { _ in
+            globalThemePaletteRaw = KaleidoGlobalThemePersistence.currentPalette().rawValue
         }
     }
 
@@ -3936,7 +4068,7 @@ public struct SubstrateRootView: View {
             .opacity(orbController.activityState == .ringOpen ? 0.35 : 1.0)
             .background {
                 ZStack {
-                    SelfwarePalette.canvas
+                    resolvedShellCanvasColor
                     AmbientCurveBackdropView(
                         curve: coordinator.activeApp?.ambientCurve ?? HeroStallGuideLogic.defaultHeroCurve
                     )
@@ -4054,87 +4186,6 @@ public struct SubstrateRootView: View {
         .onChangeCompat(of: coordinator.lastOperationError) { newError in
             if newError != nil {
                 SelfwareHaptics.milestoneGuardrail()
-            }
-        }
-        .sheet(item: $activeSheet) { sheet in
-            if sheet == .controlPlane {
-                modalSheetContent(sheet)
-                    .tint(coordinator.dynamicAccentColor)
-                    .selfwareResponsiveSheetPresentation(horizontalSizeClass: horizontalSizeClass)
-            } else if sheet.usesAdaptivePageSheetSizing {
-                modalSheetContent(sheet)
-                    .tint(coordinator.dynamicAccentColor)
-                    .selfwareAdaptivePageSheetSizing()
-            } else {
-                modalSheetContent(sheet)
-                    .tint(coordinator.dynamicAccentColor)
-            }
-        }
-        .sheet(isPresented: $coordinator.showHealthDiagnosticsSheet) {
-            HealthDiagnosticsView(
-                client: coordinator.healthCoreClient,
-                airGapHardLock: coordinator.airGapHardLock,
-                onTimelineMutated: { coordinator.refreshFromCore() },
-                onClose: { coordinator.showHealthDiagnosticsSheet = false }
-            )
-            .tint(coordinator.dynamicAccentColor)
-        }
-        .sheet(isPresented: $coordinator.showCustomizeAppSheet) {
-            if let active = coordinator.activeApp {
-                CustomizeAppSheet(
-                    bundle: active,
-                    onApplyPatchJson: { appId, patchJson in
-                        coordinator.applyDirectCustomization(appId: appId, patchJson: patchJson)
-                    },
-                    onRollback: { appId in
-                        coordinator.rollbackApp(appId: appId)
-                    },
-                    onClose: { coordinator.showCustomizeAppSheet = false }
-                )
-                .tint(coordinator.dynamicAccentColor)
-            }
-        }
-        .sheet(item: $coordinator.activeVoiceClarification) { clarification in
-            Group {
-                #if os(iOS)
-                ClarificationSheetView(
-                    payload: clarification,
-                    accentColor: coordinator.dynamicAccentColor,
-                    onSelectOption: { option, proof in
-                        coordinator.resolveVoiceClarification(
-                            clarification,
-                            selectedOption: option,
-                            biometricProof: proof
-                        )
-                    },
-                    onCancel: {
-                        coordinator.activeVoiceClarification = nil
-                    }
-                )
-                .presentationDetents(clarification.isBiometricGated ? [.medium, .large] : [.height(300), .medium])
-                #else
-                ClarificationSheetView(
-                    payload: clarification,
-                    accentColor: coordinator.dynamicAccentColor,
-                    onSelectOption: { option, proof in
-                        coordinator.resolveVoiceClarification(
-                            clarification,
-                            selectedOption: option,
-                            biometricProof: proof
-                        )
-                    },
-                    onCancel: {
-                        coordinator.activeVoiceClarification = nil
-                    }
-                )
-                #endif
-            }
-            .tint(coordinator.dynamicAccentColor)
-        }
-        .onChangeCompat(of: coordinator.requestedModalSheet) { requested in
-            if let requested {
-                activeSheet = requested
-                coordinator.requestedModalSheet = nil
             }
         }
         .onChangeCompat(of: scenePhase) { newPhase in
@@ -4409,12 +4460,24 @@ public struct SubstrateRootView: View {
             )
         case .kaleidoDayNight:
             KaleidoArchivalDayNightStudioSheet(
-                initialMode: .archivalDay,
+                initialMode: resolvedGlobalThemePalette == .nocturneNight ? .nocturneNight : .archivalDay,
+                initialSubPlate: KaleidoGlobalThemePersistence.currentSubPlate(),
+                persistGlobalTheme: true,
+                showOledResetStamp: true,
+                onGlobalPaletteChanged: { updated in
+                    globalThemePaletteRaw = updated.rawValue
+                },
                 onClose: { activeSheet = nil }
             )
         case .nocturneNight:
             KaleidoArchivalDayNightStudioSheet(
                 initialMode: .nocturneNight,
+                initialSubPlate: KaleidoGlobalThemePersistence.currentSubPlate(),
+                persistGlobalTheme: true,
+                showOledResetStamp: true,
+                onGlobalPaletteChanged: { updated in
+                    globalThemePaletteRaw = updated.rawValue
+                },
                 onClose: { activeSheet = nil }
             )
         case .nanoBananaWait:
@@ -4484,6 +4547,19 @@ public struct SubstrateRootView: View {
                 onClose: { activeSheet = nil }
             )
             .accessibilityIdentifier("sheet_control_plane")
+        case .defaultAppsShowcase:
+            DefaultAppScaffoldsShowcaseView(
+                readinessPosture: coordinator.isNeuralLiveActive ? .neuralLiveVerified : .sandboxPreview,
+                hasVerifiedWeightsLoaded: coordinator.isNeuralLiveActive,
+                computeBackend: coordinator.modelsReport?.backend,
+                thermalThrottled: coordinator.isThermalThrottled,
+                onVoicePrompt: { prompt in
+                    activeSheet = nil
+                    coordinator.voiceEngine.startListening(seedPrompt: prompt)
+                },
+                onClose: { activeSheet = nil }
+            )
+            .accessibilityIdentifier("sheet_default_apps_showcase")
         }
     }
 
@@ -4620,33 +4696,179 @@ public struct SubstrateRootView: View {
             Spacer(minLength: 0)
         }
         .padding(18)
-        .background(SelfwarePalette.canvas.ignoresSafeArea())
+        .background(resolvedShellCanvasColor.ignoresSafeArea())
         .presentationDetents([.medium, .large])
         .onAppear {
             isCommandFieldFocused = true
         }
     }
 
+    private func unifiedShellHeaderToggleButton(identifier: String) -> some View {
+        Button {
+            SelfwareHaptics.selection()
+            markHeroInteracted()
+            withAnimation(calmMode ? nil : .easeInOut(duration: 0.2)) {
+                useUnifiedTabShell.toggle()
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: useUnifiedTabShell ? "sparkles" : "square.grid.2x2")
+                    .font(.caption.weight(.bold))
+                Text(useUnifiedTabShell ? "Orb Shell" : "4-Tab Shell")
+                    .font(.caption.monospaced().weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .foregroundStyle(SelfwarePalette.chromeAccentInk)
+            .padding(.horizontal, 10)
+            .frame(minWidth: 44, minHeight: 44)
+            .background(SelfwarePalette.panelAlt)
+            .overlay(
+                Capsule()
+                    .strokeBorder(SelfwarePalette.chromeAccent.opacity(0.45), lineWidth: 1)
+            )
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
+        .accessibilityLabel(
+            useUnifiedTabShell
+                ? "Switch to classic Voice Morph Orb Canvas shell"
+                : "Switch to 4-Tab Unified Shell (Canvas, Control, Privacy, Models)"
+        )
+    }
+
+    private var normalizedStudioSearchQuery: String {
+        studioSearchQuery
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
+
+    private func matchesStudioQuery(_ tokens: [String]) -> Bool {
+        let query = normalizedStudioSearchQuery
+        guard !query.isEmpty else { return true }
+        return tokens.contains { $0.lowercased().contains(query) }
+    }
+
+    private func matchesStudioSheet(_ sheet: SubstrateModalSheet) -> Bool {
+        matchesStudioQuery([
+            sheet.rawValue,
+            sheet.studioTitle,
+            sheet.studioShortLabel,
+            sheet.studioSubtitle,
+            sheet.studioBadgeLabel,
+        ])
+    }
+
     private var appSwitcherSheet: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Switch App")
                         .font(.headline.weight(.semibold))
                         .foregroundStyle(SelfwarePalette.textPrimary)
-                    Text("Encrypted On-Device Vault (\(coordinator.apps.count) apps)")
+                    Text("Encrypted Vault (\(coordinator.apps.count) apps) · 23 Studios")
                         .font(.caption.monospaced())
                         .foregroundStyle(SelfwarePalette.textMuted)
+                        .lineLimit(1)
                 }
-                Spacer()
-                Button("Done") {
+                Spacer(minLength: 4)
+                if !isUiTestSeedLaunch {
+                    unifiedShellHeaderToggleButton(identifier: "switcher_unified_shell_toggle")
+                }
+                Button {
                     activeSheet = nil
+                } label: {
+                    Text("Done")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                        .padding(.horizontal, 8)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("app_switcher_done_btn")
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.vertical, 10)
+            .background(SelfwarePalette.panel)
+
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textMuted)
+                        .accessibilityHidden(true)
+                    TextField("Search 23+ studios & vault apps…", text: $studioSearchQuery)
+                        .font(.callout)
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .submitLabel(.search)
+                        .accessibilityIdentifier("app_switcher_search_field")
+                        .accessibilityLabel("Search studios and vault apps")
+                    if !studioSearchQuery.isEmpty {
+                        Button {
+                            studioSearchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.callout)
+                                .foregroundStyle(SelfwarePalette.textMuted)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("app_switcher_search_clear")
+                        .accessibilityLabel("Clear studio search query")
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .background(SelfwarePalette.panelAlt)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(SelfwareGlobalThemePalette.allCases) { palette in
+                            let isSelected = resolvedGlobalThemePalette == palette
+                            Button {
+                                SelfwareHaptics.selection()
+                                let persisted = KaleidoGlobalThemePersistence.persistPalette(palette)
+                                globalThemePaletteRaw = persisted.rawValue
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: palette.sfSymbol)
+                                        .font(.caption2.weight(.bold))
+                                    Text(palette.shortLabel)
+                                        .font(.caption2.monospaced().weight(.semibold))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .foregroundStyle(isSelected ? SelfwarePalette.inkOnLightFill : SelfwarePalette.textPrimary)
+                                .padding(.horizontal, 10)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .background(isSelected ? SelfwarePalette.chromeAccent : SelfwarePalette.panelAlt)
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(
+                                            isSelected ? SelfwarePalette.chromeAccent : SelfwarePalette.hairline,
+                                            lineWidth: 1
+                                        )
+                                )
+                                .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("switcher_theme_\(palette.rawValue)")
+                            .accessibilityLabel("Apply \(palette.displayName) global theme")
+                            .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 10)
             .background(SelfwarePalette.panel)
 
             Divider().background(SelfwarePalette.hairline)
@@ -4656,7 +4878,7 @@ public struct SubstrateRootView: View {
             }
             .accessibilityIdentifier("app_switcher_scroll_view")
         }
-        .background(SelfwarePalette.canvas.ignoresSafeArea())
+        .background(resolvedShellCanvasColor.ignoresSafeArea())
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
     }
@@ -4664,156 +4886,72 @@ public struct SubstrateRootView: View {
     /// Public non-scrolled App Switcher row list enabling direct `ImageRenderer` pixel contrast tests across platforms.
     public var appSwitcherListContentView: some View {
         appSwitcherListContent
-            .background(SelfwarePalette.canvas)
+            .background(resolvedShellCanvasColor)
     }
 
     private var appSwitcherListContent: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("SOVEREIGN RANK & MODEL TRUST")
-                    .font(.caption2.monospaced().weight(.bold))
-                    .foregroundStyle(SelfwarePalette.textMuted)
+        let rankAndCatalogSheets: [SubstrateModalSheet] = [
+            .singularityJourney,
+            .modelHealth,
+            .endpointEnablement,
+            .kaleidoDayNight,
+            .loadingGallery,
+            .defaultAppsShowcase,
+            .nanoBananaWait,
+            .swipeArcade,
+            .topChartsWidgets,
+            .phiMetaAgent,
+            .controlPlane,
+        ].filter { matchesStudioSheet($0) }
+        let showLanMeshCard = matchesStudioSheet(.sovereignLanMesh)
+            || matchesStudioQuery(["lan mesh", "p2p", "airlock", "ml-kem"])
+        let filteredSovereignStudios = SubstrateModalSheet.allSovereignStudios.filter { matchesStudioSheet($0) }
+        let showInvisibleForces = matchesStudioSheet(.invisibleForcesCoach)
+        let showVoiceMorphCanvasRow = matchesStudioQuery([
+            "voice morph canvas",
+            "new app",
+            "speak",
+            "morph",
+        ])
+        let filteredVaultApps = coordinator.apps.filter { app in
+            matchesStudioQuery([app.appId, app.name, app.summary])
+        }
+        let showWorkspaceScm = matchesStudioSheet(.workspaceScm)
+            || matchesStudioQuery(["encrypted workspace", "vault scm", "aes-256-gcm", "rollback"])
+        let filteredMedicalTemplates = coordinator.medicalTemplates.filter { tpl in
+            matchesStudioQuery([tpl.appId, tpl.title, tpl.description])
+        }
+        let hasAnySwitcherMatch = !rankAndCatalogSheets.isEmpty
+            || showLanMeshCard
+            || !filteredSovereignStudios.isEmpty
+            || showInvisibleForces
+            || showVoiceMorphCanvasRow
+            || !filteredVaultApps.isEmpty
+            || showWorkspaceScm
+            || !filteredMedicalTemplates.isEmpty
 
-                ForEach([
-                    SubstrateModalSheet.singularityJourney,
-                    SubstrateModalSheet.modelHealth,
-                    SubstrateModalSheet.endpointEnablement,
-                    SubstrateModalSheet.kaleidoDayNight,
-                    SubstrateModalSheet.nanoBananaWait,
-                    SubstrateModalSheet.swipeArcade,
-                    SubstrateModalSheet.topChartsWidgets,
-                    SubstrateModalSheet.phiMetaAgent,
-                    SubstrateModalSheet.controlPlane,
-                ]) { extraSheet in
-                    Button {
-                        activeSheet = extraSheet
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: extraSheet.studioSfSymbol)
-                                .font(.callout.weight(.semibold))
-                                .foregroundStyle(SelfwarePalette.chromeAccentInk)
-                                .frame(width: 24)
-                                .accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(extraSheet.studioTitle)
-                                    .font(.callout.weight(.semibold))
-                                    .foregroundStyle(SelfwarePalette.textPrimary)
-                                Text(extraSheet.studioSubtitle)
-                                    .font(.caption)
-                                    .foregroundStyle(SelfwarePalette.textSecondary)
-                            }
-                            Spacer(minLength: 4)
-                            HonestStatusBadge(extraSheet.studioBadgeLabel, level: .verified)
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                        .background(SelfwarePalette.panel)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .reportHigTouchTarget(id: "switcher_\(extraSheet.rawValue)")
-                    .accessibilityIdentifier("switcher_\(extraSheet.rawValue)")
-                    .accessibilityLabel("Launch \(extraSheet.studioTitle)")
-                }
-
-                SovereignLanMeshLauncherCard(
-                    identifier: SovereignLanMeshConstants.openSovereignLanMeshStudio
-                ) {
-                    activeSheet = .sovereignLanMesh
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("SOVEREIGN STUDIOS (1-TAP)")
-                    .font(.caption2.monospaced().weight(.bold))
-                    .foregroundStyle(SelfwarePalette.textMuted)
-
-                ForEach(SubstrateModalSheet.allSovereignStudios) { studio in
-                    Button {
-                        activeSheet = studio
-                    } label: {
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 10) {
-                                Image(systemName: studio.studioSfSymbol)
-                                    .font(.callout.weight(.semibold))
-                                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
-                                    .frame(width: 24)
-                                    .accessibilityHidden(true)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(studio.studioTitle)
-                                        .font(.callout.weight(.semibold))
-                                        .foregroundStyle(SelfwarePalette.textPrimary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    Text(studio.studioSubtitle)
-                                        .font(.caption)
-                                        .foregroundStyle(SelfwarePalette.textSecondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                Spacer(minLength: 4)
-                                HonestStatusBadge(studio.studioBadgeLabel, level: .info)
-                            }
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 8) {
-                                    Image(systemName: studio.studioSfSymbol)
-                                        .font(.callout.weight(.semibold))
-                                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
-                                        .accessibilityHidden(true)
-                                    Text(studio.studioTitle)
-                                        .font(.callout.weight(.semibold))
-                                        .foregroundStyle(SelfwarePalette.textPrimary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                Text(studio.studioSubtitle)
-                                    .font(.caption)
-                                    .foregroundStyle(SelfwarePalette.textSecondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                HonestStatusBadge(studio.studioBadgeLabel, level: .info)
-                            }
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                        .background(SelfwarePalette.panel)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .reportHigTouchTarget(id: "switcher_studio_\(studio.rawValue)")
-                    .accessibilityIdentifier("switcher_studio_\(studio.rawValue)")
-                    .accessibilityLabel("Launch \(studio.studioTitle)")
-                }
-            }
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("app_switcher_flagship_studios")
-
-            Button {
-                activeSheet = .invisibleForcesCoach
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: SubstrateModalSheet.invisibleForcesCoach.studioSfSymbol)
+        return VStack(alignment: .leading, spacing: 10) {
+            if !hasAnySwitcherMatch {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("No studios or vault apps match \"\(studioSearchQuery)\".")
                         .font(.callout.weight(.semibold))
-                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
-                        .frame(width: 24)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(SubstrateModalSheet.invisibleForcesCoach.studioTitle)
-                            .font(.callout.weight(.semibold))
-                            .foregroundStyle(SelfwarePalette.textPrimary)
-                        Text(SubstrateModalSheet.invisibleForcesCoach.studioSubtitle)
-                            .font(.caption)
-                            .foregroundStyle(SelfwarePalette.textSecondary)
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                    Button {
+                        studioSearchQuery = ""
+                    } label: {
+                        Text("Show All Studios")
+                            .font(.caption.monospaced().weight(.semibold))
+                            .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                            .padding(.horizontal, 12)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .background(SelfwarePalette.panelAlt)
+                            .clipShape(Capsule())
                     }
-                    Spacer(minLength: 4)
-                    HonestStatusBadge(SubstrateModalSheet.invisibleForcesCoach.studioBadgeLabel, level: .verified)
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("app_switcher_empty_reset_btn")
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .background(SelfwarePalette.panel)
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -4821,43 +4959,228 @@ public struct SubstrateRootView: View {
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
-            .buttonStyle(.plain)
-            .reportHigTouchTarget(id: "switcher_invisible_forces_coach")
-            .accessibilityIdentifier("switcher_invisible_forces_coach")
-            .accessibilityLabel("Launch Invisible Forces and Smart Coach")
 
-            let isCanvasSelected = coordinator.activeAppId == nil
-            let canvasFill = isCanvasSelected ? SelfwarePalette.chromeAccentInk : SelfwarePalette.panelAlt
-            let canvasFg = isCanvasSelected
-                ? SubstrateAppCoordinator.accessibleProminentForeground(forAccentHex: nil, colorScheme: colorScheme)
-                : SelfwarePalette.textPrimary
-            Button {
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                    coordinator.showVoiceMorphCanvas()
-                }
-                activeSheet = nil
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "sparkles")
-                    Text("Voice Morph Canvas (New App)")
-                        .font(.callout.weight(.semibold))
-                    Spacer()
-                    if isCanvasSelected {
-                        Image(systemName: "checkmark.circle.fill")
+            if !rankAndCatalogSheets.isEmpty || showLanMeshCard {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("SOVEREIGN RANK & MODEL TRUST")
+                        .font(.caption2.monospaced().weight(.bold))
+                        .foregroundStyle(SelfwarePalette.textMuted)
+
+                    ForEach(rankAndCatalogSheets) { extraSheet in
+                        let badgeLevel: HonestStatusBadge.Level = {
+                            if extraSheet == .defaultAppsShowcase {
+                                return coordinator.isNeuralLiveActive ? .verified : .info
+                            }
+                            if extraSheet == .loadingGallery {
+                                return (coordinator.airGapHardLock && coordinator.ledger.cloudBytesSent == 0)
+                                    ? .verified
+                                    : .info
+                            }
+                            return .verified
+                        }()
+                        Button {
+                            activeSheet = extraSheet
+                        } label: {
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: extraSheet.studioSfSymbol)
+                                        .font(.callout.weight(.semibold))
+                                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                                        .frame(width: 24)
+                                        .accessibilityHidden(true)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(extraSheet.studioTitle)
+                                            .font(.callout.weight(.semibold))
+                                            .foregroundStyle(SelfwarePalette.textPrimary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        Text(extraSheet.studioSubtitle)
+                                            .font(.caption)
+                                            .foregroundStyle(SelfwarePalette.textSecondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Spacer(minLength: 4)
+                                    HonestStatusBadge(extraSheet.studioBadgeLabel, level: badgeLevel)
+                                }
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: extraSheet.studioSfSymbol)
+                                            .font(.callout.weight(.semibold))
+                                            .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                                            .accessibilityHidden(true)
+                                        Text(extraSheet.studioTitle)
+                                            .font(.callout.weight(.semibold))
+                                            .foregroundStyle(SelfwarePalette.textPrimary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Text(extraSheet.studioSubtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(SelfwarePalette.textSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    HonestStatusBadge(extraSheet.studioBadgeLabel, level: badgeLevel)
+                                }
+                            }
+                            .padding(12)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .background(SelfwarePalette.panel)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .reportHigTouchTarget(id: "switcher_\(extraSheet.rawValue)")
+                        .accessibilityIdentifier("switcher_\(extraSheet.rawValue)")
+                        .accessibilityLabel("Launch \(extraSheet.studioTitle)")
+                    }
+
+                    if showLanMeshCard {
+                        SovereignLanMeshLauncherCard(
+                            identifier: SovereignLanMeshConstants.openSovereignLanMeshStudio
+                        ) {
+                            activeSheet = .sovereignLanMesh
+                        }
                     }
                 }
-                .padding(14)
-                .foregroundStyle(canvasFg)
-                .background(canvasFill)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .strokeBorder(isCanvasSelected ? SelfwarePalette.chromeAccentInk : SelfwarePalette.hairline, lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 12))
             }
-            .buttonStyle(.plain)
 
-            ForEach(coordinator.apps) { app in
+            if !filteredSovereignStudios.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("SOVEREIGN STUDIOS (1-TAP)")
+                        .font(.caption2.monospaced().weight(.bold))
+                        .foregroundStyle(SelfwarePalette.textMuted)
+
+                    ForEach(filteredSovereignStudios) { studio in
+                        Button {
+                            activeSheet = studio
+                        } label: {
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: studio.studioSfSymbol)
+                                        .font(.callout.weight(.semibold))
+                                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                                        .frame(width: 24)
+                                        .accessibilityHidden(true)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(studio.studioTitle)
+                                            .font(.callout.weight(.semibold))
+                                            .foregroundStyle(SelfwarePalette.textPrimary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        Text(studio.studioSubtitle)
+                                            .font(.caption)
+                                            .foregroundStyle(SelfwarePalette.textSecondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Spacer(minLength: 4)
+                                    HonestStatusBadge(studio.studioBadgeLabel, level: .info)
+                                }
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: studio.studioSfSymbol)
+                                            .font(.callout.weight(.semibold))
+                                            .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                                            .accessibilityHidden(true)
+                                        Text(studio.studioTitle)
+                                            .font(.callout.weight(.semibold))
+                                            .foregroundStyle(SelfwarePalette.textPrimary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Text(studio.studioSubtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(SelfwarePalette.textSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    HonestStatusBadge(studio.studioBadgeLabel, level: .info)
+                                }
+                            }
+                            .padding(12)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .background(SelfwarePalette.panel)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .reportHigTouchTarget(id: "switcher_studio_\(studio.rawValue)")
+                        .accessibilityIdentifier("switcher_studio_\(studio.rawValue)")
+                        .accessibilityLabel("Launch \(studio.studioTitle)")
+                    }
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("app_switcher_flagship_studios")
+            }
+
+            if showInvisibleForces {
+                Button {
+                    activeSheet = .invisibleForcesCoach
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: SubstrateModalSheet.invisibleForcesCoach.studioSfSymbol)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                            .frame(width: 24)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(SubstrateModalSheet.invisibleForcesCoach.studioTitle)
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(SelfwarePalette.textPrimary)
+                            Text(SubstrateModalSheet.invisibleForcesCoach.studioSubtitle)
+                                .font(.caption)
+                                .foregroundStyle(SelfwarePalette.textSecondary)
+                        }
+                        Spacer(minLength: 4)
+                        HonestStatusBadge(SubstrateModalSheet.invisibleForcesCoach.studioBadgeLabel, level: .verified)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .background(SelfwarePalette.panel)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .reportHigTouchTarget(id: "switcher_invisible_forces_coach")
+                .accessibilityIdentifier("switcher_invisible_forces_coach")
+                .accessibilityLabel("Launch Invisible Forces and Smart Coach")
+            }
+
+            if showVoiceMorphCanvasRow {
+                let isCanvasSelected = coordinator.activeAppId == nil
+                let canvasFill = isCanvasSelected ? SelfwarePalette.chromeAccentInk : SelfwarePalette.panelAlt
+                let canvasFg = isCanvasSelected
+                    ? SubstrateAppCoordinator.accessibleProminentForeground(forAccentHex: nil, colorScheme: colorScheme)
+                    : SelfwarePalette.textPrimary
+                Button {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                        coordinator.showVoiceMorphCanvas()
+                    }
+                    activeSheet = nil
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "sparkles")
+                        Text("Voice Morph Canvas (New App)")
+                            .font(.callout.weight(.semibold))
+                        Spacer()
+                        if isCanvasSelected {
+                            Image(systemName: "checkmark.circle.fill")
+                        }
+                    }
+                    .padding(14)
+                    .foregroundStyle(canvasFg)
+                    .background(canvasFill)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .strokeBorder(isCanvasSelected ? SelfwarePalette.chromeAccentInk : SelfwarePalette.hairline, lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+            }
+
+            ForEach(filteredVaultApps) { app in
                 let isSelected = app.appId == coordinator.activeAppId
                 let chipAccent = SubstrateAppCoordinator.prominentFillColor(forAccentHex: app.accentHex)
                 let selectedFg = SubstrateAppCoordinator.accessibleProminentForeground(
@@ -4906,34 +5229,36 @@ public struct SubstrateRootView: View {
                 .buttonStyle(.plain)
             }
 
-            Button {
-                activeSheet = .workspaceScm
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "externaldrive.badge.checkmark")
-                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Encrypted Workspace & Vault SCM")
-                            .font(.callout.weight(.semibold))
-                            .foregroundStyle(SelfwarePalette.textPrimary)
-                        Text("Isolated workspaces, encrypted files, commits & rollback")
-                            .font(.caption)
-                            .foregroundStyle(SelfwarePalette.textSecondary)
+            if showWorkspaceScm {
+                Button {
+                    activeSheet = .workspaceScm
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "externaldrive.badge.checkmark")
+                            .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Encrypted Workspace & Vault SCM")
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(SelfwarePalette.textPrimary)
+                            Text("Isolated workspaces, encrypted files, commits & rollback")
+                                .font(.caption)
+                                .foregroundStyle(SelfwarePalette.textSecondary)
+                        }
+                        Spacer()
+                        HonestStatusBadge("AES-256-GCM", level: .verified)
                     }
-                    Spacer()
-                    HonestStatusBadge("AES-256-GCM", level: .verified)
+                    .padding(14)
+                    .background(SelfwarePalette.panel)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
-                .padding(14)
-                .background(SelfwarePalette.panel)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
 
-            if !coordinator.medicalTemplates.isEmpty {
+            if !filteredMedicalTemplates.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("MEDICAL & CLINICAL TEMPLATES (HAI-DEF · 0 B CLOUD)")
@@ -4955,7 +5280,7 @@ public struct SubstrateRootView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    ForEach(coordinator.medicalTemplates) { tpl in
+                    ForEach(filteredMedicalTemplates) { tpl in
                         Button {
                             activeSheet = nil
                             coordinator.launchMedicalTemplate(tpl)
@@ -5164,18 +5489,18 @@ public struct SubstrateRootView: View {
         return ScrollView {
             VStack(alignment: .center, spacing: 0) {
                 VStack(alignment: .leading, spacing: 16) {
-                    // Single calm top privacy indicator (centered on wide iPad canvas for Finding A symmetry)
-                    HStack {
-                        if viewport.viewportClass == .tablet {
-                            Spacer(minLength: 0)
-                        }
+                    // Single calm top privacy indicator + persistent 4-Tab Unified Shell header toggle
+                    HStack(spacing: 8) {
                         let heroAirGap = coordinator.airGapStatus
                         HonestStatusBadge(
                             heroAirGap.heroLabel,
                             level: heroAirGap.heroLevel
                         )
                         .accessibilityIdentifier("sw.hero.airGapBadge")
-                        Spacer(minLength: 0)
+                        Spacer(minLength: 4)
+                        if !isUiTestSeedLaunch {
+                            unifiedShellHeaderToggleButton(identifier: "sw.shell.unifiedTabToggle")
+                        }
                     }
 
                     // Real-iPad Fix Finding A: centered Phi centerpiece + headline + subtitle across wide iPad canvases
@@ -5486,7 +5811,7 @@ public struct SubstrateRootView: View {
             .frame(maxWidth: .infinity, alignment: .center)
         }
         .overlay(alignment: .top) {
-            TopStatusBarScrollScrim(backgroundColor: SelfwarePalette.canvas)
+            TopStatusBarScrollScrim(backgroundColor: resolvedShellCanvasColor)
         }
     }
 
@@ -5830,7 +6155,7 @@ public struct SubstrateRootView: View {
             .tag(SubstrateTab.models)
         }
         .tint(coordinator.dynamicAccentColor)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(resolvedPreferredColorScheme)
         .environment(\.openURL, OpenURLAction { _ in .discarded })
         .onChangeCompat(of: selectedTab) { _ in
             SelfwareHaptics.selection()
@@ -5861,6 +6186,75 @@ public struct SubstrateRootView: View {
 
     private var uiTestVoiceMorphWorkspaceView: some View {
         VStack(spacing: 0) {
+            if !isUiTestSeedLaunch {
+                HStack(spacing: 8) {
+                    Button {
+                        SelfwareHaptics.tap()
+                        coordinator.refreshMedicalTemplates()
+                        activeSheet = .switchApp
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "square.grid.2x2")
+                                .font(.caption.weight(.bold))
+                            Text("Studios")
+                                .font(.caption.monospaced().weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .padding(.horizontal, 10)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(SelfwarePalette.panelAlt)
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                        )
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("sw.tabShell.openStudiosButton")
+                    .accessibilityLabel("Open Studios and App Switcher")
+
+                    Button {
+                        SelfwareHaptics.selection()
+                        let all = SelfwareGlobalThemePalette.allCases
+                        let idx = all.firstIndex(of: resolvedGlobalThemePalette) ?? 0
+                        let next = all[(idx + 1) % all.count]
+                        let persisted = KaleidoGlobalThemePersistence.persistPalette(next)
+                        globalThemePaletteRaw = persisted.rawValue
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: resolvedGlobalThemePalette.sfSymbol)
+                                .font(.caption.weight(.bold))
+                            Text(resolvedGlobalThemePalette.shortLabel)
+                                .font(.caption.monospaced().weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .padding(.horizontal, 10)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(SelfwarePalette.panelAlt)
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                        )
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("sw.tabShell.themeCycleButton")
+                    .accessibilityLabel("Cycle global theme palette (\(resolvedGlobalThemePalette.displayName))")
+
+                    Spacer(minLength: 4)
+
+                    unifiedShellHeaderToggleButton(identifier: "sw.shell.unifiedTabToggle")
+                }
+                .padding(.horizontal, SelfwareMetrics.screenPadding)
+                .padding(.vertical, 6)
+                .background(SelfwarePalette.panel)
+                Divider().background(SelfwarePalette.hairline)
+            }
+
             if !coordinator.apps.isEmpty {
                 appSwitcherStrip
                 Divider().background(SelfwarePalette.hairline)
@@ -5905,7 +6299,7 @@ public struct SubstrateRootView: View {
             Divider().background(SelfwarePalette.hairline)
             voiceCommandDock
         }
-        .background(SelfwarePalette.canvas.ignoresSafeArea())
+        .background(resolvedShellCanvasColor.ignoresSafeArea())
         .navigationTitle(coordinator.activeApp?.name ?? "Voice Morph Canvas")
     }
 

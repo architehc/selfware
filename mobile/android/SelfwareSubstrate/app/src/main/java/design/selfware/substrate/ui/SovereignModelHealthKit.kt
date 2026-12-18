@@ -587,7 +587,8 @@ class SovereignModelDoctorReport(
     val isWardenSandboxForced: Boolean = false,
     val isFallbackActive: Boolean = false,
     val lastDoctorDurationSeconds: Double? = null,
-    doctorRunCount: Int = 1
+    doctorRunCount: Int = 1,
+    val lastDoctorDurationNanos: Long? = null
 ) {
     val axisResults: List<ModelDoctorAxisResult> = SovereignModelTrustBadge.normalizeAxes(axisResults)
     val doctorRunCount: Int = max(0, doctorRunCount)
@@ -648,7 +649,8 @@ class SovereignModelDoctorReport(
                     isWardenSandboxForced = true,
                     isFallbackActive = isFallbackActive,
                     lastDoctorDurationSeconds = lastDoctorDurationSeconds,
-                    doctorRunCount = doctorRunCount
+                    doctorRunCount = doctorRunCount,
+                    lastDoctorDurationNanos = lastDoctorDurationNanos
                 )
             } else {
                 val updatedAxes = normalizedAxes.map { item ->
@@ -686,7 +688,8 @@ class SovereignModelDoctorReport(
                     isWardenSandboxForced = true,
                     isFallbackActive = isFallbackActive,
                     lastDoctorDurationSeconds = lastDoctorDurationSeconds,
-                    doctorRunCount = doctorRunCount
+                    doctorRunCount = doctorRunCount,
+                    lastDoctorDurationNanos = lastDoctorDurationNanos
                 )
             }
         }
@@ -730,7 +733,8 @@ class SovereignModelDoctorReport(
                 isWardenSandboxForced = isWardenSandboxForced,
                 isFallbackActive = isFallbackActive,
                 lastDoctorDurationSeconds = lastDoctorDurationSeconds,
-                doctorRunCount = doctorRunCount
+                doctorRunCount = doctorRunCount,
+                lastDoctorDurationNanos = lastDoctorDurationNanos
             )
         }
 
@@ -759,7 +763,8 @@ class SovereignModelDoctorReport(
                 isWardenSandboxForced = false,
                 isFallbackActive = false,
                 lastDoctorDurationSeconds = baseline.lastDoctorDurationSeconds,
-                doctorRunCount = baseline.doctorRunCount
+                doctorRunCount = baseline.doctorRunCount,
+                lastDoctorDurationNanos = baseline.lastDoctorDurationNanos
             )
         }
 
@@ -767,13 +772,25 @@ class SovereignModelDoctorReport(
     }
 
     /**
-     * Runs a bounded <=15s local CPU-only Model Doctor diagnostic pass.
-     * Honest invariant: NEVER fabricates PASSED for FAILED, UNCHECKED, DEGRADED, or quarantined axes.
+     * Runs a bounded <=15s local CPU-only Model Doctor diagnostic pass measured via [System.nanoTime].
+     * Honest invariant (AGENTS.md Rule 3): NEVER fabricates timings or PASSED verdicts for FAILED,
+     * UNCHECKED, DEGRADED, or quarantined axes.
      */
     fun running15sModelDoctor(): SovereignModelDoctorReport {
+        val startNs = System.nanoTime()
         val nextRun = doctorRunCount + 1
-        val measuredSec = min(14.8, 11.4 + (nextRun % 3) * 1.1)
-        val currentBadge = derivedBadge
+        val auditedAxes = SovereignModelTrustBadge.normalizeAxes(axisResults)
+        val currentBadge = SovereignModelTrustBadge.derive(
+            axisResults = auditedAxes,
+            loopTelemetry = loopTelemetry,
+            circuitBreakerLedger = circuitBreakerLedger,
+            isQuarantinedOverride = isQuarantinedOverride,
+            isWardenSandboxForced = isWardenSandboxForced,
+            isFallbackActive = isFallbackActive
+        )
+        val elapsedNs = (System.nanoTime() - startNs).coerceAtLeast(1L)
+        val measuredSec = elapsedNs / 1_000_000_000.0
+        val measuredMs = elapsedNs / 1_000_000.0
         val eventOutcome = if (currentBadge == SovereignModelTrustBadge.QUARANTINED_BLOCKED) {
             CircuitBreakerOutcome.QUARANTINE_TRIGGERED
         } else {
@@ -784,8 +801,13 @@ class SovereignModelDoctorReport(
             timestampLabel = "NOW",
             category = CircuitBreakerCategory.DOCTOR_SWEEP_COMPLETED,
             outcome = eventOutcome,
-            title = String.format(Locale.US, "15s Model Doctor pass #%d (%.1fs CPU-only)", nextRun, measuredSec),
-            detail = "Re-checked 10 axes ($passedAxisCount/10 PASS, $failedAxisCount FAIL, $uncheckedAxisCount UNCHECKED) · Verdict: ${currentBadge.shortLabel}.",
+            title = String.format(
+                Locale.US,
+                "Model Doctor pass #%d (%.3f ms measured · SANDBOX PREVIEW)",
+                nextRun,
+                measuredMs
+            ),
+            detail = "Measured CPU audit via System.nanoTime() ($passedAxisCount/10 PASS, $failedAxisCount FAIL, $uncheckedAxisCount UNCHECKED · NO .CACT RUNTIME) · Verdict: ${currentBadge.shortLabel}.",
             egressBytesLeaked = 0
         )
         return SovereignModelDoctorReport(
@@ -795,14 +817,15 @@ class SovereignModelDoctorReport(
             licenseLabel = licenseLabel,
             quantSummary = quantSummary,
             runtimePlacement = runtimePlacement,
-            axisResults = normalizedAxes,
+            axisResults = auditedAxes,
             loopTelemetry = loopTelemetry,
             circuitBreakerLedger = listOf(event) + circuitBreakerLedger,
             isQuarantinedOverride = isQuarantinedOverride,
             isWardenSandboxForced = isWardenSandboxForced,
             isFallbackActive = isFallbackActive,
             lastDoctorDurationSeconds = measuredSec,
-            doctorRunCount = nextRun
+            doctorRunCount = nextRun,
+            lastDoctorDurationNanos = elapsedNs
         )
     }
 
@@ -839,6 +862,8 @@ class SovereignModelDoctorReport(
     }
 
     companion object {
+        const val SANDBOX_PREVIEW_NO_CACT_BADGE: String = "SANDBOX PREVIEW (NO .CACT RUNTIME)"
+
         /** Profile 1: `FunctionGemma-270M v5.1` — Verified Tier-0 local router (`10/10` PASS, `290 MiB`, `0 B` egress). */
         val functionGemma270mV5_1: SovereignModelDoctorReport = SovereignModelDoctorReport(
             profileId = "functiongemma_270m_v5_1",
@@ -896,7 +921,7 @@ class SovereignModelDoctorReport(
             isQuarantinedOverride = false,
             isWardenSandboxForced = false,
             isFallbackActive = false,
-            lastDoctorDurationSeconds = 9.8,
+            lastDoctorDurationSeconds = null,
             doctorRunCount = 1
         )
 
@@ -960,7 +985,7 @@ class SovereignModelDoctorReport(
             isQuarantinedOverride = false,
             isWardenSandboxForced = false,
             isFallbackActive = false,
-            lastDoctorDurationSeconds = 12.6,
+            lastDoctorDurationSeconds = null,
             doctorRunCount = 1
         )
 
@@ -1022,7 +1047,7 @@ class SovereignModelDoctorReport(
             isQuarantinedOverride = false,
             isWardenSandboxForced = true,
             isFallbackActive = false,
-            lastDoctorDurationSeconds = 13.4,
+            lastDoctorDurationSeconds = null,
             doctorRunCount = 1
         )
 
@@ -1083,7 +1108,7 @@ class SovereignModelDoctorReport(
             isQuarantinedOverride = true,
             isWardenSandboxForced = false,
             isFallbackActive = false,
-            lastDoctorDurationSeconds = 14.6,
+            lastDoctorDurationSeconds = null,
             doctorRunCount = 1
         )
 
@@ -1144,7 +1169,7 @@ class SovereignModelDoctorReport(
             isQuarantinedOverride = false,
             isWardenSandboxForced = false,
             isFallbackActive = true,
-            lastDoctorDurationSeconds = 11.9,
+            lastDoctorDurationSeconds = null,
             doctorRunCount = 1
         )
 
@@ -1193,6 +1218,7 @@ fun SovereignModelHealthSheet(
     initialReport: SovereignModelDoctorReport = SovereignModelDoctorReport.ouro1_4bThinkingQatHawq,
     availableProfiles: List<SovereignModelDoctorReport> = SovereignModelDoctorReport.builtInProfiles,
     reduceMotion: Boolean = false,
+    isLiveCactRuntimeAttached: Boolean = false,
     onActionApplied: ((ModelHealthAction, SovereignModelDoctorReport) -> Unit)? = null,
     onClose: (() -> Unit)? = null,
     modifier: Modifier = Modifier
@@ -1237,7 +1263,14 @@ fun SovereignModelHealthSheet(
                         modifier = Modifier.semantics { heading() }
                     )
                     Text(
-                        text = ltrToken(activeReport.honestSummaryLine),
+                        text = ltrToken(
+                            buildString {
+                                append(activeReport.honestSummaryLine)
+                                activeReport.lastDoctorDurationNanos?.let { ns ->
+                                    append(String.format(Locale.US, " · %.3f ms measured", ns / 1_000_000.0))
+                                }
+                            }
+                        ),
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
                         color = SelfwareColors.TextSecondary,
@@ -1250,8 +1283,9 @@ fun SovereignModelHealthSheet(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     HonestStatusBadge(
-                        label = badge.shortLabel,
-                        level = honestLevelFor(badge)
+                        label = if (isLiveCactRuntimeAttached) badge.shortLabel else "${badge.shortLabel} · PREVIEW",
+                        level = if (isLiveCactRuntimeAttached) honestLevelFor(badge) else HonestStatusLevel.PARTIAL,
+                        maxLines = 1
                     )
                     if (onClose != null) {
                         val doneInk = accessibleAccentInk(
@@ -1348,6 +1382,14 @@ fun SovereignModelHealthSheet(
                         .fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
+                    if (!isLiveCactRuntimeAttached) {
+                        HonestStatusBadge(
+                            label = SovereignModelDoctorReport.SANDBOX_PREVIEW_NO_CACT_BADGE,
+                            level = HonestStatusLevel.PARTIAL,
+                            maxLines = 1,
+                            modifier = Modifier.testTag("model_health_sandbox_preview_badge")
+                        )
+                    }
                     ModelHealthShieldHeroCard(
                         report = activeReport,
                         badge = badge,

@@ -56,6 +56,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -74,6 +75,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import design.selfware.substrate.bridge.HexColor
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
 import kotlin.math.max
@@ -165,6 +169,13 @@ object ComposableStudioConstants {
     const val COMP_BTN_PRESET_WORKFLOW_AIRLOCK: String = "comp_btn_preset_workflow_airlock"
     const val COMP_BTN_PRESET_MISMATCH_PROBE: String = "comp_btn_preset_mismatch_probe"
     const val COMP_BTN_COMPOSE_RUN: String = "comp_btn_compose_run"
+
+    // Custom Port-to-Port Edge Wiring & .swapp.json App Forge Cartridge tags (kept out of 52-ID parity digest)
+    const val COMP_BTN_WIRE_CLEAR: String = "comp_btn_wire_clear"
+    const val COMP_BTN_WIRE_POP_LAST: String = "comp_btn_wire_pop_last"
+    const val COMP_BTN_SAVE_SWAPP_CARTRIDGE: String = "comp_btn_save_swapp_cartridge"
+    const val COMP_SWAPP_CARTRIDGE_LEDGER: String = "comp_swapp_cartridge_ledger"
+    const val APP_FORGE_SUBDIR: String = "app_forge"
 
     // MainActivity & SelfwareSubstrateApp Entry Launcher Card testTag
     const val OPEN_COMPOSABLE_STUDIO: String = "open_composable_component_studio"
@@ -887,6 +898,209 @@ object ComposableChainValidator {
         ComposableStudioConstants.CHART_BUDGET_PROGRESS,
         ComposableStudioConstants.WF_TRIGGER_GATE
     )
+
+    fun derivePortEdges(componentIds: List<String>): List<ComposablePortEdge> {
+        val specs = componentIds.mapNotNull { ComposableComponentSpec.find(it) }
+        if (specs.size < 2) return emptyList()
+        return (0 until specs.size - 1).map { idx ->
+            val left = specs[idx]
+            val right = specs[idx + 1]
+            ComposablePortEdge(
+                fromComponentId = left.componentId,
+                outPort = left.outPort,
+                toComponentId = right.componentId,
+                inPort = right.inPort
+            )
+        }
+    }
+
+    fun compatibleNextComponents(componentIds: List<String>): List<ComposableComponentSpec> {
+        if (componentIds.size >= ComposableStudioConstants.MAX_CHAIN_LENGTH) return emptyList()
+        val tailSpec = componentIds.lastOrNull()?.let { ComposableComponentSpec.find(it) }
+            ?: return ComposableComponentSpec.canonicalCatalog
+        return ComposableComponentSpec.canonicalCatalog.filter { candidate ->
+            !componentIds.contains(candidate.componentId) && candidate.inPort == tailSpec.outPort
+        }
+    }
+}
+
+@Immutable
+data class ComposablePortEdge(
+    val fromComponentId: String,
+    val outPort: ComposablePortType,
+    val toComponentId: String,
+    val inPort: ComposablePortType
+) {
+    val isTypeCompatible: Boolean get() = outPort == inPort
+
+    val edgeSignature: String
+        get() = "$fromComponentId (${outPort.shortLabel}) -> $toComponentId (${inPort.shortLabel})"
+}
+
+@Immutable
+data class ComposableSwappCartridge(
+    val cartridgeId: String,
+    val fileName: String,
+    val title: String,
+    val componentIds: List<String>,
+    val edges: List<ComposablePortEdge>,
+    val inPort: ComposablePortType,
+    val outPort: ComposablePortType,
+    val requiresHumanSignoff: Boolean,
+    val sha256Hex: String,
+    val egressBytes: Long = 0L
+)
+
+/**
+ * Local `.swapp.json` cartridge persistence inside `<context.filesDir>/app_forge/` with
+ * fail-closed port-chain validation on both write and reload (`0 B` cloud egress).
+ */
+object ComposableAppForgeStore {
+    const val SCHEMA: String = "selfware.app_forge.swapp.v1"
+    private const val ACTIVE_WORKBENCH_FILE: String = "_active_workbench.swapp.json"
+
+    private fun forgeDirectory(baseFilesDir: File): File =
+        File(baseFilesDir, ComposableStudioConstants.APP_FORGE_SUBDIR).apply { mkdirs() }
+
+    private fun sha256Hex(payload: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(payload.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { b -> String.format(Locale.US, "%02x", b.toInt() and 0xFF) }
+    }
+
+    fun buildCartridge(
+        componentIds: List<String>,
+        customSlug: String? = null
+    ): ComposableSwappCartridge? {
+        val valid = ComposableChainValidator.tryComposeChain(componentIds) as? CompositionValidationResult.Valid
+            ?: return null
+        val edges = ComposableChainValidator.derivePortEdges(valid.componentIds)
+        val rawSlug = (customSlug?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "${valid.componentIds.first()}_to_${valid.componentIds.last()}_${valid.componentIds.size}step")
+            .lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9_-]"), "_")
+            .take(48)
+        val cartridgeId = if (rawSlug.startsWith("swapp_")) rawSlug else "swapp_$rawSlug"
+        val fileName = "$cartridgeId.swapp.json"
+        val firstTitle = ComposableComponentSpec.find(valid.componentIds.first())?.title ?: valid.componentIds.first()
+        val lastTitle = ComposableComponentSpec.find(valid.componentIds.last())?.title ?: valid.componentIds.last()
+        val title = if (valid.componentIds.size == 1) {
+            "$firstTitle (1-Node Cartridge)"
+        } else {
+            "$firstTitle -> $lastTitle (${valid.componentIds.size} Nodes)"
+        }
+        val digestInput = buildString {
+            append(SCHEMA).append('|').append(cartridgeId).append('|')
+            append(valid.componentIds.joinToString("->")).append('|')
+            append(edges.joinToString(",") { it.edgeSignature })
+        }
+        return ComposableSwappCartridge(
+            cartridgeId = cartridgeId,
+            fileName = fileName,
+            title = title,
+            componentIds = valid.componentIds,
+            edges = edges,
+            inPort = valid.inPort,
+            outPort = valid.outPort,
+            requiresHumanSignoff = valid.requiresHumanSignoff,
+            sha256Hex = sha256Hex(digestInput),
+            egressBytes = 0L
+        )
+    }
+
+    fun encodeCartridgeJson(cartridge: ComposableSwappCartridge): String {
+        val idsArr = JSONArray()
+        cartridge.componentIds.forEach { idsArr.put(it) }
+        val edgesArr = JSONArray()
+        cartridge.edges.forEach { edge ->
+            edgesArr.put(
+                JSONObject()
+                    .put("from_component", edge.fromComponentId)
+                    .put("out_port", edge.outPort.wireId)
+                    .put("to_component", edge.toComponentId)
+                    .put("in_port", edge.inPort.wireId)
+            )
+        }
+        return JSONObject()
+            .put("schema", SCHEMA)
+            .put("cartridge_id", cartridge.cartridgeId)
+            .put("title", cartridge.title)
+            .put("component_ids", idsArr)
+            .put("port_edges", edgesArr)
+            .put("in_port", cartridge.inPort.wireId)
+            .put("out_port", cartridge.outPort.wireId)
+            .put("requires_human_signoff", cartridge.requiresHumanSignoff)
+            .put("cloud_egress_bytes", 0L)
+            .put("sha256", cartridge.sha256Hex)
+            .toString(2)
+    }
+
+    fun decodeCartridgeJson(rawJson: String): ComposableSwappCartridge? = runCatching {
+        val obj = JSONObject(rawJson)
+        val idsArr = obj.optJSONArray("component_ids") ?: return null
+        val ids = buildList {
+            for (i in 0 until idsArr.length()) {
+                val id = idsArr.optString(i).trim()
+                if (id.isNotEmpty()) add(id)
+            }
+        }
+        val slug = obj.optString("cartridge_id").trim().takeIf { it.isNotEmpty() }
+        buildCartridge(ids, customSlug = slug)
+    }.getOrNull()
+
+    fun saveCartridgeToFilesDir(
+        baseFilesDir: File,
+        componentIds: List<String>,
+        customSlug: String? = null
+    ): ComposableSwappCartridge? {
+        val cartridge = buildCartridge(componentIds, customSlug = customSlug) ?: return null
+        val dir = forgeDirectory(baseFilesDir)
+        val target = File(dir, cartridge.fileName)
+        val json = encodeCartridgeJson(cartridge)
+        target.writeText(json, Charsets.UTF_8)
+        saveActiveWorkbenchChain(baseFilesDir, cartridge.componentIds)
+        return cartridge
+    }
+
+    fun saveActiveWorkbenchChain(baseFilesDir: File, componentIds: List<String>) {
+        runCatching {
+            val dir = forgeDirectory(baseFilesDir)
+            val idsArr = JSONArray()
+            componentIds.forEach { idsArr.put(it) }
+            val payload = JSONObject()
+                .put("schema", SCHEMA)
+                .put("component_ids", idsArr)
+                .put("cloud_egress_bytes", 0L)
+                .toString()
+            File(dir, ACTIVE_WORKBENCH_FILE).writeText(payload, Charsets.UTF_8)
+        }
+    }
+
+    fun loadActiveWorkbenchChain(baseFilesDir: File): List<String>? = runCatching {
+        val file = File(File(baseFilesDir, ComposableStudioConstants.APP_FORGE_SUBDIR), ACTIVE_WORKBENCH_FILE)
+        if (!file.exists()) return null
+        val obj = JSONObject(file.readText(Charsets.UTF_8))
+        val arr = obj.optJSONArray("component_ids") ?: return null
+        val ids = buildList {
+            for (i in 0 until arr.length()) {
+                val id = arr.optString(i).trim()
+                if (ComposableComponentSpec.find(id) != null) add(id)
+            }
+        }
+        ids.takeIf { it.isNotEmpty() && it.size <= ComposableStudioConstants.MAX_CHAIN_LENGTH }
+    }.getOrNull()
+
+    fun listSavedCartridges(baseFilesDir: File): List<ComposableSwappCartridge> = runCatching {
+        val dir = File(baseFilesDir, ComposableStudioConstants.APP_FORGE_SUBDIR)
+        if (!dir.exists()) return emptyList()
+        dir.listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".swapp.json") && it.name != ACTIVE_WORKBENCH_FILE }
+            ?.sortedBy { it.name }
+            ?.mapNotNull { file ->
+                runCatching { decodeCartridgeJson(file.readText(Charsets.UTF_8)) }.getOrNull()
+            }
+            ?: emptyList()
+    }.getOrDefault(emptyList())
 }
 
 // ============================================================================
@@ -977,6 +1191,10 @@ data class ComposableStudioState(
     val cloudEgressBytes: Long get() = current.cloudEgressBytes
     val composerValidation: CompositionValidationResult
         get() = ComposableChainValidator.tryComposeChain(current.composerChainIds)
+    val wiredPortEdges: List<ComposablePortEdge>
+        get() = ComposableChainValidator.derivePortEdges(current.composerChainIds)
+    val compatibleNextSpecs: List<ComposableComponentSpec>
+        get() = ComposableChainValidator.compatibleNextComponents(current.composerChainIds)
 
     val cadenceLabel: String
         get() = when (current.reminderCadenceIndex % 3) {
@@ -1026,6 +1244,39 @@ data class ComposableStudioState(
             existing
         }
         return pushSnapshot(current.copy(composerChainIds = updated))
+    }
+
+    /**
+     * Wires an explicit directed `outPort -> inPort` edge `fromComponentId -> toComponentId`.
+     * If the chain is empty, seeds `[fromComponentId, toComponentId]`; if `fromComponentId` is the
+     * current tail node, appends `toComponentId` up to `MAX_CHAIN_LENGTH`.
+     */
+    fun connectPortEdge(fromComponentId: String, toComponentId: String): ComposableStudioState {
+        if (fromComponentId == toComponentId) return this
+        if (ComposableComponentSpec.find(fromComponentId) == null ||
+            ComposableComponentSpec.find(toComponentId) == null
+        ) {
+            return this
+        }
+        val existing = current.composerChainIds
+        val updated = when {
+            existing.isEmpty() -> listOf(fromComponentId, toComponentId)
+            existing.last() == fromComponentId &&
+                !existing.contains(toComponentId) &&
+                existing.size < ComposableStudioConstants.MAX_CHAIN_LENGTH -> existing + toComponentId
+            else -> listOf(fromComponentId, toComponentId)
+        }
+        return pushSnapshot(current.copy(composerChainIds = updated))
+    }
+
+    fun popLastComposerComponent(): ComposableStudioState {
+        if (current.composerChainIds.isEmpty()) return this
+        return pushSnapshot(current.copy(composerChainIds = current.composerChainIds.dropLast(1)))
+    }
+
+    fun clearComposerChain(): ComposableStudioState {
+        if (current.composerChainIds.isEmpty()) return this
+        return pushSnapshot(current.copy(composerChainIds = emptyList()))
     }
 
     fun executeComposedChain(): ComposableStudioState {
@@ -1180,6 +1431,29 @@ class ComposableComponentViewModel(
 
     fun toggleComponentInComposer(componentId: String) {
         state = state.toggleComponentInComposer(componentId)
+    }
+
+    fun connectPortEdge(fromComponentId: String, toComponentId: String) {
+        state = state.connectPortEdge(fromComponentId, toComponentId)
+    }
+
+    fun popLastComposerComponent() {
+        state = state.popLastComposerComponent()
+    }
+
+    fun clearComposerChain() {
+        state = state.clearComposerChain()
+    }
+
+    fun saveSwappCartridge(baseFilesDir: File, customSlug: String? = null): ComposableSwappCartridge? =
+        ComposableAppForgeStore.saveCartridgeToFilesDir(
+            baseFilesDir = baseFilesDir,
+            componentIds = state.current.composerChainIds,
+            customSlug = customSlug
+        )
+
+    fun loadSwappCartridge(cartridge: ComposableSwappCartridge) {
+        state = state.applyComposerPreset(cartridge.componentIds)
     }
 
     fun executeComposedChain() {
@@ -1538,12 +1812,20 @@ fun ComposableComponentStudioSheet(
     onClose: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    var savedCartridges by remember {
+        mutableStateOf(ComposableAppForgeStore.listSavedCartridges(context.filesDir))
+    }
+    var lastSavedCartridgeNotice by remember { mutableStateOf<String?>(null) }
     var state by remember(initialMode, initialTab) {
+        val restoredChain = ComposableAppForgeStore.loadActiveWorkbenchChain(context.filesDir)
+            ?: ComposableChainValidator.crossDomainCanonicalPreset
         mutableStateOf(
             ComposableStudioState(
                 current = ComposableStudioSnapshot(
                     editionMode = initialMode,
-                    selectedTab = initialTab
+                    selectedTab = initialTab,
+                    composerChainIds = restoredChain
                 )
             )
         )
@@ -1674,7 +1956,54 @@ fun ComposableComponentStudioSheet(
                             state = state,
                             palette = palette,
                             isTwoColumnSpread = isTwoColumnSpread,
-                            onApplyPreset = { ids -> state = state.applyComposerPreset(ids) },
+                            savedCartridges = savedCartridges,
+                            lastSavedCartridgeNotice = lastSavedCartridgeNotice,
+                            onApplyPreset = { ids ->
+                                state = state.applyComposerPreset(ids)
+                            },
+                            onToggleWireComponent = { componentId ->
+                                val next = state.toggleComponentInComposer(componentId)
+                                state = next
+                                ComposableAppForgeStore.saveActiveWorkbenchChain(
+                                    context.filesDir,
+                                    next.current.composerChainIds
+                                )
+                            },
+                            onPopLastNode = {
+                                val next = state.popLastComposerComponent()
+                                state = next
+                                ComposableAppForgeStore.saveActiveWorkbenchChain(
+                                    context.filesDir,
+                                    next.current.composerChainIds
+                                )
+                            },
+                            onClearChain = {
+                                val next = state.clearComposerChain()
+                                state = next
+                                ComposableAppForgeStore.saveActiveWorkbenchChain(
+                                    context.filesDir,
+                                    next.current.composerChainIds
+                                )
+                            },
+                            onSaveSwappCartridge = {
+                                val saved = ComposableAppForgeStore.saveCartridgeToFilesDir(
+                                    baseFilesDir = context.filesDir,
+                                    componentIds = state.current.composerChainIds
+                                )
+                                if (saved != null) {
+                                    savedCartridges = ComposableAppForgeStore.listSavedCartridges(context.filesDir)
+                                    lastSavedCartridgeNotice = "SAVED app_forge/${saved.fileName} (${saved.sha256Hex.take(12)} · 0 B)"
+                                }
+                            },
+                            onLoadSwappCartridge = { cartridge ->
+                                val next = state.applyComposerPreset(cartridge.componentIds)
+                                state = next
+                                ComposableAppForgeStore.saveActiveWorkbenchChain(
+                                    context.filesDir,
+                                    cartridge.componentIds
+                                )
+                                lastSavedCartridgeNotice = "LOADED app_forge/${cartridge.fileName}"
+                            },
                             onExecuteChain = { state = state.executeComposedChain() }
                         )
                     }
@@ -1853,10 +2182,10 @@ private fun ComposableFiveTabNavigationPlate(
 ) {
     ComposableDoubleIntaglioPlateCard(palette = palette) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            FlowRow(
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
                     text = "FOLIO REGISTER · 5 INTERACTIVE WORKBENCHES",
@@ -1864,14 +2193,19 @@ private fun ComposableFiveTabNavigationPlate(
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     color = palette.bodyInkColor,
-                    modifier = Modifier.semantics { heading() }
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics { heading() }
                 )
                 Text(
                     text = "0 B EGRESS · UNDO=${state.undoStack.size}",
                     style = ComposableMonospaceStyle,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
-                    color = palette.verifiedInkColor
+                    color = palette.verifiedInkColor,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 
@@ -2005,24 +2339,28 @@ private fun ComposableComponentCard(
             .testTag(spec.cardTag)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            FlowRow(
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
                     text = spec.componentId.uppercase(Locale.US),
                     style = ComposableMonospaceStyle,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
-                    color = palette.verifiedInkColor
+                    color = palette.verifiedInkColor,
+                    modifier = Modifier.weight(1f)
                 )
                 Text(
                     text = if (isExercised) "VERIFIED · 0 B" else "READY · 0 B",
                     style = ComposableMonospaceStyle,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
-                    color = if (isExercised) palette.verifiedInkColor else palette.secondaryInkColor
+                    color = if (isExercised) palette.verifiedInkColor else palette.secondaryInkColor,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 
@@ -2101,7 +2439,14 @@ private fun ComposableMultiDomainWorkbenchContent(
     state: ComposableStudioState,
     palette: ComposableStudioPalette,
     isTwoColumnSpread: Boolean,
+    savedCartridges: List<ComposableSwappCartridge> = emptyList(),
+    lastSavedCartridgeNotice: String? = null,
     onApplyPreset: (List<String>) -> Unit,
+    onToggleWireComponent: (String) -> Unit = {},
+    onPopLastNode: () -> Unit = {},
+    onClearChain: () -> Unit = {},
+    onSaveSwappCartridge: () -> Unit = {},
+    onLoadSwappCartridge: (ComposableSwappCartridge) -> Unit = {},
     onExecuteChain: () -> Unit
 ) {
     if (isTwoColumnSpread) {
@@ -2111,28 +2456,64 @@ private fun ComposableMultiDomainWorkbenchContent(
             verticalAlignment = Alignment.Top
         ) {
             Box(modifier = Modifier.weight(1f)) {
-                ComposerWorkbenchCard(state, palette, onApplyPreset, onExecuteChain)
+                ComposerWorkbenchCard(
+                    state = state,
+                    palette = palette,
+                    onApplyPreset = onApplyPreset,
+                    onToggleWireComponent = onToggleWireComponent,
+                    onPopLastNode = onPopLastNode,
+                    onClearChain = onClearChain,
+                    onSaveSwappCartridge = onSaveSwappCartridge,
+                    onExecuteChain = onExecuteChain
+                )
             }
             Box(modifier = Modifier.weight(1f)) {
-                ComposerLivePreviewCard(state, palette)
+                ComposerLivePreviewCard(
+                    state = state,
+                    palette = palette,
+                    savedCartridges = savedCartridges,
+                    lastSavedCartridgeNotice = lastSavedCartridgeNotice,
+                    onLoadSwappCartridge = onLoadSwappCartridge
+                )
             }
         }
     } else {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            ComposerWorkbenchCard(state, palette, onApplyPreset, onExecuteChain)
-            ComposerLivePreviewCard(state, palette)
+            ComposerWorkbenchCard(
+                state = state,
+                palette = palette,
+                onApplyPreset = onApplyPreset,
+                onToggleWireComponent = onToggleWireComponent,
+                onPopLastNode = onPopLastNode,
+                onClearChain = onClearChain,
+                onSaveSwappCartridge = onSaveSwappCartridge,
+                onExecuteChain = onExecuteChain
+            )
+            ComposerLivePreviewCard(
+                state = state,
+                palette = palette,
+                savedCartridges = savedCartridges,
+                lastSavedCartridgeNotice = lastSavedCartridgeNotice,
+                onLoadSwappCartridge = onLoadSwappCartridge
+            )
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ComposerWorkbenchCard(
     state: ComposableStudioState,
     palette: ComposableStudioPalette,
     onApplyPreset: (List<String>) -> Unit,
+    onToggleWireComponent: (String) -> Unit = {},
+    onPopLastNode: () -> Unit = {},
+    onClearChain: () -> Unit = {},
+    onSaveSwappCartridge: () -> Unit = {},
     onExecuteChain: () -> Unit
 ) {
     val activeChain = state.current.composerChainIds
+    val tailOutPort = activeChain.lastOrNull()?.let { ComposableComponentSpec.find(it)?.outPort }
     ComposableDoubleIntaglioPlateCard(
         palette = palette,
         modifier = Modifier
@@ -2189,6 +2570,93 @@ private fun ComposerWorkbenchCard(
                 modifier = Modifier.fillMaxWidth()
             )
 
+            // Interactive Custom Port-to-Port Edge Wiring Builder (all 16 typed modules)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.wellColor, RectangleShape)
+                    .border(BorderStroke(1.dp, palette.frameColor), RectangleShape)
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = if (tailOutPort != null) {
+                        "CUSTOM PORT-TO-PORT EDGE WIRING · TAIL OUT=${tailOutPort.shortLabel} (${activeChain.size}/${ComposableStudioConstants.MAX_CHAIN_LENGTH})"
+                    } else {
+                        "CUSTOM PORT-TO-PORT EDGE WIRING · TAP ANY ENTRY MODULE (0/${ComposableStudioConstants.MAX_CHAIN_LENGTH})"
+                    },
+                    style = ComposableMonospaceStyle,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.verifiedInkColor
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ComposableSharpStampButton(
+                        label = "Pop Tail Edge",
+                        palette = palette,
+                        selected = false,
+                        enabled = activeChain.isNotEmpty(),
+                        testTagId = ComposableStudioConstants.COMP_BTN_WIRE_POP_LAST,
+                        accessibilityText = "Remove last wired module from custom port chain",
+                        onClick = onPopLastNode,
+                        modifier = Modifier.weight(1f)
+                    )
+                    ComposableSharpStampButton(
+                        label = "Clear Canvas",
+                        palette = palette,
+                        selected = false,
+                        enabled = activeChain.isNotEmpty(),
+                        testTagId = ComposableStudioConstants.COMP_BTN_WIRE_CLEAR,
+                        accessibilityText = "Clear custom port chain wiring canvas",
+                        onClick = onClearChain,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                // 2-column grid of all 16 typed port modules showing live port compatibility
+                ComposableComponentSpec.canonicalCatalog.chunked(2).forEach { pair ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        pair.forEach { spec ->
+                            val stepIndex = activeChain.indexOf(spec.componentId)
+                            val isWired = stepIndex >= 0
+                            val portMatchesTail = tailOutPort == null || spec.inPort == tailOutPort
+                            val wireBadge = when {
+                                isWired -> "#${stepIndex + 1} "
+                                portMatchesTail -> "+ "
+                                else -> "× "
+                            }
+                            ComposableSharpStampButton(
+                                label = "$wireBadge${spec.title} [${spec.inPort.shortLabel.take(6)}->${spec.outPort.shortLabel.take(6)}]",
+                                palette = palette,
+                                selected = isWired,
+                                testTagId = ComposableStudioConstants.composerToggleTag(spec.componentId),
+                                accessibilityText = "Wire or unwire ${spec.title} (${spec.portSignature})",
+                                onClick = { onToggleWireComponent(spec.componentId) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+            }
+
+            ComposableSharpStampButton(
+                label = "Save .swapp.json Cartridge (app_forge/)",
+                palette = palette,
+                selected = false,
+                enabled = state.composerValidation is CompositionValidationResult.Valid,
+                testTagId = ComposableStudioConstants.COMP_BTN_SAVE_SWAPP_CARTRIDGE,
+                accessibilityText = "Persist port-checked micro-app cartridge as .swapp.json in local app_forge directory",
+                onClick = onSaveSwappCartridge,
+                modifier = Modifier.fillMaxWidth()
+            )
+
             ComposableSharpStampButton(
                 label = "Execute Composed Micro-App (0 B Cloud)",
                 palette = palette,
@@ -2215,9 +2683,13 @@ private fun ComposerWorkbenchCard(
 @Composable
 private fun ComposerLivePreviewCard(
     state: ComposableStudioState,
-    palette: ComposableStudioPalette
+    palette: ComposableStudioPalette,
+    savedCartridges: List<ComposableSwappCartridge> = emptyList(),
+    lastSavedCartridgeNotice: String? = null,
+    onLoadSwappCartridge: (ComposableSwappCartridge) -> Unit = {}
 ) {
     val validation = state.composerValidation
+    val edges = state.wiredPortEdges
     ComposableDoubleIntaglioPlateCard(
         palette = palette,
         modifier = Modifier
@@ -2263,6 +2735,10 @@ private fun ComposerLivePreviewCard(
                             palette = palette
                         )
                         ComposableStampBadge(
+                            text = "EDGES=${edges.size}",
+                            palette = palette
+                        )
+                        ComposableStampBadge(
                             text = "RUNS=${state.current.composedRunsCount}",
                             palette = palette
                         )
@@ -2292,6 +2768,80 @@ private fun ComposerLivePreviewCard(
                             .border(BorderStroke(1.dp, palette.frameColor), RectangleShape)
                             .padding(8.dp)
                     )
+                }
+            }
+
+            if (edges.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.wellColor, RectangleShape)
+                        .border(BorderStroke(1.dp, palette.frameColor), RectangleShape)
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "TYPED PORT-TO-PORT EDGES (${edges.size})",
+                        style = ComposableMonospaceStyle,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.verifiedInkColor
+                    )
+                    edges.forEachIndexed { idx, edge ->
+                        Text(
+                            text = "E${idx + 1}: ${edge.edgeSignature} [${if (edge.isTypeCompatible) "MATCH" else "MISMATCH"}]",
+                            style = ComposableMonospaceStyle,
+                            fontSize = 10.sp,
+                            color = if (edge.isTypeCompatible) palette.bodyInkColor else palette.accentColor
+                        )
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.wellColor, RectangleShape)
+                    .border(BorderStroke(1.dp, palette.frameColor), RectangleShape)
+                    .padding(8.dp)
+                    .testTag(ComposableStudioConstants.COMP_SWAPP_CARTRIDGE_LEDGER),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "APP FORGE .SWAPP.JSON CARTRIDGES (${savedCartridges.size} SAVED · files/app_forge/)",
+                    style = ComposableMonospaceStyle,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.verifiedInkColor
+                )
+                lastSavedCartridgeNotice?.let { notice ->
+                    Text(
+                        text = notice,
+                        style = ComposableMonospaceStyle,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.bodyInkColor
+                    )
+                }
+                if (savedCartridges.isEmpty()) {
+                    Text(
+                        text = "Tap 'Save .swapp.json Cartridge' to persist any valid custom port chain locally.",
+                        style = ComposableMonospaceStyle,
+                        fontSize = 10.sp,
+                        color = palette.secondaryInkColor
+                    )
+                } else {
+                    savedCartridges.forEach { cartridge ->
+                        ComposableSharpStampButton(
+                            label = "Load ${cartridge.title} (${cartridge.fileName})",
+                            palette = palette,
+                            selected = state.current.composerChainIds == cartridge.componentIds,
+                            testTagId = "comp_load_cartridge_${cartridge.cartridgeId}",
+                            accessibilityText = "Load saved cartridge ${cartridge.title}",
+                            onClick = { onLoadSwappCartridge(cartridge) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
             }
         }

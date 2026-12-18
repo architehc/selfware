@@ -120,6 +120,7 @@ object VisionStudioTokens {
     const val QUARANTINE_OPEN_TAG: String = "<UNTRUSTED_VISION_OCR>"
     const val QUARANTINE_CLOSE_TAG: String = "</UNTRUSTED_VISION_OCR>"
     const val PRIVATE_LAN_MTLS_ENDPOINT: String = "192.168.1.42:8443 (RFC-1918 mTLS)"
+    const val SANDBOX_PREVIEW_NO_CACT_BADGE: String = "SANDBOX PREVIEW (NO .CACT RUNTIME)"
     const val NON_DIAGNOSTIC_BANNER_TEXT: String =
         "Informational Only — Not a Medical Diagnosis. Always consult a qualified clinician."
 }
@@ -293,9 +294,9 @@ enum class VisionRoutingTier(
     val icon: ImageVector,
     val badgeLevel: HonestStatusLevel
 ) {
-    V0_MIRAGE_UI_22MB("v0_mirage_ui_22mb", "V0 Mirage-UI 22 MB", Icons.Default.Crop, HonestStatusLevel.VERIFIED),
-    V1_OS_OCR("v1_os_ocr", "V1 OS OCR", Icons.Default.DocumentScanner, HonestStatusLevel.INFO),
-    V2_ON_DEVICE_VLM("v2_on_device_vlm", "V2 On-Device VLM", Icons.Default.Memory, HonestStatusLevel.VERIFIED),
+    V0_MIRAGE_UI_22MB("v0_mirage_ui_22mb", "V0 Mirage-UI 22 MB", Icons.Default.Crop, HonestStatusLevel.PARTIAL),
+    V1_OS_OCR("v1_os_ocr", "V1 OS OCR", Icons.Default.DocumentScanner, HonestStatusLevel.PARTIAL),
+    V2_ON_DEVICE_VLM("v2_on_device_vlm", "V2 On-Device VLM", Icons.Default.Memory, HonestStatusLevel.PARTIAL),
     V2_PRIVATE_LAN_MTLS("v2_private_lan_mtls", "V2 Private LAN mTLS", Icons.Default.Wifi, HonestStatusLevel.PARTIAL)
 }
 
@@ -321,8 +322,15 @@ data class VisionRoutingDecision(
     val lanPeerEndpoint: String?,
     val downshiftedForPowerOrThermal: Boolean,
     val downshiftedForRamBudget: Boolean,
-    val rationale: String
+    val rationale: String,
+    val isSandboxPreviewNoCactRuntime: Boolean = true,
+    val honestPostureBadge: String = VisionStudioTokens.SANDBOX_PREVIEW_NO_CACT_BADGE,
+    val honestStatusLevel: HonestStatusLevel = HonestStatusLevel.PARTIAL,
+    val measuredRoutingEvalNanos: Long = 0L
 ) {
+    val measuredRoutingEvalMicros: Long
+        get() = (measuredRoutingEvalNanos / 1_000L).coerceAtLeast(1L)
+
     override fun toString(): String =
         "VisionRoutingDecision(slug=$programSlug, route=${route.wireName}, ram=${effectiveRamMb}MB, kvSaved=${roiMetrics.kvCacheSavingsPct}%, cloud=${cloudEgressBytes}B, [REDACTED_VISION_DATA])"
 }
@@ -1024,6 +1032,7 @@ object VisionSelfMaintenanceEngine {
         program: VisionMaintenanceProgram,
         config: VisionEscalationConfig
     ): VisionRoutingDecision {
+        val evalStartNs = System.nanoTime()
         val roi = computeRoiMetrics(program.roiProfile)
         val quarantine = quarantineVisionOcr(program.sampleOcrPreview)
         val mirageMs = minOf(VisionStudioTokens.MIRAGE_LATENCY_BUDGET_MS - 1, config.deviceTier.mirageLatencyMs)
@@ -1034,25 +1043,25 @@ object VisionSelfMaintenanceEngine {
         var lanEndpoint: String? = null
         var downshiftedPowerOrThermal = false
         var downshiftedRam = false
-        val rationale: String
+        val baseRationale: String
 
         if (!program.requiresDeepV2) {
             if (!program.usesOsOcr) {
                 route = VisionRoutingTier.V0_MIRAGE_UI_22MB
                 effectiveRamMb = VisionStudioTokens.MIRAGE_WORKING_RAM_MB
                 kvPrecision = VisionKvCachePrecision.NONE_DETERMINISTIC
-                rationale = "Geometric mask program runs natively on V0 Mirage-UI (22 MB, $mirageMs ms) with 0 MB KV and ${VisionStudioTokens.ZERO_BYTES_CLOUD_NBSP}."
+                baseRationale = "Geometric mask program targets V0 Mirage-UI (22 MB, <=$mirageMs ms target budget) with 0 MB KV and ${VisionStudioTokens.ZERO_BYTES_CLOUD_NBSP}."
             } else if (config.battery12PctUnplugged && config.thermalT2T3Severe) {
                 route = VisionRoutingTier.V0_MIRAGE_UI_22MB
                 effectiveRamMb = VisionStudioTokens.MIRAGE_WORKING_RAM_MB
                 kvPrecision = VisionKvCachePrecision.NONE_DETERMINISTIC
                 downshiftedPowerOrThermal = true
-                rationale = "Battery 12% Unplugged + Thermal T2/T3 active: locked to V0 Mirage-UI 22 MB ultra-low-power mask HUD."
+                baseRationale = "Battery 12% Unplugged + Thermal T2/T3 active: locked to V0 Mirage-UI 22 MB ultra-low-power mask HUD."
             } else {
                 route = VisionRoutingTier.V1_OS_OCR
                 effectiveRamMb = VisionStudioTokens.V1_OS_OCR_WORKING_RAM_MB
                 kvPrecision = VisionKvCachePrecision.NONE_DETERMINISTIC
-                rationale = "V0 Mirage-UI crops ROI (-${roi.kvCacheSavingsPct}% tokens) -> V1 OS OCR extracts text inside ${VisionStudioTokens.QUARANTINE_OPEN_TAG} (${VisionStudioTokens.ZERO_BYTES_CLOUD_NBSP})."
+                baseRationale = "V0 Mirage-UI crops ROI (-${roi.kvCacheSavingsPct}% tokens) -> V1 OS OCR extracts text inside ${VisionStudioTokens.QUARANTINE_OPEN_TAG} (${VisionStudioTokens.ZERO_BYTES_CLOUD_NBSP})."
             }
         } else {
             val canRunLocalV2 = config.deviceTier.supportsOnDeviceV2Vlm &&
@@ -1063,7 +1072,7 @@ object VisionSelfMaintenanceEngine {
                 route = VisionRoutingTier.V2_ON_DEVICE_VLM
                 effectiveRamMb = VisionStudioTokens.V2_ON_DEVICE_VLM_RAM_MB
                 kvPrecision = VisionKvCachePrecision.GSQ_Q4_0
-                rationale = "${config.deviceTier.displayName} clears 4,200 MB VLM floor with normal battery/thermals: Mirage-UI Smart ROI feeds 4-bit KV locked V2 On-Device VLM (-${roi.kvCacheSavingsPct}% KV)."
+                baseRationale = "${config.deviceTier.displayName} clears 4,200 MB VLM floor with normal battery/thermals: Mirage-UI Smart ROI feeds 4-bit KV locked V2 On-Device VLM (-${roi.kvCacheSavingsPct}% KV)."
             } else if (config.pairedPrivateLanRfc1918) {
                 route = VisionRoutingTier.V2_PRIVATE_LAN_MTLS
                 effectiveRamMb = VisionStudioTokens.MIRAGE_WORKING_RAM_MB
@@ -1071,27 +1080,31 @@ object VisionSelfMaintenanceEngine {
                 lanEndpoint = VisionStudioTokens.PRIVATE_LAN_MTLS_ENDPOINT
                 downshiftedRam = !config.deviceTier.supportsOnDeviceV2Vlm
                 downshiftedPowerOrThermal = config.battery12PctUnplugged || config.thermalT2T3Severe
-                rationale = "Paired Private LAN (RFC-1918 mTLS) offloads Mirage-UI cropped ROI only (-${roi.pixelSavingsPct}% pixels) to local peer with ${VisionStudioTokens.ZERO_BYTES_CLOUD_NBSP}."
+                baseRationale = "Paired Private LAN (RFC-1918 mTLS) offloads Mirage-UI cropped ROI only (-${roi.pixelSavingsPct}% pixels) to local peer with ${VisionStudioTokens.ZERO_BYTES_CLOUD_NBSP}."
             } else if (config.battery12PctUnplugged && config.thermalT2T3Severe) {
                 route = VisionRoutingTier.V0_MIRAGE_UI_22MB
                 effectiveRamMb = VisionStudioTokens.MIRAGE_WORKING_RAM_MB
                 kvPrecision = VisionKvCachePrecision.NONE_DETERMINISTIC
                 downshiftedPowerOrThermal = true
                 downshiftedRam = !config.deviceTier.supportsOnDeviceV2Vlm
-                rationale = "Dual Battery 12% Unplugged + Thermal T2/T3 guard: clamped locally to V0 Mirage-UI 22 MB mask-only mode."
+                baseRationale = "Dual Battery 12% Unplugged + Thermal T2/T3 guard: clamped locally to V0 Mirage-UI 22 MB mask-only mode."
             } else {
                 route = VisionRoutingTier.V1_OS_OCR
                 effectiveRamMb = VisionStudioTokens.V1_OS_OCR_WORKING_RAM_MB
                 kvPrecision = VisionKvCachePrecision.NONE_DETERMINISTIC
                 downshiftedRam = !config.deviceTier.supportsOnDeviceV2Vlm
                 downshiftedPowerOrThermal = config.battery12PctUnplugged || config.thermalT2T3Severe
-                rationale = if (downshiftedRam && !downshiftedPowerOrThermal) {
+                baseRationale = if (downshiftedRam && !downshiftedPowerOrThermal) {
                     "${config.deviceTier.displayName} (${config.deviceTier.availableRamMb} MB avail < 4,200 MB V2 floor): auto-downshifted to V1 OS OCR + Mirage ROI (${VisionStudioTokens.ZERO_BYTES_CLOUD_NBSP})."
                 } else {
                     "Power/thermal guard active (Battery 12% or Thermal T2/T3): auto-downshifted V2 VLM to local V1 OS OCR + Mirage ROI (${VisionStudioTokens.ZERO_BYTES_CLOUD_NBSP})."
                 }
             }
         }
+
+        val elapsedNanos = (System.nanoTime() - evalStartNs).coerceAtLeast(1L)
+        val elapsedMicros = (elapsedNanos / 1_000L).coerceAtLeast(1L)
+        val rationale = "$baseRationale [${VisionStudioTokens.SANDBOX_PREVIEW_NO_CACT_BADGE} · routing eval ${elapsedMicros} µs]"
 
         return VisionRoutingDecision(
             programSlug = program.slug,
@@ -1106,7 +1119,11 @@ object VisionSelfMaintenanceEngine {
             lanPeerEndpoint = lanEndpoint,
             downshiftedForPowerOrThermal = downshiftedPowerOrThermal,
             downshiftedForRamBudget = downshiftedRam,
-            rationale = rationale
+            rationale = rationale,
+            isSandboxPreviewNoCactRuntime = true,
+            honestPostureBadge = VisionStudioTokens.SANDBOX_PREVIEW_NO_CACT_BADGE,
+            honestStatusLevel = HonestStatusLevel.PARTIAL,
+            measuredRoutingEvalNanos = elapsedNanos
         )
     }
 
@@ -1238,7 +1255,7 @@ data class VisionSelfMaintenanceStudioState(
     val escalationConfig: VisionEscalationConfig = VisionEscalationConfig(),
     val selectedSafetyScenario: VisionSafetyScenario = VisionSafetyScenario.SCREENSHOT_PROMPT_INJECTION,
     val burnableZeroizeState: VisionBurnableZeroizeState = VisionBurnableZeroizeState(),
-    val statusBanner: String = "Live Vision Studio ready · 16 programs · Mirage-UI 22 MB · ${VisionStudioTokens.ZERO_BYTES_CLOUD_NBSP}"
+    val statusBanner: String = "${VisionStudioTokens.SANDBOX_PREVIEW_NO_CACT_BADGE} · 16 programs · ${VisionStudioTokens.ZERO_BYTES_CLOUD_NBSP}"
 ) {
     val allPrograms: List<VisionMaintenanceProgram>
         get() = VisionSelfMaintenanceEngine.allPrograms()
@@ -1657,12 +1674,18 @@ private fun VsmHeaderSection(
                     }
                 }
                 Text(
-                    text = ltrToken("Mirage-UI 22 MB (< 110 ms) · 4-bit KV Locked · ${VisionStudioTokens.ZERO_BYTES_CLOUD_NBSP}"),
+                    text = ltrToken("${VisionStudioTokens.SANDBOX_PREVIEW_NO_CACT_BADGE} · 4-bit KV Policy · ${VisionStudioTokens.ZERO_BYTES_CLOUD_NBSP}"),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                     color = SelfwareColors.TextMuted
                 )
-                HonestStatusBadge(VisionStudioTokens.ZERO_BYTES_CLOUD_NBSP, HonestStatusLevel.VERIFIED)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    HonestStatusBadge(VisionStudioTokens.SANDBOX_PREVIEW_NO_CACT_BADGE, HonestStatusLevel.PARTIAL)
+                    HonestStatusBadge(VisionStudioTokens.ZERO_BYTES_CLOUD_NBSP, HonestStatusLevel.VERIFIED)
+                }
             }
         } else {
             Row(
@@ -1679,13 +1702,13 @@ private fun VsmHeaderSection(
                         modifier = Modifier.semantics { heading() }
                     )
                     Text(
-                        text = ltrToken("Mirage-UI 22 MB (< 110 ms) · 4-bit KV Locked · ${VisionStudioTokens.ZERO_BYTES_CLOUD_NBSP}"),
+                        text = ltrToken("${VisionStudioTokens.SANDBOX_PREVIEW_NO_CACT_BADGE} · 4-bit KV Policy · ${VisionStudioTokens.ZERO_BYTES_CLOUD_NBSP}"),
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
                         color = SelfwareColors.TextMuted
                     )
                 }
-                HonestStatusBadge(VisionStudioTokens.ZERO_BYTES_CLOUD_NBSP, HonestStatusLevel.VERIFIED)
+                HonestStatusBadge(VisionStudioTokens.SANDBOX_PREVIEW_NO_CACT_BADGE, HonestStatusLevel.PARTIAL, maxLines = 1)
                 if (onClose != null) {
                     IconButton(
                         onClick = onClose,
@@ -1759,8 +1782,8 @@ private fun VsmTab1CatalogCard(
     VsmPanelCard {
         VsmSectionHeader(
             title = "16 Real-Life Vision Programs",
-            badge = "Mirage-UI < 110 ms",
-            badgeLevel = HonestStatusLevel.VERIFIED,
+            badge = VisionStudioTokens.SANDBOX_PREVIEW_NO_CACT_BADGE,
+            badgeLevel = HonestStatusLevel.PARTIAL,
             isLargeFont = isLargeFont
         )
 
@@ -1826,7 +1849,7 @@ private fun VsmTab1CatalogCard(
                             )
                             Text(
                                 text = ltrToken(
-                                    "${program.domain.displayTitle} · ${program.mirageEstimatedMs} ms · ${if (isBurnable) VisionStudioTokens.ZERO_DISK_ZERO_CLOUD_NBSP else VisionStudioTokens.ZERO_BYTES_CLOUD_NBSP}"
+                                    "${program.domain.displayTitle} · Sandbox Preview (est. <=${program.mirageEstimatedMs} ms budget) · ${if (isBurnable) VisionStudioTokens.ZERO_DISK_ZERO_CLOUD_NBSP else VisionStudioTokens.ZERO_BYTES_CLOUD_NBSP}"
                                 ),
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 11.sp,
@@ -1969,10 +1992,10 @@ private fun VsmTab1InspectorCard(
             }
         }
 
-        // Mirage-UI < 110 ms Mask Classes
+        // Mirage-UI Mask Classes (Honest Sandbox Preview — no .cact runtime attached)
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
-                text = ltrToken("Mirage-UI Mask Classes (${program.mirageEstimatedMs} ms < 110 ms)"),
+                text = ltrToken("Mirage-UI Mask Classes (Sandbox Preview · No .cact Runtime · <=${program.mirageEstimatedMs} ms budget)"),
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
                 color = SelfwareColors.TextPrimary
@@ -1982,7 +2005,7 @@ private fun VsmTab1InspectorCard(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 program.mirageMaskClasses.forEach { maskClass ->
-                    VsmStaticTagChip(maskClass, HonestStatusLevel.VERIFIED.textColor())
+                    VsmStaticTagChip(maskClass, HonestStatusLevel.PARTIAL.textColor())
                 }
             }
         }
@@ -2187,9 +2210,13 @@ private fun VsmTab2EscalationCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    HonestStatusBadge("Mirage ${decision.miragePrepassMs} ms", HonestStatusLevel.VERIFIED)
-                    HonestStatusBadge("${decision.effectiveRamMb} MB RAM", HonestStatusLevel.INFO)
-                    HonestStatusBadge(decision.kvPrecision.badgeLabel, HonestStatusLevel.VERIFIED)
+                    HonestStatusBadge(VisionStudioTokens.SANDBOX_PREVIEW_NO_CACT_BADGE, HonestStatusLevel.PARTIAL)
+                    HonestStatusBadge(
+                        "Eval ${decision.measuredRoutingEvalMicros} µs (target <=${decision.miragePrepassMs} ms)",
+                        HonestStatusLevel.PARTIAL
+                    )
+                    HonestStatusBadge("${decision.effectiveRamMb} MB Est. RAM", HonestStatusLevel.INFO)
+                    HonestStatusBadge(decision.kvPrecision.badgeLabel, HonestStatusLevel.PARTIAL)
                     HonestStatusBadge(VisionStudioTokens.ZERO_BYTES_CLOUD_NBSP, HonestStatusLevel.VERIFIED)
                 }
 

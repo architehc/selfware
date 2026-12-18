@@ -1399,9 +1399,37 @@ impl MeshDeviceGroup {
         }
     }
 
-    /// Returns `true` when this device group is an M-series tablet or Mac offload peer (`dg4` / `dg11`).
+    /// Returns `true` when this device group is an M-series tablet or Mac offload peer (`dg4` / `dg11`)
+    /// suitable for sub-4B Tier-2 LAN split routing.
     pub const fn is_heavy_peer_capable(self) -> bool {
         matches!(self, Self::Dg4IpadMSeries | Self::Dg11MacAppleSilicon)
+    }
+
+    /// Returns `true` ONLY when this device group is a desktop/workstation peer (`dg11`) capable of
+    /// hosting `12.5+ GiB` heavy MoE weights (`qwen4-35b-a3b-gsq-rco-iq2_s` `32.73 GiB` total flash)
+    /// without Jetsam page-thrash collapse (`P1-5`: 8 GB iPad `dg4` measured `0.66-0.95 tok/s`,
+    /// requiring `PAIRED_LAN_REQUIRED` Mac/workstation hosting unless >= 16 GiB RAM is verified).
+    pub const fn is_workstation_35b_moe_host_capable(self) -> bool {
+        matches!(self, Self::Dg11MacAppleSilicon)
+    }
+
+    /// Evaluates whether hosting `model_id` locally on `self` requires a paired desktop/workstation LAN host (`P1-5`).
+    pub fn requires_workstation_lan_host_for_model(
+        self,
+        model_id: &str,
+        measured_available_ram_mib: Option<u64>,
+    ) -> bool {
+        let lower = model_id.trim().to_ascii_lowercase().replace('_', "-");
+        let is_35b_moe = lower.contains("qwen4-35b") || lower.contains("35b-a3b");
+        if !is_35b_moe {
+            return !self.is_heavy_peer_capable();
+        }
+        if self.is_workstation_35b_moe_host_capable() {
+            return measured_available_ram_mib.is_some_and(|ram| ram < 14_336);
+        }
+        // On iPad (`dg4`) and phones (`dg3`/`dg5`/`dg7`), 35B MoE requires paired LAN workstation
+        // unless explicit >= 16 GiB available Jetsam headroom is measured.
+        measured_available_ram_mib.unwrap_or(0) < 16_384
     }
 }
 
@@ -1499,7 +1527,10 @@ impl SwpassV1SafetyPassport {
         let is_known_quarantined_slug = lower.contains("lfm3-1.7b")
             || lower.contains("lfm3-omni-2b")
             || lower.contains("quarantined-lfm3")
-            || lower == "lfm3";
+            || lower == "lfm3"
+            || lower.contains("ouro-1.4b-thinking-q4-k-m-stock-base")
+            || lower.contains("nanbeige4.3-3b")
+            || lower.contains("nanbeige-3b");
 
         if self.schema != "swpass-v1" {
             return Err(SovereignLanMeshError::SwpassQuarantinedModelBlocked {
@@ -5549,5 +5580,23 @@ mod tests {
         .expect("booster start");
         let t_rec = booster_app.record_streamed_tokens(&["Mesh", "OK"]);
         assert_eq!(t_rec.wan_egress_bytes, 0);
+    }
+
+    #[test]
+    fn dg4_ipad_requires_paired_workstation_for_35b_moe_and_swpass_blocks_ouro_stock_and_nanbeige()
+    {
+        assert!(!MeshDeviceGroup::Dg4IpadMSeries.is_workstation_35b_moe_host_capable());
+        assert!(MeshDeviceGroup::Dg11MacAppleSilicon.is_workstation_35b_moe_host_capable());
+        assert!(MeshDeviceGroup::Dg4IpadMSeries
+            .requires_workstation_lan_host_for_model("qwen4-35b-a3b-gsq-rco-iq2_s", Some(8_192)));
+        assert!(!MeshDeviceGroup::Dg11MacAppleSilicon
+            .requires_workstation_lan_host_for_model("qwen4-35b-a3b-gsq-rco-iq2_s", Some(24_576)));
+        for bad in [
+            "ouro-1.4b-thinking-q4_k_m-stock-base",
+            "nanbeige4.3-3b-qat-hawq",
+        ] {
+            let forged = SwpassV1SafetyPassport::verified(bad, 992);
+            assert!(forged.verify_unbypassable("lan_peer").is_err());
+        }
     }
 }

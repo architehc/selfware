@@ -166,7 +166,7 @@ def _make_four_artifacts(base_dir: pathlib.Path) -> Dict[str, pathlib.Path]:
 
 
 class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
-    def test_live_repository_contracts_pass_146_c99_110_jni_v0920(self) -> None:
+    def test_live_repository_contracts_pass_146_c99_146_jni_v0920(self) -> None:
         res = vma.check_all_repo_contracts(REPO_ROOT, require_package_swift_ios17=True)
         self.assertTrue(res["ok"], msg=f"Live repo contracts failed: {res}")
 
@@ -174,7 +174,7 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
         self.assertTrue(abi["headers_byte_identical"])
         self.assertEqual(abi["c99_header_symbol_count"], 146)
         self.assertEqual(abi["rust_ffi_symbol_count"], 146)
-        self.assertEqual(abi["jni_export_count"], 110)
+        self.assertEqual(abi["jni_export_count"], 146)
 
         ver = res["version_alignment"]
         self.assertEqual(ver["cargo_toml_version"], "0.9.20")

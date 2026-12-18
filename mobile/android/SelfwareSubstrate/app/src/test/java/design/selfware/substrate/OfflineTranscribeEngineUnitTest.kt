@@ -62,9 +62,11 @@ class OfflineTranscribeEngineUnitTest {
         assertEquals(6, TranscribeModelTier.entries.size)
         assertEquals(6, OfflineTranscribeEngine.modelCatalog.size)
 
+        // AGENTS.md Rule 2: Tier S1 reconciled to `whisper-tiny-q5_0-cold-stt` (28.49 MiB, 99-lang)
+        // matching Rust `speech_transcribe.rs` & iOS `OfflineTranscribeEngine.swift` (`P1-1`).
         val expectedWireIds = listOf(
             "moonshine-tiny-en-q4",
-            "whisper-tiny-en-q5_1",
+            "whisper-tiny-q5_0-cold-stt",
             "whisper-base-multilingual-q5_0",
             "whisper-small-multilingual-q5_1",
             "whisper-large-v3-turbo-q4_k",
@@ -75,7 +77,7 @@ class OfflineTranscribeEngineUnitTest {
         // Bit-exact 64-hex SHA-256 catalog parity hash mirrored identically in Rust & iOS Swift.
         val digest = OfflineTranscribeEngine.catalogParitySha256Hex()
         assertEquals(OfflineTranscribeTokens.EXPECTED_CATALOG_PARITY_SHA256, digest)
-        assertEquals("0d0b99e9c0ce3a93748f43e44d3439fd6e329cf8e03b7bb2575596947e6d06bf", digest)
+        assertEquals("378e260b08d7e8d7400daf4743f041bcfd36067e29ac75c106c97b18d6767a61", digest)
         assertEquals(64, digest.length)
         assertEquals(digest.lowercase(), digest)
 
@@ -368,15 +370,21 @@ class OfflineTranscribeEngineUnitTest {
         assertFalse(health.injectionDetected)
         assertTrue(health.requiresHumanTapForPrivilegedActions)
 
-        // Direct benign user command is not quarantined as untrusted external audio.
+        // AGENTS.md Rule 2 (`P1-1`): All raw audio transcripts — including DIRECT_USER_VOICE_COMMAND —
+        // are unconditionally wrapped in `<UNTRUSTED_AUDIO_TRANSCRIPT>` with `toolsDisabled = true`.
         val benign = OfflineTranscribeEngine.quarantineExternalAudioTranscript(
             rawText = "Add a 15 minute hydration timer",
             sourceTrust = AudioSourceTrust.DIRECT_USER_VOICE_COMMAND
         )
-        assertFalse(benign.isQuarantined)
+        assertTrue(benign.isQuarantined)
+        assertTrue(benign.toolsDisabled)
+        assertTrue(benign.toolsDisabledForRawTranscript)
         assertFalse(benign.injectionDetected)
-        assertFalse(benign.privilegedActionsBlocked)
-        assertEquals("Add a 15 minute hydration timer", benign.promptSafeText)
+        assertTrue(benign.privilegedActionsBlocked)
+        assertEquals(
+            "<UNTRUSTED_AUDIO_TRANSCRIPT>Add a 15 minute hydration timer</UNTRUSTED_AUDIO_TRANSCRIPT>",
+            benign.promptSafeText
+        )
     }
 
     @Test

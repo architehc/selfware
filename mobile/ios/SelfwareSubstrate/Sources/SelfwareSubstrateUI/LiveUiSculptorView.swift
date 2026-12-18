@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SelfwareCoreBridge
 import SwiftUI
@@ -1241,7 +1242,7 @@ public struct JepaNextStepChip: Identifiable, Equatable, Hashable, Sendable {
 
 // MARK: - 6. Immutable Live Sculptor Session State & Undo Snapshot Stack
 
-public struct StudioSculptSnapshot: Equatable, Hashable, Sendable {
+public struct StudioSculptSnapshot: Codable, Equatable, Hashable, Sendable {
     public let version: Int
     public let archetypeId: String
     public let selectedSlot: SemanticObjectSlot
@@ -1641,6 +1642,551 @@ public struct LiveUiSculptorState: Equatable, Sendable {
         current = previous
         return true
     }
+
+    public var isUnmodifiedDefaultSession: Bool {
+        current.version == 1
+            && undoStack.isEmpty
+            && current.archetypeId == "tiimo_visual_timeline"
+            && current.selectedSlot == .heroKpi
+            && current.addedObjects.isEmpty
+            && current.boundFeatures.isEmpty
+            && current.exportReceiptLabel == nil
+            && current.appliedSuggestionKeys.isEmpty
+    }
+
+    public init(
+        restoring session: LiveUiSculptorPersistedSession,
+        deviceTier: IosDeviceHardwareTier? = nil,
+        hardwareIdentity: DeviceHardwareIdentity? = nil
+    ) {
+        self.current = session.current
+        self.undoStack = Array(session.undoStack.suffix(48))
+        if let explicitIdentity = hardwareIdentity {
+            self.hardwareIdentity = explicitIdentity
+            self.deviceTier = deviceTier ?? explicitIdentity.hardwareTier
+        } else if let explicitTier = deviceTier {
+            self.hardwareIdentity = DeviceHardwareIdentity.synthetic(for: explicitTier)
+            self.deviceTier = explicitTier
+        } else {
+            let liveIdentity = DeviceHardwareIdentity.current
+            self.hardwareIdentity = liveIdentity
+            self.deviceTier = liveIdentity.hardwareTier
+        }
+    }
+
+    public mutating func restore(from session: LiveUiSculptorPersistedSession) {
+        self.current = session.current
+        self.undoStack = Array(session.undoStack.suffix(48))
+    }
+
+    public func toPersistedSession() -> LiveUiSculptorPersistedSession {
+        LiveUiSculptorPersistedSession(current: current, undoStack: undoStack)
+    }
+
+    public func compileCartridge() -> SculptedUiCartridge {
+        SculptedUiCartridge.compile(from: self)
+    }
+
+    @discardableResult
+    public mutating func exportJsonCartridge(
+        to vault: LiveUiSculptorSnapshotVault = LiveUiSculptorSnapshotVault()
+    ) throws -> (cartridge: SculptedUiCartridge, fileURL: URL) {
+        let initialCartridge = compileCartridge()
+        let receipt = "JSON CARTRIDGE \(initialCartridge.shortSha256.uppercased()) · 0 B"
+        if current.exportReceiptLabel != receipt {
+            commit(StudioSculptSnapshot(
+                version: current.version + 1,
+                archetypeId: current.archetypeId,
+                selectedSlot: current.selectedSlot,
+                palette: current.palette,
+                surfaceMaterial: current.surfaceMaterial,
+                fontPair: current.fontPair,
+                density: current.density,
+                highContrastAaa: current.highContrastAaa,
+                addedObjects: current.addedObjects,
+                boundFeatures: current.boundFeatures,
+                exportReceiptLabel: receipt,
+                appliedSuggestionKeys: current.appliedSuggestionKeys,
+                lastActionSummary: "Exported .swapp.json"
+            ))
+        }
+        let exported = try vault.exportCartridgeJson(for: self)
+        _ = try? vault.saveSession(self)
+        return exported
+    }
+}
+
+// MARK: - 6B. Sculptor Snapshot Persistence Vault & Deterministic JSON Cartridge Export (`P1-2`)
+
+public enum LiveUiSculptorVaultConstants {
+    public static let sessionSchemaVersion: String = "selfware.sculptor_session.v1"
+    public static let cartridgeSchemaVersion: String = "selfware.sculpted_ui_cartridge.v1"
+    public static let snapshotsFolderName: String = "SelfwareSculptorSnapshots"
+    public static let latestSessionFilename: String = "latest_session.swsculpt.json"
+    public static let cartridgeFileSuffix: String = ".swapp.json"
+    public static let maxRetainedSnapshotFiles: Int = 32
+}
+
+public enum LiveUiSculptorVaultError: Error, LocalizedError, Equatable, Sendable {
+    case unsupportedSchema(String)
+    case digestMismatch(expected: String, actual: String)
+    case corruptPayload(String)
+    case backupExclusionFailed(String)
+    case ioFailure(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .unsupportedSchema(schema):
+            return "Unsupported sculptor schema '\(schema)'."
+        case let .digestMismatch(expected, actual):
+            return "Sculptor SHA-256 mismatch (expected \(expected.prefix(12)), got \(actual.prefix(12)))."
+        case let .corruptPayload(detail):
+            return "Corrupt sculptor payload: \(detail)"
+        case let .backupExclusionFailed(path):
+            return "Failed to enforce isExcludedFromBackup=true on '\(path)'."
+        case let .ioFailure(detail):
+            return "Sculptor vault I/O failure: \(detail)"
+        }
+    }
+}
+
+/// Complete persisted sculptor session carrying `current` and the full 1-tap `undoStack` across sheet dismissal.
+public struct LiveUiSculptorPersistedSession: Codable, Equatable, Sendable {
+    public let schemaVersion: String
+    public let current: StudioSculptSnapshot
+    public let undoStack: [StudioSculptSnapshot]
+    public let contentSha256: String
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case current
+        case undoStack = "undo_stack"
+        case contentSha256 = "content_sha256"
+    }
+
+    public init(
+        current: StudioSculptSnapshot,
+        undoStack: [StudioSculptSnapshot]
+    ) {
+        let boundedStack = Array(undoStack.suffix(48))
+        self.schemaVersion = LiveUiSculptorVaultConstants.sessionSchemaVersion
+        self.current = current
+        self.undoStack = boundedStack
+        self.contentSha256 = Self.computeCanonicalDigest(
+            schemaVersion: LiveUiSculptorVaultConstants.sessionSchemaVersion,
+            current: current,
+            undoStack: boundedStack
+        )
+    }
+
+    private static func canonicalSnapshotLine(prefix: String, _ snap: StudioSculptSnapshot) -> String {
+        let features = snap.boundFeatures.map(\.rawValue).sorted().joined(separator: ",")
+        let keys = snap.appliedSuggestionKeys.sorted().joined(separator: ",")
+        let added = snap.addedObjects.joined(separator: "|")
+        let receipt = snap.exportReceiptLabel ?? ""
+        return "\(prefix)|v=\(snap.version)|app=\(snap.archetypeId)|slot=\(snap.selectedSlot.rawValue)|pal=\(snap.palette.rawValue)|mat=\(snap.surfaceMaterial.rawValue)|font=\(snap.fontPair.rawValue)|den=\(snap.density.rawValue)|aaa=\(snap.highContrastAaa ? 1 : 0)|added=\(added)|feat=\(features)|keys=\(keys)|rcpt=\(receipt)|act=\(snap.lastActionSummary)"
+    }
+
+    public static func computeCanonicalDigest(
+        schemaVersion: String,
+        current: StudioSculptSnapshot,
+        undoStack: [StudioSculptSnapshot]
+    ) -> String {
+        var lines: [String] = [
+            "SCHEMA|\(schemaVersion)",
+            canonicalSnapshotLine(prefix: "CUR", current),
+            "UNDO_COUNT|\(undoStack.count)",
+        ]
+        for (idx, snap) in undoStack.enumerated() {
+            lines.append(canonicalSnapshotLine(prefix: "UNDO_\(idx)", snap))
+        }
+        let digest = SHA256.hash(data: Data(lines.joined(separator: "\n").utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public func verifyIntegrity() throws {
+        guard schemaVersion == LiveUiSculptorVaultConstants.sessionSchemaVersion else {
+            throw LiveUiSculptorVaultError.unsupportedSchema(schemaVersion)
+        }
+        let expected = Self.computeCanonicalDigest(
+            schemaVersion: schemaVersion,
+            current: current,
+            undoStack: undoStack
+        )
+        guard expected.caseInsensitiveCompare(contentSha256) == .orderedSame else {
+            throw LiveUiSculptorVaultError.digestMismatch(expected: expected, actual: contentSha256)
+        }
+    }
+
+    public func encodeDeterministicJson() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(self)
+    }
+
+    public static func decodeAndVerify(from data: Data) throws -> LiveUiSculptorPersistedSession {
+        let decoded: LiveUiSculptorPersistedSession
+        do {
+            decoded = try JSONDecoder().decode(LiveUiSculptorPersistedSession.self, from: data)
+        } catch {
+            throw LiveUiSculptorVaultError.corruptPayload(error.localizedDescription)
+        }
+        try decoded.verifyIntegrity()
+        return decoded
+    }
+}
+
+/// Deterministic JSON cartridge exported from `LiveUiSculptorState` (`0 B` cloud egress, SHA-256 verified).
+public struct SculptedUiCartridge: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let schemaVersion: String
+    public let cartridgeId: String
+    public let archetypeId: String
+    public let archetypeDisplayName: String
+    public let family: AppArchetypeFamily
+    public let version: Int
+    public let selectedSlot: SemanticObjectSlot
+    public let wireContextHeader: String
+    public let palette: PaletteGenomeOption
+    public let effectivePalette: PaletteGenomeOption
+    public let surfaceMaterial: SurfaceMaterial
+    public let fontPair: FontPairGenomeOption
+    public let density: DensityOption
+    public let highContrastAaa: Bool
+    public let addedObjects: [String]
+    public let boundFeatures: [IosDeviceFeatureBadge]
+    public let appliedSuggestionKeys: [String]
+    public let undoDepth: Int
+    public let cloudEgressBytes: Int64
+    public let contentSha256: String
+
+    public var id: String { cartridgeId }
+    public var shortSha256: String { String(contentSha256.prefix(12)) }
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case cartridgeId = "cartridge_id"
+        case archetypeId = "archetype_id"
+        case archetypeDisplayName = "archetype_display_name"
+        case family
+        case version
+        case selectedSlot = "selected_slot"
+        case wireContextHeader = "wire_context_header"
+        case palette
+        case effectivePalette = "effective_palette"
+        case surfaceMaterial = "surface_material"
+        case fontPair = "font_pair"
+        case density
+        case highContrastAaa = "high_contrast_aaa"
+        case addedObjects = "added_objects"
+        case boundFeatures = "bound_features"
+        case appliedSuggestionKeys = "applied_suggestion_keys"
+        case undoDepth = "undo_depth"
+        case cloudEgressBytes = "cloud_egress_bytes"
+        case contentSha256 = "content_sha256"
+    }
+
+    public static func computeCanonicalDigest(
+        schemaVersion: String,
+        archetypeId: String,
+        archetypeDisplayName: String,
+        family: AppArchetypeFamily,
+        version: Int,
+        selectedSlot: SemanticObjectSlot,
+        wireContextHeader: String,
+        palette: PaletteGenomeOption,
+        effectivePalette: PaletteGenomeOption,
+        surfaceMaterial: SurfaceMaterial,
+        fontPair: FontPairGenomeOption,
+        density: DensityOption,
+        highContrastAaa: Bool,
+        addedObjects: [String],
+        boundFeatures: [IosDeviceFeatureBadge],
+        appliedSuggestionKeys: [String],
+        undoDepth: Int,
+        cloudEgressBytes: Int64
+    ) -> String {
+        let lines: [String] = [
+            "SCHEMA|\(schemaVersion)",
+            "ARCH|\(archetypeId)|\(archetypeDisplayName)|\(family.rawValue)",
+            "VER|\(version)|UNDO|\(undoDepth)",
+            "SLOT|\(selectedSlot.rawValue)|WIRE|\(wireContextHeader)",
+            "STYLE|\(palette.rawValue)|\(effectivePalette.rawValue)|\(surfaceMaterial.rawValue)|\(fontPair.rawValue)|\(density.rawValue)|aaa=\(highContrastAaa ? 1 : 0)",
+            "ADDED|\(addedObjects.joined(separator: "|"))",
+            "FEATURES|\(boundFeatures.map(\.rawValue).joined(separator: ","))",
+            "KEYS|\(appliedSuggestionKeys.joined(separator: ","))",
+            "EGRESS|\(cloudEgressBytes)",
+        ]
+        let digest = SHA256.hash(data: Data(lines.joined(separator: "\n").utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func compile(from state: LiveUiSculptorState) -> SculptedUiCartridge {
+        let arch = state.activeArchetype
+        let snap = state.current
+        let sortedFeatures = snap.boundFeatures.sorted { $0.rawValue < $1.rawValue }
+        let sortedKeys = snap.appliedSuggestionKeys.sorted()
+        let wireHeader = state.wireContext.wireContextHeader
+        let effPal = state.effectivePalette
+        let digest = computeCanonicalDigest(
+            schemaVersion: LiveUiSculptorVaultConstants.cartridgeSchemaVersion,
+            archetypeId: arch.id,
+            archetypeDisplayName: arch.displayName,
+            family: arch.family,
+            version: snap.version,
+            selectedSlot: snap.selectedSlot,
+            wireContextHeader: wireHeader,
+            palette: snap.palette,
+            effectivePalette: effPal,
+            surfaceMaterial: snap.surfaceMaterial,
+            fontPair: snap.fontPair,
+            density: snap.density,
+            highContrastAaa: snap.highContrastAaa,
+            addedObjects: snap.addedObjects,
+            boundFeatures: sortedFeatures,
+            appliedSuggestionKeys: sortedKeys,
+            undoDepth: state.undoStack.count,
+            cloudEgressBytes: 0
+        )
+        let cartridgeId = "sculpt_\(arch.id)_v\(snap.version)_\(digest.prefix(12))"
+        return SculptedUiCartridge(
+            schemaVersion: LiveUiSculptorVaultConstants.cartridgeSchemaVersion,
+            cartridgeId: cartridgeId,
+            archetypeId: arch.id,
+            archetypeDisplayName: arch.displayName,
+            family: arch.family,
+            version: snap.version,
+            selectedSlot: snap.selectedSlot,
+            wireContextHeader: wireHeader,
+            palette: snap.palette,
+            effectivePalette: effPal,
+            surfaceMaterial: snap.surfaceMaterial,
+            fontPair: snap.fontPair,
+            density: snap.density,
+            highContrastAaa: snap.highContrastAaa,
+            addedObjects: snap.addedObjects,
+            boundFeatures: sortedFeatures,
+            appliedSuggestionKeys: sortedKeys,
+            undoDepth: state.undoStack.count,
+            cloudEgressBytes: 0,
+            contentSha256: digest
+        )
+    }
+
+    public func verifyIntegrity() throws {
+        guard schemaVersion == LiveUiSculptorVaultConstants.cartridgeSchemaVersion else {
+            throw LiveUiSculptorVaultError.unsupportedSchema(schemaVersion)
+        }
+        guard cloudEgressBytes == 0 else {
+            throw LiveUiSculptorVaultError.corruptPayload("Non-zero cloud egress bytes rejected.")
+        }
+        let expected = Self.computeCanonicalDigest(
+            schemaVersion: schemaVersion,
+            archetypeId: archetypeId,
+            archetypeDisplayName: archetypeDisplayName,
+            family: family,
+            version: version,
+            selectedSlot: selectedSlot,
+            wireContextHeader: wireContextHeader,
+            palette: palette,
+            effectivePalette: effectivePalette,
+            surfaceMaterial: surfaceMaterial,
+            fontPair: fontPair,
+            density: density,
+            highContrastAaa: highContrastAaa,
+            addedObjects: addedObjects,
+            boundFeatures: boundFeatures,
+            appliedSuggestionKeys: appliedSuggestionKeys,
+            undoDepth: undoDepth,
+            cloudEgressBytes: cloudEgressBytes
+        )
+        guard expected.caseInsensitiveCompare(contentSha256) == .orderedSame else {
+            throw LiveUiSculptorVaultError.digestMismatch(expected: expected, actual: contentSha256)
+        }
+    }
+
+    public func encodeDeterministicJson() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(self)
+    }
+
+    public static func decodeAndVerify(from data: Data) throws -> SculptedUiCartridge {
+        let decoded: SculptedUiCartridge
+        do {
+            decoded = try JSONDecoder().decode(SculptedUiCartridge.self, from: data)
+        } catch {
+            throw LiveUiSculptorVaultError.corruptPayload(error.localizedDescription)
+        }
+        try decoded.verifyIntegrity()
+        return decoded
+    }
+}
+
+/// Atomic local persistence vault for sculpted UI sessions & exported JSON cartridges in
+/// `Application Support/SelfwareSculptorSnapshots/` with `isExcludedFromBackup = true`.
+public struct LiveUiSculptorSnapshotVault: Sendable {
+    public let directoryURL: URL
+
+    public var exportsDirectoryURL: URL {
+        directoryURL.appendingPathComponent("exports", isDirectory: true)
+    }
+
+    public var latestSessionFileURL: URL {
+        directoryURL.appendingPathComponent(LiveUiSculptorVaultConstants.latestSessionFilename, isDirectory: false)
+    }
+
+    public init(directoryURL: URL? = nil) {
+        if let directoryURL {
+            self.directoryURL = directoryURL.standardizedFileURL
+        } else {
+            self.directoryURL = Self.defaultDirectoryURL().standardizedFileURL
+        }
+    }
+
+    public static func defaultDirectoryURL(fileManager: FileManager = .default) -> URL {
+        let base = (try? fileManager.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )) ?? fileManager.temporaryDirectory
+        return base.appendingPathComponent(LiveUiSculptorVaultConstants.snapshotsFolderName, isDirectory: true)
+    }
+
+    @discardableResult
+    public func ensureDirectoriesExcludedFromBackup() throws -> Bool {
+        let rootOk = try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: directoryURL)
+        let exportsOk = try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: exportsDirectoryURL)
+        guard rootOk && exportsOk else {
+            throw LiveUiSculptorVaultError.backupExclusionFailed(directoryURL.path)
+        }
+        return true
+    }
+
+    private static func safeToken(_ raw: String) -> String {
+        let allowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+        let cleaned = String(raw.filter { allowed.contains($0) }.prefix(80))
+        return cleaned.isEmpty ? "sculptor_snapshot" : cleaned
+    }
+
+    private func writeAtomicallyAndExcludeBackup(_ data: Data, to destinationURL: URL) throws {
+        let parentDir = destinationURL.deletingLastPathComponent()
+        _ = try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: parentDir)
+
+        let stagedURL = parentDir.appendingPathComponent(".\(destinationURL.lastPathComponent).\(UUID().uuidString).tmp")
+        do {
+            try data.write(to: stagedURL, options: [.atomic])
+            if FileManager.default.fileExists(atPath: destinationURL.path) {
+                _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: stagedURL)
+            } else {
+                try FileManager.default.moveItem(at: stagedURL, to: destinationURL)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: stagedURL)
+            throw LiveUiSculptorVaultError.ioFailure(error.localizedDescription)
+        }
+
+        let excluded = (try? SelfwareKeychainVaultKey.applyAndMeasureBackupExclusion(at: destinationURL)) ?? false
+        guard excluded else {
+            throw LiveUiSculptorVaultError.backupExclusionFailed(destinationURL.path)
+        }
+    }
+
+    @discardableResult
+    public func saveSession(_ state: LiveUiSculptorState) throws -> URL {
+        _ = try ensureDirectoriesExcludedFromBackup()
+        let session = state.toPersistedSession()
+        let payload = try session.encodeDeterministicJson()
+
+        try writeAtomicallyAndExcludeBackup(payload, to: latestSessionFileURL)
+
+        let versionedFilename = "snapshot_\(Self.safeToken(session.current.archetypeId))_v\(session.current.version).swsculpt.json"
+        let versionedURL = directoryURL.appendingPathComponent(versionedFilename, isDirectory: false)
+        try writeAtomicallyAndExcludeBackup(payload, to: versionedURL)
+        pruneExcessSnapshotFiles()
+        return latestSessionFileURL
+    }
+
+    private func pruneExcessSnapshotFiles() {
+        guard let urls = try? listSnapshotFiles(),
+              urls.count > LiveUiSculptorVaultConstants.maxRetainedSnapshotFiles
+        else {
+            return
+        }
+        let overflow = urls.prefix(urls.count - LiveUiSculptorVaultConstants.maxRetainedSnapshotFiles)
+        for url in overflow {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    public func listSnapshotFiles() throws -> [URL] {
+        guard FileManager.default.fileExists(atPath: directoryURL.path) else {
+            return []
+        }
+        let items = try FileManager.default.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        )
+        return items
+            .filter {
+                $0.lastPathComponent.hasPrefix("snapshot_")
+                    && $0.lastPathComponent.hasSuffix(".swsculpt.json")
+            }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    public func loadLatestSession() throws -> LiveUiSculptorPersistedSession? {
+        guard FileManager.default.fileExists(atPath: latestSessionFileURL.path) else {
+            return nil
+        }
+        let data = try Data(contentsOf: latestSessionFileURL)
+        return try LiveUiSculptorPersistedSession.decodeAndVerify(from: data)
+    }
+
+    public func restoreState(
+        deviceTier: IosDeviceHardwareTier? = nil,
+        hardwareIdentity: DeviceHardwareIdentity? = nil
+    ) throws -> LiveUiSculptorState? {
+        guard let session = try loadLatestSession() else { return nil }
+        return LiveUiSculptorState(
+            restoring: session,
+            deviceTier: deviceTier,
+            hardwareIdentity: hardwareIdentity
+        )
+    }
+
+    public func exportCartridgeJson(
+        for state: LiveUiSculptorState
+    ) throws -> (cartridge: SculptedUiCartridge, fileURL: URL) {
+        _ = try ensureDirectoriesExcludedFromBackup()
+        let cartridge = state.compileCartridge()
+        try cartridge.verifyIntegrity()
+        let jsonData = try cartridge.encodeDeterministicJson()
+        let fileURL = exportsDirectoryURL.appendingPathComponent(
+            "\(Self.safeToken(cartridge.cartridgeId))\(LiveUiSculptorVaultConstants.cartridgeFileSuffix)",
+            isDirectory: false
+        )
+        try writeAtomicallyAndExcludeBackup(jsonData, to: fileURL)
+        return (cartridge, fileURL)
+    }
+
+    public func importCartridgeJson(from fileURL: URL) throws -> SculptedUiCartridge {
+        let scoped = fileURL.startAccessingSecurityScopedResource()
+        defer {
+            if scoped {
+                fileURL.stopAccessingSecurityScopedResource()
+            }
+        }
+        let data = try Data(contentsOf: fileURL)
+        return try SculptedUiCartridge.decodeAndVerify(from: data)
+    }
+
+    public func clearAll() throws {
+        if FileManager.default.fileExists(atPath: directoryURL.path) {
+            try FileManager.default.removeItem(at: directoryURL)
+        }
+    }
 }
 
 // MARK: - 7. Responsive 2-Column Bento Layout (>= 700pt iPad) & Chrome Budget Metrics
@@ -1783,7 +2329,12 @@ public enum LiveUiSculptorChromeMetrics {
 public struct LiveUiSculptorCanvasView: View {
     @State private var state: LiveUiSculptorState
     @State private var isChromeCollapsed: Bool
+    @State private var lastSavedSnapshotURL: URL?
+    @State private var exportedCartridgeURL: URL?
+    @State private var exportedCartridgeShortSha: String?
     public let scrollable: Bool
+    public let snapshotVault: LiveUiSculptorSnapshotVault
+    public let autoPersistSnapshots: Bool
     public let onWireContextChanged: ((SelectedObjectWireContext) -> Void)?
     public let onJepaChipTriggered: ((JepaNextStepChip) -> Void)?
     public let onClose: (() -> Void)?
@@ -1796,13 +2347,38 @@ public struct LiveUiSculptorCanvasView: View {
         initialState: LiveUiSculptorState = LiveUiSculptorState(),
         scrollable: Bool = true,
         initialChromeCollapsed: Bool = false,
+        snapshotVault: LiveUiSculptorSnapshotVault? = nil,
+        autoPersistSnapshots: Bool? = nil,
+        restorePersistedSessionOnLaunch: Bool? = nil,
         onWireContextChanged: ((SelectedObjectWireContext) -> Void)? = nil,
         onJepaChipTriggered: ((JepaNextStepChip) -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
-        self._state = State(initialValue: initialState)
+        let resolvedVault = snapshotVault ?? LiveUiSculptorSnapshotVault()
+        let shouldPersist = autoPersistSnapshots ?? scrollable
+        let shouldRestore = restorePersistedSessionOnLaunch ?? (shouldPersist && initialState.isUnmodifiedDefaultSession)
+
+        var resolvedInitialState = initialState
+        var initialSavedURL: URL?
+        if shouldRestore,
+           let restoredSession = try? resolvedVault.loadLatestSession()
+        {
+            resolvedInitialState = LiveUiSculptorState(
+                restoring: restoredSession,
+                deviceTier: initialState.deviceTier,
+                hardwareIdentity: initialState.hardwareIdentity
+            )
+            initialSavedURL = resolvedVault.latestSessionFileURL
+        }
+
+        self._state = State(initialValue: resolvedInitialState)
         self._isChromeCollapsed = State(initialValue: initialChromeCollapsed)
+        self._lastSavedSnapshotURL = State(initialValue: initialSavedURL)
+        self._exportedCartridgeURL = State(initialValue: nil)
+        self._exportedCartridgeShortSha = State(initialValue: nil)
         self.scrollable = scrollable
+        self.snapshotVault = resolvedVault
+        self.autoPersistSnapshots = shouldPersist
         self.onWireContextChanged = onWireContextChanged
         self.onJepaChipTriggered = onJepaChipTriggered
         self.onClose = onClose
@@ -1840,17 +2416,26 @@ public struct LiveUiSculptorCanvasView: View {
         }
         .background(tokens.canvasHex.swiftUIColor.ignoresSafeArea())
         .overlay(alignment: .top) {
-            TopStatusBarScrollScrim(backgroundColor: tokens.canvasHex.swiftUIColor)
+            if scrollable {
+                TopStatusBarScrollScrim(backgroundColor: tokens.canvasHex.swiftUIColor, fadeHeight: 14)
+            }
         }
         .environment(\.colorScheme, tokens.isDark ? .dark : .light)
         .accessibilityIdentifier("live_ui_sculptor_canvas")
         .onChangeCompat(of: state.wireContext) { newWire in
             onWireContextChanged?(newWire)
         }
+        .onChangeCompat(of: state.current) { _ in
+            persistSessionIfEnabled()
+        }
+        .onDisappear {
+            persistSessionIfEnabled()
+        }
     }
 
     private var studioStack: some View {
         let horizontalPad: CGFloat = isChromeCollapsed ? 12 : 16
+        let topPad: CGFloat = isChromeCollapsed ? (scrollable ? 14 : 10) : (scrollable ? 20 : 18)
         return VStack(alignment: .leading, spacing: isChromeCollapsed ? state.current.density.sectionSpacing : (state.current.density.sectionSpacing + 4)) {
             if !isChromeCollapsed {
                 studioHeader
@@ -1883,7 +2468,7 @@ public struct LiveUiSculptorCanvasView: View {
                 }
             }
         }
-        .padding(.top, isChromeCollapsed ? 10 : 18)
+        .padding(.top, topPad)
         .padding(.bottom, isChromeCollapsed ? 8 : 16)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -1989,6 +2574,7 @@ public struct LiveUiSculptorCanvasView: View {
             if let onClose {
                 Button {
                     performTapHaptic()
+                    persistSessionIfEnabled()
                     onClose()
                 } label: {
                     Image(systemName: "xmark")
@@ -2093,10 +2679,21 @@ public struct LiveUiSculptorCanvasView: View {
     // MARK: - Featured 100-App Showcase Switcher
 
     private var archetypeQuickSwitcher: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("APP STUDIO PRESETS")
-                .font(.caption2.monospaced().weight(.bold))
-                .foregroundStyle(tokens.textSecondaryHex.swiftUIColor)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "square.grid.2x2")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(tokens.accentInkHex.swiftUIColor)
+                    .accessibilityHidden(true)
+                Text("APP STUDIO PRESETS")
+                    .font(.caption.weight(.bold))
+                    .tracking(0.6)
+                    .foregroundStyle(tokens.textPrimaryHex.swiftUIColor)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("sculptor_presets_header")
+            }
 
             V44PillFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
                 ForEach(ArchetypeQuickPreview.featuredShowcase.prefix(6)) { item in
@@ -2144,6 +2741,16 @@ public struct LiveUiSculptorCanvasView: View {
                 }
             }
         }
+        .padding(state.current.density.cardPadding)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tokens.panelAltHex.swiftUIColor)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(tokens.hairlineHex.swiftUIColor, lineWidth: 1.0)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sculptor_presets_card")
     }
 
     // MARK: - Tap-to-Sculpt Semantic Canvas Cards (2-Col Bento on >= 700pt iPad)
@@ -2731,6 +3338,71 @@ public struct LiveUiSculptorCanvasView: View {
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
+
+            // Local Snapshot Vault & Deterministic JSON Cartridge Export (`P1-2`)
+            Text("SNAPSHOT VAULT & CARTRIDGE")
+                .font(.caption2.monospaced().weight(.bold))
+                .foregroundStyle(tokens.textSecondaryHex.swiftUIColor)
+
+            V44PillFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                tunerActionButton(
+                    id: "sculptor_save_snapshot_btn",
+                    label: "Save Snapshot",
+                    symbol: "tray.and.arrow.down.fill",
+                    isActive: lastSavedSnapshotURL != nil
+                ) {
+                    saveSnapshotToVault()
+                }
+
+                tunerActionButton(
+                    id: "sculptor_export_cartridge_btn",
+                    label: "Export .swapp.json",
+                    symbol: "doc.text.fill",
+                    isActive: exportedCartridgeURL != nil
+                ) {
+                    exportCartridgeToVault()
+                }
+
+                if let exportedURL = exportedCartridgeURL {
+                    ShareLink(
+                        item: exportedURL,
+                        subject: Text("Selfware Sculpted UI Cartridge (.swapp.json)"),
+                        message: Text("Deterministic SHA-256 verified sculpted UI cartridge (0 B cloud egress).")
+                    ) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.caption.weight(.semibold))
+                                .accessibilityHidden(true)
+                            Text("Share JSON")
+                                .font(.caption.weight(.bold))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .foregroundStyle(tokens.onAccentHex.swiftUIColor)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(tokens.accentHex.swiftUIColor)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(tokens.focusRingHex.swiftUIColor, lineWidth: 2)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .reportHigTouchTarget(id: "sculptor_share_cartridge_link")
+                    .accessibilityIdentifier("sculptor_share_cartridge_link")
+                }
+            }
+
+            if let shortSha = exportedCartridgeShortSha {
+                Text(SelfwareBiDi.isolateTechnicalTokens(
+                    in: "CARTRIDGE SHA256=\(shortSha) · UNDO=\(state.undoStack.count) · 0 B CLOUD"
+                ))
+                .font(.caption2.monospaced().weight(.semibold))
+                .foregroundStyle(tokens.accentInkHex.swiftUIColor)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("sculptor_cartridge_digest_label")
+            }
         }
         .padding(state.current.density.cardPadding)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -2857,5 +3529,26 @@ public struct LiveUiSculptorCanvasView: View {
         let generator = UIImpactFeedbackGenerator(style: .light)
         generator.impactOccurred()
         #endif
+    }
+
+    private func persistSessionIfEnabled() {
+        guard autoPersistSnapshots else { return }
+        if let saved = try? snapshotVault.saveSession(state) {
+            lastSavedSnapshotURL = saved
+        }
+    }
+
+    private func saveSnapshotToVault() {
+        if let saved = try? snapshotVault.saveSession(state) {
+            lastSavedSnapshotURL = saved
+        }
+    }
+
+    private func exportCartridgeToVault() {
+        if let (cartridge, fileURL) = try? state.exportJsonCartridge(to: snapshotVault) {
+            exportedCartridgeURL = fileURL
+            exportedCartridgeShortSha = cartridge.shortSha256
+            lastSavedSnapshotURL = snapshotVault.latestSessionFileURL
+        }
     }
 }

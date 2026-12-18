@@ -406,6 +406,175 @@ class Wave5RxRfDspAndTier2GovernanceTests(unittest.TestCase):
             doc = json.loads(json_file.read_text(encoding="utf-8"))
             self.assertTrue(doc["all_invariants_passed"])
 
+    def test_23_spectral_modulation_only_onnx_zero_band_shortcut_weights_and_container_clean(self) -> None:
+        ab_bytes = w5.build_sovereign_rf_rx_onnx_bytes(band_indicator_ablation=True)
+        ab_mode_bytes = w5.build_sovereign_rf_rx_onnx_bytes(
+            feature_mode=w5.RF_FEATURE_MODE_SPECTRAL_MODULATION_ONLY
+        )
+        ab_alias_bytes = w5.build_sovereign_rf_rx_onnx_bytes(
+            feature_mode=w5.RF_FEATURE_MODE_BAND_INDICATOR_ABLATION
+        )
+        self.assertEqual(ab_bytes, ab_mode_bytes)
+        self.assertEqual(ab_bytes, ab_alias_bytes)
+        self.assertNotEqual(ab_bytes, self.onnx_bytes)
+
+        audit = vw4.inspect_onnx_container_bytes(
+            ab_bytes, source_name="sovereign_rf_rx_iq_classifier_spectral_only_v1.onnx"
+        )
+        self.assertTrue(audit["parse_ok"])
+        self.assertTrue(audit["clean"])
+        self.assertEqual(audit["fm2_nan_count"], 0)
+        self.assertEqual(audit["fm2_inf_count"], 0)
+        self.assertEqual(audit["fm2_dead_zero_tensor_count"], 0)
+
+        props = w5.extract_onnx_metadata_props(ab_bytes)
+        self.assertEqual(props.get("feature_mode"), "spectral_modulation_only")
+        self.assertEqual(props.get("band_indicator_ablation"), "True")
+        self.assertEqual(
+            props.get("evaluation_provenance"),
+            "SYNTHETIC_ADVERSARIAL_IQ_BENCHMARK_NO_HARDWARE_SDR",
+        )
+        self.assertEqual(props.get("real_sdr_iq_verified"), "False")
+
+        ab_graph = w5.parse_onnx_mlp_graph_from_bytes(ab_bytes)
+        fc1 = ab_graph["tensors"]["fc1.weight"]["values"]
+        for row in w5.RF_BAND_SHORTCUT_INDICES:
+            for col in range(w5.RF_HIDDEN1_DIM):
+                self.assertEqual(fc1[row * w5.RF_HIDDEN1_DIM + col], 0.0)
+
+    def test_24_carrier_frequency_spoof_bit_exact_logit_invariance(self) -> None:
+        ab_graph = w5.parse_onnx_mlp_graph_from_bytes(
+            w5.build_sovereign_rf_rx_onnx_bytes(band_indicator_ablation=True)
+        )
+        clean_vec = list(w5.ablate_frequency_band_shortcuts(w5.build_class_prototype_vector(5)))
+        self.assertEqual(tuple(clean_vec[idx] for idx in w5.RF_BAND_SHORTCUT_INDICES), (0.0, 0.0, 0.0, 0.0, 0.0))
+        ev_clean = w5.evaluate_rf_iq_sample(ab_graph, clean_vec, freq_mhz=98.1)
+
+        for spoof_idx, spoof_val in ((56, 0.99), (57, 4.5), (58, -3.2), (59, 8.0), (60, 6.0)):
+            spoof_vec = list(clean_vec)
+            spoof_vec[spoof_idx] = spoof_val
+            ev_spoof = w5.evaluate_rf_iq_sample(ab_graph, spoof_vec, freq_mhz=1090.0)
+            self.assertEqual(ev_clean["logits"], ev_spoof["logits"])
+            self.assertEqual(ev_clean["probabilities"], ev_spoof["probabilities"])
+            self.assertEqual(ev_spoof["predicted_class_name"], "wideband_interference")
+
+    def test_25_ablated_30_of_30_and_cross_band_modulation_counterfactuals(self) -> None:
+        audit = w5.run_adversarial_inband_rf_iq_audit()
+        self.assertTrue(audit["ablated_30_modulation_suite"]["all_30_passed"])
+        self.assertEqual(audit["ablated_30_modulation_suite"]["correct_count"], 30)
+
+        cf_samples = [
+            s for s in audit["adversarial_heldout_18_suite"]["samples"]
+            if s["category"] == "cross_band_modulation_counterfactual"
+        ]
+        self.assertEqual(len(cf_samples), 4)
+        for sample in cf_samples:
+            self.assertTrue(sample["correct"], msg=sample["sample_id"])
+            self.assertFalse(sample["naive_freq_band_correct"], msg=sample["sample_id"])
+
+    def test_26_inband_smps_broadband_emi_inside_fm_noaa_ism_adsb_bands(self) -> None:
+        audit = w5.run_adversarial_inband_rf_iq_audit()
+        adv18 = audit["adversarial_heldout_18_suite"]
+        self.assertTrue(adv18["all_adversarial_passed"])
+        self.assertEqual(adv18["correct_count"], 18)
+        self.assertEqual(adv18["inband_smps_emi_spectral_correct"], 6)
+        self.assertEqual(adv18["inband_smps_emi_total"], 6)
+        self.assertEqual(adv18["inband_smps_emi_naive_freq_correct"], 0)
+
+        emi_samples = [
+            s for s in adv18["samples"] if s["category"] == "inband_smps_broadband_emi"
+        ]
+        covered_freqs = {s["freq_mhz"] for s in emi_samples}
+        self.assertEqual(covered_freqs, {88.5, 98.1, 107.3, 162.475, 433.92, 1090.0})
+        for sample in emi_samples:
+            self.assertEqual(sample["predicted_class_name"], "wideband_interference")
+            self.assertGreaterEqual(sample["confidence"], 0.90)
+            self.assertEqual(
+                sample["blind_dsp_telemetry"]["band_shortcut_values"],
+                (0.0, 0.0, 0.0, 0.0, 0.0),
+            )
+
+    def test_27_zero_if_lo_dc_spike_leakage_detected_notched_and_classified_noise_floor(self) -> None:
+        audit = w5.run_adversarial_inband_rf_iq_audit()
+        adv18 = audit["adversarial_heldout_18_suite"]
+        self.assertEqual(adv18["lo_dc_spike_detected_and_notched_count"], 4)
+        self.assertEqual(adv18["lo_dc_spike_total"], 4)
+
+        dc_samples = [s for s in adv18["samples"] if s["category"] == "lo_dc_spike_leakage"]
+        for sample in dc_samples:
+            self.assertTrue(sample["blind_dsp_telemetry"]["dc_spike_detected"])
+            self.assertEqual(sample["predicted_class_name"], "noise_floor")
+
+        # Negative control: disabling zero-IF DC notch causes un-notched LO DC spike to distort flatness
+        raw_iq = w5.synthesize_raw_complex_iq_waveform(
+            "ktb_noise_floor", seed=201, noise_std=0.18, dc_offset_iq=(0.85, -0.62)
+        )
+        notched = w5.extract_blind_iq_spectral_features(raw_iq, suppress_dc_spike=True)
+        unnotched = w5.extract_blind_iq_spectral_features(raw_iq, suppress_dc_spike=False)
+        self.assertTrue(notched["dc_spike_detected"])
+        self.assertGreaterEqual(notched["wiener_flatness"], 0.80)
+        self.assertLess(unnotched["wiener_flatness"], 0.70)
+        self.assertGreaterEqual(unnotched["crest_norm"], 0.85)
+
+    def test_28_adjacent_channel_burst_interference_splatter_vs_guard_blocker_isolation(self) -> None:
+        audit = w5.run_adversarial_inband_rf_iq_audit()
+        adj_samples = {
+            s["sample_id"]: s
+            for s in audit["adversarial_heldout_18_suite"]["samples"]
+            if s["category"] == "adjacent_channel_burst_interference"
+        }
+        self.assertEqual(len(adj_samples), 4)
+        self.assertEqual(
+            adj_samples["adv_11_adj_channel_broadband_splatter_fm_98_5mhz"]["predicted_class_name"],
+            "wideband_interference",
+        )
+        self.assertEqual(
+            adj_samples["adv_12_adj_channel_broadband_splatter_adsb_1090mhz"]["predicted_class_name"],
+            "wideband_interference",
+        )
+        s_wbfm = adj_samples["adv_13_adj_guard_burst_plus_wbfm_98_1mhz"]
+        self.assertTrue(s_wbfm["blind_dsp_telemetry"]["adjacent_channel_blocker_detected"])
+        self.assertEqual(s_wbfm["predicted_class_name"], "fm_broadcast_wbfm")
+        s_fsk = adj_samples["adv_14_adj_guard_burst_plus_ism_fsk_433_92mhz"]
+        self.assertTrue(s_fsk["blind_dsp_telemetry"]["adjacent_channel_blocker_detected"])
+        self.assertEqual(s_fsk["predicted_class_name"], "ism_subghz_ook_fsk")
+
+    def test_29_rule3_honest_synthetic_provenance_stamped_everywhere(self) -> None:
+        expected_prov = "SYNTHETIC_ADVERSARIAL_IQ_BENCHMARK_NO_HARDWARE_SDR"
+        vec = w5.build_class_prototype_vector(1, band_indicator_ablation=True)
+        ev = w5.evaluate_rf_iq_sample(self.decoded_graph, vec, freq_mhz=98.1)
+        self.assertEqual(ev["evaluation_provenance"], expected_prov)
+        self.assertFalse(ev["real_sdr_iq_verified"])
+
+        with tempfile.TemporaryDirectory() as td:
+            onnx_p = pathlib.Path(td) / "sovereign_rf_rx_iq_classifier_v1.onnx"
+            summary = w5.run_wave5_rf_dsp_and_tier2_governance(
+                onnx_out_path=onnx_p,
+                live_range=False,
+                airplane_mode=True,
+                wave4_summary_path=pathlib.Path(td) / "nonexistent_wave4.json",
+            )
+            self.assertEqual(summary["evaluation_provenance"], expected_prov)
+            self.assertFalse(summary["real_sdr_iq_verified"])
+            part_a = summary["part_a_sovereign_rf_rx_onnx"]
+            self.assertEqual(part_a["evaluation_provenance"], expected_prov)
+            self.assertFalse(part_a["real_sdr_iq_verified"])
+            self.assertEqual(part_a["evaluation_30_of_30"]["evaluation_provenance"], expected_prov)
+            self.assertFalse(part_a["evaluation_30_of_30"]["real_sdr_iq_verified"])
+            ab_sec = part_a["band_indicator_ablation_and_adversarial_iq"]
+            self.assertEqual(ab_sec["evaluation_provenance"], expected_prov)
+            self.assertFalse(ab_sec["real_sdr_iq_verified"])
+
+    def test_30_invalid_feature_mode_and_short_iq_rejected_fail_closed(self) -> None:
+        with self.assertRaises(ValueError):
+            w5.build_sovereign_rf_rx_onnx_bytes(feature_mode="magic_unverified_mode")
+        with self.assertRaises(ValueError):
+            w5.extract_blind_iq_spectral_features([(0.1, 0.2)] * 24)
+        with self.assertRaises(ValueError):
+            w5.extract_blind_iq_spectral_features([(float("nan"), 0.0)] * 64)
+        with self.assertRaises(ValueError):
+            w5.ablate_frequency_band_shortcuts([0.1] * 60)
+
 
 if __name__ == "__main__":
     unittest.main()

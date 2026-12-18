@@ -332,10 +332,12 @@ pub use frontier_wave5_microapps::{
     WCAG_AAA_MIN_CONTRAST_RATIO, WCAG_CARE_MIN_HIT_TARGET_DP,
 };
 pub use grammar::{
-    normalize_lfm3_bundle_json, GrammarMaskStats, MicroAppGrammarMask, MicroAppGrammarVocab,
+    build_functiongemma_v7_strict_gbnf, normalize_lfm3_bundle_json, FunctionGemmaGrammarMask,
+    FunctionGemmaMaskVocab, GrammarMaskStats, MicroAppGrammarMask, MicroAppGrammarVocab,
     ALLOWED_EXPORT_FORMATS, ALLOWED_GUARDRAIL_CHECK_TYPES, ALLOWED_LAYOUT_TEMPLATES,
     ALLOWED_SUMMARY_OPS, ALLOWED_SWL_ACTION_TYPES, ALLOWED_SWL_TRIGGER_TYPES,
-    ALLOWED_UI_NODE_TYPES, CANONICAL_FG_SURFACE_MATERIALS,
+    ALLOWED_UI_NODE_TYPES, CANONICAL_FG_SURFACE_MATERIALS, FUNCTIONGEMMA_V7_REFUSAL_CODES,
+    FUNCTIONGEMMA_V7_TOOLS,
 };
 pub use health_diagnostics::{
     migrate_legacy_pq_recovery_snapshot_to_v2, open_pq_recovery_snapshot_with_legacy_migration,
@@ -491,22 +493,23 @@ pub use pq_singularity_proof::{
 pub use privacy::{
     airlock_sanitize_outbound_share, airlock_sanitize_outbound_share_text,
     airlock_sanitize_outbound_share_tool_schema, check_ssrf_metadata_url,
-    classify_endpoint_privacy_tier, contains_disallowed_secret_or_config_export, find_pinned_model,
-    find_pinned_model_by_url, find_pinned_model_or_alias, is_desktop_only_model,
-    open_and_verify_pinned_model_fd, pinned_model_filename, read_and_verify_model_fd_immutable,
-    relocate_and_reverify_model_file, scan_json_value_for_ssrf_metadata,
-    verify_bundled_functiongemma_file, verify_functiongemma_onnx_gqa_dir,
-    verify_model_artifact_bytes, verify_model_file, verify_model_file_against_digest,
-    write_and_verify_model_artifact_capped, ActiveTransferEntry, ActiveTransferGuard,
-    AirGapPolicyController, AirGapQuiescenceReceipt, AirlockFinding, AirlockFindingCode,
-    AirlockShareReport, AirlockShareRequest, EgressPurpose, EndpointPrivacyTier,
-    MedGemmaProfileMetadata, NetworkSocketOutcome, OsSocketEgressState, OsSocketMeasurementState,
-    PinnedModelArtifact, PinnedOnnxQuartetFile, PrivacyError, PrivacyLedger, PrivacyMode,
-    ScopedAirGapTransferGuard, StrictPrivacyClassification, StrictPrivacyMetric,
-    StrictPrivacySnapshot, TxAccountingBasis, VerifiedModelBadge, ALL_PERIPHERAL_INTERFACES,
-    FOREGROUND_ONLY_INTERFACES, FUNCTIONGEMMA_BUNDLED_MODEL_ID, FUNCTIONGEMMA_ONNX_GQA_MODEL_ID,
-    HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER, INKLING_2_MINI_PINNED_MODEL_ID, MEDGEMMA_E4B_IQ2_M_MODEL_ID,
-    MEDGEMMA_E4B_MMPROJ_F16_MODEL_ID, MEDGEMMA_E4B_MODEL_CARD_URL, MEDGEMMA_E4B_MODEL_ID,
+    classify_endpoint_privacy_tier, contains_disallowed_secret_or_config_export,
+    find_pinned_bundled_functiongemma_variant, find_pinned_model, find_pinned_model_by_url,
+    find_pinned_model_or_alias, is_desktop_only_model, open_and_verify_pinned_model_fd,
+    pinned_model_filename, read_and_verify_model_fd_immutable, relocate_and_reverify_model_file,
+    scan_json_value_for_ssrf_metadata, verify_bundled_functiongemma_file,
+    verify_functiongemma_onnx_gqa_dir, verify_model_artifact_bytes, verify_model_file,
+    verify_model_file_against_digest, write_and_verify_model_artifact_capped, ActiveTransferEntry,
+    ActiveTransferGuard, AirGapPolicyController, AirGapQuiescenceReceipt, AirlockFinding,
+    AirlockFindingCode, AirlockShareReport, AirlockShareRequest, EgressPurpose,
+    EndpointPrivacyTier, MedGemmaProfileMetadata, NetworkSocketOutcome, OsSocketEgressState,
+    OsSocketMeasurementState, PinnedModelArtifact, PinnedOnnxQuartetFile, PrivacyError,
+    PrivacyLedger, PrivacyMode, ScopedAirGapTransferGuard, StrictPrivacyClassification,
+    StrictPrivacyMetric, StrictPrivacySnapshot, TxAccountingBasis, VerifiedModelBadge,
+    ALL_PERIPHERAL_INTERFACES, FOREGROUND_ONLY_INTERFACES, FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+    FUNCTIONGEMMA_ONNX_GQA_MODEL_ID, HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER,
+    INKLING_2_MINI_PINNED_MODEL_ID, MEDGEMMA_E4B_IQ2_M_MODEL_ID, MEDGEMMA_E4B_MMPROJ_F16_MODEL_ID,
+    MEDGEMMA_E4B_MODEL_CARD_URL, MEDGEMMA_E4B_MODEL_ID,
     MEDGEMMA_E4B_POST_DOWNLOAD_CLOUD_EGRESS_BYTES, MEDGEMMA_E4B_PROFILE,
     MEDGEMMA_E4B_Q2_K_XL_MODEL_ID, MEDGEMMA_E4B_Q3_K_XL_MODEL_ID, MEDGEMMA_E4B_Q4_K_XL_MODEL_ID,
     MEDGEMMA_E4B_UPSTREAM_CHECKPOINT, MEDGEMMA_E4B_VERSION, PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS,
@@ -1490,10 +1493,23 @@ mod tests {
         };
         assert!(!handle.is_null(), "sw_mobile_init must succeed");
 
-        // 2. Probe device capabilities & verify RotatedQ4_0 KV plan.
+        // 2. Probe device capabilities & verify adaptive 4-bit/sub-4-bit KV plan (`AGENTS.md` Rule 4).
+        // On >=6 GiB free RAM hosts `plan_mobile_runtime` selects `RotatedQ4_0`; on tighter CI VMs
+        // (`macos-15` under parallel load) it selects `TurboQuantK3V2`.
         let probe = take_c_json(unsafe { ffi::sw_mobile_probe_device_json(handle) });
         assert_eq!(probe["ok"], true);
-        assert_eq!(probe["plan"]["kv_precision"], "RotatedQ4_0");
+        let probed_profile: MobileDeviceProfile =
+            serde_json::from_value(probe["profile"].clone()).unwrap();
+        let expected_plan = plan_mobile_runtime(&probed_profile);
+        assert_eq!(probe["plan"]["kv_precision"], expected_plan.kv_precision);
+        assert!(
+            matches!(
+                probe["plan"]["kv_precision"].as_str(),
+                Some("RotatedQ4_0" | "TurboQuantK3V2")
+            ),
+            "expected adaptive mobile 4-bit/sub-4-bit KV precision, got: {}",
+            probe["plan"]["kv_precision"]
+        );
         assert_eq!(probe["plan"]["router_model_id"], TIER1_ROUTER_MODEL_ID);
         assert_eq!(probe["lifecycle"]["last_event"], "foreground");
 
@@ -5932,9 +5948,11 @@ mod tests {
     #[test]
     fn onnx_gqa_and_bundled_functiongemma_verification_and_symlink_rejection() {
         assert_eq!(PINNED_FUNCTIONGEMMA_ONNX_GQA_QUARTET.len(), 4);
-        assert_eq!(PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS.len(), 12);
+        // AGENTS.md Rule 2: expanded from 12 -> 17 with 5 verified v5.0-master/v5.1 bundled variants,
+        // and promoted kv_precision from "Q8_0" -> "Q4_0" per Lean DH2 4-bit KV enforcement.
+        assert_eq!(PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS.len(), 17);
         let fg_spec = find_pinned_model("functiongemma-270m-it").unwrap();
-        assert_eq!(fg_spec.kv_precision, "Q8_0");
+        assert_eq!(fg_spec.kv_precision, "Q4_0");
 
         let tmp = TestTempDir::new("onnx_gqa_verify");
         let bad_bundled = tmp.path().join(ROUTER_BUNDLED_GGUF_FILENAME);

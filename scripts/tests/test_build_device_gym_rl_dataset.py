@@ -312,9 +312,64 @@ class TestBuildDeviceGymRlDataset(unittest.TestCase):
             self.assertTrue((sum_json.parent / "report.md").is_file())
 
             loaded = json.loads(sum_json.read_text(encoding="utf-8"))
-            self.assertTrue(loaded["all_gates_passed"])
+            # AGENTS.md Rule 2 & Rule 3 mechanical assertion update: when `selfware_ui_oracle`
+            # is absent (`--no-verify-oracle` -> `skipped_flag`), the builder must report honest
+            # `PARTIAL_ORACLE_SKIPPED` (`full_oracle_verified=False`, `all_gates_passed=False`)
+            # rather than claiming full oracle `PASS`.
+            self.assertTrue(loaded["static_gates_passed"])
+            if ORACLE_BIN.is_file():
+                self.assertEqual(loaded["gate_status"], "PASS")
+                self.assertTrue(loaded["full_oracle_verified"])
+                self.assertTrue(loaded["all_gates_passed"])
+            else:
+                self.assertEqual(loaded["gate_status"], "PARTIAL_ORACLE_SKIPPED")
+                self.assertFalse(loaded["full_oracle_verified"])
+                self.assertFalse(loaded["all_gates_passed"])
             for fn in ("sft_multiturn_train.jsonl", "sft_multiturn_valid.jsonl", "grpo_groups.jsonl", "manifest.json"):
                 self.assertEqual(loaded["sha256_checksums"][fn], gym_ds.sha256_file(out_dir / fn))
+
+    def test_16_honest_partial_oracle_skipped_status_never_claims_full_pass(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fg_v6_honest_skip_") as td:
+            root = Path(td)
+            # 1. Explicit `verify_oracle=False` (`skipped_flag`) -> PARTIAL_ORACLE_SKIPPED
+            rep_md = root / "skipped_flag_report.md"
+            m_skip_flag = gym_ds.build_device_gym_rl_dataset(
+                out_dir=root / "skip_flag",
+                summary_json=None,
+                report_md=rep_md,
+                scale=0.03,
+                seed=20261224,
+                verify_oracle=False,
+            )
+            self.assertEqual(m_skip_flag["sft_audit"]["rust_ui_oracle"]["status"], "skipped_flag")
+            self.assertEqual(m_skip_flag["grpo_audit"]["rust_ui_oracle"]["status"], "skipped_flag")
+            self.assertEqual(m_skip_flag["gate_status"], "PARTIAL_ORACLE_SKIPPED")
+            self.assertFalse(m_skip_flag["full_oracle_verified"])
+            self.assertTrue(m_skip_flag["static_gates_passed"])
+            self.assertFalse(m_skip_flag["all_gates_passed"])
+            self.assertTrue(m_skip_flag["requested_gates_satisfied"])
+            md_text = rep_md.read_text(encoding="utf-8")
+            self.assertIn("`PARTIAL_ORACLE_SKIPPED`", md_text)
+            self.assertIn("`full_oracle_verified: False`", md_text)
+            self.assertNotIn("**Overall Gate Status:** `PASS`", md_text)
+
+            # 2. `verify_oracle=True` with missing binary (`skipped_no_binary`) -> PARTIAL_ORACLE_SKIPPED & rc=1
+            missing_bin = root / "nonexistent_selfware_ui_oracle"
+            rc_missing = gym_ds.main([
+                "--out-dir", str(root / "skip_nobin"),
+                "--summary-json", str(root / "nobin_summary.json"),
+                "--scale", "0.03",
+                "--seed", "20261224",
+                "--verify-oracle",
+                "--oracle-bin", str(missing_bin),
+            ])
+            self.assertEqual(rc_missing, 1)
+            m_nobin = json.loads((root / "nobin_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(m_nobin["sft_audit"]["rust_ui_oracle"]["status"], "skipped_no_binary")
+            self.assertEqual(m_nobin["gate_status"], "PARTIAL_ORACLE_SKIPPED")
+            self.assertFalse(m_nobin["full_oracle_verified"])
+            self.assertFalse(m_nobin["all_gates_passed"])
+            self.assertFalse(m_nobin["requested_gates_satisfied"])
 
 
 if __name__ == "__main__":

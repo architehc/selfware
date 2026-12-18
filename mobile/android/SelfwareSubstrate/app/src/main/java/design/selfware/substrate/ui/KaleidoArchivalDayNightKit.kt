@@ -1,7 +1,9 @@
 package design.selfware.substrate.ui
 
 import android.app.Activity
+import android.content.Context
 import android.content.ContextWrapper
+import android.content.SharedPreferences
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -33,8 +35,12 @@ import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -51,6 +57,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -133,6 +140,11 @@ object KaleidoArchivalConstants {
     const val TAG_VERIFY_LEDGER_BTN: String = "kaleido_verify_ledger_btn"
     const val TAG_CHRONOMETER_STEP_BTN: String = "kaleido_chronometer_step_btn"
     const val TAG_APPLY_EDITION_BTN: String = "kaleido_apply_edition_btn"
+    const val TAG_MODE_OLED_BTN: String = "kaleido_mode_oled_dark_btn"
+
+    const val GLOBAL_THEME_PREFS_NAME: String = "selfware_global_theme_prefs"
+    const val PREF_KEY_GLOBAL_THEME: String = "global_shell_theme"
+    const val PREF_KEY_KALEIDO_SUBPLATE: String = "kaleido_accent_subplate"
 }
 
 // MARK: - 2. Primary Day / Night Edition Mode & Switchable Sub-Plates
@@ -217,6 +229,241 @@ enum class KaleidoAccentSubPlate(
                 "florentine_letterpress", "florentine", "letterpress" -> FLORENTINE_LETTERPRESS
                 "horological_observatory", "horological", "observatory", "chronometer" -> HOROLOGICAL_OBSERVATORY
                 else -> null
+            }
+        }
+    }
+}
+
+/**
+ * Persisted global shell theme across the `MainActivity` root surface (`SharedPreferences("selfware_global_theme_prefs")`):
+ * - [OLED_DARK]: Pass A Elevated Obsidian OLED Dark (`#0D1117`).
+ * - [KALEIDO_DAY]: Kaleido Archival Day Cotton-Vellum (`#F4EFE4`).
+ * - [NOCTURNE_NIGHT]: Nocturne Intaglio Night Lampblack (`#101210`).
+ */
+enum class SovereignGlobalShellTheme(
+    val prefValue: String,
+    val displayName: String,
+    val shortLabel: String,
+    val canvasHex: String,
+    val isDarkSurface: Boolean
+) {
+    OLED_DARK(
+        prefValue = "oled_dark",
+        displayName = "Pass A OLED Dark",
+        shortLabel = "OLED",
+        canvasHex = "#0D1117",
+        isDarkSurface = true
+    ),
+    KALEIDO_DAY(
+        prefValue = "kaleido_day",
+        displayName = "Kaleido Archival Day",
+        shortLabel = "Kaleido Day",
+        canvasHex = "#F4EFE4",
+        isDarkSurface = false
+    ),
+    NOCTURNE_NIGHT(
+        prefValue = "nocturne_night",
+        displayName = "Nocturne Intaglio Night",
+        shortLabel = "Nocturne Night",
+        canvasHex = "#101210",
+        isDarkSurface = true
+    );
+
+    fun toKaleidoEditionModeOrNull(): KaleidoEditionMode? = when (this) {
+        OLED_DARK -> null
+        KALEIDO_DAY -> KaleidoEditionMode.ARCHIVAL_DAY
+        NOCTURNE_NIGHT -> KaleidoEditionMode.NOCTURNE_NIGHT
+    }
+
+    fun toSelfwarePalette(
+        subPlate: KaleidoAccentSubPlate = KaleidoAccentSubPlate.FLORENTINE_LETTERPRESS,
+        dynamicAccentHex: String? = null
+    ): SelfwarePalette {
+        val base = when (this) {
+            OLED_DARK -> SelfwarePalette.OledDark
+            KALEIDO_DAY -> {
+                val t = KaleidoPaletteTokens.resolve(KaleidoEditionMode.ARCHIVAL_DAY, subPlate)
+                SelfwarePalette(
+                    canvas = t.canvasColor,
+                    panel = t.plateColor,
+                    panelAlt = t.wellColor,
+                    hairline = t.frameColor,
+                    textPrimary = t.primaryInkColor,
+                    textSecondary = t.secondaryInkColor,
+                    textMuted = t.secondaryInkColor,
+                    accent = t.accentInkColor,
+                    accentAlt = t.cobaltOrUltramarineColor,
+                    statusVerified = t.verifiedInkColor,
+                    statusPartial = t.brassOrLumenGoldColor,
+                    statusBlocked = t.foxSealColor,
+                    statusInfo = t.cobaltOrUltramarineColor,
+                    isDark = false,
+                    statusNeutral = t.secondaryInkColor,
+                    statusRose = t.foxSealColor
+                )
+            }
+            NOCTURNE_NIGHT -> {
+                val t = KaleidoPaletteTokens.resolve(KaleidoEditionMode.NOCTURNE_NIGHT, subPlate)
+                SelfwarePalette(
+                    canvas = t.canvasColor,
+                    panel = t.plateColor,
+                    panelAlt = t.wellColor,
+                    hairline = t.frameColor,
+                    textPrimary = t.primaryInkColor,
+                    textSecondary = t.secondaryInkColor,
+                    textMuted = t.secondaryInkColor,
+                    accent = t.accentInkColor,
+                    accentAlt = t.cobaltOrUltramarineColor,
+                    statusVerified = t.verifiedInkColor,
+                    statusPartial = t.brassOrLumenGoldColor,
+                    statusBlocked = t.foxSealColor,
+                    statusInfo = t.cobaltOrUltramarineColor,
+                    isDark = true,
+                    statusNeutral = t.secondaryInkColor,
+                    statusRose = t.foxSealColor
+                )
+            }
+        }
+        if (dynamicAccentHex.isNullOrBlank()) return base
+        val resolvedAccent = Color(HexColor.parseArgb(dynamicAccentHex, base.accent.toArgb().toLong()))
+        return base.copy(accent = resolvedAccent)
+    }
+
+    companion object {
+        fun parse(raw: String?): SovereignGlobalShellTheme {
+            if (raw.isNullOrBlank()) return OLED_DARK
+            return when (raw.trim().lowercase(Locale.US).replace('-', '_')) {
+                "kaleido_day", "archival_day", "day", "light" -> KALEIDO_DAY
+                "nocturne_night", "kaleido_night", "nocturne", "night" -> NOCTURNE_NIGHT
+                "oled_dark", "oled", "dark" -> OLED_DARK
+                else -> OLED_DARK
+            }
+        }
+
+        fun fromKaleidoEditionMode(mode: KaleidoEditionMode): SovereignGlobalShellTheme = when (mode) {
+            KaleidoEditionMode.ARCHIVAL_DAY -> KALEIDO_DAY
+            KaleidoEditionMode.NOCTURNE_NIGHT -> NOCTURNE_NIGHT
+        }
+    }
+}
+
+/**
+ * Persistent `SharedPreferences("selfware_global_theme_prefs")` store ensuring global shell theme
+ * selection (`"oled_dark"`, `"kaleido_day"`, `"nocturne_night"`) survives `MainActivity` recreation.
+ */
+object KaleidoGlobalThemeStore {
+    const val PREFS_NAME: String = KaleidoArchivalConstants.GLOBAL_THEME_PREFS_NAME
+    const val KEY_GLOBAL_THEME: String = KaleidoArchivalConstants.PREF_KEY_GLOBAL_THEME
+    const val KEY_KALEIDO_SUBPLATE: String = KaleidoArchivalConstants.PREF_KEY_KALEIDO_SUBPLATE
+
+    fun prefs(context: Context): SharedPreferences =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun readTheme(context: Context): SovereignGlobalShellTheme =
+        readThemeFromPrefs(prefs(context))
+
+    fun readThemeFromPrefs(sharedPreferences: SharedPreferences): SovereignGlobalShellTheme =
+        SovereignGlobalShellTheme.parse(
+            sharedPreferences.getString(KEY_GLOBAL_THEME, SovereignGlobalShellTheme.OLED_DARK.prefValue)
+        )
+
+    fun readSubPlate(context: Context): KaleidoAccentSubPlate =
+        readSubPlateFromPrefs(prefs(context))
+
+    fun readSubPlateFromPrefs(sharedPreferences: SharedPreferences): KaleidoAccentSubPlate =
+        KaleidoAccentSubPlate.parse(
+            sharedPreferences.getString(
+                KEY_KALEIDO_SUBPLATE,
+                KaleidoAccentSubPlate.FLORENTINE_LETTERPRESS.wireId
+            )
+        ) ?: KaleidoAccentSubPlate.FLORENTINE_LETTERPRESS
+
+    fun persistSelection(
+        context: Context,
+        theme: SovereignGlobalShellTheme,
+        subPlate: KaleidoAccentSubPlate? = null
+    ) {
+        persistSelectionToPrefs(prefs(context), theme, subPlate)
+    }
+
+    fun persistSelectionToPrefs(
+        sharedPreferences: SharedPreferences,
+        theme: SovereignGlobalShellTheme,
+        subPlate: KaleidoAccentSubPlate? = null
+    ) {
+        sharedPreferences.edit().apply {
+            putString(KEY_GLOBAL_THEME, theme.prefValue)
+            if (subPlate != null) {
+                putString(KEY_KALEIDO_SUBPLATE, subPlate.wireId)
+            }
+            apply()
+        }
+    }
+}
+
+/**
+ * Propagates the persisted [SovereignGlobalShellTheme] (`"oled_dark"`, `"kaleido_day"` `#F4EFE4`,
+ * or `"nocturne_night"` `#101210`) across `SelfwareSubstrateTheme`, [LocalSelfwarePalette],
+ * Material 3 `colorScheme`, and Android system status/navigation bar icon polarity.
+ */
+@Composable
+fun ProvideSovereignGlobalShellTheme(
+    globalTheme: SovereignGlobalShellTheme,
+    subPlate: KaleidoAccentSubPlate = KaleidoAccentSubPlate.FLORENTINE_LETTERPRESS,
+    dynamicAccentHex: String? = null,
+    content: @Composable () -> Unit
+) {
+    SelfwareSubstrateTheme(
+        accentHex = dynamicAccentHex,
+        darkTheme = globalTheme.isDarkSurface,
+        usePassAOledDark = globalTheme == SovereignGlobalShellTheme.OLED_DARK
+    ) {
+        if (globalTheme == SovereignGlobalShellTheme.OLED_DARK) {
+            content()
+        } else {
+            val shellPalette = remember(globalTheme, subPlate, dynamicAccentHex) {
+                globalTheme.toSelfwarePalette(subPlate = subPlate, dynamicAccentHex = dynamicAccentHex)
+            }
+            val onPrimary = contrastContentColor(shellPalette.accent)
+            val onSecondary = contrastContentColor(shellPalette.accentAlt)
+            val scheme = if (shellPalette.isDark) {
+                darkColorScheme(
+                    primary = shellPalette.accent,
+                    onPrimary = onPrimary,
+                    secondary = shellPalette.accentAlt,
+                    onSecondary = onSecondary,
+                    background = shellPalette.canvas,
+                    onBackground = shellPalette.textPrimary,
+                    surface = shellPalette.panel,
+                    onSurface = shellPalette.textPrimary,
+                    surfaceVariant = shellPalette.panelAlt,
+                    onSurfaceVariant = shellPalette.textSecondary,
+                    outline = shellPalette.hairline,
+                    error = shellPalette.statusBlocked
+                )
+            } else {
+                lightColorScheme(
+                    primary = shellPalette.accent,
+                    onPrimary = onPrimary,
+                    secondary = shellPalette.accentAlt,
+                    onSecondary = onSecondary,
+                    background = shellPalette.canvas,
+                    onBackground = shellPalette.textPrimary,
+                    surface = shellPalette.panel,
+                    onSurface = shellPalette.textPrimary,
+                    surfaceVariant = shellPalette.panelAlt,
+                    onSurfaceVariant = shellPalette.textSecondary,
+                    outline = shellPalette.hairline,
+                    error = shellPalette.statusBlocked
+                )
+            }
+            SyncSystemBarAppearance(isDarkSurface = shellPalette.isDark)
+            CompositionLocalProvider(LocalSelfwarePalette provides shellPalette) {
+                MaterialTheme(
+                    colorScheme = scheme,
+                    typography = SelfwareTypography.Material3Typography,
+                    content = content
+                )
             }
         }
     }
@@ -997,6 +1244,8 @@ fun KaleidoArchivalDayNightStudioScreen(
     syncSystemBars: Boolean = true,
     onModeChanged: ((KaleidoEditionMode) -> Unit)? = null,
     onApplyEdition: ((KaleidoStudioSelection) -> Unit)? = null,
+    activeGlobalShellTheme: SovereignGlobalShellTheme? = null,
+    onSelectGlobalShellTheme: ((SovereignGlobalShellTheme, KaleidoAccentSubPlate) -> Unit)? = null,
     onClose: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -1069,16 +1318,38 @@ fun KaleidoArchivalDayNightStudioScreen(
                         studioState = studioState,
                         tokens = tokens,
                         isLargeFontScale = isLargeFontScale,
+                        activeGlobalShellTheme = activeGlobalShellTheme,
                         onSelectMode = { next ->
                             studioState = studioState.selectMode(next)
                             onModeChanged?.invoke(next)
+                            onSelectGlobalShellTheme?.invoke(
+                                SovereignGlobalShellTheme.fromKaleidoEditionMode(next),
+                                studioState.subPlate
+                            )
                         },
                         onSelectSubPlate = { nextSub ->
                             studioState = studioState.selectSubPlate(nextSub)
+                            if (activeGlobalShellTheme != null && activeGlobalShellTheme != SovereignGlobalShellTheme.OLED_DARK) {
+                                onSelectGlobalShellTheme?.invoke(activeGlobalShellTheme, nextSub)
+                            }
                         },
                         onApplyEdition = {
                             studioState = studioState.applyEdition()
                             onApplyEdition?.invoke(studioState.selection)
+                            onSelectGlobalShellTheme?.invoke(
+                                SovereignGlobalShellTheme.fromKaleidoEditionMode(studioState.mode),
+                                studioState.subPlate
+                            )
+                        },
+                        onResetOledShell = if (onSelectGlobalShellTheme != null) {
+                            {
+                                onSelectGlobalShellTheme(
+                                    SovereignGlobalShellTheme.OLED_DARK,
+                                    studioState.subPlate
+                                )
+                            }
+                        } else {
+                            null
                         }
                     )
 
@@ -1264,9 +1535,11 @@ private fun KaleidoEditionTogglePlate(
     studioState: KaleidoStudioState,
     tokens: KaleidoPaletteTokens,
     isLargeFontScale: Boolean,
+    activeGlobalShellTheme: SovereignGlobalShellTheme? = null,
     onSelectMode: (KaleidoEditionMode) -> Unit,
     onSelectSubPlate: (KaleidoAccentSubPlate) -> Unit,
-    onApplyEdition: () -> Unit
+    onApplyEdition: () -> Unit,
+    onResetOledShell: (() -> Unit)? = null
 ) {
     val lumDelta = String.format(Locale.US, "ΔL %.3f", KaleidoColorMath.dayNightCanvasLuminanceDelta)
     KaleidoFolioPlateCard(tokens = tokens) {
@@ -1434,6 +1707,23 @@ private fun KaleidoEditionTogglePlate(
                     Icon(Icons.Default.Verified, contentDescription = null, tint = tint, modifier = Modifier.size(16.dp))
                 }
             )
+
+            if (onResetOledShell != null) {
+                val isOledActive = activeGlobalShellTheme == SovereignGlobalShellTheme.OLED_DARK
+                KaleidoSharpStampButton(
+                    label = if (isOledActive) {
+                        "Global Shell · OLED Dark (#0D1117) Active"
+                    } else {
+                        "Restore Global Shell · OLED Dark (#0D1117)"
+                    },
+                    tokens = tokens,
+                    selected = isOledActive,
+                    testTagId = KaleidoArchivalConstants.TAG_MODE_OLED_BTN,
+                    accessibilityText = "Restore global MainActivity shell theme to Pass A OLED Dark",
+                    onClick = onResetOledShell,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
         }
     }
 }

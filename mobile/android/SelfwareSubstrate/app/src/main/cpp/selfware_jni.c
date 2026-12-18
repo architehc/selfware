@@ -3456,3 +3456,456 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRecordNetworkOutcome
     zeroize_and_free_cstr(outcome_c);
     return take_rust_json_to_jstring(env, raw);
 }
+
+/* Full 146-Symbol JNI Parity: Sacred-Space, Migrations, Deep Assistant, Sculptor, Markdown, Frontier & Endpoint Enablement */
+
+static jstring call_stateless_json_req_ffi(
+    JNIEnv *env,
+    jstring request_json_utf8,
+    char *(*ffi_fn)(const char *)
+) {
+    if (request_json_utf8 == NULL) {
+        return NULL;
+    }
+    char *req_c = jstring_dup_utf8(env, request_json_utf8);
+    if (req_c == NULL) {
+        return NULL;
+    }
+    char *raw = ffi_fn(req_c);
+    zeroize_and_free_cstr(req_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+static jstring call_handle_json_req_ffi(
+    JNIEnv *env,
+    jlong handle,
+    jstring request_json_utf8,
+    char *(*ffi_fn)(SwMobileHandle *, const char *)
+) {
+    if (request_json_utf8 == NULL) {
+        return NULL;
+    }
+    char *req_c = jstring_dup_utf8(env, request_json_utf8);
+    if (req_c == NULL) {
+        return NULL;
+    }
+    char *raw = ffi_fn(handle_from_jlong(handle), req_c);
+    zeroize_and_free_cstr(req_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+static jstring call_handle_opt_str_ffi(
+    JNIEnv *env,
+    jlong handle,
+    jstring opt_utf8,
+    char *(*ffi_fn)(SwMobileHandle *, const char *)
+) {
+    char *opt_c = NULL;
+    if (opt_utf8 != NULL) {
+        opt_c = jstring_dup_utf8(env, opt_utf8);
+        if (opt_c == NULL) {
+            return NULL;
+        }
+    }
+    char *raw = ffi_fn(handle_from_jlong(handle), opt_c);
+    zeroize_and_free_cstr(opt_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeVoiceCommandWithContextV2(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring transcript_utf8,
+    jstring active_app_id_utf8,
+    jstring active_ws_id_utf8,
+    jstring ux_context_json_utf8,
+    jstring vision_digest_json_utf8,
+    jobject callback
+) {
+    return Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeVoiceCommandWithContext(
+        env,
+        clazz,
+        handle,
+        transcript_utf8,
+        active_app_id_utf8,
+        active_ws_id_utf8,
+        ux_context_json_utf8,
+        vision_digest_json_utf8,
+        callback
+    );
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePackageWorkspaceZipJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_handle_json_req_ffi(env, handle, request_json_utf8, sw_mobile_package_workspace_zip_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeInspectWorkspaceZipJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring zip_path_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, zip_path_utf8, sw_mobile_inspect_workspace_zip_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeVfsRetrieveAndVerifyJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_handle_json_req_ffi(env, handle, request_json_utf8, sw_mobile_vfs_retrieve_and_verify_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeAuditLayoutGuidelinesJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, request_json_utf8, sw_mobile_audit_layout_guidelines_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeListAppArchetypesJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring family_filter_or_null
+) {
+    (void)clazz;
+    char *fam_c = NULL;
+    if (family_filter_or_null != NULL) {
+        fam_c = jstring_dup_utf8(env, family_filter_or_null);
+        if (fam_c == NULL) {
+            return NULL;
+        }
+    }
+    char *raw = sw_mobile_list_app_archetypes_json(fam_c);
+    zeroize_and_free_cstr(fam_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRecallAppArchetypeJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_handle_json_req_ffi(env, handle, request_json_utf8, sw_mobile_recall_app_archetype_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSculptUiSurfaceJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_handle_json_req_ffi(env, handle, request_json_utf8, sw_mobile_sculpt_ui_surface_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeApplyOneClickSuggestionJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_handle_json_req_ffi(env, handle, request_json_utf8, sw_mobile_apply_one_click_suggestion_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeValidateUiOracleJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, request_json_utf8, sw_mobile_validate_ui_oracle_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeMarkdownContextRoundtripJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, request_json_utf8, sw_mobile_markdown_context_roundtrip_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeExportSanitizedBlueprintJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, request_json_utf8, sw_mobile_export_sanitized_blueprint_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSacredSpaceDisclaimerJson(
+    JNIEnv *env,
+    jclass clazz
+) {
+    (void)clazz;
+    return take_rust_json_to_jstring(env, sw_mobile_sacred_space_disclaimer_json());
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePermissionGuideJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring task_utf8
+) {
+    (void)clazz;
+    return call_handle_json_req_ffi(env, handle, task_utf8, sw_mobile_permission_guide_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePermissionCardsJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle
+) {
+    (void)clazz;
+    return take_rust_json_to_jstring(
+        env,
+        sw_mobile_permission_cards_json(handle_from_jlong(handle))
+    );
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeVaultMigrationStatusJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle
+) {
+    (void)clazz;
+    return take_rust_json_to_jstring(
+        env,
+        sw_mobile_vault_migration_status_json(handle_from_jlong(handle))
+    );
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeAssistantTurnJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_handle_json_req_ffi(env, handle, request_json_utf8, sw_mobile_assistant_turn_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeAssistantThreadJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_handle_opt_str_ffi(env, handle, request_json_utf8, sw_mobile_assistant_thread_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeAssistantBurnThreadJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring thread_id_utf8
+) {
+    (void)clazz;
+    return call_handle_opt_str_ffi(env, handle, thread_id_utf8, sw_mobile_assistant_burn_thread_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeBleComovementScoreJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, request_json_utf8, sw_mobile_ble_comovement_score_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeReadonlyNfcCheckpointJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, request_json_utf8, sw_mobile_readonly_nfc_checkpoint_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRollingShutterPwmJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, request_json_utf8, sw_mobile_rolling_shutter_pwm_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeLowRamSurvivalPlanJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, request_json_utf8, sw_mobile_low_ram_survival_plan_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeAcousticPomodoroMaskerJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, request_json_utf8, sw_mobile_acoustic_pomodoro_masker_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSwpqp1QrRoundtripVerifyJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, request_json_utf8, sw_mobile_swpqp1_qr_roundtrip_verify_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDarkPatternRoachtelShieldJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, request_json_utf8, sw_mobile_dark_pattern_roachtel_shield_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeUltrasonic48khzBeaconShieldJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, request_json_utf8, sw_mobile_ultrasonic_48khz_beacon_shield_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeBaroMainsStormOutageKitJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, request_json_utf8, sw_mobile_baro_mains_storm_outage_kit_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeNonNfcTabletQrCareCheckinJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, request_json_utf8, sw_mobile_non_nfc_tablet_qr_care_checkin_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeImuMagBearingInspectorJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, request_json_utf8, sw_mobile_imu_mag_bearing_inspector_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDiscoverAndProbeEndpointsJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, request_json_utf8, sw_mobile_discover_and_probe_endpoints_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSpawnLocalInferenceStackJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, request_json_utf8, sw_mobile_spawn_local_inference_stack_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeConnectOpenRouterCatalogJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, request_json_utf8, sw_mobile_connect_openrouter_catalog_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeConfigureAndRegisterEndpointJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, request_json_utf8, sw_mobile_configure_and_register_endpoint_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeBindWorkloadRoutingMatrixJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, request_json_utf8, sw_mobile_bind_workload_routing_matrix_json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeVerifyEndpointDoctorAndFailoverJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring request_json_utf8
+) {
+    (void)clazz;
+    return call_stateless_json_req_ffi(env, request_json_utf8, sw_mobile_verify_endpoint_doctor_and_failover_json);
+}

@@ -321,7 +321,7 @@ class ControlPlaneP0P1SecurityUnitTest {
                         firstChunkRead.countDown()
                         return n
                     }
-                    releaseSecondRead.await(3, TimeUnit.SECONDS)
+                    releaseSecondRead.await(15, TimeUnit.SECONDS)
                     if (connDisconnected.get()) {
                         throw java.io.IOException("Socket closed by disconnect()")
                     }

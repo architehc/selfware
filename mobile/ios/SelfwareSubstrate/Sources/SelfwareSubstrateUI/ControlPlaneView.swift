@@ -1317,6 +1317,161 @@ public struct FrostCheckpointEntry: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Secret-free metadata summary of a verified QR-pinned desktop LAN node (`P1-2`).
+/// Persisted in `UserDefaults` for multi-node switching (e.g., workstation + laptop) without storing session keys or tokens.
+public struct PairedDesktopNodeSummary: Identifiable, Equatable, Sendable, Codable {
+    public let id: String
+    public var displayName: String
+    public let endpoint: String
+    public let desktopPubkeyHex: String
+    public let desktopFingerprintHex: String
+    public let deviceId: String
+    public var lastVerifiedAtUnixMs: UInt64
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case displayName
+        case endpoint
+        case desktopPubkeyHex
+        case desktopFingerprintHex
+        case deviceId
+        case lastVerifiedAtUnixMs
+    }
+
+    public init(
+        id: String? = nil,
+        displayName: String? = nil,
+        endpoint: String,
+        desktopPubkeyHex: String,
+        desktopFingerprintHex: String? = nil,
+        deviceId: String = "ios-selfware-mobile",
+        lastVerifiedAtUnixMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)
+    ) {
+        let cleanEndpoint = Self.sanitizeMetadataEndpoint(endpoint)
+        let cleanPk = desktopPubkeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let computedFp: String = {
+            if let pkBytes = MeshHexCodec.decodeHex(cleanPk), pkBytes.count == 32 {
+                return String(SovereignLanTranscriptAuthenticator.sha256Hex(pkBytes).prefix(16))
+            }
+            return (desktopFingerprintHex ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }()
+        let resolvedFp: String = {
+            let candidate = (desktopFingerprintHex ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !computedFp.isEmpty {
+                return computedFp
+            }
+            return String(candidate.prefix(16))
+        }()
+        let resolvedName: String = {
+            let trimmed = displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? Self.defaultDisplayName(forEndpoint: cleanEndpoint) : trimmed
+        }()
+        let canonicalId = id?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.id = (canonicalId?.isEmpty == false)
+            ? canonicalId!
+            : Self.canonicalNodeId(endpoint: cleanEndpoint, desktopPubkeyHex: cleanPk)
+        self.displayName = resolvedName
+        self.endpoint = cleanEndpoint
+        self.desktopPubkeyHex = cleanPk
+        self.desktopFingerprintHex = resolvedFp
+        self.deviceId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "ios-selfware-mobile"
+            : deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.lastVerifiedAtUnixMs = lastVerifiedAtUnixMs
+    }
+
+    public var shortFingerprint: String {
+        String(desktopFingerprintHex.prefix(12))
+    }
+
+    public var isValidPinnedIdentity: Bool {
+        guard !endpoint.isEmpty,
+              let url = URL(string: endpoint),
+              case .success = SovereignLanPinningValidator.validateLexicalUrl(url),
+              MeshHexCodec.isValidLowerOrUpperHex(desktopPubkeyHex, byteCount: 32),
+              let pkBytes = MeshHexCodec.decodeHex(desktopPubkeyHex)
+        else {
+            return false
+        }
+        let expectedFp = String(SovereignLanTranscriptAuthenticator.sha256Hex(pkBytes).prefix(16))
+        return !desktopFingerprintHex.isEmpty
+            && expectedFp.hasPrefix(desktopFingerprintHex.lowercased())
+    }
+
+    public static func canonicalNodeId(endpoint: String, desktopPubkeyHex: String) -> String {
+        "\(sanitizeMetadataEndpoint(endpoint).lowercased())|\(desktopPubkeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+    }
+
+    /// Strips query strings, fragments, embedded credentials, and trailing slashes so `UserDefaults` never stores secrets.
+    public static func sanitizeMetadataEndpoint(_ rawEndpoint: String) -> String {
+        let trimmed = rawEndpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ \t\r\n"))
+        guard !trimmed.isEmpty,
+              var components = URLComponents(string: trimmed)
+        else {
+            return trimmed
+        }
+        components.user = nil
+        components.password = nil
+        components.query = nil
+        components.fragment = nil
+        if components.path == "/" {
+            components.path = ""
+        }
+        return (components.url?.absoluteString ?? trimmed)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+    }
+
+    public static func defaultDisplayName(forEndpoint endpoint: String) -> String {
+        guard let components = URLComponents(string: endpoint),
+              let host = components.host,
+              !host.isEmpty
+        else {
+            return endpoint
+        }
+        if let port = components.port {
+            return "\(host):\(port)"
+        }
+        return host
+    }
+}
+
+/// Fail-closed reason explaining why remote approval release is blocked (`P0-1`, `AGENTS.md` Rule 3).
+public enum ApprovalBlockReason: Equatable, Sendable {
+    case airGapHardLocked
+    case missingQrPinnedSession
+    case nonHardwareKeyProvenance(KeyOriginProvenance)
+    case signingBlocked(reason: String?)
+}
+
+/// Honest fail-closed presentation model for the `Approve` CTA in `ApprovalDiffBottomSheet` (`P0-1`).
+public struct ApprovalCtaState: Equatable, Sendable {
+    public let isBlocked: Bool
+    public let isDisabled: Bool
+    public let label: String
+    public let accessibilityHint: String
+    public let blockReason: ApprovalBlockReason?
+    public let usesVerifiedGreenFill: Bool
+    public let surfaceOpacity: Double
+
+    public init(
+        isBlocked: Bool,
+        isDisabled: Bool,
+        label: String,
+        accessibilityHint: String,
+        blockReason: ApprovalBlockReason?,
+        usesVerifiedGreenFill: Bool,
+        surfaceOpacity: Double
+    ) {
+        self.isBlocked = isBlocked
+        self.isDisabled = isDisabled
+        self.label = label
+        self.accessibilityHint = accessibilityHint
+        self.blockReason = blockReason
+        self.usesVerifiedGreenFill = usesVerifiedGreenFill
+        self.surfaceOpacity = surfaceOpacity
+    }
+}
+
 // MARK: - Unified Production + Preview-Sandbox Control Plane Store (DeviceMeshHub + Pinned LAN)
 
 /// Transactional hardware-backed Control Plane controller uniting:
@@ -1330,7 +1485,9 @@ public typealias ControlPlaneViewModel = ControlPlaneStore
 
 @MainActor
 public final class ControlPlaneStore: ObservableObject {
-    public static let previewLaunchArgument = "-SELFWARE_CONTROL_PREVIEW"
+    public nonisolated static let previewLaunchArgument = "-SELFWARE_CONTROL_PREVIEW"
+    public nonisolated static let recentPairedNodesDefaultsKey = "design.selfware.substrate.control.recentPairedNodes.v1"
+    public nonisolated static let maxRecentPairedNodes = 8
 
     public typealias HardwareSignerHandler = @Sendable (
         _ approval: MobilePendingApproval,
@@ -1358,6 +1515,8 @@ public final class ControlPlaneStore: ObservableObject {
     @Published public private(set) var qrPinnedMeshSession: QrPinnedMeshSession? = nil
     @Published public var pairedDeviceId: String = "ios-selfware-mobile"
     @Published public var meshStatusNote: String? = nil
+    @Published public var activeKeyProvenance: KeyOriginProvenance? = nil
+    @Published public private(set) var recentPairedNodes: [PairedDesktopNodeSummary] = []
 
     /// Live remote approvals fetched from a paired desktop LAN node (`[]` in production until polled).
     @Published public var pendingApprovals: [MobilePendingApproval] = []
@@ -1408,6 +1567,10 @@ public final class ControlPlaneStore: ObservableObject {
     private var biometricSigner: any BiometricAssertionSigning
     private let backgroundExecutor: SubstrateBackgroundExecutor
     private var pairedSessionSecret: Data? = nil
+    private var inMemorySessionSecretsByNodeId: [String: Data] = [:]
+    private var verifiedNodeIdsInSession: Set<String> = []
+    private let recentNodesDefaults: UserDefaults
+    private let recentNodesStorageKey: String
     private var consumedNonces: Set<String> = []
     private var hardLockObserverId: UUID? = nil
 
@@ -1420,7 +1583,9 @@ public final class ControlPlaneStore: ObservableObject {
         networkController: AirGapNetworkController? = nil,
         client: (any SelfwareSubstrateManaging)? = nil,
         biometricSigner: (any BiometricAssertionSigning)? = nil,
-        backgroundExecutor: SubstrateBackgroundExecutor = SubstrateBackgroundExecutor()
+        backgroundExecutor: SubstrateBackgroundExecutor = SubstrateBackgroundExecutor(),
+        userDefaults: UserDefaults = .standard,
+        recentNodesDefaultsKey: String = ControlPlaneStore.recentPairedNodesDefaultsKey
     ) {
         self.isPreviewMode = arguments.contains(Self.previewLaunchArgument)
         self.transferPolicy = .shared
@@ -1436,13 +1601,21 @@ public final class ControlPlaneStore: ObservableObject {
         self.client = client
         self.biometricSigner = biometricSigner ?? SecureEnclaveBiometricKeyManager()
         self.backgroundExecutor = backgroundExecutor
+        self.recentNodesDefaults = userDefaults
+        self.recentNodesStorageKey = recentNodesDefaultsKey
+        self.recentPairedNodes = Self.loadPersistedRecentNodes(
+            from: userDefaults,
+            key: recentNodesDefaultsKey
+        )
     }
 
     public init(
         transferPolicy: AirGapTransferPolicyController,
         transport: SovereignLanPinnedTransport? = nil,
         hardwareApprovalSigner: HardwareSignerHandler? = nil,
-        arguments: [String] = []
+        arguments: [String] = [],
+        userDefaults: UserDefaults = .standard,
+        recentNodesDefaultsKey: String = ControlPlaneStore.recentPairedNodesDefaultsKey
     ) {
         self.isPreviewMode = arguments.contains(Self.previewLaunchArgument)
         self.transferPolicy = transferPolicy
@@ -1458,7 +1631,13 @@ public final class ControlPlaneStore: ObservableObject {
         self.client = nil
         self.biometricSigner = SecureEnclaveBiometricKeyManager()
         self.backgroundExecutor = SubstrateBackgroundExecutor()
+        self.recentNodesDefaults = userDefaults
+        self.recentNodesStorageKey = recentNodesDefaultsKey
         self.showsSegregatedPreviewSandboxSection = true
+        self.recentPairedNodes = Self.loadPersistedRecentNodes(
+            from: userDefaults,
+            key: recentNodesDefaultsKey
+        )
         self.hardLockObserverId = transferPolicy.addHardLockObserver { [weak self] in
             Task { @MainActor [weak self] in
                 self?.meshStatusNote = "Air-Gap Hard Lock engaged — in-flight LAN requests cancelled."
@@ -1502,7 +1681,8 @@ public final class ControlPlaneStore: ObservableObject {
     public func setVerifiedPairedSession(
         endpoint: String,
         sessionSecret: Data,
-        desktopPubkeyHex: String = ""
+        desktopPubkeyHex: String = "",
+        displayName: String? = nil
     ) throws {
         guard sessionSecret.count >= 16 else {
             throw SovereignLanTransportError.missingPairedSessionKey
@@ -1520,6 +1700,14 @@ public final class ControlPlaneStore: ObservableObject {
         switch SovereignLanPinningValidator.validateAndResolve(url: url, resolver: transport.resolver) {
         case .success:
             let computedFp = String(SovereignLanTranscriptAuthenticator.sha256Hex(pkBytes).prefix(16))
+            if let existingEp = self.pairedEndpoint,
+               existingEp.caseInsensitiveCompare(cleanEndpoint) != .orderedSame
+               || self.pairedDesktopPublicKeyHex?.caseInsensitiveCompare(cleanPk) != .orderedSame
+            {
+                self.pendingApprovals.removeAll()
+                self.activeApprovalSheet = nil
+                self.approvalSubmissionStates.removeAll()
+            }
             self.pairedEndpoint = cleanEndpoint
             self.pairedDesktopPublicKeyHex = cleanPk
             self.pairedDesktopFingerprintHex = computedFp
@@ -1530,6 +1718,13 @@ public final class ControlPlaneStore: ObservableObject {
                 desktopFingerprintHex: computedFp,
                 deviceId: pairedDeviceId,
                 desktopAckVerified: true
+            )
+            self.recordVerifiedPairedNode(
+                endpoint: cleanEndpoint,
+                desktopPubkeyHex: cleanPk,
+                desktopFingerprintHex: computedFp,
+                displayName: displayName,
+                inMemorySessionSecret: sessionSecret
             )
         case .failure(let err):
             throw SovereignLanTransportError.validationFailed(err)
@@ -1543,6 +1738,226 @@ public final class ControlPlaneStore: ObservableObject {
         self.pairedSessionSecret = nil
         self.qrPinnedMeshSession = nil
         (self.client as? SelfwareSubstrateClient)?.clearQrPinnedSession()
+    }
+
+    // MARK: - Paired Desktop Node Switcher & Secret-Free `UserDefaults` History (`P1-2`)
+
+    public var activePairedNodeSummary: PairedDesktopNodeSummary? {
+        guard let ep = pairedEndpoint?.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")),
+              !ep.isEmpty,
+              let pk = pairedDesktopPublicKeyHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !pk.isEmpty
+        else {
+            return nil
+        }
+        let targetId = PairedDesktopNodeSummary.canonicalNodeId(endpoint: ep, desktopPubkeyHex: pk)
+        if let existing = recentPairedNodes.first(where: { $0.id == targetId }) {
+            return existing
+        }
+        return PairedDesktopNodeSummary(
+            endpoint: ep,
+            desktopPubkeyHex: pk,
+            desktopFingerprintHex: pairedDesktopFingerprintHex,
+            deviceId: pairedDeviceId
+        )
+    }
+
+    public func isActivePairedNode(_ node: PairedDesktopNodeSummary) -> Bool {
+        guard let activeEp = pairedEndpoint?.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")),
+              let activePk = pairedDesktopPublicKeyHex
+        else {
+            return false
+        }
+        return activeEp.caseInsensitiveCompare(node.endpoint) == .orderedSame
+            && activePk.caseInsensitiveCompare(node.desktopPubkeyHex) == .orderedSame
+    }
+
+    @discardableResult
+    public func recordRecentPairedNode(_ node: PairedDesktopNodeSummary) -> Bool {
+        guard node.isValidPinnedIdentity else {
+            return false
+        }
+        var updated = recentPairedNodes.filter { $0.id != node.id }
+        updated.insert(node, at: 0)
+        if updated.count > Self.maxRecentPairedNodes {
+            updated = Array(updated.prefix(Self.maxRecentPairedNodes))
+        }
+        recentPairedNodes = updated
+        persistRecentNodesToDefaults(updated)
+        return true
+    }
+
+    private func recordVerifiedPairedNode(
+        endpoint: String,
+        desktopPubkeyHex: String,
+        desktopFingerprintHex: String,
+        displayName: String? = nil,
+        inMemorySessionSecret: Data? = nil
+    ) {
+        let canonicalId = PairedDesktopNodeSummary.canonicalNodeId(
+            endpoint: endpoint,
+            desktopPubkeyHex: desktopPubkeyHex
+        )
+        let preservedName = displayName
+            ?? recentPairedNodes.first(where: { $0.id == canonicalId })?.displayName
+        let summary = PairedDesktopNodeSummary(
+            id: canonicalId,
+            displayName: preservedName,
+            endpoint: endpoint,
+            desktopPubkeyHex: desktopPubkeyHex,
+            desktopFingerprintHex: desktopFingerprintHex,
+            deviceId: pairedDeviceId,
+            lastVerifiedAtUnixMs: UInt64(Date().timeIntervalSince1970 * 1000)
+        )
+        if let secret = inMemorySessionSecret, secret.count >= 16 {
+            inMemorySessionSecretsByNodeId[summary.id] = secret
+        }
+        verifiedNodeIdsInSession.insert(summary.id)
+        _ = recordRecentPairedNode(summary)
+    }
+
+    /// Switches the active QR-pinned desktop target cleanly between paired nodes (e.g., workstation <-> laptop).
+    /// Clears stale pending approvals from the previous node so cross-node TOCTOU confusion is impossible,
+    /// and never trusts unverified cold-loaded `UserDefaults` metadata without an authenticated session.
+    @discardableResult
+    public func switchActivePairedNode(_ node: PairedDesktopNodeSummary) -> Bool {
+        guard !isPreviewMode else {
+            previewStatusNote = "Disable Preview Sandbox Mode before switching live desktop LAN nodes."
+            return false
+        }
+        guard node.isValidPinnedIdentity,
+              let url = URL(string: node.endpoint)
+        else {
+            lastDecisionError = "SIGNING BLOCKED · Refusing malformed or non-LAN desktop node summary."
+            meshStatusNote = lastDecisionError
+            SelfwareHaptics.milestoneGuardrail()
+            return false
+        }
+        if let resolver = transport.resolver {
+            if case .failure(let err) = SovereignLanPinningValidator.validateAndResolve(url: url, resolver: resolver) {
+                lastDecisionError = err.localizedDescription
+                meshStatusNote = err.localizedDescription
+                SelfwareHaptics.milestoneGuardrail()
+                return false
+            }
+        }
+
+        let changingTarget = !isActivePairedNode(node)
+        if changingTarget {
+            pendingApprovals.removeAll()
+            activeApprovalSheet = nil
+            approvalSubmissionStates.removeAll()
+            lastDecisionReceipt = nil
+            lastDecisionError = nil
+            lastApprovalErrorBanner = nil
+        }
+
+        let vaultSessionVerified: Bool = {
+            guard let nativeSession = (client as? SelfwareSubstrateClient)?.currentQrPinnedSession else {
+                return false
+            }
+            return nativeSession.desktopAckVerified
+                && nativeSession.endpoint.caseInsensitiveCompare(node.endpoint) == .orderedSame
+                && nativeSession.desktopPubkeyHex.caseInsensitiveCompare(node.desktopPubkeyHex) == .orderedSame
+        }()
+        let isVerifiedInRuntime = verifiedNodeIdsInSession.contains(node.id) || vaultSessionVerified
+
+        self.pairedEndpoint = node.endpoint
+        self.pairedDesktopPublicKeyHex = node.desktopPubkeyHex
+        self.pairedDesktopFingerprintHex = node.desktopFingerprintHex
+        self.pairedSessionSecret = inMemorySessionSecretsByNodeId[node.id]
+        self.qrPinnedMeshSession = QrPinnedMeshSession(
+            endpoint: node.endpoint,
+            desktopPubkeyHex: node.desktopPubkeyHex,
+            desktopFingerprintHex: node.desktopFingerprintHex,
+            deviceId: node.deviceId,
+            pinnedAtUnixMs: node.lastVerifiedAtUnixMs,
+            desktopAckVerified: isVerifiedInRuntime
+        )
+        _ = recordRecentPairedNode(node)
+
+        if isVerifiedInRuntime {
+            meshStatusNote = "Switched active QR-pinned desktop target to \(node.displayName) (\(node.endpoint))."
+        } else {
+            meshStatusNote = "Selected recent node \(node.displayName) — re-verify QR handshake to unlock remote signing."
+        }
+        return true
+    }
+
+    @discardableResult
+    public func switchActivePairedNode(id: String) -> Bool {
+        guard let match = recentPairedNodes.first(where: { $0.id == id }) else {
+            return false
+        }
+        return switchActivePairedNode(match)
+    }
+
+    public func removeRecentPairedNode(id: String) {
+        let removingActive = recentPairedNodes.first(where: { $0.id == id }).map(isActivePairedNode) ?? false
+        recentPairedNodes.removeAll { $0.id == id }
+        inMemorySessionSecretsByNodeId.removeValue(forKey: id)
+        verifiedNodeIdsInSession.remove(id)
+        persistRecentNodesToDefaults(recentPairedNodes)
+        if removingActive {
+            clearPairedSession()
+        }
+    }
+
+    public func clearRecentPairedNodes() {
+        recentPairedNodes.removeAll()
+        inMemorySessionSecretsByNodeId.removeAll()
+        verifiedNodeIdsInSession.removeAll()
+        recentNodesDefaults.removeObject(forKey: recentNodesStorageKey)
+    }
+
+    private func persistRecentNodesToDefaults(_ nodes: [PairedDesktopNodeSummary]) {
+        guard let encoded = try? JSONEncoder().encode(nodes) else { return }
+        recentNodesDefaults.set(encoded, forKey: recentNodesStorageKey)
+    }
+
+    private nonisolated static func loadPersistedRecentNodes(
+        from defaults: UserDefaults,
+        key: String
+    ) -> [PairedDesktopNodeSummary] {
+        guard let raw = defaults.data(forKey: key),
+              let decoded = try? JSONDecoder().decode([PairedDesktopNodeSummary].self, from: raw)
+        else {
+            return []
+        }
+        var seen: Set<String> = []
+        var valid: [PairedDesktopNodeSummary] = []
+        for entry in decoded where entry.isValidPinnedIdentity {
+            if seen.insert(entry.id).inserted {
+                valid.append(entry)
+            }
+            if valid.count >= maxRecentPairedNodes {
+                break
+            }
+        }
+        return valid
+    }
+
+    public var isAirGapHardLocked: Bool {
+        transferPolicy.airGapHardLocked || networkController.isHardLocked
+    }
+
+    /// Evaluates the fail-closed `Approve` CTA state for `approval` (`P0-1`, `AGENTS.md` Rule 3).
+    public func evaluateApproveCtaState(
+        for approval: MobilePendingApproval,
+        airGapHardLock: Bool = false
+    ) -> ApprovalCtaState {
+        let subState = submissionState(for: approval.approvalId)
+        return ApprovalDiffBottomSheet.resolveApproveCtaState(
+            approval: approval,
+            isPreviewMode: isPreviewMode || approval.isLocalPreview,
+            isSubmitting: isSubmittingDecision || subState == .submitting,
+            submissionState: subState,
+            isAirGapHardLocked: airGapHardLock || isAirGapHardLocked,
+            hasVerifiedQrPinnedSession: hasVerifiedQrPinnedSession,
+            keyProvenance: activeKeyProvenance,
+            isSigningBlocked: subState == .signingBlocked,
+            errorMessage: approval.isLocalPreview ? nil : displayedDecisionError
+        )
     }
 
     public var hasVerifiedQrPinnedSession: Bool {
@@ -1945,7 +2360,11 @@ public final class ControlPlaneStore: ObservableObject {
             return .blockedInvalidChallenge(reason: "Approval expired before commit")
         }
 
-        guard let assertion = await hardwareApprovalSigner(approval, canonicalDecision, modifyNote),
+        let rawAssertion = await hardwareApprovalSigner(approval, canonicalDecision, modifyNote)
+        if let rawAssertion, (!rawAssertion.hardwareBacked || rawAssertion.injectedSoftwareSeed) {
+            activeKeyProvenance = .keychainSoftware
+        }
+        guard let assertion = rawAssertion,
               HardwareApprovalKeyProvider.verifyAssertion(
                   assertion,
                   approval: approval,
@@ -1962,6 +2381,7 @@ public final class ControlPlaneStore: ObservableObject {
             SelfwareHaptics.milestoneGuardrail()
             return .blockedSigningFailed(reason: "Hardware signature nil or verification failed")
         }
+        activeKeyProvenance = .secureEnclaveHardware
         guard modeTransitionGeneration == gen else {
             return .rejectedByServer(reason: MeshProtocolError.modeTransitionFenced.localizedDescription)
         }
@@ -2180,6 +2600,14 @@ public final class ControlPlaneStore: ObservableObject {
             self.pairedDesktopPublicKeyHex = rawDesktopPk
             self.pairedDesktopFingerprintHex = String(computedFp.prefix(16))
             self.pairedSessionSecret = preSharedSecret
+            let ackNodeLabel = (try? JSONSerialization.jsonObject(with: ackData) as? [String: Any])?["node_id"] as? String
+            self.recordVerifiedPairedNode(
+                endpoint: endpointRaw,
+                desktopPubkeyHex: rawDesktopPk,
+                desktopFingerprintHex: String(computedFp.prefix(16)),
+                displayName: ackNodeLabel,
+                inMemorySessionSecret: preSharedSecret
+            )
             let summary = "Paired & mutually authenticated with \(endpointRaw) (pinned IP \(plan.verifiedPrimaryIp))."
             self.meshStatusNote = summary
             SelfwareHaptics.milestoneVerified()
@@ -2349,6 +2777,7 @@ public final class ControlPlaneStore: ObservableObject {
             guard modeTransitionGeneration == gen else {
                 throw MeshProtocolError.modeTransitionFenced
             }
+            self.activeKeyProvenance = enrollment.provenance
             guard enrollment.provenance.isAllowedForRemoteApprovalRelease else {
                 throw MeshProtocolError.untrustedBiometricKeyProvenance(enrollment.provenance)
             }
@@ -2520,6 +2949,11 @@ public final class ControlPlaneStore: ObservableObject {
             self.pairedEndpoint = trimmedEndpoint
             self.pairedDesktopPublicKeyHex = ack.desktopPublicKeyHex.lowercased()
             self.pairedDesktopFingerprintHex = ack.desktopFingerprintHex.lowercased()
+            self.recordVerifiedPairedNode(
+                endpoint: trimmedEndpoint,
+                desktopPubkeyHex: ack.desktopPublicKeyHex.lowercased(),
+                desktopFingerprintHex: ack.desktopFingerprintHex.lowercased()
+            )
             self.lastDecisionError = nil
             self.meshStatusNote =
                 "Verified LAN pair with \(trimmedEndpoint) (desktop fp \(ack.desktopFingerprintHex.prefix(12))…)"
@@ -2813,6 +3247,7 @@ public final class ControlPlaneStore: ObservableObject {
             guard modeTransitionGeneration == gen else {
                 throw MeshProtocolError.modeTransitionFenced
             }
+            self.activeKeyProvenance = assertion.provenance
             guard assertion.provenance.isAllowedForRemoteApprovalRelease else {
                 throw MeshProtocolError.untrustedBiometricKeyProvenance(assertion.provenance)
             }
@@ -3113,6 +3548,7 @@ public struct ControlPlaneView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var expandedCardIds: Set<String> = ["pdvr-2"]
     @State private var showFrostTimeline: Bool = false
+    @State private var showRecentNodesHistory: Bool = false
 
     public init(
         store: ControlPlaneStore,
@@ -3137,11 +3573,16 @@ public struct ControlPlaneView: View {
         }
         .background(SelfwarePalette.canvas.ignoresSafeArea())
         .sheet(item: $store.activeApprovalSheet) { approval in
+            let subState = store.submissionState(for: approval.approvalId)
             ApprovalDiffBottomSheet(
                 approval: approval,
                 isPreviewMode: store.isPreviewMode || approval.isLocalPreview,
-                isSubmitting: store.isSubmittingDecision || store.submissionState(for: approval.approvalId) == .submitting,
-                submissionState: store.submissionState(for: approval.approvalId),
+                isSubmitting: store.isSubmittingDecision || subState == .submitting,
+                submissionState: subState,
+                isAirGapHardLocked: airGapHardLock || store.isAirGapHardLocked,
+                hasVerifiedQrPinnedSession: store.hasVerifiedQrPinnedSession,
+                keyProvenance: store.activeKeyProvenance,
+                isSigningBlocked: subState == .signingBlocked,
                 errorMessage: approval.isLocalPreview ? nil : store.displayedDecisionError,
                 onDecide: { decision, note in
                     if store.isPreviewMode || approval.isLocalPreview {
@@ -3183,6 +3624,7 @@ public struct ControlPlaneView: View {
             VStack(alignment: .leading, spacing: SelfwareMetrics.sectionSpacing) {
                 previewModeControlBanner
                 executionHeaderCard
+                pairedDesktopNodeSwitcherCard
                 contextBudgetGaugeCard
                 pendingApprovalsSection
                 if store.showsSegregatedPreviewSandboxSection && !store.isPreviewMode {
@@ -3378,6 +3820,169 @@ public struct ControlPlaneView: View {
         .selfwareCard()
     }
 
+    // MARK: - Paired Desktop Node Switcher & Secret-Free Recent History (`P1-2`)
+
+    private var pairedDesktopNodeSwitcherCard: some View {
+        let nodes = store.recentPairedNodes
+        let effectiveHardLock = airGapHardLock || store.isAirGapHardLocked
+        let statusLabel: String = {
+            if store.isPreviewMode {
+                return "PREVIEW SANDBOX"
+            }
+            if store.hasVerifiedQrPinnedSession {
+                return "QR-PINNED · ACTIVE"
+            }
+            if effectiveHardLock {
+                return "AIR-GAP LOCKED"
+            }
+            return nodes.isEmpty ? "NO NODE PAIRED" : "RE-VERIFY REQUIRED"
+        }()
+        let statusLevel: HonestStatusBadge.Level = {
+            if !store.isPreviewMode && store.hasVerifiedQrPinnedSession && !effectiveHardLock {
+                return .verified
+            }
+            return .partial
+        }()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("PAIRED DESKTOP NODES")
+                    .font(SelfwareTypography.sectionLabel)
+                    .foregroundStyle(SelfwarePalette.textMuted)
+                Spacer(minLength: 4)
+                HonestStatusBadge(statusLabel, level: statusLevel)
+                    .accessibilityIdentifier("sw.control.nodeSwitcher.statusBadge")
+            }
+
+            if nodes.isEmpty {
+                Text("No recent QR-pinned desktop nodes recorded. Pair a workstation or laptop via QR in Models & Nodes.")
+                    .font(SelfwareTypography.bodySecondary)
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(nodes) { node in
+                            let isSelected = store.isActivePairedNode(node)
+                            let isVerifiedActive = isSelected && store.hasVerifiedQrPinnedSession && !effectiveHardLock
+                            Button {
+                                SelfwareHaptics.selection()
+                                _ = store.switchActivePairedNode(node)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(
+                                            isVerifiedActive
+                                                ? SelfwarePalette.stateVerified
+                                                : (isSelected ? SelfwarePalette.stateApproval : SelfwarePalette.textMuted)
+                                        )
+                                        .frame(width: 8, height: 8)
+                                    Text(node.displayName)
+                                        .font(SelfwareTypography.monoBadge)
+                                    Text("· \(node.shortFingerprint)")
+                                        .font(SelfwareTypography.monoCode)
+                                        .foregroundStyle(isSelected ? SelfwarePalette.textPrimary : SelfwarePalette.textMuted)
+                                }
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: SelfwareMetrics.minTouchTarget)
+                                .foregroundStyle(SelfwarePalette.textPrimary)
+                                .background(isSelected ? SelfwarePalette.panelAlt : SelfwarePalette.panel)
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(
+                                            isVerifiedActive
+                                                ? SelfwarePalette.stateVerified.opacity(0.75)
+                                                : (isSelected ? SelfwarePalette.chromeAccent : SelfwarePalette.hairline),
+                                            lineWidth: isSelected ? 1.3 : 1.0
+                                        )
+                                )
+                                .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(store.isPreviewMode)
+                            .accessibilityLabel("\(node.displayName), fingerprint \(node.shortFingerprint)")
+                            .accessibilityHint(
+                                isSelected
+                                    ? "Currently selected QR-pinned desktop node."
+                                    : "Switches active QR-pinned desktop target to \(node.displayName)."
+                            )
+                            .accessibilityIdentifier("sw.control.nodeSwitcher.pill.\(node.id)")
+                        }
+                    }
+                }
+
+                Button {
+                    SelfwareHaptics.tap()
+                    withAnimation(.easeOut(duration: SelfwareMetrics.fastTransitionSeconds)) {
+                        showRecentNodesHistory.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("Recent Node History (\(nodes.count))")
+                            .font(SelfwareTypography.monoCode)
+                            .foregroundStyle(SelfwarePalette.textSecondary)
+                        Spacer()
+                        Image(systemName: showRecentNodesHistory ? "chevron.up" : "chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(SelfwarePalette.textMuted)
+                    }
+                    .frame(minHeight: SelfwareMetrics.minTouchTarget)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("sw.control.nodeSwitcher.historyToggle")
+
+                if showRecentNodesHistory {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(nodes) { node in
+                            let isSelected = store.isActivePairedNode(node)
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(node.displayName)
+                                        .font(SelfwareTypography.bodySecondary.weight(.semibold))
+                                        .foregroundStyle(SelfwarePalette.textPrimary)
+                                    Text("\(node.endpoint) · fp \(node.shortFingerprint)")
+                                        .font(SelfwareTypography.monoCode)
+                                        .foregroundStyle(SelfwarePalette.textMuted)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 4)
+                                if !isSelected {
+                                    Button("Switch") {
+                                        SelfwareHaptics.selection()
+                                        _ = store.switchActivePairedNode(node)
+                                    }
+                                    .font(SelfwareTypography.monoBadge)
+                                    .buttonStyle(.bordered)
+                                    .tint(SelfwarePalette.chromeAccentInk)
+                                    .disabled(store.isPreviewMode)
+                                    .frame(minHeight: SelfwareMetrics.minTouchTarget)
+                                } else {
+                                    HonestStatusBadge(
+                                        store.hasVerifiedQrPinnedSession ? "ACTIVE" : "SELECTED",
+                                        level: store.hasVerifiedQrPinnedSession ? .verified : .partial
+                                    )
+                                }
+                                Button {
+                                    SelfwareHaptics.tap()
+                                    store.removeRecentPairedNode(id: node.id)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(SelfwarePalette.textMuted)
+                                        .higTouchTarget()
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Remove \(node.displayName) from recent nodes")
+                            }
+                            .selfwareCard(background: SelfwarePalette.panelAlt, padding: 10)
+                        }
+                    }
+                    .accessibilityIdentifier("sw.control.nodeSwitcher.historyList")
+                }
+            }
+        }
+        .selfwareCard()
+        .accessibilityIdentifier("sw.control.nodeSwitcher")
+    }
+
     // MARK: - Honest Measured Context & Budget Gauge (`UNMEASURED` When Nil)
 
     private var contextBudgetGaugeCard: some View {
@@ -3472,6 +4077,7 @@ public struct ControlPlaneView: View {
             } else {
                 ForEach(approvals) { approval in
                     let subState = store.submissionState(for: approval.approvalId)
+                    let cardCta = store.evaluateApproveCtaState(for: approval, airGapHardLock: airGapHardLock)
                     Button {
                         SelfwareHaptics.milestoneApproval()
                         store.activeApprovalSheet = approval
@@ -3487,10 +4093,14 @@ public struct ControlPlaneView: View {
                                 Spacer()
                                 if store.isPreviewMode || approval.isLocalPreview {
                                     HonestStatusBadge("PREVIEW", level: .partial)
+                                } else if cardCta.blockReason == .airGapHardLocked {
+                                    HonestStatusBadge("AIR-GAP LOCKED", level: .blocked)
+                                } else if cardCta.isBlocked || subState == .signingBlocked {
+                                    HonestStatusBadge("SIGNING BLOCKED", level: .blocked)
                                 } else {
                                     HonestStatusBadge(
                                         subState.rawValue,
-                                        level: subState == .signingBlocked || subState == .serverRejected ? .blocked : .partial
+                                        level: subState == .serverRejected ? .blocked : .partial
                                     )
                                 }
                             }
@@ -3499,12 +4109,20 @@ public struct ControlPlaneView: View {
                                 .foregroundStyle(SelfwarePalette.textPrimary)
                                 .multilineTextAlignment(.leading)
                             HStack {
-                                Text(store.isPreviewMode || approval.isLocalPreview ? "Review diff & decide" : "Hardware-sign & submit decision")
-                                    .font(SelfwareTypography.monoBadge)
-                                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                                Text(
+                                    store.isPreviewMode || approval.isLocalPreview
+                                        ? "Review diff & decide"
+                                        : (cardCta.isBlocked ? "Inspect diff · \(cardCta.label)" : "Hardware-sign & submit decision")
+                                )
+                                .font(SelfwareTypography.monoBadge)
+                                .foregroundStyle(cardCta.isBlocked ? SelfwarePalette.textMuted : SelfwarePalette.chromeAccentInk)
                                 Spacer()
-                                Image(systemName: store.isPreviewMode || approval.isLocalPreview ? "chevron.up.circle.fill" : "lock.shield.fill")
-                                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                                Image(
+                                    systemName: store.isPreviewMode || approval.isLocalPreview
+                                        ? "chevron.up.circle.fill"
+                                        : (cardCta.isBlocked ? "lock.slash.fill" : "lock.shield.fill")
+                                )
+                                .foregroundStyle(cardCta.isBlocked ? SelfwarePalette.textMuted : SelfwarePalette.chromeAccentInk)
                             }
                         }
                         .selfwareCard(
@@ -3513,6 +4131,7 @@ public struct ControlPlaneView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .accessibilityHint(cardCta.accessibilityHint)
                     .accessibilityIdentifier("sw.control.approvalCard.\(approval.approvalId)")
                 }
             }
@@ -3784,6 +4403,10 @@ public struct ApprovalDiffBottomSheet: View {
     public let isPreviewMode: Bool
     public let isSubmitting: Bool
     public let submissionState: ApprovalSubmissionState
+    public let isAirGapHardLocked: Bool
+    public let hasVerifiedQrPinnedSession: Bool
+    public let keyProvenance: KeyOriginProvenance?
+    public let isSigningBlocked: Bool
     public let errorMessage: String?
     public let onDecide: (_ decision: String, _ modifyNote: String?) -> Void
 
@@ -3795,6 +4418,10 @@ public struct ApprovalDiffBottomSheet: View {
         isPreviewMode: Bool = false,
         isSubmitting: Bool = false,
         submissionState: ApprovalSubmissionState = .pending,
+        isAirGapHardLocked: Bool = false,
+        hasVerifiedQrPinnedSession: Bool = true,
+        keyProvenance: KeyOriginProvenance? = nil,
+        isSigningBlocked: Bool = false,
         errorMessage: String? = nil,
         errorBanner: String? = nil,
         onDecide: @escaping (_ decision: String, _ modifyNote: String?) -> Void
@@ -3803,11 +4430,145 @@ public struct ApprovalDiffBottomSheet: View {
         self.isPreviewMode = isPreviewMode || approval.isLocalPreview
         self.isSubmitting = isSubmitting || submissionState == .submitting
         self.submissionState = submissionState
+        self.isAirGapHardLocked = isAirGapHardLocked
+        self.hasVerifiedQrPinnedSession = hasVerifiedQrPinnedSession
+        self.keyProvenance = keyProvenance
+        self.isSigningBlocked = isSigningBlocked || submissionState == .signingBlocked
         self.errorMessage = errorMessage ?? errorBanner
         self.onDecide = onDecide
     }
 
+    public var approveCtaState: ApprovalCtaState {
+        Self.resolveApproveCtaState(
+            approval: approval,
+            isPreviewMode: isPreviewMode,
+            isSubmitting: isSubmitting,
+            submissionState: submissionState,
+            isAirGapHardLocked: isAirGapHardLocked,
+            hasVerifiedQrPinnedSession: hasVerifiedQrPinnedSession,
+            keyProvenance: keyProvenance,
+            isSigningBlocked: isSigningBlocked,
+            errorMessage: errorMessage
+        )
+    }
+
+    public nonisolated static func hasStructurallyValidLiveChallenge(_ approval: MobilePendingApproval) -> Bool {
+        guard MeshHexCodec.isValidLowerOrUpperHex(approval.payloadSha256, byteCount: 32) else {
+            return false
+        }
+        let cleanBioNonce = approval.biometricChallengeNonce
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return MobilePendingApproval.isValidServerNonce(approval.serverNonce)
+            || MeshHexCodec.isValidMeshSlug(cleanBioNonce, minLen: 8, maxLen: 128)
+    }
+
+    /// Evaluates fail-closed `Approve` CTA state (`P0-1`, `AGENTS.md` Rule 3):
+    /// Whenever signing or approval submission is blocked (`isAirGapHardLocked`, missing verified QR-pinned session,
+    /// non-hardware key provenance, or `isSigningBlocked`), returns `isDisabled == true`, `usesVerifiedGreenFill == false`,
+    /// `surfaceOpacity == 0.38`, and an honest label (`"Blocked (Air-Gap)"` or `"Signing Blocked"`) + `accessibilityHint`.
+    public nonisolated static func resolveApproveCtaState(
+        approval: MobilePendingApproval,
+        isPreviewMode: Bool = false,
+        isSubmitting: Bool = false,
+        submissionState: ApprovalSubmissionState = .pending,
+        isAirGapHardLocked: Bool = false,
+        hasVerifiedQrPinnedSession: Bool = true,
+        keyProvenance: KeyOriginProvenance? = nil,
+        isSigningBlocked: Bool = false,
+        errorMessage: String? = nil
+    ) -> ApprovalCtaState {
+        let previewActive = isPreviewMode || approval.isLocalPreview
+        if previewActive {
+            if isSigningBlocked || submissionState == .signingBlocked {
+                let detail = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return ApprovalCtaState(
+                    isBlocked: true,
+                    isDisabled: true,
+                    label: "Signing Blocked",
+                    accessibilityHint: (detail?.isEmpty == false)
+                        ? "Approval release is disabled: \(detail!)"
+                        : "Approval release is disabled because signing is blocked.",
+                    blockReason: .signingBlocked(reason: detail),
+                    usesVerifiedGreenFill: false,
+                    surfaceOpacity: 0.38
+                )
+            }
+            return ApprovalCtaState(
+                isBlocked: false,
+                isDisabled: isSubmitting || submissionState == .submitting,
+                label: "Approve",
+                accessibilityHint: "Simulates a local preview approval without remote desktop mutation.",
+                blockReason: nil,
+                usesVerifiedGreenFill: true,
+                surfaceOpacity: 1.0
+            )
+        }
+
+        if isAirGapHardLocked {
+            return ApprovalCtaState(
+                isBlocked: true,
+                isDisabled: true,
+                label: "Blocked (Air-Gap)",
+                accessibilityHint: "Approval release is disabled while Air-Gap Hard Lock is active (0 B network egress). Temporarily unlock Sovereign LAN Pairing in Privacy & Peripherals to sign and submit.",
+                blockReason: .airGapHardLocked,
+                usesVerifiedGreenFill: false,
+                surfaceOpacity: 0.38
+            )
+        }
+
+        if !hasVerifiedQrPinnedSession {
+            return ApprovalCtaState(
+                isBlocked: true,
+                isDisabled: true,
+                label: "Signing Blocked",
+                accessibilityHint: "Approval release is disabled because no verified QR-pinned desktop LAN session is active. Pair or switch to a verified desktop node first.",
+                blockReason: .missingQrPinnedSession,
+                usesVerifiedGreenFill: false,
+                surfaceOpacity: 0.38
+            )
+        }
+
+        if let keyProvenance, !keyProvenance.isAllowedForRemoteApprovalRelease {
+            return ApprovalCtaState(
+                isBlocked: true,
+                isDisabled: true,
+                label: "Signing Blocked",
+                accessibilityHint: "Approval release is disabled because biometric key provenance '\(keyProvenance.rawValue)' is not hardware-backed Secure Enclave.",
+                blockReason: .nonHardwareKeyProvenance(keyProvenance),
+                usesVerifiedGreenFill: false,
+                surfaceOpacity: 0.38
+            )
+        }
+
+        if isSigningBlocked || submissionState == .signingBlocked || !hasStructurallyValidLiveChallenge(approval) {
+            let detail = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return ApprovalCtaState(
+                isBlocked: true,
+                isDisabled: true,
+                label: "Signing Blocked",
+                accessibilityHint: (detail?.isEmpty == false)
+                    ? "Approval release is disabled: \(detail!)"
+                    : "Approval release is disabled because hardware attestation signing or challenge verification is blocked.",
+                blockReason: .signingBlocked(reason: detail),
+                usesVerifiedGreenFill: false,
+                surfaceOpacity: 0.38
+            )
+        }
+
+        return ApprovalCtaState(
+            isBlocked: false,
+            isDisabled: isSubmitting || submissionState == .submitting,
+            label: "Approve",
+            accessibilityHint: "Signs this approval once with Secure Enclave hardware attestation and submits over the QR-pinned LAN session.",
+            blockReason: nil,
+            usesVerifiedGreenFill: true,
+            surfaceOpacity: 1.0
+        )
+    }
+
     public var body: some View {
+        let ctaState = approveCtaState
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -3829,7 +4590,11 @@ public struct ApprovalDiffBottomSheet: View {
                         Spacer()
                         if isPreviewMode || approval.isLocalPreview {
                             HonestStatusBadge("[PREVIEW ONLY]", level: .partial)
-                        } else if submissionState == .signingBlocked || submissionState == .serverRejected {
+                        } else if ctaState.blockReason == .airGapHardLocked {
+                            HonestStatusBadge("AIR-GAP LOCKED", level: .blocked)
+                        } else if ctaState.isBlocked || submissionState == .signingBlocked {
+                            HonestStatusBadge("SIGNING BLOCKED", level: .blocked)
+                        } else if submissionState == .serverRejected {
                             HonestStatusBadge(submissionState.rawValue, level: .blocked)
                         } else {
                             HonestStatusBadge("SE P-256 REQUIRED", level: .info)
@@ -3850,8 +4615,18 @@ public struct ApprovalDiffBottomSheet: View {
                             .foregroundStyle(SelfwarePalette.textMuted)
                     }
 
-                    if let errorMessage, !errorMessage.isEmpty {
-                        Text(errorMessage)
+                    let effectiveBlockedBanner: String? = {
+                        if let errorMessage, !errorMessage.isEmpty {
+                            return errorMessage
+                        }
+                        if ctaState.isBlocked && !isPreviewMode && !approval.isLocalPreview {
+                            return "SIGNING BLOCKED · \(ctaState.accessibilityHint)"
+                        }
+                        return nil
+                    }()
+
+                    if let effectiveBlockedBanner, !effectiveBlockedBanner.isEmpty {
+                        Text(effectiveBlockedBanner)
                             .font(SelfwareTypography.monoCode.weight(.semibold))
                             .foregroundStyle(SelfwarePalette.stateGuardrail)
                             .padding(12)
@@ -3937,22 +4712,58 @@ public struct ApprovalDiffBottomSheet: View {
                 .disabled(isSubmitting)
                 .accessibilityIdentifier("sw.approvalSheet.modify")
 
-                Button {
-                    onDecide("once", nil)
-                } label: {
-                    if isSubmitting {
-                        ProgressView()
-                            .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
-                    } else {
-                        Text("Approve")
-                            .font(SelfwareTypography.body.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+                if ctaState.isBlocked {
+                    Button {
+                        guard !ctaState.isDisabled else { return }
+                        onDecide("once", nil)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: ctaState.blockReason == .airGapHardLocked ? "wifi.slash" : "lock.slash.fill")
+                                .font(.footnote.weight(.semibold))
+                            Text(ctaState.label)
+                                .font(SelfwareTypography.bodySecondary.weight(.semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                        }
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                        .padding(.horizontal, 10)
+                        .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(SelfwarePalette.panelAlt)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                        )
                     }
+                    .buttonStyle(.plain)
+                    .opacity(ctaState.surfaceOpacity)
+                    .disabled(true)
+                    .accessibilityLabel(ctaState.label)
+                    .accessibilityHint(ctaState.accessibilityHint)
+                    .accessibilityIdentifier("sw.approvalSheet.approve")
+                } else {
+                    Button {
+                        guard !ctaState.isDisabled else { return }
+                        onDecide("once", nil)
+                    } label: {
+                        if isSubmitting {
+                            ProgressView()
+                                .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+                        } else {
+                            Text(ctaState.label)
+                                .font(SelfwareTypography.body.weight(.semibold))
+                                .foregroundStyle(SelfwarePalette.inkOnLightFill)
+                                .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+                        }
+                    }
+                    .selfwareProminentButton(tint: SelfwarePalette.stateVerified)
+                    .disabled(ctaState.isDisabled)
+                    .accessibilityLabel(ctaState.label)
+                    .accessibilityHint(ctaState.accessibilityHint)
+                    .accessibilityIdentifier("sw.approvalSheet.approve")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(SelfwarePalette.stateVerified)
-                .disabled(isSubmitting)
-                .accessibilityIdentifier("sw.approvalSheet.approve")
             }
             .padding(SelfwareMetrics.screenPadding)
             .background(SelfwarePalette.panel)

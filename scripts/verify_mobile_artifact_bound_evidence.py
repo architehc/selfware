@@ -12,7 +12,7 @@ and executed simulator/emulator/device receipts (`formal/MobileSubstrateP0P1Safe
        `#[no_mangle] pub [unsafe] extern "C" fn sw_mobile_*` definitions in
        `crates/selfware-mobile/src/`.
      - Exact `JNIEXPORT ... JNICALL Java_design_selfware_substrate_bridge_SelfwareCoreJni_*`
-       export count (`110` unique symbols) in
+       export count (`146` unique symbols) in
        `mobile/android/SelfwareSubstrate/app/src/main/cpp/selfware_jni.c`.
      - Exact correspondence with the C99 and JNI export counts documented in `mobile/README.md`
        (rejecting stale legacy counts).
@@ -54,7 +54,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Uni
 SCHEMA_VERSION = "selfware.mobile_artifact_bound_evidence.v1"
 
 EXPECTED_C99_SYMBOL_COUNT = 146
-EXPECTED_JNI_SYMBOL_COUNT = 110
+EXPECTED_JNI_SYMBOL_COUNT = 146
 EXPECTED_RELEASE_VERSION = "0.9.20"
 EXPECTED_ANDROID_VERSION_CODE = 920
 EXPECTED_ANDROID_MIN_SDK = 29

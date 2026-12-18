@@ -52,6 +52,8 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.systemBars
@@ -71,6 +73,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MedicalServices
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tune
@@ -86,6 +89,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -98,12 +102,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -208,6 +216,7 @@ import design.selfware.substrate.ui.InvisibleForcesAndCoachLauncherCard
 import design.selfware.substrate.ui.InvisibleForcesAndCoachScreen
 import design.selfware.substrate.ui.LiquidSubstrateMotion
 import design.selfware.substrate.ui.LiveUiSculptorSheet
+import design.selfware.substrate.ui.LocalSelfwarePalette
 import design.selfware.substrate.ui.LocalViewportMetrics
 import design.selfware.substrate.ui.MarkdownContextWorkspaceScreen
 import design.selfware.substrate.ui.MobilePendingApproval
@@ -235,13 +244,18 @@ import design.selfware.substrate.ui.ShiningPrimarySpeakButton
 import design.selfware.substrate.ui.SmartClarificationOrbPill
 import design.selfware.substrate.ui.SubstrateRenderer
 import design.selfware.substrate.ui.UnifiedStudioRoute
+import design.selfware.substrate.ui.UnifiedStudioSwitcherCard
 import design.selfware.substrate.ui.UnifiedStudioSwitcherSection
 import design.selfware.substrate.ui.ViewportMetrics
 import design.selfware.substrate.ui.EndpointEnablementLauncherCard
 import design.selfware.substrate.ui.EndpointEnablementStudioScreen
 import design.selfware.substrate.ui.HardwareExperimentLabStudioScreen
+import design.selfware.substrate.ui.KaleidoAccentSubPlate
 import design.selfware.substrate.ui.KaleidoArchivalDayNightStudioScreen
 import design.selfware.substrate.ui.KaleidoEditionMode
+import design.selfware.substrate.ui.KaleidoGlobalThemeStore
+import design.selfware.substrate.ui.ProvideSovereignGlobalShellTheme
+import design.selfware.substrate.ui.SovereignGlobalShellTheme
 import design.selfware.substrate.ui.NanoBananaWaitScene
 import design.selfware.substrate.ui.NanoBananaWaitScreenStudioSheet
 import design.selfware.substrate.ui.PhiPolicyMetaAgentStudioSheet
@@ -332,6 +346,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     private var pairedLanEndpoint by mutableStateOf<String?>(null)
     private var livePendingApprovals by mutableStateOf<List<MobilePendingApproval>>(emptyList())
     private var controlPreviewSandboxMode by mutableStateOf(false)
+    private var seedHardenedGateQaFixture by mutableStateOf(false)
     private var activePersona by mutableStateOf(SelfwarePersonaFallback.DEFAULT_PERSONA)
     private var personaProfiles by mutableStateOf(SelfwarePersonaFallback.profiles)
     private var activePeripheral by mutableStateOf<String?>(null)
@@ -395,6 +410,11 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     private var showControlPlaneSheet by mutableStateOf(false)
     private var showHardenedModelsSheet by mutableStateOf(false)
     private var showHardenedPrivacySheet by mutableStateOf(false)
+    private var globalShellTheme by mutableStateOf(SovereignGlobalShellTheme.OLED_DARK)
+    private var globalKaleidoSubPlate by mutableStateOf(KaleidoAccentSubPlate.FLORENTINE_LETTERPRESS)
+    private var selectedStudioCategory by mutableStateOf(ShellStudioCategory.ALL)
+    private var studioSearchQuery by mutableStateOf("")
+    private var activeOfflineQrScanCallback by mutableStateOf<((String) -> Unit)?>(null)
 
     private var pendingVoiceSeedPrompt: String? = null
     private var pendingOfflineDictationAfterPermission: Boolean = false
@@ -456,6 +476,12 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         biometricGateManager = AndroidBiometricGateManager(this, keystoreManager)
         strongBoxBacked = keystoreManager.isStrongBoxSupportedByDevice
         reduceMotionEnabled = readSystemReduceMotion()
+        globalShellTheme = KaleidoGlobalThemeStore.readTheme(this)
+        globalKaleidoSubPlate = KaleidoGlobalThemeStore.readSubPlate(this)
+        intent?.getStringExtra(EXTRA_GLOBAL_THEME)?.takeIf { it.isNotBlank() }?.let { rawTheme ->
+            applyAndPersistGlobalShellTheme(SovereignGlobalShellTheme.parse(rawTheme), globalKaleidoSubPlate)
+        }
+        syncFolioStudioDefaultsFromGlobalTheme()
 
         voiceGuide = VoiceGuideManager(this) { transcript ->
             handleInstruction(transcript)
@@ -544,23 +570,23 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         val requestedHardenedPrivacyInit =
             intent?.getBooleanExtra(EXTRA_OPEN_PRIVACY_SHEET, false) == true
         if (requestedSwipeArcadeInit) {
-            initialSwipeArcadeMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
+            initialSwipeArcadeMode = resolveKaleidoModeExtraOrPersisted(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
             showSwipeArcadeSheet = true
         }
         if (requestedTopChartsInit) {
-            initialTopChartsMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
+            initialTopChartsMode = resolveKaleidoModeExtraOrPersisted(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
             showTopChartsSheet = true
         }
         if (requestedPhiMetaInit) {
-            initialPhiMetaMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
+            initialPhiMetaMode = resolveKaleidoModeExtraOrPersisted(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
             showPhiMetaAgentSheet = true
         }
         if (requestedSovereignLanMeshInit) {
-            initialSovereignLanMeshMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
+            initialSovereignLanMeshMode = resolveKaleidoModeExtraOrPersisted(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
             showSovereignLanMeshSheet = true
         }
         if (requestedComposableStudioInit) {
-            initialComposableStudioMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
+            initialComposableStudioMode = resolveKaleidoModeExtraOrPersisted(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
             showComposableStudioSheet = true
         }
         if (requestedControlPlaneInit) {
@@ -579,7 +605,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     !intent?.getStringExtra(EXTRA_KALEIDO_MODE).isNullOrBlank()
                 )
         ) {
-            initialKaleidoMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
+            initialKaleidoMode = resolveKaleidoModeExtraOrPersisted(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
             showKaleidoDayNightSheet = true
         }
         if (intent?.getBooleanExtra(EXTRA_OPEN_NANO_BANANA_WAIT, false) == true ||
@@ -596,8 +622,13 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         setContent {
             val deviceConditions by deviceConditionBridge.snapshot.collectAsState()
             val dynamicHex = activeRenderedState?.accentHex ?: activeApp?.accentHex
-            SelfwareSubstrateTheme(accentHex = dynamicHex) {
-                Box(modifier = Modifier.fillMaxSize()) {
+            ProvideSovereignGlobalShellTheme(
+                globalTheme = globalShellTheme,
+                subPlate = globalKaleidoSubPlate,
+                dynamicAccentHex = dynamicHex
+            ) {
+                val rootPalette = LocalSelfwarePalette.current
+                Box(modifier = Modifier.fillMaxSize().background(rootPalette.canvas)) {
                     SubstrateFullscreenRoot()
                     if (showHealthDiagnosticsSheet) {
                         HealthDiagnosticsScreen(
@@ -665,8 +696,8 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                             contentAlignment = Alignment.BottomCenter
                         ) {
                             Surface(
-                                color = SelfwareColors.Canvas,
-                                contentColor = SelfwareColors.TextPrimary,
+                                color = rootPalette.canvas,
+                                contentColor = rootPalette.textPrimary,
                                 shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
                                 tonalElevation = 8.dp,
                                 shadowElevation = 12.dp,
@@ -683,7 +714,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                     hardwareSecurityLevelName = hwSecurityLevel,
                                     pendingWalletIntent = pendingPqWalletIntent,
                                     initialVaultSecurity = activeVaultSecurityPayload,
+                                    onScanOfflineQr = walletCallbacks.onScanOfflineQr,
                                     onClose = {
+                                        activeOfflineQrScanCallback = null
                                         showPqWalletSheet = false
                                         pendingPqWalletIntent = null
                                     }
@@ -862,6 +895,23 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         ) {
                             KaleidoArchivalDayNightStudioScreen(
                                 initialMode = initialKaleidoMode,
+                                initialSubPlate = globalKaleidoSubPlate,
+                                activeGlobalShellTheme = globalShellTheme,
+                                onModeChanged = { nextMode ->
+                                    applyAndPersistGlobalShellTheme(
+                                        SovereignGlobalShellTheme.fromKaleidoEditionMode(nextMode),
+                                        globalKaleidoSubPlate
+                                    )
+                                },
+                                onApplyEdition = { sel ->
+                                    applyAndPersistGlobalShellTheme(
+                                        SovereignGlobalShellTheme.fromKaleidoEditionMode(sel.mode),
+                                        sel.subPlate
+                                    )
+                                },
+                                onSelectGlobalShellTheme = { nextTheme, nextSubPlate ->
+                                    applyAndPersistGlobalShellTheme(nextTheme, nextSubPlate)
+                                },
                                 onClose = { showKaleidoDayNightSheet = false }
                             )
                         }
@@ -981,7 +1031,11 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         pairedEndpoint = pairedLanEndpoint,
                         initialPreviewSandboxMode = controlPreviewSandboxMode,
                         onClose = { showControlPlaneSheet = false },
-                        initialLiveApprovals = livePendingApprovals,
+                        initialLiveApprovals = if (livePendingApprovals.isEmpty() && seedHardenedGateQaFixture) {
+                            listOf(DEFAULT_HARDENED_LIVE_GATE_APPROVAL)
+                        } else {
+                            livePendingApprovals
+                        },
                         liveCheckpoints = buildLiveVaultCheckpoints(apps),
                         liveBudget = ControlPlaneBudgetTelemetry(),
                         onPollLiveApprovals = { pollLiveMeshApprovalsSuspend() },
@@ -1216,6 +1270,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         applyTestSeedIntent(intent)
         handleInboundShareIntent(intent)
         refreshJepaSuggestions()
+        intent.getStringExtra(EXTRA_GLOBAL_THEME)?.takeIf { it.isNotBlank() }?.let { rawTheme ->
+            applyAndPersistGlobalShellTheme(SovereignGlobalShellTheme.parse(rawTheme), globalKaleidoSubPlate)
+        }
         val requestedRoute = UnifiedStudioRoute.fromWireId(intent.getStringExtra(EXTRA_OPEN_STUDIO_ROUTE))
         val requestedGallery = shouldOpenLoadingGalleryFromIntentExtras(
             intent.getBooleanExtra(EXTRA_OPEN_LOADING_GALLERY, false),
@@ -1294,23 +1351,23 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             showEndpointEnablementSheet = true
         }
         if (requestedSwipeArcade) {
-            initialSwipeArcadeMode = resolveKaleidoModeExtra(intent.getStringExtra(EXTRA_KALEIDO_MODE))
+            initialSwipeArcadeMode = resolveKaleidoModeExtraOrPersisted(intent.getStringExtra(EXTRA_KALEIDO_MODE))
             showSwipeArcadeSheet = true
         }
         if (requestedTopCharts) {
-            initialTopChartsMode = resolveKaleidoModeExtra(intent.getStringExtra(EXTRA_KALEIDO_MODE))
+            initialTopChartsMode = resolveKaleidoModeExtraOrPersisted(intent.getStringExtra(EXTRA_KALEIDO_MODE))
             showTopChartsSheet = true
         }
         if (requestedPhiMeta) {
-            initialPhiMetaMode = resolveKaleidoModeExtra(intent.getStringExtra(EXTRA_KALEIDO_MODE))
+            initialPhiMetaMode = resolveKaleidoModeExtraOrPersisted(intent.getStringExtra(EXTRA_KALEIDO_MODE))
             showPhiMetaAgentSheet = true
         }
         if (requestedSovereignLanMesh) {
-            initialSovereignLanMeshMode = resolveKaleidoModeExtra(intent.getStringExtra(EXTRA_KALEIDO_MODE))
+            initialSovereignLanMeshMode = resolveKaleidoModeExtraOrPersisted(intent.getStringExtra(EXTRA_KALEIDO_MODE))
             showSovereignLanMeshSheet = true
         }
         if (requestedComposableStudio) {
-            initialComposableStudioMode = resolveKaleidoModeExtra(intent.getStringExtra(EXTRA_KALEIDO_MODE))
+            initialComposableStudioMode = resolveKaleidoModeExtraOrPersisted(intent.getStringExtra(EXTRA_KALEIDO_MODE))
             showComposableStudioSheet = true
         }
         if (requestedControlPlane) {
@@ -1325,7 +1382,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             showHardenedPrivacySheet = true
         }
         if (requestedKaleido) {
-            initialKaleidoMode = resolveKaleidoModeExtra(intent.getStringExtra(EXTRA_KALEIDO_MODE))
+            initialKaleidoMode = resolveKaleidoModeExtraOrPersisted(intent.getStringExtra(EXTRA_KALEIDO_MODE))
             showKaleidoDayNightSheet = true
         }
         if (requestedNanoBanana) {
@@ -1430,6 +1487,32 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         super.onDestroy()
     }
 
+    private fun activePersistedFolioMode(): KaleidoEditionMode =
+        globalShellTheme.toKaleidoEditionModeOrNull() ?: KaleidoEditionMode.ARCHIVAL_DAY
+
+    private fun resolveKaleidoModeExtraOrPersisted(raw: String?): KaleidoEditionMode =
+        if (raw.isNullOrBlank()) activePersistedFolioMode() else resolveKaleidoModeExtra(raw)
+
+    private fun syncFolioStudioDefaultsFromGlobalTheme() {
+        val folioMode = activePersistedFolioMode()
+        initialKaleidoMode = folioMode
+        initialSwipeArcadeMode = folioMode
+        initialTopChartsMode = folioMode
+        initialPhiMetaMode = folioMode
+        initialSovereignLanMeshMode = folioMode
+        initialComposableStudioMode = folioMode
+    }
+
+    private fun applyAndPersistGlobalShellTheme(
+        nextTheme: SovereignGlobalShellTheme,
+        nextSubPlate: KaleidoAccentSubPlate = globalKaleidoSubPlate
+    ) {
+        globalShellTheme = nextTheme
+        globalKaleidoSubPlate = nextSubPlate
+        KaleidoGlobalThemeStore.persistSelection(this, nextTheme, nextSubPlate)
+        syncFolioStudioDefaultsFromGlobalTheme()
+    }
+
     private fun readSystemReduceMotion(): Boolean = runCatching {
         Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
     }.getOrDefault(false)
@@ -1471,7 +1554,11 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         val deviceConditions by deviceConditionBridge.snapshot.collectAsState()
         val composerFocusRequester = remember { FocusRequester() }
 
-        val accentColor = parseHexColorOrAccent(activeRenderedState?.accentHex ?: activeApp?.accentHex)
+        val shellPalette = LocalSelfwarePalette.current
+        val accentColor = parseHexColorOrAccent(
+            activeRenderedState?.accentHex ?: activeApp?.accentHex,
+            fallback = shellPalette.accent
+        )
         val isListening = voiceState is VoiceGuideState.Listening
         val calmMode = reduceMotionEnabled || isThermalThrottled
 
@@ -1530,7 +1617,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .background(SelfwareColors.Canvas)
+                .background(shellPalette.canvas)
         ) {
             val viewportMetrics = ViewportMetrics(
                 widthDp = maxWidth.value,
@@ -1643,7 +1730,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     // 0. Full-bleed unmarked episodic-memory ambient curve backdrop (pointer pass-through)
                     AmbientCurveBackdrop(
                         curve = activeApp?.ambientCurve ?: HeroStallGuideLogic.defaultHeroCurve,
-                        isDark = SelfwareColors.IsDark,
+                        isDark = shellPalette.isDark,
                         modifier = Modifier.fillMaxSize()
                     )
 
@@ -2453,9 +2540,18 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             ViewportClass.FOLDABLE, ViewportClass.TABLET -> 32f
         }
 
+        val shellPalette = LocalSelfwarePalette.current
+        val heroScrollState = rememberScrollState()
+        val heroCoroutineScope = rememberCoroutineScope()
+        val searchFocusRequester = remember { FocusRequester() }
+        var filterBarTopInScrollPx by remember { mutableIntStateOf(0) }
+        var filterBarBottomInScrollPx by remember { mutableIntStateOf(Int.MAX_VALUE) }
+        val isStickyStudioBarVisible = heroScrollState.value > filterBarBottomInScrollPx
+
         Box(
             modifier = modifier
                 .fillMaxSize()
+                .background(shellPalette.canvas)
                 .imePadding()
                 .windowInsetsPadding(
                     WindowInsets.statusBars
@@ -2469,7 +2565,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 modifier = Modifier
                     .widthIn(max = 720.dp)
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(heroScrollState)
                     .padding(
                         start = (sa.leading + horizontalPad).dp,
                         end = (sa.trailing + horizontalPad).dp,
@@ -2539,13 +2635,13 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         text = "Speak to become any app.",
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.Bold,
-                        color = SelfwareColors.TextPrimary
+                        color = shellPalette.textPrimary
                     )
 
                     Text(
                         text = phiWhisperText,
                         style = MaterialTheme.typography.bodySmall,
-                        color = SelfwareColors.TextSecondary,
+                        color = shellPalette.textSecondary,
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                         maxLines = 2,
                         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
@@ -2591,7 +2687,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
 
                 // Wave 18: Crisp >= 48dp M3 touch-target Hardened Control Plane launcher card & quick actions
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel.copy(alpha = 0.96f)),
+                    colors = CardDefaults.cardColors(containerColor = shellPalette.panel.copy(alpha = 0.96f)),
                     border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f)),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
@@ -2623,14 +2719,14 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                 text = "Hardened Control Plane",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
-                                color = SelfwareColors.TextPrimary,
+                                color = shellPalette.textPrimary,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 text = "Modes · Hardware-Signed Diffs · PDVR Trace · Pinned LAN",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = SelfwareColors.TextSecondary,
+                                color = shellPalette.textSecondary,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -2649,7 +2745,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                             evaluateLiveModelCompatibility()
                             showHardenedModelsSheet = true
                         },
-                        border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                        border = BorderStroke(1.dp, shellPalette.hairline),
                         modifier = Modifier
                             .weight(1f)
                             .m3TouchTarget()
@@ -2664,7 +2760,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         Text(
                             text = " Models & Recipes",
                             style = MaterialTheme.typography.labelLarge,
-                            color = SelfwareColors.TextPrimary,
+                            color = shellPalette.textPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -2675,7 +2771,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                             verifyPrivacyAirlock()
                             showHardenedPrivacySheet = true
                         },
-                        border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                        border = BorderStroke(1.dp, shellPalette.hairline),
                         modifier = Modifier
                             .weight(1f)
                             .m3TouchTarget()
@@ -2690,7 +2786,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         Text(
                             text = " Privacy & Air-Gap",
                             style = MaterialTheme.typography.labelLarge,
-                            color = SelfwareColors.TextPrimary,
+                            color = shellPalette.textPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -2702,7 +2798,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = SelfwareColors.TextMuted
+                    color = shellPalette.textMuted
                 )
 
                 val chipCols = FullPixelSpatialLayout.resolveBentoColumns(
@@ -2717,8 +2813,8 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     ) {
                         rowItems.forEach { example ->
                             Card(
-                                colors = CardDefaults.cardColors(containerColor = SelfwareColors.PanelAlt.copy(alpha = 0.92f)),
-                                border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                                colors = CardDefaults.cardColors(containerColor = shellPalette.panelAlt.copy(alpha = 0.92f)),
+                                border = BorderStroke(1.dp, shellPalette.hairline),
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier
                                     .weight(1f)
@@ -2737,7 +2833,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                     Text(
                                         text = "\"$example\"",
                                         style = MaterialTheme.typography.bodyMedium,
-                                        color = SelfwareColors.TextPrimary,
+                                        color = shellPalette.textPrimary,
                                         maxLines = 2,
                                         softWrap = true,
                                         overflow = TextOverflow.Ellipsis,
@@ -2750,86 +2846,479 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 }
 
                 val stackHomeCardBadges = LocalDensity.current.fontScale >= 1.5f
+                val showStudioCard: (ShellStudioCategory, String) -> Boolean = { cat, keywords ->
+                    matchesStudioDirectoryFilter(
+                        selectedCategory = selectedStudioCategory,
+                        searchQuery = studioSearchQuery,
+                        cardCategory = cat,
+                        searchableText = keywords
+                    )
+                }
+
+                val showHealthCard = showStudioCard(
+                    ShellStudioCategory.CORE_SECURITY,
+                    "Private Health Self-Diagnostics MedGemma Burn Encrypted Timeline"
+                )
+                val showWorkspaceScmCard = showStudioCard(
+                    ShellStudioCategory.CORE_SECURITY,
+                    "Encrypted Workspaces SCM AES-256-GCM Virtual Filesystem Commits Branches Rollback"
+                )
+                val showInvisibleForcesCard = showStudioCard(
+                    ShellStudioCategory.MODELS_LABS,
+                    "Invisible Forces Smart Coach RX-Only RF Nyquist Audio BLE OCR Quarantine"
+                )
+                val showSingularityCard = showStudioCard(
+                    ShellStudioCategory.CORE_SECURITY,
+                    "Self-Singularity Privacy Journey Dual-Ring Mechanistic Compute PQ Proofs"
+                )
+                val showModelHealthCard = showStudioCard(
+                    ShellStudioCategory.MODELS_LABS,
+                    "10-Axis Model Doctor Safety Passports swpass-v1 Trust Shield Quarantine Airlock"
+                )
+                val showEndpointEnablementCard = showStudioCard(
+                    ShellStudioCategory.MODELS_LABS,
+                    "Zero-Config Endpoint Local-Stack Enablement Rust Ollama Loopback"
+                )
+                val showKaleidoCard = showStudioCard(
+                    ShellStudioCategory.APP_FORGE_PRODUCTIVITY,
+                    "Kaleido Day Nocturne Night Folios Color E-Ink WCAG AAA Theme"
+                )
+                val showFlowyLoadingGalleryCard = showStudioCard(
+                    ShellStudioCategory.APP_FORGE_PRODUCTIVITY,
+                    "Sovereign Flowy Loading Gallery 6 Live Artistic Waiting States Aurora Sumi Wax Orrery"
+                )
+                val showNanoBananaCard = showStudioCard(
+                    ShellStudioCategory.APP_FORGE_PRODUCTIVITY,
+                    "Nano Banana Kinetic Wait-Screens Fox Wax-Press Nocturne Astrolabe Tensor Prism Chronograph"
+                )
+                val showSwipeArcadeCard = showStudioCard(
+                    ShellStudioCategory.APP_FORGE_PRODUCTIVITY,
+                    "Swipe-Arcade 1-Gesture Productivity Fox Lane Dodge Vellum 2048 Inbox Zero FSRS"
+                )
+                val showTopChartsCard = showStudioCard(
+                    ShellStudioCategory.APP_FORGE_PRODUCTIVITY,
+                    "Top-Charts Widgets Micro-Productivity Widgy Bento Drafts Mononote Things One Sec PQ PDF"
+                )
+                val showPhiMetaCard = showStudioCard(
+                    ShellStudioCategory.MODELS_LABS,
+                    "Phi Policy Meta-Agent Simplex Shield LoRA Subspace Portfolio Hibernate Bandit Lean"
+                )
+                val showLanMeshCard = showStudioCard(
+                    ShellStudioCategory.CORE_SECURITY,
+                    "Sovereign LAN P2P Mesh Cross-Device Studio ML-KEM-768 SAS Airlock Drop Duo CRDT"
+                )
+                val showComposableStudioCard = showStudioCard(
+                    ShellStudioCategory.APP_FORGE_PRODUCTIVITY,
+                    "Composable Component Studio Workflows Reminders Productivity General Charts"
+                )
+                val filteredUnifiedRoutes = UnifiedStudioRoute.entries.filter { route ->
+                    showStudioCard(
+                        categoryForUnifiedStudioRoute(route),
+                        "${route.title} ${route.subtitle} ${route.wireId}"
+                    )
+                }
+                val visibleStudioTotal = listOf(
+                    showHealthCard,
+                    showWorkspaceScmCard,
+                    showInvisibleForcesCard,
+                    showSingularityCard,
+                    showModelHealthCard,
+                    showEndpointEnablementCard,
+                    showKaleidoCard,
+                    showFlowyLoadingGalleryCard,
+                    showNanoBananaCard,
+                    showSwipeArcadeCard,
+                    showTopChartsCard,
+                    showPhiMetaCard,
+                    showLanMeshCard,
+                    showComposableStudioCard
+                ).count { it } + filteredUnifiedRoutes.size
+
+                // Unified M3 >= 48dp Studio Search, Category Filter, Global Theme & Flowy Loading Gallery Bar
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel.copy(alpha = 0.95f)),
-                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.40f)),
+                    colors = CardDefaults.cardColors(containerColor = shellPalette.panel.copy(alpha = 0.97f)),
+                    border = BorderStroke(1.dp, shellPalette.hairline),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("health_diagnostics_entry_card")
-                        .clickable {
-                            onUserInteracted()
-                            showHealthDiagnosticsSheet = true
+                        .onGloballyPositioned { coords ->
+                            val yTop = coords.positionInParent().y.toInt()
+                            filterBarTopInScrollPx = yTop.coerceAtLeast(0)
+                            filterBarBottomInScrollPx = (yTop + coords.size.height).coerceAtLeast(1)
                         }
+                        .testTag("unified_studio_filter_bar")
                 ) {
                     Column(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.MedicalServices,
-                                contentDescription = null,
-                                tint = accentColor,
-                                modifier = Modifier.size(22.dp)
+                            Text(
+                                text = "STUDIO DIRECTORY & GLOBAL THEME",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = shellPalette.textMuted,
+                                modifier = Modifier.align(Alignment.CenterVertically)
                             )
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                Text(
-                                    text = "Private Health & Self-Diagnostics",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = SelfwareColors.TextPrimary,
-                                    maxLines = if (stackHomeCardBadges) 3 else 2,
-                                    softWrap = true,
-                                    overflow = TextOverflow.Ellipsis
+                            HonestStatusBadge(
+                                label = "$visibleStudioTotal STUDIOS",
+                                level = HonestStatusLevel.INFO
+                            )
+                        }
+
+                        // 1-Tap Persisted Global Shell Theme Chips (OLED Dark / Kaleido Day #F4EFE4 / Nocturne Night #101210)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            SovereignGlobalShellTheme.entries.forEach { themeOption ->
+                                val selected = globalShellTheme == themeOption
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = {
+                                        onUserInteracted()
+                                        applyAndPersistGlobalShellTheme(themeOption, globalKaleidoSubPlate)
+                                    },
+                                    label = {
+                                        Text(
+                                            text = "${themeOption.shortLabel} (${themeOption.canvasHex})",
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            fontSize = 11.sp
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        containerColor = shellPalette.panelAlt,
+                                        labelColor = shellPalette.textPrimary,
+                                        selectedContainerColor = accentColor,
+                                        selectedLabelColor = design.selfware.substrate.ui.contrastContentColor(accentColor)
+                                    ),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .m3TouchTarget()
+                                        .testTag("global_theme_chip_${themeOption.prefValue}")
                                 )
-                                Text(
-                                    text = "MedGemma 2 E4B · 0 B Cloud · Burn or Encrypted Timeline",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = SelfwareColors.TextSecondary,
-                                    maxLines = if (stackHomeCardBadges) 3 else 2,
-                                    softWrap = true,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            if (!stackHomeCardBadges) {
-                                HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
                             }
                         }
-                        if (stackHomeCardBadges) {
-                            HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+
+                        OutlinedTextField(
+                            value = studioSearchQuery,
+                            onValueChange = { next ->
+                                onUserInteracted()
+                                studioSearchQuery = next
+                            },
+                            singleLine = true,
+                            placeholder = {
+                                Text(
+                                    text = "Search 24 studios, PQ wallet, LAN mesh, health...",
+                                    color = shellPalette.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Search,
+                                    contentDescription = null,
+                                    tint = shellPalette.textSecondary
+                                )
+                            },
+                            trailingIcon = if (studioSearchQuery.isNotEmpty()) {
+                                {
+                                    IconButton(
+                                        onClick = { studioSearchQuery = "" },
+                                        modifier = Modifier
+                                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                            .testTag("studio_directory_search_clear_btn")
+                                            .semantics { contentDescription = "Clear studio search" }
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = null,
+                                            tint = shellPalette.textSecondary
+                                        )
+                                    }
+                                }
+                            } else {
+                                null
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 52.dp)
+                                .focusRequester(searchFocusRequester)
+                                .testTag("studio_directory_search_input")
+                        )
+
+                        // 4-Category M3 >= 48dp Filter Chips (Default = "All Studios")
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            ShellStudioCategory.entries.forEach { cat ->
+                                val selected = selectedStudioCategory == cat
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = {
+                                        onUserInteracted()
+                                        selectedStudioCategory = cat
+                                    },
+                                    label = {
+                                        Text(
+                                            text = cat.displayLabel,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                                            fontSize = 12.sp
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        containerColor = shellPalette.panelAlt,
+                                        labelColor = shellPalette.textPrimary,
+                                        selectedContainerColor = accentColor,
+                                        selectedLabelColor = design.selfware.substrate.ui.contrastContentColor(accentColor)
+                                    ),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .m3TouchTarget()
+                                        .testTag(cat.chipTestTag)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (visibleStudioTotal == 0) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = shellPalette.panelAlt),
+                        border = BorderStroke(1.dp, shellPalette.hairline),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("studio_filter_empty_state")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "No studios match \"$studioSearchQuery\" in ${selectedStudioCategory.displayLabel}.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = shellPalette.textPrimary
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    selectedStudioCategory = ShellStudioCategory.ALL
+                                    studioSearchQuery = ""
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("studio_filter_reset_btn")
+                            ) {
+                                Text("Show All Studios", color = shellPalette.textPrimary)
+                            }
+                        }
+                    }
+                }
+
+                if (showHealthCard) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = shellPalette.panel.copy(alpha = 0.95f)),
+                        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.40f)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("health_diagnostics_entry_card")
+                            .clickable {
+                                onUserInteracted()
+                                showHealthDiagnosticsSheet = true
+                            }
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.MedicalServices,
+                                    contentDescription = null,
+                                    tint = accentColor,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "Private Health & Self-Diagnostics",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = shellPalette.textPrimary,
+                                        maxLines = if (stackHomeCardBadges) 3 else 2,
+                                        softWrap = true,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "MedGemma 2 E4B · 0 B Cloud · Burn or Encrypted Timeline",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = shellPalette.textSecondary,
+                                        maxLines = if (stackHomeCardBadges) 3 else 2,
+                                        softWrap = true,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (!stackHomeCardBadges) {
+                                    HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                                }
+                            }
+                            if (stackHomeCardBadges) {
+                                HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                            }
                         }
                     }
                 }
 
                 // Encrypted Virtual Workspaces & Lightweight SCM entry card (zero banned chrome labels)
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
-                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("workspace_scm_entry_card")
-                        .clickable(onClick = onOpenWorkspaceScm)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                if (showWorkspaceScmCard) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = shellPalette.panel),
+                        border = BorderStroke(1.dp, shellPalette.hairline),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("workspace_scm_entry_card")
+                            .clickable(onClick = onOpenWorkspaceScm)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Folder,
+                                    contentDescription = null,
+                                    tint = accentColor,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "Encrypted Workspaces & SCM",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = shellPalette.textPrimary,
+                                        maxLines = if (stackHomeCardBadges) 3 else 2,
+                                        softWrap = true,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "AES-256-GCM Virtual Filesystem · Commits · Branches · Rollback",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = shellPalette.textSecondary,
+                                        maxLines = if (stackHomeCardBadges) 3 else 2,
+                                        softWrap = true,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (!stackHomeCardBadges) {
+                                    HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                                }
+                            }
+                            if (stackHomeCardBadges) {
+                                HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                            }
+                        }
+                    }
+                }
+
+                // Multi-Sensor Invisible Forces & Smart/Forgiving Coach entry card
+                if (showInvisibleForcesCard) {
+                    InvisibleForcesAndCoachLauncherCard(
+                        accentColor = accentColor,
+                        onClick = {
+                            onUserInteracted()
+                            onOpenInvisibleForces()
+                        }
+                    )
+                }
+
+                // Self-Singularity & Privacy Progression entry card
+                if (showSingularityCard) {
+                    SingularityJourneyLauncherCard(
+                        accentColor = accentColor,
+                        onClick = {
+                            onUserInteracted()
+                            showSingularityJourneySheet = true
+                        }
+                    )
+                }
+
+                // 10-Axis Model Doctor & Safety Passports entry card
+                if (showModelHealthCard) {
+                    SovereignModelHealthLauncherCard(
+                        accentColor = accentColor,
+                        onClick = {
+                            onUserInteracted()
+                            showModelHealthSheet = true
+                        }
+                    )
+                }
+
+                // Wave 6A: Zero-Config Endpoint & Local-Stack Enablement entry card
+                if (showEndpointEnablementCard) {
+                    EndpointEnablementLauncherCard(
+                        accentColor = accentColor,
+                        onClick = {
+                            onUserInteracted()
+                            showEndpointEnablementSheet = true
+                        }
+                    )
+                }
+
+                // Wave 6B: Kaleido Color E-Ink Day & Nocturne Intaglio Night entry card
+                if (showKaleidoCard) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = shellPalette.panel),
+                        border = BorderStroke(1.dp, shellPalette.hairline),
+                        shape = RoundedCornerShape(2.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("kaleido_day_night_entry_card")
+                            .clickable {
+                                onUserInteracted()
+                                initialKaleidoMode = activePersistedFolioMode()
+                                showKaleidoDayNightSheet = true
+                            }
                     ) {
                         Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Folder,
+                                imageVector = Icons.Default.Shield,
                                 contentDescription = null,
                                 tint = accentColor,
                                 modifier = Modifier.size(22.dp)
@@ -2839,378 +3328,407 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                 verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 Text(
-                                    text = "Encrypted Workspaces & SCM",
+                                    text = "Kaleido Day & Nocturne Night Folios",
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = SelfwareColors.TextPrimary,
-                                    maxLines = if (stackHomeCardBadges) 3 else 2,
-                                    softWrap = true,
-                                    overflow = TextOverflow.Ellipsis
+                                    color = shellPalette.textPrimary
                                 )
                                 Text(
-                                    text = "AES-256-GCM Virtual Filesystem · Commits · Branches · Rollback",
+                                    text = "Sharp 0-2px Color E-Ink · 17.1:1 Day / 14.1:1 Night WCAG AAA",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = SelfwareColors.TextSecondary,
-                                    maxLines = if (stackHomeCardBadges) 3 else 2,
-                                    softWrap = true,
-                                    overflow = TextOverflow.Ellipsis
+                                    color = shellPalette.textSecondary
                                 )
                             }
                             if (!stackHomeCardBadges) {
-                                HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                                HonestStatusBadge("AAA E-INK", HonestStatusLevel.VERIFIED)
                             }
-                        }
-                        if (stackHomeCardBadges) {
-                            HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
                         }
                     }
                 }
 
-                // Multi-Sensor Invisible Forces & Smart/Forgiving Coach entry card
-                InvisibleForcesAndCoachLauncherCard(
-                    accentColor = accentColor,
-                    onClick = {
-                        onUserInteracted()
-                        onOpenInvisibleForces()
-                    }
-                )
-
-                // Self-Singularity & Privacy Progression entry card
-                SingularityJourneyLauncherCard(
-                    accentColor = accentColor,
-                    onClick = {
-                        onUserInteracted()
-                        showSingularityJourneySheet = true
-                    }
-                )
-
-                // 10-Axis Model Doctor & Safety Passports entry card
-                SovereignModelHealthLauncherCard(
-                    accentColor = accentColor,
-                    onClick = {
-                        onUserInteracted()
-                        showModelHealthSheet = true
-                    }
-                )
-
-                // Wave 6A: Zero-Config Endpoint & Local-Stack Enablement entry card
-                EndpointEnablementLauncherCard(
-                    accentColor = accentColor,
-                    onClick = {
-                        onUserInteracted()
-                        showEndpointEnablementSheet = true
-                    }
-                )
-
-                // Wave 6B: Kaleido Color E-Ink Day & Nocturne Intaglio Night entry card
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
-                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
-                    shape = RoundedCornerShape(2.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("kaleido_day_night_entry_card")
-                        .clickable {
-                            onUserInteracted()
-                            initialKaleidoMode = KaleidoEditionMode.ARCHIVAL_DAY
-                            showKaleidoDayNightSheet = true
-                        }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                // Visible Launcher Card for previously orphaned All-6 SovereignFlowyLoadingGallery sheet
+                if (showFlowyLoadingGalleryCard) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = shellPalette.panel),
+                        border = BorderStroke(1.dp, shellPalette.hairline),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .m3TouchTarget()
+                            .testTag("flowy_loading_gallery_entry_card")
+                            .clickable {
+                                onUserInteracted()
+                                previewLoadingCanvasStyle = null
+                                showLoadingGallerySheet = true
+                            }
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Shield,
-                            contentDescription = null,
-                            tint = accentColor,
-                            modifier = Modifier.size(22.dp)
-                        )
                         Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text(
-                                text = "Kaleido Day & Nocturne Night Folios",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = SelfwareColors.TextPrimary
-                            )
-                            Text(
-                                text = "Sharp 0-2px Color E-Ink · 17.1:1 Day / 14.1:1 Night WCAG AAA",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = SelfwareColors.TextSecondary
-                            )
-                        }
-                        if (!stackHomeCardBadges) {
-                            HonestStatusBadge("AAA E-INK", HonestStatusLevel.VERIFIED)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.GraphicEq,
+                                    contentDescription = null,
+                                    tint = accentColor,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "Sovereign Flowy Loading Gallery",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = shellPalette.textPrimary,
+                                        maxLines = if (stackHomeCardBadges) 3 else 2,
+                                        softWrap = true,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "6 Live Artistic Waiting States · Aurora · Sumi · Wax · Orrery · 0 B",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = shellPalette.textSecondary,
+                                        maxLines = if (stackHomeCardBadges) 3 else 2,
+                                        softWrap = true,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (!stackHomeCardBadges) {
+                                    HonestStatusBadge("6 STATES", HonestStatusLevel.VERIFIED)
+                                }
+                            }
+                            if (stackHomeCardBadges) {
+                                HonestStatusBadge("6 STATES", HonestStatusLevel.VERIFIED)
+                            }
                         }
                     }
                 }
 
                 // Wave 6C: Nano Banana 3 Flashy Horological Kinetic Wait-Screen Studio entry card
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
-                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
-                    shape = RoundedCornerShape(2.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("nano_banana_wait_entry_card")
-                        .clickable {
-                            onUserInteracted()
-                            initialNanoBananaScene = NanoBananaWaitScene.KALEIDO_FOX_WAX_PRESS_DAY
-                            showNanoBananaWaitSheet = true
-                        }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                if (showNanoBananaCard) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = shellPalette.panel),
+                        border = BorderStroke(1.dp, shellPalette.hairline),
+                        shape = RoundedCornerShape(2.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("nano_banana_wait_entry_card")
+                            .clickable {
+                                onUserInteracted()
+                                initialNanoBananaScene = if (globalShellTheme == SovereignGlobalShellTheme.NOCTURNE_NIGHT) {
+                                    NanoBananaWaitScene.NOCTURNE_ASTROLABE_FOX_NIGHT
+                                } else {
+                                    NanoBananaWaitScene.KALEIDO_FOX_WAX_PRESS_DAY
+                                }
+                                showNanoBananaWaitSheet = true
+                            }
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.GraphicEq,
-                            contentDescription = null,
-                            tint = accentColor,
-                            modifier = Modifier.size(22.dp)
-                        )
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Text(
-                                text = "Nano Banana Kinetic Wait-Screens",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = SelfwareColors.TextPrimary
+                            Icon(
+                                imageVector = Icons.Default.GraphicEq,
+                                contentDescription = null,
+                                tint = accentColor,
+                                modifier = Modifier.size(22.dp)
                             )
-                            Text(
-                                text = "Fox Wax-Press · Nocturne Astrolabe · Tensor Prism Chronograph",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = SelfwareColors.TextSecondary
-                            )
-                        }
-                        if (!stackHomeCardBadges) {
-                            HonestStatusBadge("120 HZ", HonestStatusLevel.VERIFIED)
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "Nano Banana Kinetic Wait-Screens",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = shellPalette.textPrimary
+                                )
+                                Text(
+                                    text = "Fox Wax-Press · Nocturne Astrolabe · Tensor Prism Chronograph",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = shellPalette.textSecondary
+                                )
+                            }
+                            if (!stackHomeCardBadges) {
+                                HonestStatusBadge("120 HZ", HonestStatusLevel.VERIFIED)
+                            }
                         }
                     }
                 }
 
                 // Wave 7A: Famous Swipe-to-Avoid Arcade & 1-Gesture Productivity Studio entry card
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
-                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
-                    shape = RoundedCornerShape(2.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("swipe_arcade_entry_card")
-                        .clickable {
-                            onUserInteracted()
-                            initialSwipeArcadeMode = KaleidoEditionMode.ARCHIVAL_DAY
-                            showSwipeArcadeSheet = true
-                        }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                if (showSwipeArcadeCard) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = shellPalette.panel),
+                        border = BorderStroke(1.dp, shellPalette.hairline),
+                        shape = RoundedCornerShape(2.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("swipe_arcade_entry_card")
+                            .clickable {
+                                onUserInteracted()
+                                initialSwipeArcadeMode = activePersistedFolioMode()
+                                showSwipeArcadeSheet = true
+                            }
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.GraphicEq,
-                            contentDescription = null,
-                            tint = accentColor,
-                            modifier = Modifier.size(22.dp)
-                        )
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Text(
-                                text = "Swipe-Arcade & 1-Gesture Productivity",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = SelfwareColors.TextPrimary
+                            Icon(
+                                imageVector = Icons.Default.GraphicEq,
+                                contentDescription = null,
+                                tint = accentColor,
+                                modifier = Modifier.size(22.dp)
                             )
-                            Text(
-                                text = "Fox Lane Dodge · Vellum 2048 · Inbox Zero 4-Way Triage · FSRS",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = SelfwareColors.TextSecondary
-                            )
-                        }
-                        if (!stackHomeCardBadges) {
-                            HonestStatusBadge("8 APPS", HonestStatusLevel.VERIFIED)
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "Swipe-Arcade & 1-Gesture Productivity",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = shellPalette.textPrimary
+                                )
+                                Text(
+                                    text = "Fox Lane Dodge · Vellum 2048 · Inbox Zero 4-Way Triage · FSRS",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = shellPalette.textSecondary
+                                )
+                            }
+                            if (!stackHomeCardBadges) {
+                                HonestStatusBadge("8 APPS", HonestStatusLevel.VERIFIED)
+                            }
                         }
                     }
                 }
 
                 // Wave 7B: Top-Charts Widgets, Micro-Productivity & Innovative-UI Studio entry card
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
-                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
-                    shape = RoundedCornerShape(2.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("top_charts_widgets_entry_card")
-                        .clickable {
-                            onUserInteracted()
-                            initialTopChartsMode = KaleidoEditionMode.ARCHIVAL_DAY
-                            showTopChartsSheet = true
-                        }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                if (showTopChartsCard) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = shellPalette.panel),
+                        border = BorderStroke(1.dp, shellPalette.hairline),
+                        shape = RoundedCornerShape(2.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("top_charts_widgets_entry_card")
+                            .clickable {
+                                onUserInteracted()
+                                initialTopChartsMode = activePersistedFolioMode()
+                                showTopChartsSheet = true
+                            }
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Shield,
-                            contentDescription = null,
-                            tint = accentColor,
-                            modifier = Modifier.size(22.dp)
-                        )
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Text(
-                                text = "Top-Charts Widgets & Micro-Productivity",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = SelfwareColors.TextPrimary
+                            Icon(
+                                imageVector = Icons.Default.Shield,
+                                contentDescription = null,
+                                tint = accentColor,
+                                modifier = Modifier.size(22.dp)
                             )
-                            Text(
-                                text = "Widgy Bento · Drafts 0ms · Mononote · Things 3 + · One Sec · PQ PDF",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = SelfwareColors.TextSecondary
-                            )
-                        }
-                        if (!stackHomeCardBadges) {
-                            HonestStatusBadge("16 APPS", HonestStatusLevel.VERIFIED)
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "Top-Charts Widgets & Micro-Productivity",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = shellPalette.textPrimary
+                                )
+                                Text(
+                                    text = "Widgy Bento · Drafts 0ms · Mononote · Things 3 + · One Sec · PQ PDF",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = shellPalette.textSecondary
+                                )
+                            }
+                            if (!stackHomeCardBadges) {
+                                HonestStatusBadge("16 APPS", HonestStatusLevel.VERIFIED)
+                            }
                         }
                     }
                 }
 
                 // Wave 8: Sovereign Phi Policy Meta-Agent & Lean #35 Simplex Governor HUD entry card
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
-                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
-                    shape = RoundedCornerShape(2.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("phi_meta_agent_entry_card")
-                        .clickable {
-                            onUserInteracted()
-                            initialPhiMetaMode = KaleidoEditionMode.ARCHIVAL_DAY
-                            showPhiMetaAgentSheet = true
-                        }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                if (showPhiMetaCard) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = shellPalette.panel),
+                        border = BorderStroke(1.dp, shellPalette.hairline),
+                        shape = RoundedCornerShape(2.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("phi_meta_agent_entry_card")
+                            .clickable {
+                                onUserInteracted()
+                                initialPhiMetaMode = activePersistedFolioMode()
+                                showPhiMetaAgentSheet = true
+                            }
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Shield,
-                            contentDescription = null,
-                            tint = accentColor,
-                            modifier = Modifier.size(22.dp)
-                        )
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Text(
-                                text = "Phi Policy Meta-Agent & Simplex Shield",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = SelfwareColors.TextPrimary
+                            Icon(
+                                imageVector = Icons.Default.Shield,
+                                contentDescription = null,
+                                tint = accentColor,
+                                modifier = Modifier.size(22.dp)
                             )
-                            Text(
-                                text = "0-Token VoC · 18-LoRA Subspace · Portfolio Hibernate · <16KiB Bandit",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = SelfwareColors.TextSecondary
-                            )
-                        }
-                        if (!stackHomeCardBadges) {
-                            HonestStatusBadge("LEAN #35", HonestStatusLevel.VERIFIED)
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "Phi Policy Meta-Agent & Simplex Shield",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = shellPalette.textPrimary
+                                )
+                                Text(
+                                    text = "0-Token VoC · 18-LoRA Subspace · Portfolio Hibernate · <16KiB Bandit",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = shellPalette.textSecondary
+                                )
+                            }
+                            if (!stackHomeCardBadges) {
+                                HonestStatusBadge("LEAN #35", HonestStatusLevel.VERIFIED)
+                            }
                         }
                     }
                 }
 
                 // Wave 16: Sovereign LAN P2P Mesh & Cross-Device Micro-Apps Studio entry card
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
-                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
-                    shape = RoundedCornerShape(2.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag(SovereignLanMeshConstants.OPEN_SOVEREIGN_LAN_MESH_STUDIO)
-                        .clickable {
-                            onUserInteracted()
-                            initialSovereignLanMeshMode = KaleidoEditionMode.ARCHIVAL_DAY
-                            showSovereignLanMeshSheet = true
-                        }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                if (showLanMeshCard) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = shellPalette.panel),
+                        border = BorderStroke(1.dp, shellPalette.hairline),
+                        shape = RoundedCornerShape(2.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag(SovereignLanMeshConstants.OPEN_SOVEREIGN_LAN_MESH_STUDIO)
+                            .clickable {
+                                onUserInteracted()
+                                initialSovereignLanMeshMode = activePersistedFolioMode()
+                                showSovereignLanMeshSheet = true
+                            }
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Shield,
-                            contentDescription = null,
-                            tint = accentColor,
-                            modifier = Modifier.size(22.dp)
-                        )
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Text(
-                                text = "Sovereign LAN P2P Mesh & Cross-Device Studio",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = SelfwareColors.TextPrimary
+                            Icon(
+                                imageVector = Icons.Default.Shield,
+                                contentDescription = null,
+                                tint = accentColor,
+                                modifier = Modifier.size(22.dp)
                             )
-                            Text(
-                                text = "ML-KEM-768 SAS · Airlock Drop · Duo CRDT · <150ms Silicon Booster",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = SelfwareColors.TextSecondary
-                            )
-                        }
-                        if (!stackHomeCardBadges) {
-                            HonestStatusBadge("0 B WAN", HonestStatusLevel.VERIFIED)
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "Sovereign LAN P2P Mesh & Cross-Device Studio",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = shellPalette.textPrimary
+                                )
+                                Text(
+                                    text = "ML-KEM-768 SAS · Airlock Drop · Duo CRDT · <150ms Silicon Booster",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = shellPalette.textSecondary
+                                )
+                            }
+                            if (!stackHomeCardBadges) {
+                                HonestStatusBadge("0 B WAN", HonestStatusLevel.VERIFIED)
+                            }
                         }
                     }
                 }
 
                 // Wave 17: Composable Component Studio (16 Modules across Workflows, Reminders, Productivity, General Charts)
-                ComposableComponentLauncherCard(
-                    accentColor = accentColor,
-                    containerColor = SelfwareColors.Panel,
-                    borderColor = SelfwareColors.Hairline,
-                    titleColor = SelfwareColors.TextPrimary,
-                    subtitleColor = SelfwareColors.TextSecondary,
-                    stackBadgeVertically = stackHomeCardBadges,
-                    onClick = {
-                        onUserInteracted()
-                        initialComposableStudioMode = KaleidoEditionMode.ARCHIVAL_DAY
-                        showComposableStudioSheet = true
-                    }
-                )
+                if (showComposableStudioCard) {
+                    ComposableComponentLauncherCard(
+                        accentColor = accentColor,
+                        containerColor = shellPalette.panel,
+                        borderColor = shellPalette.hairline,
+                        titleColor = shellPalette.textPrimary,
+                        subtitleColor = shellPalette.textSecondary,
+                        stackBadgeVertically = stackHomeCardBadges,
+                        onClick = {
+                            onUserInteracted()
+                            initialComposableStudioMode = activePersistedFolioMode()
+                            showComposableStudioSheet = true
+                        }
+                    )
+                }
 
-                // 1-Tap Unified Studio Navigation Cards (all 4 newest studios wired into main shell)
-                UnifiedStudioSwitcherSection(
-                    availableWidthDp = viewportMetrics.safeContentWidthDp(),
-                    accentColor = accentColor,
-                    onSelectStudio = onOpenStudioRoute
-                )
+                // 1-Tap Unified Studio Navigation Cards (default "All Studios" keeps full UnifiedStudioSwitcherSection mounted)
+                if (selectedStudioCategory == ShellStudioCategory.ALL && studioSearchQuery.isBlank()) {
+                    UnifiedStudioSwitcherSection(
+                        availableWidthDp = viewportMetrics.safeContentWidthDp(),
+                        accentColor = accentColor,
+                        onSelectStudio = onOpenStudioRoute
+                    )
+                } else if (filteredUnifiedRoutes.isNotEmpty()) {
+                    val studioCols = FullPixelSpatialLayout.resolveBentoColumns(
+                        availableWidthDp = viewportMetrics.safeContentWidthDp(),
+                        fontScale = LocalDensity.current.fontScale,
+                        maxColumns = 2
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("unified_studio_switcher_section"),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "SOVEREIGN STUDIOS · 1-TAP",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = shellPalette.textMuted,
+                            maxLines = 2,
+                            softWrap = true
+                        )
+                        filteredUnifiedRoutes.chunked(studioCols).forEach { rowRoutes ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                rowRoutes.forEach { route ->
+                                    UnifiedStudioSwitcherCard(
+                                        route = route,
+                                        accentColor = accentColor,
+                                        onClick = { onOpenStudioRoute(route) },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                if (rowRoutes.size < studioCols) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+                }
 
                 // Sovereign Medical Mini-App Templates Section (all 6 templates + >= 8 GB MedGemma vs 4 GB fallback routing)
                 if (medicalTemplates.isNotEmpty()) {
@@ -3300,8 +3818,108 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         text = msg,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 12.sp,
-                        color = if (lastOperationFailed) HonestStatusLevel.BLOCKED.textColor() else SelfwareColors.TextSecondary
+                        color = if (lastOperationFailed) HonestStatusLevel.BLOCKED.textColor() else shellPalette.textSecondary
                     )
+                }
+            }
+
+            // Sticky 48dp+ M3 Studio Search & Category Filter Ribbon when scrolled past the inline directory header
+            if (isStickyStudioBarVisible) {
+                Surface(
+                    color = shellPalette.panel.copy(alpha = 0.97f),
+                    contentColor = shellPalette.textPrimary,
+                    border = BorderStroke(1.dp, shellPalette.hairline),
+                    shadowElevation = 6.dp,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .widthIn(max = 720.dp)
+                        .fillMaxWidth()
+                        .padding(
+                            start = (sa.leading + 12f).dp,
+                            end = (sa.trailing + 12f).dp,
+                            top = 4.dp
+                        )
+                        .clip(RoundedCornerShape(12.dp))
+                        .testTag("unified_studio_sticky_filter_bar")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(
+                            onClick = {
+                                onUserInteracted()
+                                heroCoroutineScope.launch {
+                                    heroScrollState.animateScrollTo(filterBarTopInScrollPx)
+                                    runCatching { searchFocusRequester.requestFocus() }
+                                }
+                            },
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("sticky_studio_jump_search_btn")
+                                .semantics { contentDescription = "Jump to Studio Search" }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Search,
+                                contentDescription = null,
+                                tint = accentColor
+                            )
+                        }
+                        ShellStudioCategory.entries.forEach { cat ->
+                            val selected = selectedStudioCategory == cat
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    onUserInteracted()
+                                    selectedStudioCategory = cat
+                                },
+                                label = {
+                                    Text(
+                                        text = cat.displayLabel,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                                        fontSize = 12.sp
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = shellPalette.panelAlt,
+                                    labelColor = shellPalette.textPrimary,
+                                    selectedContainerColor = accentColor,
+                                    selectedLabelColor = design.selfware.substrate.ui.contrastContentColor(accentColor)
+                                ),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .m3TouchTarget()
+                                    .testTag("sticky_${cat.chipTestTag}")
+                            )
+                        }
+                        FilterChip(
+                            selected = showLoadingGallerySheet,
+                            onClick = {
+                                onUserInteracted()
+                                previewLoadingCanvasStyle = null
+                                showLoadingGallerySheet = true
+                            },
+                            label = {
+                                Text(
+                                    text = "Flowy Gallery",
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 12.sp
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = shellPalette.panelAlt,
+                                labelColor = shellPalette.textPrimary
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .m3TouchTarget()
+                                .testTag("sticky_open_flowy_loading_gallery_btn")
+                        )
+                    }
                 }
             }
         }
@@ -4454,9 +5072,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         activeWorkspaceId?.let { put("active_workspace_id", it) }
         put("installed_app_count", apps.size)
         put("air_gap_hard_lock", airGapHardLock)
-        val isDarkUi = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-            Configuration.UI_MODE_NIGHT_YES
+        val isDarkUi = globalShellTheme.isDarkSurface
         put("dark_mode", isDarkUi)
+        put("global_shell_theme", globalShellTheme.prefValue)
         put("thermal_level", thermalLevel.label.lowercase(Locale.US))
     }.toString()
 
@@ -4573,6 +5191,12 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         statusMessage = "Cryptographically shredded ${receipt.identityFilesShredded} PQ identity file(s) & hardware keys (0 B cloud)."
                     }
                     receipt
+                }
+            },
+            onScanOfflineQr = { onScanned ->
+                runOnUiThread {
+                    activeOfflineQrScanCallback = onScanned
+                    statusMessage = "Offline Shamir / SWPQP1 QR airlock importer opened (0 B cloud)."
                 }
             }
         )
@@ -5196,6 +5820,14 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 applicationFlags = flags
             )
         }
+        @Suppress("DEPRECATION")
+        val rawGateExtra = intent?.extras?.get(EXTRA_SEED_HARDENED_GATE_QA)
+        if (rawGateExtra != null) {
+            seedHardenedGateQaFixture = resolveControlPreviewIntentFlag(
+                rawValue = rawGateExtra,
+                applicationFlags = flags
+            )
+        }
     }
 
     private fun buildLiveVaultCheckpoints(bundles: List<MicroAppBundle>): List<FrostCheckpointEntry> =
@@ -5424,6 +6056,50 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         const val EXTRA_OPEN_MODELS_SHEET = "selfware_open_models_sheet"
         const val EXTRA_OPEN_PRIVACY_SHEET = "selfware_open_privacy_sheet"
         const val EXTRA_OPEN_STUDIO_ROUTE = "open_studio_route"
+        const val EXTRA_GLOBAL_THEME = "selfware_global_theme"
+        const val EXTRA_SEED_HARDENED_GATE_QA = "selfware_seed_hardened_gate_qa"
+
+        enum class ShellStudioCategory(
+            val wireId: String,
+            val displayLabel: String,
+            val chipTestTag: String
+        ) {
+            ALL("all", "All Studios", "studio_filter_chip_all"),
+            CORE_SECURITY("core_security", "Core & Security", "studio_filter_chip_core_security"),
+            APP_FORGE_PRODUCTIVITY("app_forge_productivity", "App Forge & Productivity", "studio_filter_chip_app_forge_productivity"),
+            MODELS_LABS("models_labs", "Models & Labs", "studio_filter_chip_models_labs")
+        }
+
+        internal fun categoryForUnifiedStudioRoute(route: UnifiedStudioRoute): ShellStudioCategory = when (route) {
+            UnifiedStudioRoute.PQ_WALLET_PERCOLATOR_PUBLISH,
+            UnifiedStudioRoute.HARDWARE_SETUP_HUMAN_PQ,
+            UnifiedStudioRoute.DEEP_ASSISTANT_MIGRATIONS -> ShellStudioCategory.CORE_SECURITY
+            UnifiedStudioRoute.LIVE_UI_SCULPTOR,
+            UnifiedStudioRoute.MARKDOWN_CONTEXT_WORKSPACE,
+            UnifiedStudioRoute.AUTOMATION_DATAFLOW,
+            UnifiedStudioRoute.SOVEREIGN_SAAS_COWORK -> ShellStudioCategory.APP_FORGE_PRODUCTIVITY
+            UnifiedStudioRoute.HEARTBEAT_PIPELINE_SYNERGY,
+            UnifiedStudioRoute.VISION_SELF_MAINTENANCE,
+            UnifiedStudioRoute.HARDWARE_EXPERIMENT_LAB -> ShellStudioCategory.MODELS_LABS
+        }
+
+        internal fun matchesStudioDirectoryFilter(
+            selectedCategory: ShellStudioCategory,
+            searchQuery: String,
+            cardCategory: ShellStudioCategory,
+            searchableText: String
+        ): Boolean {
+            if (selectedCategory != ShellStudioCategory.ALL && selectedCategory != cardCategory) {
+                return false
+            }
+            val q = searchQuery.trim()
+            if (q.isEmpty()) return true
+            val normalizedBlob = searchableText.lowercase(Locale.US)
+            return q.lowercase(Locale.US)
+                .split(Regex("\\s+"))
+                .filter { it.isNotEmpty() }
+                .all { token -> normalizedBlob.contains(token) }
+        }
 
         private const val HARDENED_GATE_DIFF_PREVIEW = """@@ -41,4 +41,4 @@
 -    conn.instanceFollowRedirects = true

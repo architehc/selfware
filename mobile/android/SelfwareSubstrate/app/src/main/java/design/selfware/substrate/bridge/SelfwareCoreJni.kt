@@ -732,6 +732,177 @@ object SelfwareCoreJni {
     @JvmStatic
     external fun nativeDecideRemoteApproval(handle: Long, decisionRequestJsonUtf8: String): String?
 
+    /** Maps to `sw_mobile_voice_command_with_context_v2(...)`. */
+    @JvmStatic
+    external fun nativeVoiceCommandWithContextV2(
+        handle: Long,
+        transcriptUtf8: String,
+        activeAppIdUtf8: String?,
+        activeWsIdUtf8: String?,
+        uxContextJsonUtf8: String?,
+        visionDigestJsonUtf8: String?,
+        callback: TokenStreamCallback?
+    ): String?
+
+    /** Maps to `sw_mobile_package_workspace_zip_json(handle, request_json_utf8)`. */
+    @JvmStatic
+    external fun nativePackageWorkspaceZipJson(handle: Long, requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_inspect_workspace_zip_json(zip_path_utf8)`. */
+    @JvmStatic
+    external fun nativeInspectWorkspaceZipJson(zipPathUtf8: String): String?
+
+    /** Maps to `sw_mobile_vfs_retrieve_and_verify_json(handle, request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeVfsRetrieveAndVerifyJson(handle: Long, requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_audit_layout_guidelines_json(request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeAuditLayoutGuidelinesJson(requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_list_app_archetypes_json(family_filter_or_null)`. */
+    @JvmStatic
+    external fun nativeListAppArchetypesJson(familyFilterOrNull: String?): String?
+
+    /** Maps to `sw_mobile_recall_app_archetype_json(handle, request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeRecallAppArchetypeJson(handle: Long, requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_sculpt_ui_surface_json(handle, request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeSculptUiSurfaceJson(handle: Long, requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_apply_one_click_suggestion_json(handle, request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeApplyOneClickSuggestionJson(handle: Long, requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_validate_ui_oracle_json(request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeValidateUiOracleJson(requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_markdown_context_roundtrip_json(request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeMarkdownContextRoundtripJson(requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_export_sanitized_blueprint_json(request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeExportSanitizedBlueprintJson(requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_sacred_space_disclaimer_json()`. */
+    @JvmStatic
+    external fun nativeSacredSpaceDisclaimerJson(): String?
+
+    /** Maps to `sw_mobile_permission_guide_json(handle, task_utf8)`. */
+    @JvmStatic
+    external fun nativePermissionGuideJson(handle: Long, taskUtf8: String): String?
+
+    /** Maps to `sw_mobile_permission_cards_json(handle)`. */
+    @JvmStatic
+    external fun nativePermissionCardsJson(handle: Long): String?
+
+    /** Maps to `sw_mobile_vault_migration_status_json(handle)`. */
+    @JvmStatic
+    external fun nativeVaultMigrationStatusJson(handle: Long): String?
+
+    /** Maps to `sw_mobile_assistant_turn_json(handle, request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeAssistantTurnJson(handle: Long, requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_assistant_thread_json(handle, request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeAssistantThreadJson(handle: Long, requestJsonUtf8: String?): String?
+
+    /** Maps to `sw_mobile_assistant_burn_thread_json(handle, thread_id_utf8)`. */
+    @JvmStatic
+    external fun nativeAssistantBurnThreadJson(handle: Long, threadIdUtf8: String?): String?
+
+    /** Maps to `sw_mobile_ble_comovement_score_json(request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeBleComovementScoreJson(requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_readonly_nfc_checkpoint_json(request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeReadonlyNfcCheckpointJson(requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_rolling_shutter_pwm_json(request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeRollingShutterPwmJson(requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_low_ram_survival_plan_json(request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeLowRamSurvivalPlanJson(requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_acoustic_pomodoro_masker_json(request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeAcousticPomodoroMaskerJson(requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_swpqp1_qr_roundtrip_verify_json(request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeSwpqp1QrRoundtripVerifyJson(requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_dark_pattern_roachtel_shield_json(request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeDarkPatternRoachtelShieldJson(requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_ultrasonic_48khz_beacon_shield_json(request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeUltrasonic48khzBeaconShieldJson(requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_baro_mains_storm_outage_kit_json(request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeBaroMainsStormOutageKitJson(requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_non_nfc_tablet_qr_care_checkin_json(request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeNonNfcTabletQrCareCheckinJson(requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_imu_mag_bearing_inspector_json(request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeImuMagBearingInspectorJson(requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_discover_and_probe_endpoints_json(request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeDiscoverAndProbeEndpointsJson(requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_spawn_local_inference_stack_json(request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeSpawnLocalInferenceStackJson(requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_connect_openrouter_catalog_json(request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeConnectOpenRouterCatalogJson(requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_configure_and_register_endpoint_json(request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeConfigureAndRegisterEndpointJson(requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_bind_workload_routing_matrix_json(request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeBindWorkloadRoutingMatrixJson(requestJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_verify_endpoint_doctor_and_failover_json(request_json_utf8)`. */
+    @JvmStatic
+    external fun nativeVerifyEndpointDoctorAndFailoverJson(requestJsonUtf8: String): String?
+
+    /**
+     * Stateless Sacred-Space disclaimer fetch via `sw_mobile_sacred_space_disclaimer_json` when JNI
+     * is loaded, falling back deterministically when native libraries are absent in JVM tests (`P1-2`).
+     */
+    fun sacredSpaceDisclaimerOrFallback(): SacredSpaceDisclaimerBridgeModel {
+        if (!isLoaded) {
+            return SacredSpaceDisclaimerBridgeModel.deterministicFallback()
+        }
+        return try {
+            val raw = nativeSacredSpaceDisclaimerJson()
+                ?: return SacredSpaceDisclaimerBridgeModel.deterministicFallback()
+            SelfwareDeepAssistantJniParser.parseSacredSpaceDisclaimer(raw)
+        } catch (_: UnsatisfiedLinkError) {
+            SacredSpaceDisclaimerBridgeModel.deterministicFallback()
+        } catch (_: Throwable) {
+            SacredSpaceDisclaimerBridgeModel.deterministicFallback()
+        }
+    }
+
     /** Safe lock-free Kotlin wrapper cancelling any active native operation on [handle] (`P1 #5`). */
     fun cancelActiveOperation(handle: Long): Boolean {
         if (!isLoaded || handle == 0L) return false
@@ -1767,6 +1938,7 @@ class SelfwareSubstrateClient private constructor(
             check(handle != 0L) { "sw_mobile_init returned null handle (0)." }
             urgentRawHandle = handle
             AirGapTransferPolicyController.global.registerNativeHandle(handle)
+            registerActiveLiveClient(this)
         } else {
             check(SelfwareCoreJni.isLoaded) {
                 "Native Rust core libselfware_mobile.so is not loaded: ${SelfwareCoreJni.loadError}"
@@ -1788,6 +1960,7 @@ class SelfwareSubstrateClient private constructor(
                 check(handle != 0L) { "sw_mobile_init returned null handle (0)." }
                 urgentRawHandle = handle
                 AirGapTransferPolicyController.global.registerNativeHandle(handle)
+                registerActiveLiveClient(this)
             } finally {
                 provisioned.zeroize()
             }
@@ -2747,6 +2920,7 @@ class SelfwareSubstrateClient private constructor(
             handle = nextHandle
             urgentRawHandle = nextHandle
             AirGapTransferPolicyController.global.registerNativeHandle(nextHandle)
+            registerActiveLiveClient(this)
             strongBoxBacked = provisioned.strongBoxBacked
             keyProvenance = provisioned.provenance
             keystoreSecurityLevel = provisioned.securityLevel
@@ -3462,7 +3636,441 @@ class SelfwareSubstrateClient private constructor(
         return JSONObject(raw)
     }
 
+    // MARK: - Full 146-Symbol JNI Parity Wrappers (`P1-2`)
+
+    /** Runs context-grounded Voice Morph via `sw_mobile_voice_command_with_context_v2`. */
+    fun voiceCommandWithContextV2(
+        transcript: String,
+        activeAppId: String? = null,
+        activeWorkspaceId: String? = null,
+        uxContextJson: String? = null,
+        visionDigestJson: String? = null,
+        onToken: ((String) -> Boolean)? = null
+    ): VoiceCommandResult = ensureVaultProvisionedForWriteLocked(
+        isSuccess = { it.ok }
+    ) { h ->
+        val opToken = nextOpSeq.getAndIncrement()
+        val cancelFlag = AtomicBoolean(false)
+        activeCallbacks[opToken] = cancelFlag
+        try {
+            val callback = TokenStreamCallback { token ->
+                if (cancelFlag.get()) {
+                    false
+                } else {
+                    val keepGoing = onToken?.invoke(token) ?: true
+                    if (!keepGoing) cancelFlag.set(true)
+                    keepGoing && !cancelFlag.get()
+                }
+            }
+            val json = SelfwareCoreJni.nativeVoiceCommandWithContextV2(
+                handle = h,
+                transcriptUtf8 = transcript,
+                activeAppIdUtf8 = activeAppId?.takeIf { it.isNotEmpty() },
+                activeWsIdUtf8 = activeWorkspaceId?.takeIf { it.isNotEmpty() },
+                uxContextJsonUtf8 = uxContextJson?.takeIf { it.isNotEmpty() },
+                visionDigestJsonUtf8 = visionDigestJson?.takeIf { it.isNotEmpty() },
+                callback = callback
+            ) ?: error("sw_mobile_voice_command_with_context_v2 returned null")
+            recordRuntimeOpGenFromJson(json)
+            if (cancelFlag.get()) {
+                throw CancellationException("Voice command cancelled")
+            }
+            val result = SelfwareJsonParser.parseVoiceCommandResult(json)
+            if (!result.ok && !result.error.isNullOrEmpty()) {
+                if (result.error.contains("cancel", ignoreCase = true)) {
+                    throw CancellationException(result.error)
+                }
+                throw IllegalStateException(result.error)
+            }
+            result
+        } finally {
+            activeCallbacks.remove(opToken)
+        }
+    }
+
+    /** Packages a local `WorkspaceScm` workspace into a DLP-scrubbed, optionally `ML-DSA-65` signed `.zip` (`0 B` egress). */
+    fun packageWorkspaceZipJson(requestJson: String): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativePackageWorkspaceZipJson(h, requestJson)
+            ?: error("sw_mobile_package_workspace_zip_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Safely inspects a `.zip` workspace Central Directory without extracting (`0 B` egress). */
+    fun inspectWorkspaceZipJson(zipPath: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeInspectWorkspaceZipJson(zipPath)
+            ?: error("sw_mobile_inspect_workspace_zip_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Executes Sovereign VFS viewer classification, grounded BM25 retrieval, or citation/numeric verification (`0 B` egress). */
+    fun vfsRetrieveAndVerifyJson(requestJson: String): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeVfsRetrieveAndVerifyJson(h, requestJson)
+            ?: error("sw_mobile_vfs_retrieve_and_verify_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Audits a declarative `MicroAppBundle` or rendered viewport snapshot against WCAG/HIG/Material 3 guidelines (`0 B` egress). */
+    fun auditLayoutGuidelinesJson(requestJson: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeAuditLayoutGuidelinesJson(requestJson)
+            ?: error("sw_mobile_audit_layout_guidelines_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Lists all 100 canonical parametric app archetypes (or filters by family when [familyFilter] is non-null; `0 B` egress). */
+    fun listAppArchetypesJson(familyFilter: String? = null): JSONObject {
+        val raw = SelfwareCoreJni.nativeListAppArchetypesJson(familyFilter?.takeIf { it.isNotBlank() })
+            ?: error("sw_mobile_list_app_archetypes_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Instantiates a canonical parametric app archetype with OKLCH WCAG-verified tokens and UI oracle report (`0 B` egress). */
+    fun recallAppArchetypeJson(requestJson: String): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeRecallAppArchetypeJson(h, requestJson)
+            ?: error("sw_mobile_recall_app_archetype_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Applies live `< 2 ms` deterministic semantic UI sculpting with OKLCH WCAG solving and Undo history (`0 B` egress). */
+    fun sculptUiSurfaceJson(requestJson: String): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeSculptUiSurfaceJson(h, requestJson)
+            ?: error("sw_mobile_sculpt_ui_surface_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Executes a pre-compiled 1-click suggestion chip in `< 2 ms` with zero LLM round-trip (`0 B` egress). */
+    fun applyOneClickSuggestionJson(requestJson: String): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeApplyOneClickSuggestionJson(h, requestJson)
+            ?: error("sw_mobile_apply_one_click_suggestion_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Runs the headless 5-viewport Stage 1–3 UI Validation Oracle across all 4 WCAG themes (`0 B` egress). */
+    fun validateUiOracleJson(requestJson: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeValidateUiOracleJson(requestJson)
+            ?: error("sw_mobile_validate_ui_oracle_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Round-trips, verifies, taint-partitions, and canonicalizes 4-File Sovereign Markdown Context documents (`0 B` egress). */
+    fun markdownContextRoundtripJson(requestJson: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeMarkdownContextRoundtripJson(requestJson)
+            ?: error("sw_mobile_markdown_context_roundtrip_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Exports a Bubble-Safe DLP-scrubbed Markdown Context blueprint requiring explicit user consent (`0 B` egress). */
+    fun exportSanitizedBlueprintJson(requestJson: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeExportSanitizedBlueprintJson(requestJson)
+            ?: error("sw_mobile_export_sanitized_blueprint_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Returns raw JSON from `sw_mobile_sacred_space_disclaimer_json` (`0 B` egress). */
+    fun sacredSpaceDisclaimerJson(): JSONObject {
+        val raw = SelfwareCoreJni.nativeSacredSpaceDisclaimerJson()
+            ?: error("sw_mobile_sacred_space_disclaimer_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Typed wrapper returning the live Rust Sacred-Space disclaimer payload (`0 B` egress). */
+    fun sacredSpaceDisclaimer(): SacredSpaceDisclaimerBridgeModel {
+        if (!SelfwareCoreJni.isLoaded) {
+            return SacredSpaceDisclaimerBridgeModel.deterministicFallback()
+        }
+        val raw = SelfwareCoreJni.nativeSacredSpaceDisclaimerJson()
+            ?: error("sw_mobile_sacred_space_disclaimer_json returned null")
+        return SelfwareDeepAssistantJniParser.parseSacredSpaceDisclaimer(raw)
+    }
+
+    /** Returns raw JSON from `sw_mobile_permission_guide_json` for [task] (`0 B` egress). */
+    fun permissionGuideJson(task: String): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativePermissionGuideJson(h, task)
+            ?: error("sw_mobile_permission_guide_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Typed wrapper returning plain-language permission guide entries matched by Rust for [task] (`0 B` egress). */
+    fun permissionGuide(
+        task: String,
+        isSeekerDevice: Boolean = false,
+        airGapLocked: Boolean = (privacyMode == PrivacyMode.SOVEREIGN_DEVICE_ONLY)
+    ): List<PlainLanguagePermissionGuideEntry> = withHandle { h ->
+        val raw = SelfwareCoreJni.nativePermissionGuideJson(h, task)
+            ?: error("sw_mobile_permission_guide_json returned null")
+        SelfwareDeepAssistantJniParser.parsePermissionGuideEntries(
+            rawJson = raw,
+            isSeekerDevice = isSeekerDevice,
+            airGapLocked = airGapLocked
+        )
+    }
+
+    /** Returns raw JSON from `sw_mobile_permission_cards_json` for all 12 hardware interfaces (`0 B` egress). */
+    fun permissionCardsJson(): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativePermissionCardsJson(h)
+            ?: error("sw_mobile_permission_cards_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Typed wrapper merging the 12 live Rust peripheral permission cards with the 4 sovereign flow guides (`0 B` egress). */
+    fun permissionCards(
+        isSeekerDevice: Boolean = false,
+        airGapLocked: Boolean = (privacyMode == PrivacyMode.SOVEREIGN_DEVICE_ONLY)
+    ): List<PlainLanguagePermissionGuideEntry> = withHandle { h ->
+        val raw = SelfwareCoreJni.nativePermissionCardsJson(h)
+            ?: error("sw_mobile_permission_cards_json returned null")
+        SelfwareDeepAssistantJniParser.parseMerged16PermissionGuides(
+            rawJson = raw,
+            isSeekerDevice = isSeekerDevice,
+            airGapLocked = airGapLocked
+        )
+    }
+
+    /** Returns raw JSON from `sw_mobile_vault_migration_status_json` (`0 B` egress). */
+    fun vaultMigrationStatusJson(): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeVaultMigrationStatusJson(h)
+            ?: error("sw_mobile_vault_migration_status_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Typed wrapper returning live `VaultManifest` v2 health, key epoch, migration report, and quarantine state (`0 B` egress). */
+    fun vaultMigrationStatus(
+        baseState: VaultMigrationAndRotationState = VaultMigrationAndRotationEngine.sampleCurrentV2State()
+    ): VaultMigrationAndRotationState = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeVaultMigrationStatusJson(h)
+            ?: error("sw_mobile_vault_migration_status_json returned null")
+        SelfwareDeepAssistantJniParser.parseVaultMigrationStatus(
+            rawJson = raw,
+            baseState = baseState,
+            strongBoxBacked = strongBoxBacked
+        )
+    }
+
+    /** Returns raw JSON from `sw_mobile_assistant_turn_json` (`0 B` egress). */
+    fun assistantTurnJson(requestJson: String): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeAssistantTurnJson(h, requestJson)
+            ?: error("sw_mobile_assistant_turn_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Executes one grounded, policy-gated 8-stage Deep Assistant turn via live Rust `sw_mobile_assistant_turn_json` (`0 B` egress). */
+    fun assistantTurn(
+        request: AssistantTurnRequest,
+        session: DeepAssistantSessionState = DeepAssistantSessionState()
+    ): AssistantTurnOutcome = ensureVaultProvisionedForWriteLocked(
+        shouldProvision = (request.mode == AssistantThreadMode.ENCRYPTED_VAULT),
+        isSuccess = { true }
+    ) { h ->
+        val reqJson = SelfwareDeepAssistantJniParser.encodeAssistantTurnRequestJson(request)
+        val raw = SelfwareCoreJni.nativeAssistantTurnJson(h, reqJson)
+            ?: error("sw_mobile_assistant_turn_json returned null")
+        val parsedOutcome = SelfwareDeepAssistantJniParser.parseAssistantTurnOutcome(
+            rawJson = raw,
+            request = request,
+            session = session
+        )
+        if (parsedOutcome is AssistantTurnOutcome.Success && !parsedOutcome.envelope.bestIntentions.blocked) {
+            val threadLookupReq = JSONObject()
+                .put("op", "get")
+                .put("thread_id", parsedOutcome.envelope.threadId)
+                .put("mode", parsedOutcome.envelope.mode.wireValue)
+                .toString()
+            val threadRaw = runCatching { SelfwareCoreJni.nativeAssistantThreadJson(h, threadLookupReq) }.getOrNull()
+            val authoritativeThread = threadRaw?.let {
+                runCatching { SelfwareDeepAssistantJniParser.parseAssistantThreadResponse(it).thread }.getOrNull()
+            }
+            if (authoritativeThread != null) {
+                val syncedThread = authoritativeThread.copy(
+                    diskBytesWritten = parsedOutcome.envelope.diskBytesWritten
+                )
+                val syncedSession = when (parsedOutcome.envelope.mode) {
+                    AssistantThreadMode.ENCRYPTED_VAULT -> parsedOutcome.updatedSession.copy(
+                        encryptedThreads = parsedOutcome.updatedSession.encryptedThreads +
+                            (syncedThread.threadId to syncedThread)
+                    )
+                    AssistantThreadMode.BURNABLE -> parsedOutcome.updatedSession.copy(
+                        burnableThreads = parsedOutcome.updatedSession.burnableThreads +
+                            (syncedThread.threadId to syncedThread.copy(diskBytesWritten = 0L, persistedToVault = false))
+                    )
+                }
+                return@ensureVaultProvisionedForWriteLocked parsedOutcome.copy(updatedSession = syncedSession)
+            }
+        }
+        parsedOutcome
+    }
+
+    /** Returns raw JSON from `sw_mobile_assistant_thread_json` (`null` defaults to `{"op":"list"}`; `0 B` egress). */
+    fun assistantThreadJson(requestJson: String? = null): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeAssistantThreadJson(h, requestJson?.takeIf { it.isNotBlank() })
+            ?: error("sw_mobile_assistant_thread_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Typed wrapper listing, inspecting, creating, or deleting Deep Assistant threads via `sw_mobile_assistant_thread_json` (`0 B` egress). */
+    fun assistantThread(
+        op: String = "list",
+        threadId: String? = null,
+        mode: AssistantThreadMode = AssistantThreadMode.ENCRYPTED_VAULT,
+        activeAppId: String? = null,
+        activeWorkspaceId: String? = null,
+        scopeId: String? = null,
+        nowUnix: Long? = null
+    ): AssistantThreadBridgeResult = ensureVaultProvisionedForWriteLocked(
+        shouldProvision = (op == "create" && mode == AssistantThreadMode.ENCRYPTED_VAULT),
+        isSuccess = { it.ok }
+    ) { h ->
+        val reqJson = if (op == "list" && threadId == null) {
+            null
+        } else {
+            JSONObject().apply {
+                put("op", op)
+                put("mode", mode.wireValue)
+                threadId?.takeIf { it.isNotBlank() }?.let { put("thread_id", it) }
+                activeAppId?.takeIf { it.isNotBlank() }?.let { put("active_app_id", it) }
+                activeWorkspaceId?.takeIf { it.isNotBlank() }?.let { put("active_workspace_id", it) }
+                scopeId?.takeIf { it.isNotBlank() }?.let { put("scope_id", it) }
+                nowUnix?.takeIf { it > 0L }?.let { put("now_unix", it) }
+            }.toString()
+        }
+        val raw = SelfwareCoreJni.nativeAssistantThreadJson(h, reqJson)
+            ?: error("sw_mobile_assistant_thread_json returned null")
+        SelfwareDeepAssistantJniParser.parseAssistantThreadResponse(raw)
+    }
+
+    /** Returns raw JSON from `sw_mobile_assistant_burn_thread_json` (`null` zeroizes all burnable threads; `0 B` egress). */
+    fun assistantBurnThreadJson(threadId: String? = null): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeAssistantBurnThreadJson(h, threadId?.takeIf { it.isNotBlank() })
+            ?: error("sw_mobile_assistant_burn_thread_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Typed wrapper cryptographically burning and zeroizing a Deep Assistant thread (or all RAM-only burnable threads when [threadId] is `null`; `0 B` egress). */
+    fun assistantBurnThread(threadId: String? = null): AssistantBurnReceipt = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeAssistantBurnThreadJson(h, threadId?.takeIf { it.isNotBlank() })
+            ?: error("sw_mobile_assistant_burn_thread_json returned null")
+        SelfwareDeepAssistantJniParser.parseAssistantBurnReceipt(raw)
+    }
+
+    /** Evaluates passive BLE advertisement co-movement persistence (`0 B` egress). */
+    fun bleComovementScoreJson(requestJson: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeBleComovementScoreJson(requestJson)
+            ?: error("sw_mobile_ble_comovement_score_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Evaluates a strictly read-only NFC / optical-QR eyes-free habit checkpoint (`0 B` egress). */
+    fun readonlyNfcCheckpointJson(requestJson: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeReadonlyNfcCheckpointJson(requestJson)
+            ?: error("sw_mobile_readonly_nfc_checkpoint_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Evaluates rolling-shutter LED/OLED PWM flicker (`100..2400 Hz`) via exact DFT (`0 B` egress). */
+    fun rollingShutterPwmJson(requestJson: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeRollingShutterPwmJson(requestJson)
+            ?: error("sw_mobile_rolling_shutter_pwm_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Evaluates the hardware-honest `dg5`/`dg6` low-RAM survival plan (`0 B` egress). */
+    fun lowRamSurvivalPlanJson(requestJson: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeLowRamSurvivalPlanJson(requestJson)
+            ?: error("sw_mobile_low_ram_survival_plan_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Evaluates zero-recording `300..3400 Hz` acoustic focus masking and Pomodoro break nudges (`0 B` egress). */
+    fun acousticPomodoroMaskerJson(requestJson: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeAcousticPomodoroMaskerJson(requestJson)
+            ?: error("sw_mobile_acoustic_pomodoro_masker_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Encodes and/or verifies `SWQR1` multi-QR `SWPQP1` post-quantum (`ML-DSA-65` + salted Merkle) proofs (`0 B` egress). */
+    fun swpqp1QrRoundtripVerifyJson(requestJson: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeSwpqp1QrRoundtripVerifyJson(requestJson)
+            ?: error("sw_mobile_swpqp1_qr_roundtrip_verify_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Evaluates checkout/fine-print OCR inside `<UNTRUSTED_VISION_OCR>` for dark-pattern subscription traps (`0 B` egress). */
+    fun darkPatternRoachtelShieldJson(requestJson: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeDarkPatternRoachtelShieldJson(requestJson)
+            ?: error("sw_mobile_dark_pattern_roachtel_shield_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Evaluates `>= 44.1/48 kHz` audio for narrowband `18..22 kHz` ultrasonic beacons or DolphinAttack carriers (`0 B` egress). */
+    fun ultrasonic48khzBeaconShieldJson(requestJson: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeUltrasonic48khzBeaconShieldJson(requestJson)
+            ?: error("sw_mobile_ultrasonic_48khz_beacon_shield_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Fuses barometric `dP/dt` storm tendency with 3-axis magnetometer `50/60 Hz` AC mains-hum dropout detection (`0 B` egress). */
+    fun baroMainsStormOutageKitJson(requestJson: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeBaroMainsStormOutageKitJson(requestJson)
+            ?: error("sw_mobile_baro_mains_storm_outage_kit_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Evaluates a hardware-honest non-NFC tablet caregiver QR check-in inside `<UNTRUSTED_QR_PAYLOAD>` (`0 B` egress). */
+    fun nonNfcTabletQrCareCheckinJson(requestJson: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeNonNfcTabletQrCareCheckinJson(requestJson)
+            ?: error("sw_mobile_non_nfc_tablet_qr_care_checkin_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Fuses 3-axis contact IMU crest factor, magnetic `50/60 Hz` slip frequency, and `16 kHz` acoustic FFT bearing ratio (`0 B` egress). */
+    fun imuMagBearingInspectorJson(requestJson: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeImuMagBearingInspectorJson(requestJson)
+            ?: error("sw_mobile_imu_mag_bearing_inspector_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Classifies and scores candidate LLM endpoints with strict `EE1` per-origin API-key isolation (`0 B` egress). */
+    fun discoverAndProbeEndpointsJson(requestJson: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeDiscoverAndProbeEndpointsJson(requestJson)
+            ?: error("sw_mobile_discover_and_probe_endpoints_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Plans a hardware-aware loopback local inference stack command/config (`EE3`, `0 B` egress). */
+    fun spawnLocalInferenceStackJson(requestJson: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeSpawnLocalInferenceStackJson(requestJson)
+            ?: error("sw_mobile_spawn_local_inference_stack_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Filters the OpenRouter Zero-Data-Retention catalog with fail-closed Air-Gap enforcement (`EE2`). */
+    fun connectOpenRouterCatalogJson(requestJson: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeConnectOpenRouterCatalogJson(requestJson)
+            ?: error("sw_mobile_connect_openrouter_catalog_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Generates a validated `[models.<alias>]` TOML snippet with zero plaintext secrets (`EE4`, `0 B` egress). */
+    fun configureAndRegisterEndpointJson(requestJson: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeConfigureAndRegisterEndpointJson(requestJson)
+            ?: error("sw_mobile_configure_and_register_endpoint_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Binds verified endpoints across the 7 canonical workload slots (`EE5`, `0 B` egress). */
+    fun bindWorkloadRoutingMatrixJson(requestJson: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeBindWorkloadRoutingMatrixJson(requestJson)
+            ?: error("sw_mobile_bind_workload_routing_matrix_json returned null")
+        return JSONObject(raw)
+    }
+
+    /** Validates `llm-doctor` smoke telemetry and cycle-free offline-terminating failover chains (`EE6`, `0 B` egress). */
+    fun verifyEndpointDoctorAndFailoverJson(requestJson: String): JSONObject {
+        val raw = SelfwareCoreJni.nativeVerifyEndpointDoctorAndFailoverJson(requestJson)
+            ?: error("sw_mobile_verify_endpoint_doctor_and_failover_json returned null")
+        return JSONObject(raw)
+    }
+
     override fun close() {
+        unregisterActiveLiveClient(this)
         activeCallbacks.values.forEach { it.set(true) }
         val hUrgent = urgentRawHandle
         if (hUrgent != 0L) {
@@ -3558,6 +4166,38 @@ class SelfwareSubstrateClient private constructor(
         private val OP_GEN_JSON_REGEX = Regex(""""op_generation"\s*:\s*([0-9]+)""")
         private val LIFECYCLE_EXECUTOR = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "sw-mobile-lifecycle-io").apply { isDaemon = true }
+        }
+        private val ACTIVE_LIVE_CLIENTS = java.util.concurrent.CopyOnWriteArrayList<java.lang.ref.WeakReference<SelfwareSubstrateClient>>()
+
+        private fun registerActiveLiveClient(client: SelfwareSubstrateClient) {
+            if (client.nativePairLanNodeOverride != null) return
+            ACTIVE_LIVE_CLIENTS.removeAll { ref ->
+                val existing = ref.get()
+                existing == null || existing === client || existing.isDestroying || existing.urgentRawHandle == 0L
+            }
+            ACTIVE_LIVE_CLIENTS.add(java.lang.ref.WeakReference(client))
+        }
+
+        private fun unregisterActiveLiveClient(client: SelfwareSubstrateClient) {
+            ACTIVE_LIVE_CLIENTS.removeAll { ref ->
+                val existing = ref.get()
+                existing == null || existing === client
+            }
+        }
+
+        /**
+         * Returns the most recently initialized live [SelfwareSubstrateClient] when native JNI is loaded
+         * and the handle is open, or `null` in pure-JVM tests / unloaded previews (`P1-2`).
+         */
+        fun activeLiveClientOrNull(): SelfwareSubstrateClient? {
+            if (!SelfwareCoreJni.isLoaded) return null
+            for (i in ACTIVE_LIVE_CLIENTS.size - 1 downTo 0) {
+                val candidate = ACTIVE_LIVE_CLIENTS.getOrNull(i)?.get() ?: continue
+                if (!candidate.isDestroying && candidate.urgentRawHandle != 0L && candidate.nativePairLanNodeOverride == null) {
+                    return candidate
+                }
+            }
+            return null
         }
 
         internal fun createForJvmContractTest(
@@ -6696,6 +7336,899 @@ class DeviceMeshHubClient(
                 stagedAtMs = stagedAtMs
             )
         }
+    }
+}
+
+// ============================================================================
+// P1-2: Sacred-Space Disclaimer, Vault Migration & Deep Assistant JNI Parsers
+// ============================================================================
+
+data class SacredSpaceDisclaimerPromiseModel(
+    val id: String,
+    val title: String,
+    val summary: String,
+    val technicalGuarantee: String
+)
+
+data class SacredSpaceDisclaimerBridgeModel(
+    val headline: String,
+    val promises: List<SacredSpaceDisclaimerPromiseModel>,
+    val nonAdvisoryNotice: String,
+    val airGapDefault: Boolean,
+    val fullDisclaimerText: String,
+    val cloudEgressBytes: Long = DeepAssistantAndMigrationsConstants.STRICT_CLOUD_EGRESS_BYTES,
+    val verifiedViaRustJni: Boolean = false
+) {
+    companion object {
+        fun deterministicFallback(): SacredSpaceDisclaimerBridgeModel = SacredSpaceDisclaimerBridgeModel(
+            headline = "Your space stays sacred — private by default on your phone",
+            promises = listOf(
+                SacredSpaceDisclaimerPromiseModel(
+                    id = "zero-cloud-egress",
+                    title = "Zero cloud uploads after setup",
+                    summary = "After optional verified local AI model downloads, your voice, notes, health logs, and Micro-Apps stay on your phone with 0\u00A0B sent to cloud servers.",
+                    technicalGuarantee = "0\u00A0B post-download cloud egress in strict Air-Gap mode"
+                ),
+                SacredSpaceDisclaimerPromiseModel(
+                    id = "sacred-space-human-governed",
+                    title = "Making sure space stays sacred",
+                    summary = "Phi is a calm, human-governed local instrument — never an autonomous background agent.",
+                    technicalGuarantee = "Foreground-only sensitive sensors and fail-closed policy gating"
+                ),
+                SacredSpaceDisclaimerPromiseModel(
+                    id = "sandbox-and-hardware-boundaries",
+                    title = "Safe sandbox play with explicit real-world approval",
+                    summary = "Creative exploration runs inside an AES-256-GCM encrypted declarative Micro-App sandbox; real-world actions require explicit confirmation.",
+                    technicalGuarantee = "Declarative sandbox isolation and deny-by-default hardware policy"
+                )
+            ),
+            nonAdvisoryNotice = DeepAssistantAndMigrationsConstants.SACRED_SPACE_NON_ADVISORY_NOTICE,
+            airGapDefault = true,
+            fullDisclaimerText = DeepAssistantAndMigrationsConstants.SACRED_SPACE_NON_ADVISORY_NOTICE,
+            cloudEgressBytes = 0L,
+            verifiedViaRustJni = false
+        )
+    }
+}
+
+data class AssistantThreadSummaryBridgeModel(
+    val threadId: String,
+    val mode: AssistantThreadMode,
+    val schemaVersion: Int,
+    val turnCount: Int,
+    val createdAtUnix: Long,
+    val updatedAtUnix: Long,
+    val activeAppId: String? = null,
+    val activeWorkspaceId: String? = null,
+    val scopeId: String? = null,
+    val persistedToVault: Boolean
+)
+
+data class AssistantThreadBridgeResult(
+    val ok: Boolean,
+    val op: String,
+    val threads: List<AssistantThreadSummaryBridgeModel> = emptyList(),
+    val thread: AssistantThreadState? = null,
+    val deleted: Boolean = false,
+    val cloudEgressBytes: Long = 0L
+)
+
+internal object SelfwareDeepAssistantJniParser {
+
+    fun parseSacredSpaceDisclaimer(rawJson: String): SacredSpaceDisclaimerBridgeModel {
+        val root = JSONObject(rawJson)
+        if (root.has("ok") && !root.optBoolean("ok", true)) {
+            throw IllegalStateException(root.optString("error", "sw_mobile_sacred_space_disclaimer_json failed"))
+        }
+        val disc = root.optJSONObject("disclaimer") ?: root
+        val promisesArr = disc.optJSONArray("promises") ?: JSONArray()
+        val promises = buildList {
+            for (i in 0 until promisesArr.length()) {
+                val item = promisesArr.optJSONObject(i) ?: continue
+                add(
+                    SacredSpaceDisclaimerPromiseModel(
+                        id = item.optString("id", "pledge-$i"),
+                        title = item.optString("title", ""),
+                        summary = item.optString("summary", ""),
+                        technicalGuarantee = item.optString("technical_guarantee", "")
+                    )
+                )
+            }
+        }
+        return SacredSpaceDisclaimerBridgeModel(
+            headline = disc.optString("headline", "Your space stays sacred — private by default on your phone"),
+            promises = promises.ifEmpty { SacredSpaceDisclaimerBridgeModel.deterministicFallback().promises },
+            nonAdvisoryNotice = disc.optString(
+                "non_advisory_notice",
+                DeepAssistantAndMigrationsConstants.SACRED_SPACE_NON_ADVISORY_NOTICE
+            ),
+            airGapDefault = disc.optBoolean("air_gap_default", true),
+            fullDisclaimerText = disc.optString("full_disclaimer_text", ""),
+            cloudEgressBytes = root.optLong("cloud_egress_bytes", 0L),
+            verifiedViaRustJni = true
+        )
+    }
+
+    private fun mapAvailabilityLabelToStatus(label: String): PermissionAvailabilityStatus {
+        val lower = label.lowercase(Locale.US)
+        return when {
+            lower.contains("paused by air-gap") || lower.contains("air-gap") ->
+                PermissionAvailabilityStatus.PAUSED_BY_AIR_GAP
+            lower.contains("turned off") || lower.contains("disabled") ->
+                PermissionAvailabilityStatus.TURNED_OFF
+            lower.contains("not available") || lower.contains("absent") ->
+                PermissionAvailabilityStatus.NOT_AVAILABLE
+            lower.contains("permission") ->
+                PermissionAvailabilityStatus.NEEDS_PERMISSION
+            else -> PermissionAvailabilityStatus.READY
+        }
+    }
+
+    private fun mergeRustCardWithBaseline(
+        cardObj: JSONObject,
+        baselineByKey: Map<String, PlainLanguagePermissionGuideEntry>,
+        fallbackIndex: Int
+    ): PlainLanguagePermissionGuideEntry {
+        val key = cardObj.optString("interface_key", "").trim()
+        val baseline = baselineByKey[key]
+        val availLabel = cardObj.optString("availability_label", "")
+        val mappedAvail = if (availLabel.isNotBlank()) {
+            mapAvailabilityLabelToStatus(availLabel)
+        } else {
+            baseline?.availabilityStatus ?: PermissionAvailabilityStatus.NEEDS_PERMISSION
+        }
+        val displayTitle = cardObj.optString("display_name", "").replace('_', ' ').ifBlank {
+            baseline?.displayTitle ?: "Local Device Capability"
+        }
+        val whatReads = cardObj.optString("why_needed", "").replace('_', ' ').ifBlank {
+            baseline?.whatItReads ?: "Reads foreground device signals strictly on your phone."
+        }
+        val localBound = cardObj.optString("what_stays_local", "").replace('_', ' ').ifBlank {
+            baseline?.localBoundary ?: "Stays strictly on your phone (0\u00A0B cloud egress)."
+        }.replace("0 B", "0\u00A0B")
+        val fallback = cardObj.optString("if_denied_fallback", "").replace('_', ' ').ifBlank {
+            baseline?.ifDeniedFallback ?: "Use manual input or local sandbox simulation."
+        }
+        val grantDuration = cardObj.optString("grant_scope_explanation", "").replace('_', ' ').ifBlank {
+            baseline?.grantDurationLabel ?: "While open: active only while you are using this Micro-App on screen."
+        }
+        val summary = cardObj.optString("plain_status_summary", "").replace('_', ' ').ifBlank {
+            baseline?.plainStatusSummary ?: "$displayTitle runs locally with 0\u00A0B cloud egress."
+        }.replace("0 B", "0\u00A0B")
+
+        return PlainLanguagePermissionGuideEntry(
+            index = baseline?.index ?: fallbackIndex,
+            internalKey = key.ifBlank { "hardware_$fallbackIndex" },
+            category = baseline?.category ?: PermissionGuideCategory.HARDWARE_SENSOR,
+            displayTitle = if (baseline != null && key == "biometric_hsm") baseline.displayTitle else displayTitle,
+            whatItReads = whatReads,
+            localBoundary = localBound,
+            ifDeniedFallback = fallback,
+            revokePath = baseline?.revokePath ?: "Privacy Controls -> Hardware Toggles (instant 1-tap kill-switch).",
+            availabilityStatus = mappedAvail,
+            grantDurationLabel = grantDuration,
+            requiresForeground = cardObj.optBoolean("requires_foreground", baseline?.requiresForeground ?: true),
+            plainStatusSummary = summary
+        )
+    }
+
+    fun parsePermissionGuideEntries(
+        rawJson: String,
+        isSeekerDevice: Boolean,
+        airGapLocked: Boolean
+    ): List<PlainLanguagePermissionGuideEntry> {
+        val root = JSONObject(rawJson)
+        if (root.has("ok") && !root.optBoolean("ok", true)) {
+            throw IllegalStateException(root.optString("error", "sw_mobile_permission_guide_json failed"))
+        }
+        val baseline = PlainLanguagePermissionCatalog.all16Guides(
+            isSeekerDevice = isSeekerDevice,
+            airGapLocked = airGapLocked
+        ).associateBy { it.internalKey }
+        val guideObj = root.optJSONObject("guide") ?: root
+        val cardsArr = guideObj.optJSONArray("cards") ?: JSONArray()
+        return buildList {
+            for (i in 0 until cardsArr.length()) {
+                val cardObj = cardsArr.optJSONObject(i) ?: continue
+                add(mergeRustCardWithBaseline(cardObj, baseline, i + 1))
+            }
+        }
+    }
+
+    fun parseMerged16PermissionGuides(
+        rawJson: String,
+        isSeekerDevice: Boolean,
+        airGapLocked: Boolean
+    ): List<PlainLanguagePermissionGuideEntry> {
+        val root = JSONObject(rawJson)
+        if (root.has("ok") && !root.optBoolean("ok", true)) {
+            throw IllegalStateException(root.optString("error", "sw_mobile_permission_cards_json failed"))
+        }
+        val baselineList = PlainLanguagePermissionCatalog.all16Guides(
+            isSeekerDevice = isSeekerDevice,
+            airGapLocked = airGapLocked
+        )
+        val baselineByKey = baselineList.associateBy { it.internalKey }
+        val rustByKey = mutableMapOf<String, PlainLanguagePermissionGuideEntry>()
+        val cardsArr = root.optJSONArray("cards") ?: JSONArray()
+        for (i in 0 until cardsArr.length()) {
+            val cardObj = cardsArr.optJSONObject(i) ?: continue
+            val merged = mergeRustCardWithBaseline(cardObj, baselineByKey, i + 1)
+            rustByKey[merged.internalKey] = merged
+        }
+        return baselineList.map { base -> rustByKey[base.internalKey] ?: base }
+    }
+
+    private fun parseMigrationPhase(raw: String): VaultMigrationPhase = when (raw.lowercase(Locale.US)) {
+        "preparing" -> VaultMigrationPhase.PREPARING
+        "backed_up" -> VaultMigrationPhase.BACKED_UP
+        "staged" -> VaultMigrationPhase.STAGED
+        "swapping" -> VaultMigrationPhase.SWAPPING
+        "committed" -> VaultMigrationPhase.COMMITTED
+        "rolled_back" -> VaultMigrationPhase.ROLLED_BACK
+        "failed" -> VaultMigrationPhase.FAILED
+        else -> VaultMigrationPhase.COMMITTED
+    }
+
+    private fun parseQuarantinedArtifacts(
+        arr: JSONArray?,
+        existingResolvedByPath: Map<String, Boolean>
+    ): List<QuarantinedArtifactModel> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val qPath = item.optString("quarantine_rel_path", "")
+                add(
+                    QuarantinedArtifactModel(
+                        originalRelPath = item.optString("original_rel_path", ""),
+                        quarantineRelPath = qPath,
+                        reason = item.optString("reason", ""),
+                        quarantinedAtUnix = item.optLong(
+                            "quarantined_at_unix",
+                            DeepAssistantAndMigrationsConstants.DEFAULT_DETERMINISTIC_UNIX_SECS
+                        ),
+                        resolvedByUser = existingResolvedByPath[qPath] ?: false
+                    )
+                )
+            }
+        }
+    }
+
+    fun parseVaultMigrationStatus(
+        rawJson: String,
+        baseState: VaultMigrationAndRotationState,
+        strongBoxBacked: Boolean
+    ): VaultMigrationAndRotationState {
+        val root = JSONObject(rawJson)
+        if (root.has("ok") && !root.optBoolean("ok", true)) {
+            throw IllegalStateException(root.optString("error", "sw_mobile_vault_migration_status_json failed"))
+        }
+        val healthObj = root.optJSONObject("health") ?: JSONObject()
+        val reportObj = root.optJSONObject("migration_report")
+        val existingResolved = baseState.health.quarantinedFiles.associate { it.quarantineRelPath to it.resolvedByUser }
+
+        val healthQuarantined = parseQuarantinedArtifacts(
+            healthObj.optJSONArray("quarantined_files"),
+            existingResolved
+        )
+        val topQuarantined = parseQuarantinedArtifacts(
+            root.optJSONArray("quarantined_files"),
+            existingResolved
+        )
+        val mergedQuarantined = (healthQuarantined + topQuarantined)
+            .distinctBy { it.quarantineRelPath.ifBlank { it.originalRelPath } }
+
+        val unreadableArr = healthObj.optJSONArray("unreadable_stores") ?: JSONArray()
+        val unreadableStores = buildList {
+            for (i in 0 until unreadableArr.length()) {
+                val p = unreadableArr.optString(i, "").trim()
+                if (p.isNotEmpty()) add(p)
+            }
+        }
+
+        val currentSchema = healthObj.optInt(
+            "current_vault_schema",
+            DeepAssistantAndMigrationsConstants.CURRENT_VAULT_SCHEMA_VERSION
+        )
+        val detectedSchema = healthObj.optInt("detected_vault_schema", currentSchema)
+        val keyEpoch = healthObj.optLong("key_epoch", baseState.manifest.keyEpoch).coerceAtLeast(1L)
+        val manifestPresent = healthObj.optBoolean("manifest_present", true)
+        val needsMigration = healthObj.optBoolean("needs_migration", false)
+        val downgradeBlocked = healthObj.optBoolean("downgrade_blocked", false)
+        val downgradeDetail = healthObj.optString("downgrade_detail", "").takeIf {
+            it.isNotBlank() && !healthObj.isNull("downgrade_detail")
+        }
+        val interruptedMig = healthObj.optBoolean("interrupted_migration_present", false)
+        val interruptedRot = healthObj.optBoolean("interrupted_key_rotation_present", false)
+
+        val liveReceiptObj = reportObj?.optJSONObject("receipt")
+        val liveReceipts = if (liveReceiptObj != null) {
+            val itemsArr = liveReceiptObj.optJSONArray("migrated_artifacts") ?: JSONArray()
+            val items = buildList {
+                for (i in 0 until itemsArr.length()) {
+                    val s = itemsArr.optString(i, "").trim()
+                    if (s.isNotEmpty()) add(s)
+                }
+            }
+            listOf(
+                MigrationReceiptModel(
+                    txId = liveReceiptObj.optString("tx_id", "tx_live"),
+                    fromVersion = liveReceiptObj.optInt("from_version", 1),
+                    toVersion = liveReceiptObj.optInt("to_version", currentSchema),
+                    migratedArtifacts = items,
+                    checksumBefore = liveReceiptObj.optString("checksum_before", ""),
+                    checksumAfter = liveReceiptObj.optString("checksum_after", ""),
+                    executedAtUnix = liveReceiptObj.optLong(
+                        "executed_at_unix",
+                        DeepAssistantAndMigrationsConstants.DEFAULT_DETERMINISTIC_UNIX_SECS
+                    ),
+                    status = parseMigrationPhase(liveReceiptObj.optString("status", "committed"))
+                )
+            )
+        } else {
+            baseState.manifest.migrationHistory
+        }
+
+        val updatedHealth = VaultHealthStatusModel(
+            currentVaultSchema = currentSchema,
+            detectedVaultSchema = detectedSchema,
+            manifestPresent = manifestPresent,
+            keyEpoch = keyEpoch,
+            needsMigration = needsMigration,
+            downgradeBlocked = downgradeBlocked,
+            downgradeDetail = downgradeDetail,
+            interruptedMigrationPresent = interruptedMig,
+            interruptedKeyRotationPresent = interruptedRot,
+            quarantinedFiles = mergedQuarantined,
+            unreadableStores = unreadableStores,
+            cloudEgressBytes = 0L
+        )
+        val updatedManifest = baseState.manifest.copy(
+            vaultSchemaVersion = detectedSchema,
+            keyEpoch = keyEpoch,
+            migrationHistory = liveReceipts
+        )
+        val notice = when {
+            downgradeBlocked -> "Live Rust Vault guard: ${downgradeDetail ?: "schema v$detectedSchema > v$currentSchema"}."
+            interruptedRot -> "Live Rust Vault detected interrupted key-rotation journal; recovery required."
+            needsMigration -> "Live Rust Vault detected schema v$detectedSchema -> v$currentSchema pending migration."
+            else -> "Live Rust VaultManifest v$detectedSchema verified at Epoch #$keyEpoch (${mergedQuarantined.size} quarantined, 0\u00A0B cloud)."
+        }
+        return baseState.copy(
+            manifest = updatedManifest,
+            health = updatedHealth,
+            rotationStage = if (interruptedRot) KeyRotationStage.INTERRUPTED_NEEDS_RECOVERY else baseState.rotationStage,
+            strongBoxHardwareBacked = strongBoxBacked,
+            recoveryNotice = notice,
+            cloudEgressBytes = 0L
+        )
+    }
+
+    fun encodeAssistantTurnRequestJson(request: AssistantTurnRequest): String =
+        JSONObject().apply {
+            put("thread_id", request.threadId)
+            put("mode", request.mode.wireValue)
+            put("prompt", request.prompt)
+            request.activeAppId?.takeIf { it.isNotBlank() }?.let { put("active_app_id", it) }
+            request.activeWorkspaceId?.takeIf { it.isNotBlank() }?.let { put("active_workspace_id", it) }
+            request.scopeId?.takeIf { it.isNotBlank() }?.let { put("scope_id", it) }
+            put("user_confirmed", request.userConfirmed)
+            put("in_sandbox", request.inSandbox)
+            if (request.nowUnix > 0L) {
+                put("now_unix", request.nowUnix)
+            }
+        }.toString()
+
+    private fun parseThreadMode(raw: String): AssistantThreadMode =
+        if (raw.equals("burnable", ignoreCase = true)) {
+            AssistantThreadMode.BURNABLE
+        } else {
+            AssistantThreadMode.ENCRYPTED_VAULT
+        }
+
+    private fun parseRiskLevel(raw: String): PolicyRiskLevel = when (raw.lowercase(Locale.US)) {
+        "critical" -> PolicyRiskLevel.CRITICAL
+        "high" -> PolicyRiskLevel.HIGH
+        "medium" -> PolicyRiskLevel.MEDIUM
+        else -> PolicyRiskLevel.LOW
+    }
+
+    private fun parseBestIntentionsCategory(raw: String): BestIntentionsCategory? =
+        BestIntentionsCategory.entries.firstOrNull { it.wireValue.equals(raw, ignoreCase = true) }
+
+    private fun parseThreadState(obj: JSONObject): AssistantThreadState {
+        val mode = parseThreadMode(obj.optString("mode", "encrypted_vault"))
+        val turnsArr = obj.optJSONArray("turns") ?: JSONArray()
+        val turns = buildList {
+            for (i in 0 until turnsArr.length()) {
+                val t = turnsArr.optJSONObject(i) ?: continue
+                val roleStr = t.optString("role", "assistant")
+                val role = AssistantTurnRole.entries.firstOrNull {
+                    it.wireValue.equals(roleStr, ignoreCase = true)
+                } ?: AssistantTurnRole.ASSISTANT
+                val citesArr = t.optJSONArray("citations") ?: JSONArray()
+                val cites = buildList {
+                    for (ci in 0 until citesArr.length()) {
+                        val c = citesArr.optString(ci, "").trim()
+                        if (c.isNotEmpty()) add(c)
+                    }
+                }
+                val posture = t.optString("inference_mode", "").takeIf { it.isNotBlank() }?.let { im ->
+                    if (im.equals("neural_live", ignoreCase = true)) {
+                        AssistantInferencePosture.NEURAL_LIVE
+                    } else {
+                        AssistantInferencePosture.DETERMINISTIC_FALLBACK
+                    }
+                }
+                add(
+                    AssistantTurnRecord(
+                        turnIndex = t.optLong("turn_index", (i + 1).toLong()),
+                        role = role,
+                        content = t.optString("content", ""),
+                        timestampUnix = t.optLong(
+                            "timestamp_unix",
+                            DeepAssistantAndMigrationsConstants.DEFAULT_DETERMINISTIC_UNIX_SECS
+                        ),
+                        taintedUntrusted = t.optBoolean("tainted_untrusted", false),
+                        trustBadge = t.optString("trust_badge", "").takeIf {
+                            it.isNotBlank() && !t.isNull("trust_badge")
+                        },
+                        citations = cites,
+                        inferencePosture = posture
+                    )
+                )
+            }
+        }
+        val persisted = mode == AssistantThreadMode.ENCRYPTED_VAULT
+        val approxBytes = if (persisted && turns.isNotEmpty()) {
+            turns.sumOf { it.content.toByteArray(StandardCharsets.UTF_8).size.toLong() + 96L }
+        } else {
+            0L
+        }
+        return AssistantThreadState(
+            schemaVersion = obj.optInt(
+                "schema_version",
+                DeepAssistantAndMigrationsConstants.ASSISTANT_THREAD_SCHEMA_VERSION
+            ),
+            threadId = obj.optString("thread_id", DeepAssistantAndMigrationsConstants.DEFAULT_ENCRYPTED_THREAD_ID),
+            mode = mode,
+            activeAppId = obj.optString("active_app_id", "").takeIf { it.isNotBlank() && !obj.isNull("active_app_id") },
+            activeWorkspaceId = obj.optString("active_workspace_id", "").takeIf {
+                it.isNotBlank() && !obj.isNull("active_workspace_id")
+            },
+            scopeId = obj.optString("scope_id", "").takeIf { it.isNotBlank() && !obj.isNull("scope_id") },
+            createdAtUnix = obj.optLong(
+                "created_at_unix",
+                DeepAssistantAndMigrationsConstants.DEFAULT_DETERMINISTIC_UNIX_SECS
+            ),
+            updatedAtUnix = obj.optLong(
+                "updated_at_unix",
+                DeepAssistantAndMigrationsConstants.DEFAULT_DETERMINISTIC_UNIX_SECS
+            ),
+            turns = turns,
+            persistedToVault = persisted,
+            diskBytesWritten = approxBytes
+        )
+    }
+
+    fun parseAssistantThreadResponse(rawJson: String): AssistantThreadBridgeResult {
+        val root = JSONObject(rawJson)
+        if (root.has("ok") && !root.optBoolean("ok", true)) {
+            throw IllegalStateException(root.optString("error", "sw_mobile_assistant_thread_json failed"))
+        }
+        val threadsArr = root.optJSONArray("threads") ?: JSONArray()
+        val summaries = buildList {
+            for (i in 0 until threadsArr.length()) {
+                val s = threadsArr.optJSONObject(i) ?: continue
+                add(
+                    AssistantThreadSummaryBridgeModel(
+                        threadId = s.optString("thread_id", ""),
+                        mode = parseThreadMode(s.optString("mode", "encrypted_vault")),
+                        schemaVersion = s.optInt("schema_version", 1),
+                        turnCount = s.optInt("turn_count", 0),
+                        createdAtUnix = s.optLong("created_at_unix", 0L),
+                        updatedAtUnix = s.optLong("updated_at_unix", 0L),
+                        activeAppId = s.optString("active_app_id", "").takeIf {
+                            it.isNotBlank() && !s.isNull("active_app_id")
+                        },
+                        activeWorkspaceId = s.optString("active_workspace_id", "").takeIf {
+                            it.isNotBlank() && !s.isNull("active_workspace_id")
+                        },
+                        scopeId = s.optString("scope_id", "").takeIf { it.isNotBlank() && !s.isNull("scope_id") },
+                        persistedToVault = s.optBoolean("persisted_to_vault", false)
+                    )
+                )
+            }
+        }
+        val fullThread = root.optJSONObject("thread")?.let(::parseThreadState)
+        return AssistantThreadBridgeResult(
+            ok = root.optBoolean("ok", true),
+            op = root.optString("op", "list"),
+            threads = summaries,
+            thread = fullThread,
+            deleted = root.optBoolean("deleted", false),
+            cloudEgressBytes = root.optLong("cloud_egress_bytes", 0L)
+        )
+    }
+
+    fun parseAssistantBurnReceipt(rawJson: String): AssistantBurnReceipt {
+        val root = JSONObject(rawJson)
+        if (root.has("ok") && !root.optBoolean("ok", true)) {
+            throw IllegalStateException(root.optString("error", "sw_mobile_assistant_burn_thread_json failed"))
+        }
+        return AssistantBurnReceipt(
+            ok = root.optBoolean("ok", true),
+            threadId = root.optString("thread_id", "").takeIf { it.isNotBlank() && !root.isNull("thread_id") },
+            burned = root.optBoolean("burned", true),
+            burnedThreads = root.optInt("burned_threads", 0),
+            ramTurnsZeroized = root.optInt("ram_turns_zeroized", 0),
+            vaultFileWiped = root.optBoolean("vault_file_wiped", false),
+            kvZeroized = root.optBoolean("kv_zeroized", true),
+            cloudEgressBytes = root.optLong("cloud_egress_bytes", 0L)
+        )
+    }
+
+    fun parseAssistantTurnOutcome(
+        rawJson: String,
+        request: AssistantTurnRequest,
+        session: DeepAssistantSessionState
+    ): AssistantTurnOutcome {
+        val root = JSONObject(rawJson)
+        // Boundary/validation errors return {"ok": false, "error": "..."} without best_intentions
+        if (!root.optBoolean("ok", true) && !root.has("best_intentions")) {
+            val errMsg = root.optString("error", "Deep Assistant turn rejected")
+            val lower = errMsg.lowercase(Locale.US)
+            val typedErr = when {
+                lower.contains("empty") -> AssistantTurnError.EmptyPrompt
+                lower.contains("maximum allowed size") || lower.contains("exceeds") ->
+                    AssistantTurnError.PromptTooLarge(
+                        bytes = request.prompt.toByteArray(StandardCharsets.UTF_8).size,
+                        maxBytes = DeepAssistantAndMigrationsConstants.MAX_ASSISTANT_PROMPT_BYTES
+                    )
+                lower.contains("ephemeral") -> AssistantTurnError.EphemeralPersistenceForbidden(request.threadId)
+                lower.contains("shadow") || lower.contains("already exists in") ->
+                    AssistantTurnError.ThreadShadowingForbidden(
+                        threadId = request.threadId,
+                        existingMode = if (request.mode == AssistantThreadMode.BURNABLE) {
+                            AssistantThreadMode.ENCRYPTED_VAULT
+                        } else {
+                            AssistantThreadMode.BURNABLE
+                        },
+                        requestedMode = request.mode
+                    )
+                else -> AssistantTurnError.InvalidScopeId("thread_id", request.threadId)
+            }
+            return AssistantTurnOutcome.Rejected(error = typedErr, message = errMsg)
+        }
+
+        val ok = root.optBoolean("ok", false)
+        val threadId = root.optString("thread_id", request.threadId)
+        val mode = parseThreadMode(root.optString("mode", request.mode.wireValue))
+        val turnIndex = root.optLong("turn_index", 0L)
+        val reply = root.optString("reply", "")
+        val posture = if (root.optString("inference_mode", "").equals("neural_live", ignoreCase = true)) {
+            AssistantInferencePosture.NEURAL_LIVE
+        } else {
+            AssistantInferencePosture.DETERMINISTIC_FALLBACK
+        }
+        val gvObj = root.optJSONObject("grounded_verification")
+        val trustBadge = gvObj?.optString("trust_badge", "")?.takeIf { it.isNotBlank() }
+            ?: root.optString("trust_badge", DeepAssistantAndMigrationsConstants.TRUST_BADGE_NO_EVIDENCE_FOUND)
+
+        val biObj = root.optJSONObject("best_intentions") ?: JSONObject()
+        val biRisk = parseRiskLevel(biObj.optString("risk_level", "low"))
+        val flagsArr = biObj.optJSONArray("flags") ?: JSONArray()
+        val biFlags = buildList {
+            for (i in 0 until flagsArr.length()) {
+                parseBestIntentionsCategory(flagsArr.optString(i, ""))?.let(::add)
+            }
+        }.ifEmpty { listOf(BestIntentionsCategory.GOAL_ALIGNED) }
+
+        val escObj = biObj.optJSONObject("urgent_escalation")
+        val escalation = escObj?.let { eo ->
+            val gArr = eo.optJSONArray("guidance") ?: JSONArray()
+            val steps = buildList {
+                for (i in 0 until gArr.length()) {
+                    val s = gArr.optString(i, "").trim()
+                    if (s.isNotEmpty()) add(s)
+                }
+            }
+            UrgentEscalationBanner(
+                triggered = eo.optBoolean("triggered", steps.isNotEmpty()),
+                banner = eo.optString("banner", "Urgent Safety Escalation"),
+                guidance = steps
+            )
+        }
+        val bestIntentions = BestIntentionsAssessment(
+            aligned = biObj.optBoolean("aligned", ok),
+            blocked = biObj.optBoolean("blocked", !ok),
+            requiresExplicitConfirmation = biObj.optBoolean("requires_explicit_confirmation", false),
+            confirmationReason = biObj.optString("confirmation_reason", "").takeIf {
+                it.isNotBlank() && !biObj.isNull("confirmation_reason")
+            },
+            riskLevel = biRisk,
+            flags = biFlags,
+            nonAdvisoryNotice = biObj.optString("non_advisory_notice", "").takeIf {
+                it.isNotBlank() && !biObj.isNull("non_advisory_notice")
+            },
+            urgentEscalation = escalation,
+            antiManipulationNote = biObj.optString("anti_manipulation_note", "").takeIf {
+                it.isNotBlank() && !biObj.isNull("anti_manipulation_note")
+            },
+            safeAlternative = biObj.optString("safe_alternative", "").takeIf {
+                it.isNotBlank() && !biObj.isNull("safe_alternative")
+            }
+        )
+
+        val prObj = root.optJSONObject("policy_report") ?: JSONObject()
+        val decNode = prObj.opt("decision")
+        val (decKind, decRisk) = when (decNode) {
+            is JSONObject -> {
+                val tag = decNode.optString("decision", "allow_sandbox").lowercase(Locale.US)
+                val kind = SafePolicyDecisionKind.entries.firstOrNull { it.wireValue == tag }
+                    ?: SafePolicyDecisionKind.ALLOW_SANDBOX
+                val risk = if (decNode.has("risk_level")) {
+                    parseRiskLevel(decNode.optString("risk_level", biRisk.wireValue))
+                } else {
+                    biRisk
+                }
+                kind to risk
+            }
+            is String -> {
+                val kind = SafePolicyDecisionKind.entries.firstOrNull {
+                    it.wireValue.equals(decNode, ignoreCase = true)
+                } ?: SafePolicyDecisionKind.ALLOW_SANDBOX
+                kind to biRisk
+            }
+            else -> SafePolicyDecisionKind.ALLOW_SANDBOX to biRisk
+        }
+        val policySummary = SacredSpacePolicySummary(
+            decision = decKind,
+            riskLevel = decRisk,
+            sandboxAllowed = prObj.optBoolean("sandbox_allowed", !bestIntentions.blocked),
+            policyRationale = prObj.optString("policy_rationale", "Evaluated by live Rust Sacred-Space policy gate."),
+            safeSandboxAlternative = prObj.optString("safe_sandbox_alternative", "").takeIf {
+                it.isNotBlank() && !prObj.isNull("safe_sandbox_alternative")
+            },
+            cloudEgressBytes = prObj.optLong("cloud_egress_bytes", 0L)
+        )
+
+        val cbObj = root.optJSONObject("context_budget") ?: JSONObject()
+        val zoneStr = cbObj.optString("zone", "lfm3_sweet_spot")
+        val zone = AssistantContextBudgetZone.entries.firstOrNull {
+            it.wireValue.equals(zoneStr, ignoreCase = true)
+        } ?: AssistantContextBudgetZone.LFM3_SWEET_SPOT
+        val taintStr = cbObj.optString("combined_taint", "trusted")
+        val taint = if (taintStr.equals("untrusted", ignoreCase = true)) {
+            AssistantTaintLevel.UNTRUSTED
+        } else {
+            AssistantTaintLevel.TRUSTED
+        }
+        val srcArr = cbObj.optJSONArray("included_sources") ?: JSONArray()
+        val sources = buildList {
+            for (i in 0 until srcArr.length()) {
+                val s = srcArr.optString(i, "").trim()
+                if (s.isNotEmpty()) add(s)
+            }
+        }
+        val sweetSpotTok = cbObj.optInt(
+            "sweet_spot_tokens",
+            DeepAssistantAndMigrationsConstants.WORKING_MEMORY_LFM3_SWEET_SPOT_TOKENS
+        )
+        val usedTok = cbObj.optInt("used_tokens", 0)
+        val contextBudget = MeasuredContextSummary(
+            sweetSpotTokens = sweetSpotTok,
+            globalCeilingTokens = cbObj.optInt(
+                "global_ceiling_tokens",
+                DeepAssistantAndMigrationsConstants.WORKING_MEMORY_GLOBAL_CEILING_TOKENS
+            ),
+            usedTokens = usedTok,
+            zone = zone,
+            withinLfm3SweetSpot = cbObj.optBoolean("within_lfm3_sweet_spot", usedTok <= sweetSpotTok),
+            combinedTaint = taint,
+            includedSources = sources,
+            excludedUntrustedBlocks = cbObj.optInt("excluded_untrusted_blocks", 0),
+            excludedEphemeralSources = cbObj.optInt("excluded_ephemeral_sources", 0),
+            excludedDeniedSecrets = cbObj.optInt("excluded_denied_secrets", 0),
+            prefWireTag = cbObj.optString("pref_wire_tag", session.prefWireTag)
+        )
+
+        val citesArr = root.optJSONArray("citations") ?: JSONArray()
+        val citations = buildList {
+            for (i in 0 until citesArr.length()) {
+                val c = citesArr.optJSONObject(i) ?: continue
+                add(
+                    AssistantCitation(
+                        citeId = c.optString("cite_id", "c${i + 1}"),
+                        virtualPath = c.optString("virtual_path", ""),
+                        lineOrPage = c.optString("line_or_page", ""),
+                        excerpt = c.optString("excerpt", ""),
+                        untrusted = c.optBoolean("untrusted", false)
+                    )
+                )
+            }
+        }
+
+        val jepaArr = root.optJSONArray("jepa_suggestions") ?: JSONArray()
+        val jepaChips = buildList {
+            for (i in 0 until jepaArr.length()) {
+                when (val item = jepaArr.opt(i)) {
+                    is JSONObject -> {
+                        val label = item.optString("voice_prompt", "").ifBlank {
+                            item.optString("chip_label", "")
+                        }.trim()
+                        if (label.isNotEmpty()) add(label)
+                    }
+                    is String -> if (item.isNotBlank()) add(item.trim())
+                }
+            }
+        }
+
+        val permGuideCards = root.optJSONObject("permission_guide")?.let { pgObj ->
+            val wrapped = JSONObject().put("ok", true).put("guide", pgObj).toString()
+            runCatching {
+                parsePermissionGuideEntries(wrapped, isSeekerDevice = false, airGapLocked = true)
+            }.getOrDefault(emptyList())
+        }.orEmpty()
+
+        val toolsDisabled = root.optBoolean("tools_disabled", bestIntentions.blocked)
+        val persistedToVault = root.optBoolean(
+            "persisted_to_vault",
+            !bestIntentions.blocked && mode == AssistantThreadMode.ENCRYPTED_VAULT
+        )
+        val cloudEgress = root.optLong("cloud_egress_bytes", 0L)
+        val diskBytes = if (persistedToVault) {
+            (request.prompt.toByteArray(StandardCharsets.UTF_8).size +
+                reply.toByteArray(StandardCharsets.UTF_8).size + 192).toLong()
+        } else {
+            0L
+        }
+
+        val stageTrace = listOf(
+            AssistantStageTrace(
+                stage = AssistantPipelineStage.INGRESS_FIREWALL,
+                passed = true,
+                summary = if (toolsDisabled && !bestIntentions.blocked) {
+                    "Untrusted input isolated (tools_disabled=true)."
+                } else {
+                    "Validated scope & UTF-8 bounds via Rust FFI."
+                }
+            ),
+            AssistantStageTrace(
+                stage = AssistantPipelineStage.SACRED_SPACE_POLICY,
+                passed = policySummary.decision != SafePolicyDecisionKind.BLOCK_DESTRUCTIVE &&
+                    policySummary.decision != SafePolicyDecisionKind.BLOCK_CLOUD_EGRESS,
+                summary = "${policySummary.decision.displayLabel} (${policySummary.riskLevel.displayLabel})."
+            ),
+            AssistantStageTrace(
+                stage = AssistantPipelineStage.BEST_INTENTIONS,
+                passed = !bestIntentions.blocked,
+                summary = biFlags.joinToString(", ") { it.plainLabel }
+            ),
+            AssistantStageTrace(
+                stage = AssistantPipelineStage.MEASURED_CONTEXT,
+                passed = contextBudget.withinLfm3SweetSpot,
+                summary = "${contextBudget.usedTokens} / ${contextBudget.sweetSpotTokens} tok (${contextBudget.zone.badgeLabel})."
+            ),
+            AssistantStageTrace(
+                stage = AssistantPipelineStage.INTENT_ROUTING_SYNTHESIS,
+                passed = !bestIntentions.blocked,
+                summary = posture.badgeLabel
+            ),
+            AssistantStageTrace(
+                stage = AssistantPipelineStage.GROUNDING_VERIFICATION,
+                passed = !bestIntentions.blocked,
+                summary = "Badge: $trustBadge (${citations.size} local citation(s))."
+            ),
+            AssistantStageTrace(
+                stage = AssistantPipelineStage.THREAD_STORAGE_ISOLATION,
+                passed = true,
+                summary = if (mode == AssistantThreadMode.BURNABLE) {
+                    "Burnable RAM-only store (0 B disk)."
+                } else if (persistedToVault) {
+                    "Encrypted SWMV v1 thread persisted."
+                } else {
+                    "Blocked turn left vault untouched (0 B disk)."
+                }
+            ),
+            AssistantStageTrace(
+                stage = AssistantPipelineStage.ENVELOPE_RETURN,
+                passed = cloudEgress == 0L,
+                summary = "Zero-egress envelope verified (${cloudEgress} B cloud)."
+            )
+        )
+
+        val envelope = AssistantResponseEnvelope(
+            ok = ok,
+            threadId = threadId,
+            mode = mode,
+            turnIndex = turnIndex,
+            reply = reply,
+            inferencePosture = posture,
+            trustBadge = trustBadge,
+            policyReport = policySummary,
+            bestIntentions = bestIntentions,
+            stageTrace = stageTrace,
+            citations = citations,
+            permissionGuideCards = permGuideCards,
+            jepaSuggestions = jepaChips,
+            contextBudget = contextBudget,
+            toolsDisabled = toolsDisabled,
+            persistedToVault = persistedToVault,
+            diskBytesWritten = diskBytes,
+            cloudEgressBytes = cloudEgress
+        )
+
+        val updatedSession = if (bestIntentions.blocked) {
+            session.copy(
+                activeMode = mode,
+                lastEnvelope = envelope,
+                lastError = null,
+                cloudEgressBytes = cloudEgress
+            )
+        } else {
+            val existing = when (mode) {
+                AssistantThreadMode.ENCRYPTED_VAULT -> session.encryptedThreads[threadId]
+                AssistantThreadMode.BURNABLE -> session.burnableThreads[threadId]
+            }
+            val prevTurns = existing?.turns.orEmpty()
+            val userIdx = (prevTurns.lastOrNull()?.turnIndex ?: 0L) + 1L
+            val assistantIdx = if (turnIndex > userIdx) turnIndex else userIdx + 1L
+            val nextTurns = prevTurns + listOf(
+                AssistantTurnRecord(
+                    turnIndex = userIdx,
+                    role = AssistantTurnRole.USER,
+                    content = request.prompt,
+                    timestampUnix = request.nowUnix,
+                    taintedUntrusted = toolsDisabled
+                ),
+                AssistantTurnRecord(
+                    turnIndex = assistantIdx,
+                    role = AssistantTurnRole.ASSISTANT,
+                    content = reply,
+                    timestampUnix = request.nowUnix,
+                    trustBadge = trustBadge,
+                    citations = citations.map { it.citeId },
+                    inferencePosture = posture
+                )
+            )
+            val nextThread = AssistantThreadState(
+                threadId = threadId,
+                mode = mode,
+                activeAppId = request.activeAppId,
+                activeWorkspaceId = request.activeWorkspaceId,
+                scopeId = request.scopeId,
+                createdAtUnix = existing?.createdAtUnix ?: request.nowUnix,
+                updatedAtUnix = request.nowUnix,
+                turns = nextTurns,
+                persistedToVault = persistedToVault,
+                diskBytesWritten = if (mode == AssistantThreadMode.BURNABLE) {
+                    0L
+                } else {
+                    (existing?.diskBytesWritten ?: 0L) + diskBytes
+                }
+            )
+            when (mode) {
+                AssistantThreadMode.ENCRYPTED_VAULT -> session.copy(
+                    activeMode = mode,
+                    activeEncryptedThreadId = threadId,
+                    encryptedThreads = session.encryptedThreads + (threadId to nextThread),
+                    lastEnvelope = envelope,
+                    lastError = null,
+                    cloudEgressBytes = cloudEgress
+                )
+                AssistantThreadMode.BURNABLE -> session.copy(
+                    activeMode = mode,
+                    activeBurnableThreadId = threadId,
+                    burnableThreads = session.burnableThreads + (threadId to nextThread),
+                    lastEnvelope = envelope,
+                    lastError = null,
+                    cloudEgressBytes = cloudEgress
+                )
+            }
+        }
+        return AssistantTurnOutcome.Success(envelope = envelope, updatedSession = updatedSession)
     }
 }
 

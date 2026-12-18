@@ -1570,6 +1570,11 @@ impl LanOffloadWorkload {
                         reason: "LfmCoderLan model_id must not be empty".to_string(),
                     });
                 }
+                if let Err(q_err) =
+                    crate::model_compatibility::enforce_model_execution_not_quarantined(model_id)
+                {
+                    return Err(LanSyncError::OffloadPayloadInvalid { reason: q_err });
+                }
                 if !(CODER_MIN_CONTEXT_TOKENS..=CODER_MAX_CONTEXT_TOKENS)
                     .contains(max_context_tokens)
                 {
@@ -1598,6 +1603,11 @@ impl LanOffloadWorkload {
                     return Err(LanSyncError::OffloadPayloadInvalid {
                         reason: "VisionVlmLan model_id must not be empty".to_string(),
                     });
+                }
+                if let Err(q_err) =
+                    crate::model_compatibility::enforce_model_execution_not_quarantined(trimmed)
+                {
+                    return Err(LanSyncError::OffloadPayloadInvalid { reason: q_err });
                 }
                 if *image_tile_count == 0 || *image_tile_count > VLM_MAX_IMAGE_TILES {
                     return Err(LanSyncError::OffloadPayloadInvalid {
@@ -2402,5 +2412,26 @@ mod tests {
             "27bdf3385ca3b442e92b0f4f1a1b7344d80ba2328894035c49eb2db557ab1d92"
         );
         assert_ne!(root_one, root_two);
+    }
+
+    #[test]
+    fn lan_offload_refuses_quarantined_lfm3_ouro_stock_and_nanbeige_models() {
+        for bad in [
+            "lfm3-1.7b-gsq-iq4_xs_rco",
+            "lfm3-1.7b-gsq-1gb",
+            "lfm3-omni-2b-looped-latent-v2.1-i1-iq4_xs",
+            "ouro-1.4b-thinking-q4_k_m-stock-base",
+            "nanbeige4.3-3b-qat-hawq",
+        ] {
+            let w = LanOffloadWorkload::LfmCoderLan {
+                model_id: bad.to_string(),
+                max_context_tokens: 4_096,
+                max_output_tokens: 512,
+            };
+            assert!(
+                w.validate_invariants().is_err(),
+                "expected LAN coder offload to reject quarantined {bad}"
+            );
+        }
     }
 }

@@ -3008,7 +3008,12 @@ impl Agent {
         let mutation_sequence = self.mutation_sequence;
         let batch_snapshot = tool_calls.clone();
         let has_native_ids = batch_snapshot.iter().any(|(_, _, id)| id.is_some());
-        let result = self.execute_tool_batch_inner_boxed(tool_calls).await;
+        let ws_root = self.tools.workspace_root().clone();
+        let result = crate::tools::workspace_root::scope(
+            ws_root,
+            self.execute_tool_batch_inner_boxed(tool_calls),
+        )
+        .await;
         let exit_reason = match &result {
             Err(e) => e.to_string(),
             Ok(()) if self.is_cancelled() => "cancelled before completion".to_string(),

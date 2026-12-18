@@ -2476,7 +2476,7 @@ pub fn inspect_llama_binary_build(bin: &Path) -> Option<u32> {
         .spawn()
         .ok()?;
 
-    let deadline = std::time::Instant::now() + Duration::from_millis(400);
+    let deadline = std::time::Instant::now() + Duration::from_millis(3000);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => {
