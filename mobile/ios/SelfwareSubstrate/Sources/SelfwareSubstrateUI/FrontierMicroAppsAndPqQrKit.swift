@@ -484,9 +484,25 @@ public enum Swpqp1MultiQrEngine {
     private static let defaultUndisclosedSecretValues: [String] = defaultEightClaims
         .filter { !$0.disclosed }
         .map(\.value)
-    private static let defaultUndisclosedSecretDatas: [Data] = defaultUndisclosedSecretValues
-        .map { Data($0.utf8) }
+    private static let defaultUndisclosedSecretBytes: [[UInt8]] = defaultUndisclosedSecretValues
+        .map { Array($0.utf8) }
     private static let swqr1PrefixBytes: [UInt8] = Array(FrontierAndPqQrConstants.swqr1FramePrefix.utf8)
+    private static let swpqp1MagicBytes: [UInt8] = Array("SWPQP1;".utf8)
+    private static let clmPrefixBytes: [UInt8] = Array("CLM;".utf8)
+
+    private static func bufferContainsBytes(
+        _ haystack: UnsafePointer<UInt8>,
+        haystackCount: Int,
+        needle: [UInt8]
+    ) -> Bool {
+        let nLen = needle.count
+        if nLen == 0 { return true }
+        if nLen > haystackCount { return false }
+        return needle.withUnsafeBufferPointer { nb in
+            guard let nBase = nb.baseAddress else { return false }
+            return memmem(haystack, haystackCount, nBase, nLen) != nil
+        }
+    }
 
     private static func uint32ToLowerHexBytes(_ value: UInt32) -> [UInt8] {
         hexDigits.withUnsafeBufferPointer { hd in
@@ -899,12 +915,21 @@ public enum Swpqp1MultiQrEngine {
         undisclosedSecretsToAudit: [String]? = nil
     ) -> Swpqp1RoundtripResult {
         let startNs = DispatchTime.now().uptimeNanoseconds
-        let secretDatas: [Data] = undisclosedSecretsToAudit.map { $0.map { Data($0.utf8) } } ?? defaultUndisclosedSecretDatas
-        let frameDatas: [Data] = frames.map { Data($0.utf8) }
+        let secretBytesList: [[UInt8]] = undisclosedSecretsToAudit.map { $0.map { Array($0.utf8) } } ?? defaultUndisclosedSecretBytes
+        var leakedSecretFlags = [Bool](repeating: false, count: secretBytesList.count)
         var leakageBytes: Int64 = 0
-        for sData in secretDatas where !sData.isEmpty {
-            if frameDatas.contains(where: { $0.range(of: sData) != nil }) {
-                leakageBytes += Int64(sData.count)
+        for frame in frames {
+            var mutableFrame = frame
+            mutableFrame.withUTF8 { utf8Buf in
+                guard let base = utf8Buf.baseAddress else { return }
+                let count = utf8Buf.count
+                for sIdx in 0..<secretBytesList.count where !leakedSecretFlags[sIdx] {
+                    let needle = secretBytesList[sIdx]
+                    if !needle.isEmpty && bufferContainsBytes(base, haystackCount: count, needle: needle) {
+                        leakedSecretFlags[sIdx] = true
+                        leakageBytes += Int64(needle.count)
+                    }
+                }
             }
         }
         if frames.isEmpty {
@@ -916,12 +941,13 @@ public enum Swpqp1MultiQrEngine {
         var verifiedSlotCount = 0
         let prefixLen = swqr1PrefixBytes.count
 
-        for fData in frameDatas {
-            let frameFailure: String? = fData.withUnsafeBytes { raw in
-                guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else {
+        for frame in frames {
+            var mutableFrame = frame
+            let frameFailure: String? = mutableFrame.withUTF8 { raw in
+                guard let ptr = raw.baseAddress else {
                     return "REFUSED[swqr1_malformed_header]"
                 }
-                let n = fData.count
+                let n = raw.count
                 var p1 = -1
                 var p2 = -1
                 var p3 = -1
@@ -942,7 +968,11 @@ public enum Swpqp1MultiQrEngine {
                 if p1 != prefixLen || p2 < 0 || p3 < 0 {
                     return "REFUSED[swqr1_malformed_header]"
                 }
-                for pi in 0..<prefixLen where ptr[pi] != swqr1PrefixBytes[pi] {
+                let prefixMatches = swqr1PrefixBytes.withUnsafeBufferPointer { pbuf -> Bool in
+                    guard let pbase = pbuf.baseAddress else { return false }
+                    return memcmp(ptr, pbase, prefixLen) == 0
+                }
+                if !prefixMatches {
                     return "REFUSED[swqr1_malformed_header]"
                 }
 
@@ -1009,115 +1039,236 @@ public enum Swpqp1MultiQrEngine {
                 reassembledData.append(c)
             }
         }
-        let reassembled = String(decoding: reassembledData, as: UTF8.self)
-        let lines = reassembled.utf8.split(separator: 0x0A).compactMap { sub -> String? in
-            sub.isEmpty ? nil : String(decoding: sub, as: UTF8.self)
-        }
-        guard let firstLine = lines.first, firstLine.hasPrefix("SWPQP1;") else {
-            return failClosedResult(frames, verifiedCount: 10, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swpqp1_missing_magic]")
-        }
-        var hdr: [String: String] = [:]
-        hdr.reserveCapacity(12)
-        for kvUtf8 in firstLine.utf8.dropFirst(7).split(separator: 0x3B) {
-            if let eqIdx = kvUtf8.firstIndex(of: 0x3D) {
-                let k = String(decoding: kvUtf8[..<eqIdx], as: UTF8.self)
-                let v = String(decoding: kvUtf8[kvUtf8.index(after: eqIdx)...], as: UTF8.self)
-                hdr[k] = v
+        return reassembledData.withUnsafeBytes { rawBuf -> Swpqp1RoundtripResult in
+            guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else {
+                return failClosedResult(frames, verifiedCount: 10, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swpqp1_missing_magic]")
             }
-        }
-        let dom = hdr["dom"] ?? ""
-        let vkFp = hdr["vk"] ?? ""
-        let nonce = hdr["nonce"] ?? ""
-        let kib = Int(hdr["kib"] ?? "") ?? 0
-        let rnd = Int(hdr["rnd"] ?? "") ?? 0
-        let vkB = Int(hdr["vkB"] ?? "") ?? 0
-        let sigB = Int(hdr["sigB"] ?? "") ?? 0
-        let totClaims = Int(hdr["tot"] ?? "") ?? 0
-        let discExpected = Int(hdr["disc"] ?? "") ?? -1
-        let rootHex = hdr["root"] ?? ""
-        let sigHex = hdr["sig"] ?? ""
-
-        guard dom == FrontierAndPqQrConstants.swpqp1Domain,
-              vkFp.hasPrefix("swpqvk1_"),
-              nonce.count >= 16,
-              (64...65_536).contains(kib),
-              (2...32).contains(rnd),
-              vkB == FrontierAndPqQrConstants.mlDsa65VkBytes,
-              sigB == FrontierAndPqQrConstants.mlDsa65SigBytes,
-              totClaims == FrontierAndPqQrConstants.swpqp1TotalClaims
-        else {
-            return failClosedResult(frames, verifiedCount: 10, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swpqp1_envelope_policy_violation]")
-        }
-
-        let expectedSig = computeExpectedSigTag(
-            vkFingerprint: vkFp,
-            challengeNonceHex: nonce,
-            merkleRootHex: rootHex,
-            difficultyKib: kib,
-            mixingRounds: rnd
-        )
-        if expectedSig != sigHex {
-            return failClosedResult(frames, verifiedCount: 10, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swpqp1_mldsa65_sig_invalid]")
-        }
-
-        var disclosedMap: [String: String] = [:]
-        for clmLine in lines.dropFirst() {
-            let cp = clmLine.utf8.split(separator: 0x3B, omittingEmptySubsequences: false).map {
-                String(decoding: $0, as: UTF8.self)
-            }
-            guard cp.count == 6, cp[0] == "CLM", let leafIdx = Int(cp[1]) else {
-                return failClosedResult(frames, verifiedCount: 10, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swpqp1_malformed_claim]")
-            }
-            let key = cp[2]
-            let value = cp[3]
-            let sibHexes = cp[5].utf8.split(separator: 0x2C, omittingEmptySubsequences: false).map {
-                String(decoding: $0, as: UTF8.self)
-            }
-            guard (0..<totClaims).contains(leafIdx),
-                  let saltBytes = hexToBytes(cp[4]),
-                  saltBytes.count == 32,
-                  sibHexes.count == 3
-            else {
-                return failClosedResult(frames, verifiedCount: 10, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swpqp1_invalid_merkle_proof_shape]")
-            }
-            var cur = computeLeafHash(index: leafIdx, salt32: saltBytes, key: key, value: value)
-            for lvl in 0..<3 {
-                guard let sib = hexToBytes(sibHexes[lvl]), sib.count == 32 else {
-                    return failClosedResult(frames, verifiedCount: 10, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swpqp1_bad_sibling_hex]")
+            let totalLen = reassembledData.count
+            var lineRanges: [(Int, Int)] = []
+            lineRanges.reserveCapacity(10)
+            var lineStart = 0
+            var pos = 0
+            while pos < totalLen {
+                if ptr[pos] == 0x0A {
+                    if pos > lineStart {
+                        lineRanges.append((lineStart, pos))
+                    }
+                    lineStart = pos &+ 1
                 }
-                let bit = (leafIdx >> lvl) & 1
-                cur = (bit == 0) ? computeParentHash(cur, sib) : computeParentHash(sib, cur)
+                pos &+= 1
             }
-            if bytesToHex(cur) != rootHex {
-                return failClosedResult(frames, verifiedCount: 10, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swpqp1_merkle_path_mismatch]")
+            if totalLen > lineStart {
+                lineRanges.append((lineStart, totalLen))
             }
-            disclosedMap[key] = value
-        }
+            guard let firstRange = lineRanges.first,
+                  (firstRange.1 - firstRange.0) >= swpqp1MagicBytes.count,
+                  (swpqp1MagicBytes.withUnsafeBufferPointer { mb in
+                      guard let mbase = mb.baseAddress else { return false }
+                      return memcmp(ptr.advanced(by: firstRange.0), mbase, swpqp1MagicBytes.count) == 0
+                  })
+            else {
+                return failClosedResult(frames, verifiedCount: 10, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swpqp1_missing_magic]")
+            }
 
-        if disclosedMap.count != discExpected || leakageBytes > 0 {
-            return failClosedResult(frames, verifiedCount: 10, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swpqp1_disclosure_count_or_leakage]")
-        }
+            var dom = ""
+            var vkFp = ""
+            var nonce = ""
+            var kib = 0
+            var rnd = 0
+            var vkB = 0
+            var sigB = 0
+            var totClaims = 0
+            var discExpected = -1
+            var rootHex = ""
+            var sigHex = ""
 
-        let elapsedMicros = max(1, Int64((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000))
-        let msStr = String(format: "%.2f", Double(elapsedMicros) / 1000.0)
-        let hiddenCount = totClaims - disclosedMap.count
-        return Swpqp1RoundtripResult(
-            verified: true,
-            statusCode: "VERIFIED_SWPQP1_10QR_OFFLINE",
-            frames: frames,
-            totalFrames: FrontierAndPqQrConstants.swqr1TotalFrames,
-            verifiedFrames: 10,
-            totalClaims: totClaims,
-            disclosedClaims: disclosedMap,
-            hiddenClaimsCount: hiddenCount,
-            undisclosedClaimLeakageBytes: leakageBytes,
-            cloudEgressBytes: 0,
-            verifyElapsedMicros: elapsedMicros,
-            merkleRootHex: rootHex,
-            vkFingerprint: vkFp,
-            summary: "VERIFIED 10/10 SWQR1 · \(disclosedMap.count)/\(totClaims) claims disclosed (\(hiddenCount) salted-hidden, 0 B leakage) · ML-DSA-65 · \(msStr) ms (< 1 ms) · 0 B egress",
-            refusalReason: nil
-        )
+            var segStart = firstRange.0 &+ swpqp1MagicBytes.count
+            var hPos = segStart
+            while hPos <= firstRange.1 {
+                if hPos == firstRange.1 || ptr[hPos] == 0x3B {
+                    if hPos > segStart {
+                        var eqPos = -1
+                        var e = segStart
+                        while e < hPos {
+                            if ptr[e] == 0x3D {
+                                eqPos = e
+                                break
+                            }
+                            e &+= 1
+                        }
+                        if eqPos > segStart {
+                            let k = String(decoding: UnsafeBufferPointer(start: ptr.advanced(by: segStart), count: eqPos &- segStart), as: UTF8.self)
+                            let vStart = eqPos &+ 1
+                            let vLen = hPos &- vStart
+                            switch k {
+                            case "dom":
+                                dom = String(decoding: UnsafeBufferPointer(start: ptr.advanced(by: vStart), count: vLen), as: UTF8.self)
+                            case "vk":
+                                vkFp = String(decoding: UnsafeBufferPointer(start: ptr.advanced(by: vStart), count: vLen), as: UTF8.self)
+                            case "nonce":
+                                nonce = String(decoding: UnsafeBufferPointer(start: ptr.advanced(by: vStart), count: vLen), as: UTF8.self)
+                            case "kib":
+                                kib = parsePositiveAsciiInt(ptr, start: vStart, end: hPos) ?? 0
+                            case "rnd":
+                                rnd = parsePositiveAsciiInt(ptr, start: vStart, end: hPos) ?? 0
+                            case "vkB":
+                                vkB = parsePositiveAsciiInt(ptr, start: vStart, end: hPos) ?? 0
+                            case "sigB":
+                                sigB = parsePositiveAsciiInt(ptr, start: vStart, end: hPos) ?? 0
+                            case "tot":
+                                totClaims = parsePositiveAsciiInt(ptr, start: vStart, end: hPos) ?? 0
+                            case "disc":
+                                if vLen == 1 && ptr[vStart] == 48 {
+                                    discExpected = 0
+                                } else {
+                                    discExpected = parsePositiveAsciiInt(ptr, start: vStart, end: hPos) ?? -1
+                                }
+                            case "root":
+                                rootHex = String(decoding: UnsafeBufferPointer(start: ptr.advanced(by: vStart), count: vLen), as: UTF8.self)
+                            case "sig":
+                                sigHex = String(decoding: UnsafeBufferPointer(start: ptr.advanced(by: vStart), count: vLen), as: UTF8.self)
+                            default:
+                                break
+                            }
+                        }
+                    }
+                    segStart = hPos &+ 1
+                }
+                hPos &+= 1
+            }
+
+            guard dom == FrontierAndPqQrConstants.swpqp1Domain,
+                  vkFp.hasPrefix("swpqvk1_"),
+                  nonce.count >= 16,
+                  (64...65_536).contains(kib),
+                  (2...32).contains(rnd),
+                  vkB == FrontierAndPqQrConstants.mlDsa65VkBytes,
+                  sigB == FrontierAndPqQrConstants.mlDsa65SigBytes,
+                  totClaims == FrontierAndPqQrConstants.swpqp1TotalClaims
+            else {
+                return failClosedResult(frames, verifiedCount: 10, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swpqp1_envelope_policy_violation]")
+            }
+
+            let expectedSig = computeExpectedSigTag(
+                vkFingerprint: vkFp,
+                challengeNonceHex: nonce,
+                merkleRootHex: rootHex,
+                difficultyKib: kib,
+                mixingRounds: rnd
+            )
+            if expectedSig != sigHex {
+                return failClosedResult(frames, verifiedCount: 10, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swpqp1_mldsa65_sig_invalid]")
+            }
+
+            var disclosedMap: [String: String] = [:]
+            for lineIdx in 1..<lineRanges.count {
+                let (ls, le) = lineRanges[lineIdx]
+                guard (le - ls) >= clmPrefixBytes.count,
+                      (clmPrefixBytes.withUnsafeBufferPointer { cb in
+                          guard let cbase = cb.baseAddress else { return false }
+                          return memcmp(ptr.advanced(by: ls), cbase, clmPrefixBytes.count) == 0
+                      })
+                else {
+                    return failClosedResult(frames, verifiedCount: 10, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swpqp1_malformed_claim]")
+                }
+                // Expected 6 semicolon-separated fields: CLM;idx;key;val;saltHex;sib0,sib1,sib2
+                var semis: [Int] = []
+                semis.reserveCapacity(5)
+                var sc = ls
+                while sc < le {
+                    if ptr[sc] == 0x3B {
+                        semis.append(sc)
+                    }
+                    sc &+= 1
+                }
+                guard semis.count == 5 else {
+                    return failClosedResult(frames, verifiedCount: 10, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swpqp1_malformed_claim]")
+                }
+                let idxStart = semis[0] &+ 1
+                let idxEnd = semis[1]
+                let leafIdxOpt: Int? = (idxEnd - idxStart == 1 && ptr[idxStart] == 48)
+                    ? 0
+                    : parsePositiveAsciiInt(ptr, start: idxStart, end: idxEnd)
+                guard let leafIdx = leafIdxOpt else {
+                    return failClosedResult(frames, verifiedCount: 10, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swpqp1_malformed_claim]")
+                }
+                let keyStart = semis[1] &+ 1
+                let keyEnd = semis[2]
+                let valStart = semis[2] &+ 1
+                let valEnd = semis[3]
+                let saltStart = semis[3] &+ 1
+                let saltEnd = semis[4]
+                let sibsStart = semis[4] &+ 1
+                let sibsEnd = le
+
+                let key = String(decoding: UnsafeBufferPointer(start: ptr.advanced(by: keyStart), count: keyEnd &- keyStart), as: UTF8.self)
+                let value = String(decoding: UnsafeBufferPointer(start: ptr.advanced(by: valStart), count: valEnd &- valStart), as: UTF8.self)
+
+                var c1 = -1
+                var c2 = -1
+                var extraComma = false
+                var cs = sibsStart
+                while cs < sibsEnd {
+                    if ptr[cs] == 0x2C {
+                        if c1 < 0 {
+                            c1 = cs
+                        } else if c2 < 0 {
+                            c2 = cs
+                        } else {
+                            extraComma = true
+                            break
+                        }
+                    }
+                    cs &+= 1
+                }
+                guard !extraComma && c1 >= sibsStart && c2 > c1,
+                      (0..<totClaims).contains(leafIdx),
+                      let saltBytes = hexToBytesPtr(ptr, start: saltStart, end: saltEnd),
+                      saltBytes.count == 32
+                else {
+                    return failClosedResult(frames, verifiedCount: 10, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swpqp1_invalid_merkle_proof_shape]")
+                }
+                let sibRanges = [(sibsStart, c1), (c1 &+ 1, c2), (c2 &+ 1, sibsEnd)]
+                var cur = computeLeafHash(index: leafIdx, salt32: saltBytes, key: key, value: value)
+                for lvl in 0..<3 {
+                    let (ss, se) = sibRanges[lvl]
+                    guard let sib = hexToBytesPtr(ptr, start: ss, end: se), sib.count == 32 else {
+                        return failClosedResult(frames, verifiedCount: 10, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swpqp1_bad_sibling_hex]")
+                    }
+                    let bit = (leafIdx >> lvl) & 1
+                    cur = (bit == 0) ? computeParentHash(cur, sib) : computeParentHash(sib, cur)
+                }
+                if bytesToHex(cur) != rootHex {
+                    return failClosedResult(frames, verifiedCount: 10, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swpqp1_merkle_path_mismatch]")
+                }
+                disclosedMap[key] = value
+            }
+
+            if disclosedMap.count != discExpected || leakageBytes > 0 {
+                return failClosedResult(frames, verifiedCount: 10, leakageBytes: leakageBytes, startNs: startNs, reason: "REFUSED[swpqp1_disclosure_count_or_leakage]")
+            }
+
+            let elapsedMicros = max(1, Int64((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000))
+            let msStr = String(format: "%.2f", Double(elapsedMicros) / 1000.0)
+            let hiddenCount = totClaims - disclosedMap.count
+            return Swpqp1RoundtripResult(
+                verified: true,
+                statusCode: "VERIFIED_SWPQP1_10QR_OFFLINE",
+                frames: frames,
+                totalFrames: FrontierAndPqQrConstants.swqr1TotalFrames,
+                verifiedFrames: 10,
+                totalClaims: totClaims,
+                disclosedClaims: disclosedMap,
+                hiddenClaimsCount: hiddenCount,
+                undisclosedClaimLeakageBytes: leakageBytes,
+                cloudEgressBytes: 0,
+                verifyElapsedMicros: elapsedMicros,
+                merkleRootHex: rootHex,
+                vkFingerprint: vkFp,
+                summary: "VERIFIED 10/10 SWQR1 · \(disclosedMap.count)/\(totClaims) claims disclosed (\(hiddenCount) salted-hidden, 0 B leakage) · ML-DSA-65 · \(msStr) ms (< 1 ms) · 0 B egress",
+                refusalReason: nil
+            )
+        }
     }
 
     private static func failClosedResult(

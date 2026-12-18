@@ -30,6 +30,7 @@ impl Fixture {
 }
 
 fn test_sysroot() -> PathBuf {
+    let _env = crate::test_support::EnvGuard::capture(&["HOME", "PATH"]);
     let out = StdCommand::new("rustc")
         .args(["--print", "sysroot"])
         .output()
@@ -43,9 +44,12 @@ fn fixture() -> Fixture {
     let fake_cargo = fake_home.join(".cargo");
     std::fs::create_dir_all(&fake_cargo).unwrap();
     std::fs::create_dir_all(tmp.path().join("arms")).unwrap();
-    let sysroot = test_sysroot();
+    let (sysroot, host_path) = {
+        let _env = crate::test_support::EnvGuard::capture(&["HOME", "PATH"]);
+        (test_sysroot(), std::env::var_os("PATH").unwrap_or_default())
+    };
     let parent_env: Vec<(OsString, OsString)> = vec![
-        ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
+        ("PATH".into(), host_path),
         ("HOME".into(), fake_home.clone().into()),
         ("CARGO_HOME".into(), fake_cargo.clone().into()),
         ("LANG".into(), "C".into()),

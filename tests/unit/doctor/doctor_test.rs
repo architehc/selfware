@@ -318,6 +318,9 @@ fn analyze_log_file_counts_errors_and_anomalies() {
 
 #[tokio::test]
 async fn test_run_doctor_completes() {
+    // Serialize against concurrent tests that temporarily mutate `PATH` or `HOME`
+    // (e.g. `PATH=""` or an isolated temp `HOME` lacking `.rustup`).
+    let _env = crate::test_support::EnvGuard::capture(&["HOME", "PATH"]);
     // Smoke test: just ensure it doesn't panic or hang.
     let report = run_doctor(None).await;
     assert!(!report.checks.is_empty());
