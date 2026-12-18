@@ -636,22 +636,49 @@ fn assemble_activity_response(
     } else {
         ("available", None)
     };
-    let top_signal_state = if status == "incomplete"
-        || agents.iter().any(|a| {
-            a["signal_state"].as_str() == Some("degraded")
-                || (a["status"].as_str() != Some("available")
-                    && a["status"].as_str() != Some("stale"))
-        }) {
-        crate::phi::policy::PhiSignalState::Degraded.as_str()
-    } else if agents.iter().any(|a| {
-        a["status"].as_str() == Some("stale") || a["signal_state"].as_str() == Some("warning")
-    }) {
-        crate::phi::policy::PhiSignalState::Warning.as_str()
-    } else {
-        crate::phi::policy::PhiSignalState::ObservedSignals.as_str()
-    };
+    let top_signal_state =
+        if status == "incomplete" || agents.iter().any(row_carries_degraded_signal) {
+            crate::phi::policy::PhiSignalState::Degraded.as_str()
+        } else if agents.iter().any(row_carries_warning_signal) {
+            crate::phi::policy::PhiSignalState::Warning.as_str()
+        } else {
+            crate::phi::policy::PhiSignalState::ObservedSignals.as_str()
+        };
     json!({"status":status,"reason":reason,"signal_state":top_signal_state,
         "observed_at_ms":now,"agents":agents,"truncated":truncated})
+}
+
+fn row_carries_degraded_signal(row: &Value) -> bool {
+    let missing_total_tokens = row["total_tokens"].as_u64() == Some(0)
+        && (row["prompt_tokens"].as_u64().unwrap_or(0) > 0
+            || row["completion_tokens"].as_u64().unwrap_or(0) > 0);
+    row["signal_state"].as_str() == Some("degraded")
+        || row["trust_state"].as_str() == Some("degraded")
+        || row["health"].as_str() == Some("degraded")
+        || row["token_accounting_complete"].as_bool() == Some(false)
+        || row["usage_complete"].as_bool() == Some(false)
+        || missing_total_tokens
+        || matches!(
+            row["status"].as_str(),
+            Some(s) if s != "available" && s != "stale" && s != "warning"
+        )
+}
+
+fn row_carries_warning_signal(row: &Value) -> bool {
+    matches!(row["status"].as_str(), Some("stale" | "warning"))
+        || row["signal_state"].as_str() == Some("warning")
+        || row["trust_state"].as_str() == Some("warning")
+        || row["health"].as_str() == Some("warning")
+        || matches!(
+            row["phase"].as_str(),
+            Some("failed" | "partial" | "abandoned" | "completed_with_caveat" | "warning")
+        )
+        || matches!(
+            row["fox_posture"]["emotion"].as_str(),
+            Some("error" | "guard" | "unimpressed" | "skeptical" | "warning")
+        )
+        || row["caveat"].as_str().is_some_and(|c| !c.trim().is_empty())
+        || row["error"].as_str().is_some_and(|e| !e.trim().is_empty())
 }
 
 fn summarize(capture: Capture, now: u64) -> Value {
@@ -935,6 +962,9 @@ fn summarize_observed_signals(
         Some("warning") => summary.warning_signal_agents += 1,
         _ => {}
     }
+    if activity_body["token_accounting_complete"].as_bool() == Some(false) {
+        summary.degraded_signal_agents += 1;
+    }
     if let Some(agents) = activity_body["agents"].as_array() {
         summary.agent_count = agents.len();
         for agent in agents {
@@ -944,19 +974,19 @@ fn summarize_observed_signals(
                 summary.stale_agents += 1;
                 continue;
             }
-            if status != "available" {
+            if status != "available" && status != "warning" {
                 summary.incomplete_agents += 1;
             }
-            match agent["signal_state"].as_str() {
-                Some("degraded") => summary.degraded_signal_agents += 1,
-                Some("warning") => summary.warning_signal_agents += 1,
-                _ => {}
+            if row_carries_degraded_signal(agent) {
+                summary.degraded_signal_agents += 1;
+            } else if row_carries_warning_signal(agent) {
+                summary.warning_signal_agents += 1;
             }
             if phase == "running" {
                 summary.running_agents += 1;
             } else if phase == "failed" {
                 summary.failed_agents += 1;
-            } else if phase == "partial" || phase == "abandoned" {
+            } else if matches!(phase, "partial" | "abandoned" | "completed_with_caveat") {
                 summary.partial_or_abandoned_agents += 1;
             }
             if let Some(ev) = agent["evidence"].as_object() {
@@ -1862,6 +1892,18 @@ fn synthesize_local_bot_turn(
                 "pa62",
                 "pa63",
                 "pa64",
+                "pa65",
+                "pa66",
+                "pa67",
+                "pa68",
+                "w1",
+                "w2",
+                "w3",
+                "w4",
+                "w5",
+                "w6",
+                "w7",
+                "w8",
                 "pt1",
                 "pt2",
                 "pt3",
@@ -1873,6 +1915,9 @@ fn synthesize_local_bot_turn(
             ]
             .iter()
             .any(|kw| lower_msg.contains(kw));
+            let asks_workflow_resume = lower_msg.contains("pa36")
+                || lower_msg.contains("w4")
+                || (lower_msg.contains("workflow") && lower_msg.contains("resume"));
             let mut parts = Vec::new();
             if asks_formal {
                 let formal = crate::phi::arena::verify_phi_formal_invariants();
@@ -1889,6 +1934,11 @@ fn synthesize_local_bot_turn(
                         "Lean 4 exported table check degraded/incomplete (`verified_rows={verified_rows}`, `failed_rows={failed_rows}`, `total_rows={total_rows}`, `evidence_complete={evidence_complete}`)."
                     ));
                 }
+            }
+            if asks_workflow_resume {
+                parts.push(
+                    "Workflow `--resume` (`PA36` / `W4`, `src/orchestration/workflows/checkpoint.rs`) skips a completed step only when its step definition hash, effective workflow/step input & variable SHA-256 digest, and transitive upstream `depends_on` outputs are unchanged, while preserving cumulative token, tool-call, and wall-clock budgets across resumed segments.".to_string(),
+                );
             }
             if let Some(path) = doc_path {
                 if let (Some(sym), Some(sel)) = (resolved_symbol, selection) {
@@ -2201,7 +2251,13 @@ async fn chat(
         ));
     }
     let gate_passed = validation.valid;
-    let signals = summarize_observed_signals(&activity_body, gate_passed, gate_findings);
+    let mut signals = summarize_observed_signals(&activity_body, gate_passed, gate_findings);
+    let supervisor_snapshots = server.run_supervisor.list_detailed().await;
+    match super::phi_panel::summarize_supervisor_fleet_signal_state(&supervisor_snapshots) {
+        "degraded" => signals.degraded_signal_agents += 1,
+        "warning" => signals.warning_signal_agents += 1,
+        _ => {}
+    }
 
     let intent = body.intent.as_deref().unwrap_or("chat");
     let history_context = if body.history.is_empty() {
@@ -2511,7 +2567,8 @@ async fn chat(
 }
 
 use crate::phi::arena::{
-    generate_formal_drill, generate_formal_drill_json, generate_graph_drill, load_arena_profile,
+    explain_graded_drill, find_formal_drill_seed, generate_formal_drill,
+    generate_formal_drill_json, generate_graph_drill, load_arena_profile,
     read_rsi_umbrella_summary, update_arena_profile_locked, verify_phi_formal_invariants,
 };
 
@@ -2534,7 +2591,13 @@ async fn arena_status(
 
     let graph = server.graph_snapshot().map_err(internal_error)?;
     let validation = validate_graph(&graph);
-    let signals = summarize_observed_signals(&activity_body, validation.valid, Vec::new());
+    let mut signals = summarize_observed_signals(&activity_body, validation.valid, Vec::new());
+    let supervisor_snapshots = server.run_supervisor.list_detailed().await;
+    match super::phi_panel::summarize_supervisor_fleet_signal_state(&supervisor_snapshots) {
+        "degraded" => signals.degraded_signal_agents += 1,
+        "warning" => signals.warning_signal_agents += 1,
+        _ => {}
+    }
     let drill = generate_graph_drill(&graph, profile.drills_completed as usize);
     let rsi_signal_state = rsi_umbrella["signal_state"]
         .as_str()
@@ -2578,6 +2641,8 @@ struct ArenaDrillRequest {
     #[serde(default)]
     kind: Option<String>,
     #[serde(default)]
+    drill_id: Option<String>,
+    #[serde(default)]
     choice_index: Option<usize>,
     #[serde(default)]
     seed: Option<usize>,
@@ -2602,7 +2667,21 @@ async fn arena_drill(
 
     let graph = server.graph_snapshot().map_err(internal_error)?;
     let root = server.project_root.clone();
-    let is_formal = body.kind.as_deref() == Some("formal_proof") || action == "formal_drill";
+    let resolved_drill_id_seed = match body
+        .drill_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_id) => Some(
+            find_formal_drill_seed(raw_id)
+                .ok_or_else(|| bad_request(format!("unknown formal drill_id `{raw_id}`")))?,
+        ),
+        None => None,
+    };
+    let is_formal = body.kind.as_deref() == Some("formal_proof")
+        || action == "formal_drill"
+        || resolved_drill_id_seed.is_some();
 
     let map_persist_err = |err: std::io::Error, ws: &Path| {
         tracing::error!(
@@ -2612,6 +2691,9 @@ async fn arena_drill(
         );
         internal_error(format!("failed to persist arena profile: {err}"))
     };
+
+    let mut graded_symbol: Option<String> = None;
+    let mut graded_explanation: Option<String> = None;
 
     let (profile, correct, xp_gained, unlocked, next_seed) = match action {
         "laser_lock" => {
@@ -2634,16 +2716,33 @@ async fn arena_drill(
             let choice = body
                 .choice_index
                 .ok_or_else(|| bad_request("choice_index is required for answer_drill"))?;
-            let drill_seed = body
-                .seed
-                .ok_or_else(|| bad_request("seed is required for answer_drill"))?;
+            let drill_seed = resolved_drill_id_seed
+                .or(body.seed)
+                .ok_or_else(|| bad_request("seed or drill_id is required for answer_drill"))?;
             let server_expected = if is_formal {
-                generate_formal_drill(drill_seed).correct_index
+                let formal_q = generate_formal_drill(drill_seed);
+                let hit = choice == formal_q.correct_index;
+                graded_symbol = Some(formal_q.symbol_name.clone());
+                graded_explanation = Some(explain_graded_drill(&formal_q, hit));
+                formal_q.correct_index
             } else {
-                generate_graph_drill(&graph, drill_seed)["correct_index"]
+                let gd = generate_graph_drill(&graph, drill_seed);
+                let idx = gd["correct_index"]
                     .as_u64()
                     .ok_or_else(|| internal_error("generated graph drill missing correct_index"))?
-                    as usize
+                    as usize;
+                let sym = gd["symbol_name"].as_str().unwrap_or("symbol");
+                let cite = gd["citation"].as_str().unwrap_or("");
+                graded_symbol = Some(sym.to_string());
+                graded_explanation = Some(format!(
+                    "{} `{sym}` is defined at `{cite}`.",
+                    if choice == idx {
+                        "Verified:"
+                    } else {
+                        "Incorrect:"
+                    }
+                ));
+                idx
             };
             let next_seed = drill_seed.wrapping_add(1);
             if choice == server_expected {
@@ -2680,8 +2779,14 @@ async fn arena_drill(
             let prof = tokio::task::spawn_blocking(move || load_arena_profile(&root))
                 .await
                 .map_err(internal_error)?;
-            let current_seed = body.seed.unwrap_or(prof.drills_completed as usize);
-            (prof, false, 0u64, Vec::new(), current_seed.wrapping_add(1))
+            let target_seed = if let Some(pinned_seed) = resolved_drill_id_seed {
+                pinned_seed
+            } else {
+                body.seed
+                    .unwrap_or(prof.drills_completed as usize)
+                    .wrapping_add(1)
+            };
+            (prof, false, 0u64, Vec::new(), target_seed)
         }
         _ => unreachable!("action validated above"),
     };
@@ -2697,6 +2802,8 @@ async fn arena_drill(
         "correct": correct,
         "xp_gained": xp_gained,
         "unlocked": unlocked,
+        "graded_symbol": graded_symbol,
+        "explanation": graded_explanation,
         "profile": profile.to_public_json(),
         "drill": drill,
         "formal": verify_phi_formal_invariants(),
@@ -5025,5 +5132,252 @@ mod tests {
             "warning signal_state must never keep fox_posture.emotion == flow"
         );
         assert_eq!(act2["agents"][0]["fox_posture"]["emotion"], "skeptical");
+    }
+
+    #[tokio::test]
+    async fn fleet_aggregation_preserves_member_warnings_and_pa36_w4_drills_grade_resume_invalidation(
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(root.path().join("src/b.rs"), "pub fn b() { a(); }\n").unwrap();
+
+        let mut graph = crate::evolve::Graph::default();
+        graph
+            .nodes
+            .push(crate::evolve::Node::code("src/a.rs", "src/a.rs"));
+        graph
+            .nodes
+            .push(crate::evolve::Node::code("src/b.rs", "src/b.rs"));
+        graph.edges.push(crate::evolve::Edge {
+            from: "src/b.rs".to_string(),
+            to: "src/a.rs".to_string(),
+            edge_type: crate::evolve::EdgeType::DependsOn,
+        });
+
+        let server =
+            EvolveServer::with_config(graph, root.path(), &crate::config::Config::default())
+                .unwrap();
+
+        // 1. Mixed fleet summary (`summarize_observed_signals`): one clean `"available"` row +
+        //    one `"warning"` row MUST preserve `signal_state == "warning"`, while a row with
+        //    missing `total_tokens` (`prompt_tokens: 90, completion_tokens: 10, total_tokens: 0`)
+        //    marks fleet `signal_state == "degraded"`.
+        let mixed_warning_fleet = json!({
+            "status": "available",
+            "reason": null,
+            "agents": [
+                {
+                    "status": "available",
+                    "signal_state": "observed_signals",
+                    "phase": "completed",
+                    "fox_posture": { "emotion": "flow" },
+                    "evidence": {
+                        "outstanding": 0,
+                        "unreviewed_lines": 0,
+                        "untested_lines": 0,
+                        "failed_runs": 0
+                    }
+                },
+                {
+                    "status": "warning",
+                    "phase": "completed",
+                    "fox_posture": { "emotion": "skeptical" },
+                    "evidence": {
+                        "outstanding": 0,
+                        "unreviewed_lines": 0,
+                        "untested_lines": 0,
+                        "failed_runs": 0
+                    }
+                }
+            ]
+        });
+        let warn_summary = summarize_observed_signals(&mixed_warning_fleet, true, Vec::new());
+        assert_eq!(warn_summary.signal_state(), "warning");
+
+        let missing_total_fleet = json!({
+            "status": "available",
+            "reason": null,
+            "agents": [
+                {
+                    "status": "available",
+                    "phase": "completed",
+                    "prompt_tokens": 90,
+                    "completion_tokens": 10,
+                    "total_tokens": 0,
+                    "evidence": { "outstanding": 0, "unreviewed_lines": 0, "untested_lines": 0, "failed_runs": 0 }
+                }
+            ]
+        });
+        let deg_summary = summarize_observed_signals(&missing_total_fleet, true, Vec::new());
+        assert_eq!(deg_summary.signal_state(), "degraded");
+
+        // 2. Supervised fleet member with a caveat ("warning") propagates into `/api/phi/arena`
+        //    even when `.selfware/phi/activity` has no red captures.
+        let clean_run = server
+            .run_supervisor()
+            .spawn("clean worker".to_string(), async { Ok(()) })
+            .await;
+        let _ = server
+            .run_supervisor()
+            .wait_result(&clean_run, Some(std::time::Duration::from_secs(2)))
+            .await;
+
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let hold_c = Arc::clone(&hold);
+        let warn_run = server
+            .run_supervisor()
+            .spawn("caveat worker".to_string(), async move {
+                hold_c.notified().await;
+                Ok(())
+            })
+            .await;
+        server
+            .run_supervisor()
+            .emit_event(
+                &warn_run,
+                crate::agent::tui_events::AgentEvent::CompletedWithCaveat {
+                    message: "edited".to_string(),
+                    caveat: "lint skipped".to_string(),
+                },
+            )
+            .await;
+        hold.notify_one();
+        let _ = server
+            .run_supervisor()
+            .wait_result(&warn_run, Some(std::time::Duration::from_secs(2)))
+            .await;
+
+        let arena_resp = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/phi/arena")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(arena_resp.status(), 200);
+        let arena_json: Value =
+            serde_json::from_slice(&to_bytes(arena_resp.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            arena_json["trust_state"], "warning",
+            "supervisor warning row must preserve warning trust_state in /api/phi/arena: {arena_json}"
+        );
+        assert_eq!(arena_json["signals"]["signal_state"], "warning");
+
+        // 3. `PA36` and `W4` formal drills served and graded via `/api/phi/arena/drill`
+        //    explain input-hash & transitive upstream invalidation + cumulative budget preservation.
+        for drill_id in ["PA36", "W4"] {
+            let fetch_resp = server
+                .router()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/phi/arena/drill")
+                        .header("content-type", "application/json")
+                        .header(super::super::SESSION_HEADER, server.session_token())
+                        .body(Body::from(
+                            serde_json::to_vec(&json!({
+                                "action": "formal_drill",
+                                "drill_id": drill_id
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(fetch_resp.status(), 200);
+            let fetch_json: Value =
+                serde_json::from_slice(&to_bytes(fetch_resp.into_body(), 64 * 1024).await.unwrap())
+                    .unwrap();
+            let sym = fetch_json["drill"]["symbol_name"].as_str().unwrap();
+            assert!(
+                sym.starts_with(&format!("{drill_id}:")),
+                "expected {drill_id} drill, got {sym}"
+            );
+            let correct_idx = fetch_json["drill"]["correct_index"].as_u64().unwrap() as usize;
+            let seed = fetch_json["drill"]["seed"].as_u64().unwrap() as usize;
+
+            // Wrong choice -> correct=false, xp_gained=0, explanation still explains true invariant.
+            let wrong_resp = server
+                .router()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/phi/arena/drill")
+                        .header("content-type", "application/json")
+                        .header(super::super::SESSION_HEADER, server.session_token())
+                        .body(Body::from(
+                            serde_json::to_vec(&json!({
+                                "action": "answer_drill",
+                                "kind": "formal_proof",
+                                "drill_id": drill_id,
+                                "seed": seed,
+                                "choice_index": (correct_idx + 1) % 3
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(wrong_resp.status(), 200);
+            let wrong_json: Value =
+                serde_json::from_slice(&to_bytes(wrong_resp.into_body(), 64 * 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(wrong_json["correct"], false);
+            assert_eq!(wrong_json["xp_gained"], 0);
+            let wrong_exp = wrong_json["explanation"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase();
+            assert!(wrong_exp.contains("incorrect") && wrong_exp.contains("upstream"));
+
+            // Correct choice -> correct=true, xp_gained=50, explanation cites input/upstream/cumulative budgets.
+            let ok_resp = server
+                .router()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/phi/arena/drill")
+                        .header("content-type", "application/json")
+                        .header(super::super::SESSION_HEADER, server.session_token())
+                        .body(Body::from(
+                            serde_json::to_vec(&json!({
+                                "action": "answer_drill",
+                                "kind": "formal_proof",
+                                "drill_id": drill_id,
+                                "seed": seed,
+                                "choice_index": correct_idx
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ok_resp.status(), 200);
+            let ok_json: Value =
+                serde_json::from_slice(&to_bytes(ok_resp.into_body(), 64 * 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(ok_json["correct"], true);
+            assert_eq!(ok_json["xp_gained"], 50);
+            let exp = ok_json["explanation"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase();
+            assert!(
+                exp.contains("verified")
+                    && exp.contains("input")
+                    && exp.contains("upstream")
+                    && exp.contains("cumulative"),
+                "unexpected {drill_id} explanation: {exp}"
+            );
+        }
     }
 }

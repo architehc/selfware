@@ -1103,9 +1103,14 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
         };
     }
 
-    let mut obs_complete =
-        status == "available" && activity["signal_state"].as_str() != Some("degraded");
-    let mut any_agent_warning = activity["signal_state"].as_str() == Some("warning");
+    let mut obs_complete = status == "available"
+        && activity["signal_state"].as_str() != Some("degraded")
+        && activity["trust_state"].as_str() != Some("degraded")
+        && activity["health"].as_str() != Some("degraded")
+        && activity["token_accounting_complete"].as_bool() != Some(false);
+    let mut any_agent_warning = activity["signal_state"].as_str() == Some("warning")
+        || activity["trust_state"].as_str() == Some("warning")
+        || activity["health"].as_str() == Some("warning");
     let mut any_warning_phase = false;
     let mut unreviewed = 0u64;
     let mut untested = 0u64;
@@ -1136,16 +1141,43 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
         }
         if matches!(
             agent["phase"].as_str(),
-            Some("failed" | "partial" | "abandoned")
+            Some("failed" | "partial" | "abandoned" | "completed_with_caveat" | "warning")
         ) {
             any_warning_phase = true;
         }
         let agent_status = agent["status"].as_str().unwrap_or("available");
-        if agent_status != "available" || agent["signal_state"].as_str() == Some("degraded") {
+        let missing_agent_total_tokens = agent["total_tokens"].as_u64() == Some(0)
+            && (agent["prompt_tokens"].as_u64().unwrap_or(0) > 0
+                || agent["completion_tokens"].as_u64().unwrap_or(0) > 0);
+        if (agent_status != "available" && agent_status != "warning")
+            || agent["signal_state"].as_str() == Some("degraded")
+            || agent["trust_state"].as_str() == Some("degraded")
+            || agent["health"].as_str() == Some("degraded")
+            || agent["token_accounting_complete"].as_bool() == Some(false)
+            || agent["usage_complete"].as_bool() == Some(false)
+            || missing_agent_total_tokens
+        {
             obs_complete = false;
         }
-        if agent["signal_state"].as_str() == Some("warning") {
+        if agent_status == "warning"
+            || agent["signal_state"].as_str() == Some("warning")
+            || agent["trust_state"].as_str() == Some("warning")
+            || agent["health"].as_str() == Some("warning")
+            || agent["caveat"]
+                .as_str()
+                .is_some_and(|c| !c.trim().is_empty())
+            || agent["error"]
+                .as_str()
+                .is_some_and(|e| !e.trim().is_empty())
+            || matches!(
+                agent["fox_posture"]["emotion"].as_str(),
+                Some("error" | "guard" | "unimpressed" | "skeptical" | "warning")
+            )
+        {
             any_agent_warning = true;
+        }
+        if agent["fox_posture"]["emotion"].as_str() == Some("degraded") {
+            obs_complete = false;
         }
         if let Some(ev) = agent["evidence"].as_object() {
             let mut ev_malformed = false;
@@ -1187,7 +1219,7 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
                     .and_then(Value::as_u64)
                     .unwrap_or(0)
                 + unrecorded;
-            if (agent_status != "available" || ev_malformed)
+            if ((agent_status != "available" && agent_status != "warning") || ev_malformed)
                 && agent_unknown_obl == 0
                 && agent_unknown_runs == 0
             {
@@ -1273,9 +1305,25 @@ pub fn compute_debt_boss_state(activity: &Value, peak_hp: u64, drill_damage: u64
         );
     }
 
+    let emotion_rank = |emo: &str| -> u8 {
+        match emo {
+            "error" => 5,
+            "guard" | "degraded" => 4,
+            "unimpressed" => 3,
+            "skeptical" | "warning" => 2,
+            "working" | "pouncing" | "scouting" => 1,
+            _ => 0,
+        }
+    };
     let raw_agent_emotion = agents
-        .first()
-        .and_then(|a| a["fox_posture"]["emotion"].as_str());
+        .iter()
+        .filter_map(|a| a["fox_posture"]["emotion"].as_str())
+        .max_by_key(|emo| emotion_rank(emo))
+        .map(|emo| match emo {
+            "degraded" => "guard",
+            "warning" => "skeptical",
+            other => other,
+        });
     let has_warning_posture = failed_runs > 0
         || unreviewed > 0
         || untested > 0
@@ -2689,9 +2737,15 @@ pub fn verify_phi_formal_invariants_from_tables(arena_raw: &str, twin_raw: &str)
         ),
         inv(
             "PA36",
-            "Plan Mode Read-Only Gate & Workflow Checkpoint/Status Lattice",
+            "Plan Mode Read-Only Gate & Workflow Effective-Input/Upstream Resume Lattice",
             &["plan_mode_planning_blocks_mutating_tools", "aggregate_loop_failure_dominates", "checkpoint_resume_requires_matching_fingerprint_and_completed"],
-            "src/orchestration/workflows.rs:1670",
+            "src/orchestration/workflows.rs:2560",
+        ),
+        inv(
+            "W4",
+            "Workflow Resume Input-Hash, Transitive Upstream Invalidation & Cumulative Budget Preservation",
+            &["resume_skips_completed", "resume_keeps_pending", "resume_invalidates_changed_input_or_upstream_and_preserves_cumulative_budget"],
+            "src/orchestration/workflows/checkpoint.rs:766",
         ),
         inv(
             "PA37",
@@ -3508,12 +3562,21 @@ pub fn generate_formal_drill(seed: usize) -> BossBattleDrill {
         },
         ProofQuestion {
             id: "PA36:checkpoint_resume_requires_matching_fingerprint_and_completed",
-            question: "PROOF DRILL [PA36]: Under `checkpoint_resume_requires_matching_fingerprint_and_completed`, when does `execute_run` skip a step on `--resume`?",
-            citation: "src/orchestration/workflows.rs:1645",
-            snippet: "theorem checkpoint_resume_requires_matching_fingerprint_and_completed : shouldResumeSkipStep hasCp fpMatch st = true ↔ (hasCp = true ∧ fpMatch = true ∧ st = .completed)",
-            correct: "Only when the step completed in the checkpoint AND its `step_fingerprint` SHA-256 matches the current definition",
-            wrong_a: "Whenever the step ID exists in the checkpoint, even if its command was edited",
-            wrong_b: "Whenever the step previously ran, including failed steps",
+            question: "PROOF DRILL [PA36]: Under `checkpoint_resume_requires_matching_fingerprint_and_completed` (`try_skip_resumed_step`), when does `execute_run` skip a completed step on `--resume`?",
+            citation: "src/orchestration/workflows.rs:2560",
+            snippet: "theorem checkpoint_resume_requires_matching_fingerprint_and_completed : shouldResumeSkipStep hasCp effectiveFpAndUpstreamOk .completed = true ↔ (hasCp = true ∧ effectiveFpAndUpstreamOk = true)",
+            correct: "Only when completed in checkpoint with matching definition + effective input/variable hashes and no invalidated upstream dependency, while preserving cumulative budgets",
+            wrong_a: "Whenever the raw step definition hash matches, even if workflow inputs or an upstream dependency changed",
+            wrong_b: "Whenever the step ID exists in the checkpoint, resetting cumulative token and wall-clock budgets to zero",
+        },
+        ProofQuestion {
+            id: "W4:workflow_resume_input_and_upstream_invalidation",
+            question: "PROOF DRILL [W4]: In `WorkflowBounds.lean` & `checkpoint.rs`, how does workflow `--resume` handle changed inputs, upstream dependencies, and budgets?",
+            citation: "src/orchestration/workflows/checkpoint.rs:766",
+            snippet: "theorem resume_invalidates_changed_input_or_upstream_and_preserves_cumulative_budget : validOnResume ↔ (completed ∧ defMatch ∧ inputHashMatch ∧ !upstreamInvalidated)",
+            correct: "Re-runs any step whose definition, effective input/variable SHA-256, or transitive upstream dependency changed, while preserving cumulative token/tool/wall-clock budgets",
+            wrong_a: "Skips every previously completed step regardless of changed workflow inputs or upstream outputs",
+            wrong_b: "Clears cumulative token, tool-call, and wall-clock budgets back to zero on `--resume`",
         },
         ProofQuestion {
             id: "PA37:narrow_cargo_pass_does_not_clear_full_suite",
@@ -3864,7 +3927,12 @@ fn formal_drill_target_symbol(id: &str) -> &'static str {
         "PA33:temporal_decay_score_bps_bounded" => "fn decay_score_at",
         "PA34:eval_composite_empty_always_passes" => "Condition::Composite",
         "PA35:discovery_root_io_error_fails_closed" => "fn discovery_root_is_private",
-        "PA36:checkpoint_resume_requires_matching_fingerprint_and_completed" => "step_fingerprint",
+        "PA36:checkpoint_resume_requires_matching_fingerprint_and_completed" => {
+            "step_effective_resume_fingerprint"
+        }
+        "W4:workflow_resume_input_and_upstream_invalidation" => {
+            "fn step_effective_resume_fingerprint"
+        }
         "PA37:narrow_cargo_pass_does_not_clear_full_suite" => "cargo test",
         "PA38:project_skill_requires_ledger_and_matching_hashes" => "fn discover_dir",
         "PA39:vector_autocompact_triggers_strictly_above_30_pct" => "fn remove(",
@@ -3907,6 +3975,35 @@ fn formal_drill_target_symbol(id: &str) -> &'static str {
     }
 }
 
+/// Locate the deterministic seed index for a formal proof drill whose `symbol_name`
+/// matches or starts with `id_or_prefix` (case-insensitive, e.g. `"PA36"` or `"W4"`).
+pub fn find_formal_drill_seed(id_or_prefix: &str) -> Option<usize> {
+    let needle = id_or_prefix.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let needle_lower = needle.to_ascii_lowercase();
+    let prefix_colon = format!("{needle_lower}:");
+    for seed in 0..128 {
+        let drill = generate_formal_drill(seed);
+        let sym_lower = drill.symbol_name.to_ascii_lowercase();
+        if sym_lower == needle_lower || sym_lower.starts_with(&prefix_colon) {
+            return Some(seed);
+        }
+    }
+    None
+}
+
+/// Human-readable grounded explanation for a graded [`BossBattleDrill`].
+pub fn explain_graded_drill(drill: &BossBattleDrill, correct: bool) -> String {
+    let verdict = if correct { "Verified" } else { "Incorrect" };
+    let correct_answer = &drill.options[drill.correct_index];
+    format!(
+        "{verdict} `{}` (`{}`): {correct_answer}. Formal/code anchor: `{}`.",
+        drill.symbol_name, drill.citation, drill.code_snippet
+    )
+}
+
 /// Serialize `generate_formal_drill(seed)` into the JSON shape consumed by `/api/phi/arena/drill`.
 pub fn generate_formal_drill_json(seed: usize) -> Value {
     let drill = generate_formal_drill(seed);
@@ -3917,6 +4014,7 @@ pub fn generate_formal_drill_json(seed: usize) -> Value {
     let fallback_line: usize = line_str.parse().unwrap_or(1);
     let target_sym = formal_drill_target_symbol(&drill.symbol_name);
     let (start_line, end_line) = resolve_grounded_symbol_span(path, target_sym, fallback_line, 12);
+    let explanation = explain_graded_drill(&drill, true);
     json!({
         "seed": seed,
         "kind": "formal_proof",
@@ -3924,6 +4022,7 @@ pub fn generate_formal_drill_json(seed: usize) -> Value {
         "symbol_name": drill.symbol_name,
         "citation": format!("{path}:{start_line}"),
         "code_snippet": drill.code_snippet,
+        "explanation": explanation,
         "path": path,
         "start_line": start_line,
         "end_line": end_line,
@@ -4512,5 +4611,78 @@ mod tests {
         let partial_boss = compute_debt_boss_state(&raw_partial_snapshot, 100, 0);
         assert_eq!(partial_boss.trust_state, "warning");
         assert_eq!(partial_boss.emotion, "skeptical");
+
+        // Multi-agent fleet where `agents[0]` is a newer clean `"flow"` capture while
+        // `agents[1]` carries a `"warning"` posture/emotion or `"status": "warning"` MUST
+        // preserve `trust_state == "warning"` and warning emotion across the fleet.
+        let mixed_clean_first_warning_second = json!({
+            "status": "available",
+            "reason": null,
+            "agents": [
+                {
+                    "status": "available",
+                    "signal_state": "observed_signals",
+                    "phase": "completed",
+                    "fox_posture": { "emotion": "flow" },
+                    "evidence": {
+                        "unreviewed_lines": 0,
+                        "untested_lines": 0,
+                        "outstanding": 0,
+                        "failed_runs": 0,
+                        "unknown_runs": 0,
+                        "unknown_size_obligations": 0,
+                        "unattributed_mutations": 0,
+                        "possible_unrecorded_mutations": 0
+                    }
+                },
+                {
+                    "status": "warning",
+                    "phase": "completed",
+                    "fox_posture": { "emotion": "unimpressed" },
+                    "evidence": {
+                        "unreviewed_lines": 0,
+                        "untested_lines": 0,
+                        "outstanding": 0,
+                        "failed_runs": 0,
+                        "unknown_runs": 0,
+                        "unknown_size_obligations": 0,
+                        "unattributed_mutations": 0,
+                        "possible_unrecorded_mutations": 0
+                    }
+                }
+            ]
+        });
+        let fleet_warn_boss = compute_debt_boss_state(&mixed_clean_first_warning_second, 100, 0);
+        assert_eq!(
+            fleet_warn_boss.trust_state, "warning",
+            "clean agents[0] must never mask a warning sibling in fleet aggregation"
+        );
+        assert_eq!(
+            fleet_warn_boss.emotion, "unimpressed",
+            "highest-severity warning emotion across fleet members must be preserved"
+        );
+    }
+
+    #[test]
+    fn pa36_and_w4_formal_drills_describe_input_hash_upstream_invalidation_and_cumulative_budgets()
+    {
+        for id in ["PA36", "W4"] {
+            let seed = find_formal_drill_seed(id)
+                .unwrap_or_else(|| panic!("expected formal drill seed for {id}"));
+            let drill = generate_formal_drill(seed);
+            let drill_json = generate_formal_drill_json(seed);
+            let correct_opt = &drill.options[drill.correct_index];
+            let lower = correct_opt.to_ascii_lowercase();
+            assert!(
+                lower.contains("input") && lower.contains("upstream") && lower.contains("cumulative"),
+                "{id} drill correct answer must describe input-hash & upstream invalidation + cumulative budget preservation: {correct_opt}"
+            );
+            let explanation = drill_json["explanation"].as_str().unwrap();
+            assert!(explanation.contains(&drill.symbol_name), "{explanation}");
+            assert!(
+                explanation.to_ascii_lowercase().contains("cumulative"),
+                "{explanation}"
+            );
+        }
     }
 }

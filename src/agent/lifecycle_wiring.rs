@@ -126,6 +126,62 @@ pub(crate) fn teardown_fallback_reason(
     })
 }
 
+fn sync_event_log_file_with<FSync>(path: &std::path::Path, sync_fn: FSync) -> std::io::Result<()>
+where
+    FSync: FnOnce(&std::fs::File) -> std::io::Result<()>,
+{
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to sync symlink or non-regular lifecycle event log {}",
+                path.display()
+            ),
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    let file_meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if file_meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to sync reparse-point lifecycle event log {}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    if !file_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to sync non-regular lifecycle event log {}",
+                path.display()
+            ),
+        ));
+    }
+    sync_fn(&file)
+}
+
 /// A failure caused by a clock running out (the run's own timeout, the wall
 /// budget, or the per-call time cap), as opposed to any other failure.
 /// Typed causes only.
@@ -434,6 +490,17 @@ impl Agent {
         &mut self,
         result: &anyhow::Result<()>,
     ) -> (Vec<Effect>, Option<anyhow::Error>) {
+        self.try_lifecycle_finish_with_sync(result, |file| file.sync_data())
+    }
+
+    pub(super) fn try_lifecycle_finish_with_sync<FSync>(
+        &mut self,
+        result: &anyhow::Result<()>,
+        sync_fn: FSync,
+    ) -> (Vec<Effect>, Option<anyhow::Error>)
+    where
+        FSync: FnOnce(&std::fs::File) -> std::io::Result<()>,
+    {
         let Some(state) = self.task_lifecycle.as_ref().map(|t| *t.state()) else {
             let degraded = self.event_log.is_persistence_degraded().then(|| {
                 anyhow::anyhow!("task lifecycle terminal persistence is degraded on EventLog")
@@ -442,6 +509,7 @@ impl Agent {
         };
         if state.is_terminal() {
             let mut persistence_err: Option<anyhow::Error> = None;
+            let mut wrote_done = false;
             if let Some((id, end)) = self
                 .task_lifecycle
                 .as_ref()
@@ -453,16 +521,25 @@ impl Agent {
                     .and_then(|a| a.state().task())
                     .is_some_and(|held| held == id);
                 if still_assigned {
-                    if let Err(err) =
-                        self.try_agent_apply(AgentEvent::Done, &format!("task {id} {end}"))
-                    {
-                        persistence_err = Some(err);
+                    match self.try_agent_apply(AgentEvent::Done, &format!("task {id} {end}")) {
+                        Ok(()) => wrote_done = true,
+                        Err(err) => persistence_err = Some(err),
                     }
                 }
                 if persistence_err.is_none() && self.event_log.is_persistence_degraded() {
                     persistence_err = Some(anyhow::anyhow!(
                         "task lifecycle ({id}) terminal persistence is degraded on EventLog"
                     ));
+                }
+                if persistence_err.is_none() && wrote_done {
+                    if let Some(log_path) = self.event_log.path() {
+                        if let Err(err) = sync_event_log_file_with(log_path, sync_fn) {
+                            persistence_err = Some(anyhow::Error::new(err).context(format!(
+                                "task lifecycle ({id}) failed to sync terminal EventLog {}",
+                                log_path.display()
+                            )));
+                        }
+                    }
                 }
             }
             return (Vec::new(), persistence_err);
@@ -513,9 +590,6 @@ impl Agent {
                 vec![Effect::TeardownOwned]
             }
         };
-        if !effects.contains(&Effect::TeardownOwned) && persistence_err.is_some() {
-            effects.push(Effect::TeardownOwned);
-        }
         if let Some((id, end)) = self
             .task_lifecycle
             .as_ref()
@@ -528,6 +602,21 @@ impl Agent {
                 }
             }
         }
+        if persistence_err.is_none() {
+            if let Some(log_path) = self.event_log.path() {
+                let id = self
+                    .task_lifecycle
+                    .as_ref()
+                    .map(|t| t.id().to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                if let Err(err) = sync_event_log_file_with(log_path, sync_fn) {
+                    persistence_err = Some(anyhow::Error::new(err).context(format!(
+                        "task lifecycle ({id}) failed to sync terminal EventLog {}",
+                        log_path.display()
+                    )));
+                }
+            }
+        }
         if persistence_err.is_none() && self.event_log.is_persistence_degraded() {
             let id = self
                 .task_lifecycle
@@ -537,6 +626,9 @@ impl Agent {
             persistence_err = Some(anyhow::anyhow!(
                 "task lifecycle ({id}) terminal persistence is degraded on EventLog"
             ));
+        }
+        if !effects.contains(&Effect::TeardownOwned) && persistence_err.is_some() {
+            effects.push(Effect::TeardownOwned);
         }
         self.publish_live_task();
         (effects, persistence_err)
@@ -1069,6 +1161,78 @@ mod resume_log_error_tests {
         assert!(
             forced.is_some(),
             "finish_forced_cancel(&Ok(())) must return Some(err) when EventLog persistence is degraded"
+        );
+    }
+
+    #[tokio::test]
+    async fn try_lifecycle_finish_syncs_terminal_event_log_and_propagates_sync_data_failure() {
+        let _state = crate::test_support::ExecGuard::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("sync_events.jsonl");
+
+        let mut cfg = Config {
+            endpoint: "http://127.0.0.1:9/v1".to_string(),
+            ..Config::default()
+        };
+        cfg.safety.allowed_paths = vec!["./**".to_string()];
+
+        // 1. Verify terminal `sync_data()` runs AFTER both the terminal task record and
+        //    trailing `AgentEvent::Done` record are appended to `events.jsonl`.
+        let mut agent = Agent::new(cfg.clone()).await.unwrap();
+        agent.event_log = EventLog::at(&log_path);
+        agent.last_run_failure_mode = Some(crate::agent::failure_mode::FailureMode {
+            kind: crate::agent::failure_mode::FailureKind::Success,
+            evidence: "verified".to_string(),
+            advice: "ok".to_string(),
+            restored_files: Vec::new(),
+        });
+        agent
+            .try_lifecycle_begin_task("t-sync-ok", "Terminal sync check")
+            .unwrap();
+
+        let synced_len = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let synced_len_probe = std::sync::Arc::clone(&synced_len);
+        let (_effects, sync_ok_err) = agent.try_lifecycle_finish_with_sync(&Ok(()), move |file| {
+            file.sync_data()?;
+            synced_len_probe.store(file.metadata()?.len(), std::sync::atomic::Ordering::Release);
+            Ok(())
+        });
+        assert!(sync_ok_err.is_none(), "{sync_ok_err:?}");
+        assert!(
+            synced_len.load(std::sync::atomic::Ordering::Acquire) > 0,
+            "terminal EventLog sync hook must be invoked after writing terminal records"
+        );
+        let raw_log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            raw_log.contains("\"event\":\"done\""),
+            "AgentEvent::Done must already be flushed in file before terminal sync_data(): {raw_log}"
+        );
+
+        // 2. Inject an explicit `sync_data()` I/O failure and verify `try_lifecycle_finish_with_sync`
+        //    preserves `Effect::TeardownOwned` while returning the sync failure as `Some(err)`.
+        let log_path_fail = dir.path().join("sync_fail_events.jsonl");
+        let mut agent_fail = Agent::new(cfg).await.unwrap();
+        agent_fail.event_log = EventLog::at(&log_path_fail);
+        agent_fail
+            .try_lifecycle_begin_task("t-sync-fail", "Terminal sync failure propagation")
+            .unwrap();
+        let cancel_err: anyhow::Result<()> = Err(crate::errors::AgentError::Cancelled.into());
+        let (effects, err_opt) = agent_fail.try_lifecycle_finish_with_sync(&cancel_err, |_file| {
+            Err(std::io::Error::other(
+                "injected terminal EventLog sync_data failure",
+            ))
+        });
+        assert!(
+            effects.contains(&Effect::TeardownOwned),
+            "Effect::TeardownOwned must still be returned when sync_data() fails: {effects:?}"
+        );
+        let sync_err =
+            err_opt.expect("sync_data() failure must propagate from try_lifecycle_finish");
+        let rendered = format!("{sync_err:#}");
+        assert!(
+            rendered.contains("failed to sync terminal EventLog")
+                && rendered.contains("injected terminal EventLog sync_data failure"),
+            "unexpected error: {rendered}"
         );
     }
 }

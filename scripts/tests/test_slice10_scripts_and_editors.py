@@ -673,8 +673,8 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
 
         assert "tests/e2e_suite/run_e2e.py" in ci_text
         assert "tests/e2e_suite/run_r1_r4_e2e.py" in ci_text
-        assert 'app.kubernetes.io/version: "0.9.21"' in k8s_text
-        assert 'image: ghcr.io/architehc/selfware:v0.9.21' in k8s_text
+        assert 'app.kubernetes.io/version: "0.9.22"' in k8s_text
+        assert 'image: ghcr.io/architehc/selfware:v0.9.22' in k8s_text
         assert "imagePullPolicy: IfNotPresent" in k8s_text
         assert "allowPrivilegeEscalation: false" in k8s_text
         assert "readOnlyRootFilesystem: true" in k8s_text

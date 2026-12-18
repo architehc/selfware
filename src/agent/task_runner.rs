@@ -1356,7 +1356,9 @@ impl Agent {
                     error = %log_err,
                     "Terminal task lifecycle persistence also failed after run error"
                 );
-                Err(run_err)
+                Err(run_err.context(format!(
+                    "terminal task lifecycle persistence also failed: {log_err:#}"
+                )))
             }
             (res, None) => res,
         }
@@ -1391,7 +1393,7 @@ impl Agent {
         &mut self,
         result: &Result<()>,
     ) -> Option<anyhow::Error> {
-        let (effects, persistence_err) = self.try_lifecycle_finish(result);
+        let (effects, mut persistence_err) = self.try_lifecycle_finish(result);
         if let Some(ref err) = persistence_err {
             warn!(error = %err, "terminal task lifecycle persistence failed");
         }
@@ -1399,6 +1401,7 @@ impl Agent {
             .current_checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.task_id.clone())
+            .or_else(|| self.task_lifecycle.as_ref().map(|t| t.id().to_string()))
         else {
             return persistence_err;
         };
@@ -1423,34 +1426,49 @@ impl Agent {
             return persistence_err;
         };
         let registry = crate::resources::ResourceRegistry::global();
-        if registry.owned_by(&task).is_empty() {
-            return persistence_err;
-        }
-        let policy = crate::resources::TeardownPolicy::with_deadline(
-            std::time::Duration::from_secs(self.config.resources.teardown_deadline_secs),
-        );
-        let budget = policy.deadline + policy.force_grace;
-        let report = crate::resources::teardown::teardown_task_within(
-            registry,
-            &crate::resources::SystemDriver::default(),
-            &task,
-            policy,
-            budget,
-        )
-        .await;
-        if let Some(outcome) = report.outcome() {
-            if report.leaked.is_empty() && report.undrained.is_empty() {
-                tracing::info!("{}", outcome.summary);
-            } else {
-                warn!(
-                    "{} [{} leak alarm(s)]",
-                    outcome.summary,
-                    report.leak_alarms.len()
-                );
+        if !registry.owned_by(&task).is_empty() {
+            let policy = crate::resources::TeardownPolicy::with_deadline(
+                std::time::Duration::from_secs(self.config.resources.teardown_deadline_secs),
+            );
+            let budget = policy.deadline + policy.force_grace;
+            let report = crate::resources::teardown::teardown_task_within(
+                registry,
+                &crate::resources::SystemDriver::default(),
+                &task,
+                policy,
+                budget,
+            )
+            .await;
+            if let Some(outcome) = report.outcome() {
+                if report.leaked.is_empty() && report.undrained.is_empty() {
+                    tracing::info!("{}", outcome.summary);
+                } else {
+                    warn!(
+                        "{} [{} leak alarm(s)]",
+                        outcome.summary,
+                        report.leak_alarms.len()
+                    );
+                }
+                self.resource_teardown = Some(outcome);
             }
-            self.resource_teardown = Some(outcome);
+        }
+        if persistence_err.is_none() && self.event_log.is_persistence_degraded() {
+            persistence_err = Some(anyhow::anyhow!(
+                "task lifecycle ({task}) terminal persistence is degraded on EventLog"
+            ));
         }
         persistence_err
+    }
+
+    /// Typed `Result<()>` wrapper around [`Self::finish_forced_cancel`] that drains
+    /// all task-owned resources first and then propagates any terminal
+    /// [`EventLog`](crate::lifecycle::EventLog) durability write/sync failure as `Err` (`P0 #3c`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn try_finish_forced_cancel(&mut self, result: &Result<()>) -> Result<()> {
+        match self.finish_forced_cancel(result).await {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// The run ended: drain what the task owns. Normally triggered by the
@@ -2266,7 +2284,9 @@ impl Agent {
                     error = %log_err,
                     "Terminal task lifecycle persistence also failed after resumed run error"
                 );
-                Err(run_err)
+                Err(run_err.context(format!(
+                    "terminal task lifecycle persistence also failed: {log_err:#}"
+                )))
             }
             (res, None) => res,
         }
@@ -5051,5 +5071,130 @@ mod mixed_verification_and_scout_tests {
             .fail_checkpoint("timed out")
             .expect_err("poisoned checkpoint path must fail save_final");
         assert!(!fail_err.to_string().is_empty());
+    }
+
+    #[tokio::test]
+    async fn forced_cancel_and_run_task_bounded_propagate_event_log_write_failures_after_resource_teardown(
+    ) {
+        let _state = crate::test_support::ExecGuard::hold();
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. `finish_forced_cancel` / `try_finish_forced_cancel` drains owned resources FIRST
+        //    (even when `current_checkpoint` is `None` or present) and propagates the EventLog failure.
+        let forced_log_path = dir.path().join("forced_cancel_events.jsonl");
+        let mut forced_agent = Agent::new(crate::test_support::mock_agent_config(
+            "http://127.0.0.1:9/v1",
+        ))
+        .await
+        .unwrap();
+        forced_agent.config.resources.teardown_deadline_secs = 1;
+        forced_agent.event_log = crate::lifecycle::EventLog::at(&forced_log_path);
+        let forced_task_id = format!("t-forced-teardown-{}", uuid::Uuid::new_v4().simple());
+        forced_agent
+            .try_lifecycle_begin_task(&forced_task_id, "Forced cancel teardown + log failure")
+            .expect("initial task lifecycle begins cleanly");
+
+        let res_id = crate::resources::ResourceRegistry::global()
+            .register_owned(
+                crate::resources::NewResource::new(
+                    crate::resources::ResourceKind::Port,
+                    crate::resources::ResourceHandle::Port { port: 1 },
+                    "forced-cancel test port",
+                ),
+                forced_task_id.clone(),
+                None,
+            )
+            .expect("register owned port");
+
+        // Poison `forced_log_path` with a directory before terminal forced-cancel settlement.
+        std::fs::remove_file(&forced_log_path).unwrap();
+        std::fs::create_dir(&forced_log_path).unwrap();
+
+        let cancel_outcome: Result<()> = Err(crate::errors::AgentError::Cancelled.into());
+        let forced_err = forced_agent
+            .try_finish_forced_cancel(&cancel_outcome)
+            .await
+            .expect_err("try_finish_forced_cancel must propagate terminal EventLog write failure");
+        assert!(
+            format!("{forced_err:#}").contains("failed to persist"),
+            "{forced_err:#}"
+        );
+        assert_eq!(
+            crate::resources::ResourceRegistry::global()
+                .get(&res_id)
+                .expect("resource entry")
+                .state,
+            crate::resources::ResourceState::Leaked,
+            "owned resource must still complete teardown before returning EventLog failure"
+        );
+
+        // 2. `run_task_bounded` on a stalling backend that triggers forced timeout (`outcome == None`
+        //    OR internal `WallClockBudgetExceeded` exit) must propagate terminal `EventLog` failure
+        //    in the returned `Err` chain rather than logging and discarding it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bounded_log_path = dir.path().join("bounded_timeout_events.jsonl");
+        let bounded_log_for_poison = bounded_log_path.clone();
+        let poisoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let poisoned_flag = std::sync::Arc::clone(&poisoned);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((_socket, _peer)) = listener.accept().await else {
+                    break;
+                };
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+        });
+        let poison_task = tokio::spawn(async move {
+            for _ in 0..400 {
+                if bounded_log_for_poison.is_file()
+                    && std::fs::metadata(&bounded_log_for_poison)
+                        .map(|m| m.len() > 0)
+                        .unwrap_or(false)
+                {
+                    if std::fs::remove_file(&bounded_log_for_poison).is_ok()
+                        && std::fs::create_dir(&bounded_log_for_poison).is_ok()
+                    {
+                        poisoned_flag.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+
+        let mut cfg = crate::test_support::mock_agent_config(&format!("http://{addr}/v1"));
+        cfg.resources.teardown_deadline_secs = 1;
+        cfg.retry.max_retries = 0;
+        let mut bounded_agent = Agent::new(cfg).await.unwrap();
+        bounded_agent.checkpoint_manager = None;
+        bounded_agent.event_log = crate::lifecycle::EventLog::at(&bounded_log_path);
+
+        let bounded_err = bounded_agent
+            .run_task_bounded(
+                "Answer 2 + 2 briefly.",
+                std::time::Duration::from_millis(1200),
+                "bounded timeout test expired".to_string(),
+                false,
+            )
+            .await
+            .expect_err("run_task_bounded must fail on timeout + poisoned EventLog");
+        server_task.abort();
+        let _ = poison_task.await;
+        assert!(
+            poisoned.load(std::sync::atomic::Ordering::Acquire),
+            "EventLog must have written begin events and been poisoned before bounded timeout"
+        );
+
+        let rendered_bounded = format!("{bounded_err:#}");
+        assert!(
+            rendered_bounded.contains("terminal task lifecycle persistence also failed"),
+            "run_task_bounded must propagate terminal EventLog write failure in error chain, got: {rendered_bounded}"
+        );
+        assert!(
+            bounded_agent.event_log.is_persistence_degraded(),
+            "EventLog handle must be marked degraded after terminal write failure"
+        );
     }
 }

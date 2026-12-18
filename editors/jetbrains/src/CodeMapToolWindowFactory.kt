@@ -64,6 +64,13 @@ class CodeMapPanel(private val project: Project) {
 
     private fun loadGraph() {
         val basePath = project.basePath ?: return
+        val configuredBinary = System.getProperty("selfware.binaryPath")
+        if (!configuredBinary.isNullOrBlank() && resolveTrustedExternalBinaryPath(basePath, configuredBinary) == null) {
+            renderEmptyOrError(
+                "Refusing untrusted selfware.binaryPath: binary must be an absolute regular file outside the opened workspace."
+            )
+            return
+        }
         val graphPath = listOf(
             Paths.get(basePath, "codegraph.json").toString(),
             Paths.get(basePath, ".selfware", "codegraph.json").toString(),
@@ -137,6 +144,7 @@ class CodeMapPanel(private val project: Project) {
 
     companion object {
         internal const val MAX_CODEGRAPH_BYTES: Long = 32L * 1024L * 1024L
+        private const val MAX_BINARY_SYMLINK_HOPS: Int = 40
         private const val NONCE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
         private val SECURE_RANDOM = SecureRandom()
 
@@ -212,6 +220,152 @@ class CodeMapPanel(private val project: Project) {
 
                 val candidateReal = cur.toRealPath(LinkOption.NOFOLLOW_LINKS)
                 if (!candidateReal.startsWith(baseReal) || candidateReal == baseReal) {
+                    return null
+                }
+                candidateReal
+            } catch (_: IOException) {
+                null
+            } catch (_: InvalidPathException) {
+                null
+            }
+        }
+
+        private fun hostFsIsCaseInsensitive(): Boolean {
+            val osName = System.getProperty("os.name", "").lowercase()
+            return osName.contains("mac") || osName.contains("darwin") || osName.contains("win")
+        }
+
+        private fun isPathInsideOrEqual(
+            candidate: Path,
+            root: Path,
+            caseInsensitive: Boolean = hostFsIsCaseInsensitive(),
+        ): Boolean {
+            val normCandidate = candidate.toAbsolutePath().normalize()
+            val normRoot = root.toAbsolutePath().normalize()
+            if (normCandidate.startsWith(normRoot)) {
+                return true
+            }
+            if (!caseInsensitive) {
+                return false
+            }
+            val candRootStr = normCandidate.root?.toString() ?: return false
+            val baseRootStr = normRoot.root?.toString() ?: return false
+            if (!candRootStr.equals(baseRootStr, ignoreCase = true)) {
+                return false
+            }
+            if (normCandidate.nameCount < normRoot.nameCount) {
+                return false
+            }
+            for (idx in 0 until normRoot.nameCount) {
+                if (!normCandidate.getName(idx).toString().equals(normRoot.getName(idx).toString(), ignoreCase = true)) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        /**
+         * Validate and resolve an external `selfware` binary path strictly outside the opened
+         * project root. Rejects bare names, relative paths, `.` or `..` traversal segments,
+         * broken symlinks, directories, and any binary path (or intermediate symlink target via
+         * [Files.readSymbolicLink] / [Path.toRealPath]) that resolves inside or equal to the
+         * opened workspace root.
+         */
+        internal fun resolveTrustedExternalBinaryPath(
+            basePathStr: String,
+            candidateBinaryPathStr: String,
+        ): Path? {
+            return try {
+                if (
+                    basePathStr.isBlank() ||
+                    basePathStr != basePathStr.trim() ||
+                    basePathStr.indexOf('\u0000') >= 0 ||
+                    candidateBinaryPathStr.isBlank() ||
+                    candidateBinaryPathStr != candidateBinaryPathStr.trim() ||
+                    candidateBinaryPathStr.indexOf('\u0000') >= 0 ||
+                    candidateBinaryPathStr == "selfware" ||
+                    candidateBinaryPathStr.equals("selfware.exe", ignoreCase = true)
+                ) {
+                    return null
+                }
+
+                val rawBaseInput = Paths.get(basePathStr)
+                if (!rawBaseInput.isAbsolute) {
+                    return null
+                }
+                val rawBase = rawBaseInput.normalize()
+                val baseReal = rawBase.toRealPath()
+                if (!Files.isDirectory(baseReal)) {
+                    return null
+                }
+                val forbiddenRoots = listOf(rawBase, baseReal)
+
+                val rawCandidateInput = Paths.get(candidateBinaryPathStr)
+                if (!rawCandidateInput.isAbsolute || rawCandidateInput.nameCount < 1) {
+                    return null
+                }
+                for (idx in 0 until rawCandidateInput.nameCount) {
+                    val seg = rawCandidateInput.getName(idx).toString()
+                    if (seg.isEmpty() || seg == "." || seg == "..") {
+                        return null
+                    }
+                }
+
+                val rawCandidate = rawCandidateInput.normalize()
+                if (forbiddenRoots.any { root -> isPathInsideOrEqual(rawCandidate, root) }) {
+                    return null
+                }
+
+                var current = rawCandidate
+                var finishedHops = false
+                for (hop in 0 until MAX_BINARY_SYMLINK_HOPS) {
+                    if (forbiddenRoots.any { root -> isPathInsideOrEqual(current, root) }) {
+                        return null
+                    }
+                    val rootPrefix = current.root ?: return null
+                    if (current.nameCount < 1) {
+                        return null
+                    }
+
+                    var prefix = rootPrefix
+                    var nextHop: Path? = null
+                    for (idx in 0 until current.nameCount) {
+                        prefix = prefix.resolve(current.getName(idx))
+                        if (!Files.exists(prefix, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(prefix)) {
+                            return null
+                        }
+                        if (Files.isSymbolicLink(prefix)) {
+                            val linkTarget = Files.readSymbolicLink(prefix)
+                            var rebuilt = if (linkTarget.isAbsolute) {
+                                linkTarget
+                            } else {
+                                (prefix.parent ?: return null).resolve(linkTarget)
+                            }
+                            for (remIdx in (idx + 1) until current.nameCount) {
+                                rebuilt = rebuilt.resolve(current.getName(remIdx))
+                            }
+                            nextHop = rebuilt.toAbsolutePath().normalize()
+                            break
+                        }
+                    }
+
+                    if (nextHop != null) {
+                        current = nextHop
+                    } else {
+                        finishedHops = true
+                        break
+                    }
+                }
+
+                if (!finishedHops) {
+                    return null
+                }
+
+                val candidateReal = rawCandidate.toRealPath()
+                if (!Files.isRegularFile(candidateReal, LinkOption.NOFOLLOW_LINKS)) {
+                    return null
+                }
+                if (forbiddenRoots.any { root -> isPathInsideOrEqual(candidateReal, root) }) {
                     return null
                 }
                 candidateReal

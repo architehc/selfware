@@ -42,7 +42,7 @@ pub struct GenerationWinner {
 }
 
 /// Summary of the evolution run
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct EvolutionResult {
     pub generations_run: usize,
     pub improvements: Vec<GenerationWinner>,
@@ -8356,24 +8356,148 @@ pub(crate) fn create_checkpoint_git_tag(
     }
 }
 
+fn is_terminal_evolution_event(event: &serde_json::Value) -> bool {
+    let matches_terminal = |key: &str| {
+        event
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| matches!(s.trim(), "run_end" | "abort" | "fatal"))
+    };
+    matches_terminal("event") || matches_terminal("kind")
+}
+
+/// Sanitize and crash-durably append a terminal evolution JSONL event (`run_end`) to
+/// `.evolution-log.jsonl` (`write_all` + `flush` + `sync_data`), propagating any
+/// open, write, flush, or disk-sync error (`P1 #8d`).
+pub(crate) fn try_log_terminal_event(
+    repo_root: &Path,
+    event: &serde_json::Value,
+) -> std::io::Result<()> {
+    try_log_terminal_event_with(repo_root, event, |file| file.sync_data())
+}
+
+fn try_log_terminal_event_with<FSync>(
+    repo_root: &Path,
+    event: &serde_json::Value,
+    sync_fn: FSync,
+) -> std::io::Result<()>
+where
+    FSync: FnOnce(&std::fs::File) -> std::io::Result<()>,
+{
+    use std::io::Write;
+
+    let log_path = repo_root.join(telemetry::EVOLUTION_EVENT_LOG_FILENAME);
+    let sanitized = telemetry::sanitize_evolution_telemetry_event(event);
+
+    let created_new = match std::fs::symlink_metadata(&log_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing symlink or non-regular evolution event log {}",
+                    log_path.display()
+                ),
+            ));
+        }
+        Ok(_) => false,
+    };
+
+    let mut line = serde_json::to_vec(&sanitized)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    line.push(b'\n');
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = opts.open(&log_path)?;
+    let file_meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if file_meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing reparse-point evolution event log {}",
+                    log_path.display()
+                ),
+            ));
+        }
+    }
+    if !file_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing non-regular evolution event log {}",
+                log_path.display()
+            ),
+        ));
+    }
+    file.write_all(&line)?;
+    file.flush()?;
+    sync_fn(&file)?;
+
+    #[cfg(unix)]
+    if created_new {
+        if let Ok(dir) = std::fs::OpenOptions::new().read(true).open(repo_root) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = created_new;
+
+    Ok(())
+}
+
 /// Sanitize and durably append a structured JSONL event to `.evolution-log.jsonl`,
 /// returning any persistence error explicitly instead of swallowing it.
+/// Terminal events (`run_end`) are additionally synced to disk via `sync_data()`.
 pub(crate) fn try_log_event(repo_root: &Path, event: &serde_json::Value) -> std::io::Result<()> {
+    if is_terminal_evolution_event(event) {
+        return try_log_terminal_event(repo_root, event);
+    }
     telemetry::append_evolution_event(repo_root, event).map(|_| ())
 }
 
 /// Persist the terminal `run_end` event durably to `.evolution-log.jsonl`.
 ///
-/// On persistence failure, downgrades `result` from clean completion
+/// On persistence or `sync_data()` failure, downgrades `result` from clean completion
 /// (`"completed"` / `"policy_stopped"`) to `"failed"` with `aborted` populated
 /// and returns `Err((degraded_result, io_err))` so terminal durability failures
 /// never surface as clean completion (`AGENTS.md` Rule 3).
 pub(crate) fn persist_terminal_run_end(
     repo_root: &Path,
     run_end_event: &serde_json::Value,
-    mut result: EvolutionResult,
+    result: EvolutionResult,
 ) -> Result<EvolutionResult, Box<(EvolutionResult, std::io::Error)>> {
-    match try_log_event(repo_root, run_end_event) {
+    persist_terminal_run_end_with_sync(repo_root, run_end_event, result, |file| file.sync_data())
+}
+
+fn persist_terminal_run_end_with_sync<FSync>(
+    repo_root: &Path,
+    run_end_event: &serde_json::Value,
+    mut result: EvolutionResult,
+    sync_fn: FSync,
+) -> Result<EvolutionResult, Box<(EvolutionResult, std::io::Error)>>
+where
+    FSync: FnOnce(&std::fs::File) -> std::io::Result<()>,
+{
+    match try_log_terminal_event_with(repo_root, run_end_event, sync_fn) {
         Ok(()) => Ok(result),
         Err(err) => {
             let log_path = repo_root.join(telemetry::EVOLUTION_EVENT_LOG_FILENAME);
@@ -8648,8 +8772,8 @@ pub fn sweep_orphaned_runs(repo_root: &Path) -> usize {
         };
 
         // Write recovered honest run_end event; only unlink the dead run lock and
-        // count the orphan closed when `.evolution-log.jsonl` persistence succeeds!
-        if let Err(err) = try_log_event(
+        // count the orphan closed when `.evolution-log.jsonl` crash-durable persistence succeeds!
+        if let Err(err) = try_log_terminal_event(
             repo_root,
             &serde_json::json!({
                 "event": "run_end",
@@ -9488,5 +9612,88 @@ mod unified_sab_score_tests {
             .expect("writable .evolution-log.jsonl persists terminal run_end cleanly");
         assert_eq!(persisted.outcome, "completed");
         assert!(persisted.aborted.is_none());
+    }
+
+    #[test]
+    fn terminal_run_end_persistence_syncs_disk_and_surfaces_sync_data_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path();
+
+        let run_end = serde_json::json!({
+            "event": "run_end",
+            "kind": "run_end",
+            "timestamp": "1700000099.000",
+            "run_id": "run_fsync_durability",
+            "outcome": "completed",
+            "endpoint": "https://user:secret_token@api.example.com/v1",
+            "generations_run": 3,
+        });
+        let candidate = EvolutionResult {
+            generations_run: 3,
+            improvements: Vec::new(),
+            final_sab_score: 98.0,
+            initial_sab_score: 92.0,
+            total_duration: std::time::Duration::from_secs(9),
+            aborted: None,
+            outcome: "completed".to_string(),
+            stop_reason: None,
+            sab_evaluated: true,
+            sab_scores_measured: true,
+        };
+
+        // 1. Verify `sync_data()` runs on the open descriptor AFTER the sanitized JSONL line is flushed.
+        let observed_bytes_at_sync = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let observed_probe = std::sync::Arc::clone(&observed_bytes_at_sync);
+        let ok_res = persist_terminal_run_end_with_sync(
+            repo_root,
+            &run_end,
+            candidate.clone(),
+            move |file| {
+                file.sync_data()?;
+                observed_probe.store(file.metadata()?.len(), std::sync::atomic::Ordering::Release);
+                Ok(())
+            },
+        )
+        .expect("terminal run_end write + sync_data must succeed");
+        assert_eq!(ok_res.outcome, "completed");
+        assert!(
+            observed_bytes_at_sync.load(std::sync::atomic::Ordering::Acquire) > 0,
+            "sync_data() must execute after terminal run_end bytes are flushed"
+        );
+        let log_content =
+            std::fs::read_to_string(repo_root.join(telemetry::EVOLUTION_EVENT_LOG_FILENAME))
+                .unwrap();
+        assert!(log_content.contains("\"run_id\":\"run_fsync_durability\""));
+        assert!(
+            !log_content.contains("secret_token"),
+            "terminal run_end event must still be credential-sanitized before disk sync: {log_content}"
+        );
+
+        // 2. Verify a `sync_data()` failure (even after `write_all` + `flush` succeeded)
+        //    propagates through `persist_terminal_run_end` and downgrades completion to `"failed"`.
+        let (degraded, sync_err) =
+            *persist_terminal_run_end_with_sync(repo_root, &run_end, candidate, |_file| {
+                Err(std::io::Error::other("injected disk sync_data EIO failure"))
+            })
+            .expect_err("sync_data() failure must propagate as terminal persistence error");
+        assert!(
+            sync_err
+                .to_string()
+                .contains("injected disk sync_data EIO failure"),
+            "{sync_err}"
+        );
+        assert_eq!(
+            degraded.outcome, "failed",
+            "sync_data() failure must downgrade terminal outcome to 'failed'"
+        );
+        assert!(degraded
+            .aborted
+            .as_deref()
+            .is_some_and(|s| s.contains("failed to persist terminal run_end event")
+                && s.contains("injected disk sync_data EIO failure")));
+        assert!(degraded
+            .stop_reason
+            .as_deref()
+            .is_some_and(|s| s.contains("injected disk sync_data EIO failure")));
     }
 }

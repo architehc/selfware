@@ -159,6 +159,12 @@ pub struct ModelCandidate {
     #[serde(default)]
     pub fit_verified: bool,
     #[serde(default)]
+    pub projected_fit: bool,
+    #[serde(default)]
+    pub authorized_fit: bool,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
     pub fit_verification_status: String,
     #[serde(default)]
     pub disk_simulated: bool,
@@ -236,6 +242,12 @@ pub struct ModelSelectionOutcome {
     #[serde(default)]
     pub fit_verified: bool,
     #[serde(default)]
+    pub projected_fit: bool,
+    #[serde(default)]
+    pub authorized_fit: bool,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
     pub fit_verification_status: String,
     #[serde(default)]
     pub simulated: bool,
@@ -255,7 +267,7 @@ pub struct ModelSelectionOutcome {
     pub remediation: Option<String>,
 }
 
-/// Resolved HF Hub GGUF artifact with verified metadata for download/upgrade.
+/// Resolved HF Hub (or offline-cached local) GGUF artifact with verified metadata for download/upgrade.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedHfGgufArtifact {
     pub repo_id: String,
@@ -268,7 +280,30 @@ pub struct ResolvedHfGgufArtifact {
     pub quantization: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_length: Option<usize>,
+    #[serde(default)]
+    pub metadata_fetched_online: bool,
+    #[serde(default)]
+    pub offline_plan: bool,
 }
+
+/// Typed error returned when `--offline --dry-run` targets an uncached arbitrary
+/// Hugging Face `owner/repo` whose GGUF filename/SHA-256 metadata is unavailable offline (`P2 #9c`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflineDryRunMetadataRequiredError {
+    pub repo_spec: String,
+}
+
+impl std::fmt::Display for OfflineDryRunMetadataRequiredError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "offline_egress_blocked: Cannot build `--offline --dry-run` plan for uncached Hugging Face repository `{}`: arbitrary uncached HF repositories require online metadata resolution, a curated catalog slug (`gemma`, `lfm3`, `slq`, `lfm3-looped`, `bonsai`, `inkling`), or a locally cached `.gguf` file.",
+            self.repo_spec
+        )
+    }
+}
+
+impl std::error::Error for OfflineDryRunMetadataRequiredError {}
 
 /// Strip terminal/control characters (`\x1b`, `\x9b`, `\r`, `\x07`, NUL, etc.)
 /// from untrusted remote or GGUF header metadata strings (`Finding 10`).
@@ -1023,6 +1058,14 @@ fn compute_cohort_candidate(
         )
         .to_string();
     let fit_verified = fit_verification_status == "verified";
+    let projected_fit = hardware_fits;
+    let authorized_fit = fit_verified
+        && hardware_fits
+        && !is_simulated
+        && ram_measured
+        && disk_measured
+        && disk_reserve_ok;
+    let ready = authorized_fit;
 
     let fit_reason = if !ram_input_available || !hw.ram_available_measured {
         if hw_ctx.measured_discrete_vram_mb > 0 {
@@ -1096,6 +1139,9 @@ fn compute_cohort_candidate(
         disk_simulated,
         simulated: is_simulated,
         hardware_fits,
+        projected_fit,
+        authorized_fit,
+        ready,
         ram_ok,
         discrete_vram_fits,
         disk_reserve_ok,
@@ -1354,6 +1400,14 @@ fn build_local_gguf_candidate(
         )
         .to_string();
     let fit_verified = fit_verification_status == "verified";
+    let projected_fit = hardware_fits;
+    let authorized_fit = fit_verified
+        && hardware_fits
+        && !is_simulated
+        && ram_measured
+        && disk_measured
+        && disk_reserve_ok;
+    let ready = authorized_fit;
 
     ModelCandidate {
         id: verified_spec
@@ -1393,6 +1447,9 @@ fn build_local_gguf_candidate(
         disk_simulated,
         simulated: is_simulated,
         hardware_fits,
+        projected_fit,
+        authorized_fit,
+        ready,
         ram_ok,
         discrete_vram_fits,
         disk_reserve_ok,
@@ -1886,6 +1943,9 @@ fn parse_hf_model_entry(
         disk_simulated,
         simulated: is_simulated,
         hardware_fits,
+        projected_fit: hardware_fits,
+        authorized_fit: false,
+        ready: false,
         ram_ok,
         discrete_vram_fits,
         disk_reserve_ok,
@@ -2244,6 +2304,9 @@ async fn query_ollama_local_tags_at(
             disk_simulated,
             simulated: is_simulated,
             hardware_fits,
+            projected_fit: hardware_fits,
+            authorized_fit: false,
+            ready: false,
             ram_ok,
             discrete_vram_fits,
             disk_reserve_ok: disk_ok,
@@ -2545,6 +2608,9 @@ pub async fn select_best_model(
                     kv_projection_heuristic: true,
                     kv_fit_estimated: true,
                     fit_verified: false,
+                    projected_fit: false,
+                    authorized_fit: false,
+                    ready: false,
                     fit_verification_status: crate::engine::hardware_probe::classify_fit_verification_status(
                         override_sim,
                         false,
@@ -2592,6 +2658,9 @@ pub async fn select_best_model(
                     kv_projection_heuristic: true,
                     kv_fit_estimated: true,
                     fit_verified: false,
+                    projected_fit: false,
+                    authorized_fit: false,
+                    ready: false,
                     fit_verification_status: crate::engine::hardware_probe::classify_fit_verification_status(
                         override_sim,
                         false,
@@ -2642,6 +2711,9 @@ pub async fn select_best_model(
                 kv_projection_heuristic: true,
                 kv_fit_estimated: true,
                 fit_verified: false,
+                projected_fit: false,
+                authorized_fit: false,
+                ready: false,
                 fit_verification_status: "simulated".to_string(),
                 simulated: true,
                 raw_behavior_gate_passed: false,
@@ -2688,6 +2760,9 @@ pub async fn select_best_model(
             kv_projection_heuristic: true,
             kv_fit_estimated: true,
             fit_verified: false,
+            projected_fit: false,
+            authorized_fit: false,
+            ready: false,
             fit_verification_status: unverified_status,
             simulated: is_simulated,
             raw_behavior_gate_passed: false,
@@ -2749,6 +2824,9 @@ pub async fn select_best_model(
             kv_projection_heuristic: true,
             kv_fit_estimated: true,
             fit_verified: false,
+            projected_fit: false,
+            authorized_fit: false,
+            ready: false,
             fit_verification_status: unverified_status.clone(),
             simulated: is_simulated,
             raw_behavior_gate_passed: false,
@@ -2794,6 +2872,9 @@ pub async fn select_best_model(
                 kv_projection_heuristic: true,
                 kv_fit_estimated: true,
                 fit_verified: false,
+                projected_fit: false,
+                authorized_fit: false,
+                ready: false,
                 fit_verification_status: unverified_status,
                 raw_behavior_gate_passed: false,
                 behavior_gate_note: None,
@@ -2928,6 +3009,9 @@ pub async fn select_best_model(
     let chosen_kv_fit_measured = chosen.kv_fit_measured;
     let chosen_kv_heuristic = chosen.kv_projection_heuristic;
     let chosen_fit_verified = chosen.fit_verified;
+    let chosen_projected_fit = chosen.projected_fit;
+    let chosen_authorized_fit = chosen.authorized_fit;
+    let chosen_ready = chosen.ready;
     let chosen_fit_status = chosen.fit_verification_status.clone();
 
     ModelSelectionOutcome {
@@ -2947,6 +3031,9 @@ pub async fn select_best_model(
         kv_projection_heuristic: chosen_kv_heuristic,
         kv_fit_estimated: chosen_kv_heuristic,
         fit_verified: chosen_fit_verified,
+        projected_fit: chosen_projected_fit,
+        authorized_fit: chosen_authorized_fit,
+        ready: chosen_ready,
         fit_verification_status: chosen_fit_status,
         simulated: is_simulated,
         raw_behavior_gate_passed,
@@ -2960,8 +3047,156 @@ pub async fn select_best_model(
     }
 }
 
+/// Zero-network offline `--dry-run` planner for locally cached `.gguf` files or
+/// `owner/repo[:file.gguf]` specifications whose GGUF file is already cached in
+/// `target_dir` (`P2 #9c`).
+///
+/// - Inspects the real on-disk `.gguf` header and streams its SHA-256 digest
+///   without performing any network request.
+/// - Returns `Ok(None)` when `raw` is an uncached `owner/repo` so callers can
+///   return [`OfflineDryRunMetadataRequiredError`].
+pub fn resolve_offline_cached_gguf_plan(
+    raw: &str,
+    target_dir: &Path,
+) -> Result<Option<ResolvedHfGgufArtifact>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains("://")
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Ok(None);
+    }
+
+    let inspect_local_regular_gguf =
+        |path: &Path, model_id: String, file_name: String| -> Result<ResolvedHfGgufArtifact> {
+            crate::boot::model::validate_safe_host_target_path(path)?;
+            let meta = std::fs::symlink_metadata(path)
+                .with_context(|| format!("inspecting local GGUF `{}`", path.display()))?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                bail!(
+                    "Refusing symlinked or non-regular GGUF path `{}`",
+                    path.display()
+                );
+            }
+            let pf = inspect_gguf_file(path)
+                .with_context(|| format!("inspecting local GGUF header `{}`", path.display()))?;
+            let sha256 = sha256_file(path)
+                .with_context(|| format!("hashing local GGUF `{}`", path.display()))?;
+            let arch = strip_control_chars(&pf.architecture.to_ascii_lowercase());
+            let quant = strip_control_chars(&infer_quant_from_text(&file_name));
+            let ctx = (pf.context_length > 0).then_some(pf.context_length as usize);
+            Ok(ResolvedHfGgufArtifact {
+                repo_id: model_id,
+                file_name,
+                download_url: format!("file://{}", path.display()),
+                sha256,
+                size_bytes: Some(meta.len()),
+                revision: None,
+                architecture: arch,
+                quantization: quant,
+                context_length: ctx,
+                metadata_fetched_online: false,
+                offline_plan: true,
+            })
+        };
+
+    // 0. Curated cohort catalog slug (e.g. `gemma`, `lfm3`, `bonsai`, `inkling`, `boot-assistant`)
+    if let Some((cohort_id, default_ctx)) = crate::cli::resolve_endpoint_upgrade_target(trimmed) {
+        if let Some(spec) = crate::boot::model::find_boot_model_spec(cohort_id) {
+            let arch = strip_control_chars(&infer_arch_from_hf(spec.id, &[], None));
+            let quant = strip_control_chars(&infer_quant_from_text(spec.file_name));
+            return Ok(Some(ResolvedHfGgufArtifact {
+                repo_id: spec.id.to_string(),
+                file_name: spec.file_name.to_string(),
+                download_url: spec.url.to_string(),
+                sha256: spec.sha256.to_string(),
+                size_bytes: Some(spec.size_bytes),
+                revision: None,
+                architecture: arch,
+                quantization: quant,
+                context_length: Some(default_ctx),
+                metadata_fetched_online: false,
+                offline_plan: true,
+            }));
+        }
+    }
+
+    // 1. Direct safe `.gguf` filename inside `target_dir` (e.g. `custom.gguf`)
+    if let Ok(clean_name) = validate_safe_gguf_filename(trimmed) {
+        let dest = join_safe_model_dest(target_dir, &clean_name)?;
+        if std::fs::symlink_metadata(&dest).is_ok() {
+            let model_id = clean_name.trim_end_matches(".gguf").to_string();
+            return inspect_local_regular_gguf(&dest, model_id, clean_name).map(Some);
+        }
+        return Ok(None);
+    }
+
+    // 2. Explicit local filesystem `.gguf` path (e.g. `/path/to/model.gguf` or `dir/model.gguf`)
+    if trimmed.to_ascii_lowercase().ends_with(".gguf") && !trimmed.contains(':') {
+        let candidate_path = Path::new(trimmed);
+        crate::boot::model::validate_safe_host_target_path(candidate_path)?;
+        if std::fs::symlink_metadata(candidate_path).is_ok() {
+            let fname = candidate_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| anyhow::anyhow!("Invalid local GGUF filename in `{trimmed}`"))?;
+            let clean_name = validate_safe_gguf_filename(fname)?;
+            let model_id = clean_name.trim_end_matches(".gguf").to_string();
+            return inspect_local_regular_gguf(candidate_path, model_id, clean_name).map(Some);
+        }
+        return Ok(None);
+    }
+
+    // 3. `owner/repo:file.gguf` or `owner/repo` where the GGUF file is already cached in `target_dir`
+    if trimmed.contains('/') {
+        let (raw_repo, raw_file_hint) = match trimmed.split_once(':') {
+            Some((r, f)) => {
+                let ft = f.trim();
+                if ft.is_empty() {
+                    bail!(
+                        "Invalid Hugging Face file specification `{trimmed}`: empty `.gguf` file hint after `:`"
+                    );
+                }
+                (r.trim(), Some(ft))
+            }
+            None => (trimmed, None),
+        };
+        let repo_id = validate_hf_repo_id(raw_repo)?;
+        if let Some(fh) = raw_file_hint {
+            let clean_fh = validate_safe_gguf_filename(fh)?;
+            let dest = join_safe_model_dest(target_dir, &clean_fh)?;
+            if std::fs::symlink_metadata(&dest).is_ok() {
+                return inspect_local_regular_gguf(&dest, repo_id, clean_fh).map(Some);
+            }
+            return Ok(None);
+        }
+        // Check if `<repo_name>.gguf` is cached in `target_dir`
+        if let Some(repo_tail) = repo_id.rsplit('/').next() {
+            let default_fname = format!("{repo_tail}.gguf");
+            if let Ok(clean_name) = validate_safe_gguf_filename(&default_fname) {
+                let dest = join_safe_model_dest(target_dir, &clean_name)?;
+                if std::fs::symlink_metadata(&dest).is_ok() {
+                    return inspect_local_regular_gguf(&dest, repo_id, clean_name).map(Some);
+                }
+            }
+        }
+        return Err(anyhow::Error::new(OfflineDryRunMetadataRequiredError {
+            repo_spec: trimmed.to_string(),
+        }));
+    }
+
+    Ok(None)
+}
+
 /// Resolve an HF repo (`owner/repo` or `owner/repo:file`) to a verified GGUF
 /// artifact with a pinned 64-hex SHA-256 digest from HF LFS metadata.
+///
+/// Note (`P2 #9c`): Online resolution fetches Hugging Face repository metadata
+/// (`/api/models/<owner>/<repo>`) without downloading weight bytes and records
+/// `metadata_fetched_online = true`. When `offline` is active, network egress
+/// is blocked; use [`resolve_offline_cached_gguf_plan`] for zero-network offline
+/// `--dry-run` planning against curated catalog slugs or locally cached GGUFs.
 pub async fn resolve_hf_repo_gguf(
     repo_spec: &str,
     quant_hint: Option<&str>,
@@ -2999,7 +3234,7 @@ pub async fn resolve_hf_repo_gguf(
             let cleaned = strip_control_chars(raw_sha);
             Some(validate_hf_revision(cleaned.trim())?)
         }
-        None => None,
+        None => Some("main".to_string()),
     };
     let gguf = detail.get("gguf");
     let tags: Vec<String> = detail
@@ -3074,6 +3309,8 @@ pub async fn resolve_hf_repo_gguf(
         architecture: arch,
         quantization: quant,
         context_length: ctx,
+        metadata_fetched_online: true,
+        offline_plan: false,
     })
 }
 
@@ -3404,7 +3641,119 @@ mod offline_egress_tests {
             assert!(cand.required_ram_mb > 2048);
             assert!(!cand.hardware_fits);
             assert!(!cand.fit_verified);
+            assert!(!cand.projected_fit);
+            assert!(!cand.authorized_fit);
+            assert!(!cand.ready);
             assert_eq!(cand.fit_verification_status, "verified_unfit");
         }
+    }
+
+    #[tokio::test]
+    async fn projected_fit_vs_authorized_fit_and_offline_dry_run_gguf_planning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ample_hw = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":32768,"ram_available_mb":24576,"ram_available_measured":true,"disk_available_mb":100000,"gpus":[]}"#,
+        )
+        .unwrap();
+        ample_hw.simulated = false;
+
+        // 1. Uncached catalog rows: `projected_fit` may be true, but `fit_verified`, `authorized_fit`,
+        //    and `ready` MUST all remain false until a real GGUF v3 header on disk is inspected!
+        let uncached_rep = search_models(&ModelDiscoveryQuery {
+            source: ModelSource::Catalog,
+            offline: true,
+            cache_dir: tmp.path().to_path_buf(),
+            hardware_override: Some(ample_hw.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let uncached_fg = uncached_rep
+            .models
+            .iter()
+            .find(|m| m.id == "boot-assistant")
+            .expect("uncached boot-assistant row");
+        assert!(!uncached_fg.cached_on_disk);
+        assert!(uncached_fg.projected_fit);
+        assert!(!uncached_fg.fit_verified);
+        assert!(!uncached_fg.authorized_fit);
+        assert!(!uncached_fg.ready);
+
+        // 2. Real on-disk verified GGUF v3 whose measured KV + weights fit measured hardware:
+        //    `projected_fit == true`, `fit_verified == true`, `authorized_fit == true`, `ready == true`.
+        let cached_gguf = tmp.path().join("verified_tiny.gguf");
+        let gguf_bytes =
+            crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+                architecture: "llama".into(),
+                name: "verified-tiny-llama".into(),
+                u32_kvs: vec![
+                    ("llama.context_length".into(), 4096),
+                    ("llama.block_count".into(), 2),
+                    ("llama.embedding_length".into(), 64),
+                    ("llama.feed_forward_length".into(), 128),
+                    ("llama.attention.head_count".into(), 2),
+                    ("llama.attention.head_count_kv".into(), 2),
+                    ("llama.attention.key_length".into(), 32),
+                    ("llama.attention.value_length".into(), 32),
+                ],
+                bool_kvs: vec![],
+                u32_array_kvs: vec![],
+                string_array_kvs: vec![],
+                tensors: vec![(
+                    "output_norm.weight".into(),
+                    vec![64],
+                    crate::engine::GgmlType::F32,
+                )],
+            });
+        std::fs::write(&cached_gguf, gguf_bytes).unwrap();
+
+        let local_rep = search_models(&ModelDiscoveryQuery {
+            source: ModelSource::Local,
+            offline: true,
+            cache_dir: tmp.path().to_path_buf(),
+            hardware_override: Some(ample_hw),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let verified_row = local_rep
+            .models
+            .iter()
+            .find(|m| m.file_name == "verified_tiny.gguf")
+            .expect("verified_tiny.gguf row");
+        assert!(verified_row.cached_on_disk);
+        assert!(verified_row.fit_verified);
+        assert!(verified_row.projected_fit);
+        assert!(verified_row.authorized_fit);
+        assert!(verified_row.ready);
+
+        // 3. Zero-network offline `--dry-run` planning (`P2 #9c`):
+        //    - Curated catalog slug resolves offline with `metadata_fetched_online == false`, `offline_plan == true`.
+        let curated_plan = resolve_offline_cached_gguf_plan("gemma", tmp.path())
+            .expect("curated catalog slug must plan offline without network")
+            .expect("Some(ResolvedHfGgufArtifact)");
+        assert!(!curated_plan.metadata_fetched_online);
+        assert!(curated_plan.offline_plan);
+        assert_eq!(
+            curated_plan.file_name,
+            "functiongemma-270m-it-UD-Q6_K_XL.gguf"
+        );
+
+        //    - Cached local `.gguf` in target_dir resolves offline with `metadata_fetched_online == false`, `offline_plan == true`.
+        let cached_plan = resolve_offline_cached_gguf_plan("verified_tiny.gguf", tmp.path())
+            .expect("cached local .gguf must plan offline without network")
+            .expect("Some(ResolvedHfGgufArtifact)");
+        assert!(!cached_plan.metadata_fetched_online);
+        assert!(cached_plan.offline_plan);
+        assert_eq!(cached_plan.file_name, "verified_tiny.gguf");
+
+        //    - Uncached arbitrary `owner/repo` slug fails closed with typed `OfflineDryRunMetadataRequiredError`.
+        let err = resolve_offline_cached_gguf_plan("acme/uncached-custom-model-GGUF", tmp.path())
+            .expect_err("uncached arbitrary HF repo must require online metadata or cached GGUF");
+        let typed = err
+            .downcast_ref::<OfflineDryRunMetadataRequiredError>()
+            .expect("typed OfflineDryRunMetadataRequiredError");
+        assert_eq!(typed.repo_spec, "acme/uncached-custom-model-GGUF");
+        assert!(typed.to_string().contains("curated catalog slug"));
     }
 }

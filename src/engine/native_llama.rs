@@ -3277,6 +3277,10 @@ impl NativeCausalModel for NativeLlamaEngine {
         self.max_context()
     }
 
+    fn tokenizer(&self) -> Option<&GgufTokenizer> {
+        Some(self.tokenizer())
+    }
+
     fn measured_max_context(&self) -> Option<usize> {
         self.config
             .context_length_train

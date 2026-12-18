@@ -553,6 +553,12 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
     /// Current measured KV-cache and recurrent-state memory telemetry.
     fn kv_stats(&self) -> KvCacheStats;
 
+    /// Optional embedded GGUF SentencePiece/BPE tokenizer reference enabling
+    /// BPE-verified incremental prefill chunk boundaries (`P1 #6b`).
+    fn tokenizer(&self) -> Option<&super::gguf_loader::GgufTokenizer> {
+        None
+    }
+
     /// Render normalized chat messages and optional OpenAI `tools` definitions
     /// into an architecture-appropriate prompt string.
     fn format_chat_prompt(&self, messages: &[NativeChatMessage], tools: Option<&Value>) -> String {
@@ -653,9 +659,63 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
         false
     }
 
+    /// Trait-level cancellable unary/batch generation hook taking
+    /// `cancel: Option<&AtomicBool>` (`P1 #6b`).
+    #[allow(clippy::too_many_arguments)]
+    fn generate_cancellable(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        reuse_prefix: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(NativeStreamResult, usize)> {
+        let mut noop_piece = |_s: &str| true;
+        match cancel {
+            Some(flag) => self.generate_streaming_cancellable(
+                prompt,
+                max_tokens,
+                temperature,
+                top_k,
+                top_p,
+                seed,
+                reuse_prefix,
+                flag,
+                None,
+                &mut noop_piece,
+            ),
+            None => {
+                let uncancelled = AtomicBool::new(false);
+                self.generate_streaming_cancellable(
+                    prompt,
+                    max_tokens,
+                    temperature,
+                    top_k,
+                    top_p,
+                    seed,
+                    reuse_prefix,
+                    &uncancelled,
+                    None,
+                    &mut noop_piece,
+                )
+            }
+        }
+    }
+
     /// Cancellable generation entry point threading `cancel` into BOTH prefill
     /// and decode loops so dropped or timed-out HTTP requests stop compute
     /// promptly without waiting for full prompt prefill to complete.
+    ///
+    /// All built-in production GGUF engines (`NativeGemma3Engine`,
+    /// `NativeGemma4Engine`, `NativeLfm3Engine`, `NativeLlamaEngine`,
+    /// `NativeBonsaiEngine`, `NativeInkling2Engine`) and `SubprocessCausalModel`
+    /// override this directly with micro-batch/layer-boundary prefill cancellation.
+    /// Custom `NativeCausalModel` implementations that support prefix caching also
+    /// automatically get incremental chunked prefill cancellation here so `cancel`
+    /// is never silently ignored across multi-batch prefill (`P1 #6b`).
     #[allow(clippy::too_many_arguments)]
     fn generate_streaming_cancellable(
         &mut self,
@@ -671,6 +731,7 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
         on_piece: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(NativeStreamResult, usize)> {
         if cancel.load(Ordering::Acquire) {
+            self.reset_kv();
             return Err(
                 NativeInferenceError::Cancelled("cancelled before prefill".to_string()).into(),
             );
@@ -695,6 +756,7 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
             ) {
                 Some(custom) => {
                     if let Some(mask_err) = mask.mask_error() {
+                        self.reset_kv();
                         return Err(
                             NativeInferenceError::GrammarMaskFailed(mask_err.clone()).into()
                         );
@@ -710,7 +772,82 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
                 .into()),
             };
         }
-        if reuse_prefix {
+
+        // Incremental batch-boundary prefill cancellation for custom `NativeCausalModel`
+        // implementations (`supports_prefix_cache() && !supports_native_prefill_cancellation()`).
+        let chunk_ends =
+            if self.supports_prefix_cache() && !self.supports_native_prefill_cancellation() {
+                let start_cached = if reuse_prefix {
+                    self.cached_prefix_len()
+                } else {
+                    0
+                };
+                if let Some(tok) = self.tokenizer() {
+                    compute_verified_prefill_chunk_ends_bounded(
+                        prompt,
+                        tok,
+                        start_cached,
+                        PREFILL_CANCEL_CHUNK_TOKENS,
+                        self.measured_max_context(),
+                    )
+                } else {
+                    compute_utf8_delimiter_prefill_chunk_ends(
+                        prompt,
+                        start_cached,
+                        PREFILL_CANCEL_CHUNK_TOKENS,
+                    )
+                }
+            } else {
+                Vec::new()
+            };
+
+        let mut prior_reused: Option<usize> = None;
+        let mut accum_prefill_ms = 0.0f64;
+        let mut chunked_active = false;
+        if !chunk_ends.is_empty() {
+            chunked_active = true;
+            if !reuse_prefix {
+                self.reset_kv();
+            }
+            for (idx, &end_byte) in chunk_ends.iter().enumerate() {
+                if cancel.load(Ordering::Acquire) {
+                    self.reset_kv();
+                    return Err(NativeInferenceError::Cancelled(
+                        "request cancelled during prompt prefill".to_string(),
+                    )
+                    .into());
+                }
+                let mut noop = |_s: &str| !cancel.load(Ordering::Acquire);
+                let (chunk_res, reused) = match self.generate_streaming_with_prefix_reuse(
+                    &prompt[..end_byte],
+                    0,
+                    temperature,
+                    top_k,
+                    top_p,
+                    seed,
+                    &mut noop,
+                ) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.reset_kv();
+                        return Err(err);
+                    }
+                };
+                if idx == 0 {
+                    prior_reused = Some(if reuse_prefix { reused } else { 0 });
+                }
+                accum_prefill_ms += finite_or_zero(chunk_res.prefill_ms);
+                if cancel.load(Ordering::Acquire) {
+                    self.reset_kv();
+                    return Err(NativeInferenceError::Cancelled(
+                        "request cancelled during prompt prefill".to_string(),
+                    )
+                    .into());
+                }
+            }
+        }
+
+        let res_pair = if reuse_prefix || chunked_active {
             self.generate_streaming_with_prefix_reuse(
                 prompt,
                 max_tokens,
@@ -731,6 +868,33 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
                 &mut wrapped_on_piece,
             )
             .map(|res| (res, 0usize))
+        };
+
+        match res_pair {
+            Ok((mut res, final_reused)) => {
+                if cancel.load(Ordering::Acquire) && res.token_ids.is_empty() && max_tokens > 0 {
+                    self.reset_kv();
+                    return Err(NativeInferenceError::Cancelled(
+                        "request cancelled during prompt prefill".to_string(),
+                    )
+                    .into());
+                }
+                if chunked_active {
+                    res.prefill_ms = finite_or_zero(res.prefill_ms) + accum_prefill_ms;
+                    let reported_reused = prior_reused.unwrap_or(0);
+                    if res.prefill_ms > 0.0 && res.prompt_tokens > 0 {
+                        let prefilled = res.prompt_tokens.saturating_sub(reported_reused);
+                        res.prompt_tps = (prefilled as f64) / (res.prefill_ms / 1000.0);
+                    }
+                    Ok((res, reported_reused))
+                } else {
+                    Ok((res, if reuse_prefix { final_reused } else { 0 }))
+                }
+            }
+            Err(err) => {
+                self.reset_kv();
+                Err(err)
+            }
         }
     }
 
@@ -2088,8 +2252,14 @@ fn prepare_job_prompt_and_mask(
 fn extract_gguf_tokenizer(
     model: &dyn NativeCausalModel,
 ) -> Option<&super::gguf_loader::GgufTokenizer> {
+    if let Some(tok) = model.tokenizer() {
+        return Some(tok);
+    }
     let any = model as &dyn std::any::Any;
     if let Some(m) = any.downcast_ref::<super::native_gemma3::NativeGemma3Engine>() {
+        return Some(m.tokenizer());
+    }
+    if let Some(m) = any.downcast_ref::<super::native_gemma4::NativeGemma4Engine>() {
         return Some(m.tokenizer());
     }
     if let Some(m) = any.downcast_ref::<super::native_lfm3::NativeLfm3Engine>() {
@@ -2105,6 +2275,45 @@ fn extract_gguf_tokenizer(
         return Some(m.tokenizer());
     }
     None
+}
+
+/// Compute UTF-8 delimiter chunk byte ends for custom `NativeCausalModel`
+/// implementations that do not expose a GGUF tokenizer (`P1 #6b`), grouping
+/// approximately `chunk_tokens` delimiter-separated segments per prefill batch.
+pub(crate) fn compute_utf8_delimiter_prefill_chunk_ends(
+    prompt: &str,
+    already_cached_tokens: usize,
+    chunk_tokens: usize,
+) -> Vec<usize> {
+    if chunk_tokens == 0 || prompt.is_empty() {
+        return Vec::new();
+    }
+    let mut word_ends = Vec::new();
+    let mut in_word = false;
+    for (idx, ch) in prompt.char_indices() {
+        let is_delim = matches!(ch, ' ' | '\n' | '\t' | '\r' | ',' | '.' | ';' | '>' | '}');
+        if is_delim {
+            if in_word {
+                let end = idx + ch.len_utf8();
+                if end > 0 && end < prompt.len() {
+                    word_ends.push(end);
+                }
+                in_word = false;
+            }
+        } else {
+            in_word = true;
+        }
+    }
+    if word_ends.len() <= already_cached_tokens.saturating_add(chunk_tokens) {
+        return Vec::new();
+    }
+    let mut ends = Vec::new();
+    let mut cursor = already_cached_tokens.saturating_add(chunk_tokens);
+    while cursor < word_ends.len() {
+        ends.push(word_ends[cursor - 1]);
+        cursor = cursor.saturating_add(chunk_tokens);
+    }
+    ends
 }
 
 /// Compute BPE-verified UTF-8 prefix byte boundaries so long prompts can be
@@ -2234,17 +2443,20 @@ fn execute_model_generation(
                 0
             };
             let max_ctx = model.measured_max_context();
-            extract_gguf_tokenizer(model)
-                .map(|tok| {
-                    compute_verified_prefill_chunk_ends_bounded(
-                        prompt,
-                        tok,
-                        start_cached,
-                        PREFILL_CANCEL_CHUNK_TOKENS,
-                        max_ctx,
-                    )
-                })
-                .unwrap_or_default()
+            match extract_gguf_tokenizer(model) {
+                Some(tok) => compute_verified_prefill_chunk_ends_bounded(
+                    prompt,
+                    tok,
+                    start_cached,
+                    PREFILL_CANCEL_CHUNK_TOKENS,
+                    max_ctx,
+                ),
+                None => compute_utf8_delimiter_prefill_chunk_ends(
+                    prompt,
+                    start_cached,
+                    PREFILL_CANCEL_CHUNK_TOKENS,
+                ),
+            }
         } else {
             Vec::new()
         };
@@ -2260,6 +2472,7 @@ fn execute_model_generation(
         }
         for (idx, &end_byte) in chunk_ends.iter().enumerate() {
             if cancel.is_cancelled() || shutdown.is_cancelled() {
+                model.reset_kv();
                 return (
                     Err(NativeInferenceError::Cancelled(
                         "request cancelled during prompt prefill".to_string(),
@@ -2284,6 +2497,7 @@ fn execute_model_generation(
                     accum_prefill_ms += finite_or_zero(chunk_res.prefill_ms);
                 }
                 Err(err) => {
+                    model.reset_kv();
                     return (
                         Err(NativeInferenceError::from_anyhow(err)),
                         prefix_cache_active,
@@ -2292,6 +2506,7 @@ fn execute_model_generation(
             }
         }
         if cancel.is_cancelled() || shutdown.is_cancelled() {
+            model.reset_kv();
             return (
                 Err(NativeInferenceError::Cancelled(
                     "request cancelled during prompt prefill".to_string(),
@@ -4907,6 +5122,7 @@ pub struct NativeServerHandle {
     meta: Arc<ModelMetadata>,
     live_compute_backend: Arc<AtomicU8>,
     worker_health: Arc<WorkerHealthTracker>,
+    terminal_shutdown_outcome: Arc<RwLock<Option<NativeServerShutdownOutcome>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     server_task: Option<TaskJoinHandle<Result<()>>>,
     worker_thread: Option<ThreadJoinHandle<()>>,
@@ -4920,7 +5136,7 @@ pub struct NativeServerHandle {
 pub const NATIVE_WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Structured outcome of [`NativeServerHandle::shutdown`] /
-/// [`NativeServerHandle::shutdown_with_outcome`] (`P1 #6.4`, `AGENTS.md` Rule 3).
+/// [`NativeServerHandle::shutdown_with_outcome`] (`P1 #6.4`, `P1 #6d`, `AGENTS.md` Rule 3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NativeServerShutdownOutcome {
     /// Both the Axum listener task and dedicated OS worker thread exited cleanly.
@@ -4929,7 +5145,7 @@ pub enum NativeServerShutdownOutcome {
     TimedOutDetached { timeout_ms: u64 },
     /// Worker thread or HTTP server task panicked / recorded a fatal fault.
     WorkerFaulted { message: String },
-    /// Handle had already been shut down earlier.
+    /// Handle had already been shut down cleanly earlier.
     AlreadyStopped,
 }
 
@@ -4938,6 +5154,38 @@ impl NativeServerShutdownOutcome {
     /// or observing a worker/server fault (`Clean` or `AlreadyStopped`).
     pub fn is_clean(&self) -> bool {
         matches!(self, Self::Clean | Self::AlreadyStopped)
+    }
+
+    /// Monotonic severity rank for worst-outcome aggregation (`P1 #6d`):
+    /// `AlreadyStopped (0) < Clean (1) < WorkerFaulted (2) < TimedOutDetached (3)`.
+    pub const fn severity_rank(&self) -> u8 {
+        match self {
+            Self::AlreadyStopped => 0,
+            Self::Clean => 1,
+            Self::WorkerFaulted { .. } => 2,
+            Self::TimedOutDetached { .. } => 3,
+        }
+    }
+
+    /// Combine two shutdown outcomes, retaining the higher-severity degraded state (`P1 #6d`).
+    pub fn aggregate_worst(self, other: Self) -> Self {
+        if other.severity_rank() > self.severity_rank() {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// Outcome to report on subsequent `.shutdown*()` calls after this terminal outcome:
+    /// degraded outcomes (`TimedOutDetached` / `WorkerFaulted`) remain sticky forever,
+    /// whereas a prior `Clean` shutdown reports `AlreadyStopped` (`P1 #6d`).
+    pub fn repeat_call_outcome(&self) -> Self {
+        match self {
+            Self::Clean | Self::AlreadyStopped => Self::AlreadyStopped,
+            degraded @ (Self::TimedOutDetached { .. } | Self::WorkerFaulted { .. }) => {
+                degraded.clone()
+            }
+        }
     }
 }
 
@@ -5027,10 +5275,55 @@ impl NativeServerHandle {
     }
 
     /// Whether the dedicated inference worker is currently healthy (`true`) or
-    /// degraded/faulted (`false`).
+    /// degraded/faulted/detached (`false`).
     pub fn is_worker_healthy(&self) -> bool {
+        if self
+            .terminal_shutdown_outcome
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|o| !o.is_clean())
+        {
+            return false;
+        }
         let (degraded, _) = self.worker_health.snapshot(&self.worker_shutdown);
         !degraded
+    }
+
+    /// Return the latched terminal [`NativeServerShutdownOutcome`] if shutdown
+    /// has already executed on this handle (`P1 #6d`).
+    pub fn last_shutdown_outcome(&self) -> Option<NativeServerShutdownOutcome> {
+        self.terminal_shutdown_outcome
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn latch_shutdown_outcome(
+        &self,
+        outcome: NativeServerShutdownOutcome,
+    ) -> NativeServerShutdownOutcome {
+        match &outcome {
+            NativeServerShutdownOutcome::TimedOutDetached { timeout_ms } => {
+                self.worker_health.record_worker_dead(format!(
+                    "native inference worker timed out after {timeout_ms}ms during shutdown and remains detached"
+                ));
+            }
+            NativeServerShutdownOutcome::WorkerFaulted { message } => {
+                self.worker_health.record_worker_dead(message.clone());
+            }
+            NativeServerShutdownOutcome::Clean | NativeServerShutdownOutcome::AlreadyStopped => {}
+        }
+        let mut guard = self
+            .terminal_shutdown_outcome
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let combined = match guard.take() {
+            Some(prev) => prev.aggregate_worst(outcome),
+            None => outcome,
+        };
+        *guard = Some(combined.clone());
+        combined
     }
 
     /// Gracefully shut down the HTTP listener, abort any in-flight generation,
@@ -5042,7 +5335,9 @@ impl NativeServerHandle {
     }
 
     /// Mutable-reference variant of [`Self::shutdown`] returning
-    /// [`NativeServerShutdownOutcome`] (`AlreadyStopped` on subsequent calls).
+    /// [`NativeServerShutdownOutcome`]. Degraded outcomes (`TimedOutDetached` and
+    /// `WorkerFaulted`) remain sticky across all subsequent calls (`P1 #6d`);
+    /// `AlreadyStopped` is returned only when the prior shutdown completed `Clean`.
     pub async fn shutdown_with_outcome(&mut self) -> NativeServerShutdownOutcome {
         self.shutdown_mut_with_timeout(NATIVE_WORKER_SHUTDOWN_TIMEOUT)
             .await
@@ -5067,6 +5362,23 @@ impl NativeServerHandle {
             && self.worker_thread.is_none()
             && self.job_tx.is_none()
         {
+            if let Some(existing) = self.last_shutdown_outcome() {
+                if !existing.is_clean() {
+                    return existing;
+                }
+            }
+            if self.worker_health.degraded.load(Ordering::Acquire) {
+                let message = self
+                    .worker_health
+                    .last_fatal_error
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| "native inference worker reported fatal fault".to_string());
+                return self.latch_shutdown_outcome(NativeServerShutdownOutcome::WorkerFaulted {
+                    message,
+                });
+            }
             return NativeServerShutdownOutcome::AlreadyStopped;
         }
 
@@ -5133,7 +5445,9 @@ impl NativeServerHandle {
                         timeout_ms,
                         "native inference worker thread did not exit within bounded shutdown timeout; detaching"
                     );
-                    return NativeServerShutdownOutcome::TimedOutDetached { timeout_ms };
+                    return self.latch_shutdown_outcome(
+                        NativeServerShutdownOutcome::TimedOutDetached { timeout_ms },
+                    );
                 }
             }
         }
@@ -5148,10 +5462,11 @@ impl NativeServerHandle {
                 .or_else(|| Some("native inference worker reported fatal fault".to_string()));
         }
 
-        match fault_message {
+        let final_outcome = match fault_message {
             Some(message) => NativeServerShutdownOutcome::WorkerFaulted { message },
             None => NativeServerShutdownOutcome::Clean,
-        }
+        };
+        self.latch_shutdown_outcome(final_outcome)
     }
 }
 
@@ -5317,6 +5632,7 @@ pub async fn spawn_native_openai_server_with_config(
         meta,
         live_compute_backend,
         worker_health,
+        terminal_shutdown_outcome: Arc::new(RwLock::new(None)),
         shutdown_tx: Some(shutdown_tx),
         server_task: Some(server_task),
         worker_thread: Some(worker_thread),
@@ -5534,6 +5850,10 @@ impl NativeCausalModel for SubprocessCausalModel {
 
     fn kv_stats(&self) -> KvCacheStats {
         self.empty_kv_stats()
+    }
+
+    fn supports_native_prefill_cancellation(&self) -> bool {
+        true
     }
 
     fn generate_streaming(
@@ -14249,5 +14569,366 @@ mod tests {
 
             handle.shutdown().await;
         }
+    }
+
+    #[test]
+    fn custom_causal_model_trait_cancels_after_first_prefill_batch_and_resets_kv() {
+        struct CustomTraitPrefillModel {
+            cached_words: usize,
+            prefill_batches_run: usize,
+            decode_invocations: usize,
+            cancel_on_batch_one: Arc<AtomicBool>,
+        }
+
+        impl NativeCausalModel for CustomTraitPrefillModel {
+            fn model_id(&self) -> &str {
+                "custom-trait-engine"
+            }
+
+            fn architecture(&self) -> &str {
+                "llama"
+            }
+
+            fn cpu_isa(&self) -> CpuIsa {
+                CpuIsa::Scalar
+            }
+
+            fn max_context(&self) -> usize {
+                4096
+            }
+
+            fn kv_stats(&self) -> KvCacheStats {
+                KvCacheStats {
+                    precision: super::super::kv_cache::KvPrecision::Q8_0,
+                    seq_len: self.cached_words,
+                    max_context: 4096,
+                    allocated_bytes: 0,
+                    logical_f32_bytes: 0,
+                    swa_saved_bytes: 0,
+                    compression_ratio: 1.0,
+                    pages_allocated: 0,
+                    recurrent_state_bytes: 0,
+                }
+            }
+
+            fn supports_prefix_cache(&self) -> bool {
+                true
+            }
+
+            fn cached_prefix_len(&self) -> usize {
+                self.cached_words
+            }
+
+            fn reset_kv(&mut self) {
+                self.cached_words = 0;
+            }
+
+            fn generate_streaming(
+                &mut self,
+                prompt: &str,
+                max_tokens: usize,
+                temperature: f32,
+                top_k: usize,
+                top_p: f32,
+                seed: u64,
+                on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<NativeStreamResult> {
+                let (res, _) = self.generate_streaming_with_prefix_reuse(
+                    prompt,
+                    max_tokens,
+                    temperature,
+                    top_k,
+                    top_p,
+                    seed,
+                    on_piece,
+                )?;
+                Ok(res)
+            }
+
+            fn generate_streaming_with_prefix_reuse(
+                &mut self,
+                prompt: &str,
+                max_tokens: usize,
+                _temperature: f32,
+                _top_k: usize,
+                _top_p: f32,
+                _seed: u64,
+                on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<(NativeStreamResult, usize)> {
+                let word_count = prompt.split_whitespace().count();
+                let reused = self.cached_words.min(word_count);
+                self.cached_words = word_count;
+                self.prefill_batches_run += 1;
+                if self.prefill_batches_run == 1 {
+                    self.cancel_on_batch_one.store(true, Ordering::SeqCst);
+                }
+                if max_tokens > 0 {
+                    self.decode_invocations += 1;
+                    let _ = on_piece("generated");
+                }
+                Ok((
+                    NativeStreamResult {
+                        text: if max_tokens > 0 {
+                            "generated".to_string()
+                        } else {
+                            String::new()
+                        },
+                        token_ids: if max_tokens > 0 { vec![7] } else { Vec::new() },
+                        prompt_tokens: word_count,
+                        prefill_ms: 1.0,
+                        decode_ms: 0.0,
+                        prompt_tps: 100.0,
+                        decode_tps: 0.0,
+                        finish_reason: "stop".to_string(),
+                        kv_stats: self.kv_stats(),
+                    },
+                    reused,
+                ))
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut model = CustomTraitPrefillModel {
+            cached_words: 0,
+            prefill_batches_run: 0,
+            decode_invocations: 0,
+            cancel_on_batch_one: Arc::clone(&cancel),
+        };
+        assert!(!model.supports_native_prefill_cancellation());
+
+        // 130 words > 4 * PREFILL_CANCEL_CHUNK_TOKENS (32), so uncancelled execution would run 4+ batches.
+        let long_prompt = (0..130)
+            .map(|i| format!("token{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let err = model
+            .generate_cancellable(&long_prompt, 8, 0.0, 1, 1.0, 42, true, Some(&cancel))
+            .expect_err(
+                "custom NativeCausalModel must abort immediately after first prefill batch",
+            );
+        assert!(matches!(
+            err.downcast_ref::<NativeInferenceError>(),
+            Some(NativeInferenceError::Cancelled(msg)) if msg == "request cancelled during prompt prefill"
+        ));
+        assert_eq!(
+            model.prefill_batches_run, 1,
+            "must stop after batch 1 without running batches 2..N"
+        );
+        assert_eq!(
+            model.decode_invocations, 0,
+            "decode must never run when prefill is cancelled"
+        );
+        assert_eq!(
+            model.cached_prefix_len(),
+            0,
+            "partial prefill KV cache must be reset on mid-prefill cancellation"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_shutdown_calls_preserve_sticky_timed_out_detached_and_worker_faulted_outcomes(
+    ) {
+        // 1. Clean shutdown -> Clean on first call, AlreadyStopped on repeated calls.
+        let mut clean_handle =
+            spawn_native_openai_server(Box::new(MockNativeModel::new(vec!["ok"])), "127.0.0.1", 0)
+                .await
+                .expect("spawn clean server");
+        assert_eq!(
+            clean_handle
+                .shutdown_mut_with_timeout(Duration::from_secs(2))
+                .await,
+            NativeServerShutdownOutcome::Clean
+        );
+        assert_eq!(
+            clean_handle
+                .shutdown_mut_with_timeout(Duration::from_secs(2))
+                .await,
+            NativeServerShutdownOutcome::AlreadyStopped
+        );
+
+        // 2. Wedged worker -> TimedOutDetached on call 1 AND sticky TimedOutDetached on call 2 & call 3!
+        struct WedgedModel {
+            entered_rx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        }
+        impl NativeCausalModel for WedgedModel {
+            fn model_id(&self) -> &str {
+                "wedged-sticky-test"
+            }
+            fn reset_kv(&mut self) {}
+            fn architecture(&self) -> &str {
+                "llama"
+            }
+            fn cpu_isa(&self) -> CpuIsa {
+                CpuIsa::Scalar
+            }
+            fn max_context(&self) -> usize {
+                1024
+            }
+            fn kv_stats(&self) -> KvCacheStats {
+                KvCacheStats {
+                    precision: super::super::kv_cache::KvPrecision::Q8_0,
+                    seq_len: 0,
+                    max_context: 1024,
+                    allocated_bytes: 0,
+                    logical_f32_bytes: 0,
+                    swa_saved_bytes: 0,
+                    compression_ratio: 1.0,
+                    pages_allocated: 0,
+                    recurrent_state_bytes: 0,
+                }
+            }
+            fn generate_streaming(
+                &mut self,
+                _prompt: &str,
+                _max_tokens: usize,
+                _temperature: f32,
+                _top_k: usize,
+                _top_p: f32,
+                _seed: u64,
+                _on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<NativeStreamResult> {
+                if let Some(tx) = self.entered_rx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let (mu, cv) = &*self.release;
+                let mut done = mu.lock().unwrap();
+                while !*done {
+                    done = cv.wait(done).unwrap();
+                }
+                anyhow::bail!("released wedged worker")
+            }
+        }
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let mut wedged_handle = spawn_native_openai_server(
+            Box::new(WedgedModel {
+                entered_rx: Mutex::new(Some(entered_tx)),
+                release: Arc::clone(&release),
+            }),
+            "127.0.0.1",
+            0,
+        )
+        .await
+        .expect("spawn wedged server");
+        let wedged_url = format!("{}/chat/completions", wedged_handle.base_url());
+        let bg_req = tokio::spawn(async move {
+            let _ = test_http_client()
+                .post(&wedged_url)
+                .json(&json!({"messages": [{"role": "user", "content": "wedge"}]}))
+                .send()
+                .await;
+        });
+        entered_rx.await.expect("worker entered wedged generation");
+
+        let first_detached = wedged_handle
+            .shutdown_mut_with_timeout(Duration::from_millis(75))
+            .await;
+        assert_eq!(
+            first_detached,
+            NativeServerShutdownOutcome::TimedOutDetached { timeout_ms: 75 }
+        );
+        assert!(!wedged_handle.is_worker_healthy());
+        assert_eq!(
+            wedged_handle.last_shutdown_outcome(),
+            Some(NativeServerShutdownOutcome::TimedOutDetached { timeout_ms: 75 })
+        );
+
+        // Second & third shutdown calls MUST stay TimedOutDetached (never AlreadyStopped or Clean!).
+        let second_detached = wedged_handle
+            .shutdown_mut_with_timeout(Duration::from_millis(75))
+            .await;
+        assert_eq!(
+            second_detached,
+            NativeServerShutdownOutcome::TimedOutDetached { timeout_ms: 75 }
+        );
+        let third_detached = wedged_handle
+            .shutdown_with_timeout(Duration::from_millis(75))
+            .await;
+        assert_eq!(
+            third_detached,
+            NativeServerShutdownOutcome::TimedOutDetached { timeout_ms: 75 }
+        );
+
+        // Unblock detached thread so test leaks zero threads.
+        {
+            let (mu, cv) = &*release;
+            *mu.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let _ = bg_req.await;
+
+        // 3. Panicking / faulted worker -> WorkerFaulted on call 1 AND sticky WorkerFaulted on call 2 & call 3!
+        struct PanickingModel;
+        impl NativeCausalModel for PanickingModel {
+            fn model_id(&self) -> &str {
+                "panicking-sticky-test"
+            }
+            fn reset_kv(&mut self) {}
+            fn architecture(&self) -> &str {
+                "llama"
+            }
+            fn cpu_isa(&self) -> CpuIsa {
+                CpuIsa::Scalar
+            }
+            fn max_context(&self) -> usize {
+                1024
+            }
+            fn kv_stats(&self) -> KvCacheStats {
+                KvCacheStats {
+                    precision: super::super::kv_cache::KvPrecision::Q8_0,
+                    seq_len: 0,
+                    max_context: 1024,
+                    allocated_bytes: 0,
+                    logical_f32_bytes: 0,
+                    swa_saved_bytes: 0,
+                    compression_ratio: 1.0,
+                    pages_allocated: 0,
+                    recurrent_state_bytes: 0,
+                }
+            }
+            fn generate_streaming(
+                &mut self,
+                _prompt: &str,
+                _max_tokens: usize,
+                _temperature: f32,
+                _top_k: usize,
+                _top_p: f32,
+                _seed: u64,
+                _on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<NativeStreamResult> {
+                panic!("simulated fatal tensor fault");
+            }
+        }
+
+        let mut fault_handle = spawn_native_openai_server(Box::new(PanickingModel), "127.0.0.1", 0)
+            .await
+            .expect("spawn panicking server");
+        let fault_url = format!("{}/chat/completions", fault_handle.base_url());
+        let _ = test_http_client()
+            .post(&fault_url)
+            .json(&json!({"messages": [{"role": "user", "content": "boom"}]}))
+            .send()
+            .await;
+
+        let first_fault = fault_handle
+            .shutdown_mut_with_timeout(Duration::from_secs(2))
+            .await;
+        assert!(
+            matches!(
+                first_fault,
+                NativeServerShutdownOutcome::WorkerFaulted { .. }
+            ),
+            "expected WorkerFaulted on first shutdown, got {first_fault:?}"
+        );
+        assert!(!fault_handle.is_worker_healthy());
+
+        let second_fault = fault_handle
+            .shutdown_mut_with_timeout(Duration::from_secs(2))
+            .await;
+        assert_eq!(second_fault, first_fault);
+        let third_fault = fault_handle.shutdown().await;
+        assert_eq!(third_fault, first_fault);
     }
 }

@@ -3,7 +3,9 @@ use super::Tool;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use tempfile::NamedTempFile;
 
 /// True when the diff creates, converts, or retargets a symbolic link (git
@@ -132,6 +134,49 @@ fn parse_diff_git_header_paths(rest: &str) -> Option<(&str, &str)> {
     ))
 }
 
+fn decode_git_c_escapes_preview(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if (b'0'..=b'7').contains(&bytes[i + 1]) {
+                let mut val = 0u32;
+                let mut count = 0usize;
+                while i + 1 + count < bytes.len()
+                    && count < 3
+                    && (b'0'..=b'7').contains(&bytes[i + 1 + count])
+                {
+                    val = (val << 3) | u32::from(bytes[i + 1 + count] - b'0');
+                    count += 1;
+                }
+                if val <= u8::MAX as u32 {
+                    out.push(val as u8);
+                }
+                i += 1 + count;
+                continue;
+            }
+            let esc = match bytes[i + 1] {
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'\\' => b'\\',
+                b'"' => b'"',
+                other => other,
+            };
+            out.push(esc);
+            i += 2;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
+}
+
 /// Reject diff header paths that use Git C-quoted syntax (e.g. `"b/\056git/config"`)
 /// or contain control characters.
 pub(crate) fn check_diff_header_safety(diff: &str) -> std::result::Result<(), String> {
@@ -139,9 +184,10 @@ pub(crate) fn check_diff_header_safety(diff: &str) -> std::result::Result<(), St
         if let Some(rest) = line.strip_prefix("diff --git ") {
             let trimmed = rest.trim();
             if trimmed.contains('"') || rest.chars().any(|c| c.is_control()) {
+                let preview = decode_git_c_escapes_preview(trimmed);
                 return Err(format!(
-                    "patch_apply rejects quoted or control-character diff header: {}",
-                    line
+                    "patch_apply rejects quoted or control-character diff header: {} (decoded: {})",
+                    line, preview
                 ));
             }
         } else if let Some(rest) = line
@@ -155,9 +201,10 @@ pub(crate) fn check_diff_header_safety(diff: &str) -> std::result::Result<(), St
                 || rest.chars().any(|c| c.is_control() && c != '\t')
                 || p.chars().any(|c| c.is_control())
             {
+                let preview = decode_git_c_escapes_preview(p);
                 return Err(format!(
-                    "patch_apply rejects quoted or control-character rename/copy header: {}",
-                    line
+                    "patch_apply rejects quoted or control-character rename/copy header: {} (decoded: {})",
+                    line, preview
                 ));
             }
         } else if let Some(rest) = line
@@ -169,14 +216,478 @@ pub(crate) fn check_diff_header_safety(diff: &str) -> std::result::Result<(), St
                 || rest.chars().any(|c| c.is_control() && c != '\t')
                 || p.chars().any(|c| c.is_control())
             {
+                let preview = decode_git_c_escapes_preview(p);
                 return Err(format!(
-                    "patch_apply rejects quoted or control-character file header: {}",
-                    line
+                    "patch_apply rejects quoted or control-character file header: {} (decoded: {})",
+                    line, preview
                 ));
             }
         }
     }
     Ok(())
+}
+
+/// Unsupported path-rebasing or path-override fields explicitly rejected by `patch_apply` (`P0 #5b`).
+const FORBIDDEN_PATCH_APPLY_PATH_FIELDS: &[&str] = &[
+    "workdir",
+    "working_dir",
+    "working_directory",
+    "cwd",
+    "dir",
+    "directory",
+    "root",
+    "workspace_root",
+    "repo_root",
+    "base_dir",
+    "path",
+    "file_path",
+    "file",
+    "filepath",
+];
+
+/// Validate `patch_apply` JSON arguments, rejecting `workdir` / `cwd` / `directory` / `root`
+/// and any other unsupported argument field so staging, TOCTOU revalidation, and execution
+/// never disagree on how diff paths resolve (`P0 #5b`).
+pub(crate) fn validate_patch_apply_args(args: &Value) -> Result<(&str, bool)> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| anyhow!("patch_apply arguments must be a JSON object"))?;
+
+    for &forbidden in FORBIDDEN_PATCH_APPLY_PATH_FIELDS {
+        if obj.contains_key(forbidden) {
+            anyhow::bail!(
+                "patch_apply rejects unsupported path-rebasing argument '{}'; diff targets always resolve relative to workspace_root",
+                forbidden
+            );
+        }
+    }
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "diff" | "allow_3way") {
+            anyhow::bail!(
+                "patch_apply rejects unsupported argument '{}'; only 'diff' and 'allow_3way' are accepted",
+                key
+            );
+        }
+    }
+
+    let diff = obj
+        .get("diff")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("Missing diff"))?;
+    if diff.trim().is_empty() {
+        return Err(anyhow!("diff is empty"));
+    }
+
+    let allow_3way = match obj.get("allow_3way") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => anyhow::bail!("patch_apply argument 'allow_3way' must be a boolean"),
+    };
+
+    Ok((diff, allow_3way))
+}
+
+fn validate_and_strip_authoritative_rel_path(
+    raw: &str,
+    strip_prefix_opt: Option<&str>,
+) -> Result<Option<String>> {
+    let token = raw.split('\t').next().unwrap_or("").trim();
+    if token.is_empty() || token == "/dev/null" {
+        return Ok(None);
+    }
+    if token.contains('"') || token.contains('\0') || token.chars().any(char::is_control) {
+        anyhow::bail!(
+            "patch_apply rejects quoted or control-character path '{}'",
+            token
+        );
+    }
+    if token.starts_with('/') {
+        anyhow::bail!("patch_apply rejects absolute paths: {}", token);
+    }
+    let cleaned = match strip_prefix_opt {
+        Some(pfx) => token.strip_prefix(pfx).unwrap_or(token).trim(),
+        None => token,
+    };
+    if cleaned.is_empty() || cleaned == "/dev/null" {
+        return Ok(None);
+    }
+    if cleaned.starts_with('/') {
+        anyhow::bail!("patch_apply rejects absolute paths: {}", token);
+    }
+    if cleaned.contains("..")
+        || Path::new(cleaned)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        anyhow::bail!(
+            "patch_apply rejects paths with parent-directory escapes: {}",
+            cleaned
+        );
+    }
+    if crate::safety::source_context::path_contains_private_discovery_state(Path::new(cleaned)) {
+        anyhow::bail!(
+            "patch_apply rejects private discovery directory path: {}",
+            cleaned
+        );
+    }
+    Ok(Some(cleaned.to_string()))
+}
+
+/// Extract validated, deduplicated workspace-relative target paths from `patch_apply` `args` (`P0 #5b`).
+pub(crate) fn extract_authoritative_patch_rel_targets(args: &Value) -> Result<Vec<String>> {
+    let (diff, _allow_3way) = validate_patch_apply_args(args)?;
+
+    if diff_touches_symlink_mode(diff) {
+        anyhow::bail!(
+            "patch_apply refuses diffs that create or retarget symlinks (mode 120000): \
+             an in-repo symlink can point at sensitive host files"
+        );
+    }
+    if let Err(msg) = check_diff_header_safety(diff) {
+        anyhow::bail!("{msg}");
+    }
+
+    let mut rel_targets = BTreeSet::new();
+    let mut old_rem = 0usize;
+    let mut new_rem = 0usize;
+    let mut saw_git_binary_without_targets = false;
+    let mut cur_section_has_path = false;
+
+    for line in diff.lines() {
+        if old_rem > 0 || new_rem > 0 {
+            if line.starts_with('\\') {
+                continue;
+            }
+            if line.starts_with('+') {
+                new_rem = new_rem.saturating_sub(1);
+                continue;
+            }
+            if line.starts_with('-') {
+                old_rem = old_rem.saturating_sub(1);
+                continue;
+            }
+            if line.starts_with(' ') || line.is_empty() {
+                old_rem = old_rem.saturating_sub(1);
+                new_rem = new_rem.saturating_sub(1);
+                continue;
+            }
+            old_rem = 0;
+            new_rem = 0;
+        }
+
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            cur_section_has_path = false;
+            let trimmed = rest.trim();
+            let (a_raw, b_raw) = if let Some(a_rest) = trimmed.strip_prefix("a/") {
+                a_rest.rsplit_once(" b/").ok_or_else(|| {
+                    anyhow!(
+                        "git could not parse malformed 'diff --git' header in patch_apply: {line}"
+                    )
+                })?
+            } else {
+                let (lhs, rhs) = trimmed.split_once(' ').ok_or_else(|| {
+                    anyhow!(
+                        "git could not parse malformed 'diff --git' header in patch_apply: {line}"
+                    )
+                })?;
+                if rhs.trim().contains(' ') {
+                    anyhow::bail!(
+                        "git could not parse ambiguous unprefixed 'diff --git' header in patch_apply: {line}"
+                    );
+                }
+                (lhs.trim(), rhs.trim())
+            };
+            if let Some(p) = validate_and_strip_authoritative_rel_path(a_raw, Some("a/"))? {
+                rel_targets.insert(p);
+                cur_section_has_path = true;
+            }
+            if let Some(p) = validate_and_strip_authoritative_rel_path(b_raw, Some("b/"))? {
+                rel_targets.insert(p);
+                cur_section_has_path = true;
+            }
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            if let Some(p) = validate_and_strip_authoritative_rel_path(rest, Some("a/"))? {
+                let raw_tok = rest.split('\t').next().unwrap_or("").trim();
+                if !raw_tok.starts_with("a/") {
+                    if let Some((_, p1_stripped)) = p.split_once('/') {
+                        if let Some(p1) =
+                            validate_and_strip_authoritative_rel_path(p1_stripped, None)?
+                        {
+                            rel_targets.insert(p1);
+                        }
+                    }
+                }
+                rel_targets.insert(p);
+                cur_section_has_path = true;
+            }
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            if let Some(p) = validate_and_strip_authoritative_rel_path(rest, Some("b/"))? {
+                let raw_tok = rest.split('\t').next().unwrap_or("").trim();
+                if !raw_tok.starts_with("b/") {
+                    if let Some((_, p1_stripped)) = p.split_once('/') {
+                        if let Some(p1) =
+                            validate_and_strip_authoritative_rel_path(p1_stripped, None)?
+                        {
+                            rel_targets.insert(p1);
+                        }
+                    }
+                }
+                rel_targets.insert(p);
+                cur_section_has_path = true;
+            }
+        } else if let Some(rest) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("rename to "))
+            .or_else(|| line.strip_prefix("copy from "))
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            if let Some(p) = validate_and_strip_authoritative_rel_path(rest, None)? {
+                rel_targets.insert(p);
+                cur_section_has_path = true;
+            }
+        } else if line.starts_with("Binary files ") && line.ends_with(" differ") {
+            if !cur_section_has_path {
+                anyhow::bail!(
+                    "patch_apply rejects binary diff summary without explicit header targets: {line}"
+                );
+            }
+        } else if line.trim() == "GIT binary patch" {
+            if !cur_section_has_path {
+                saw_git_binary_without_targets = true;
+            }
+        } else if line.starts_with("@@ ") {
+            if let Some((o, n)) = hunk_counts(line) {
+                old_rem = o;
+                new_rem = n;
+            } else {
+                anyhow::bail!(
+                    "git could not parse malformed unified hunk header in patch_apply: {line}"
+                );
+            }
+        }
+    }
+
+    if saw_git_binary_without_targets {
+        anyhow::bail!("patch_apply rejects GIT binary patch section without parsed target paths");
+    }
+    if rel_targets.is_empty() {
+        anyhow::bail!("git could not parse any target files from patch_apply diff");
+    }
+    Ok(rel_targets.into_iter().collect())
+}
+
+fn is_allowed_system_root_firmlink(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        (path == Path::new("/var")
+            && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/var")))
+            || (path == Path::new("/tmp")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/tmp")))
+            || (path == Path::new("/etc")
+                && std::fs::read_link(path).ok().as_deref() == Some(Path::new("private/etc")))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn resolve_patch_workspace_root_nofollow(workspace_root: &Path) -> Result<PathBuf> {
+    if workspace_root.as_os_str().is_empty() {
+        anyhow::bail!("patch_apply workspace_root must not be empty");
+    }
+    if workspace_root
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        anyhow::bail!(
+            "patch_apply refuses parent-directory traversal in workspace_root '{}'",
+            workspace_root.display()
+        );
+    }
+    let abs = if workspace_root.is_absolute() {
+        workspace_root.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(workspace_root)
+    };
+    let comps: Vec<_> = abs
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    let mut cur = PathBuf::new();
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp.as_os_str());
+        if cur.as_os_str().is_empty() || matches!(comp, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        let is_leaf = idx + 1 == comps.len();
+        let meta = std::fs::symlink_metadata(&cur).map_err(|e| {
+            anyhow!(
+                "patch_apply failed inspecting workspace_root ancestor '{}': {}",
+                cur.display(),
+                e
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            if !is_leaf && is_allowed_system_root_firmlink(&cur) {
+                continue;
+            }
+            anyhow::bail!(
+                "patch_apply refuses symlinked workspace_root or ancestor '{}'",
+                cur.display()
+            );
+        }
+        if !meta.file_type().is_dir() {
+            anyhow::bail!(
+                "patch_apply refuses non-directory workspace_root or ancestor '{}'",
+                cur.display()
+            );
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _dir_fd = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(workspace_root)
+            .map_err(|e| {
+                anyhow!(
+                    "patch_apply failed opening workspace_root '{}' with O_NOFOLLOW: {}",
+                    workspace_root.display(),
+                    e
+                )
+            })?;
+    }
+    std::fs::canonicalize(workspace_root).map_err(|e| {
+        anyhow!(
+            "patch_apply failed canonicalizing workspace_root '{}': {}",
+            workspace_root.display(),
+            e
+        )
+    })
+}
+
+/// Single authoritative `patch_apply` target extractor shared across `PatchApply::execute`,
+/// `DeviceMeshHub` approval staging / TOCTOU revalidation, and `tool_dispatch` (`P0 #5b`).
+///
+/// Rejects `workdir` (and any sibling path-rebasing field such as `cwd`, `directory`, `root`,
+/// `working_dir`, or `path`), validates diff modes and headers fail-closed, and resolves every
+/// affected target path strictly under `workspace_root` with `O_NOFOLLOW` / no-symlink-ancestor checks.
+pub(crate) fn extract_authoritative_patch_targets(
+    args: &Value,
+    workspace_root: &Path,
+) -> Result<Vec<PathBuf>> {
+    let rel_targets = extract_authoritative_patch_rel_targets(args)?;
+    let canon_root = resolve_patch_workspace_root_nofollow(workspace_root)?;
+
+    let mut resolved_set = BTreeSet::new();
+    for rel in rel_targets {
+        let rel_path = Path::new(&rel);
+        let mut normal_parts = Vec::new();
+        for comp in rel_path.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(seg) if !seg.is_empty() => normal_parts.push(seg.to_os_string()),
+                _ => anyhow::bail!("patch_apply rejects disallowed path component in '{}'", rel),
+            }
+        }
+        if normal_parts.is_empty() {
+            anyhow::bail!(
+                "patch_apply target '{}' resolves to workspace root directory, not a file",
+                rel
+            );
+        }
+
+        let mut cur = canon_root.clone();
+        let mut deepest_existing_dir = canon_root.clone();
+        let mut missing_ancestor = false;
+        for seg in &normal_parts[..normal_parts.len() - 1] {
+            cur.push(seg);
+            if !missing_ancestor {
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            anyhow::bail!(
+                                "patch_apply refuses symlink ancestor '{}' inside workspace_root",
+                                cur.display()
+                            );
+                        }
+                        if !meta.file_type().is_dir() {
+                            anyhow::bail!(
+                                "patch_apply refuses non-directory ancestor '{}' for '{}'",
+                                cur.display(),
+                                rel
+                            );
+                        }
+                        deepest_existing_dir = cur.clone();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        missing_ancestor = true;
+                    }
+                    Err(e) => {
+                        anyhow::bail!(
+                            "patch_apply failed inspecting ancestor '{}' for '{}': {}",
+                            cur.display(),
+                            rel,
+                            e
+                        );
+                    }
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _dir_fd = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&deepest_existing_dir)
+                .map_err(|e| {
+                    anyhow!(
+                        "patch_apply failed opening ancestor '{}' with O_NOFOLLOW: {}",
+                        deepest_existing_dir.display(),
+                        e
+                    )
+                })?;
+        }
+
+        cur.push(normal_parts.last().expect("non-empty normal_parts"));
+        if !cur.starts_with(&canon_root) || cur == canon_root {
+            anyhow::bail!(
+                "patch_apply target '{}' escapes workspace_root '{}'",
+                rel,
+                canon_root.display()
+            );
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    anyhow::bail!("patch_apply refuses non-regular target '{}'", rel);
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.nlink() != 1 {
+                        anyhow::bail!(
+                            "patch_apply refuses regular file with multiple hard links (nlink={}): '{}'",
+                            meta.nlink(),
+                            rel
+                        );
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => anyhow::bail!("patch_apply could not inspect '{}': {}", rel, e),
+        }
+        resolved_set.insert(cur);
+    }
+
+    if resolved_set.is_empty() {
+        anyhow::bail!("git could not parse any target files from patch_apply diff");
+    }
+    Ok(resolved_set.into_iter().collect())
 }
 
 /// Parse a unified diff and return approximate stats and every path the patch
@@ -530,6 +1041,7 @@ impl Tool for PatchApply {
     fn schema(&self) -> Value {
         serde_json::json!({
             "type": "object",
+            "additionalProperties": false,
             "properties": {
                 "diff": {
                     "type": "string",
@@ -546,17 +1058,7 @@ impl Tool for PatchApply {
     }
 
     async fn execute(&self, args: Value) -> Result<Value> {
-        let diff = args["diff"]
-            .as_str()
-            .ok_or_else(|| anyhow!("Missing diff"))?;
-        let allow_3way = args
-            .get("allow_3way")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-
-        if diff.trim().is_empty() {
-            return Err(anyhow!("diff is empty"));
-        }
+        let (diff, allow_3way) = validate_patch_apply_args(&args)?;
 
         // Fail-closed symlink guard: refuse ANY hunk that creates, converts,
         // or retargets a symlink (mode 120000) before `git apply` can
@@ -569,7 +1071,30 @@ impl Tool for PatchApply {
             );
         }
 
+        // Validate all syntactic diff targets through the safety validator first
+        // (`extract_authoritative_patch_rel_targets` and `parse_diff_stats`) so
+        // denied-path or parent-escape diffs fail immediately with their policy
+        // error before inspecting `workspace_root` on disk, then run full
+        // `O_NOFOLLOW` `workspace_root` + ancestor + `nlink == 1` resolution
+        // (`extract_authoritative_patch_targets`) and `git_patch_paths`.
+        let rel_targets = extract_authoritative_patch_rel_targets(&args)?;
         let (files, insertions, deletions, targets) = parse_diff_stats(diff);
+        let safety = crate::tools::file::resolve_safety_config(self.safety_config.as_ref());
+        for rel in &rel_targets {
+            validate_patch_path(rel, &safety)?;
+        }
+        for path in &targets {
+            validate_patch_path(path, &safety)?;
+        }
+
+        let ws_root = crate::tools::workspace_root::current().path();
+        let canon_ws_root = resolve_patch_workspace_root_nofollow(&ws_root)?;
+        let authoritative_targets = extract_authoritative_patch_targets(&args, &ws_root)?;
+        for resolved in &authoritative_targets {
+            if let Ok(rel) = resolved.strip_prefix(&canon_ws_root) {
+                validate_patch_path(&rel.to_string_lossy(), &safety)?;
+            }
+        }
 
         // Write diff to a temporary file
         let mut temp = NamedTempFile::new()?;
@@ -577,14 +1102,6 @@ impl Tool for PatchApply {
         let temp_path = temp.path().to_path_buf();
         let temp_path_str = temp_path.to_string_lossy().to_string();
 
-        // Validate all target paths through the safety validator: the
-        // `+++`/`---` names the text scan found, then — authoritatively —
-        // every name git's own parser reports for the file that will be
-        // applied (see `git_patch_paths`).
-        let safety = crate::tools::file::resolve_safety_config(self.safety_config.as_ref());
-        for path in &targets {
-            validate_patch_path(path, &safety)?;
-        }
         let git_paths = git_patch_paths(&temp_path_str).await?;
         for path in &git_paths {
             validate_patch_path(path, &safety)?;
@@ -752,3 +1269,107 @@ impl Tool for PatchApply {
 #[cfg(test)]
 #[path = "../../tests/unit/tools/patch_apply/patch_apply_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod p0_5b_authoritative_targets_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn patch_apply_rejects_workdir_and_rebasing_fields_identically_in_extractor_and_execute()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(dir.path()).unwrap();
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::write(repo.join("target.txt"), "old\n").unwrap();
+        std::fs::write(repo.join("sub/target.txt"), "old\n").unwrap();
+
+        let valid_diff = "--- a/target.txt\n+++ b/target.txt\n@@ -1 +1 @@\n-old\n+new\n";
+        for bad_key in [
+            "workdir",
+            "working_dir",
+            "working_directory",
+            "cwd",
+            "dir",
+            "directory",
+            "root",
+            "workspace_root",
+            "path",
+            "file_path",
+        ] {
+            let mut obj = serde_json::Map::new();
+            obj.insert("diff".to_string(), Value::String(valid_diff.to_string()));
+            obj.insert(bad_key.to_string(), Value::String("sub".to_string()));
+            let bad_args = Value::Object(obj);
+
+            let ext_err = extract_authoritative_patch_targets(&bad_args, &repo)
+                .expect_err("extractor must reject unsupported path-rebasing field");
+            assert!(
+                ext_err.to_string().contains(bad_key),
+                "extractor error must name `{bad_key}`: {ext_err}"
+            );
+
+            let exec_err = crate::tools::workspace_root::scope(
+                crate::tools::workspace_root::WorkspaceRoot::fixed(repo.clone()),
+                PatchApply::new().execute(bad_args),
+            )
+            .await
+            .expect_err("PatchApply::execute must reject unsupported path-rebasing field");
+            assert!(
+                exec_err.to_string().contains(bad_key),
+                "execute error must name `{bad_key}`: {exec_err}"
+            );
+        }
+
+        // Verify neither `target.txt` nor `sub/target.txt` was modified when `workdir` was supplied.
+        assert_eq!(
+            std::fs::read_to_string(repo.join("target.txt")).unwrap(),
+            "old\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("sub/target.txt")).unwrap(),
+            "old\n"
+        );
+
+        // Multi-file unified diff (edit + create + rename) resolves identical deterministic targets.
+        std::fs::write(repo.join("src_old.rs"), "pub fn x() {}\n").unwrap();
+        let multi_diff = concat!(
+            "--- a/target.txt\n",
+            "+++ b/target.txt\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+            "diff --git a/created.txt b/created.txt\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/created.txt\n",
+            "@@ -0,0 +1 @@\n",
+            "+fresh\n",
+            "diff --git a/src_old.rs b/sub/src_new.rs\n",
+            "similarity index 100%\n",
+            "rename from src_old.rs\n",
+            "rename to sub/src_new.rs\n",
+        );
+        let multi_args = serde_json::json!({ "diff": multi_diff });
+        let extracted = extract_authoritative_patch_targets(&multi_args, &repo)
+            .expect("multi-file authoritative targets");
+        let mesh_extracted = crate::evolve::server::device_mesh::extract_workspace_write_targets(
+            "patch_apply",
+            &multi_args,
+            &repo,
+        )
+        .expect("mesh targets must match");
+        let expected = vec![
+            repo.join("created.txt"),
+            repo.join("src_old.rs"),
+            repo.join("sub/src_new.rs"),
+            repo.join("target.txt"),
+        ];
+        assert_eq!(extracted, expected);
+        assert_eq!(mesh_extracted, expected);
+    }
+}

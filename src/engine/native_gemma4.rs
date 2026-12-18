@@ -1018,7 +1018,20 @@ struct MatvecPool {
 }
 
 impl MatvecPool {
-    fn new(num_threads: usize) -> Self {
+    fn try_new(num_threads: usize) -> Result<Self> {
+        Self::try_new_with_spawner(num_threads, |_worker_idx, name, body| {
+            thread::Builder::new().name(name).spawn(body)
+        })
+    }
+
+    fn try_new_with_spawner<S>(num_threads: usize, mut spawn_fn: S) -> Result<Self>
+    where
+        S: FnMut(
+            usize,
+            String,
+            Box<dyn FnOnce() + Send + 'static>,
+        ) -> std::io::Result<JoinHandle<()>>,
+    {
         let num_threads = num_threads.max(1);
         let shared = Arc::new(PoolShared {
             generation: CachePadded(AtomicU64::new(0)),
@@ -1037,12 +1050,14 @@ impl MatvecPool {
             done_cv: Condvar::new(),
         });
 
-        let mut workers = Vec::with_capacity(num_threads.saturating_sub(1));
+        let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(num_threads.saturating_sub(1));
         for worker_idx in 1..num_threads {
             let s = Arc::clone(&shared);
-            let handle = thread::Builder::new()
-                .name(format!("selfware-gemma4-w{worker_idx}"))
-                .spawn(move || {
+            let worker_name = format!("selfware-gemma4-w{worker_idx}");
+            let spawn_res = spawn_fn(
+                worker_idx,
+                worker_name,
+                Box::new(move || {
                     let mut seen_gen = 0u64;
                     loop {
                         let contended = s.contended_countdown.load(Ordering::Relaxed) > 0;
@@ -1115,16 +1130,35 @@ impl MatvecPool {
                             }
                         }
                     }
-                })
-                .expect("failed to spawn Gemma 4 matvec worker thread");
+                }),
+            );
+            let handle = match spawn_res {
+                Ok(h) => h,
+                Err(err) => {
+                    shared.shutdown.store(true, Ordering::SeqCst);
+                    {
+                        let _guard = shared
+                            .park_mu
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        shared.park_cv.notify_all();
+                    }
+                    for h in workers {
+                        let _ = h.join();
+                    }
+                    bail!(
+                        "failed to spawn Gemma 4 matvec worker thread {worker_idx}/{num_threads}: {err}"
+                    );
+                }
+            };
             workers.push(handle);
         }
 
-        Self {
+        Ok(Self {
             num_threads,
             shared,
             workers,
-        }
+        })
     }
 
     fn matvec(
@@ -1625,6 +1659,9 @@ pub struct NativeGemma4Engine {
     scratch: ScratchBuffers,
     prefill_scratch: PrefillBatchScratch,
     pool: MatvecPool,
+    last_prefill_batches_executed: usize,
+    #[cfg(test)]
+    on_prefill_batch_complete: Option<Box<dyn FnMut(usize) + Send>>,
 }
 
 impl NativeGemma4Engine {
@@ -1985,7 +2022,7 @@ impl NativeGemma4Engine {
         let num_threads = resolve_native_thread_count(&config);
         let scratch = ScratchBuffers::new(&config, kv_cache.required_scratch_len());
         let prefill_scratch = PrefillBatchScratch::new();
-        let pool = MatvecPool::new(num_threads);
+        let pool = MatvecPool::try_new(num_threads)?;
         let model_id = config
             .model_name
             .as_deref()
@@ -2049,6 +2086,9 @@ impl NativeGemma4Engine {
             scratch,
             prefill_scratch,
             pool,
+            last_prefill_batches_executed: 0,
+            #[cfg(test)]
+            on_prefill_batch_complete: None,
         })
     }
 
@@ -2200,12 +2240,31 @@ impl NativeGemma4Engine {
         seed: u64,
         strip_thinking_history: bool,
     ) -> Result<Gemma4GenerationOutput> {
+        self.generate_deterministic_cancellable(
+            prompt,
+            max_tokens,
+            seed,
+            strip_thinking_history,
+            None,
+        )
+    }
+
+    /// Run deterministic greedy inference with cooperative mid-prefill and
+    /// mid-decode cancellation (`P1 #6b`).
+    pub fn generate_deterministic_cancellable(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        seed: u64,
+        strip_thinking_history: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Gemma4GenerationOutput> {
         let effective_prompt: Cow<'_, str> = if strip_thinking_history {
             strip_gemma4_history_thoughts_preserving_tools(prompt)
         } else {
             Cow::Borrowed(prompt)
         };
-        let (res, _, reused) = self.generate_streaming_inner(
+        let (res, _, reused) = self.generate_streaming_inner_cancellable(
             effective_prompt.as_ref(),
             max_tokens,
             0.0,
@@ -2213,6 +2272,7 @@ impl NativeGemma4Engine {
             1.0,
             seed,
             true,
+            cancel,
             |_| true,
         )?;
         Ok(Gemma4GenerationOutput {
@@ -2389,7 +2449,7 @@ impl NativeGemma4Engine {
         };
 
         let (generated_ids, text, decode_ms, decode_tps, _) = self
-            .decode_greedy_loop(pos, max_tokens, 0.0, 0, 1.0, seed, false, |_| true)
+            .decode_greedy_loop(pos, max_tokens, 0.0, 0, 1.0, seed, false, None, |_| true)
             .map_err(Gemma4Error::Engine)?;
 
         Ok(Gemma4GenerationOutput {
@@ -3664,15 +3724,32 @@ impl NativeGemma4Engine {
         Ok(())
     }
 
+    #[cfg(test)]
     fn forward_prefill_batch(
         &mut self,
         token_ids: &[u32],
         start_pos: usize,
         compute_last_logits: bool,
     ) -> Result<()> {
+        self.forward_prefill_batch_cancellable(token_ids, start_pos, compute_last_logits, None)
+    }
+
+    fn forward_prefill_batch_cancellable(
+        &mut self,
+        token_ids: &[u32],
+        start_pos: usize,
+        compute_last_logits: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
         let batch_size = token_ids.len();
         if batch_size == 0 {
             return Ok(());
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(super::native_server::NativeInferenceError::Cancelled(
+                "request cancelled during prompt prefill".to_string(),
+            )
+            .into());
         }
         if batch_size == 1 {
             return self.forward_step(token_ids[0], start_pos, compute_last_logits);
@@ -3845,6 +3922,12 @@ impl NativeGemma4Engine {
         let use_prefill_gpu =
             !self.ephemeral_cpu_only && self.gpu_dispatches_any && self.gpu.is_some();
         for l in 0..n_layers {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(super::native_server::NativeInferenceError::Cancelled(
+                    "request cancelled during prompt prefill".to_string(),
+                )
+                .into());
+            }
             let layer = &self.layers[l];
             let hd = layer.head_dim;
             let rope_dim = layer.rope_dim;
@@ -4379,6 +4462,12 @@ impl NativeGemma4Engine {
             }
         }
 
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(super::native_server::NativeInferenceError::Cancelled(
+                "request cancelled during prompt prefill".to_string(),
+            )
+            .into());
+        }
         if compute_last_logits {
             let last_start = (batch_size - 1) * n_embd;
             self.scratch
@@ -4395,11 +4484,33 @@ impl NativeGemma4Engine {
         start_pos: usize,
         compute_last_logits: bool,
     ) -> Result<()> {
+        self.prefill_tokens_cancellable(token_ids, start_pos, compute_last_logits, None)
+    }
+
+    fn prefill_tokens_cancellable(
+        &mut self,
+        token_ids: &[u32],
+        start_pos: usize,
+        compute_last_logits: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
         if token_ids.is_empty() {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(super::native_server::NativeInferenceError::Cancelled(
+                    "request cancelled during prompt prefill".to_string(),
+                )
+                .into());
+            }
             return Ok(());
         }
         let mut offset = 0usize;
         while offset < token_ids.len() {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(super::native_server::NativeInferenceError::Cancelled(
+                    "request cancelled during prompt prefill".to_string(),
+                )
+                .into());
+            }
             let chunk_len = (token_ids.len() - offset).min(CPU_PREFILL_BATCH_SIZE);
             let chunk = &token_ids[offset..offset + chunk_len];
             let chunk_pos = start_pos + offset;
@@ -4411,12 +4522,34 @@ impl NativeGemma4Engine {
                 && chunk_pos + chunk_len > self.config.sliding_window;
             if chunk_len == 1 || shared_swa_wraps {
                 for (i, &tok) in chunk.iter().enumerate() {
+                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        return Err(super::native_server::NativeInferenceError::Cancelled(
+                            "request cancelled during prompt prefill".to_string(),
+                        )
+                        .into());
+                    }
                     let want_logits =
                         compute_last_logits && is_last_chunk && (i + 1 == chunk.len());
                     self.forward_step(tok, chunk_pos + i, want_logits)?;
                 }
             } else {
-                self.forward_prefill_batch(chunk, chunk_pos, compute_last_logits && is_last_chunk)?;
+                self.forward_prefill_batch_cancellable(
+                    chunk,
+                    chunk_pos,
+                    compute_last_logits && is_last_chunk,
+                    cancel,
+                )?;
+            }
+            self.last_prefill_batches_executed += 1;
+            #[cfg(test)]
+            if let Some(hook) = self.on_prefill_batch_complete.as_mut() {
+                hook(self.last_prefill_batches_executed);
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(super::native_server::NativeInferenceError::Cancelled(
+                    "request cancelled during prompt prefill".to_string(),
+                )
+                .into());
             }
             offset += chunk_len;
         }
@@ -4433,11 +4566,47 @@ impl NativeGemma4Engine {
         top_p: f32,
         seed: u64,
         reuse_prefix: bool,
+        on_token: F,
+    ) -> Result<(NativeStreamResult, &'static str, usize)>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.generate_streaming_inner_cancellable(
+            prompt,
+            max_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            reuse_prefix,
+            None,
+            on_token,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_streaming_inner_cancellable<F>(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        reuse_prefix: bool,
+        cancel: Option<&AtomicBool>,
         mut on_token: F,
     ) -> Result<(NativeStreamResult, &'static str, usize)>
     where
         F: FnMut(&str) -> bool,
     {
+        self.last_prefill_batches_executed = 0;
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(super::native_server::NativeInferenceError::Cancelled(
+                "request cancelled during prompt prefill".to_string(),
+            )
+            .into());
+        }
         let prompt_ids = self.tokenizer.encode(prompt);
         ensure!(!prompt_ids.is_empty(), "prompt encoded to zero tokens");
         ensure!(
@@ -4513,7 +4682,9 @@ impl NativeGemma4Engine {
 
         let prefill_tokens_run = prompt_tokens - reuse_len;
         let prefill_start = Instant::now();
-        if let Err(err) = self.prefill_tokens(&prompt_ids[reuse_len..], reuse_len, true) {
+        if let Err(err) =
+            self.prefill_tokens_cancellable(&prompt_ids[reuse_len..], reuse_len, true, cancel)
+        {
             self.reset_kv();
             return Err(err);
         }
@@ -4562,6 +4733,7 @@ impl NativeGemma4Engine {
             top_p,
             seed,
             true,
+            cancel,
             &mut on_token,
         )?;
 
@@ -4592,6 +4764,7 @@ impl NativeGemma4Engine {
         top_p: f32,
         seed: u64,
         record_cached_tokens: bool,
+        cancel: Option<&AtomicBool>,
         mut on_token: F,
     ) -> Result<(Vec<u32>, String, f64, f64, &'static str)>
     where
@@ -4614,6 +4787,10 @@ impl NativeGemma4Engine {
         let mut decode_steps = 0usize;
 
         while generated_ids.len() < max_tokens {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                callback_stopped = true;
+                break;
+            }
             if self.tokenizer.is_eog(next_tok) || self.extra_stop_ids.contains(&next_tok) {
                 hit_stop_token = true;
                 break;
@@ -4690,6 +4867,10 @@ impl NativeCausalModel for NativeGemma4Engine {
         self.kv_stats()
     }
 
+    fn tokenizer(&self) -> Option<&GgufTokenizer> {
+        Some(&self.tokenizer)
+    }
+
     fn format_chat_prompt(&self, messages: &[NativeChatMessage], tools: Option<&Value>) -> String {
         Self::format_gemma4_prompt(messages, tools, false, true)
     }
@@ -4750,6 +4931,55 @@ impl NativeCausalModel for NativeGemma4Engine {
 
     fn reset_kv(&mut self) {
         self.reset_kv();
+    }
+
+    fn supports_native_prefill_cancellation(&self) -> bool {
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_streaming_cancellable(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        reuse_prefix: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+        grammar_mask: Option<&mut super::native_server::FunctionGemmaCallGrammarMask>,
+        on_piece: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(NativeStreamResult, usize)> {
+        if grammar_mask.is_some() {
+            return Err(
+                super::native_server::NativeInferenceError::GrammarMaskFailed(
+                    super::native_server::GrammarMaskError::UnsupportedModel {
+                        model_id: self.model_id().to_string(),
+                        architecture: self.architecture().to_string(),
+                    },
+                )
+                .into(),
+            );
+        }
+        let mut wrapped_on_piece = |piece: &str| {
+            if cancel.load(Ordering::Acquire) {
+                return false;
+            }
+            on_piece(piece)
+        };
+        let (res, _, reused) = self.generate_streaming_inner_cancellable(
+            prompt,
+            max_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            reuse_prefix,
+            Some(cancel),
+            &mut wrapped_on_piece,
+        )?;
+        Ok((res, reused))
     }
 }
 
@@ -7435,5 +7665,175 @@ mod tests {
                 .iter()
                 .all(|&v| v == 0.0));
         }
+    }
+
+    #[test]
+    fn gemma4_cancels_after_first_prefill_batch_and_leaves_kv_consistent() {
+        let bytes = build_micro_gemma4_bytes(true, false, false, false);
+        let gguf = GgufModelFile::from_bytes(bytes).expect("parse micro gemma4");
+        let mut engine = NativeGemma4Engine::from_gguf_with_kv_and_device(
+            gguf,
+            256,
+            Some(KvPrecision::Q8_0),
+            ComputeDevicePreference::Cpu,
+            usize::MAX,
+        )
+        .expect("load CPU micro gemma4");
+
+        assert!(NativeCausalModel::supports_native_prefill_cancellation(
+            &engine
+        ));
+        assert!(NativeCausalModel::tokenizer(&engine).is_some());
+
+        let mut noop = |_s: &str| true;
+        let _ = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "abcde",
+            1,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut noop,
+        )
+        .expect("seed prefix cache");
+        assert!(engine.cached_prefix_len() > 0);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_hook = Arc::clone(&cancel);
+        let observed_batches = Arc::new(AtomicUsize::new(0));
+        let observed_for_hook = Arc::clone(&observed_batches);
+        engine.on_prefill_batch_complete = Some(Box::new(move |batch_idx| {
+            observed_for_hook.fetch_add(1, Ordering::SeqCst);
+            if batch_idx == 1 {
+                cancel_for_hook.store(true, Ordering::SeqCst);
+            }
+        }));
+
+        let long_prompt = format!("abcde{}", "bcdefghijklmnopq".repeat(4));
+        let uncached = engine
+            .tokenizer()
+            .encode(&long_prompt)
+            .len()
+            .saturating_sub(engine.cached_prefix_len());
+        assert!(
+            uncached > 2 * CPU_PREFILL_BATCH_SIZE,
+            "expected > 2 prefill batches, got {uncached} uncached tokens"
+        );
+
+        let err = NativeCausalModel::generate_streaming_cancellable(
+            &mut engine,
+            &long_prompt,
+            4,
+            0.0,
+            1,
+            1.0,
+            42,
+            true,
+            &cancel,
+            None,
+            &mut noop,
+        )
+        .expect_err("mid-prefill cancellation after batch 1 must abort");
+        assert!(
+            matches!(
+                err.downcast_ref::<super::super::native_server::NativeInferenceError>(),
+                Some(super::super::native_server::NativeInferenceError::Cancelled(msg))
+                    if msg == "request cancelled during prompt prefill"
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(cancel.load(Ordering::SeqCst));
+        assert_eq!(observed_batches.load(Ordering::SeqCst), 1);
+        assert_eq!(engine.last_prefill_batches_executed, 1);
+        assert_eq!(engine.cached_prefix_len(), 0);
+        assert_eq!(engine.kv_stats().seq_len, 0);
+
+        engine.on_prefill_batch_complete = None;
+        let (recovered, _) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "abcde",
+            2,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut noop,
+        )
+        .expect("subsequent generation after mid-prefill cancellation must succeed");
+        assert!(!recovered.token_ids.is_empty());
+
+        // Single-batch / final-batch cancellation via `generate_deterministic_cancellable` also resets KV.
+        let single_cancel = Arc::new(AtomicBool::new(false));
+        let single_cancel_hook = Arc::clone(&single_cancel);
+        engine.on_prefill_batch_complete = Some(Box::new(move |_batch_idx| {
+            single_cancel_hook.store(true, Ordering::SeqCst);
+        }));
+        let single_err = engine
+            .generate_deterministic_cancellable("abcdef", 2, 42, false, Some(&single_cancel))
+            .expect_err("single-batch prefill cancellation must abort before decode");
+        assert!(matches!(
+            single_err.downcast_ref::<super::super::native_server::NativeInferenceError>(),
+            Some(super::super::native_server::NativeInferenceError::Cancelled(_))
+        ));
+        assert_eq!(engine.cached_prefix_len(), 0);
+        assert_eq!(engine.kv_stats().seq_len, 0);
+    }
+
+    #[test]
+    fn gemma4_matvec_pool_try_new_cleans_up_spawned_workers_on_mid_pool_spawn_error() {
+        struct LiveWorkerGuard(Arc<AtomicUsize>);
+        impl Drop for LiveWorkerGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let live_workers = Arc::new(AtomicUsize::new(0));
+        let live_for_spawner = Arc::clone(&live_workers);
+        let res = MatvecPool::try_new_with_spawner(4, move |worker_idx, name, body| {
+            if worker_idx == 3 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "simulated EAGAIN thread limit on worker 3",
+                ));
+            }
+            let counter = Arc::clone(&live_for_spawner);
+            counter.fetch_add(1, Ordering::SeqCst);
+            thread::Builder::new().name(name).spawn(move || {
+                let _guard = LiveWorkerGuard(counter);
+                body();
+            })
+        });
+
+        let err = match res {
+            Ok(_) => panic!("injected worker 3 spawn failure must return Err"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("3/4") && err.to_string().contains("EAGAIN"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            live_workers.load(Ordering::SeqCst),
+            0,
+            "already-spawned workers 1..=2 must be signaled and joined before try_new returns Err"
+        );
+
+        // Normal pool construction and Drop also join all workers cleanly.
+        let live_ok = Arc::new(AtomicUsize::new(0));
+        let live_ok_spawner = Arc::clone(&live_ok);
+        let pool = MatvecPool::try_new_with_spawner(3, move |_idx, name, body| {
+            let counter = Arc::clone(&live_ok_spawner);
+            counter.fetch_add(1, Ordering::SeqCst);
+            thread::Builder::new().name(name).spawn(move || {
+                let _guard = LiveWorkerGuard(counter);
+                body();
+            })
+        })
+        .expect("pool with 3 threads");
+        assert_eq!(live_ok.load(Ordering::SeqCst), 2);
+        drop(pool);
+        assert_eq!(live_ok.load(Ordering::SeqCst), 0);
     }
 }

@@ -1943,9 +1943,9 @@ fn big_message_set(n: usize) -> Vec<Message> {
 
 #[test]
 fn delta_log_with_truncated_final_line_still_applies_valid_deltas() {
-    // Power loss mid-append_delta leaves a truncated FINAL line in the delta
-    // log. All COMPLETE deltas must still apply; the torn tail is skipped
-    // with a warning and healed (truncated away) so the log keeps replaying.
+    // Changed contract (P0 #2c audit sign-off): a truncated/malformed trailing
+    // line in `.delta.jsonl` MUST fail closed as `RecoveryRequired` (`Err` from
+    // `load()`), NEVER silently truncate evidence or return a partial `Ok(checkpoint)`.
     let dir = tempdir().unwrap();
     let manager = CheckpointManager::new(dir.path().to_path_buf()).unwrap();
 
@@ -1967,26 +1967,27 @@ fn delta_log_with_truncated_final_line_still_applies_valid_deltas() {
     let truncated = content[..no_final_nl.saturating_sub(12)].to_string();
     std::fs::write(&delta_path, &truncated).unwrap();
 
-    // All VALID deltas still apply (iteration came from line 1); the torn
-    // line held the step change and is not committed.
-    let loaded = manager.load("torn-task").unwrap();
-    assert_eq!(loaded.messages.len(), 30, "base state must survive");
+    match manager.load_with_status("torn-task").unwrap() {
+        crate::checkpoint::CheckpointLoad::RecoveryRequired { task_id, reason } => {
+            assert_eq!(task_id, "torn-task");
+            assert!(
+                reason.contains("corrupt or truncated line"),
+                "expected corrupt/truncated delta failure reason, got: {reason}"
+            );
+        }
+        other => {
+            panic!("expected RecoveryRequired on truncated trailing delta line, got {other:?}")
+        }
+    }
+    let err = manager
+        .load("torn-task")
+        .expect_err("truncated trailing delta line must never return a partial Ok(checkpoint)");
+    assert!(err.to_string().contains("unrecoverable"), "{err}");
     assert_eq!(
-        loaded.current_iteration, 5,
-        "the valid delta that was committed BEFORE the torn write must still apply"
+        std::fs::read_to_string(&delta_path).unwrap(),
+        truncated,
+        "corrupt trailing delta bytes must be preserved on disk without silent truncation"
     );
-    assert_eq!(
-        loaded.current_step, 0,
-        "the torn write's state is not committed"
-    );
-
-    // The log healed itself: a further save appends and replays cleanly —
-    // had the torn record been left in the middle, the load would FAIL.
-    cp.set_step(3);
-    manager.save(&cp).unwrap();
-    let loaded2 = manager.load("torn-task").unwrap();
-    assert_eq!(loaded2.current_step, 3);
-    assert_eq!(loaded2.current_iteration, 5);
 }
 
 #[test]

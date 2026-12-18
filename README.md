@@ -264,7 +264,7 @@ curl -fsSL https://raw.githubusercontent.com/architehc/selfware/main/scripts/ins
 
 # Pin an explicit version and SHA-256 digest (add --allow-unverified-cosign if cosign v2+ is not installed):
 curl -fsSL https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.sh | bash -s -- \
-  --version v0.9.21 \
+  --version v0.9.22 \
   --sha256 <64-hex-sha256>
 ```
 

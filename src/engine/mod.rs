@@ -176,8 +176,9 @@ pub use native_lfm3::{Lfm3Config, NativeLfm3Engine};
 pub use native_llama::{LlamaConfig, LlamaRopeStyle, NativeLlamaEngine};
 pub use native_server::{
     format_chat_prompt_for_arch, spawn_native_openai_server,
-    spawn_native_openai_server_with_config, NativeCausalModel, NativeChatMessage,
-    NativeServerConfig, NativeServerHandle, NativeStreamResult, PrefixCacheTelemetry,
+    spawn_native_openai_server_with_config, GrammarMaskError, NativeCancellationToken,
+    NativeCausalModel, NativeChatMessage, NativeInferenceError, NativeServerConfig,
+    NativeServerHandle, NativeServerShutdownOutcome, NativeStreamResult, PrefixCacheTelemetry,
     DEFAULT_PREFIX_CACHE_IDLE_SECS, NATIVE_ENGINE_LABEL, NATIVE_QUEUE_CAPACITY,
 };
 pub use onnx_loader::{

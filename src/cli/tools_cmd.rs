@@ -416,7 +416,7 @@ pub(crate) fn build_schemas_export(
     };
 
     let cli_commands = if include_cli {
-        collect_all_cli_commands()
+        collect_all_cli_commands()?
     } else {
         Vec::new()
     };
@@ -468,12 +468,31 @@ fn build_offline_fim_tool() -> Result<FileFimEdit> {
     Ok(FileFimEdit::new(client))
 }
 
-fn collect_all_cli_commands() -> Vec<ExportedCliCommand> {
-    let mut root = Cli::command();
-    root.build();
+fn build_cli_command_checked(
+    make_cmd: impl FnOnce() -> clap::Command + std::panic::UnwindSafe,
+) -> Result<clap::Command> {
+    std::panic::catch_unwind(|| {
+        let mut root = make_cmd();
+        root.build();
+        root
+    })
+    .map_err(|payload| {
+        let detail = if let Some(msg) = payload.downcast_ref::<&str>() {
+            (*msg).to_string()
+        } else if let Some(msg) = payload.downcast_ref::<String>() {
+            msg.clone()
+        } else {
+            "unknown Clap command construction panic".to_string()
+        };
+        anyhow::anyhow!("Failed to build Clap CLI command tree: {detail}")
+    })
+}
+
+fn collect_all_cli_commands() -> Result<Vec<ExportedCliCommand>> {
+    let root = build_cli_command_checked(Cli::command)?;
     let mut out = Vec::new();
     collect_cli_command_recursive(&root, None, 0, &mut out);
-    out
+    Ok(out)
 }
 
 fn collect_cli_command_recursive(
@@ -662,8 +681,7 @@ fn build_probe_report_from_export(
 ) -> Result<ProbeReport> {
     let mut all_cli = Vec::new();
     if !export.cli_commands.is_empty() {
-        let mut root = Cli::command();
-        root.build();
+        let root = build_cli_command_checked(Cli::command)?;
         collect_probe_cli_recursive(&root, None, 0, include_hidden, &mut all_cli);
     }
 
@@ -4519,5 +4537,89 @@ mod tests {
         assert_eq!(report.failed, 0);
         assert!(!report.results[0].safety_ok);
         assert!(report.results[0].overall_pass);
+    }
+
+    #[test]
+    fn cli_command_debug_assert_collect_all_and_probe_json_schema_guard() {
+        // P0 #1: Catch any Clap short/long flag conflict, global collision, or subcommand
+        // invariant violation immediately in fast unit tests.
+        crate::cli::args::Cli::command().debug_assert();
+
+        let commands = collect_all_cli_commands().expect("collect_all_cli_commands should succeed");
+        assert!(!commands.is_empty());
+        let mut seen_paths = HashSet::new();
+        for cmd in &commands {
+            assert!(
+                seen_paths.insert(cmd.path.as_str()),
+                "duplicate exported CLI command path: {}",
+                cmd.path
+            );
+            let mut seen_shorts = HashSet::new();
+            let mut seen_longs = HashSet::new();
+            for arg in &cmd.args {
+                if let Some(short) = arg.short {
+                    assert!(
+                        seen_shorts.insert(short),
+                        "duplicate short flag '-{short}' on '{}'",
+                        cmd.path
+                    );
+                }
+                if let Some(ref long) = arg.long {
+                    assert!(
+                        seen_longs.insert(long.as_str()),
+                        "duplicate long flag '--{long}' on '{}'",
+                        cmd.path
+                    );
+                }
+            }
+        }
+        assert!(seen_paths.contains("selfware"));
+        assert!(seen_paths.contains("selfware probe"));
+        assert!(seen_paths.contains("selfware tools"));
+
+        // Exercise `run_probe_command` JSON schema assembly end-to-end.
+        run_probe_command(
+            &ProbeArgs {
+                json: true,
+                category: None,
+                include_hidden: true,
+            },
+            HeadlessOutputFormat::Json,
+        )
+        .expect("run_probe_command --json --include-hidden should assemble cleanly");
+
+        let export = build_schemas_export(true, true, true).expect("schemas export should succeed");
+        let probe =
+            build_probe_report_from_export(&export, None, true).expect("probe report should build");
+        assert!(probe.error.is_none());
+        assert_eq!(probe.summary.unmapped_cli_commands, 0);
+        assert_eq!(probe.summary.unmapped_tools, 0);
+
+        let combined = ToolsSchemasWithCapabilityMapExport {
+            export,
+            summary: probe.summary,
+            capability_map: probe.capability_map.unwrap_or_default(),
+        };
+        let mut combined_json = serde_json::to_value(&combined).expect("serialize combined schema");
+        sanitize_schema_or_probe_value(&mut combined_json, &[]);
+        assert_eq!(combined_json["version"], SCHEMA_EXPORT_VERSION);
+        assert!(combined_json["tools"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()));
+        assert!(combined_json["cli_commands"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()));
+        assert!(combined_json["capability_map"]
+            .as_object()
+            .is_some_and(|m| !m.is_empty()));
+
+        // Verify `build_cli_command_checked` converts Clap construction panics into typed Errors.
+        let panic_err = build_cli_command_checked(|| {
+            panic!("synthetic clap flag conflict");
+        })
+        .expect_err("panicking command builder must return Err instead of unwinding");
+        assert!(panic_err
+            .to_string()
+            .contains("Failed to build Clap CLI command tree"));
     }
 }

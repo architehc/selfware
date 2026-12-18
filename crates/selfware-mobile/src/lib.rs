@@ -208,12 +208,14 @@ pub use ed25519_mesh::{
     ed25519_sign, ed25519_verify, hmac_sha256, is_supported_p256_biometric_algorithm,
     is_valid_ed25519_public_key, is_valid_p256_public_key, p256_encode_der_signature,
     p256_normalize_uncompressed_pubkey, p256_public_key_compressed, p256_public_key_uncompressed,
-    p256_sign_sha256_rfc6979, p256_verify_sha256, totp_6digit, verify_totp_window,
-    HardwareBiometricAttestationProof, MeshCryptoError, MeshPairingUri,
-    ALLOWED_HARDWARE_KEY_PROVENANCE, BIOMETRIC_ALG_P256_ECDSA_SHA256, DEFAULT_TOTP_SKEW_STEPS,
-    DEFAULT_TOTP_STEP_SECS, ED25519_PUBLIC_KEY_LEN, ED25519_SEED_LEN, ED25519_SIGNATURE_LEN,
-    MESH_PAIRING_URI_PREFIX, MESH_PAIRING_URI_VERSION, P256_COMPRESSED_PUBLIC_KEY_LEN,
-    P256_RAW_SIGNATURE_LEN, P256_UNCOMPRESSED_PUBLIC_KEY_LEN,
+    p256_sign_sha256_rfc6979, p256_verify_sha256, parse_and_verify_mesh_decide_response,
+    parse_mesh_pending_approval_card_toctou_mode, totp_6digit, verify_totp_window,
+    HardwareBiometricAttestationProof, MeshApprovalToctouMode, MeshCryptoError, MeshPairingUri,
+    VerifiedMeshApprovalDecisionAck, ALLOWED_HARDWARE_KEY_PROVENANCE,
+    BIOMETRIC_ALG_P256_ECDSA_SHA256, DEFAULT_TOTP_SKEW_STEPS, DEFAULT_TOTP_STEP_SECS,
+    ED25519_PUBLIC_KEY_LEN, ED25519_SEED_LEN, ED25519_SIGNATURE_LEN, MESH_PAIRING_URI_PREFIX,
+    MESH_PAIRING_URI_VERSION, P256_COMPRESSED_PUBLIC_KEY_LEN, P256_RAW_SIGNATURE_LEN,
+    P256_UNCOMPRESSED_PUBLIC_KEY_LEN,
 };
 pub use endpoint_local_stack_enablement::{
     classify_candidate_endpoint_url, evaluate_bind_workload_routing_matrix,
@@ -8938,6 +8940,153 @@ mod tests {
             expected_bio_tx.as_bytes(),
             &req_bio_sig_bytes
         ));
+
+        // P1 #7b: Verify `sw_mobile_record_network_outcome` + `parse_and_verify_mesh_decide_response`
+        // accept BOTH `"workspace_files"` and `"closure"` TOCTOU modes honestly (without claiming
+        // `workspace_toctou_verified` when mode is `"closure"`), accept `"idempotent_replay": true`,
+        // and reject `"none"` or `toctou_verified == false`!
+        let closure_decide_ack = json!({
+            "status": "decided",
+            "idempotent_replay": false,
+            "approval_id": "appr_0001",
+            "decision": "once",
+            "permission_answer": "once",
+            "payload_sha256": payload_sha,
+            "toctou_mode": "closure",
+            "toctou_verified": true,
+            "workspace_toctou_verified": false,
+            "closure_toctou_verified": true,
+            "biometric_key_signature_valid": true,
+            "hardware_attestation_verified": true,
+            "biometric_verified": true,
+            "decided_by_device_id": "seeker-01",
+            "server_commit_timestamp_ms": 1_234_567_890_555u64,
+            "cloud_bytes_sent": 0,
+        });
+        let parsed_closure = parse_and_verify_mesh_decide_response(
+            &closure_decide_ack.to_string(),
+            Some("appr_0001"),
+            Some("seeker-01"),
+            Some("once"),
+            Some(&payload_sha),
+        )
+        .expect("closure decide ack must be accepted on mobile");
+        assert_eq!(parsed_closure.toctou_mode, MeshApprovalToctouMode::Closure);
+        assert!(parsed_closure.toctou_verified);
+        assert!(!parsed_closure.workspace_toctou_verified);
+        assert!(parsed_closure.closure_toctou_verified);
+        assert!(!parsed_closure.idempotent_replay);
+
+        // Idempotent network-retry replay via C-FFI `sw_mobile_record_network_outcome` succeeds!
+        let replay_closure_ack = json!({
+            "status": "decided",
+            "idempotent_replay": true,
+            "approval_id": "appr_0001",
+            "decision": "once",
+            "permission_answer": "once",
+            "payload_sha256": payload_sha,
+            "toctou_mode": "closure",
+            "toctou_verified": true,
+            "workspace_toctou_verified": false,
+            "closure_toctou_verified": true,
+            "biometric_key_signature_valid": true,
+            "hardware_attestation_verified": true,
+            "biometric_verified": true,
+            "decided_by_device_id": "seeker-01",
+            "server_commit_timestamp_ms": 1_234_567_890_555u64,
+            "cloud_bytes_sent": 0,
+        });
+        let decide_outcome_cstr = CString::new(
+            json!({
+                "purpose": "mesh_decide_ack",
+                "url": "http://192.168.1.42:7777/api/mesh/approvals/appr_0001/decide",
+                "resolved_ip": "192.168.1.42",
+                "status_code": 200,
+                "tx_bytes": 640,
+                "rx_bytes": 420,
+                "expected_approval_id": "appr_0001",
+                "expected_decision": "once",
+                "expected_payload_sha256": payload_sha,
+                "decide_response_json": replay_closure_ack,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let decide_outcome = take_c_json(unsafe {
+            ffi::sw_mobile_record_network_outcome(lan_handle, decide_outcome_cstr.as_ptr())
+        });
+        assert_eq!(decide_outcome["ok"], true, "{decide_outcome}");
+        assert_eq!(decide_outcome["decide_ack_verified"], true);
+        assert_eq!(decide_outcome["idempotent_replay"], true);
+        assert_eq!(decide_outcome["toctou_mode"], "closure");
+        assert_eq!(decide_outcome["toctou_verified"], true);
+        assert_eq!(decide_outcome["workspace_toctou_verified"], false);
+        assert_eq!(decide_outcome["closure_toctou_verified"], true);
+        assert_eq!(
+            decide_outcome["server_commit_timestamp_ms"],
+            1_234_567_890_555u64
+        );
+
+        // `"toctou_mode": "none"` (even if forged `toctou_verified: true`) and dishonest
+        // `"closure"` claiming `workspace_toctou_verified: true` MUST fail closed!
+        let mut forged_none = closure_decide_ack.clone();
+        forged_none["toctou_mode"] = json!("none");
+        assert!(parse_and_verify_mesh_decide_response(
+            &forged_none.to_string(),
+            Some("appr_0001"),
+            Some("seeker-01"),
+            Some("once"),
+            Some(&payload_sha),
+        )
+        .is_err());
+
+        let mut dishonest_closure = closure_decide_ack.clone();
+        dishonest_closure["workspace_toctou_verified"] = json!(true);
+        assert!(parse_and_verify_mesh_decide_response(
+            &dishonest_closure.to_string(),
+            Some("appr_0001"),
+            Some("seeker-01"),
+            Some("once"),
+            Some(&payload_sha),
+        )
+        .is_err());
+
+        let bad_decide_cstr = CString::new(
+            json!({
+                "purpose": "mesh_decide_ack",
+                "url": "http://192.168.1.42:7777/api/mesh/approvals/appr_0001/decide",
+                "resolved_ip": "192.168.1.42",
+                "status_code": 200,
+                "tx_bytes": 100,
+                "rx_bytes": 100,
+                "decide_response_json": forged_none,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let bad_decide_out = take_c_json(unsafe {
+            ffi::sw_mobile_record_network_outcome(lan_handle, bad_decide_cstr.as_ptr())
+        });
+        assert_eq!(bad_decide_out["ok"], false, "{bad_decide_out}");
+        assert_eq!(
+            bad_decide_out["error"],
+            "approval_decide_response_unverified"
+        );
+        assert_eq!(bad_decide_out["toctou_verified"], false);
+
+        assert_eq!(
+            parse_mesh_pending_approval_card_toctou_mode(r#"{"toctou_mode":"workspace_files"}"#)
+                .unwrap(),
+            MeshApprovalToctouMode::WorkspaceFiles
+        );
+        assert_eq!(
+            parse_mesh_pending_approval_card_toctou_mode(r#"{"toctou_mode":"closure"}"#).unwrap(),
+            MeshApprovalToctouMode::Closure
+        );
+        assert_eq!(
+            parse_mesh_pending_approval_card_toctou_mode(r#"{"toctou_mode":"none"}"#).unwrap(),
+            MeshApprovalToctouMode::None
+        );
 
         unsafe { ffi::sw_mobile_destroy(lan_handle) };
     }

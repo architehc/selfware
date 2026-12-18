@@ -101,6 +101,27 @@ impl UsageCoverage {
     }
 }
 
+/// Pinned version of the built-in model reference pricing catalog.
+pub const PRICING_TABLE_VERSION: &str = "2026-10-17.v1";
+
+/// Explicit provenance of a model call's or session's USD pricing (`AGENTS.md` Rules 3 & 4).
+///
+/// Never guesses prices from `.contains(...)` model-name substrings and never infers
+/// `$0.00` billing from loopback URLs (`127.0.0.1`, `localhost`, `[::1]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum PricingProvenance {
+    /// Complete provider-reported actual USD cost across every completed attempt.
+    ProviderReported,
+    /// Exact canonical normalized model-ID match in the versioned reference catalog.
+    PinnedCatalog {
+        version: &'static str,
+        model_id: &'static str,
+    },
+    /// Cost was neither provider-reported nor an exact entry in the pinned catalog
+    /// (including loopback endpoints without explicit provider cost receipts).
+    Unpriced,
+}
+
 /// Missing usage means the provider did not report it, never a zero-cost claim.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageAttempt {
@@ -127,6 +148,38 @@ pub struct UsageAttempt {
     /// when non-zero provider prompt usage was reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_floor_verified: Option<bool>,
+}
+
+impl UsageAttempt {
+    /// True strictly when the provider explicitly reported all three token fields
+    /// (`prompt_tokens`, `completion_tokens`, AND positive reconciled `total_tokens`),
+    /// no tokenizer fallback estimates were substituted, and prompt-floor verification
+    /// did not fail (`AGENTS.md` Rules 3 & 4).
+    ///
+    /// Never treats an omitted or zero `total_tokens` as complete even when
+    /// `prompt_tokens` and `completion_tokens` were present and `self.usage` derived
+    /// `prompt + completion` for budget enforcement.
+    pub fn usage_complete(&self) -> bool {
+        if !self.reported_fields.is_complete() {
+            return false;
+        }
+        if self
+            .estimated_usage
+            .as_ref()
+            .is_some_and(Usage::has_any_tokens)
+        {
+            return false;
+        }
+        if self.prompt_floor_verified == Some(false) {
+            return false;
+        }
+        let Some(wire) = self.raw_usage.as_ref().or(self.usage.as_ref()) else {
+            return false;
+        };
+        wire.prompt_tokens > 0
+            && wire.total_tokens > 0
+            && wire.total_tokens >= wire.prompt_tokens.saturating_add(wire.completion_tokens)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -265,6 +318,28 @@ impl UsageLedger {
             })
             .count();
         (!state.unattributed_usage && unmetered == 0, unmetered)
+    }
+
+    /// Provider token-accounting completeness across all recorded attempts (`(usage_complete, incomplete_attempts)`).
+    ///
+    /// Marks accounting incomplete (`false`) whenever unattributed/restored usage was seeded or any
+    /// attempt lacked an explicit, positive, reconciled provider `total_tokens` (even if
+    /// `prompt_tokens` and `completion_tokens` were both reported) or relied on fallback estimates.
+    #[cfg(test)]
+    pub fn usage_status(&self) -> (bool, usize) {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let incomplete = state
+            .attempts
+            .iter()
+            .filter(|attempt| !attempt.usage_complete())
+            .count();
+        (!state.unattributed_usage && incomplete == 0, incomplete)
+    }
+
+    /// Shorthand for `self.usage_status().0`.
+    #[cfg(test)]
+    pub fn usage_complete(&self) -> bool {
+        self.usage_status().0
     }
 
     pub fn reset(&self) {
@@ -2334,6 +2409,72 @@ mod tests {
         assert_eq!(public_usage.completion_tokens, 20);
         assert_eq!(public_usage.total_tokens, 0);
         assert!(!public_usage.is_reconciled());
+    }
+
+    #[test]
+    fn missing_or_unreported_total_tokens_marks_attempt_and_ledger_usage_incomplete() {
+        // 1. Omitted `total_tokens` with non-zero `prompt_tokens` + `completion_tokens`
+        //    must NEVER be marked `usage_complete`, even though `attempt.usage` derives
+        //    `prompt + completion` for budget enforcement.
+        let ledger = UsageLedger::default();
+        let attempt = ledger.begin("deepseek/deepseek-v4.1-flash");
+        let receipt = attempt.receipt();
+        attempt
+            .record_json(r#"{"usage":{"prompt_tokens":120,"completion_tokens":30}}"#)
+            .expect("record partial usage without total_tokens");
+        attempt.complete();
+
+        let snap = &ledger.attempts()[0];
+        assert!(snap.reported_fields.prompt);
+        assert!(snap.reported_fields.completion);
+        assert!(!snap.reported_fields.total);
+        assert_eq!(snap.usage.as_ref().unwrap().total_tokens, 150);
+        assert!(
+            !snap.usage_complete(),
+            "missing provider total_tokens must mark UsageAttempt::usage_complete() false"
+        );
+        assert_eq!(ledger.usage_status(), (false, 1));
+        assert!(!ledger.usage_complete());
+
+        let public_wire = aggregate_receipts(&[receipt]);
+        assert_eq!(public_wire.prompt_tokens, 120);
+        assert_eq!(public_wire.completion_tokens, 30);
+        assert_eq!(
+            public_wire.total_tokens, 0,
+            "aggregate_receipts must never fabricate a provider-reported total_tokens from prompt + completion"
+        );
+
+        // 2. Under-reported `total_tokens < prompt_tokens + completion_tokens` is also incomplete.
+        let under_ledger = UsageLedger::default();
+        let under_attempt = under_ledger.begin("deepseek/deepseek-v4.1-flash");
+        under_attempt
+            .record_json(
+                r#"{"usage":{"prompt_tokens":120,"completion_tokens":30,"total_tokens":100}}"#,
+            )
+            .expect("record unreconciled usage");
+        under_attempt.complete();
+        assert!(!under_ledger.attempts()[0].usage_complete());
+        assert_eq!(under_ledger.usage_status(), (false, 1));
+
+        // 3. Complete reconciled provider usage (`120 + 30 = 150`) is marked complete,
+        //    unless unattributed/restored floor tokens are seeded.
+        let complete_ledger = UsageLedger::default();
+        let ok_attempt = complete_ledger.begin("deepseek/deepseek-v4.1-flash");
+        ok_attempt
+            .record_json(
+                r#"{"usage":{"prompt_tokens":120,"completion_tokens":30,"total_tokens":150}}"#,
+            )
+            .expect("record complete usage");
+        ok_attempt.complete();
+        assert!(complete_ledger.attempts()[0].usage_complete());
+        assert_eq!(complete_ledger.usage_status(), (true, 0));
+        assert!(complete_ledger.usage_complete());
+
+        complete_ledger.ensure_budget_floor(500, 0.0);
+        assert!(
+            !complete_ledger.usage_complete(),
+            "unattributed budget floor must mark ledger token usage incomplete"
+        );
     }
 
     #[test]

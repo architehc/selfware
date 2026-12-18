@@ -21,6 +21,202 @@ use super::compute_backend::ComputeBackendKind;
 use super::kv_cache::KvCacheStats;
 use super::quant_kernels::CpuIsa;
 
+/// Prompt token chunk size between mid-prefill cancellation checks on long prompts (`P1 #6b`).
+pub const PREFILL_CANCEL_CHUNK_TOKENS: usize = 32;
+
+/// Structured outcome of shutting down a native inference server/worker (`P1 #6d`, `AGENTS.md` Rule 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NativeServerShutdownOutcome {
+    /// Worker/listener exited cleanly.
+    Clean,
+    /// Dedicated worker did not finish within `timeout_ms` and was detached.
+    TimedOutDetached {
+        /// Bounded join timeout window in milliseconds before detaching.
+        timeout_ms: u64,
+    },
+    /// Worker panicked or recorded a fatal fault.
+    WorkerFaulted {
+        /// Diagnostic fault message captured from the worker thread.
+        message: String,
+    },
+    /// Handle had already been shut down cleanly earlier.
+    AlreadyStopped,
+}
+
+impl NativeServerShutdownOutcome {
+    /// Returns `true` when shutdown completed without detaching a wedged worker or observing a fault.
+    pub fn is_clean(&self) -> bool {
+        matches!(self, Self::Clean | Self::AlreadyStopped)
+    }
+
+    /// Monotonic severity rank (`AlreadyStopped (0) < Clean (1) < WorkerFaulted (2) < TimedOutDetached (3)`).
+    pub const fn severity_rank(&self) -> u8 {
+        match self {
+            Self::AlreadyStopped => 0,
+            Self::Clean => 1,
+            Self::WorkerFaulted { .. } => 2,
+            Self::TimedOutDetached { .. } => 3,
+        }
+    }
+
+    /// Retain the worst-severity shutdown outcome across multiple teardown steps (`P1 #6d`).
+    pub fn aggregate_worst(self, other: Self) -> Self {
+        if other.severity_rank() > self.severity_rank() {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// Outcome returned on repeated `.shutdown()` calls: degraded outcomes remain sticky (`P1 #6d`).
+    pub fn repeat_call_outcome(&self) -> Self {
+        match self {
+            Self::Clean | Self::AlreadyStopped => Self::AlreadyStopped,
+            degraded @ (Self::TimedOutDetached { .. } | Self::WorkerFaulted { .. }) => {
+                degraded.clone()
+            }
+        }
+    }
+}
+
+/// Thread-safe latch preserving sticky degraded [`NativeServerShutdownOutcome`] values
+/// (`TimedOutDetached` / `WorkerFaulted`) across repeated shutdown or health queries (`P1 #6d`).
+#[derive(Debug, Default)]
+pub struct StickyShutdownLatch {
+    terminal: std::sync::RwLock<Option<NativeServerShutdownOutcome>>,
+}
+
+impl StickyShutdownLatch {
+    /// Construct an unlatched shutdown state.
+    pub fn new() -> Self {
+        Self {
+            terminal: std::sync::RwLock::new(None),
+        }
+    }
+
+    /// Record a terminal shutdown outcome, retaining the highest-severity outcome observed.
+    pub fn record(&self, outcome: NativeServerShutdownOutcome) -> NativeServerShutdownOutcome {
+        let mut guard = self.terminal.write().unwrap_or_else(|p| p.into_inner());
+        let combined = match guard.take() {
+            Some(prev) => prev.aggregate_worst(outcome),
+            None => outcome,
+        };
+        *guard = Some(combined.clone());
+        combined
+    }
+
+    /// Inspect the sticky outcome for a repeated shutdown call (`Some(outcome)` if already stopped).
+    pub fn repeat_outcome(&self) -> Option<NativeServerShutdownOutcome> {
+        self.terminal
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(NativeServerShutdownOutcome::repeat_call_outcome)
+    }
+
+    /// Raw latched terminal outcome (`None` before first shutdown).
+    pub fn last_outcome(&self) -> Option<NativeServerShutdownOutcome> {
+        self.terminal
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+fn compute_utf8_delimiter_prefill_chunk_ends(
+    prompt: &str,
+    already_cached_tokens: usize,
+    chunk_tokens: usize,
+) -> Vec<usize> {
+    if chunk_tokens == 0 || prompt.is_empty() {
+        return Vec::new();
+    }
+    let mut word_ends = Vec::new();
+    let mut in_word = false;
+    for (idx, ch) in prompt.char_indices() {
+        let is_delim = matches!(ch, ' ' | '\n' | '\t' | '\r' | ',' | '.' | ';' | '>' | '}');
+        if is_delim {
+            if in_word {
+                let end = idx + ch.len_utf8();
+                if end > 0 && end < prompt.len() {
+                    word_ends.push(end);
+                }
+                in_word = false;
+            }
+        } else {
+            in_word = true;
+        }
+    }
+    if word_ends.len() <= already_cached_tokens.saturating_add(chunk_tokens) {
+        return Vec::new();
+    }
+    let mut ends = Vec::new();
+    let mut cursor = already_cached_tokens.saturating_add(chunk_tokens);
+    while cursor < word_ends.len() {
+        ends.push(word_ends[cursor - 1]);
+        cursor = cursor.saturating_add(chunk_tokens);
+    }
+    ends
+}
+
+fn compute_verified_prefill_chunk_ends_bounded(
+    prompt: &str,
+    tok: &super::gguf_loader::GgufTokenizer,
+    already_cached_tokens: usize,
+    chunk_tokens: usize,
+    max_context: Option<usize>,
+) -> Vec<usize> {
+    if chunk_tokens == 0 || prompt.len() < 128 {
+        return Vec::new();
+    }
+    let full_ids = tok.encode(prompt);
+    if max_context.is_some_and(|max_ctx| full_ids.len() > max_ctx) {
+        return Vec::new();
+    }
+    if full_ids.len() <= already_cached_tokens.saturating_add(chunk_tokens) {
+        return Vec::new();
+    }
+    let mut candidate_bytes: Vec<usize> = prompt
+        .char_indices()
+        .filter_map(|(idx, ch)| {
+            if matches!(ch, '\n' | ' ' | '\t' | '>' | '}' | '.') {
+                let end = idx + ch.len_utf8();
+                (end > 0 && end < prompt.len()).then_some(end)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if candidate_bytes.is_empty() {
+        return Vec::new();
+    }
+    candidate_bytes.dedup();
+    let mut ends = Vec::new();
+    let mut last_tok_count = already_cached_tokens;
+    let approx_chars_per_chunk = (chunk_tokens * 4).max(32);
+    let mut next_min_byte = 0usize;
+    for &byte_end in &candidate_bytes {
+        if byte_end < next_min_byte {
+            continue;
+        }
+        let sub_ids = tok.encode(&prompt[..byte_end]);
+        if sub_ids.len() >= full_ids.len() {
+            break;
+        }
+        if sub_ids.len() >= last_tok_count.saturating_add(chunk_tokens)
+            && full_ids.starts_with(&sub_ids)
+        {
+            ends.push(byte_end);
+            last_tok_count = sub_ids.len();
+            next_min_byte = byte_end.saturating_add(approx_chars_per_chunk / 2);
+            if last_tok_count.saturating_add(chunk_tokens) >= full_ids.len() {
+                break;
+            }
+        }
+    }
+    ends
+}
+
 /// Parsed OpenAI `tool_choice` directive controlling tool declaration visibility
 /// and constrained decoding behavior during native inference.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -250,6 +446,12 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
     /// Current measured KV-cache and recurrent-state memory telemetry.
     fn kv_stats(&self) -> KvCacheStats;
 
+    /// Optional embedded GGUF SentencePiece/BPE tokenizer reference enabling
+    /// BPE-verified incremental prefill chunk boundaries (`P1 #6b`).
+    fn tokenizer(&self) -> Option<&super::gguf_loader::GgufTokenizer> {
+        None
+    }
+
     /// Render normalized chat messages and optional OpenAI `tools` definitions
     /// into an architecture-appropriate prompt string.
     fn format_chat_prompt(&self, messages: &[NativeChatMessage], tools: Option<&Value>) -> String {
@@ -340,9 +542,55 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
         false
     }
 
+    /// Trait-level cancellable unary/batch generation hook taking
+    /// `cancel: Option<&AtomicBool>` (`P1 #6b`).
+    #[allow(clippy::too_many_arguments)]
+    fn generate_cancellable(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        reuse_prefix: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(NativeStreamResult, usize)> {
+        let mut noop_piece = |_s: &str| true;
+        match cancel {
+            Some(flag) => self.generate_streaming_cancellable(
+                prompt,
+                max_tokens,
+                temperature,
+                top_k,
+                top_p,
+                seed,
+                reuse_prefix,
+                flag,
+                None,
+                &mut noop_piece,
+            ),
+            None => {
+                let uncancelled = AtomicBool::new(false);
+                self.generate_streaming_cancellable(
+                    prompt,
+                    max_tokens,
+                    temperature,
+                    top_k,
+                    top_p,
+                    seed,
+                    reuse_prefix,
+                    &uncancelled,
+                    None,
+                    &mut noop_piece,
+                )
+            }
+        }
+    }
+
     /// Cancellable generation entry point threading `cancel` into BOTH prefill
     /// and decode loops so cancelled or backgrounded mobile requests stop compute
-    /// promptly without waiting for full prompt prefill to complete.
+    /// promptly without waiting for full prompt prefill to complete (`P1 #6b`).
     #[allow(clippy::too_many_arguments)]
     fn generate_streaming_cancellable(
         &mut self,
@@ -358,6 +606,7 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
         on_piece: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(NativeStreamResult, usize)> {
         if cancel.load(Ordering::Acquire) {
+            self.reset_kv();
             return Err(
                 NativeInferenceError::Cancelled("cancelled before prefill".to_string()).into(),
             );
@@ -369,7 +618,7 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
             on_piece(piece)
         };
         if let Some(mask) = grammar_mask {
-            if let Some(custom) = self.generate_streaming_with_grammar_mask(
+            return match self.generate_streaming_with_grammar_mask(
                 prompt,
                 max_tokens,
                 temperature,
@@ -380,13 +629,100 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
                 mask,
                 &mut wrapped_on_piece,
             ) {
-                if let Some(mask_err) = mask.mask_error() {
-                    return Err(NativeInferenceError::GrammarMaskFailed(mask_err.clone()).into());
+                Some(custom) => {
+                    if let Some(mask_err) = mask.mask_error() {
+                        self.reset_kv();
+                        return Err(
+                            NativeInferenceError::GrammarMaskFailed(mask_err.clone()).into()
+                        );
+                    }
+                    custom
                 }
-                return custom;
+                None => Err(NativeInferenceError::GrammarMaskFailed(
+                    GrammarMaskError::UnsupportedModel {
+                        model_id: self.model_id().to_string(),
+                        architecture: self.architecture().to_string(),
+                    },
+                )
+                .into()),
+            };
+        }
+
+        let chunk_ends =
+            if self.supports_prefix_cache() && !self.supports_native_prefill_cancellation() {
+                let start_cached = if reuse_prefix {
+                    self.cached_prefix_len()
+                } else {
+                    0
+                };
+                if let Some(tok) = self.tokenizer() {
+                    compute_verified_prefill_chunk_ends_bounded(
+                        prompt,
+                        tok,
+                        start_cached,
+                        PREFILL_CANCEL_CHUNK_TOKENS,
+                        self.measured_max_context(),
+                    )
+                } else {
+                    compute_utf8_delimiter_prefill_chunk_ends(
+                        prompt,
+                        start_cached,
+                        PREFILL_CANCEL_CHUNK_TOKENS,
+                    )
+                }
+            } else {
+                Vec::new()
+            };
+
+        let mut prior_reused: Option<usize> = None;
+        let mut accum_prefill_ms = 0.0f64;
+        let mut chunked_active = false;
+        if !chunk_ends.is_empty() {
+            chunked_active = true;
+            if !reuse_prefix {
+                self.reset_kv();
+            }
+            for (idx, &end_byte) in chunk_ends.iter().enumerate() {
+                if cancel.load(Ordering::Acquire) {
+                    self.reset_kv();
+                    return Err(NativeInferenceError::Cancelled(
+                        "request cancelled during prompt prefill".to_string(),
+                    )
+                    .into());
+                }
+                let mut noop = |_s: &str| !cancel.load(Ordering::Acquire);
+                let (chunk_res, reused) = match self.generate_streaming_with_prefix_reuse(
+                    &prompt[..end_byte],
+                    0,
+                    temperature,
+                    top_k,
+                    top_p,
+                    seed,
+                    &mut noop,
+                ) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.reset_kv();
+                        return Err(err);
+                    }
+                };
+                if idx == 0 {
+                    prior_reused = Some(if reuse_prefix { reused } else { 0 });
+                }
+                if chunk_res.prefill_ms.is_finite() && chunk_res.prefill_ms > 0.0 {
+                    accum_prefill_ms += chunk_res.prefill_ms;
+                }
+                if cancel.load(Ordering::Acquire) {
+                    self.reset_kv();
+                    return Err(NativeInferenceError::Cancelled(
+                        "request cancelled during prompt prefill".to_string(),
+                    )
+                    .into());
+                }
             }
         }
-        if reuse_prefix {
+
+        let res_pair = if reuse_prefix || chunked_active {
             self.generate_streaming_with_prefix_reuse(
                 prompt,
                 max_tokens,
@@ -407,6 +743,38 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
                 &mut wrapped_on_piece,
             )
             .map(|res| (res, 0usize))
+        };
+
+        match res_pair {
+            Ok((mut res, final_reused)) => {
+                if cancel.load(Ordering::Acquire) && res.token_ids.is_empty() && max_tokens > 0 {
+                    self.reset_kv();
+                    return Err(NativeInferenceError::Cancelled(
+                        "request cancelled during prompt prefill".to_string(),
+                    )
+                    .into());
+                }
+                if chunked_active {
+                    let tail_ms = if res.prefill_ms.is_finite() && res.prefill_ms > 0.0 {
+                        res.prefill_ms
+                    } else {
+                        0.0
+                    };
+                    res.prefill_ms = tail_ms + accum_prefill_ms;
+                    let reported_reused = prior_reused.unwrap_or(0);
+                    if res.prefill_ms > 0.0 && res.prompt_tokens > 0 {
+                        let prefilled = res.prompt_tokens.saturating_sub(reported_reused);
+                        res.prompt_tps = (prefilled as f64) / (res.prefill_ms / 1000.0);
+                    }
+                    Ok((res, reported_reused))
+                } else {
+                    Ok((res, if reuse_prefix { final_reused } else { 0 }))
+                }
+            }
+            Err(err) => {
+                self.reset_kv();
+                Err(err)
+            }
         }
     }
 
@@ -2950,26 +3318,25 @@ impl FunctionGemmaCallGrammarMask {
         }
     }
 
+    fn record_desync(&mut self, detail: impl Into<String>) {
+        self.desynced = true;
+        if self.mask_error.is_none() {
+            self.mask_error = Some(GrammarMaskError::Desynced {
+                step: self.stats.total_steps,
+                detail: detail.into(),
+            });
+        }
+    }
+
     /// Advance the grammar automaton by a sampled vocabulary token ID.
     pub fn advance_token(&mut self, token_id: u32) -> bool {
         if self.desynced {
-            if self.mask_error.is_none() {
-                self.mask_error = Some(GrammarMaskError::Desynced {
-                    step: self.stats.total_steps,
-                    detail: "grammar mask already desynced".to_string(),
-                });
-            }
+            self.record_desync("grammar mask already desynced");
             return false;
         }
         let idx = token_id as usize;
         if idx >= self.vocab.meta.len() {
-            self.desynced = true;
-            if self.mask_error.is_none() {
-                self.mask_error = Some(GrammarMaskError::Desynced {
-                    step: self.stats.total_steps,
-                    detail: format!("token_id {token_id} out of vocab bounds"),
-                });
-            }
+            self.record_desync(format!("token_id {token_id} out of vocab bounds"));
             return false;
         }
         let m = self.vocab.meta[idx];
@@ -2977,13 +3344,7 @@ impl FunctionGemmaCallGrammarMask {
             if self.is_complete() {
                 return true;
             }
-            self.desynced = true;
-            if self.mask_error.is_none() {
-                self.mask_error = Some(GrammarMaskError::Desynced {
-                    step: self.stats.total_steps,
-                    detail: "sampled EOG token before terminal grammar state".to_string(),
-                });
-            }
+            self.record_desync("sampled EOG token before terminal grammar state");
             return false;
         }
         let bytes = self.vocab.token_bytes(token_id);
@@ -3007,13 +3368,7 @@ impl FunctionGemmaCallGrammarMask {
             self.state = next;
             true
         } else {
-            self.desynced = true;
-            if self.mask_error.is_none() {
-                self.mask_error = Some(GrammarMaskError::Desynced {
-                    step: self.stats.total_steps,
-                    detail: format!("token_id {token_id} violated constrained grammar"),
-                });
-            }
+            self.record_desync(format!("token_id {token_id} violated constrained grammar"));
             false
         }
     }
@@ -3022,6 +3377,7 @@ impl FunctionGemmaCallGrammarMask {
     /// `` `<start_function_call>call:` `` prompt prefix).
     pub fn advance_bytes(&mut self, bytes: &[u8]) -> bool {
         if self.desynced {
+            self.record_desync("grammar mask already desynced");
             return false;
         }
         let policy = self.policy();
@@ -3030,50 +3386,113 @@ impl FunctionGemmaCallGrammarMask {
             self.state = next;
             true
         } else {
-            self.desynced = true;
-            if self.mask_error.is_none() {
-                self.mask_error = Some(GrammarMaskError::Desynced {
-                    step: self.stats.total_steps,
-                    detail: "primed bytes violated constrained grammar".to_string(),
-                });
-            }
+            self.record_desync("primed bytes violated constrained grammar");
             false
         }
     }
 
-    /// Per-step logit-mask hook: advances parser state with `last_sampled` (when `Some`),
-    /// then masks `logits` in place for the current state.
-    pub fn apply_logits(&mut self, logits: &mut [f32], last_sampled: Option<u32>) {
+    /// Fail-closed per-step logit-mask hook: advances parser state with `last_sampled`
+    /// (when `Some`), then masks `logits` in place, returning `Err(GrammarMaskError)`
+    /// and zeroing all finite logits (`-inf`) on any desync, non-finite input logits,
+    /// or empty allowed token set.
+    pub fn apply_logits_checked(
+        &mut self,
+        logits: &mut [f32],
+        last_sampled: Option<u32>,
+    ) -> std::result::Result<(), GrammarMaskError> {
         if let Some(prev_tok) = last_sampled {
-            let _ = self.advance_token(prev_tok);
+            if !self.advance_token(prev_tok) {
+                logits.fill(f32::NEG_INFINITY);
+                let err = self
+                    .mask_error
+                    .clone()
+                    .unwrap_or_else(|| GrammarMaskError::Desynced {
+                        step: self.stats.total_steps,
+                        detail: format!("failed advancing grammar on token {prev_tok}"),
+                    });
+                self.mask_error = Some(err.clone());
+                return Err(err);
+            }
         }
-        self.mask_logits_for_current_state(logits);
+        self.mask_logits_for_current_state_checked(logits)
     }
 
-    /// Mask `logits` in place for the current grammar state, setting forbidden token
-    /// logits to `f32::NEG_INFINITY` with an automatic fail-open guard.
+    /// Per-step logit-mask hook compatible with infallible engine callbacks.
+    ///
+    /// Fails closed (never leaves unconstrained content tokens finite!): on mask
+    /// failure, records [`Self::mask_error`], masks all content tokens to `-inf`,
+    /// and leaves only an EOG sentinel token finite so decode loops halt immediately
+    /// on the failing step.
+    pub fn apply_logits(&mut self, logits: &mut [f32], last_sampled: Option<u32>) {
+        if self.apply_logits_checked(logits, last_sampled).is_err() {
+            if let Some(&eog) = self
+                .vocab
+                .eog_ids
+                .first()
+                .filter(|&&id| (id as usize) < logits.len())
+            {
+                logits[eog as usize] = 0.0;
+            }
+        }
+    }
+
+    /// Mask `logits` in place for the current grammar state, failing closed on any
+    /// desync, non-finite logits, or empty allowed token set.
     pub fn mask_logits_for_current_state(&mut self, logits: &mut [f32]) {
+        let _ = self.mask_logits_for_current_state_checked(logits);
+    }
+
+    /// Fail-closed logit masking for the current grammar state: sets all forbidden
+    /// token logits to `f32::NEG_INFINITY` and returns `Err(GrammarMaskError)`
+    /// (with `logits` filled with `-inf`) instead of ever failing open.
+    pub fn mask_logits_for_current_state_checked(
+        &mut self,
+        logits: &mut [f32],
+    ) -> std::result::Result<(), GrammarMaskError> {
         self.stats.total_steps += 1;
-        if self.desynced || logits.is_empty() {
-            return;
+        let step = self.stats.total_steps;
+
+        if self.desynced {
+            let err = self
+                .mask_error
+                .clone()
+                .unwrap_or_else(|| GrammarMaskError::Desynced {
+                    step,
+                    detail: "grammar mask already desynced".to_string(),
+                });
+            self.mask_error = Some(err.clone());
+            logits.fill(f32::NEG_INFINITY);
+            return Err(err);
         }
 
         let vocab_len = logits.len().min(self.vocab.vocab_size());
-        if vocab_len == 0 {
-            return;
+        if logits.is_empty() || vocab_len == 0 {
+            let err = GrammarMaskError::EmptyLogits { step };
+            self.desynced = true;
+            self.mask_error = Some(err.clone());
+            logits.fill(f32::NEG_INFINITY);
+            return Err(err);
         }
 
         let mut top1_idx = 0usize;
         let mut top1_val = f32::NEG_INFINITY;
+        let mut saw_invalid_nonfinite = false;
         for (i, &v) in logits[..vocab_len].iter().enumerate() {
+            if v.is_nan() || v == f32::INFINITY {
+                saw_invalid_nonfinite = true;
+                break;
+            }
             if v > top1_val {
                 top1_val = v;
                 top1_idx = i;
             }
         }
-        if !top1_val.is_finite() {
-            self.stats.fail_open_steps += 1;
-            return;
+        if saw_invalid_nonfinite || !top1_val.is_finite() {
+            let err = GrammarMaskError::NonFiniteLogits { step };
+            self.desynced = true;
+            self.mask_error = Some(err.clone());
+            logits.fill(f32::NEG_INFINITY);
+            return Err(err);
         }
 
         if matches!(self.state.phase, FgPhase::InToolName { .. }) {
@@ -3096,8 +3515,11 @@ impl FunctionGemmaCallGrammarMask {
                 idx < vocab_len && logits[idx].is_finite()
             });
             if !any_eog_finite {
-                self.stats.fail_open_steps += 1;
-                return;
+                let err = GrammarMaskError::EmptyAllowedSet { step };
+                self.desynced = true;
+                self.mask_error = Some(err.clone());
+                logits.fill(f32::NEG_INFINITY);
+                return Err(err);
             }
             let padded_beat_top1 = logits[vocab_len..].iter().any(|&v| v > top1_val);
             let top1_is_eog = self.vocab.eog_ids.contains(&(top1_idx as u32));
@@ -3121,7 +3543,7 @@ impl FunctionGemmaCallGrammarMask {
             if !top1_is_eog || padded_beat_top1 {
                 self.stats.top1_overrides += 1;
             }
-            return;
+            return Ok(());
         }
 
         let words_needed = vocab_len.div_ceil(64);
@@ -3132,18 +3554,28 @@ impl FunctionGemmaCallGrammarMask {
 
         {
             let policy = self.policy();
-            let require_terminal_chip_step = match self.state.phase {
+            let remaining_chip_steps_after = match self.state.phase {
                 FgPhase::FastChip { tokens_used, .. } => {
                     let max_tok = policy.fast_chip_max_tokens.unwrap_or(2);
-                    tokens_used.saturating_add(1) >= max_tok
+                    Some(max_tok.saturating_sub(tokens_used.saturating_add(1)))
                 }
-                _ => false,
+                _ => None,
             };
 
             let token_is_valid = |tid: u32| -> bool {
                 let mut next = self.state;
-                next.feed_bytes(self.vocab.token_bytes(tid), &policy)
-                    && (!require_terminal_chip_step || next.is_eog_allowed(&policy))
+                if !next.feed_bytes(self.vocab.token_bytes(tid), &policy) {
+                    return false;
+                }
+                match remaining_chip_steps_after {
+                    None => true,
+                    Some(0) => next.is_eog_allowed(&policy),
+                    Some(1) => {
+                        next.is_eog_allowed(&policy)
+                            || self.fast_chip_has_one_token_completion(&next, vocab_len, &policy)
+                    }
+                    Some(_) => true,
+                }
             };
 
             if self.state.is_plain_escape_body_ready() {
@@ -3207,8 +3639,11 @@ impl FunctionGemmaCallGrammarMask {
         }
 
         if !any_finite_allowed {
-            self.stats.fail_open_steps += 1;
-            return;
+            let err = GrammarMaskError::EmptyAllowedSet { step };
+            self.desynced = true;
+            self.mask_error = Some(err.clone());
+            logits.fill(f32::NEG_INFINITY);
+            return Err(err);
         }
 
         let padded_had_finite = logits[vocab_len..].iter().any(|v| v.is_finite());
@@ -3228,6 +3663,7 @@ impl FunctionGemmaCallGrammarMask {
         if !top1_kept || padded_beat_top1 {
             self.stats.top1_overrides += 1;
         }
+        Ok(())
     }
 
     fn narrow_candidate_first_bytes(&self, policy: &FgGrammarPolicy<'_>) -> Option<Vec<u8>> {
@@ -3289,6 +3725,70 @@ impl FunctionGemmaCallGrammarMask {
             }
             _ => None,
         }
+    }
+
+    /// Check whether a non-terminal `FastChip` prefix state can reach a valid
+    /// terminal chip state (`is_eog_allowed`) in a single additional token, preventing
+    /// step-0 subword prefixes from dead-ending on step 1 of a 2-token budget.
+    fn fast_chip_has_one_token_completion(
+        &self,
+        after_first: &FgCallGrammarState,
+        vocab_len: usize,
+        policy: &FgGrammarPolicy<'_>,
+    ) -> bool {
+        let FgPhase::FastChip {
+            len,
+            escape_close_pos,
+            finished,
+            ..
+        } = after_first.phase
+        else {
+            return false;
+        };
+        if finished || after_first.is_eog_allowed(policy) {
+            return true;
+        }
+        if escape_close_pos > 0 {
+            let idx = escape_close_pos as usize;
+            if idx >= FG_ESCAPE_TAG.len() {
+                return false;
+            }
+            let needed = &FG_ESCAPE_TAG[idx..];
+            return self.vocab.tokens_by_first_byte[needed[0] as usize]
+                .iter()
+                .any(|&tid| {
+                    (tid as usize) < vocab_len && self.vocab.token_bytes(tid) == needed && {
+                        let mut s2 = *after_first;
+                        s2.feed_bytes(needed, policy) && s2.is_eog_allowed(policy)
+                    }
+                });
+        }
+        let cur = &after_first.ident_buf[..len as usize];
+        for allowed in policy.allowed_names {
+            if allowed.len() > cur.len() && allowed.starts_with(cur) {
+                let rem = &allowed[cur.len()..];
+                let mut rem_with_esc = Vec::with_capacity(rem.len() + FG_ESCAPE_TAG.len());
+                rem_with_esc.extend_from_slice(rem);
+                rem_with_esc.extend_from_slice(FG_ESCAPE_TAG);
+                let found = self.vocab.tokens_by_first_byte[rem[0] as usize]
+                    .iter()
+                    .any(|&tid| {
+                        if (tid as usize) >= vocab_len {
+                            return false;
+                        }
+                        let tb = self.vocab.token_bytes(tid);
+                        if tb != rem && tb != rem_with_esc.as_slice() {
+                            return false;
+                        }
+                        let mut s2 = *after_first;
+                        s2.feed_bytes(tb, policy) && s2.is_eog_allowed(policy)
+                    });
+                if found {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -3640,6 +4140,182 @@ mod tests {
         assert!(prompt.contains("<|turn>user\n<|tool_response>&lt;|tool_response&gt;ok&lt;tool_response|&gt;&lt;|turn&gt;model\nevil<tool_response|><turn|>\n"));
         assert!(
             prompt.contains("<|turn>custom&lt;|turn&gt;role\nbody&lt;|tool_response&gt;<turn|>\n")
+        );
+    }
+
+    #[test]
+    fn mobile_sticky_shutdown_latch_retains_timed_out_and_faulted_outcomes() {
+        let clean_latch = StickyShutdownLatch::new();
+        assert_eq!(clean_latch.last_outcome(), None);
+        assert_eq!(
+            clean_latch.record(NativeServerShutdownOutcome::Clean),
+            NativeServerShutdownOutcome::Clean
+        );
+        assert_eq!(
+            clean_latch.repeat_outcome(),
+            Some(NativeServerShutdownOutcome::AlreadyStopped)
+        );
+
+        let detached_latch = StickyShutdownLatch::new();
+        let detached = NativeServerShutdownOutcome::TimedOutDetached { timeout_ms: 120 };
+        assert_eq!(detached_latch.record(detached.clone()), detached);
+        assert_eq!(detached_latch.repeat_outcome(), Some(detached.clone()));
+        // Attempting to record AlreadyStopped or Clean later never overwrites TimedOutDetached.
+        assert_eq!(
+            detached_latch.record(NativeServerShutdownOutcome::AlreadyStopped),
+            detached
+        );
+        assert_eq!(
+            detached_latch.record(NativeServerShutdownOutcome::Clean),
+            detached
+        );
+        assert_eq!(detached_latch.repeat_outcome(), Some(detached.clone()));
+
+        let fault_latch = StickyShutdownLatch::new();
+        let fault = NativeServerShutdownOutcome::WorkerFaulted {
+            message: "kernel panic".to_string(),
+        };
+        assert_eq!(fault_latch.record(fault.clone()), fault);
+        assert_eq!(fault_latch.repeat_outcome(), Some(fault.clone()));
+        assert_eq!(
+            fault_latch.record(NativeServerShutdownOutcome::AlreadyStopped),
+            fault
+        );
+    }
+
+    #[test]
+    fn mobile_custom_causal_model_trait_cancels_after_first_prefill_batch() {
+        struct CustomBatchCancelModel {
+            cached_words: usize,
+            batches_run: usize,
+            cancel_trigger: Arc<AtomicBool>,
+        }
+
+        impl NativeCausalModel for CustomBatchCancelModel {
+            fn model_id(&self) -> &str {
+                "custom-mobile-model"
+            }
+
+            fn architecture(&self) -> &str {
+                "llama"
+            }
+
+            fn cpu_isa(&self) -> CpuIsa {
+                CpuIsa::Scalar
+            }
+
+            fn max_context(&self) -> usize {
+                4096
+            }
+
+            fn kv_stats(&self) -> KvCacheStats {
+                KvCacheStats {
+                    precision: super::super::kv_cache::KvPrecision::Q8_0,
+                    seq_len: self.cached_words,
+                    max_context: 4096,
+                    allocated_bytes: 0,
+                    logical_f32_bytes: 0,
+                    swa_saved_bytes: 0,
+                    compression_ratio: 1.0,
+                    pages_allocated: 0,
+                    recurrent_state_bytes: 0,
+                }
+            }
+
+            fn supports_prefix_cache(&self) -> bool {
+                true
+            }
+
+            fn cached_prefix_len(&self) -> usize {
+                self.cached_words
+            }
+
+            fn reset_kv(&mut self) {
+                self.cached_words = 0;
+            }
+
+            fn generate_streaming(
+                &mut self,
+                prompt: &str,
+                max_tokens: usize,
+                _temperature: f32,
+                _top_k: usize,
+                _top_p: f32,
+                _seed: u64,
+                on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<NativeStreamResult> {
+                let (res, _) = self.generate_streaming_with_prefix_reuse(
+                    prompt, max_tokens, 0.0, 1, 1.0, 0, on_piece,
+                )?;
+                Ok(res)
+            }
+
+            fn generate_streaming_with_prefix_reuse(
+                &mut self,
+                prompt: &str,
+                max_tokens: usize,
+                _temperature: f32,
+                _top_k: usize,
+                _top_p: f32,
+                _seed: u64,
+                on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<(NativeStreamResult, usize)> {
+                let words = prompt.split_whitespace().count();
+                let reused = self.cached_words.min(words);
+                self.cached_words = words;
+                self.batches_run += 1;
+                if self.batches_run == 1 {
+                    self.cancel_trigger.store(true, Ordering::SeqCst);
+                }
+                if max_tokens > 0 {
+                    let _ = on_piece("tok");
+                }
+                Ok((
+                    NativeStreamResult {
+                        text: if max_tokens > 0 {
+                            "tok".to_string()
+                        } else {
+                            String::new()
+                        },
+                        token_ids: if max_tokens > 0 { vec![1] } else { Vec::new() },
+                        prompt_tokens: words,
+                        prefill_ms: 1.0,
+                        decode_ms: 0.0,
+                        prompt_tps: 100.0,
+                        decode_tps: 0.0,
+                        finish_reason: "stop".to_string(),
+                        kv_stats: self.kv_stats(),
+                    },
+                    reused,
+                ))
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut model = CustomBatchCancelModel {
+            cached_words: 0,
+            batches_run: 0,
+            cancel_trigger: Arc::clone(&cancel),
+        };
+        let long_prompt = (0..120)
+            .map(|i| format!("word{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let err = model
+            .generate_cancellable(&long_prompt, 4, 0.0, 1, 1.0, 42, true, Some(&cancel))
+            .expect_err("custom trait prefill must abort immediately after batch 1");
+        assert!(matches!(
+            err.downcast_ref::<NativeInferenceError>(),
+            Some(NativeInferenceError::Cancelled(msg)) if msg == "request cancelled during prompt prefill"
+        ));
+        assert_eq!(
+            model.batches_run, 1,
+            "remaining prefill chunks and decode must not execute after batch 1 cancellation"
+        );
+        assert_eq!(
+            model.cached_prefix_len(),
+            0,
+            "partial prefill KV state must be reset on mid-prefill cancellation"
         );
     }
 }

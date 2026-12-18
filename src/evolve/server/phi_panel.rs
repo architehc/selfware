@@ -175,6 +175,70 @@ pub(super) fn routes() -> Router<Arc<EvolveServer>> {
         )
 }
 
+/// True strictly when a supervised run's token accounting is complete:
+/// `snap.token_accounting_complete` holds, zero partial/estimated tokens were
+/// recorded, and whenever any tokens were observed (`prompt`, `completion`, or
+/// `total`), `total_tokens > 0` and `total_tokens >= prompt_tokens + completion_tokens`
+/// (`AGENTS.md` Rules 3 & 4 — never fabricating a complete total from `prompt + completion`).
+pub(crate) fn snapshot_token_accounting_complete(
+    snap: &crate::supervision::run_supervisor::SubagentSnapshot,
+) -> bool {
+    if !snap.token_accounting_complete || snap.estimated_or_partial_tokens > 0 {
+        return false;
+    }
+    let has_any_tokens =
+        snap.prompt_tokens > 0 || snap.completion_tokens > 0 || snap.total_tokens > 0;
+    if has_any_tokens {
+        let component_sum = snap.prompt_tokens.saturating_add(snap.completion_tokens);
+        if snap.total_tokens == 0 || snap.total_tokens < component_sum {
+            return false;
+        }
+    }
+    true
+}
+
+/// Classify one supervised subagent row's signal state (`"degraded"`, `"warning"`,
+/// or `"observed_signals"`).
+pub(crate) fn classify_subagent_row_signal_state(
+    snap: &crate::supervision::run_supervisor::SubagentSnapshot,
+    has_warning_log: bool,
+) -> &'static str {
+    if !snapshot_token_accounting_complete(snap) {
+        "degraded"
+    } else if matches!(
+        snap.status,
+        RunStatus::CompletedWithCaveat | RunStatus::Failed | RunStatus::Aborted
+    ) || snap.caveat.as_ref().is_some_and(|c| !c.trim().is_empty())
+        || snap.error.as_ref().is_some_and(|e| !e.trim().is_empty())
+        || snap.session_taint.is_tainted()
+        || has_warning_log
+    {
+        "warning"
+    } else {
+        "observed_signals"
+    }
+}
+
+/// Aggregate fleet-level signal state across supervised subagent snapshots,
+/// preserving `"degraded"` > `"warning"` > `"observed_signals"`.
+pub(crate) fn summarize_supervisor_fleet_signal_state(
+    snapshots: &[crate::supervision::run_supervisor::SubagentSnapshot],
+) -> &'static str {
+    let mut any_warning = false;
+    for snap in snapshots {
+        match classify_subagent_row_signal_state(snap, false) {
+            "degraded" => return "degraded",
+            "warning" => any_warning = true,
+            _ => {}
+        }
+    }
+    if any_warning {
+        "warning"
+    } else {
+        "observed_signals"
+    }
+}
+
 async fn phi_agents_list_handler(
     State(server): State<Arc<EvolveServer>>,
     headers: HeaderMap,
@@ -187,8 +251,9 @@ async fn phi_agents_list_handler(
     let mut caveated = 0usize;
     let mut failed = 0usize;
     let mut aborted = 0usize;
-    let mut any_row_degraded = false;
-    let mut any_row_warning = false;
+    let mut degraded_rows = 0usize;
+    let mut warning_rows = 0usize;
+    let mut fleet_token_accounting_complete = true;
 
     let mut rows = Vec::with_capacity(snapshots.len());
     for snap in snapshots {
@@ -199,25 +264,28 @@ async fn phi_agents_list_handler(
             RunStatus::Failed => failed += 1,
             RunStatus::Aborted => aborted += 1,
         }
-        let row_signal_state = if !snap.token_accounting_complete {
-            any_row_degraded = true;
-            "degraded"
-        } else if matches!(
-            snap.status,
-            RunStatus::CompletedWithCaveat | RunStatus::Failed | RunStatus::Aborted
-        ) || snap.caveat.is_some()
-            || snap.error.is_some()
-        {
-            any_row_warning = true;
-            "warning"
-        } else {
-            "observed_signals"
-        };
-        let logs = server
+        let raw_logs = server
             .run_supervisor
             .logs(&snap.id, 8)
             .await
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let has_warning_log = raw_logs.iter().any(|entry| {
+            matches!(
+                entry.kind.trim().to_ascii_lowercase().as_str(),
+                "warning" | "warn" | "error" | "caveat" | "degraded"
+            )
+        });
+        let row_token_complete = snapshot_token_accounting_complete(&snap);
+        if !row_token_complete {
+            fleet_token_accounting_complete = false;
+        }
+        let row_signal_state = classify_subagent_row_signal_state(&snap, has_warning_log);
+        match row_signal_state {
+            "degraded" => degraded_rows += 1,
+            "warning" => warning_rows += 1,
+            _ => {}
+        }
+        let logs = raw_logs
             .into_iter()
             .map(|entry| {
                 json!({
@@ -257,7 +325,7 @@ async fn phi_agents_list_handler(
             "prompt_tokens": snap.prompt_tokens,
             "completion_tokens": snap.completion_tokens,
             "total_tokens": snap.total_tokens,
-            "token_accounting_complete": snap.token_accounting_complete,
+            "token_accounting_complete": row_token_complete,
             "tool_calls": snap.tool_calls,
             "mutating_tool_calls": snap.mutating_tool_calls,
             "taint_state": snap.session_taint,
@@ -274,9 +342,9 @@ async fn phi_agents_list_handler(
         .map_err(|_| internal_error("phi policy lock poisoned"))?
         .clone();
 
-    let fleet_signal_state = if any_row_degraded {
+    let fleet_signal_state = if degraded_rows > 0 {
         "degraded"
-    } else if any_row_warning {
+    } else if warning_rows > 0 {
         "warning"
     } else {
         "observed_signals"
@@ -289,7 +357,11 @@ async fn phi_agents_list_handler(
         "caveated": caveated,
         "failed": failed,
         "aborted": aborted,
+        "warning_rows": warning_rows,
+        "degraded_rows": degraded_rows,
         "signal_state": fleet_signal_state,
+        "health": fleet_signal_state,
+        "token_accounting_complete": fleet_token_accounting_complete,
         "max_parallel_agents": policy.max_parallel_agents,
         "agents": rows,
     })))
@@ -3020,5 +3092,101 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn phi_fleet_preserves_member_warnings_and_marks_missing_total_tokens_incomplete() {
+        let (_dir, server) = test_server();
+
+        // 1. Spawn a clean completed member alongside a caveated ("warning") member:
+        //    fleet summary must preserve `"warning"` across BOTH `/api/phi/agents` and `/api/phi/arena`.
+        let clean_id = server
+            .run_supervisor()
+            .spawn("clean task".to_string(), async { Ok(()) })
+            .await;
+        let _ = server
+            .run_supervisor()
+            .wait_result(&clean_id, Some(Duration::from_secs(2)))
+            .await;
+
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let hold_c = Arc::clone(&hold);
+        let warn_id = server
+            .run_supervisor()
+            .spawn("caveated task".to_string(), async move {
+                hold_c.notified().await;
+                Ok(())
+            })
+            .await;
+        server
+            .run_supervisor()
+            .emit_event(
+                &warn_id,
+                crate::agent::tui_events::AgentEvent::CompletedWithCaveat {
+                    message: "done with caveat".to_string(),
+                    caveat: "integration check skipped".to_string(),
+                },
+            )
+            .await;
+        hold.notify_one();
+        let _ = server
+            .run_supervisor()
+            .wait_result(&warn_id, Some(Duration::from_secs(2)))
+            .await;
+
+        let list_resp = server
+            .router()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/phi/agents")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_json: Value =
+            serde_json::from_slice(&to_bytes(list_resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(list_json["total"], 2);
+        assert_eq!(list_json["completed"], 1);
+        assert_eq!(list_json["caveated"], 1);
+        assert_eq!(list_json["warning_rows"], 1);
+        assert_eq!(
+            list_json["signal_state"], "warning",
+            "fleet containing a warning member must never collapse into observed_signals: {list_json}"
+        );
+        assert_eq!(list_json["health"], "warning");
+
+        // 2. Direct unit check on `snapshot_token_accounting_complete` & `summarize_supervisor_fleet_signal_state`:
+        //    even if `token_accounting_complete` defaulted to `true`, missing `total_tokens == 0`
+        //    with positive `prompt_tokens` + `completion_tokens` marks token accounting incomplete
+        //    (`false`) and downgrades fleet signal state to `"degraded"`.
+        let mut clean_snap = server
+            .run_supervisor()
+            .status_detailed(&clean_id)
+            .await
+            .expect("clean snapshot");
+        clean_snap.prompt_tokens = 120;
+        clean_snap.completion_tokens = 30;
+        clean_snap.total_tokens = 150;
+        clean_snap.token_accounting_complete = true;
+        assert!(snapshot_token_accounting_complete(&clean_snap));
+
+        let mut missing_total_snap = clean_snap.clone();
+        missing_total_snap.total_tokens = 0;
+        assert!(
+            !snapshot_token_accounting_complete(&missing_total_snap),
+            "missing total_tokens alongside prompt+completion must mark token accounting incomplete"
+        );
+        assert_eq!(
+            classify_subagent_row_signal_state(&missing_total_snap, false),
+            "degraded"
+        );
+        assert_eq!(
+            summarize_supervisor_fleet_signal_state(&[clean_snap, missing_total_snap]),
+            "degraded"
+        );
     }
 }

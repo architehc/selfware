@@ -1185,10 +1185,28 @@ impl Agent {
             .retain(|existing| existing.tool_name != tool_name);
     }
 
+    /// Resolve written paths for dispatch, using the single authoritative
+    /// `patch_apply` target extractor (`P0 #5b`) when `name == "patch_apply"`.
+    fn authoritative_written_paths_for_dispatch(
+        &self,
+        name: &str,
+        args: &Value,
+    ) -> std::result::Result<Vec<std::path::PathBuf>, String> {
+        if name == "patch_apply" {
+            let ws_root = self.tools.workspace_root().path();
+            crate::tools::patch_apply::extract_authoritative_patch_targets(args, &ws_root)
+                .map_err(|e| e.to_string())
+        } else {
+            Ok(written_paths_for_tool_call(name, args))
+        }
+    }
+
     /// Capture explicit file targets, or observe already tracked identities
     /// around shell/git/formatter mutations whose target list is not explicit.
     fn snapshot_mutation_paths(&self, name: &str, args: &Value) -> Vec<std::path::PathBuf> {
-        let paths = written_paths_for_tool_call(name, args);
+        let paths = self
+            .authoritative_written_paths_for_dispatch(name, args)
+            .unwrap_or_else(|_| written_paths_for_tool_call(name, args));
         if paths.is_empty() && tool_call_is_mutating(name, args) {
             self.best_snapshot.tracked_paths()
         } else {
@@ -1211,7 +1229,12 @@ impl Agent {
                     .filter_map(|tc| {
                         serde_json::from_str::<serde_json::Value>(&tc.arguments)
                             .ok()
-                            .map(|args| written_paths_for_tool_call(&tc.tool_name, &args))
+                            .map(|args| {
+                                self.authoritative_written_paths_for_dispatch(&tc.tool_name, &args)
+                                    .unwrap_or_else(|_| {
+                                        written_paths_for_tool_call(&tc.tool_name, &args)
+                                    })
+                            })
                     })
                     .flatten()
                     .collect::<std::collections::BTreeSet<_>>()
@@ -1397,7 +1420,9 @@ impl Agent {
     /// get the current `mutation_sequence`; a mutation without a path list
     /// (shell, VCS, formatter, package tools) may have touched any file.
     fn note_mutated_paths(&mut self, name: &str, args: &serde_json::Value) {
-        let paths = written_paths_for_tool_call(name, args);
+        let paths = self
+            .authoritative_written_paths_for_dispatch(name, args)
+            .unwrap_or_else(|_| written_paths_for_tool_call(name, args));
         if paths.is_empty() || tool_call_is_opaque_mutation(name, args) {
             self.last_opaque_mutation_sequence = self.mutation_sequence;
             return;
@@ -2506,7 +2531,10 @@ impl Agent {
         // diff) or a file_fim_edit left no record, so the run summary printed
         // "files changed: none" after a 37-edit multi-edit (W7b finding 5a).
         if tool_call_writes_file(name) {
-            for path in written_paths_for_tool_call(name, args) {
+            for path in self
+                .authoritative_written_paths_for_dispatch(name, args)
+                .unwrap_or_else(|_| written_paths_for_tool_call(name, args))
+            {
                 let path_str = path.to_string_lossy().into_owned();
                 self.file_tracker.mark_written(&path_str);
                 self.push_task_state_note(format!(
@@ -3817,6 +3845,9 @@ impl Agent {
             // Fire PreToolUse hooks (may skip execution)
             let pre_ctx = HookContext::pre_tool(&name, &args_str);
             if let HookAction::Skip { reason, kind } = self.fire_hooks_attributed(&pre_ctx).await {
+                if let Some(ref hub) = self.device_mesh_hub {
+                    hub.discard_armed_execution_lease_for_call(&name, &args);
+                }
                 if yolo_auto_approved {
                     self.yolo_manager.release_reserved_operation();
                 }
@@ -3923,6 +3954,7 @@ impl Agent {
                     let tool_ref = self.tools.get(&tool_name);
                     let cancel = batch_cancel.clone();
                     let root = self.tools.workspace_root().clone();
+                    let mesh_hub = self.device_mesh_hub.clone();
 
                     futures.push(async move {
                         let Some(tool) = tool_ref else {
@@ -3937,6 +3969,44 @@ impl Agent {
                                 ),
                             );
                         };
+                        let ws_root_path = root.path();
+                        let armed_mesh_lease = mesh_hub.as_ref().and_then(|hub| {
+                            hub.take_armed_execution_lease_for_call(
+                                &tool_name,
+                                &tool_args,
+                                &ws_root_path,
+                            )
+                        });
+                        let _mesh_ws_lease_guard = match armed_mesh_lease.as_ref() {
+                            Some(lease) => Some(lease.acquire_workspace_lock().await),
+                            None => None,
+                        };
+                        if let Some(ref lease) = armed_mesh_lease {
+                            if let Err(toctou_err) =
+                                lease.verify_before_execution(&tool_name, &tool_args, &ws_root_path)
+                            {
+                                let msg = format!(
+                                    "Blocked by Device Mesh execution-time TOCTOU revalidation for '{}': {}",
+                                    tool_name, toctou_err
+                                );
+                                let summary = crate::output::semantic_summary(
+                                    &tool_name,
+                                    &tool_args,
+                                    Some(&msg),
+                                    false,
+                                    0,
+                                );
+                                return (
+                                    idx,
+                                    (
+                                        false,
+                                        msg,
+                                        summary,
+                                        StructuralToolStage::PreExecutionBlocked,
+                                    ),
+                                );
+                            }
+                        }
                         let start = std::time::Instant::now();
                         let execution = run_tool_bounded(
                             crate::observability::telemetry::track_tool_execution(
@@ -4716,6 +4786,9 @@ impl Agent {
         // Fire PreToolUse hooks (may skip execution)
         let pre_ctx = HookContext::pre_tool(&name, &args_str);
         if let HookAction::Skip { reason, kind } = self.fire_hooks_attributed(&pre_ctx).await {
+            if let Some(ref hub) = self.device_mesh_hub {
+                hub.discard_armed_execution_lease_for_call(&name, &args);
+            }
             if yolo_auto_approved {
                 self.yolo_manager.release_reserved_operation();
             }
@@ -5925,6 +5998,9 @@ impl Agent {
                         (ans, false)
                     }
                     TuiOrMesh::Mesh(StagedApprovalWaitOutcome::Decided { answer, .. }) => {
+                        if matches!(answer, PermissionAnswer::Once) {
+                            staged.arm_execution_lease_for_dispatch();
+                        }
                         self.emit_event(AgentEvent::PermissionDismissed);
                         self.drain_stale_tui_permission_responses();
                         (answer, true)
@@ -6012,6 +6088,7 @@ impl Agent {
                             standing_answers,
                             shell_rule,
                         ) {
+                            staged.arm_execution_lease_for_dispatch();
                             return Ok(true);
                         }
                         let denial = "Tool execution denied via Device Mesh biometric approval";
@@ -6212,7 +6289,12 @@ impl Agent {
                         break CliOrMeshPromptOutcome::Cli(response);
                     }
                     StepRace::Mesh(StagedApprovalWaitOutcome::Decided { answer, .. }) => {
-                        let _ = staged_mesh_approval.take();
+                        if let Some(s) = staged_mesh_approval.take() {
+                            if matches!(answer, crate::safety::confirm_view::PermissionAnswer::Once)
+                            {
+                                s.arm_execution_lease_for_dispatch();
+                            }
+                        }
                         break CliOrMeshPromptOutcome::Mesh(answer);
                     }
                     StepRace::Mesh(
@@ -7206,7 +7288,22 @@ impl Agent {
             return true;
         };
 
-        match crate::tools::validate_tool_arguments_schema(name, &tool.schema(), args) {
+        let validation_res = crate::tools::validate_tool_arguments_schema(
+            name,
+            &tool.schema(),
+            args,
+        )
+        .and_then(|()| {
+            if name == "patch_apply" {
+                let ws_root = self.tools.workspace_root().path();
+                crate::tools::patch_apply::extract_authoritative_patch_targets(args, &ws_root)
+                    .map(|_| ())
+            } else {
+                Ok(())
+            }
+        });
+
+        match validation_res {
             Ok(()) => true,
             Err(e) => {
                 let err = crate::api::usage::redact_and_bound_preview(&e.to_string(), 512);
@@ -7369,7 +7466,60 @@ impl Agent {
             ),
         });
 
-        let written_paths = self.snapshot_mutation_paths(name, args);
+        let written_paths = match self.authoritative_written_paths_for_dispatch(name, args) {
+            Ok(paths) => {
+                if paths.is_empty() && tool_call_is_mutating(name, args) {
+                    self.best_snapshot.tracked_paths()
+                } else {
+                    paths
+                }
+            }
+            Err(err_msg) => {
+                let elapsed_ms = start_time.elapsed().as_millis() as u64;
+                let summary =
+                    crate::output::semantic_summary(name, args, Some(&err_msg), false, elapsed_ms);
+                self.log_tool_call_with_deferred_session(
+                    name,
+                    args_str,
+                    &err_msg,
+                    false,
+                    start_time,
+                    false,
+                    deferred_session_log.as_deref_mut(),
+                );
+                self.cognitive_state
+                    .episodic_memory
+                    .what_failed(name, &err_msg);
+                if emit_completion_and_learning {
+                    self.self_improvement.record_tool(
+                        name,
+                        self.learning_context(),
+                        Outcome::Failure,
+                        elapsed_ms,
+                        Some(err_msg.clone()),
+                    );
+                    if self.tool_is_dispatchable(name) {
+                        self.record_dispatch_event(
+                            crate::agent::turn_artifacts::DispatchEvent::Executed {
+                                name: name.to_string(),
+                                ok: false,
+                            },
+                        );
+                    }
+                    self.emit_progress(super::progress::ProgressEvent::ToolCallCompleted {
+                        tool: name.to_string(),
+                        ok: false,
+                        elapsed_ms,
+                    });
+                }
+                return Ok((
+                    false,
+                    err_msg,
+                    summary,
+                    StructuralToolStage::PreExecutionBlocked,
+                ));
+            }
+        };
         self.stale_citations_before_mutation(name, args);
         if let Err(error) = self
             .best_snapshot
@@ -7785,11 +7935,63 @@ impl Agent {
             None
         };
         let pending_multi_undo = if matches!(name, "file_multi_edit" | "patch_apply") {
-            let paths = written_paths_for_tool_call(name, args);
+            let paths = self
+                .authoritative_written_paths_for_dispatch(name, args)
+                .unwrap_or_default();
             Self::collect_files_for_undo(paths, name, Some(self.tools.workspace_root())).await
         } else {
             None
         };
+
+        // P1 #7a: When executing an action approved via Device Mesh (`PermissionAnswer::Once`),
+        // acquire the exclusive per-workspace approval commit-to-dispatch lock and re-verify
+        // the live `O_NOFOLLOW` target/workspace baseline immediately before execution!
+        let ws_root_for_lease = self.tools.workspace_root().path();
+        let armed_mesh_lease = self.device_mesh_hub.as_ref().and_then(|hub| {
+            hub.take_armed_execution_lease_for_call(name, args, &ws_root_for_lease)
+        });
+        let _mesh_ws_lease_guard = match armed_mesh_lease.as_ref() {
+            Some(lease) => Some(lease.acquire_workspace_lock().await),
+            None => None,
+        };
+        if let Some(ref lease) = armed_mesh_lease {
+            if let Err(toctou_err) = lease.verify_before_execution(name, args, &ws_root_for_lease) {
+                let elapsed_ms = start_time.elapsed().as_millis() as u64;
+                let err_msg = format!(
+                    "Blocked by Device Mesh execution-time TOCTOU revalidation for '{}': {}",
+                    name, toctou_err
+                );
+                let summary =
+                    crate::output::semantic_summary(name, args, Some(&err_msg), false, elapsed_ms);
+                self.log_tool_call_with_deferred_session(
+                    name,
+                    args_str,
+                    &err_msg,
+                    false,
+                    start_time,
+                    false,
+                    deferred_session_log,
+                );
+                self.cognitive_state
+                    .episodic_memory
+                    .what_failed(name, &err_msg);
+                if record_learning {
+                    self.self_improvement.record_tool(
+                        name,
+                        self.learning_context(),
+                        Outcome::Failure,
+                        elapsed_ms,
+                        Some(err_msg.clone()),
+                    );
+                }
+                return Ok((
+                    false,
+                    err_msg,
+                    summary,
+                    StructuralToolStage::PreExecutionBlocked,
+                ));
+            }
+        }
 
         // Acquire concurrency governor permit before executing the tool.
         // The permit is held for the duration of execution and released on drop.
@@ -11117,7 +11319,9 @@ mod taint_airlock_dispatch_tests {
         let (st_3a, body_3a) = mobile_3a.await.unwrap();
         assert_eq!(st_3a, StatusCode::OK, "{body_3a}");
         assert_eq!(body_3a["permission_answer"], "once");
-        assert_eq!(body_3a["toctou_verified"], false);
+        assert_eq!(body_3a["toctou_mode"], "closure");
+        assert_eq!(body_3a["toctou_verified"], true);
+        assert_eq!(body_3a["workspace_toctou_verified"], false);
         assert_eq!(body_3a["closure_toctou_verified"], true);
         let srv_3a = body_3a["server_commit_timestamp_ms"].as_u64().unwrap();
         let cli_3a = body_3a["client_timestamp_ms"].as_u64().unwrap();
@@ -11131,9 +11335,9 @@ mod taint_airlock_dispatch_tests {
         );
 
         let before_3b = now_ms();
-        let mobile_3b = spawn_mobile_decision(app, "deny", 10_000, None);
+        let mobile_3b = spawn_mobile_decision(app.clone(), "deny", 10_000, None);
         crate::tools::workspace_root::scope(
-            ws_root_handle,
+            ws_root_handle.clone(),
             agent.execute_tool_batch(vec![(
                 "shell_exec".to_string(),
                 serde_json::json!({
@@ -11148,7 +11352,9 @@ mod taint_airlock_dispatch_tests {
         let (st_3b, body_3b) = mobile_3b.await.unwrap();
         assert_eq!(st_3b, StatusCode::OK, "{body_3b}");
         assert_eq!(body_3b["permission_answer"], "deny");
-        assert_eq!(body_3b["toctou_verified"], false);
+        assert_eq!(body_3b["toctou_mode"], "closure");
+        assert_eq!(body_3b["toctou_verified"], true);
+        assert_eq!(body_3b["workspace_toctou_verified"], false);
         assert_eq!(body_3b["closure_toctou_verified"], true);
         let srv_3b = body_3b["server_commit_timestamp_ms"].as_u64().unwrap();
         let cli_3b = body_3b["client_timestamp_ms"].as_u64().unwrap();
@@ -11158,6 +11364,144 @@ mod taint_airlock_dispatch_tests {
             &["cargo build --release".to_string()],
             "denied shell_exec must never execute"
         );
+
+        // =========================================================================
+        // 4A. P0 #5b: `patch_apply` with unsupported `workdir` fails closed identically
+        //     in target extraction, validation, and execution without staging a mismatching card!
+        // =========================================================================
+        let bad_patch_args = serde_json::json!({
+            "workdir": "subdir",
+            "diff": "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-line_a_new\n+line_a_rebased\n"
+        });
+        assert!(
+            crate::tools::patch_apply::extract_authoritative_patch_targets(
+                &bad_patch_args,
+                &ws_canon
+            )
+            .is_err(),
+            "extract_authoritative_patch_targets must reject workdir"
+        );
+        crate::tools::workspace_root::scope(
+            ws_root_handle.clone(),
+            agent.execute_tool_batch(vec![(
+                "patch_apply".to_string(),
+                bad_patch_args.to_string(),
+                Some("call_patch_workdir".to_string()),
+            )]),
+        )
+        .await
+        .expect("rejected workdir recorded as failed tool call without crashing batch");
+        assert_eq!(std::fs::read_to_string(&fa).unwrap(), "line_a_new\n");
+
+        let (ok_direct_patch, direct_patch_err, _) = crate::tools::workspace_root::scope(
+            ws_root_handle.clone(),
+            agent.execute_single_tool(
+                "patch_apply",
+                &bad_patch_args.to_string(),
+                &bad_patch_args,
+                std::time::Instant::now(),
+            ),
+        )
+        .await
+        .expect("execute_single_tool returns blocked outcome");
+        assert!(!ok_direct_patch, "{direct_patch_err}");
+        assert!(direct_patch_err.contains("workdir"), "{direct_patch_err}");
+
+        // =========================================================================
+        // 4B. P1 #7a: `shell_exec` (`sed -i` / `rm foo.txt` / `> out.txt`) approved on mobile
+        //     (`200 OK`), then `foo.txt` is modified (and swapped with a symlink) in a
+        //     `PreToolUse` hook BEFORE execution -> pre-dispatch lease blocks `shell_exec`!
+        // =========================================================================
+        let foo_path = ws_canon.join("foo.txt");
+        std::fs::write(&foo_path, "initial_foo_line\n").unwrap();
+        let outside_dir = tempfile::tempdir().expect("outside_dir");
+        let outside_target = outside_dir.path().join("outside.txt");
+        std::fs::write(&outside_target, "outside_secret\n").unwrap();
+
+        // Register a `PreToolUse` hook on `shell_exec` that tampers with `foo.txt` AFTER mobile
+        // approval commits (`200 OK`), right before `execute_single_tool_with_completion` spawns!
+        agent.hook_registry.register(crate::hooks::HookConfig {
+            event: crate::hooks::HookEvent::PreToolUse,
+            command: format!(
+                "printf 'post_approval_tamper\\n' > '{}'",
+                foo_path.display()
+            ),
+            match_tools: vec!["shell_exec".to_string()],
+            timeout_secs: 10,
+        });
+
+        let mobile_4b = spawn_mobile_decision(app.clone(), "once", 10_000, None);
+        crate::tools::workspace_root::scope(
+            ws_root_handle.clone(),
+            agent.execute_tool_batch(vec![(
+                "shell_exec".to_string(),
+                serde_json::json!({
+                    "command": "sed -i 's/initial_foo_line/sed_applied/' foo.txt"
+                })
+                .to_string(),
+                Some("call_sh_toctou_mod".to_string()),
+            )]),
+        )
+        .await
+        .expect("pre-dispatch TOCTOU block returns structured tool failure");
+        let (st_4b, body_4b) = mobile_4b.await.unwrap();
+        assert_eq!(st_4b, StatusCode::OK, "{body_4b}");
+        assert_eq!(
+            ran_cmds.lock().unwrap().as_slice(),
+            &["cargo build --release".to_string()],
+            "post-approval modification of foo.txt MUST block shell_exec before tool.execute!"
+        );
+        let last_msg_4b = agent
+            .messages
+            .last()
+            .expect("tool result msg")
+            .content
+            .text_all();
+        assert!(
+            last_msg_4b.contains("Blocked by Device Mesh execution-time TOCTOU revalidation"),
+            "expected TOCTOU block message, got: {last_msg_4b}"
+        );
+
+        #[cfg(unix)]
+        {
+            // Also verify post-approval symlink swap on `rm sym_victim.txt` blocks before spawn!
+            let sym_victim = ws_canon.join("sym_victim.txt");
+            std::fs::write(&sym_victim, "victim_before_approval\n").unwrap();
+            agent.hook_registry = crate::hooks::HookRegistry::new();
+            agent.hook_registry.register(crate::hooks::HookConfig {
+                event: crate::hooks::HookEvent::PreToolUse,
+                command: format!(
+                    "rm -f '{}' && ln -s '{}' '{}'",
+                    sym_victim.display(),
+                    outside_target.display(),
+                    sym_victim.display()
+                ),
+                match_tools: vec!["shell_exec".to_string()],
+                timeout_secs: 10,
+            });
+
+            let mobile_4c = spawn_mobile_decision(app, "once", 10_000, None);
+            crate::tools::workspace_root::scope(
+                ws_root_handle,
+                agent.execute_tool_batch(vec![(
+                    "shell_exec".to_string(),
+                    serde_json::json!({
+                        "command": "rm sym_victim.txt"
+                    })
+                    .to_string(),
+                    Some("call_sh_toctou_symlink".to_string()),
+                )]),
+            )
+            .await
+            .expect("pre-dispatch symlink swap TOCTOU block returns structured tool failure");
+            let (st_4c, body_4c) = mobile_4c.await.unwrap();
+            assert_eq!(st_4c, StatusCode::OK, "{body_4c}");
+            assert_eq!(
+                ran_cmds.lock().unwrap().as_slice(),
+                &["cargo build --release".to_string()],
+                "post-approval symlink swap MUST block shell_exec before tool.execute!"
+            );
+        }
     }
 
     #[test]

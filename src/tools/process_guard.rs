@@ -879,6 +879,68 @@ pub(crate) async fn wait_with_output_without_reaping_capped(
     })
 }
 
+/// Result of probing whether any process remains in Unix process group `pgid`
+/// after the group leader has been reaped (`killpg(pgid, None)` / `kill(-pgid, 0)`).
+///
+/// Signal `0` (`None`) performs a pure kernel process-group table existence probe
+/// without delivering any signal (`P1 #6e`, `AGENTS.md` Rule 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ProcessGroupEmptyProbe {
+    /// `kill(-pgid, 0)` returned `ESRCH` — zero processes remain in `pgid`.
+    VerifiedEmpty,
+    /// At least one process in `pgid` remained present after bounded polling (`Ok(())` or `EPERM`).
+    SurvivorsRemain { pgid: u32 },
+    /// Non-Unix target or `pgid == 0` where process-group membership cannot be queried via `killpg`.
+    Unverified,
+}
+
+impl ProcessGroupEmptyProbe {
+    /// Returns `true` iff `kill(-pgid, 0)` explicitly confirmed `ESRCH` (zero surviving members).
+    pub const fn is_verified_empty(self) -> bool {
+        matches!(self, Self::VerifiedEmpty)
+    }
+}
+
+/// Poll `killpg(pgid, None)` (`kill(-pgid, 0)`) up to `timeout` after reaping a
+/// process-group leader to verify whether zero processes remain in `pgid`.
+///
+/// Never sends any real signal (`SIGTERM`/`SIGKILL`), so it is completely safe
+/// after `leader_reaped`.
+pub fn verify_process_group_empty_bounded(pgid: u32, timeout: Duration) -> ProcessGroupEmptyProbe {
+    #[cfg(unix)]
+    {
+        use nix::errno::Errno;
+        use nix::sys::signal::killpg;
+        use nix::unistd::Pid;
+
+        let Ok(raw_pgid) = i32::try_from(pgid) else {
+            return ProcessGroupEmptyProbe::Unverified;
+        };
+        if raw_pgid <= 0 {
+            return ProcessGroupEmptyProbe::Unverified;
+        }
+        let pg = Pid::from_raw(raw_pgid);
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match killpg(pg, None) {
+                Err(Errno::ESRCH) => return ProcessGroupEmptyProbe::VerifiedEmpty,
+                Ok(()) | Err(Errno::EPERM) => {
+                    if std::time::Instant::now() >= deadline {
+                        return ProcessGroupEmptyProbe::SurvivorsRemain { pgid };
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return ProcessGroupEmptyProbe::Unverified,
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pgid, timeout);
+        ProcessGroupEmptyProbe::Unverified
+    }
+}
+
 /// One nonblocking `waitid(WNOWAIT)` probe. Keeping `siginfo_t` inside this
 /// synchronous helper also ensures the async waiter remains `Send`: several
 /// libc targets represent siginfo with raw pointers.
@@ -1538,6 +1600,35 @@ pub(crate) mod tests {
         assert!(
             all_gone(&[fl_leader, fl_desc]).await,
             "capped probe must kill both leader {fl_leader} and descendant {fl_desc}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_process_group_empty_bounded_distinguishes_esrch_from_lingering_group_member() {
+        use std::os::unix::process::CommandExt;
+
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0);
+        let mut child = cmd.spawn().expect("spawn sleep in process_group(0)");
+        let pgid = child.id();
+
+        // While `child` is alive in `pgid`, bounded probe must report `SurvivorsRemain { pgid }`.
+        assert_eq!(
+            verify_process_group_empty_bounded(pgid, Duration::from_millis(60)),
+            ProcessGroupEmptyProbe::SurvivorsRemain { pgid }
+        );
+
+        // After killing and reaping `child`, `killpg(pgid, None)` returns `ESRCH` -> `VerifiedEmpty`.
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            verify_process_group_empty_bounded(pgid, Duration::from_millis(250)),
+            ProcessGroupEmptyProbe::VerifiedEmpty
         );
     }
 }

@@ -1734,17 +1734,34 @@ def run_hardware_matrix_check(
             )
 
         rows = {row["id"]: row for row in fit.get("cohort", [])}
+        any_sim_ready = [
+            rid for rid, r in rows.items() if r.get("ready") or r.get("authorized_fit")
+        ]
+        if any_sim_ready:
+            failures.append(
+                f"{pid}: simulated hardware must never claim authorized_fit/ready=True (P1 #6a), got {any_sim_ready}"
+            )
         if fit_rec == "openrouter-free":
-            any_ready = [rid for rid, r in rows.items() if r.get("ready")]
-            if any_ready:
-                failures.append(f"{pid}: recommended openrouter-free (<520 MiB) yet marked {any_ready} ready")
+            any_projected = [
+                rid
+                for rid, r in rows.items()
+                if r.get("projected_fit") or r.get("ready") or r.get("authorized_fit")
+            ]
+            if any_projected:
+                failures.append(
+                    f"{pid}: recommended openrouter-free (<520 MiB) yet marked {any_projected} projected_fit/ready"
+                )
         else:
             rec_row = rows.get(fit_rec)
             if rec_row is None:
                 failures.append(f"{pid}: recommended model {fit_rec} missing from cohort fit table")
-            elif not rec_row.get("ready") or not rec_row.get("ram_ok") or not rec_row.get("disk_ok", True):
+            elif (
+                not rec_row.get("projected_fit")
+                or not rec_row.get("ram_ok")
+                or not rec_row.get("disk_ok", True)
+            ):
                 failures.append(
-                    f"{pid}: CONTRADICTION — recommended `{fit_rec}` but fit row marked ready={rec_row.get('ready')} ram_ok={rec_row.get('ram_ok')} disk_ok={rec_row.get('disk_ok')}"
+                    f"{pid}: CONTRADICTION — recommended `{fit_rec}` but fit row marked projected_fit={rec_row.get('projected_fit')} ram_ok={rec_row.get('ram_ok')} disk_ok={rec_row.get('disk_ok')}"
                 )
 
         if not fit.get("hardware_explanation") or not fit.get("next_command"):
