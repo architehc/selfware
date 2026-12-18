@@ -20940,7 +20940,7 @@ new file mode 100644
             "iphone-midflight",
             "ios",
             "secure_enclave",
-            base_now,
+            now_unix_ms(),
         );
         let (pm_st, pm_body) = send_json(
             app_a.clone(),
@@ -21059,7 +21059,7 @@ new file mode 100644
             "iphone-diskroot",
             "ios",
             "secure_enclave",
-            base_now + 30_000,
+            now_unix_ms() + 30_000,
         );
         let (pd_st, pd_body) = send_json(
             app_a.clone(),
@@ -21162,46 +21162,43 @@ new file mode 100644
             .register_trusted_attestation_root_cert_der("chain2_root", &r2_cert)
             .unwrap();
 
-        let pair_omitted_root_android = |dev_id: &'static str,
-                                         t_seed: [u8; 32],
-                                         b_sk: [u8; 32],
-                                         leaf_serial: &[u8],
-                                         inter_cn: &str,
-                                         inter_sk: &[u8; 32],
-                                         inter_cert: &[u8],
-                                         ts_ms: u64| {
-            let b_pk = p256_public_key_uncompressed(&b_sk).unwrap();
-            let b_hex = hex::encode(b_pk);
-            let nonce = "11223344556677889900aabbccddeeff";
-            let chal = sha256_bytes(
-                build_android_key_attestation_challenge_transcript(dev_id, "android", nonce)
-                    .as_bytes(),
-            );
-            let leaf = test_build_x509_cert_der(
-                leaf_serial,
-                inter_cn,
-                dev_id,
-                "20250101000000Z",
-                "20320101000000Z",
-                &p256_spki_der_from_uncompressed(&b_pk),
-                &[test_der_android_key_desc_ext(2, 2, &chal)],
-                TestCertSigner::P256(inter_sk),
-            );
-            let env = HardwareBiometricAttestationEnvelope {
-                algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
-                biometric_pubkey_hex: b_hex.clone(),
-                key_provenance: "strongbox".to_string(),
-                hardware_backed: true,
-                attestation_format: Some(ATTESTATION_FORMAT_ANDROID_KEY_X509_V1.to_string()),
-                // OMIT self-signed root cert from `x509_chain_der_hex`!
-                x509_chain_der_hex: vec![hex::encode(&leaf), hex::encode(inter_cert)],
-                challenge_nonce_hex: Some(nonce.to_string()),
-                ..Default::default()
+        let build_omitted_root_android_env =
+            |dev_id: &'static str,
+             b_sk: [u8; 32],
+             leaf_serial: &[u8],
+             inter_cn: &str,
+             inter_sk: &[u8; 32],
+             inter_cert: &[u8]| {
+                let b_pk = p256_public_key_uncompressed(&b_sk).unwrap();
+                let b_hex = hex::encode(b_pk);
+                let nonce = "11223344556677889900aabbccddeeff";
+                let chal = sha256_bytes(
+                    build_android_key_attestation_challenge_transcript(dev_id, "android", nonce)
+                        .as_bytes(),
+                );
+                let leaf = test_build_x509_cert_der(
+                    leaf_serial,
+                    inter_cn,
+                    dev_id,
+                    "20250101000000Z",
+                    "20320101000000Z",
+                    &p256_spki_der_from_uncompressed(&b_pk),
+                    &[test_der_android_key_desc_ext(2, 2, &chal)],
+                    TestCertSigner::P256(inter_sk),
+                );
+                let env = HardwareBiometricAttestationEnvelope {
+                    algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+                    biometric_pubkey_hex: b_hex.clone(),
+                    key_provenance: "strongbox".to_string(),
+                    hardware_backed: true,
+                    attestation_format: Some(ATTESTATION_FORMAT_ANDROID_KEY_X509_V1.to_string()),
+                    // OMIT self-signed root cert from `x509_chain_der_hex`!
+                    x509_chain_der_hex: vec![hex::encode(&leaf), hex::encode(inter_cert)],
+                    challenge_nonce_hex: Some(nonce.to_string()),
+                    ..Default::default()
+                };
+                (b_hex, env)
             };
-            test_build_signed_pair_request(
-                &secret_b, &t_seed, dev_id, "android", ts_ms, &b_hex, env,
-            )
-        };
 
         let d_leaf_seed = [0x87u8; 32];
         let d_leaf_bio = [0x88u8; 32];
@@ -21210,36 +21207,71 @@ new file mode 100644
         let d_root_seed = [0x8bu8; 32];
         let d_root_bio = [0x8cu8; 32];
 
+        // Pre-build all 3 X.509 leaf certificates BEFORE sampling the TOTP clock so slow
+        // debug-mode CI VMs never drift across a 30s TOTP step boundary!
+        let (d_leaf_bhex, d_leaf_env) = build_omitted_root_android_env(
+            "dev-leaf-rev",
+            d_leaf_bio,
+            &[0x71, 0x03],
+            "Chain1 Inter",
+            &i1_sk,
+            &i1_cert,
+        );
+        let (d_int_bhex, d_int_env) = build_omitted_root_android_env(
+            "dev-int-rev",
+            d_int_bio,
+            &[0x71, 0x04],
+            "Chain1 Inter",
+            &i1_sk,
+            &i1_cert,
+        );
+        let (d_root_bhex, d_root_env) = build_omitted_root_android_env(
+            "dev-root-rev",
+            d_root_bio,
+            &[0x72, 0x03],
+            "Chain2 Inter",
+            &i2_sk,
+            &i2_cert,
+        );
+
+        let base_now_b = {
+            let cur = now_unix_ms();
+            let rem = cur % 30_000;
+            if !(3_000..=27_000).contains(&rem) {
+                std::thread::sleep(Duration::from_millis(6_500));
+                now_unix_ms()
+            } else {
+                cur
+            }
+        };
+
         for req in [
-            pair_omitted_root_android(
+            test_build_signed_pair_request(
+                &secret_b,
+                &d_leaf_seed,
                 "dev-leaf-rev",
-                d_leaf_seed,
-                d_leaf_bio,
-                &[0x71, 0x03],
-                "Chain1 Inter",
-                &i1_sk,
-                &i1_cert,
-                base_now.saturating_sub(30_000),
+                "android",
+                base_now_b.saturating_sub(30_000),
+                &d_leaf_bhex,
+                d_leaf_env,
             ),
-            pair_omitted_root_android(
+            test_build_signed_pair_request(
+                &secret_b,
+                &d_int_seed,
                 "dev-int-rev",
-                d_int_seed,
-                d_int_bio,
-                &[0x71, 0x04],
-                "Chain1 Inter",
-                &i1_sk,
-                &i1_cert,
-                base_now,
+                "android",
+                base_now_b,
+                &d_int_bhex,
+                d_int_env,
             ),
-            pair_omitted_root_android(
+            test_build_signed_pair_request(
+                &secret_b,
+                &d_root_seed,
                 "dev-root-rev",
-                d_root_seed,
-                d_root_bio,
-                &[0x72, 0x03],
-                "Chain2 Inter",
-                &i2_sk,
-                &i2_cert,
-                base_now + 30_000,
+                "android",
+                base_now_b + 30_000,
+                &d_root_bhex,
+                d_root_env,
             ),
         ] {
             let (st, body) = send_json(

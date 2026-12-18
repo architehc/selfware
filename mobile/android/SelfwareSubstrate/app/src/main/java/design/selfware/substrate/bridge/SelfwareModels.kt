@@ -4223,7 +4223,9 @@ object SelfwareJsonParser {
     fun parseMeshPairHandshakeBundle(json: String): MeshPairHandshakeBundle {
         val root = JSONObject(json)
         if (root.has("ok") && !root.optBoolean("ok", true)) {
-            throw IllegalStateException(root.optString("error", "sw_mobile_pair_lan_node failed"))
+            val err = root.optString("error", "sw_mobile_pair_lan_node failed")
+            val detail = root.optString("detail", "")
+            throw IllegalStateException(if (detail.isNotBlank()) "$err ($detail)" else err)
         }
         val cloudBytes = parseRequiredExplicitZeroCloudBytes(root, "Mesh pair handshake bundle")
         val reqBody = root.optJSONObject("request_body") ?: JSONObject()

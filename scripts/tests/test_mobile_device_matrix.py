@@ -1770,6 +1770,9 @@ class MobileDeviceMatrixTests(unittest.TestCase):
             self.assertEqual(len(apk_info["sha256"]), 64)
             self.assertEqual(xcfw_info["kind"], "directory_tree")
             self.assertEqual(xcfw_info["file_count"], 2)
+            import verify_mobile_artifact_bound_evidence as vma_parity
+            self.assertEqual(xcfw_info["sha256"], vma_parity.compute_artifact_sha256(xcfw))
+            self.assertEqual(apk_info["sha256"], vma_parity.compute_artifact_sha256(apk))
 
             # Mutating a nested file inside xcframework MUST change its directory tree SHA-256.
             (xcfw / "ios-arm64" / "libselfware_mobile.a").write_bytes(b"!<arch>\nrust_core_ios_v2")

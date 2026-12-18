@@ -677,6 +677,7 @@ elif stat.S_ISDIR(st.st_mode):
         print(f"artifact bundle directory has 0 regular files: {p}", file=sys.stderr)
         sys.exit(1)
     th = hashlib.sha256()
+    th.update(b"SELFWARE_DIR_BUNDLE_SHA256_V1\x00")
     total = 0
     for rel_posix, fp in entries:
         fh_sha = hashlib.sha256()
@@ -689,6 +690,9 @@ elif stat.S_ISDIR(st.st_mode):
                     break
                 fbytes += len(chunk)
                 fh_sha.update(chunk)
+        if fbytes <= 0:
+            print(f"refusing empty 0-byte file inside artifact bundle: {fp}", file=sys.stderr)
+            sys.exit(1)
         total += fbytes
         th.update(f"{rel_posix}\0{fbytes}\0{fh_sha.hexdigest()}\n".encode("utf-8"))
     if total <= 0:

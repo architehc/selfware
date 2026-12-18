@@ -325,6 +325,7 @@ def compute_artifact_sha256(artifact_path: Union[str, Path]) -> Dict[str, Any]:
         if not rel_entries:
             raise ValueError(f"artifact bundle directory contains 0 regular files: {p}")
         tree_hasher = hashlib.sha256()
+        tree_hasher.update(b"SELFWARE_DIR_BUNDLE_SHA256_V1\x00")
         total_bytes = 0
         for rel_posix, file_path in rel_entries:
             file_hasher = hashlib.sha256()
@@ -337,6 +338,8 @@ def compute_artifact_sha256(artifact_path: Union[str, Path]) -> Dict[str, Any]:
                         break
                     file_bytes += len(chunk)
                     file_hasher.update(chunk)
+            if file_bytes <= 0:
+                raise ValueError(f"refusing empty 0-byte file inside artifact bundle '{p}': {file_path}")
             total_bytes += file_bytes
             tree_hasher.update(f"{rel_posix}\0{file_bytes}\0{file_hasher.hexdigest()}\n".encode("utf-8"))
         if total_bytes <= 0:

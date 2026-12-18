@@ -205,7 +205,7 @@ class Wave20BlindspotsAndroidShellUnitTest {
             val root = JSONObject(rawPayload!!)
             assertTrue("Nested hardware_attestation JSON object is mandatory", root.has("hardware_attestation"))
             val hw = root.getJSONObject("hardware_attestation")
-            assertEquals("android_keystore_x509_v1", hw.getString("attestation_format"))
+            assertEquals(StrongBoxKeystoreManager.ANDROID_KEY_ATTESTATION_FORMAT_V1, hw.getString("attestation_format"))
             assertEquals(challengeNonceHex, hw.getString("challenge_nonce_hex"))
             assertEquals(bioMaterial.biometricEnrollmentSignatureHex, hw.getString("biometric_enrollment_signature_hex"))
             assertEquals(bioMaterial.publicKeyUncompressedHex, hw.getString("biometric_pubkey_hex"))

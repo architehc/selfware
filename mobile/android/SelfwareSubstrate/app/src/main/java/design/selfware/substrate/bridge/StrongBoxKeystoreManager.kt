@@ -1388,8 +1388,8 @@ class StrongBoxKeystoreManager(
         const val PQ_KEM_KEY_ALIAS = "design.selfware.substrate.pq.kem.v2"
         const val PQ_DSA_KEY_ALIAS = "design.selfware.substrate.pq.dsa.v2"
         const val PQ_ATTESTATION_KEY_ALIAS = "design.selfware.substrate.pq.attest.v2"
-        const val ANDROID_KEY_ATTESTATION_FORMAT_V1 = "android_keystore_x509_v1"
-        const val LEGACY_ANDROID_KEY_ATTESTATION_FORMAT_V1 = "android_key_attestation_x509_v1"
+        const val ANDROID_KEY_ATTESTATION_FORMAT_V1 = "android_key_attestation_x509_v1"
+        const val LEGACY_ANDROID_KEY_ATTESTATION_FORMAT_V1 = "android_keystore_x509_v1"
         const val ANDROID_KEY_ATTESTATION_OID = "1.3.6.1.4.1.11129.2.1.17"
         const val ATTESTATION_SECURITY_LEVEL_SOFTWARE = 0
         const val ATTESTATION_SECURITY_LEVEL_TRUSTED_ENVIRONMENT = 1

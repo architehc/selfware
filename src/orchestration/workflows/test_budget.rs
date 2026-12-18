@@ -2129,9 +2129,7 @@ steps:
 fn workflow_record_llm_call_routes_partial_and_synthesized_unmetered_usage_to_incomplete_series() {
     use std::sync::atomic::Ordering;
 
-    let _guard = crate::observability::telemetry::WORKFLOW_METRICS_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::observability::telemetry::lock_workflow_metrics_for_test();
     let m = crate::observability::telemetry::get_metrics();
 
     let before_llm_measured = m.workflow_llm_total_tokens.load(Ordering::Relaxed);
@@ -2210,9 +2208,7 @@ fn workflow_record_llm_call_routes_partial_and_synthesized_unmetered_usage_to_in
 
 #[test]
 fn resume_carries_forward_cumulative_tokens_and_unmetered_latch_across_segments() {
-    let _metrics_guard = crate::observability::telemetry::WORKFLOW_METRICS_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _metrics_guard = crate::observability::telemetry::lock_workflow_metrics_for_test();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

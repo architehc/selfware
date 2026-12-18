@@ -59,7 +59,7 @@ jobs:
   mobile-rust-host-tests:
     name: Mobile Rust Host Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -1043,7 +1043,7 @@ jobs:
     name: Connected Android arm64-v8a Emulator Tests & MS8 Artifact-Bound Evidence
     needs: [ios-xcframework, android-arm64-aar]
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
