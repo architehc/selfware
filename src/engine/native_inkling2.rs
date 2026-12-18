@@ -1060,7 +1060,20 @@ struct MatvecPool {
 }
 
 impl MatvecPool {
-    fn new(num_threads: usize) -> Self {
+    fn try_new(num_threads: usize) -> Result<Self> {
+        Self::try_new_with_spawner(num_threads, |_worker_idx, name, body| {
+            thread::Builder::new().name(name).spawn(body)
+        })
+    }
+
+    fn try_new_with_spawner<S>(num_threads: usize, mut spawn_fn: S) -> Result<Self>
+    where
+        S: FnMut(
+            usize,
+            String,
+            Box<dyn FnOnce() + Send + 'static>,
+        ) -> std::io::Result<JoinHandle<()>>,
+    {
         let num_threads = num_threads.max(1);
         let shared = Arc::new(PoolShared {
             generation: CachePadded(AtomicU64::new(0)),
@@ -1079,12 +1092,14 @@ impl MatvecPool {
             done_cv: Condvar::new(),
         });
 
-        let mut workers = Vec::with_capacity(num_threads.saturating_sub(1));
+        let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(num_threads.saturating_sub(1));
         for worker_idx in 1..num_threads {
             let s = Arc::clone(&shared);
-            let handle = thread::Builder::new()
-                .name(format!("selfware-inkling2-w{worker_idx}"))
-                .spawn(move || {
+            let worker_name = format!("selfware-inkling2-w{worker_idx}");
+            let spawn_res = spawn_fn(
+                worker_idx,
+                worker_name,
+                Box::new(move || {
                     let mut seen_gen = 0u64;
                     loop {
                         let contended = s.contended_countdown.load(Ordering::Relaxed) > 0;
@@ -1159,16 +1174,35 @@ impl MatvecPool {
                             }
                         }
                     }
-                })
-                .expect("failed to spawn Inkling-2 matvec worker thread");
+                }),
+            );
+            let handle = match spawn_res {
+                Ok(h) => h,
+                Err(err) => {
+                    shared.shutdown.store(true, Ordering::SeqCst);
+                    {
+                        let _guard = shared
+                            .park_mu
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        shared.park_cv.notify_all();
+                    }
+                    for h in workers {
+                        let _ = h.join();
+                    }
+                    bail!(
+                        "failed to spawn Inkling-2 matvec worker thread {worker_idx}/{num_threads}: {err}"
+                    );
+                }
+            };
             workers.push(handle);
         }
 
-        Self {
+        Ok(Self {
             num_threads,
             shared,
             workers,
-        }
+        })
     }
 
     fn matvec_with_act(
@@ -2128,6 +2162,9 @@ pub struct NativeInkling2Engine {
     residency: MoeResidencyPlanner,
     scratch: ScratchBuffers,
     pool: MatvecPool,
+    last_prefill_batches_executed: usize,
+    #[cfg(test)]
+    on_prefill_batch_complete: Option<Box<dyn FnMut(usize) + Send>>,
 }
 
 impl NativeInkling2Engine {
@@ -2687,7 +2724,7 @@ impl NativeInkling2Engine {
 
         let num_threads = resolve_native_thread_count(&config);
         let scratch = ScratchBuffers::new(&config, kv_cache.required_scratch_len(), max_shexp_ff)?;
-        let pool = MatvecPool::new(num_threads);
+        let pool = MatvecPool::try_new(num_threads)?;
 
         let resolved_model_id = {
             let trimmed = model_id.trim();
@@ -2790,6 +2827,9 @@ impl NativeInkling2Engine {
             residency,
             scratch,
             pool,
+            last_prefill_batches_executed: 0,
+            #[cfg(test)]
+            on_prefill_batch_complete: None,
         })
     }
 
@@ -3138,6 +3178,7 @@ impl NativeInkling2Engine {
 
         // Prefill: micro-batched (`B = 1..=8` CPU / `B = 1..=16` Metal), skipping
         // the expensive unpadded vocabulary lm_head until the final prompt token.
+        self.last_prefill_batches_executed = 0;
         let prefill_start = Instant::now();
         if reuse_prefix {
             let mut ckpt_stops: Vec<usize> = Vec::with_capacity(4);
@@ -3514,6 +3555,12 @@ impl NativeInkling2Engine {
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
         if tokens.is_empty() {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(super::native_server::NativeInferenceError::Cancelled(
+                    "request cancelled during prompt prefill".to_string(),
+                )
+                .into());
+            }
             return Ok(());
         }
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
@@ -3523,7 +3570,19 @@ impl NativeInkling2Engine {
             .into());
         }
         if tokens.len() == 1 {
-            return self.forward_step(tokens[0], pos0, compute_last_logits);
+            self.forward_step(tokens[0], pos0, compute_last_logits)?;
+            self.last_prefill_batches_executed += 1;
+            #[cfg(test)]
+            if let Some(hook) = self.on_prefill_batch_complete.as_mut() {
+                hook(self.last_prefill_batches_executed);
+            }
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(super::native_server::NativeInferenceError::Cancelled(
+                    "request cancelled during prompt prefill".to_string(),
+                )
+                .into());
+            }
+            return Ok(());
         }
 
         let max_batch = if self.has_gpu_eligible_projection
@@ -3562,7 +3621,19 @@ impl NativeInkling2Engine {
                     pos0 + offset,
                     compute_last_logits && is_last_chunk,
                     &mut bscratch,
+                    cancel,
                 )?;
+            }
+            self.last_prefill_batches_executed += 1;
+            #[cfg(test)]
+            if let Some(hook) = self.on_prefill_batch_complete.as_mut() {
+                hook(self.last_prefill_batches_executed);
+            }
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(super::native_server::NativeInferenceError::Cancelled(
+                    "request cancelled during prompt prefill".to_string(),
+                )
+                .into());
             }
             offset += chunk_len;
         }
@@ -3571,13 +3642,15 @@ impl NativeInkling2Engine {
 
     /// Execute a micro-batch of `B >= 2` consecutive prompt tokens through the
     /// complete Inkling-2 looped transformer graph (prelude -> `n_passes`
-    /// looped core -> epilogue -> optional final-token logits).
+    /// looped core -> epilogue -> optional final-token logits) with layer- and
+    /// loop-pass-boundary cancellation (`P1 #6b`).
     fn forward_batch(
         &mut self,
         tokens: &[u32],
         pos0: usize,
         compute_last_logits: bool,
         bscratch: &mut PrefillBatchScratch,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
         let batch_size = tokens.len();
         ensure!(batch_size >= 1, "forward_batch requires non-empty tokens");
@@ -3629,6 +3702,12 @@ impl NativeInkling2Engine {
 
         // 2. Prelude layers: `0..core_start` (`il == ip`).
         for il in 0..core_start {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(super::native_server::NativeInferenceError::Cancelled(
+                    "request cancelled during prompt prefill".to_string(),
+                )
+                .into());
+            }
             self.run_layer_batch(
                 il,
                 il,
@@ -3668,6 +3747,12 @@ impl NativeInkling2Engine {
             }
 
             for ip in core_start..core_end {
+                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                    return Err(super::native_server::NativeInferenceError::Cancelled(
+                        "request cancelled during prompt prefill".to_string(),
+                    )
+                    .into());
+                }
                 let il = if pass == 0 {
                     ip
                 } else {
@@ -3692,6 +3777,12 @@ impl NativeInkling2Engine {
 
         // 4. Epilogue layers: `core_end..n_phys` (`il == ip`).
         for il in core_end..n_phys {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(super::native_server::NativeInferenceError::Cancelled(
+                    "request cancelled during prompt prefill".to_string(),
+                )
+                .into());
+            }
             self.run_layer_batch(
                 il,
                 il,
@@ -3706,6 +3797,13 @@ impl NativeInkling2Engine {
         // Record each token's routed expert activations in exact sequential token order.
         for active in bscratch.active_experts.iter().take(batch_size) {
             let _ = self.residency.record_activations(active, 0);
+        }
+
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(super::native_server::NativeInferenceError::Cancelled(
+                "request cancelled during prompt prefill".to_string(),
+            )
+            .into());
         }
 
         // 5. Final depth mix + output RMSNorm + unpadded lm_head + softcap for the LAST token.
@@ -6277,6 +6375,10 @@ impl NativeCausalModel for NativeInkling2Engine {
 
     fn kv_stats(&self) -> KvCacheStats {
         self.kv_cache.stats()
+    }
+
+    fn tokenizer(&self) -> Option<&GgufTokenizer> {
+        Some(&self.tokenizer)
     }
 
     fn format_chat_prompt(&self, messages: &[NativeChatMessage], tools: Option<&Value>) -> String {
@@ -9267,5 +9369,152 @@ mod tests {
             0,
             "prefill cancellation must reset KV cache cleanly"
         );
+    }
+
+    #[test]
+    fn inkling2_cancels_after_first_prefill_batch_and_leaves_kv_consistent() {
+        let spec = default_micro_spec();
+        let gguf = GgufModelFile::from_bytes(build_micro_inkling2_gguf_with_ctx(&spec, Some(256)))
+            .unwrap();
+        let mut engine = NativeInkling2Engine::from_gguf_with_kv(
+            gguf,
+            256,
+            Some(KvPrecision::Q8_0),
+            "micro-inkling2-batch1-cancel".to_string(),
+        )
+        .expect("load micro inkling2");
+
+        let mut noop = |_s: &str| true;
+        let _ = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "hello world",
+            1,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut noop,
+        )
+        .expect("seed prefix cache");
+        assert!(engine.cached_prefix_len() > 0);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_hook = Arc::clone(&cancel);
+        let observed_batches = Arc::new(AtomicUsize::new(0));
+        let observed_for_hook = Arc::clone(&observed_batches);
+        engine.on_prefill_batch_complete = Some(Box::new(move |batch_idx| {
+            observed_for_hook.fetch_add(1, Ordering::SeqCst);
+            if batch_idx == 1 {
+                cancel_for_hook.store(true, Ordering::SeqCst);
+            }
+        }));
+
+        let long_prompt = format!("hello world {}", "hello world ".repeat(8));
+        let uncached = engine
+            .tokenizer()
+            .encode(&long_prompt)
+            .len()
+            .saturating_sub(engine.cached_prefix_len());
+        assert!(
+            uncached > 2 * PREFILL_METAL_BATCH_SIZE,
+            "expected > 2 prefill batches, got {uncached} uncached tokens"
+        );
+
+        let err = NativeCausalModel::generate_streaming_cancellable(
+            &mut engine,
+            &long_prompt,
+            4,
+            0.0,
+            1,
+            1.0,
+            42,
+            true,
+            &cancel,
+            None,
+            &mut noop,
+        )
+        .expect_err("mid-prefill cancellation after batch 1 must abort");
+        assert!(
+            matches!(
+                err.downcast_ref::<super::super::native_server::NativeInferenceError>(),
+                Some(super::super::native_server::NativeInferenceError::Cancelled(msg))
+                    if msg == "request cancelled during prompt prefill"
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(observed_batches.load(Ordering::SeqCst), 1);
+        assert_eq!(engine.last_prefill_batches_executed, 1);
+        assert_eq!(engine.cached_prefix_len(), 0);
+        assert_eq!(engine.kv_stats().seq_len, 0);
+
+        engine.on_prefill_batch_complete = None;
+        let (recovered, _) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "hello world",
+            2,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut noop,
+        )
+        .expect("subsequent generation after mid-prefill cancellation must succeed");
+        assert!(!recovered.token_ids.is_empty());
+    }
+
+    #[test]
+    fn inkling2_matvec_pool_try_new_cleans_up_spawned_workers_on_mid_pool_spawn_error() {
+        struct LiveWorkerGuard(Arc<AtomicUsize>);
+        impl Drop for LiveWorkerGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let live_workers = Arc::new(AtomicUsize::new(0));
+        let live_for_spawner = Arc::clone(&live_workers);
+        let res = MatvecPool::try_new_with_spawner(4, move |worker_idx, name, body| {
+            if worker_idx == 3 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "simulated EAGAIN thread limit on worker 3",
+                ));
+            }
+            let counter = Arc::clone(&live_for_spawner);
+            counter.fetch_add(1, Ordering::SeqCst);
+            thread::Builder::new().name(name).spawn(move || {
+                let _guard = LiveWorkerGuard(counter);
+                body();
+            })
+        });
+
+        let err = match res {
+            Ok(_) => panic!("injected worker 3 spawn failure must return Err"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("3/4") && err.to_string().contains("EAGAIN"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            live_workers.load(Ordering::SeqCst),
+            0,
+            "already-spawned workers 1..=2 must be signaled and joined before try_new returns Err"
+        );
+
+        let live_ok = Arc::new(AtomicUsize::new(0));
+        let live_ok_spawner = Arc::clone(&live_ok);
+        let pool = MatvecPool::try_new_with_spawner(3, move |_idx, name, body| {
+            let counter = Arc::clone(&live_ok_spawner);
+            counter.fetch_add(1, Ordering::SeqCst);
+            thread::Builder::new().name(name).spawn(move || {
+                let _guard = LiveWorkerGuard(counter);
+                body();
+            })
+        })
+        .expect("pool with 3 threads");
+        assert_eq!(live_ok.load(Ordering::SeqCst), 2);
+        drop(pool);
+        assert_eq!(live_ok.load(Ordering::SeqCst), 0);
     }
 }

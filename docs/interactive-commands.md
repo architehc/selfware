@@ -113,7 +113,7 @@ Queue messages to be processed after the current task completes. Messages you ty
 
 | Command | Description |
 |---------|-------------|
-| `/cost` | Show token usage and estimated cost |
+| `/cost` | Show session token usage (with partial/incomplete disclosure when provider `total_tokens` is missing) and provider-reported cost provenance (`PricingProvenance`: exact `PRICING_TABLE_VERSION` catalog IDs only for reference comparisons, never substring guesses or loopback `$0.00` assumptions) |
 | `/memory` | Show memory system statistics |
 | `/last` | Show last tool output (name, duration, status, output) |
 

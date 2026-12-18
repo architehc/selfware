@@ -3,7 +3,7 @@
 Ready-to-paste Play Store listing copy, **Google Play Data Safety Form** exact answers, Content Rating (IARC) guidance, and Play Console Permission Justifications.
 
 > **Application ID:** `design.selfware.substrate`  
-> **Release Version:** `0.9.21` (`versionCode = 921`)  
+> **Release Version:** `0.9.22` (`versionCode = 922`)  
 > **ABI:** `arm64-v8a` (64-bit native Rust `libselfware_mobile.so` with `146` C99 exports + C99 JNI `libselfware_mobile_jni.so` with `146` JNI exports)  
 > **SDK Envelope:** `minSdk = 29` (Android 10+, with API 31+ guard on `SpeechRecognizer.createOnDeviceSpeechRecognizer` and 16 kHz local PCM fallback on API 29–30), `targetSdk = 35` (Android 15)
 
@@ -54,7 +54,7 @@ OPEN & HONEST
 
 ### Release Notes (`<en-US>`, Max 500 characters — 488 used)
 ```text
-Initial release of Selfware v0.9.21 for Android (arm64-v8a, Android 10+ / API 29+):
+Initial release of Selfware v0.9.22 for Android (arm64-v8a, Android 10+ / API 29+):
 • Speak or type to create declarative personal micro-apps with 28 native Material 3 Compose widgets
 • AES-256-GCM encrypted local vault backed by Android StrongBox / Hardware TEE Keystore and one-tap rollback
 • Live Sovereign Privacy Ledger with Android TrafficStats verification (0 B cloud egress under Air-Gap Hard Lock)

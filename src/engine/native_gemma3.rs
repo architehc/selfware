@@ -9490,6 +9490,10 @@ impl NativeCausalModel for NativeGemma3Engine {
         self.kv_stats()
     }
 
+    fn tokenizer(&self) -> Option<&GgufTokenizer> {
+        Some(self.tokenizer())
+    }
+
     fn format_chat_prompt(&self, messages: &[NativeChatMessage], tools: Option<&Value>) -> String {
         format_chat_prompt_for_arch("gemma3", messages, tools)
     }

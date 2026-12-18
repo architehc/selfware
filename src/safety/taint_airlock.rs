@@ -50,7 +50,7 @@ impl TaintKind {
 }
 
 /// Monotonic session taint state persisted across checkpoints and propagated from subagents.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, Eq)]
 #[serde(default)]
 pub struct SessionTaintState {
     /// True once untrusted external network/browser/MCP content entered session context.
@@ -60,6 +60,19 @@ pub struct SessionTaintState {
     /// Deduplicated, bounded list of ingestion origins (capped at [`MAX_TAINT_PROVENANCE`]).
     #[serde(default, deserialize_with = "deserialize_sanitized_provenance")]
     pub provenance: Vec<String>,
+    /// Monotonic per-handle interactive declassification generation (`P0 #3`),
+    /// incremented whenever [`Self::declassify_by_interactive_user`] runs so
+    /// pre-clear [`crate::supervision::SubagentStartSpec`] snapshots can be fenced.
+    #[serde(skip)]
+    declassification_generation: u64,
+}
+
+impl PartialEq for SessionTaintState {
+    fn eq(&self, other: &Self) -> bool {
+        self.untrusted_external_ingested == other.untrusted_external_ingested
+            && self.personal_outside_workspace_ingested == other.personal_outside_workspace_ingested
+            && self.provenance == other.provenance
+    }
 }
 
 fn deserialize_sanitized_provenance<'de, D>(
@@ -102,21 +115,36 @@ impl SessionTaintState {
         self.push_provenance_dedup(clean);
     }
 
+    /// Current monotonic interactive declassification generation on this taint handle (`P0 #3`).
+    pub const fn declassification_generation(&self) -> u64 {
+        self.declassification_generation
+    }
+
+    /// Advance this taint handle's declassification generation to at least `min_generation`.
+    pub fn advance_declassification_generation_to(&mut self, min_generation: u64) {
+        if min_generation > self.declassification_generation {
+            self.declassification_generation = min_generation;
+        }
+    }
+
     /// Monotonically merge taint axes and provenance from a child subagent or persisted checkpoint.
     pub fn merge(&mut self, child: &Self) {
         self.untrusted_external_ingested |= child.untrusted_external_ingested;
         self.personal_outside_workspace_ingested |= child.personal_outside_workspace_ingested;
+        self.advance_declassification_generation_to(child.declassification_generation);
         for entry in &child.provenance {
             let clean = sanitize_provenance_entry(entry, "subagent");
             self.push_provenance_dedup(clean);
         }
     }
 
-    /// Clear all taint bits and provenance upon a genuine interactive foreground user prompt.
+    /// Clear all taint bits and provenance upon a genuine interactive foreground user prompt,
+    /// advancing [`Self::declassification_generation`] so stale pending subagent specs are fenced.
     pub fn declassify_by_interactive_user(&mut self) {
         self.untrusted_external_ingested = false;
         self.personal_outside_workspace_ingested = false;
         self.provenance.clear();
+        self.declassification_generation = self.declassification_generation.saturating_add(1);
     }
 
     fn push_provenance_dedup(&mut self, entry: String) {

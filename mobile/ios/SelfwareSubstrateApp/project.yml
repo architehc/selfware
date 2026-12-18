@@ -15,7 +15,7 @@ settings:
   base:
     SWIFT_VERSION: "5.9"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-    MARKETING_VERSION: "0.9.21"
+    MARKETING_VERSION: "0.9.22"
     CURRENT_PROJECT_VERSION: "1"
     "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
 
@@ -72,7 +72,7 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.9"
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-        MARKETING_VERSION: "0.9.21"
+        MARKETING_VERSION: "0.9.22"
         INFOPLIST_FILE: Info.plist
         GENERATE_INFOPLIST_FILE: false
         SUPPORTS_MACCATALYST: false
@@ -120,7 +120,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: design.selfware.substrate.tests
         SWIFT_VERSION: "5.9"
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-        MARKETING_VERSION: "0.9.21"
+        MARKETING_VERSION: "0.9.22"
         GENERATE_INFOPLIST_FILE: true
         CODE_SIGN_STYLE: Automatic
         ENABLE_USER_SCRIPT_SANDBOXING: false
@@ -141,7 +141,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: design.selfware.substrate.uitests
         SWIFT_VERSION: "5.9"
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-        MARKETING_VERSION: "0.9.21"
+        MARKETING_VERSION: "0.9.22"
         GENERATE_INFOPLIST_FILE: true
         CODE_SIGN_STYLE: Automatic
         ENABLE_USER_SCRIPT_SANDBOXING: false
@@ -162,7 +162,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: design.selfware.substrate.realdeviceuitests
         SWIFT_VERSION: "5.9"
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-        MARKETING_VERSION: "0.9.21"
+        MARKETING_VERSION: "0.9.22"
         GENERATE_INFOPLIST_FILE: true
         CODE_SIGN_STYLE: Automatic
         ENABLE_USER_SCRIPT_SANDBOXING: false

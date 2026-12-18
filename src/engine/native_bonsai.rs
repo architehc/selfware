@@ -5223,6 +5223,10 @@ impl NativeCausalModel for NativeBonsaiEngine {
         self.config.max_context
     }
 
+    fn tokenizer(&self) -> Option<&GgufTokenizer> {
+        Some(&self.tokenizer)
+    }
+
     fn measured_max_context(&self) -> Option<usize> {
         self.config
             .context_length_train
@@ -6092,26 +6096,47 @@ fn gdn_recurrent_step(
     }
 
     let heads_per_chunk = num_v_heads.div_ceil(threads);
+    let mut chunks = Vec::with_capacity(threads);
+    let mut s_rem = state_all;
+    let mut y_rem = gdn_out;
+    let mut start_vh = 0usize;
+    while start_vh < num_v_heads {
+        let chunk_heads = (num_v_heads - start_vh).min(heads_per_chunk);
+        let (s_chunk, s_rest) = s_rem.split_at_mut(chunk_heads * head_mat_len);
+        let (y_chunk, y_rest) = y_rem.split_at_mut(chunk_heads * head_v_dim);
+        s_rem = s_rest;
+        y_rem = y_rest;
+        chunks.push(std::sync::Mutex::new(Some((
+            start_vh,
+            chunk_heads,
+            s_chunk,
+            y_chunk,
+        ))));
+        start_vh += chunk_heads;
+    }
     std::thread::scope(|scope| {
-        let mut s_rem = state_all;
-        let mut y_rem = gdn_out;
-        let mut start_vh = 0usize;
-        while start_vh < num_v_heads {
-            let chunk_heads = (num_v_heads - start_vh).min(heads_per_chunk);
-            let (s_chunk, s_rest) = s_rem.split_at_mut(chunk_heads * head_mat_len);
-            let (y_chunk, y_rest) = y_rem.split_at_mut(chunk_heads * head_v_dim);
-            s_rem = s_rest;
-            y_rem = y_rest;
-            let base_vh = start_vh;
-            start_vh += chunk_heads;
-            scope.spawn(move || {
-                for local in 0..chunk_heads {
-                    let vh = base_vh + local;
-                    let s_head = &mut s_chunk[local * head_mat_len..(local + 1) * head_mat_len];
-                    let y_head = &mut y_chunk[local * head_v_dim..(local + 1) * head_v_dim];
-                    run_head(vh, s_head, y_head);
+        for slot in &chunks {
+            let run_slot = || {
+                if let Some((base_vh, chunk_heads, s_chunk, y_chunk)) = slot
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .take()
+                {
+                    for local in 0..chunk_heads {
+                        let vh = base_vh + local;
+                        let s_head = &mut s_chunk[local * head_mat_len..(local + 1) * head_mat_len];
+                        let y_head = &mut y_chunk[local * head_v_dim..(local + 1) * head_v_dim];
+                        run_head(vh, s_head, y_head);
+                    }
                 }
-            });
+            };
+            if std::thread::Builder::new()
+                .name("selfware-bonsai-gdn".to_string())
+                .spawn_scoped(scope, run_slot)
+                .is_err()
+            {
+                run_slot();
+            }
         }
     });
 }

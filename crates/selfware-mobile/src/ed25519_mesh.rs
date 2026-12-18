@@ -444,6 +444,326 @@ pub fn build_biometric_assertion_transcript(
     )
 }
 
+/// Explicit TOCTOU verification scope reported by desktop `DeviceMeshHub` on remote
+/// approval cards and `POST /api/mesh/approvals/:id/decide` acknowledgments (`P1 #7b`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshApprovalToctouMode {
+    /// Desktop `WorkspaceFileRevalidator` re-read all target files via `O_NOFOLLOW` under the commit lock.
+    WorkspaceFiles,
+    /// Desktop closure / shell workspace baseline revalidator verified the staged digest at decision time.
+    Closure,
+    /// No TOCTOU revalidator ran or verification failed.
+    #[default]
+    None,
+}
+
+impl MeshApprovalToctouMode {
+    /// Canonical wire string (`"workspace_files"`, `"closure"`, or `"none"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkspaceFiles => "workspace_files",
+            Self::Closure => "closure",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Verified desktop `POST /api/mesh/approvals/:id/decide` acknowledgment parsed on mobile (`P1 #7b`).
+///
+/// Accepts both `"workspace_files"` and `"closure"` TOCTOU modes honestly (guaranteeing
+/// `workspace_toctou_verified == false` when `toctou_mode == MeshApprovalToctouMode::Closure`)
+/// as well as idempotent network-retry reconciliations (`idempotent_replay == true`), while
+/// rejecting `"none"` or `toctou_verified == false`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedMeshApprovalDecisionAck {
+    /// Terminal card status (`"decided"`).
+    pub status: String,
+    /// `true` when the response reconciled a duplicate `/decide` network retry from the same live device.
+    pub idempotent_replay: bool,
+    /// Decided `approval_id`.
+    pub approval_id: String,
+    /// Canonical decision (`"once"` or `"deny"`).
+    pub decision: String,
+    /// Canonical desktop permission answer (`"once"` or `"deny"`).
+    pub permission_answer: String,
+    /// Lowercase 64-char `SHA-256` payload digest verified at decision commit time.
+    pub payload_sha256: String,
+    /// Explicit TOCTOU verification scope (`WorkspaceFiles` or `Closure`; `None` is rejected).
+    pub toctou_mode: MeshApprovalToctouMode,
+    /// Always `true` on a verified acknowledgment (`WorkspaceFiles` OR `Closure` verified clean).
+    pub toctou_verified: bool,
+    /// `true` ONLY when `toctou_mode == MeshApprovalToctouMode::WorkspaceFiles`.
+    pub workspace_toctou_verified: bool,
+    /// `true` when `toctou_mode == MeshApprovalToctouMode::Closure` (or closure also verified).
+    pub closure_toctou_verified: bool,
+    /// Desktop verified the P-256 hardware biometric signature over the challenge nonce.
+    pub biometric_verified: bool,
+    /// Desktop verified enrolled platform hardware attestation against its active trust store.
+    pub hardware_attestation_verified: bool,
+    /// Paired `device_id` recorded as the decision signer.
+    pub decided_by_device_id: String,
+    /// Authoritative desktop commit timestamp in Unix milliseconds (preserved across idempotent replays).
+    pub server_commit_timestamp_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct RawPendingCardModeWire {
+    #[serde(default)]
+    toctou_mode: Option<String>,
+}
+
+/// Parse the advertised [`MeshApprovalToctouMode`] from a polled `PendingApprovalCard` JSON object.
+pub fn parse_mesh_pending_approval_card_toctou_mode(
+    card_json: &str,
+) -> Result<MeshApprovalToctouMode, String> {
+    let parsed: RawPendingCardModeWire = serde_json::from_str(card_json)
+        .map_err(|e| format!("invalid PendingApprovalCard JSON: {e}"))?;
+    match parsed
+        .toctou_mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("") | Some("none") => Ok(MeshApprovalToctouMode::None),
+        Some("workspace_files") => Ok(MeshApprovalToctouMode::WorkspaceFiles),
+        Some("closure") => Ok(MeshApprovalToctouMode::Closure),
+        Some(other) => Err(format!("unknown PendingApprovalCard toctou_mode '{other}'")),
+    }
+}
+
+#[derive(Deserialize)]
+struct RawDecideAckWire {
+    status: String,
+    #[serde(default)]
+    idempotent_replay: bool,
+    approval_id: String,
+    decision: String,
+    #[serde(default)]
+    permission_answer: Option<String>,
+    payload_sha256: String,
+    #[serde(default)]
+    toctou_mode: Option<String>,
+    toctou_verified: bool,
+    #[serde(default)]
+    workspace_toctou_verified: Option<bool>,
+    #[serde(default)]
+    closure_toctou_verified: Option<bool>,
+    #[serde(default)]
+    biometric_verified: bool,
+    #[serde(default)]
+    hardware_attestation_verified: bool,
+    decided_by_device_id: String,
+    #[serde(default)]
+    server_commit_timestamp_ms: Option<u64>,
+    #[serde(default)]
+    decided_at_ms: Option<u64>,
+    #[serde(default)]
+    cloud_bytes_sent: u64,
+}
+
+/// Parse and verify a desktop `POST /api/mesh/approvals/:id/decide` JSON response (`P1 #7b`).
+///
+/// Enforces:
+/// - `status == "decided"`, `cloud_bytes_sent == 0`, `biometric_verified == true`, and
+///   `hardware_attestation_verified == true`.
+/// - `toctou_mode` is `"workspace_files"` or `"closure"` (rejecting `"none"` or unknown modes)
+///   and `toctou_verified == true`.
+/// - Honest verification scope: `"workspace_files"` requires `workspace_toctou_verified == true`,
+///   whereas `"closure"` requires `closure_toctou_verified == true` and strictly
+///   `workspace_toctou_verified == false` (never claiming workspace file verification for a closure).
+/// - Optional caller-pinned `expected_approval_id`, `expected_device_id`, `expected_decision`, and
+///   `expected_payload_sha256` match in constant time (`ct_eq` for digest), supporting both initial
+///   commits and `"idempotent_replay": true` network-retry reconciliations.
+pub fn parse_and_verify_mesh_decide_response(
+    response_json: &str,
+    expected_approval_id: Option<&str>,
+    expected_device_id: Option<&str>,
+    expected_decision: Option<&str>,
+    expected_payload_sha256: Option<&str>,
+) -> Result<VerifiedMeshApprovalDecisionAck, String> {
+    let wire: RawDecideAckWire = serde_json::from_str(response_json)
+        .map_err(|e| format!("invalid /decide response JSON: {e}"))?;
+
+    if wire.status.trim() != "decided" {
+        return Err(format!(
+            "expected /decide response status 'decided', got '{}'",
+            wire.status.trim()
+        ));
+    }
+    if wire.cloud_bytes_sent != 0 {
+        return Err(format!(
+            "zero-cloud invariant violated in /decide response: cloud_bytes_sent={}",
+            wire.cloud_bytes_sent
+        ));
+    }
+    if !wire.biometric_verified || !wire.hardware_attestation_verified {
+        return Err(
+            "/decide response missing verified hardware biometric attestation flags".to_string(),
+        );
+    }
+
+    let closure_flag = wire.closure_toctou_verified.unwrap_or(false);
+    let mode = match wire
+        .toctou_mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("workspace_files") => MeshApprovalToctouMode::WorkspaceFiles,
+        Some("closure") => MeshApprovalToctouMode::Closure,
+        Some("none") => MeshApprovalToctouMode::None,
+        Some(other) => {
+            return Err(format!("unsupported /decide toctou_mode '{other}'"));
+        }
+        None => {
+            if wire.workspace_toctou_verified == Some(true)
+                || (wire.toctou_verified && !closure_flag)
+            {
+                MeshApprovalToctouMode::WorkspaceFiles
+            } else if closure_flag {
+                MeshApprovalToctouMode::Closure
+            } else {
+                MeshApprovalToctouMode::None
+            }
+        }
+    };
+
+    if mode == MeshApprovalToctouMode::None {
+        return Err(
+            "/decide response reported toctou_mode 'none': refusing unverified decision"
+                .to_string(),
+        );
+    }
+    if !wire.toctou_verified {
+        return Err("/decide response reported toctou_verified == false".to_string());
+    }
+
+    let (workspace_verified, closure_verified) = match mode {
+        MeshApprovalToctouMode::WorkspaceFiles => {
+            let ws_ok = wire.workspace_toctou_verified.unwrap_or(true);
+            if !ws_ok {
+                return Err(
+                    "/decide response toctou_mode 'workspace_files' requires workspace_toctou_verified == true"
+                        .to_string(),
+                );
+            }
+            (true, closure_flag)
+        }
+        MeshApprovalToctouMode::Closure => {
+            if wire.workspace_toctou_verified == Some(true) {
+                return Err(
+                    "dishonest /decide response: toctou_mode 'closure' must not claim workspace_toctou_verified == true"
+                        .to_string(),
+                );
+            }
+            if !closure_flag {
+                return Err(
+                    "/decide response toctou_mode 'closure' requires closure_toctou_verified == true"
+                        .to_string(),
+                );
+            }
+            (false, true)
+        }
+        MeshApprovalToctouMode::None => unreachable!("rejected above"),
+    };
+
+    let approval_id = wire.approval_id.trim().to_string();
+    if let Some(exp_id) = expected_approval_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if approval_id != exp_id {
+            return Err(format!(
+                "/decide response approval_id '{approval_id}' mismatches expected '{exp_id}'"
+            ));
+        }
+    }
+
+    let decided_by = wire.decided_by_device_id.trim().to_string();
+    if let Some(exp_dev) = expected_device_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if decided_by != exp_dev {
+            return Err(format!(
+                "/decide response decided_by_device_id '{decided_by}' mismatches expected '{exp_dev}'"
+            ));
+        }
+    }
+
+    let decision = match wire.decision.trim().to_ascii_lowercase().as_str() {
+        "once" | "approve_once" => "once".to_string(),
+        "deny" | "reject" => "deny".to_string(),
+        other => {
+            return Err(format!(
+                "invalid /decide response decision '{other}' (expected 'once' or 'deny')"
+            ))
+        }
+    };
+    let permission_answer = match wire.permission_answer.as_deref() {
+        Some(ans) => {
+            let norm = ans.trim().to_ascii_lowercase();
+            if norm != decision {
+                return Err(format!(
+                    "/decide response permission_answer '{norm}' mismatches decision '{decision}'"
+                ));
+            }
+            norm
+        }
+        None => decision.clone(),
+    };
+    if let Some(exp_dec) = expected_decision.map(str::trim).filter(|s| !s.is_empty()) {
+        let exp_lower = exp_dec.to_ascii_lowercase();
+        let exp_norm = match exp_lower.as_str() {
+            "once" | "approve_once" => "once",
+            "deny" | "reject" => "deny",
+            other => other,
+        };
+        if decision != exp_norm {
+            return Err(format!(
+                "/decide response decision '{decision}' mismatches expected '{exp_norm}'"
+            ));
+        }
+    }
+
+    let payload_bytes = hex_decode_exact::<32>(&wire.payload_sha256)
+        .map_err(|e| format!("invalid /decide payload_sha256: {e}"))?;
+    let payload_sha256 = hex_encode(&payload_bytes);
+    if let Some(exp_sha) = expected_payload_sha256
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        if !ct_eq(payload_sha256.as_bytes(), exp_sha.as_bytes()) {
+            return Err(
+                "/decide response payload_sha256 mismatches expected staged digest".to_string(),
+            );
+        }
+    }
+
+    let server_commit_ts = wire
+        .server_commit_timestamp_ms
+        .or(wire.decided_at_ms)
+        .filter(|&ts| ts > 0)
+        .ok_or_else(|| {
+            "/decide response missing non-zero server_commit_timestamp_ms".to_string()
+        })?;
+
+    Ok(VerifiedMeshApprovalDecisionAck {
+        status: "decided".to_string(),
+        idempotent_replay: wire.idempotent_replay,
+        approval_id,
+        decision,
+        permission_answer,
+        payload_sha256,
+        toctou_mode: mode,
+        toctou_verified: true,
+        workspace_toctou_verified: workspace_verified,
+        closure_toctou_verified: closure_verified,
+        biometric_verified: true,
+        hardware_attestation_verified: true,
+        decided_by_device_id: decided_by,
+        server_commit_timestamp_ms: server_commit_ts,
+    })
+}
+
 const MASK51: u64 = (1u64 << 51) - 1;
 
 #[derive(Clone, Copy)]

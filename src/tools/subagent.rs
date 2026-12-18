@@ -43,15 +43,18 @@ impl Default for SubagentTool {
     fn default() -> Self {
         let config = Config::default();
         let max_depth = config.agent.max_subagent_depth;
+        let supervisor = Arc::new(RunSupervisor::new());
         let initial_taint = current_inherited_subagent_taint().unwrap_or_default();
+        let session_taint = Arc::new(SyncRwLock::new(initial_taint));
+        supervisor.register_parent_taint_handle(&session_taint);
         Self {
-            supervisor: Arc::new(RunSupervisor::new()),
+            supervisor,
             config,
             depth: 0,
             max_depth,
             workspace_root: WorkspaceRoot::follow_process_cwd(),
             parent_id: None,
-            session_taint: Arc::new(SyncRwLock::new(initial_taint)),
+            session_taint,
         }
     }
 }
@@ -69,6 +72,10 @@ impl SubagentTool {
     ) -> Self {
         let mut initial_taint = current_inherited_subagent_taint().unwrap_or_default();
         initial_taint.merge(&supervisor.recorded_session_taint());
+        initial_taint
+            .advance_declassification_generation_to(supervisor.declassification_generation());
+        let session_taint = Arc::new(SyncRwLock::new(initial_taint));
+        supervisor.register_parent_taint_handle(&session_taint);
         Self {
             supervisor,
             config,
@@ -76,7 +83,7 @@ impl SubagentTool {
             max_depth,
             workspace_root,
             parent_id,
-            session_taint: Arc::new(SyncRwLock::new(initial_taint)),
+            session_taint,
         }
     }
 
@@ -94,8 +101,43 @@ impl SubagentTool {
                     .merge(&inherited);
             }
         }
+        self.supervisor.register_parent_taint_handle(&session_taint);
         self.session_taint = session_taint;
         self
+    }
+
+    /// Snapshot the effective `SessionTaintState` and live parent taint handle's
+    /// `declassification_generation` atomically (`P0 #3a`).
+    pub fn snapshot_taint_and_generation(&self) -> (SessionTaintState, u64) {
+        let handle_snap = self
+            .session_taint
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let captured_gen = handle_snap.declassification_generation();
+        let mut effective = handle_snap;
+        effective.merge(&self.supervisor.recorded_session_taint());
+        if let Some(active) = current_inherited_subagent_taint() {
+            effective.merge(&active);
+        }
+        (effective, captured_gen)
+    }
+
+    /// Construct a [`SubagentStartSpec`] seeded with this tool's live `session_taint`
+    /// and `captured_taint_generation` (`P0 #3a`).
+    pub fn build_start_spec(&self, task: impl Into<String>) -> SubagentStartSpec {
+        let child_depth = self.depth.saturating_add(1);
+        let (effective_taint, captured_gen) = self.snapshot_taint_and_generation();
+        let mut spec = SubagentStartSpec::new(task, self.config.clone())
+            .with_depth(child_depth, self.max_depth)
+            .with_workspace_root(self.effective_workspace_root())
+            .with_captured_taint_generation(captured_gen)
+            .with_session_taint(effective_taint)
+            .with_parent_taint_sink(Arc::clone(&self.session_taint));
+        if let Some(pid) = self.parent_id {
+            spec = spec.with_parent_id(pid);
+        }
+        spec
     }
 
     /// Seed an initial `SessionTaintState` snapshot onto this `SubagentTool`.
@@ -495,12 +537,14 @@ impl Tool for SubagentTool {
                     }
                     Some(_) => anyhow::bail!("'model_profile' must be a string"),
                 };
+                let (effective_taint, captured_gen) = self.snapshot_taint_and_generation();
                 let mut spec = SubagentStartSpec::new(task, self.config.clone())
                     .with_depth(child_depth, self.max_depth)
                     .with_read_only(read_only)
                     .with_workspace_root(effective_root)
                     .with_tier_opt(tier)
-                    .with_session_taint(self.session_taint())
+                    .with_captured_taint_generation(captured_gen)
+                    .with_session_taint(effective_taint)
                     .with_parent_taint_sink(Arc::clone(&self.session_taint));
                 if let Some(mp) = model_profile {
                     spec = spec.with_model_profile(mp);
@@ -968,6 +1012,68 @@ mod tier_and_taint_schema_tests {
         let _ = sup
             .wait_result(&child_a, Some(Duration::from_secs(2)))
             .await;
+    }
+
+    #[tokio::test]
+    async fn subagent_tool_spec_captured_before_taint_clear_is_rejected_without_resurrecting_taint()
+    {
+        use crate::supervision::run_supervisor::StaleSubagentTaintGenerationError;
+
+        let sup = Arc::new(RunSupervisor::new());
+        let parent_taint = Arc::new(SyncRwLock::new(SessionTaintState::default()));
+        parent_taint.write().unwrap().mark(
+            TaintKind::PersonalOutsideWorkspaceIngested,
+            "file_read(/Users/alice/private.key)",
+        );
+
+        let tool = SubagentTool::with_runtime(
+            Arc::clone(&sup),
+            Config::default(),
+            0,
+            2,
+            WorkspaceRoot::follow_process_cwd(),
+            None,
+        )
+        .with_session_taint_handle(Arc::clone(&parent_taint));
+
+        // 1. Build a `SubagentStartSpec` via `SubagentTool` at generation `g = 0` while tainted.
+        let pending_spec = tool.build_start_spec("inspect workspace");
+        assert_eq!(pending_spec.captured_taint_generation, 0);
+        assert!(pending_spec.session_taint.is_tainted());
+
+        // 2. Foreground interactive `/taint clear` runs (`g = 0 -> g + 1 = 1`).
+        sup.declassify_session_taint_by_interactive_user();
+        assert_eq!(sup.declassification_generation(), 1);
+        assert!(!parent_taint.read().unwrap().is_tainted());
+        assert_eq!(
+            parent_taint.read().unwrap().declassification_generation(),
+            1
+        );
+        assert!(!tool.session_taint().is_tainted());
+
+        // 3. Spawning the pre-clear `pending_spec` MUST fail closed before telemetry or cell registration.
+        let err = sup.start_subagent(pending_spec).await.expect_err(
+            "stale SubagentTool spec from generation 0 must be rejected at generation 1",
+        );
+        let stale_err = err
+            .downcast_ref::<StaleSubagentTaintGenerationError>()
+            .expect("must return typed StaleSubagentTaintGenerationError");
+        assert_eq!(stale_err.captured_generation, 0);
+        assert_eq!(stale_err.current_generation, 1);
+        assert!(stale_err.carries_taint);
+        assert!(sup.list().await.is_empty());
+        assert_eq!(sup.active_running_count(), 0);
+        assert!(!parent_taint.read().unwrap().is_tainted());
+        assert!(!sup.recorded_session_taint().is_tainted());
+
+        // 4. A fresh post-clear spec built from `tool` now captures generation `1` and validates cleanly.
+        let post_clear_spec = tool.build_start_spec("clean post-clear task");
+        assert_eq!(post_clear_spec.captured_taint_generation, 1);
+        assert!(!post_clear_spec.session_taint.is_tainted());
+        assert_eq!(
+            sup.validate_subagent_spec_taint_generation(&post_clear_spec),
+            Ok(1)
+        );
     }
 }
 

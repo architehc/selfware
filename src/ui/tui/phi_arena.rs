@@ -267,7 +267,9 @@ impl PhiArenaPane {
                 };
                 let emo = if self.boss.failed_runs > 0 {
                     "error"
-                } else if self.boss.current_hp > 0 {
+                } else if self.boss.trust_state == "degraded" {
+                    "guard"
+                } else if self.boss.current_hp > 0 || self.boss.trust_state == "warning" {
                     "skeptical"
                 } else {
                     "curious"
@@ -284,7 +286,11 @@ impl PhiArenaPane {
                     "Boss: {} ({}/{} HP) · Quests: {}",
                     self.boss.boss_name, self.boss.current_hp, self.boss.max_hp, quests
                 );
-                let emo = if self.boss.current_hp > 0 {
+                let emo = if self.boss.failed_runs > 0 {
+                    "error"
+                } else if self.boss.trust_state == "degraded" {
+                    "guard"
+                } else if self.boss.current_hp > 0 || self.boss.trust_state == "warning" {
                     "skeptical"
                 } else {
                     "analytical"
@@ -337,8 +343,9 @@ impl PhiArenaPane {
             KeyCode::Char(c @ ('1' | '2' | '3')) => {
                 let drill = self.active_drill.take()?;
                 let choice = (c as usize) - ('1' as usize);
-                let is_formal =
-                    drill.symbol_name.starts_with("PA") || drill.symbol_name.starts_with("PT");
+                let is_formal = drill.symbol_name.starts_with("PA")
+                    || drill.symbol_name.starts_with("PT")
+                    || drill.symbol_name.starts_with("W");
                 if choice == drill.correct_index {
                     let xp_bonus = if is_formal { 50 } else { 35 };
                     self.drill_damage += 50;
@@ -453,8 +460,8 @@ pub fn compact_fox_status_badge(emotion: &str, frame_tick: usize) -> String {
             "working" | "pouncing" => "◉.◉",
             "scouting" => "◎.◎",
             "analytical" => "◈.◉",
-            "skeptical" => "¬.o",
-            "guard" => "o.¬",
+            "skeptical" | "unimpressed" | "warning" => "¬.o",
+            "guard" | "degraded" => "o.¬",
             "shield" => "Ѻ.Ѻ",
             "error" => ">.<",
             "god_mode" => "✦.✦",
@@ -522,13 +529,13 @@ pub fn render_fox_sprite_lines(
             "◈ _ ◉",
             "/\\_/\\",
         ),
-        "skeptical" => (
+        "skeptical" | "unimpressed" | "warning" => (
             Color::Rgb(251, 146, 60),
             "SKEPTICAL · DEBT RISING",
             "¬ . o",
             "/\\_/˜",
         ),
-        "guard" => (
+        "guard" | "degraded" => (
             Color::Rgb(217, 119, 6),
             "GUARD · UNCERTAIN EVIDENCE",
             "o . ¬",
@@ -1212,5 +1219,41 @@ mod tests {
             "TUI drill hit must preserve concurrent Web XP via update_arena_profile_locked"
         );
         assert_eq!(pane.profile.drills_completed, 1 + 2 + 1);
+    }
+
+    #[test]
+    fn tui_arena_preserves_warning_fleet_badges_and_grades_w4_formal_drill() {
+        for warning_emo in ["warning", "unimpressed", "skeptical"] {
+            let badge = compact_fox_status_badge(warning_emo, 1);
+            assert!(
+                badge.contains("¬.o"),
+                "warning emotion `{warning_emo}` must not collapse to curious o.o badge: {badge}"
+            );
+            let sprite: String = render_fox_sprite_lines(warning_emo, 1, Viseme::Rest, false, None)
+                .iter()
+                .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+                .collect();
+            assert!(
+                sprite.contains("SKEPTICAL"),
+                "warning emotion `{warning_emo}` must render SKEPTICAL sprite: {sprite}"
+            );
+        }
+        let degraded_badge = compact_fox_status_badge("degraded", 1);
+        assert!(degraded_badge.contains("o.¬"), "{degraded_badge}");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut pane = PhiArenaPane::new(dir.path().to_path_buf());
+        let w4_seed = crate::phi::arena::find_formal_drill_seed("W4").expect("W4 drill seed");
+        pane.drill_seed = w4_seed;
+        pane.on_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        let w4_drill = pane.active_drill.clone().expect("W4 drill active");
+        assert!(w4_drill.symbol_name.starts_with("W4:"));
+        let ch = char::from_digit((w4_drill.correct_index + 1) as u32, 10).unwrap();
+        pane.on_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        assert_eq!(pane.profile.xp, 50);
+        assert!(pane
+            .profile
+            .achievements
+            .contains(&"formal_sentinel".to_string()));
     }
 }

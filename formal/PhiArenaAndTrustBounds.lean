@@ -3165,11 +3165,24 @@ def retryBackoffSecs (delaySecs : Nat) (exponential : Bool) (attempt : Nat) : Na
   let raw := if exponential then delaySecs * (2 ^ (attempt - 1)) else delaySecs
   Nat.min raw 60
 
-/-- Checkpoint resume decision in `src/orchestration/workflows.rs` (lines 1986-2025):
-    a step is skipped via checkpoint resume iff a checkpoint is present, the stored fingerprint
-    matches the current step definition, and the stored result status is `Completed`. -/
+/-- Checkpoint resume decision in `src/orchestration/workflows.rs` (`try_skip_resumed_step`)
+    and `src/orchestration/workflows/checkpoint.rs` (`step_effective_resume_fingerprint`):
+    a step is skipped via checkpoint `--resume` iff a checkpoint is present, `fingerprintMatches`
+    holds (binding step definition hash, sub-workflow tree digest, effective workflow/step input
+    & referenced-variable SHA-256 digest, ordered upstream `depends_on` output hashes, and
+    `!upstream_invalidated`), and the stored result status is `Completed`, while preserving
+    cumulative token, tool-call, and wall-clock budgets across resumed segments. -/
 def shouldResumeSkipStep (hasCheckpoint fingerprintMatches : Bool) (savedStatus : WorkflowStepStatusKind) : Bool :=
   hasCheckpoint && fingerprintMatches && (savedStatus == .completed)
+
+/-- Expanded effective-input & transitive-upstream resume predicate refining `shouldResumeSkipStep`. -/
+def shouldResumeSkipStepEffective
+    (hasCheckpoint workflowInputsMatch effectiveFpMatches upstreamInvalidated : Bool)
+    (savedStatus : WorkflowStepStatusKind) : Bool :=
+  shouldResumeSkipStep
+    hasCheckpoint
+    (workflowInputsMatch && effectiveFpMatches && !upstreamInvalidated)
+    savedStatus
 
 theorem plan_mode_planning_blocks_mutating_tools :
     planModeToolAllowed .planning false = false ∧
@@ -3201,6 +3214,14 @@ theorem checkpoint_resume_requires_matching_fingerprint_and_completed (hasCp fpM
     shouldResumeSkipStep hasCp fpMatch st = true ↔
       (hasCp = true ∧ fpMatch = true ∧ st = .completed) := by
   cases hasCp <;> cases fpMatch <;> cases st <;> decide
+
+theorem checkpoint_resume_invalidates_changed_inputs_or_upstream
+    (hasCp wfInMatch effFpMatch upInv : Bool) (st : WorkflowStepStatusKind) :
+    (shouldResumeSkipStepEffective hasCp wfInMatch effFpMatch upInv st = true ↔
+      (hasCp = true ∧ wfInMatch = true ∧ effFpMatch = true ∧ upInv = false ∧ st = .completed)) ∧
+    shouldResumeSkipStepEffective hasCp false effFpMatch upInv st = false ∧
+    shouldResumeSkipStepEffective hasCp wfInMatch effFpMatch true st = false := by
+  cases hasCp <;> cases wfInMatch <;> cases effFpMatch <;> cases upInv <;> cases st <;> decide
 
 /-! ## PA37: `agent::verification_scope` & `agent::preexisting_failure` Completion Gate & Failure Attribution Lattice (`src/agent/verification_scope.rs`, `src/agent/preexisting_failure.rs`) -/
 

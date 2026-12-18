@@ -518,8 +518,15 @@ class TestEvalLocalModelsCohort(unittest.TestCase):
             rows = [
                 {
                     "id": cid,
-                    "ready": False if rec == "openrouter-free" else (cid == rec or cid == "boot-assistant"),
-                    "ram_ok": False if rec == "openrouter-free" else (cid == rec or cid == "boot-assistant"),
+                    "projected_fit": False
+                    if rec == "openrouter-free"
+                    else (cid == rec or cid == "boot-assistant"),
+                    "authorized_fit": False,
+                    "ready": False,
+                    "ram_ok": False
+                    if rec == "openrouter-free"
+                    else (cid == rec or cid == "boot-assistant"),
+                    "disk_ok": True,
                 }
                 for cid in cohort_ids
             ]
@@ -536,13 +543,29 @@ class TestEvalLocalModelsCohort(unittest.TestCase):
         )
         self.assertTrue(matrix_ok, f"unexpected failures: {matrix_failures}")
 
+        # Simulated hardware claiming `ready=True` or `authorized_fit=True` MUST fail closed (P1 #6a)!
+        def overclaiming_ready_runner(cmd: list[str], sim_json: str) -> dict[str, Any]:
+            res = consistent_runner(cmd, sim_json)
+            if "fit" in cmd and res["recommended_model_id"] == "inkling-2-mini-gsq-rco-q2k-xl":
+                for row in res["cohort"]:
+                    if row["id"] == "inkling-2-mini-gsq-rco-q2k-xl":
+                        row["ready"] = True
+                        row["authorized_fit"] = True
+            return res
+
+        over_ok, over_failures = self.mod.run_hardware_matrix_check(
+            Path("/usr/local/bin/selfware"), cli_runner=overclaiming_ready_runner
+        )
+        self.assertFalse(over_ok)
+        self.assertTrue(any("authorized_fit/ready=True" in f for f in over_failures))
+
         # Now simulate the old discrete-GPU host-RAM contradiction on 12GB RTX 3060 + 7GB RAM -> MUST fail!
         def contradictory_runner(cmd: list[str], sim_json: str) -> dict[str, Any]:
             res = consistent_runner(cmd, sim_json)
             if "fit" in cmd and res["recommended_model_id"] == "inkling-2-mini-gsq-rco-q2k-xl":
                 for row in res["cohort"]:
                     if row["id"] == "inkling-2-mini-gsq-rco-q2k-xl":
-                        row["ready"] = False
+                        row["projected_fit"] = False
                         row["ram_ok"] = False
             return res
 
@@ -552,13 +575,13 @@ class TestEvalLocalModelsCohort(unittest.TestCase):
         self.assertFalse(bad_ok)
         self.assertTrue(any("CONTRADICTION" in f for f in bad_failures))
 
-        # Simulate unmeasured disk (`disk_ok=False` -> `ready=False`) -> MUST fail matrix check!
+        # Simulate unmeasured disk (`disk_ok=False` -> `projected_fit=False`) -> MUST fail matrix check!
         def unmeasured_disk_runner(cmd: list[str], sim_json: str) -> dict[str, Any]:
             res = consistent_runner(cmd, sim_json)
             if "fit" in cmd and res["recommended_model_id"] != "openrouter-free":
                 for row in res["cohort"]:
                     row["disk_ok"] = False
-                    row["ready"] = False
+                    row["projected_fit"] = False
             return res
 
         disk_ok, disk_failures = self.mod.run_hardware_matrix_check(

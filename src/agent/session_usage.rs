@@ -11,6 +11,8 @@
 //! main-loop share measured at the same call sites that feed the stream
 //! usage display.
 
+pub use crate::api::usage::{PricingProvenance, PRICING_TABLE_VERSION};
+
 /// One task's measured usage, read from the same accumulators as
 /// `RunSummary::total_tokens` / `RunSummary::cost_usd`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -40,6 +42,10 @@ pub(crate) struct SessionUsage {
     pub unmetered_attempts: usize,
     /// Tasks that consumed tokens.
     pub tasks: usize,
+    /// True strictly when every token-consuming task in the session had complete,
+    /// reconciled provider-reported token counts (including positive `total_tokens`)
+    /// with zero fallback estimates.
+    pub usage_complete: bool,
     /// True when any folded task included tokenizer fallback estimates instead
     /// of complete provider-reported token counts.
     pub has_estimated_fallback: bool,
@@ -56,6 +62,7 @@ impl Default for SessionUsage {
             cost_complete: true,
             unmetered_attempts: 0,
             tasks: 0,
+            usage_complete: true,
             has_estimated_fallback: false,
         }
     }
@@ -88,13 +95,41 @@ impl SessionUsage {
         &self,
         task: &TaskUsage,
         task_has_estimated_fallback: bool,
+        endpoint: &str,
+    ) -> Self {
+        self.with_task_and_coverage(
+            task,
+            crate::api::usage::UsageCoverage::all(),
+            task_has_estimated_fallback,
+            endpoint,
+        )
+    }
+
+    /// Fold one task's usage and explicit wire field coverage into the session totals.
+    ///
+    /// Marks `usage_complete = false` whenever `total_tokens` was omitted/zero on a
+    /// token-consuming task, `total_tokens < prompt_tokens + completion_tokens`,
+    /// `!coverage.is_complete()`, or fallback estimates contributed — never fabricating
+    /// a provider-reported complete total from `prompt_tokens + completion_tokens`.
+    pub(crate) fn with_task_and_coverage(
+        &self,
+        task: &TaskUsage,
+        coverage: crate::api::usage::UsageCoverage,
+        task_has_estimated_fallback: bool,
         _endpoint: &str,
     ) -> Self {
         let cost_usd = match (self.cost_usd, task.cost_usd) {
             (None, None) => None,
             (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
         };
-        let used = task.total_tokens > 0;
+        let used = task.total_tokens > 0 || task.prompt_tokens > 0 || task.completion_tokens > 0;
+        let component_sum = task.prompt_tokens.saturating_add(task.completion_tokens);
+        let missing_or_unreconciled_total =
+            used && (task.total_tokens == 0 || task.total_tokens < component_sum);
+        let task_usage_complete = !used
+            || (!task_has_estimated_fallback
+                && !missing_or_unreconciled_total
+                && coverage.is_complete());
         Self {
             prompt_tokens: self.prompt_tokens.saturating_add(task.prompt_tokens),
             completion_tokens: self
@@ -107,9 +142,48 @@ impl SessionUsage {
                 .unmetered_attempts
                 .saturating_add(task.unmetered_attempts),
             tasks: self.tasks + usize::from(used),
+            usage_complete: self.usage_complete && task_usage_complete,
             has_estimated_fallback: self.has_estimated_fallback
                 || (used && task_has_estimated_fallback),
         }
+    }
+
+    /// Fold one task's usage together with its recorded wire [`UsageAttempt`]s so
+    /// omitted `total_tokens` (`!attempt.usage_complete()`) marks `usage_complete = false`
+    /// even when the internal budget ledger derived `prompt + completion`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_task_and_attempts(
+        &self,
+        task: &TaskUsage,
+        attempts: &[crate::api::usage::UsageAttempt],
+        task_has_estimated_fallback: bool,
+        endpoint: &str,
+    ) -> Self {
+        let coverage = if attempts.is_empty() {
+            crate::api::usage::UsageCoverage::default()
+        } else if attempts
+            .iter()
+            .all(crate::api::usage::UsageAttempt::usage_complete)
+        {
+            crate::api::usage::UsageCoverage::all()
+        } else {
+            attempts
+                .iter()
+                .fold(crate::api::usage::UsageCoverage::all(), |cov, a| {
+                    cov.intersect(a.reported_fields)
+                })
+        };
+        let mut next =
+            self.with_task_and_coverage(task, coverage, task_has_estimated_fallback, endpoint);
+        if (task.total_tokens > 0 || task.prompt_tokens > 0 || task.completion_tokens > 0)
+            && (attempts.is_empty()
+                || attempts
+                    .iter()
+                    .any(|a| !crate::api::usage::UsageAttempt::usage_complete(a)))
+        {
+            next.usage_complete = false;
+        }
+        next
     }
 
     /// Session-level cost provenance across all folded tasks (`AGENTS.md` Rules 3 & 4).
@@ -121,6 +195,15 @@ impl SessionUsage {
             return CostProvenance::Unreported;
         }
         CostProvenance::from_usage(self.cost_usd, self.cost_complete)
+    }
+
+    /// Explicit [`PricingProvenance`] for this session given `endpoint` and `model`.
+    #[cfg(test)]
+    pub(crate) fn pricing_provenance_for(&self, endpoint: &str, model: &str) -> PricingProvenance {
+        if self.tasks == 0 {
+            return PricingProvenance::Unpriced;
+        }
+        resolve_pricing_provenance(endpoint, model, self.cost_usd, self.cost_complete)
     }
 
     /// Tokens not attributable to main-loop calls: side calls (compaction,
@@ -168,6 +251,8 @@ impl SessionUsage {
         }
         let total_label = if self.has_estimated_fallback {
             "includes tokenizer fallback estimates — not provider-measured"
+        } else if !self.usage_complete {
+            "partial provider token accounting — total_tokens unreported or incomplete"
         } else {
             "all model calls, measured"
         };
@@ -190,11 +275,13 @@ impl SessionUsage {
     /// `/quit` line: the same numbers as `/cost`, on one line. `None` when
     /// the session consumed no tokens.
     pub(crate) fn render_quit_line(&self, main_loop_tokens: u64) -> Option<String> {
-        if self.total_tokens == 0 {
+        if self.total_tokens == 0 && self.prompt_tokens == 0 && self.completion_tokens == 0 {
             return None;
         }
         let fallback_clause = if self.has_estimated_fallback {
             " (includes tokenizer fallback estimates — not provider-measured)"
+        } else if !self.usage_complete {
+            " (partial provider token accounting — total_tokens unreported)"
         } else {
             ""
         };
@@ -233,58 +320,188 @@ pub struct OpenRouterReferencePricing {
     pub output_per_million: f64,
 }
 
+/// Normalize a model identifier strictly by trimming ASCII whitespace and
+/// ASCII-lowercasing, without stripping prefixes/suffixes or matching substrings.
+pub fn normalize_canonical_model_id(model: &str) -> String {
+    model.trim().to_ascii_lowercase()
+}
+
+struct PinnedCatalogEntry {
+    canonical_model_id: &'static str,
+    exact_aliases: &'static [&'static str],
+    pricing: OpenRouterReferencePricing,
+}
+
+/// Versioned exact-ID OpenRouter reference pricing catalog (`PRICING_TABLE_VERSION`).
+///
+/// Lookup uses **exact** canonical `provider/model` slugs or exact canonical normalized
+/// model IDs only — never `.contains(...)` substrings that could misprice finetunes,
+/// LoRAs, quantized local checkpoints, or new model releases (`AGENTS.md` Rules 3 & 4).
+const PINNED_PRICING_CATALOG: &[PinnedCatalogEntry] = &[
+    PinnedCatalogEntry {
+        canonical_model_id: "deepseek/deepseek-r1",
+        exact_aliases: &[
+            "deepseek-r1",
+            "deepseek/deepseek-r1-0528",
+            "deepseek-r1-0528",
+        ],
+        pricing: OpenRouterReferencePricing {
+            input_per_million: 0.55,
+            cached_input_per_million: 0.14,
+            output_per_million: 2.19,
+        },
+    },
+    PinnedCatalogEntry {
+        canonical_model_id: "deepseek/deepseek-v4.1-flash",
+        exact_aliases: &["deepseek-v4.1-flash"],
+        pricing: OpenRouterReferencePricing {
+            input_per_million: 0.27,
+            cached_input_per_million: 0.07,
+            output_per_million: 1.10,
+        },
+    },
+    PinnedCatalogEntry {
+        canonical_model_id: "deepseek/deepseek-v3",
+        exact_aliases: &[
+            "deepseek-v3",
+            "deepseek/deepseek-v3-0324",
+            "deepseek-v3-0324",
+            "deepseek/deepseek-chat",
+            "deepseek-chat",
+        ],
+        pricing: OpenRouterReferencePricing {
+            input_per_million: 0.27,
+            cached_input_per_million: 0.07,
+            output_per_million: 1.10,
+        },
+    },
+    PinnedCatalogEntry {
+        canonical_model_id: "qwen/qwen3-coder-next",
+        exact_aliases: &[
+            "qwen3-coder-next",
+            "qwen/qwen3-coder",
+            "qwen3-coder",
+            "qwen/qwen3.8-flash-next",
+            "qwen3.8-flash-next",
+            "qwen38-flash-next",
+        ],
+        pricing: OpenRouterReferencePricing {
+            input_per_million: 0.30,
+            cached_input_per_million: 0.075,
+            output_per_million: 1.20,
+        },
+    },
+    PinnedCatalogEntry {
+        canonical_model_id: "z-ai/glm-5.2",
+        exact_aliases: &[
+            "glm-5.2",
+            "z-ai/glm-5",
+            "glm-5",
+            "thudm/glm-4-plus",
+            "glm-4-plus",
+        ],
+        pricing: OpenRouterReferencePricing {
+            input_per_million: 0.50,
+            cached_input_per_million: 0.125,
+            output_per_million: 2.00,
+        },
+    },
+    PinnedCatalogEntry {
+        canonical_model_id: "anthropic/claude-opus-4",
+        exact_aliases: &[
+            "claude-opus-4",
+            "claude-opus-4-0",
+            "claude-opus-4-20250514",
+            "anthropic/claude-opus-4.1",
+            "claude-opus-4-1",
+            "claude-opus-4-1-20250805",
+            "anthropic/claude-3-opus",
+            "claude-3-opus-20240229",
+        ],
+        pricing: OpenRouterReferencePricing {
+            input_per_million: 15.00,
+            cached_input_per_million: 1.50,
+            output_per_million: 75.00,
+        },
+    },
+    PinnedCatalogEntry {
+        canonical_model_id: "anthropic/claude-sonnet-4",
+        exact_aliases: &[
+            "claude-sonnet-4",
+            "claude-sonnet-4-0",
+            "claude-sonnet-4-20250514",
+            "anthropic/claude-3.7-sonnet",
+            "claude-3-7-sonnet-20250219",
+            "anthropic/claude-3.5-sonnet",
+            "claude-3-5-sonnet-20241022",
+        ],
+        pricing: OpenRouterReferencePricing {
+            input_per_million: 3.00,
+            cached_input_per_million: 0.30,
+            output_per_million: 15.00,
+        },
+    },
+    PinnedCatalogEntry {
+        canonical_model_id: "openai/gpt-4o",
+        exact_aliases: &["gpt-4o", "gpt-4o-2024-11-20", "gpt-4o-2024-08-06"],
+        pricing: OpenRouterReferencePricing {
+            input_per_million: 2.50,
+            cached_input_per_million: 1.25,
+            output_per_million: 10.00,
+        },
+    },
+    PinnedCatalogEntry {
+        canonical_model_id: "openai/gpt-4.1",
+        exact_aliases: &["gpt-4.1", "gpt-4.1-2025-04-14"],
+        pricing: OpenRouterReferencePricing {
+            input_per_million: 2.00,
+            cached_input_per_million: 0.50,
+            output_per_million: 8.00,
+        },
+    },
+];
+
 impl OpenRouterReferencePricing {
-    /// Look up OpenRouter reference pricing for an explicitly identified model family.
+    /// Exact canonical lookup against [`PINNED_PRICING_CATALOG`] (`PRICING_TABLE_VERSION`),
+    /// returning `(pricing, PricingProvenance::PinnedCatalog { version, model_id })`.
     ///
-    /// Returns `None` for unknown, custom, or local models so monetary savings
-    /// are never fabricated from an assumed default price tier (`AGENTS.md` Rules 3 & 4).
-    pub fn for_model(model: &str) -> Option<Self> {
-        let lower = model.trim().to_ascii_lowercase();
-        if lower.is_empty() {
+    /// Never matches substrings: near-miss names like `my-custom-claude-finetune` or
+    /// `local-deepseek-lora` return `None`.
+    pub fn lookup(model: &str) -> Option<(Self, PricingProvenance)> {
+        let norm = normalize_canonical_model_id(model);
+        if norm.is_empty() {
             return None;
         }
-        if lower.contains("deepseek-r1") || lower.ends_with("/r1") {
-            Some(Self {
-                input_per_million: 0.55,
-                cached_input_per_million: 0.14,
-                output_per_million: 2.19,
-            })
-        } else if lower.contains("deepseek-v3")
-            || lower.contains("deepseek-v4")
-            || lower.contains("deepseek-chat")
-        {
-            Some(Self {
-                input_per_million: 0.27,
-                cached_input_per_million: 0.07,
-                output_per_million: 1.10,
-            })
-        } else if lower.contains("qwen") {
-            Some(Self {
-                input_per_million: 0.30,
-                cached_input_per_million: 0.075,
-                output_per_million: 1.20,
-            })
-        } else if lower.contains("glm") {
-            Some(Self {
-                input_per_million: 0.50,
-                cached_input_per_million: 0.125,
-                output_per_million: 2.00,
-            })
-        } else if lower.contains("opus") {
-            Some(Self {
-                input_per_million: 15.00,
-                cached_input_per_million: 1.50,
-                output_per_million: 75.00,
-            })
-        } else if lower.contains("sonnet") {
-            Some(Self {
-                input_per_million: 3.00,
-                cached_input_per_million: 0.30,
-                output_per_million: 15.00,
-            })
-        } else {
-            None
-        }
+        PINNED_PRICING_CATALOG.iter().find_map(|entry| {
+            let exact_match =
+                entry.canonical_model_id == norm || entry.exact_aliases.contains(&norm.as_str());
+            exact_match.then_some((
+                entry.pricing,
+                PricingProvenance::PinnedCatalog {
+                    version: PRICING_TABLE_VERSION,
+                    model_id: entry.canonical_model_id,
+                },
+            ))
+        })
+    }
+
+    /// Return [`PricingProvenance::PinnedCatalog`] for an exact versioned catalog model ID,
+    /// or [`PricingProvenance::Unpriced`] otherwise.
+    #[cfg(test)]
+    pub fn provenance_for_model(model: &str) -> PricingProvenance {
+        Self::lookup(model)
+            .map(|(_, prov)| prov)
+            .unwrap_or(PricingProvenance::Unpriced)
+    }
+
+    /// Look up OpenRouter reference pricing for an exact canonical model ID in
+    /// [`PINNED_PRICING_CATALOG`].
+    ///
+    /// Returns `None` for unknown, custom, fine-tuned, or local models so monetary
+    /// savings are never fabricated from substring heuristics (`AGENTS.md` Rules 3 & 4).
+    #[cfg(test)]
+    pub fn for_model(model: &str) -> Option<Self> {
+        Self::lookup(model).map(|(pricing, _)| pricing)
     }
 }
 
@@ -357,6 +574,55 @@ impl CostProvenance {
     }
 }
 
+/// Resolve explicit [`PricingProvenance`] for an endpoint, model ID, and provider cost report.
+///
+/// Rules (`AGENTS.md` Rules 3 & 4):
+/// 1. Complete finite non-negative provider cost -> [`PricingProvenance::ProviderReported`].
+/// 2. Local loopback endpoints (`127.0.0.1`, `localhost`, `[::1]`) without explicit provider
+///    cost NEVER infer `$0.00` and NEVER assume remote catalog billing -> [`PricingProvenance::Unpriced`].
+/// 3. Exact canonical normalized model ID in [`PINNED_PRICING_CATALOG`] on a non-loopback
+///    endpoint -> [`PricingProvenance::PinnedCatalog`].
+/// 4. Near-miss substring names, custom finetunes, or unknown models -> [`PricingProvenance::Unpriced`].
+#[cfg(test)]
+pub fn resolve_pricing_provenance(
+    endpoint: &str,
+    model: &str,
+    provider_cost_usd: Option<f64>,
+    provider_cost_complete: bool,
+) -> PricingProvenance {
+    if provider_cost_complete && provider_cost_usd.is_some_and(|c| c.is_finite() && c >= 0.0) {
+        return PricingProvenance::ProviderReported;
+    }
+    if is_verified_local_loopback_endpoint(endpoint) {
+        return PricingProvenance::Unpriced;
+    }
+    OpenRouterReferencePricing::provenance_for_model(model)
+}
+
+/// Evaluate call/task billing honesty `(reported_cost_usd, cost_complete, provenance)`.
+///
+/// Whenever provider cost is absent or incomplete, `cost_complete` remains `false` (never
+/// inferring `$0.00` from loopback and never fabricating provider receipts from substrings).
+#[cfg(test)]
+pub fn evaluate_call_pricing(
+    endpoint: &str,
+    model: &str,
+    provider_cost_usd: Option<f64>,
+    provider_cost_complete: bool,
+) -> (Option<f64>, bool, PricingProvenance) {
+    let valid_cost = provider_cost_usd.filter(|c| c.is_finite() && *c >= 0.0);
+    if provider_cost_complete {
+        if let Some(cost) = valid_cost {
+            return (Some(cost), true, PricingProvenance::ProviderReported);
+        }
+    }
+    (
+        valid_cost,
+        false,
+        resolve_pricing_provenance(endpoint, model, None, false),
+    )
+}
+
 /// Breakdown of OpenRouter-equivalent dollar value saved and token speed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OpenRouterSavings {
@@ -370,13 +636,14 @@ pub struct OpenRouterSavings {
     pub total_saved_usd: f64,
     pub tok_per_sec: Option<f64>,
     pub pricing: OpenRouterReferencePricing,
+    pub catalog_provenance: PricingProvenance,
 }
 
 impl OpenRouterSavings {
     /// Compute measured OpenRouter-equivalent savings strictly when ALL hold:
     /// 1) `cost_provenance` establishes explicit `ProviderReported(actual)` cost
     ///    (`cost_complete == true`, finite, `>= 0.0`),
-    /// 2) `model` has an explicit entry in [`OpenRouterReferencePricing::for_model`],
+    /// 2) `model` has an exact canonical entry in [`OpenRouterReferencePricing::lookup`],
     /// 3) `cached_prompt_tokens > 0` was reported by actual provider wire usage receipts, AND
     /// 4) positive dollar value was saved relative to `actual_cost_usd`.
     pub fn compute(
@@ -395,7 +662,7 @@ impl OpenRouterSavings {
                 return None;
             }
         };
-        let pricing = OpenRouterReferencePricing::for_model(model)?;
+        let (pricing, catalog_provenance) = OpenRouterReferencePricing::lookup(model)?;
         let cached = cached_prompt_tokens.min(prompt_tokens);
         if cached == 0 {
             return None;
@@ -424,6 +691,7 @@ impl OpenRouterSavings {
             total_saved_usd,
             tok_per_sec: tok_per_sec.filter(|v| v.is_finite() && *v >= 0.1),
             pricing,
+            catalog_provenance,
         })
     }
 

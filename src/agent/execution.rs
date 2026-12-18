@@ -381,7 +381,7 @@ where
                         .await;
                 return Ok(None);
             }
-            _ = tokio::time::sleep(tokio::time::Duration::from_millis(20)) => {
+            _ = tokio::time::sleep(tokio::time::Duration::from_millis(5)) => {
                 if is_cancelled() {
                     reader_abort.store(true, Ordering::Release);
                     let _ =
@@ -394,11 +394,234 @@ where
     }
 }
 
-/// Cancellation-aware production line-reader that pauses the ESC listener,
-/// reads one line from `reader_factory` inside `tokio::task::spawn_blocking`,
-/// polls `cancel` and [`crate::is_shutdown_requested`] alongside any optional
-/// `answer_timeout`, and unconditionally clears `esc_paused` / `esc_pause_ack`
-/// via [`EscPauseGuard`] on completion, timeout, cancellation, or drop.
+/// Race a channel-backed background OS line-reader thread against `answer_timeout`,
+/// explicit `cancel`, `registered_cancel`, and global [`crate::is_shutdown_requested`].
+///
+/// Uses a dedicated OS thread + `tokio::sync::oneshot` rather than `spawn_blocking`
+/// so a non-Unix blocking `Read` (e.g. Windows `stdin().read(...)` or a never-returning
+/// reader mock) never pins a Tokio blocking-pool worker and returns
+/// `Err(io::ErrorKind::TimedOut)` immediately (`< 50ms`) when cancelled or timed out.
+pub(crate) async fn read_line_channel_cancellable<R, F>(
+    reader_factory: F,
+    answer_timeout: Option<tokio::time::Duration>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    registered_cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> std::io::Result<String>
+where
+    R: std::io::BufRead + Send + 'static,
+    F: FnOnce() -> R + Send + 'static,
+{
+    use std::sync::atomic::Ordering;
+
+    let is_cancelled = || {
+        cancel.is_some_and(|c| c.load(Ordering::Acquire))
+            || registered_cancel.is_some_and(|c| c.load(Ordering::Acquire))
+            || crate::is_shutdown_requested()
+    };
+
+    if is_cancelled() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "stdin prompt read cancelled",
+        ));
+    }
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<std::io::Result<String>>();
+    std::thread::Builder::new()
+        .name("selfware-cancellable-line-reader".to_string())
+        .spawn(move || {
+            let mut reader = reader_factory();
+            let mut line = String::new();
+            let res = reader.read_line(&mut line).map(|_| line);
+            let _ = tx.send(res);
+        })
+        .map_err(std::io::Error::other)?;
+
+    await_line_receiver_cancellable(rx, answer_timeout, cancel, registered_cancel).await
+}
+
+async fn await_line_receiver_cancellable(
+    mut rx: tokio::sync::oneshot::Receiver<std::io::Result<String>>,
+    answer_timeout: Option<tokio::time::Duration>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    registered_cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> std::io::Result<String> {
+    use std::sync::atomic::Ordering;
+
+    let is_cancelled = || {
+        cancel.is_some_and(|c| c.load(Ordering::Acquire))
+            || registered_cancel.is_some_and(|c| c.load(Ordering::Acquire))
+            || crate::is_shutdown_requested()
+    };
+
+    let timeout_deadline = answer_timeout.map(|limit| tokio::time::Instant::now() + limit);
+
+    loop {
+        if is_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "stdin prompt read cancelled",
+            ));
+        }
+        tokio::select! {
+            biased;
+            recv_res = &mut rx => {
+                if is_cancelled() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "stdin prompt read cancelled",
+                    ));
+                }
+                return match recv_res {
+                    Ok(res) => res,
+                    Err(_closed) => Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "stdin reader channel closed unexpectedly",
+                    )),
+                };
+            }
+            _ = async {
+                match timeout_deadline {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "stdin prompt read timed out",
+                ));
+            }
+            _ = tokio::time::sleep(tokio::time::Duration::from_millis(2)) => {
+                if is_cancelled() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "stdin prompt read cancelled",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Persistent single-worker channel-backed line dispatcher for streams whose kernel
+/// `read()` cannot be interrupted by `poll()` (such as `#[cfg(not(unix))]` `stdin()`).
+///
+/// Ensures at most one OS thread ever blocks on the underlying stream, allows callers
+/// to cancel/timeout immediately via `tokio::select!` without waiting for `\n`/EOF,
+/// and discards any late line completed for an already-cancelled request ID so stale
+/// input never answers a later confirmation prompt.
+#[cfg_attr(all(unix, not(test)), allow(dead_code))]
+type ChannelDispatcherSlot = (
+    u64,
+    Option<tokio::sync::oneshot::Sender<std::io::Result<String>>>,
+);
+
+#[cfg_attr(all(unix, not(test)), allow(dead_code))]
+struct ChannelLineDispatcher {
+    active_slot: std::sync::Arc<std::sync::Mutex<ChannelDispatcherSlot>>,
+    wake_tx: std::sync::mpsc::Sender<u64>,
+    next_id: std::sync::atomic::AtomicU64,
+}
+
+#[cfg_attr(all(unix, not(test)), allow(dead_code))]
+impl ChannelLineDispatcher {
+    fn spawn<R, F>(reader_factory: F) -> std::io::Result<Self>
+    where
+        R: std::io::BufRead + Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
+    {
+        let active_slot =
+            std::sync::Arc::new(std::sync::Mutex::<ChannelDispatcherSlot>::new((0u64, None)));
+        let slot_worker = std::sync::Arc::clone(&active_slot);
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel::<u64>();
+        std::thread::Builder::new()
+            .name("selfware-stdin-channel-dispatcher".to_string())
+            .spawn(move || {
+                let mut reader = reader_factory();
+                while let Ok(mut req_id) = wake_rx.recv() {
+                    while let Ok(newer_id) = wake_rx.try_recv() {
+                        req_id = newer_id;
+                    }
+                    {
+                        let guard = slot_worker.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.0 != req_id || guard.1.is_none() {
+                            continue;
+                        }
+                    }
+                    let mut line = String::new();
+                    let res = reader.read_line(&mut line).map(|_| line);
+                    let mut guard = slot_worker.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.0 == req_id {
+                        if let Some(tx) = guard.1.take() {
+                            let _ = tx.send(res);
+                        }
+                    }
+                }
+            })
+            .map_err(std::io::Error::other)?;
+
+        Ok(Self {
+            active_slot,
+            wake_tx,
+            next_id: std::sync::atomic::AtomicU64::new(1),
+        })
+    }
+
+    async fn read_line_cancellable(
+        &self,
+        answer_timeout: Option<tokio::time::Duration>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        registered_cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> std::io::Result<String> {
+        use std::sync::atomic::Ordering;
+
+        let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut guard = self.active_slot.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = (req_id, Some(tx));
+        }
+        let _ = self.wake_tx.send(req_id);
+
+        struct ClearSlotOnDrop<'a> {
+            slot: &'a std::sync::Mutex<ChannelDispatcherSlot>,
+            req_id: u64,
+        }
+        impl Drop for ClearSlotOnDrop<'_> {
+            fn drop(&mut self) {
+                let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.0 == self.req_id {
+                    guard.1 = None;
+                }
+            }
+        }
+        let _slot_guard = ClearSlotOnDrop {
+            slot: &self.active_slot,
+            req_id,
+        };
+
+        await_line_receiver_cancellable(rx, answer_timeout, cancel, registered_cancel).await
+    }
+}
+
+#[cfg(not(unix))]
+fn non_unix_stdin_dispatcher() -> std::io::Result<&'static ChannelLineDispatcher> {
+    static DISPATCHER: std::sync::OnceLock<Result<ChannelLineDispatcher, String>> =
+        std::sync::OnceLock::new();
+    match DISPATCHER.get_or_init(|| {
+        ChannelLineDispatcher::spawn(|| std::io::BufReader::new(std::io::stdin()))
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(d) => Ok(d),
+        Err(msg) => Err(std::io::Error::other(msg.clone())),
+    }
+}
+
+/// Cross-platform cancellation-aware line-reader that pauses the ESC listener,
+/// races a channel-backed background OS reader against `answer_timeout`, `cancel`,
+/// per-agent registered cancel tokens, and [`crate::is_shutdown_requested`], and
+/// unconditionally clears `esc_paused` / `esc_pause_ack` via [`EscPauseGuard`] on
+/// completion, timeout, cancellation, or drop without waiting for EOF/newline.
 #[allow(dead_code)]
 pub(crate) async fn read_line_pausing_esc_cancellable<R, F>(
     reader_factory: F,
@@ -412,15 +635,47 @@ where
     R: std::io::BufRead + Send + 'static,
     F: FnOnce() -> R + Send + 'static,
 {
-    read_line_pausing_esc_cancellable_with_abort(
-        move |_abort| reader_factory(),
-        esc_paused,
-        esc_pause_ack,
-        esc_deadline,
+    use std::sync::atomic::Ordering;
+
+    let _pause_guard = EscPauseGuard::enter(esc_paused, esc_pause_ack);
+    let registered_cancel = lookup_esc_pause_cancel_token(esc_paused);
+    let is_cancelled = || {
+        cancel.is_some_and(|c| c.load(Ordering::Acquire))
+            || registered_cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+            || crate::is_shutdown_requested()
+    };
+
+    if is_cancelled() {
+        return Ok(None);
+    }
+
+    let deadline = tokio::time::Instant::now() + esc_deadline;
+    while !esc_pause_ack.load(Ordering::Acquire) && tokio::time::Instant::now() < deadline {
+        if is_cancelled() {
+            return Ok(None);
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(2)).await;
+    }
+    if is_cancelled() {
+        return Ok(None);
+    }
+
+    let _ = crossterm::terminal::disable_raw_mode();
+
+    match read_line_channel_cancellable(
+        reader_factory,
         answer_timeout,
         cancel,
+        registered_cancel.as_deref(),
     )
     .await
+    {
+        Ok(line) => Ok(Some(line)),
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// `read_line_pausing_esc` with an optional bound on how long to wait for
@@ -450,15 +705,41 @@ pub(crate) async fn read_line_pausing_esc_bounded(
     }
     #[cfg(not(unix))]
     {
-        read_line_pausing_esc_cancellable(
-            || std::io::BufReader::new(std::io::stdin()),
-            esc_paused,
-            esc_pause_ack,
-            esc_deadline,
-            answer_timeout,
-            None,
-        )
-        .await
+        use std::sync::atomic::Ordering;
+
+        let _pause_guard = EscPauseGuard::enter(esc_paused, esc_pause_ack);
+        let registered_cancel = lookup_esc_pause_cancel_token(esc_paused);
+        let is_cancelled = || {
+            registered_cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+                || crate::is_shutdown_requested()
+        };
+        if is_cancelled() {
+            return Ok(None);
+        }
+
+        let deadline = tokio::time::Instant::now() + esc_deadline;
+        while !esc_pause_ack.load(Ordering::Acquire) && tokio::time::Instant::now() < deadline {
+            if is_cancelled() {
+                return Ok(None);
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(2)).await;
+        }
+        if is_cancelled() {
+            return Ok(None);
+        }
+
+        let _ = crossterm::terminal::disable_raw_mode();
+        let dispatcher = non_unix_stdin_dispatcher()?;
+        match dispatcher
+            .read_line_cancellable(answer_timeout, None, registered_cancel.as_deref())
+            .await
+        {
+            Ok(line) => Ok(Some(line)),
+            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -3645,6 +3926,164 @@ mod esc_pause_guard_cancel_tests {
         assert!(
             inherited.untrusted_external_ingested,
             "rebind_subagent_tool must seed/preserve effective_session_taint instead of laundering to None"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_platform_channel_line_reader_cancels_never_returning_read_mock_under_50ms() {
+        // Platform-agnostic regression test (runs on Windows, macOS, and Linux) exercising
+        // the non-Unix channel-select path (`read_line_channel_cancellable`,
+        // `ChannelLineDispatcher`, and `read_line_pausing_esc_cancellable`) with a `Read`
+        // mock that never returns until released at teardown.
+        struct ReleaseOnDrop(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let (lock, cvar) = &*self.0;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            }
+        }
+
+        struct NeverReturningRead {
+            gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+            entered: Option<tokio::sync::oneshot::Sender<()>>,
+        }
+        impl std::io::Read for NeverReturningRead {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(tx) = self.entered.take() {
+                    let _ = tx.send(());
+                }
+                let (lock, cvar) = &*self.gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cvar.wait(released).unwrap();
+                }
+                Ok(0)
+            }
+        }
+
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let _cleanup = ReleaseOnDrop(Arc::clone(&gate));
+
+        // 1. Direct `read_line_channel_cancellable` returns `ErrorKind::TimedOut` in `< 50ms`
+        //    when `cancel` flips while blocked inside `Read::read`.
+        let (entered_tx1, entered_rx1) = tokio::sync::oneshot::channel();
+        let gate1 = Arc::clone(&gate);
+        let cancel1 = Arc::new(AtomicBool::new(false));
+        let cancel1_ref = Arc::clone(&cancel1);
+        let reader_fut1 = tokio::spawn(async move {
+            read_line_channel_cancellable(
+                move || {
+                    std::io::BufReader::new(NeverReturningRead {
+                        gate: gate1,
+                        entered: Some(entered_tx1),
+                    })
+                },
+                Some(Duration::from_secs(30)),
+                Some(&cancel1_ref),
+                None,
+            )
+            .await
+        });
+
+        entered_rx1
+            .await
+            .expect("background reader entered Read::read");
+        let cancel_started = std::time::Instant::now();
+        cancel1.store(true, Ordering::Release);
+        let err = reader_fut1
+            .await
+            .expect("task completed")
+            .expect_err("cancelled channel reader must return TimedOut error");
+        let cancel_elapsed = cancel_started.elapsed();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            cancel_elapsed < Duration::from_millis(50),
+            "channel-backed cancellation must return within < 50ms, took {cancel_elapsed:?}"
+        );
+
+        // 2. `read_line_pausing_esc_cancellable` AND `ChannelLineDispatcher` immediately unpause
+        //    `esc_paused` / `esc_pause_ack` and return within `< 50ms` without waiting for `\n`/EOF.
+        let (entered_tx2, entered_rx2) = tokio::sync::oneshot::channel();
+        let gate2 = Arc::clone(&gate);
+        let esc_paused = Arc::new(AtomicBool::new(false));
+        let esc_pause_ack = Arc::new(AtomicBool::new(true));
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let paused_cl = Arc::clone(&esc_paused);
+        let ack_cl = Arc::clone(&esc_pause_ack);
+        let cancel2_cl = Arc::clone(&cancel2);
+
+        let esc_fut = tokio::spawn(async move {
+            read_line_pausing_esc_cancellable(
+                move || {
+                    std::io::BufReader::new(NeverReturningRead {
+                        gate: gate2,
+                        entered: Some(entered_tx2),
+                    })
+                },
+                &paused_cl,
+                &ack_cl,
+                Duration::from_millis(10),
+                Some(Duration::from_secs(30)),
+                Some(&cancel2_cl),
+            )
+            .await
+        });
+
+        entered_rx2.await.expect("esc reader entered Read::read");
+        assert!(esc_paused.load(Ordering::Acquire));
+
+        let esc_cancel_started = std::time::Instant::now();
+        cancel2.store(true, Ordering::Release);
+        let esc_res = esc_fut
+            .await
+            .expect("esc task completed")
+            .expect("cancelled esc reader maps TimedOut to Ok(None)");
+        let esc_cancel_elapsed = esc_cancel_started.elapsed();
+        assert_eq!(esc_res, None);
+        assert!(
+            esc_cancel_elapsed < Duration::from_millis(50),
+            "ESC reader cancellation must unpause and return within < 50ms, took {esc_cancel_elapsed:?}"
+        );
+        assert!(
+            !esc_paused.load(Ordering::Acquire),
+            "esc_paused must be reset immediately without waiting for blocked Read"
+        );
+        assert!(
+            !esc_pause_ack.load(Ordering::Acquire),
+            "esc_pause_ack must be reset immediately without waiting for blocked Read"
+        );
+
+        // 3. `ChannelLineDispatcher` (backing `#[cfg(not(unix))]` `read_line_pausing_esc_bounded`)
+        //    also cancels/times out in `< 50ms` against a never-returning stream.
+        let gate3 = Arc::clone(&gate);
+        let (entered_tx3, entered_rx3) = tokio::sync::oneshot::channel();
+        let dispatcher = ChannelLineDispatcher::spawn(move || {
+            std::io::BufReader::new(NeverReturningRead {
+                gate: gate3,
+                entered: Some(entered_tx3),
+            })
+        })
+        .expect("spawn dispatcher");
+        let cancel3 = Arc::new(AtomicBool::new(false));
+        let cancel3_cl = Arc::clone(&cancel3);
+        let disp_fut = tokio::spawn(async move {
+            dispatcher
+                .read_line_cancellable(Some(Duration::from_secs(30)), Some(&cancel3_cl), None)
+                .await
+        });
+        entered_rx3.await.expect("dispatcher entered Read::read");
+        let disp_started = std::time::Instant::now();
+        cancel3.store(true, Ordering::Release);
+        let disp_err = disp_fut
+            .await
+            .expect("dispatcher task completed")
+            .expect_err("cancelled dispatcher read must return TimedOut");
+        let disp_elapsed = disp_started.elapsed();
+        assert_eq!(disp_err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            disp_elapsed < Duration::from_millis(50),
+            "ChannelLineDispatcher cancellation must return within < 50ms, took {disp_elapsed:?}"
         );
     }
 }

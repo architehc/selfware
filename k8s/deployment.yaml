@@ -5,7 +5,7 @@ metadata:
   namespace: selfware
   labels:
     app.kubernetes.io/name: selfware
-    app.kubernetes.io/version: "0.9.21"
+    app.kubernetes.io/version: "0.9.22"
     app.kubernetes.io/component: toolbox
 spec:
   replicas: 1
@@ -16,7 +16,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: selfware
-        app.kubernetes.io/version: "0.9.21"
+        app.kubernetes.io/version: "0.9.22"
         app.kubernetes.io/component: toolbox
     spec:
       automountServiceAccountToken: false
@@ -29,7 +29,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: selfware
-          image: ghcr.io/architehc/selfware:v0.9.21
+          image: ghcr.io/architehc/selfware:v0.9.22
           imagePullPolicy: IfNotPresent
           workingDir: /workspace
           # Keep the CLI toolbox pod running and exit cleanly on SIGTERM/SIGINT;

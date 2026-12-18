@@ -399,7 +399,10 @@ fn mesh_toctou_error(status: StatusCode, code: &str, detail: impl Into<String>) 
         Json(json!({
             "error": code,
             "detail": detail.into(),
+            "toctou_mode": "none",
             "toctou_verified": false,
+            "workspace_toctou_verified": false,
+            "closure_toctou_verified": false,
             "cloud_bytes_sent": 0,
         })),
     )
@@ -1992,10 +1995,49 @@ pub fn p256_spki_der_from_uncompressed(uncompressed: &[u8; 65]) -> [u8; 91] {
     out
 }
 
-/// Normalize an X.509 certificate serial number string (hex with optional `0x`, `:`, or `-` separators)
-/// into canonical lowercase even-length hexadecimal stripped of leading zero pad bytes.
+/// Convert an arbitrary-precision unsigned decimal integer string into minimal big-endian lowercase hex.
+pub fn normalize_attestation_serial_decimal(raw_dec: &str) -> Result<String, String> {
+    let digits: String = raw_dec
+        .trim()
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '_')
+        .collect();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("certificate decimal serial must contain only ASCII digits".to_string());
+    }
+    let mut bytes = vec![0u8];
+    for d in digits.bytes() {
+        let mut carry = u16::from(d - b'0');
+        for b in bytes.iter_mut().rev() {
+            let acc = u16::from(*b) * 10 + carry;
+            *b = (acc & 0xff) as u8;
+            carry = acc >> 8;
+        }
+        while carry > 0 {
+            bytes.insert(0, (carry & 0xff) as u8);
+            carry >>= 8;
+        }
+        if bytes.len() > 64 {
+            return Err("certificate serial exceeds 64-byte maximum".to_string());
+        }
+    }
+    let first_nz = bytes
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(bytes.len() - 1);
+    Ok(hex::encode(&bytes[first_nz..]))
+}
+
+/// Normalize an X.509 certificate serial number string (hex with optional `0x`, `:`, or `-` separators,
+/// or explicit decimal prefixed with `dec:`) into canonical lowercase even-length hexadecimal stripped of leading zero pad bytes.
 pub fn normalize_attestation_serial_hex(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
+    if let Some(dec_rest) = trimmed
+        .strip_prefix("dec:")
+        .or_else(|| trimmed.strip_prefix("DEC:"))
+    {
+        return normalize_attestation_serial_decimal(dec_rest);
+    }
     let without_prefix = trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
@@ -4869,13 +4911,29 @@ impl HardwareBiometricAttestationEnvelope {
                             .to_string(),
                     );
                 }
+                let mut chain_serials = Vec::new();
+                for root_der in policy.trusted_root_certs_der {
+                    if let Ok(parsed) = parse_x509_der_certificate(root_der) {
+                        let matches_spki = ct_eq(&sha256_bytes(&parsed.spki_raw), &root_spki_sha);
+                        let matches_p256 = match parsed.public_key {
+                            X509SubjectPublicKey::EcP256(ref pk) => ct_eq(pk, &root_uncompressed),
+                            _ => false,
+                        };
+                        if matches_spki || matches_p256 {
+                            check_cert_validity_and_revocation(&parsed, 0, policy)?;
+                            if !chain_serials.contains(&parsed.serial_hex_normalized) {
+                                chain_serials.push(parsed.serial_hex_normalized);
+                            }
+                        }
+                    }
+                }
                 Ok(VerifiedPlatformAttestation {
                     attestation_format: ATTESTATION_FORMAT_P256_ROOT_TRANSCRIPT_V1,
                     canonical_provenance: canonical_prov,
                     biometric_p256_uncompressed: bio_uncompressed,
                     root_p256_uncompressed: Some(root_uncompressed),
                     root_spki_sha256: root_spki_sha,
-                    chain_serials_hex: Vec::new(),
+                    chain_serials_hex: chain_serials,
                     app_attest_cred_p256: None,
                     app_attest_rp_id_hash: None,
                 })
@@ -5739,8 +5797,12 @@ pub struct PairedDevice {
     /// Verified platform attestation root `SHA-256(SubjectPublicKeyInfo DER)` hex (`64` chars).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub biometric_attestation_root_spki_sha256_hex: Option<String>,
-    /// Verified X.509 certificate chain serial numbers (normalized lowercase hex) captured at pairing time.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Verified X.509 certificate chain serial numbers (normalized lowercase hex, leaf..root) captured at pairing time (`P1 #7c`).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        alias = "attestation_chain_serials"
+    )]
     pub biometric_attestation_chain_serials_hex: Vec<String>,
     /// True ONLY when the biometric P-256 public key passed cryptographic verification against an enrolled trusted hardware attestation root (`P0 #1`).
     #[serde(default)]
@@ -5823,13 +5885,62 @@ pub enum ApprovalCardStatus {
     Cancelled,
 }
 
+/// Explicit TOCTOU verification scope executed at decision time (`P1 #7b`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalToctouMode {
+    /// Multi-target or single-file `O_NOFOLLOW` workspace file baseline verification ran and passed.
+    WorkspaceFiles,
+    /// Live closure / shell workspace baseline revalidator ran and passed.
+    Closure,
+    /// No TOCTOU revalidator ran or verification failed.
+    #[default]
+    None,
+}
+
+impl ApprovalToctouMode {
+    /// Canonical wire string (`"workspace_files"`, `"closure"`, or `"none"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkspaceFiles => "workspace_files",
+            Self::Closure => "closure",
+            Self::None => "none",
+        }
+    }
+
+    /// Evaluate `(toctou_mode, toctou_verified, workspace_toctou_verified, closure_toctou_verified)`
+    /// from the live decision-time TOCTOU revalidator outcomes (`P1 #7b`).
+    ///
+    /// `toctou_verified` is `true` when and only when a real TOCTOU revalidator
+    /// (`workspace_files` OR `closure`) ran and verified clean, and `false` when mode is `"none"`
+    /// or verification failed.
+    pub const fn evaluate(
+        workspace_verified: bool,
+        closure_verified: bool,
+    ) -> (Self, bool, bool, bool) {
+        if workspace_verified {
+            (Self::WorkspaceFiles, true, true, closure_verified)
+        } else if closure_verified {
+            (Self::Closure, true, false, true)
+        } else {
+            (Self::None, false, false, false)
+        }
+    }
+}
+
 /// Cryptographically verified resolution record attached to a decided approval card.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiedApprovalResolution {
     /// Verified decision (`Deny` or `Once`).
     pub decision: ApprovalDecision,
-    /// Paired `device_id` whose pinned transport and biometric Ed25519 keys signed the decision.
+    /// Paired `device_id` whose pinned transport and biometric Ed25519/P-256 keys signed the decision.
     pub decided_by_device_id: String,
+    /// Pairing generation of `decided_by_device_id` when the decision committed (`P1 #7b`).
+    #[serde(default)]
+    pub decided_by_pairing_generation: u64,
+    /// Lowercase hex of the paired device's transport Ed25519 key when the decision committed (`P1 #7b`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub decided_by_ed25519_public_key_hex: String,
     /// Hardware biometric modality cryptographically attested by `biometric_assertion_sig_hex`.
     pub biometric_modality: String,
     /// Lowercase hex of the dedicated hardware-biometric public key.
@@ -5847,9 +5958,15 @@ pub struct VerifiedApprovalResolution {
     pub decided_at_ms: u64,
     /// Exact `SHA-256` payload digest re-computed live at decision time against TOCTOU mutation.
     pub payload_sha256: String,
-    /// True ONLY when a `WorkspaceFileRevalidator` re-read all workspace target files via `O_NOFOLLOW` under the decision lock.
+    /// Explicit TOCTOU verification scope (`"workspace_files"`, `"closure"`, or `"none"`, `P1 #7b`).
+    #[serde(default)]
+    pub toctou_mode: ApprovalToctouMode,
+    /// True iff a real TOCTOU revalidator (`workspace_files` OR `closure`) ran and verified clean (`P1 #7b`).
     pub toctou_verified: bool,
-    /// True when a generic live payload closure revalidator verified the payload digest at decision time.
+    /// True ONLY when a `WorkspaceFileRevalidator` re-read all workspace target files via `O_NOFOLLOW` under the decision lock (`P1 #7b`).
+    #[serde(default)]
+    pub workspace_toctou_verified: bool,
+    /// True when a live payload closure / shell revalidator verified the payload digest at decision time.
     #[serde(default)]
     pub closure_toctou_verified: bool,
     /// True when the enrolled biometric signature over the server challenge nonce verified.
@@ -5883,6 +6000,9 @@ pub struct PendingApprovalCard {
     /// Optional workspace root path associated with this staged approval card (`P0 #3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_path: Option<String>,
+    /// Configured TOCTOU verification mode (`"workspace_files"`, `"closure"`, or `"none"`, `P1 #7b`).
+    #[serde(default)]
+    pub toctou_mode: ApprovalToctouMode,
     /// Server-issued 32-char lowercase hex challenge nonce required in the hardware-biometric assertion.
     pub biometric_challenge_nonce: String,
     /// Unix millisecond creation timestamp.
@@ -6077,6 +6197,166 @@ pub struct DecideApprovalRequest {
 type LocalOffloadFn =
     Arc<dyn Fn(&MeshOffloadRequest) -> Result<OffloadInferenceOutput, String> + Send + Sync>;
 type ToctouRevalidatorFn = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
+type PreDispatchRevalidatorFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+fn workspace_approval_dispatch_locks_registry(
+) -> &'static Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>> {
+    static LOCKS: std::sync::OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+        std::sync::OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Return the exclusive per-workspace async mutex serializing remote approval `/decide` commits
+/// against pre-dispatch execution-time TOCTOU revalidation and approved tool spawn (`P1 #7a`).
+pub fn workspace_approval_dispatch_mutex(workspace_root: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    let key = normalize_workspace_registry_key(workspace_root);
+    let mut guard = workspace_approval_dispatch_locks_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
+#[derive(Clone)]
+struct CommittedApprovalLease {
+    approval_id: String,
+    tool_name: String,
+    canonical_args_sha256: String,
+    workspace_root: PathBuf,
+    decided_by_device_id: String,
+    decided_by_pairing_generation: u64,
+    revalidator: PreDispatchRevalidatorFn,
+    expires_at_ms: u64,
+    armed_for_dispatch: bool,
+}
+
+/// Single-use execution-time TOCTOU lease minted when a remote approval commits `Once` (`P1 #7a`).
+///
+/// Immediately before executing the approved tool call in `tool_dispatch`, the dispatcher acquires
+/// [`Self::acquire_workspace_lock`] and runs [`Self::verify_before_execution`] so any file or
+/// directory modified or swapped with a symlink between mobile `/decide` and subprocess spawn fails closed.
+pub struct ApprovedExecutionLease {
+    hub: Arc<DeviceMeshHub>,
+    lease: CommittedApprovalLease,
+}
+
+impl ApprovedExecutionLease {
+    /// Return the originating `approval_id`.
+    pub fn approval_id(&self) -> &str {
+        &self.lease.approval_id
+    }
+
+    /// Acquire the exclusive per-workspace commit-to-dispatch lock held across pre-dispatch recheck and execution.
+    pub async fn acquire_workspace_lock(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        workspace_approval_dispatch_mutex(&self.lease.workspace_root)
+            .lock_owned()
+            .await
+    }
+
+    /// Re-verify live device attestation trust AND live `O_NOFOLLOW` target/workspace baseline immediately before execution.
+    pub fn verify_before_execution(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        workspace_root: &Path,
+    ) -> Result<(), String> {
+        let now_ms = now_unix_ms();
+        if now_ms > self.lease.expires_at_ms {
+            self.hub.note_toctou_block();
+            return Err(format!(
+                "approved execution lease for '{}' ({}) expired before tool dispatch",
+                tool_name.trim(),
+                self.lease.approval_id
+            ));
+        }
+        if tool_name.trim() != self.lease.tool_name {
+            self.hub.note_toctou_block();
+            return Err(format!(
+                "approved execution lease tool mismatch: approved '{}', dispatching '{}'",
+                self.lease.tool_name,
+                tool_name.trim()
+            ));
+        }
+        let live_args_sha = sha256_hex(&canonicalize_json_bytes(args));
+        if !ct_eq(
+            live_args_sha.as_bytes(),
+            self.lease.canonical_args_sha256.as_bytes(),
+        ) {
+            self.hub.note_toctou_block();
+            return Err(
+                "approved execution lease canonical arguments SHA-256 drifted before dispatch"
+                    .to_string(),
+            );
+        }
+        let live_canon_root = match resolve_workspace_root_nofollow(workspace_root) {
+            Ok(r) => r,
+            Err(e) => {
+                self.hub.note_toctou_block();
+                return Err(format!("pre-dispatch workspace_root check failed: {e}"));
+            }
+        };
+        if live_canon_root != self.lease.workspace_root {
+            self.hub.note_toctou_block();
+            return Err(format!(
+                "pre-dispatch workspace_root '{}' diverged from approved root '{}'",
+                live_canon_root.display(),
+                self.lease.workspace_root.display()
+            ));
+        }
+
+        self.hub
+            .refresh_trusted_roots_from_disk_if_present()
+            .map_err(|e| format!("trusted roots refresh failed before tool execution: {e}"))?;
+
+        {
+            let mut guard = self
+                .hub
+                .state
+                .lock()
+                .map_err(|_| "mesh state lock poisoned".to_string())?;
+            let _ = revoke_invalidated_attested_devices_locked(&self.hub.project_root, &mut guard);
+            if let Some(card) = guard.approvals.get(&self.lease.approval_id) {
+                if let Some(mutated) = guard.mutated_payload_hashes.get(&self.lease.approval_id) {
+                    if !ct_eq(mutated.as_bytes(), card.payload_sha256.as_bytes()) {
+                        guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+                        return Err(
+                            "workspace payload mutated after approval was staged/committed"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            let Some(dev) = guard.paired_devices.get(&self.lease.decided_by_device_id) else {
+                guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+                return Err(
+                    "approving paired device was revoked or invalidated before tool dispatch"
+                        .to_string(),
+                );
+            };
+            if dev.revoked
+                || dev.pairing_generation != self.lease.decided_by_pairing_generation
+                || !paired_device_satisfies_live_attestation_trust(&guard, dev)
+            {
+                guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+                return Err(
+                    "approving paired device pairing_generation or attestation trust invalidated before tool dispatch"
+                        .to_string(),
+                );
+            }
+        }
+
+        if let Err(err) = (self.lease.revalidator)() {
+            self.hub.note_toctou_block();
+            return Err(format!(
+                "pre-dispatch execution-time TOCTOU revalidation failed: {err}"
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Deterministic baseline state captured via `O_NOFOLLOW` for a workspace write target (`P0 #3`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6214,6 +6494,12 @@ impl StagedAgentApproval {
         self.execution_guard.clone()
     }
 
+    /// Arm the committed single-use [`ApprovedExecutionLease`] for pre-dispatch verification in `tool_dispatch` (`P1 #7a`).
+    pub fn arm_execution_lease_for_dispatch(&self) {
+        self.hub
+            .arm_committed_execution_lease(&self.card.approval_id);
+    }
+
     /// Explicitly cancel this staged approval card if not yet settled.
     pub fn cancel(mut self) {
         self.settled = true;
@@ -6333,6 +6619,12 @@ pub fn is_workspace_file_write_tool(tool_name: &str) -> bool {
 /// Return `true` when an approval card requires a live `O_NOFOLLOW` `WorkspaceFileRevalidator`.
 pub fn card_requires_workspace_file_toctou(tool_name: &str, _risk_label: &str) -> bool {
     is_workspace_file_write_tool(tool_name)
+}
+
+/// Return `true` when `tool_name` executes a shell command requiring shell target & workspace
+/// snapshot baseline extraction and pre-dispatch execution lease revalidation (`P1 #7a`).
+pub fn is_shell_execution_tool(tool_name: &str) -> bool {
+    matches!(tool_name.trim(), "shell_exec" | "pty_shell" | "bash" | "sh")
 }
 
 /// Serialize a JSON [`Value`] into deterministic canonical UTF-8 bytes with sorted object keys.
@@ -6596,237 +6888,1144 @@ fn inspect_workspace_target_baseline_nofollow(
     }
 }
 
-fn diff_has_disallowed_file_mode(diff: &str) -> bool {
-    let is_disallowed_mode = |raw: &str| -> bool {
-        let Some(tok) = raw.split_whitespace().next() else {
-            return true;
-        };
-        let tok = tok.strip_prefix('+').unwrap_or(tok);
-        if tok.is_empty() || !tok.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
-            return true;
+/// Baseline state captured via `O_NOFOLLOW` for an explicit shell operand or redirection target (`P1 #7a`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellTargetBaseline {
+    /// Target existed as a regular single-link (`nlink == 1`) non-symlink file with this `SHA-256`.
+    RegularFile { sha256_hex: String },
+    /// Target existed as a non-symlink directory with this deterministic entry metadata digest.
+    Directory { entries_sha256_hex: String },
+    /// Target did not exist (`ErrorKind::NotFound`) under non-symlink existing ancestors.
+    Absent,
+}
+
+/// Resolved shell target path paired with its staging-time [`ShellTargetBaseline`] (`P1 #7a`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellTargetEntry {
+    pub path: PathBuf,
+    pub baseline: ShellTargetBaseline,
+}
+
+/// Non-followed directory listing digest captured for top-level / targeted workspace directories (`P1 #7a`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellDirectorySnapshot {
+    pub dir_path: PathBuf,
+    pub skip_dot_selfware: bool,
+    pub entries_sha256_hex: String,
+}
+
+/// Complete shell workspace & target baseline snapshot captured at approval staging time (`P1 #7a`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellWorkspaceSnapshot {
+    pub workspace_root: PathBuf,
+    pub effective_cwd: PathBuf,
+    pub targets: Vec<ShellTargetEntry>,
+    pub directories: Vec<ShellDirectorySnapshot>,
+}
+
+fn snapshot_directory_entries_nofollow(
+    canon_root: &Path,
+    dir: &Path,
+    skip_dot_selfware: bool,
+) -> Result<String, String> {
+    if !dir.starts_with(canon_root) {
+        return Err(format!(
+            "shell directory snapshot '{}' escapes workspace_root '{}'",
+            dir.display(),
+            canon_root.display()
+        ));
+    }
+    validate_no_symlink_ancestors(dir).map_err(|e| {
+        format!(
+            "workspace_file_mutated_since_staged: unsafe directory ancestor on '{}': {e}",
+            dir.display()
+        )
+    })?;
+    let meta = fs::symlink_metadata(dir).map_err(|e| {
+        format!(
+            "workspace_file_mutated_since_staged: failed stating directory '{}': {e}",
+            dir.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!(
+            "workspace_file_mutated_since_staged: directory '{}' became symlink or non-directory",
+            dir.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _dir_fd = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(dir)
+            .map_err(|e| {
+                format!(
+                    "workspace_file_mutated_since_staged: failed opening directory '{}' with O_NOFOLLOW: {e}",
+                    dir.display()
+                )
+            })?;
+    }
+
+    let read_dir = fs::read_dir(dir).map_err(|e| {
+        format!(
+            "workspace_file_mutated_since_staged: failed reading directory '{}': {e}",
+            dir.display()
+        )
+    })?;
+    let mut rows: Vec<String> = Vec::new();
+    for ent_res in read_dir {
+        let ent = ent_res.map_err(|e| {
+            format!(
+                "workspace_file_mutated_since_staged: directory entry error in '{}': {e}",
+                dir.display()
+            )
+        })?;
+        let name_os = ent.file_name();
+        let name = name_os.to_string_lossy();
+        if skip_dot_selfware && name == ".selfware" {
+            continue;
         }
-        let Ok(mode) = u64::from_str_radix(tok, 8) else {
-            return true;
-        };
-        let file_type = mode & 0o170000;
-        if file_type == 0o120000 || file_type == 0o160000 {
-            return true;
+        let child_path = ent.path();
+        let cmeta = fs::symlink_metadata(&child_path).map_err(|e| {
+            format!(
+                "workspace_file_mutated_since_staged: failed stating '{}' in '{}': {e}",
+                child_path.display(),
+                dir.display()
+            )
+        })?;
+        let ft = cmeta.file_type();
+        if ft.is_symlink() {
+            let link_dst = fs::read_link(&child_path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            rows.push(format!("L:{name}->{link_dst}"));
+        } else if ft.is_file() {
+            let mtime_ns = cmeta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            #[cfg(unix)]
+            let (ino, nlink) = {
+                use std::os::unix::fs::MetadataExt;
+                (cmeta.ino(), cmeta.nlink())
+            };
+            #[cfg(not(unix))]
+            let (ino, nlink) = (0u64, 1u64);
+            rows.push(format!(
+                "F:{name}:len={}:ino={ino}:nlink={nlink}:mt={mtime_ns}",
+                cmeta.len()
+            ));
+        } else if ft.is_dir() {
+            rows.push(format!("D:{name}"));
+        } else {
+            rows.push(format!("O:{name}"));
         }
-        !matches!(mode, 0o100644 | 0o100755)
+    }
+    rows.sort();
+    Ok(sha256_hex(rows.join("\n").as_bytes()))
+}
+
+fn resolve_shell_target_nofollow(
+    workspace_root: &Path,
+    canon_root: &Path,
+    base_dir: &Path,
+    raw_target: &Path,
+) -> Result<Option<PathBuf>, String> {
+    use std::path::Component;
+
+    let raw_str = raw_target.to_string_lossy();
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty()
+        || trimmed == "-"
+        || matches!(
+            trimmed,
+            "/dev/null"
+                | "/dev/zero"
+                | "/dev/urandom"
+                | "/dev/random"
+                | "/dev/stdin"
+                | "/dev/stdout"
+                | "/dev/stderr"
+        )
+    {
+        return Ok(None);
+    }
+    if raw_str.contains('\0') {
+        return Err("shell target path contains NUL byte".to_string());
+    }
+
+    let joined = if raw_target.is_absolute() {
+        match strip_workspace_prefix_for_macos(raw_target, workspace_root, canon_root) {
+            Some(rel) => canon_root.join(rel),
+            None => return Ok(None),
+        }
+    } else {
+        base_dir.join(raw_target)
     };
-    for line in diff.lines() {
-        let trimmed = line.trim();
-        for prefix in ["new file mode", "deleted file mode", "old mode", "new mode"] {
-            if let Some(rest) = trimmed.strip_prefix(prefix) {
-                if (rest.is_empty() || rest.starts_with(char::is_whitespace))
-                    && is_disallowed_mode(rest)
-                {
-                    return true;
+
+    let rel_to_root = if let Ok(rel) = joined.strip_prefix(canon_root) {
+        rel.to_path_buf()
+    } else {
+        return Err(format!(
+            "refusing shell target path '{}' escaping workspace_root '{}'",
+            raw_target.display(),
+            canon_root.display()
+        ));
+    };
+
+    let mut clean_parts: Vec<std::ffi::OsString> = Vec::new();
+    for comp in rel_to_root.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                if !seg.is_empty() {
+                    clean_parts.push(seg.to_os_string());
+                }
+            }
+            Component::ParentDir => {
+                if clean_parts.pop().is_none() {
+                    return Err(format!(
+                        "refusing parent-dir ('..') escape outside workspace_root in shell target '{}'",
+                        raw_target.display()
+                    ));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "disallowed path component in shell target '{}'",
+                    raw_target.display()
+                ));
+            }
+        }
+    }
+
+    if clean_parts.is_empty() {
+        return Ok(Some(canon_root.to_path_buf()));
+    }
+    if clean_parts[0] == ".selfware" {
+        return Err(format!(
+            "refusing shell target inside protected mesh state directory '{}'",
+            raw_target.display()
+        ));
+    }
+
+    let mut cur = canon_root.to_path_buf();
+    let mut deepest_existing = canon_root.to_path_buf();
+    let mut missing_ancestor = false;
+    for seg in &clean_parts[..clean_parts.len() - 1] {
+        cur.push(seg);
+        if !missing_ancestor {
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "workspace_file_mutated_since_staged: refusing symlink ancestor '{}' on shell target",
+                            cur.display()
+                        ));
+                    }
+                    if !meta.file_type().is_dir() {
+                        return Err(format!(
+                            "workspace_file_mutated_since_staged: refusing non-directory ancestor '{}' on shell target",
+                            cur.display()
+                        ));
+                    }
+                    deepest_existing = cur.clone();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    missing_ancestor = true;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "failed stating shell target ancestor '{}': {e}",
+                        cur.display()
+                    ));
                 }
             }
         }
-        if trimmed.starts_with("index ") {
-            let mut parts = trimmed.split_whitespace();
-            let _kw = parts.next();
-            let rev_range = parts.next();
-            let mode_tok = parts.next();
-            if rev_range.is_some_and(|r| r.contains(".."))
-                && mode_tok.is_some_and(is_disallowed_mode)
-            {
-                return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _dir_fd = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&deepest_existing)
+            .map_err(|e| {
+                format!(
+                    "failed opening shell target ancestor '{}' with O_NOFOLLOW: {e}",
+                    deepest_existing.display()
+                )
+            })?;
+    }
+    cur.push(clean_parts.last().expect("non-empty clean_parts"));
+    Ok(Some(cur))
+}
+
+fn inspect_shell_target_baseline_nofollow(
+    canon_root: &Path,
+    target_path: &Path,
+) -> Result<ShellTargetBaseline, String> {
+    if target_path == canon_root {
+        let digest = snapshot_directory_entries_nofollow(canon_root, canon_root, true)?;
+        return Ok(ShellTargetBaseline::Directory {
+            entries_sha256_hex: digest,
+        });
+    }
+    let resolved = resolve_shell_target_nofollow(canon_root, canon_root, canon_root, target_path)?
+        .ok_or_else(|| {
+            format!(
+                "shell target '{}' resolved outside workspace_root",
+                target_path.display()
+            )
+        })?;
+    if resolved != target_path {
+        return Err(format!(
+            "shell target '{}' normalized inconsistently",
+            target_path.display()
+        ));
+    }
+    match fs::symlink_metadata(&resolved) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: refusing symlink shell target '{}'",
+                    resolved.display()
+                ));
+            }
+            if meta.file_type().is_dir() {
+                let digest = snapshot_directory_entries_nofollow(canon_root, &resolved, false)?;
+                return Ok(ShellTargetBaseline::Directory {
+                    entries_sha256_hex: digest,
+                });
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "workspace_file_mutated_since_staged: refusing non-regular shell target '{}'",
+                    resolved.display()
+                ));
+            }
+            let bytes = crate::tools::file::read_regular_single_link_bytes_capped(
+                &resolved,
+                64 * 1024 * 1024,
+            )
+            .map_err(|e| {
+                format!(
+                    "workspace_file_mutated_since_staged: failed reading regular single-link shell target '{}': {e}",
+                    resolved.display()
+                )
+            })?;
+            Ok(ShellTargetBaseline::RegularFile {
+                sha256_hex: sha256_hex(&bytes),
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ShellTargetBaseline::Absent),
+        Err(e) => Err(format!(
+            "failed inspecting shell target '{}': {e}",
+            resolved.display()
+        )),
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ShellToken {
+    Word(String),
+    Separator,
+    Redirect(String),
+}
+
+fn lex_shell_command_tokens(cmd: &str) -> Vec<ShellToken> {
+    let mut tokens = Vec::new();
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\n' || ch == ';' {
+            tokens.push(ShellToken::Separator);
+            i += 1;
+            continue;
+        }
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if ch == '#' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(ch, '(' | ')') {
+            tokens.push(ShellToken::Separator);
+            i += 1;
+            continue;
+        }
+        if ch == '|' {
+            tokens.push(ShellToken::Separator);
+            i += if i + 1 < chars.len() && (chars[i + 1] == '|' || chars[i + 1] == '&') {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if ch == '&' {
+            if i + 1 < chars.len() && chars[i + 1] == '>' {
+                i += 2;
+                if i < chars.len() && chars[i] == '>' {
+                    i += 1;
+                    tokens.push(ShellToken::Redirect("&>>".to_string()));
+                } else {
+                    tokens.push(ShellToken::Redirect("&>".to_string()));
+                }
+                continue;
+            }
+            tokens.push(ShellToken::Separator);
+            i += if i + 1 < chars.len() && chars[i + 1] == '&' {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if (ch == '1' || ch == '2')
+            && i + 1 < chars.len()
+            && (chars[i + 1] == '>' || chars[i + 1] == '<')
+        {
+            let fd = ch;
+            let op = chars[i + 1];
+            i += 2;
+            if i < chars.len() && chars[i] == op {
+                i += 1;
+                tokens.push(ShellToken::Redirect(format!("{fd}{op}{op}")));
+            } else if op == '>' && i < chars.len() && (chars[i] == '|' || chars[i] == '&') {
+                let sub = chars[i];
+                i += 1;
+                tokens.push(ShellToken::Redirect(format!("{fd}>{sub}")));
+            } else {
+                tokens.push(ShellToken::Redirect(format!("{fd}{op}")));
+            }
+            continue;
+        }
+        if ch == '>' || ch == '<' {
+            i += 1;
+            if i < chars.len() && chars[i] == ch {
+                i += 1;
+                if ch == '<' && i < chars.len() && chars[i] == '<' {
+                    i += 1;
+                    tokens.push(ShellToken::Redirect("<<<".to_string()));
+                } else {
+                    tokens.push(ShellToken::Redirect(format!("{ch}{ch}")));
+                }
+            } else if ch == '>' && i < chars.len() && (chars[i] == '|' || chars[i] == '&') {
+                let sub = chars[i];
+                i += 1;
+                tokens.push(ShellToken::Redirect(format!(">{sub}")));
+            } else if ch == '<' && i < chars.len() && chars[i] == '>' {
+                i += 1;
+                tokens.push(ShellToken::Redirect("<>".to_string()));
+            } else {
+                tokens.push(ShellToken::Redirect(ch.to_string()));
+            }
+            continue;
+        }
+
+        let mut word = String::new();
+        while i < chars.len() {
+            let c = chars[i];
+            if c.is_whitespace() || matches!(c, '\n' | ';' | '|' | '&' | '(' | ')' | '>' | '<') {
+                break;
+            }
+            if c == '\'' {
+                i += 1;
+                while i < chars.len() && chars[i] != '\'' {
+                    word.push(chars[i]);
+                    i += 1;
+                }
+                if i < chars.len() && chars[i] == '\'' {
+                    i += 1;
+                }
+            } else if c == '"' {
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\'
+                        && i + 1 < chars.len()
+                        && matches!(chars[i + 1], '"' | '\\' | '$' | '`')
+                    {
+                        i += 1;
+                    }
+                    word.push(chars[i]);
+                    i += 1;
+                }
+                if i < chars.len() && chars[i] == '"' {
+                    i += 1;
+                }
+            } else if c == '\\' && i + 1 < chars.len() {
+                i += 1;
+                word.push(chars[i]);
+                i += 1;
+            } else {
+                word.push(c);
+                i += 1;
+            }
+        }
+        tokens.push(ShellToken::Word(word));
+    }
+    tokens
+}
+
+fn is_shell_env_assignment(word: &str) -> bool {
+    let Some((lhs, _)) = word.split_once('=') else {
+        return false;
+    };
+    !lhs.is_empty()
+        && lhs.bytes().enumerate().all(|(idx, b)| {
+            if idx == 0 {
+                b.is_ascii_alphabetic() || b == b'_'
+            } else {
+                b.is_ascii_alphanumeric() || b == b'_'
+            }
+        })
+}
+
+fn token_contains_shell_expansion(word: &str) -> bool {
+    word.contains('$') || word.contains('`') || word.contains('*') || word.contains('?')
+}
+
+/// Extract explicit path operands, redirection targets, and workspace file tokens for a shell
+/// command, plus capture top-level & targeted directory snapshots via `O_NOFOLLOW` (`P1 #7a`).
+pub fn capture_shell_workspace_baseline(
+    workspace_root: &Path,
+    tool_name: &str,
+    args: &Value,
+    canonical_args: &[u8],
+) -> Result<(PathBuf, ShellWorkspaceSnapshot, Vec<u8>), String> {
+    let canon_root = resolve_workspace_root_nofollow(workspace_root)?;
+    let mut effective_cwd = canon_root.clone();
+
+    if let Some(obj) = args.as_object() {
+        if let Some(raw_cwd) = obj
+            .get("cwd")
+            .or_else(|| obj.get("workdir"))
+            .or_else(|| obj.get("working_dir"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(resolved_dir) = resolve_shell_target_nofollow(
+                workspace_root,
+                &canon_root,
+                &canon_root,
+                Path::new(raw_cwd),
+            )? {
+                let meta = fs::symlink_metadata(&resolved_dir).map_err(|e| {
+                    format!("failed stating shell cwd '{}': {e}", resolved_dir.display())
+                })?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "refusing symlinked or non-directory shell cwd '{}'",
+                        resolved_dir.display()
+                    ));
+                }
+                effective_cwd = resolved_dir;
             }
         }
     }
-    false
-}
 
-fn parse_unified_hunk_line_counts(header: &str) -> Option<(usize, usize)> {
-    let rest = header.strip_prefix("@@ -")?;
-    let (old, rest) = rest.split_once(" +")?;
-    let new = rest.split_once(" @@")?.0;
-    let count = |range: &str| -> Option<usize> {
-        match range.split_once(',') {
-            Some((_, n)) => n.parse().ok(),
-            None => Some(1),
+    let command_str = args
+        .as_object()
+        .and_then(|o| o.get("command").or_else(|| o.get("cmd")))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let tokens = lex_shell_command_tokens(command_str);
+    let mut explicit_raw_targets: Vec<(PathBuf, String)> = Vec::new();
+    let mut ambient_raw_candidates: Vec<(PathBuf, String)> = Vec::new();
+
+    let mut cur_cwd = effective_cwd.clone();
+    let mut segments: Vec<Vec<ShellToken>> = Vec::new();
+    let mut cur_seg = Vec::new();
+    for tok in tokens {
+        if matches!(tok, ShellToken::Separator) {
+            if !cur_seg.is_empty() {
+                segments.push(std::mem::take(&mut cur_seg));
+            }
+        } else {
+            cur_seg.push(tok);
         }
+    }
+    if !cur_seg.is_empty() {
+        segments.push(cur_seg);
+    }
+
+    for seg in segments {
+        let mut words: Vec<String> = Vec::new();
+        let mut idx = 0usize;
+        while idx < seg.len() {
+            match &seg[idx] {
+                ShellToken::Redirect(op) => {
+                    if idx + 1 < seg.len() {
+                        if let ShellToken::Word(target_w) = &seg[idx + 1] {
+                            let is_fd_dup = op.ends_with('&')
+                                || target_w.starts_with('&')
+                                || op == "<<"
+                                || op == "<<<";
+                            if !is_fd_dup
+                                && !target_w.is_empty()
+                                && !token_contains_shell_expansion(target_w)
+                            {
+                                explicit_raw_targets.push((cur_cwd.clone(), target_w.clone()));
+                            }
+                            idx += 2;
+                            continue;
+                        }
+                    }
+                    idx += 1;
+                }
+                ShellToken::Word(w) => {
+                    words.push(w.clone());
+                    idx += 1;
+                }
+                ShellToken::Separator => {
+                    idx += 1;
+                }
+            }
+        }
+
+        let mut cmd_idx = 0usize;
+        while cmd_idx < words.len() {
+            let w = words[cmd_idx].as_str();
+            if is_shell_env_assignment(w)
+                || matches!(w, "env" | "nohup" | "time" | "command" | "builtin")
+            {
+                cmd_idx += 1;
+                continue;
+            }
+            if matches!(w, "timeout" | "nice") {
+                cmd_idx = (cmd_idx + 2).min(words.len());
+                continue;
+            }
+            break;
+        }
+        if cmd_idx >= words.len() {
+            continue;
+        }
+
+        let prog_base = Path::new(&words[cmd_idx])
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(words[cmd_idx].as_str());
+        let args_slice = &words[cmd_idx + 1..];
+
+        if prog_base == "cd" {
+            if let Some(dir_arg) = args_slice.first() {
+                if !dir_arg.is_empty() && dir_arg != "-" && !token_contains_shell_expansion(dir_arg)
+                {
+                    if let Ok(Some(next_dir)) = resolve_shell_target_nofollow(
+                        workspace_root,
+                        &canon_root,
+                        &cur_cwd,
+                        Path::new(dir_arg),
+                    ) {
+                        cur_cwd = next_dir;
+                        effective_cwd = cur_cwd.clone();
+                    }
+                }
+            }
+            continue;
+        }
+
+        match prog_base {
+            "tee" | "rm" | "unlink" | "shred" | "touch" | "mkdir" | "rmdir" | "mkfifo" => {
+                let mut after_ddash = false;
+                for a in args_slice {
+                    if !after_ddash && a == "--" {
+                        after_ddash = true;
+                        continue;
+                    }
+                    if !after_ddash && a.starts_with('-') && a.len() > 1 {
+                        continue;
+                    }
+                    if !token_contains_shell_expansion(a) {
+                        explicit_raw_targets.push((cur_cwd.clone(), a.clone()));
+                    }
+                }
+            }
+            "mv" | "cp" | "install" | "ln" => {
+                let mut after_ddash = false;
+                let mut j = 0usize;
+                while j < args_slice.len() {
+                    let a = &args_slice[j];
+                    if !after_ddash && a == "--" {
+                        after_ddash = true;
+                        j += 1;
+                        continue;
+                    }
+                    if !after_ddash
+                        && matches!(a.as_str(), "-t" | "--target-directory" | "-S" | "--suffix")
+                    {
+                        if matches!(a.as_str(), "-t" | "--target-directory")
+                            && j + 1 < args_slice.len()
+                        {
+                            let d = &args_slice[j + 1];
+                            if !token_contains_shell_expansion(d) {
+                                explicit_raw_targets.push((cur_cwd.clone(), d.clone()));
+                            }
+                        }
+                        j += 2;
+                        continue;
+                    }
+                    if !after_ddash && a.starts_with('-') && a.len() > 1 {
+                        if let Some(d) = a.strip_prefix("--target-directory=") {
+                            if !token_contains_shell_expansion(d) {
+                                explicit_raw_targets.push((cur_cwd.clone(), d.to_string()));
+                            }
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    if !token_contains_shell_expansion(a) {
+                        explicit_raw_targets.push((cur_cwd.clone(), a.clone()));
+                    }
+                    j += 1;
+                }
+            }
+            "sed" => {
+                let mut after_ddash = false;
+                let mut saw_explicit_script = false;
+                let mut positional: Vec<String> = Vec::new();
+                let mut j = 0usize;
+                while j < args_slice.len() {
+                    let a = &args_slice[j];
+                    if !after_ddash && a == "--" {
+                        after_ddash = true;
+                        j += 1;
+                        continue;
+                    }
+                    if !after_ddash && matches!(a.as_str(), "-e" | "--expression") {
+                        saw_explicit_script = true;
+                        j += 2;
+                        continue;
+                    }
+                    if !after_ddash && matches!(a.as_str(), "-f" | "--file") {
+                        saw_explicit_script = true;
+                        if j + 1 < args_slice.len()
+                            && !token_contains_shell_expansion(&args_slice[j + 1])
+                        {
+                            explicit_raw_targets.push((cur_cwd.clone(), args_slice[j + 1].clone()));
+                        }
+                        j += 2;
+                        continue;
+                    }
+                    if !after_ddash && a == "-i" {
+                        if j + 1 < args_slice.len() && args_slice[j + 1].is_empty() {
+                            j += 2;
+                            continue;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    if !after_ddash && a.starts_with('-') && a.len() > 1 {
+                        if a.starts_with("--expression=") {
+                            saw_explicit_script = true;
+                        } else if let Some(sf) = a.strip_prefix("--file=") {
+                            saw_explicit_script = true;
+                            if !token_contains_shell_expansion(sf) {
+                                explicit_raw_targets.push((cur_cwd.clone(), sf.to_string()));
+                            }
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    positional.push(a.clone());
+                    j += 1;
+                }
+                let file_operands = if saw_explicit_script {
+                    &positional[..]
+                } else if positional.len() > 1 {
+                    &positional[1..]
+                } else {
+                    &[]
+                };
+                for f in file_operands {
+                    if !f.is_empty() && !token_contains_shell_expansion(f) {
+                        explicit_raw_targets.push((cur_cwd.clone(), f.clone()));
+                    }
+                }
+            }
+            "chmod" | "chown" | "chgrp" => {
+                let mut after_ddash = false;
+                let mut positional: Vec<String> = Vec::new();
+                for a in args_slice {
+                    if !after_ddash && a == "--" {
+                        after_ddash = true;
+                        continue;
+                    }
+                    if !after_ddash && a.starts_with('-') && a.len() > 1 {
+                        if let Some(rf) = a.strip_prefix("--reference=") {
+                            if !token_contains_shell_expansion(rf) {
+                                explicit_raw_targets.push((cur_cwd.clone(), rf.to_string()));
+                            }
+                        }
+                        continue;
+                    }
+                    positional.push(a.clone());
+                }
+                for f in positional.into_iter().skip(1) {
+                    if !token_contains_shell_expansion(&f) {
+                        explicit_raw_targets.push((cur_cwd.clone(), f));
+                    }
+                }
+            }
+            "truncate" => {
+                let mut after_ddash = false;
+                let mut j = 0usize;
+                while j < args_slice.len() {
+                    let a = &args_slice[j];
+                    if !after_ddash && a == "--" {
+                        after_ddash = true;
+                        j += 1;
+                        continue;
+                    }
+                    if !after_ddash && matches!(a.as_str(), "-s" | "--size" | "-r" | "--reference")
+                    {
+                        if matches!(a.as_str(), "-r" | "--reference")
+                            && j + 1 < args_slice.len()
+                            && !token_contains_shell_expansion(&args_slice[j + 1])
+                        {
+                            explicit_raw_targets.push((cur_cwd.clone(), args_slice[j + 1].clone()));
+                        }
+                        j += 2;
+                        continue;
+                    }
+                    if !after_ddash && a.starts_with('-') && a.len() > 1 {
+                        if let Some(rf) = a.strip_prefix("--reference=") {
+                            if !token_contains_shell_expansion(rf) {
+                                explicit_raw_targets.push((cur_cwd.clone(), rf.to_string()));
+                            }
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    if !token_contains_shell_expansion(a) {
+                        explicit_raw_targets.push((cur_cwd.clone(), a.clone()));
+                    }
+                    j += 1;
+                }
+            }
+            "dd" => {
+                for a in args_slice {
+                    if let Some(p) = a.strip_prefix("of=").or_else(|| a.strip_prefix("if=")) {
+                        if !p.is_empty() && !token_contains_shell_expansion(p) {
+                            explicit_raw_targets.push((cur_cwd.clone(), p.to_string()));
+                        }
+                    }
+                }
+            }
+            "patch" => {
+                let mut after_ddash = false;
+                let mut j = 0usize;
+                while j < args_slice.len() {
+                    let a = &args_slice[j];
+                    if !after_ddash && a == "--" {
+                        after_ddash = true;
+                        j += 1;
+                        continue;
+                    }
+                    if !after_ddash
+                        && matches!(
+                            a.as_str(),
+                            "-i" | "--input" | "-o" | "--output" | "-r" | "--reject-file"
+                        )
+                    {
+                        if j + 1 < args_slice.len()
+                            && !token_contains_shell_expansion(&args_slice[j + 1])
+                        {
+                            explicit_raw_targets.push((cur_cwd.clone(), args_slice[j + 1].clone()));
+                        }
+                        j += 2;
+                        continue;
+                    }
+                    if !after_ddash
+                        && matches!(
+                            a.as_str(),
+                            "-p" | "--strip" | "-d" | "--directory" | "-F" | "--fuzz"
+                        )
+                    {
+                        if matches!(a.as_str(), "-d" | "--directory")
+                            && j + 1 < args_slice.len()
+                            && !token_contains_shell_expansion(&args_slice[j + 1])
+                        {
+                            explicit_raw_targets.push((cur_cwd.clone(), args_slice[j + 1].clone()));
+                        }
+                        j += 2;
+                        continue;
+                    }
+                    if !after_ddash && a.starts_with('-') && a.len() > 1 {
+                        for pfx in ["--input=", "--output=", "--reject-file=", "--directory="] {
+                            if let Some(val) = a.strip_prefix(pfx) {
+                                if !token_contains_shell_expansion(val) {
+                                    explicit_raw_targets.push((cur_cwd.clone(), val.to_string()));
+                                }
+                            }
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    if !token_contains_shell_expansion(a) {
+                        explicit_raw_targets.push((cur_cwd.clone(), a.clone()));
+                    }
+                    j += 1;
+                }
+            }
+            _ => {
+                for a in &words[cmd_idx..] {
+                    if a.starts_with('-') || a.contains("://") || token_contains_shell_expansion(a)
+                    {
+                        continue;
+                    }
+                    ambient_raw_candidates.push((cur_cwd.clone(), a.clone()));
+                }
+            }
+        }
+    }
+
+    let mut target_paths = BTreeSet::new();
+    for (base_dir, raw_tok) in explicit_raw_targets {
+        if let Some(resolved) = resolve_shell_target_nofollow(
+            workspace_root,
+            &canon_root,
+            &base_dir,
+            Path::new(&raw_tok),
+        )? {
+            target_paths.insert(resolved);
+        }
+    }
+    for (base_dir, raw_tok) in ambient_raw_candidates {
+        let candidate = if Path::new(&raw_tok).is_absolute() {
+            PathBuf::from(&raw_tok)
+        } else {
+            base_dir.join(&raw_tok)
+        };
+        if fs::symlink_metadata(&candidate).is_ok() {
+            if let Some(resolved) = resolve_shell_target_nofollow(
+                workspace_root,
+                &canon_root,
+                &base_dir,
+                Path::new(&raw_tok),
+            )? {
+                target_paths.insert(resolved);
+            }
+        }
+    }
+
+    let mut targets = Vec::with_capacity(target_paths.len());
+    let mut dir_set = BTreeSet::new();
+    dir_set.insert(canon_root.clone());
+    if effective_cwd.starts_with(&canon_root) && fs::symlink_metadata(&effective_cwd).is_ok() {
+        dir_set.insert(effective_cwd.clone());
+    }
+
+    for tp in target_paths {
+        let baseline = inspect_shell_target_baseline_nofollow(&canon_root, &tp)?;
+        let mut anc = tp.parent();
+        while let Some(p) = anc {
+            if !p.starts_with(&canon_root) {
+                break;
+            }
+            if fs::symlink_metadata(p).is_ok() {
+                dir_set.insert(p.to_path_buf());
+                break;
+            }
+            anc = p.parent();
+        }
+        targets.push(ShellTargetEntry { path: tp, baseline });
+    }
+
+    let mut directories = Vec::with_capacity(dir_set.len());
+    for dir_path in dir_set {
+        let skip_dot_selfware = dir_path == canon_root;
+        let entries_sha256_hex =
+            snapshot_directory_entries_nofollow(&canon_root, &dir_path, skip_dot_selfware)?;
+        directories.push(ShellDirectorySnapshot {
+            dir_path,
+            skip_dot_selfware,
+            entries_sha256_hex,
+        });
+    }
+
+    let snapshot = ShellWorkspaceSnapshot {
+        workspace_root: canon_root.clone(),
+        effective_cwd,
+        targets,
+        directories,
     };
-    Some((count(old)?, count(new)?))
+    let payload = encode_shell_workspace_approval_payload(&snapshot, tool_name, canonical_args);
+    Ok((canon_root, snapshot, payload))
 }
 
-fn validate_and_strip_diff_rel_path(
-    raw: &str,
-    strip_prefix_opt: Option<&str>,
-) -> Result<Option<String>, String> {
-    let token = raw.split('\t').next().unwrap_or("").trim();
-    if token.is_empty() || token == "/dev/null" {
-        return Ok(None);
+fn encode_shell_workspace_approval_payload(
+    snapshot: &ShellWorkspaceSnapshot,
+    tool_name: &str,
+    canonical_args: &[u8],
+) -> Vec<u8> {
+    let args_sha = sha256_hex(canonical_args);
+    let mut out = Vec::with_capacity(
+        256 + canonical_args.len() + snapshot.targets.len() * 128 + snapshot.directories.len() * 96,
+    );
+    out.extend_from_slice(b"selfware-shell-ws-toctou:v2\0");
+    out.extend_from_slice(snapshot.workspace_root.to_string_lossy().as_bytes());
+    out.push(0);
+    out.extend_from_slice(snapshot.effective_cwd.to_string_lossy().as_bytes());
+    out.push(0);
+    out.extend_from_slice(tool_name.trim().as_bytes());
+    out.push(0);
+    out.extend_from_slice(args_sha.as_bytes());
+    out.push(0);
+    out.extend_from_slice(snapshot.targets.len().to_string().as_bytes());
+    out.push(0);
+    for entry in &snapshot.targets {
+        let rel = entry
+            .path
+            .strip_prefix(&snapshot.workspace_root)
+            .unwrap_or(&entry.path)
+            .to_string_lossy();
+        out.extend_from_slice(rel.as_bytes());
+        out.push(0);
+        match &entry.baseline {
+            ShellTargetBaseline::RegularFile { sha256_hex } => {
+                out.extend_from_slice(b"file:");
+                out.extend_from_slice(sha256_hex.as_bytes());
+            }
+            ShellTargetBaseline::Directory { entries_sha256_hex } => {
+                out.extend_from_slice(b"dir:");
+                out.extend_from_slice(entries_sha256_hex.as_bytes());
+            }
+            ShellTargetBaseline::Absent => {
+                out.extend_from_slice(b"absent");
+            }
+        }
+        out.push(0);
     }
-    if token.contains('"') || token.contains('\0') || token.chars().any(char::is_control) {
-        return Err(format!(
-            "patch_apply rejects quoted or control-char path '{token}'"
-        ));
+    out.extend_from_slice(snapshot.directories.len().to_string().as_bytes());
+    out.push(0);
+    for dir_snap in &snapshot.directories {
+        let rel = dir_snap
+            .dir_path
+            .strip_prefix(&snapshot.workspace_root)
+            .unwrap_or(&dir_snap.dir_path)
+            .to_string_lossy();
+        out.extend_from_slice(rel.as_bytes());
+        out.push(0);
+        out.extend_from_slice(dir_snap.entries_sha256_hex.as_bytes());
+        out.push(0);
     }
-    if token.starts_with('/') {
-        return Err(format!("patch_apply rejects absolute diff path '{token}'"));
-    }
-    let cleaned = match strip_prefix_opt {
-        Some(pfx) => token.strip_prefix(pfx).unwrap_or(token).trim(),
-        None => token,
-    };
-    if cleaned.is_empty() || cleaned == "/dev/null" {
-        return Ok(None);
-    }
-    if cleaned.starts_with('/') {
-        return Err(format!("patch_apply rejects absolute diff path '{token}'"));
-    }
-    if std::path::Path::new(cleaned)
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(format!(
-            "patch_apply rejects parent-dir traversal in '{token}'"
-        ));
-    }
-    Ok(Some(cleaned.to_string()))
+    out.extend_from_slice(canonical_args);
+    out
 }
 
-fn parse_patch_apply_rel_targets(diff: &str) -> Result<Vec<String>, String> {
-    if diff.trim().is_empty() {
-        return Err("patch_apply diff is empty".to_string());
+fn verify_shell_workspace_snapshot_live(
+    expected: &ShellWorkspaceSnapshot,
+    tool_name: &str,
+    canonical_args: &[u8],
+    expected_args_sha: &str,
+) -> Result<String, String> {
+    let live_root = resolve_workspace_root_nofollow(&expected.workspace_root)?;
+    if live_root != expected.workspace_root {
+        return Err(format!(
+            "workspace_file_mutated_since_staged: workspace_root '{}' changed since staging",
+            expected.workspace_root.display()
+        ));
     }
-    crate::tools::patch_apply::check_diff_header_safety(diff)?;
-    if diff_has_disallowed_file_mode(diff) {
+    let live_args_sha = sha256_hex(canonical_args);
+    if !ct_eq(live_args_sha.as_bytes(), expected_args_sha.as_bytes()) {
         return Err(
-            "patch_apply refuses diffs with symlink (120000), submodule (160000), or non-regular file modes"
+            "workspace_file_mutated_since_staged: canonical shell arguments SHA-256 diverged"
                 .to_string(),
         );
     }
 
-    let mut rel_targets = BTreeSet::new();
-    let mut old_rem = 0usize;
-    let mut new_rem = 0usize;
-    let mut saw_git_binary_without_targets = false;
-    let mut cur_section_has_path = false;
-
-    for line in diff.lines() {
-        if old_rem > 0 || new_rem > 0 {
-            if line.starts_with('\\') {
-                continue;
-            }
-            if line.starts_with('+') {
-                new_rem = new_rem.saturating_sub(1);
-                continue;
-            }
-            if line.starts_with('-') {
-                old_rem = old_rem.saturating_sub(1);
-                continue;
-            }
-            if line.starts_with(' ') || line.is_empty() {
-                old_rem = old_rem.saturating_sub(1);
-                new_rem = new_rem.saturating_sub(1);
-                continue;
-            }
-            old_rem = 0;
-            new_rem = 0;
-        }
-
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            cur_section_has_path = false;
-            let trimmed = rest.trim();
-            let (a_raw, b_raw) = if let Some(a_rest) = trimmed.strip_prefix("a/") {
-                a_rest.rsplit_once(" b/").ok_or_else(|| {
-                    format!("malformed 'diff --git' header in patch_apply: {line}")
-                })?
-            } else {
-                let (lhs, rhs) = trimmed.split_once(' ').ok_or_else(|| {
-                    format!("malformed 'diff --git' header in patch_apply: {line}")
-                })?;
-                if rhs.trim().contains(' ') {
+    let mut live_targets = Vec::with_capacity(expected.targets.len());
+    for exp_target in &expected.targets {
+        let live_base = inspect_shell_target_baseline_nofollow(&live_root, &exp_target.path)?;
+        match (&exp_target.baseline, &live_base) {
+            (
+                ShellTargetBaseline::RegularFile { sha256_hex: exp_h },
+                ShellTargetBaseline::RegularFile { sha256_hex: cur_h },
+            ) => {
+                if !ct_eq(cur_h.as_bytes(), exp_h.as_bytes()) {
                     return Err(format!(
-                        "ambiguous unprefixed 'diff --git' header in patch_apply: {line}"
+                        "workspace_file_mutated_since_staged: shell target '{}' content SHA-256 drifted since approval",
+                        exp_target.path.display()
                     ));
                 }
-                (lhs.trim(), rhs.trim())
-            };
-            if let Some(p) = validate_and_strip_diff_rel_path(a_raw, Some("a/"))? {
-                rel_targets.insert(p);
-                cur_section_has_path = true;
             }
-            if let Some(p) = validate_and_strip_diff_rel_path(b_raw, Some("b/"))? {
-                rel_targets.insert(p);
-                cur_section_has_path = true;
-            }
-        } else if let Some(rest) = line.strip_prefix("--- ") {
-            if let Some(p) = validate_and_strip_diff_rel_path(rest, Some("a/"))? {
-                let raw_tok = rest.split('\t').next().unwrap_or("").trim();
-                if !raw_tok.starts_with("a/") {
-                    if let Some((_, p1_stripped)) = p.split_once('/') {
-                        if let Some(p1) = validate_and_strip_diff_rel_path(p1_stripped, None)? {
-                            rel_targets.insert(p1);
-                        }
-                    }
+            (
+                ShellTargetBaseline::Directory {
+                    entries_sha256_hex: exp_d,
+                },
+                ShellTargetBaseline::Directory {
+                    entries_sha256_hex: cur_d,
+                },
+            ) => {
+                if !ct_eq(cur_d.as_bytes(), exp_d.as_bytes()) {
+                    return Err(format!(
+                        "workspace_file_mutated_since_staged: shell target directory '{}' entries changed since approval",
+                        exp_target.path.display()
+                    ));
                 }
-                rel_targets.insert(p);
-                cur_section_has_path = true;
             }
-        } else if let Some(rest) = line.strip_prefix("+++ ") {
-            if let Some(p) = validate_and_strip_diff_rel_path(rest, Some("b/"))? {
-                let raw_tok = rest.split('\t').next().unwrap_or("").trim();
-                if !raw_tok.starts_with("b/") {
-                    if let Some((_, p1_stripped)) = p.split_once('/') {
-                        if let Some(p1) = validate_and_strip_diff_rel_path(p1_stripped, None)? {
-                            rel_targets.insert(p1);
-                        }
-                    }
-                }
-                rel_targets.insert(p);
-                cur_section_has_path = true;
-            }
-        } else if let Some(rest) = line
-            .strip_prefix("rename from ")
-            .or_else(|| line.strip_prefix("rename to "))
-            .or_else(|| line.strip_prefix("copy from "))
-            .or_else(|| line.strip_prefix("copy to "))
-        {
-            if let Some(p) = validate_and_strip_diff_rel_path(rest, None)? {
-                rel_targets.insert(p);
-                cur_section_has_path = true;
-            }
-        } else if line.starts_with("Binary files ") && line.ends_with(" differ") {
-            if !cur_section_has_path {
+            (ShellTargetBaseline::Absent, ShellTargetBaseline::Absent) => {}
+            _ => {
                 return Err(format!(
-                    "patch_apply rejects binary diff summary without explicit header targets: {line}"
-                ));
-            }
-        } else if line.trim() == "GIT binary patch" {
-            if !cur_section_has_path {
-                saw_git_binary_without_targets = true;
-            }
-        } else if line.starts_with("@@ ") {
-            if let Some((o, n)) = parse_unified_hunk_line_counts(line) {
-                old_rem = o;
-                new_rem = n;
-            } else {
-                return Err(format!(
-                    "malformed unified hunk header in patch_apply: {line}"
+                    "workspace_file_mutated_since_staged: shell target '{}' presence or file type changed since approval",
+                    exp_target.path.display()
                 ));
             }
         }
+        live_targets.push(ShellTargetEntry {
+            path: exp_target.path.clone(),
+            baseline: live_base,
+        });
     }
 
-    if saw_git_binary_without_targets {
-        return Err(
-            "patch_apply rejects GIT binary patch section without parsed target paths".to_string(),
-        );
+    let mut live_dirs = Vec::with_capacity(expected.directories.len());
+    for exp_dir in &expected.directories {
+        let cur_digest = snapshot_directory_entries_nofollow(
+            &live_root,
+            &exp_dir.dir_path,
+            exp_dir.skip_dot_selfware,
+        )?;
+        if !ct_eq(cur_digest.as_bytes(), exp_dir.entries_sha256_hex.as_bytes()) {
+            return Err(format!(
+                "workspace_file_mutated_since_staged: workspace directory '{}' changed since shell approval",
+                exp_dir.dir_path.display()
+            ));
+        }
+        live_dirs.push(ShellDirectorySnapshot {
+            dir_path: exp_dir.dir_path.clone(),
+            skip_dot_selfware: exp_dir.skip_dot_selfware,
+            entries_sha256_hex: cur_digest,
+        });
     }
-    if rel_targets.is_empty() {
-        return Err("patch_apply diff contained zero target files".to_string());
-    }
-    Ok(rel_targets.into_iter().collect())
+
+    let live_snap = ShellWorkspaceSnapshot {
+        workspace_root: live_root,
+        effective_cwd: expected.effective_cwd.clone(),
+        targets: live_targets,
+        directories: live_dirs,
+    };
+    let live_payload =
+        encode_shell_workspace_approval_payload(&live_snap, tool_name, canonical_args);
+    Ok(sha256_hex(&live_payload))
 }
 
 /// Extract, validate (`O_NOFOLLOW`, no-symlink ancestors, `workspace_root` containment),
-/// and deterministically deduplicate all target paths affected by a workspace-write tool (`P0 #3`).
+/// and deterministically deduplicate all target paths affected by a workspace-write tool (`P0 #3`, `P0 #5b`).
 pub fn extract_workspace_write_targets(
     tool_name: &str,
     args: &Value,
@@ -6944,25 +8143,14 @@ pub fn extract_workspace_write_targets(
             }
         }
         "patch_apply" => {
-            let diff_str = match (pick_str(obj, &["diff"])?, pick_str(obj, &["patch"])?) {
-                (Some(d), Some(p)) if d != p => {
-                    return Err(
-                        "patch_apply received conflicting 'diff' and 'patch' arguments".to_string(),
-                    );
-                }
-                (Some(d), _) => d,
-                (None, Some(p)) => p,
-                (None, None) => {
-                    return Err("tool 'patch_apply' requires a non-empty 'diff' string".to_string());
-                }
-            };
-            let rel_paths = parse_patch_apply_rel_targets(&diff_str)?;
-            for rel in rel_paths {
-                let resolved = resolve_workspace_target_nofollow(
-                    workspace_root,
-                    &canon_root,
-                    Path::new(&rel),
-                )?;
+            let authoritative = crate::tools::patch_apply::extract_authoritative_patch_targets(
+                args,
+                workspace_root,
+            )
+            .map_err(|e| e.to_string())?;
+            for target in authoritative {
+                let resolved =
+                    resolve_workspace_target_nofollow(workspace_root, &canon_root, &target)?;
                 resolved_set.insert(resolved);
             }
         }
@@ -7196,6 +8384,8 @@ fn sweep_expired_approvals_locked(guard: &mut HubState, now_ms: u64) -> usize {
         guard.approval_waiters.remove(id);
         guard.toctou_revalidators.remove(id);
         guard.workspace_file_revalidators.remove(id);
+        guard.pre_dispatch_revalidators.remove(id);
+        guard.committed_execution_leases.remove(id);
         guard.mutated_payload_hashes.remove(id);
     }
 
@@ -7224,6 +8414,12 @@ fn sweep_expired_approvals_locked(guard: &mut HubState, now_ms: u64) -> usize {
         .workspace_file_revalidators
         .retain(|id, _| guard.approvals.get(id).is_some_and(keep_baselines_for));
     guard
+        .pre_dispatch_revalidators
+        .retain(|id, _| guard.approvals.get(id).is_some_and(keep_baselines_for));
+    guard
+        .committed_execution_leases
+        .retain(|_, lease| now_ms <= lease.expires_at_ms);
+    guard
         .mutated_payload_hashes
         .retain(|id, _| guard.approvals.get(id).is_some_and(keep_baselines_for));
 
@@ -7242,6 +8438,8 @@ fn sweep_expired_approvals_locked(guard: &mut HubState, now_ms: u64) -> usize {
             guard.approval_waiters.remove(&id);
             guard.toctou_revalidators.remove(&id);
             guard.workspace_file_revalidators.remove(&id);
+            guard.pre_dispatch_revalidators.remove(&id);
+            guard.committed_execution_leases.remove(&id);
             guard.mutated_payload_hashes.remove(&id);
         }
     }
@@ -7924,6 +9122,108 @@ fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
         .to_string()
 }
 
+fn is_device_attestation_bound(dev: &PairedDevice) -> bool {
+    dev.biometric_hardware_attested
+        || dev.biometric_attestation_root_hex.is_some()
+        || dev.biometric_attestation_root_spki_sha256_hex.is_some()
+        || !dev.biometric_attestation_chain_serials_hex.is_empty()
+}
+
+fn paired_device_satisfies_live_attestation_trust(guard: &HubState, dev: &PairedDevice) -> bool {
+    verify_paired_device_attestation_still_trusted(guard, dev).is_ok()
+}
+
+fn cancel_all_pending_approvals_on_trust_invalidation_locked(
+    guard: &mut HubState,
+    invalidated_device_ids: &[String],
+) {
+    let mut cancelled_ids = Vec::new();
+    for (id, card) in guard.approvals.iter_mut() {
+        if card.status == ApprovalCardStatus::Pending {
+            card.status = ApprovalCardStatus::Cancelled;
+            cancelled_ids.push(id.clone());
+        }
+    }
+    for id in cancelled_ids {
+        guard.approval_waiters.remove(&id);
+        guard.toctou_revalidators.remove(&id);
+        guard.workspace_file_revalidators.remove(&id);
+        guard.pre_dispatch_revalidators.remove(&id);
+        guard.mutated_payload_hashes.remove(&id);
+    }
+    guard.committed_execution_leases.retain(|_, lease| {
+        !invalidated_device_ids
+            .iter()
+            .any(|rev_id| rev_id == &lease.decided_by_device_id)
+    });
+}
+
+fn revoke_invalidated_attested_devices_locked(
+    project_root: &Path,
+    guard: &mut HubState,
+) -> Vec<String> {
+    let invalidated: Vec<String> = guard
+        .paired_devices
+        .iter()
+        .filter(|(_, dev)| {
+            !dev.revoked
+                && is_device_attestation_bound(dev)
+                && verify_paired_device_attestation_still_trusted(guard, dev).is_err()
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    if invalidated.is_empty() {
+        return Vec::new();
+    }
+
+    let now_ms = now_unix_ms();
+    let mut max_prev_gen = guard.next_pairing_generation.max(guard.state_version);
+    for dev_id in &invalidated {
+        if let Some(dev) = guard.paired_devices.get_mut(dev_id) {
+            dev.revoked = true;
+            dev.biometric_hardware_attested = false;
+            max_prev_gen = max_prev_gen.max(dev.pairing_generation);
+            let wm = now_ms.max(dev.paired_at_ms);
+            guard
+                .device_pairing_watermarks_ms
+                .entry(dev_id.clone())
+                .and_modify(|cur| *cur = (*cur).max(wm))
+                .or_insert(wm);
+            let pk_hex = dev.public_key_hex.trim().to_ascii_lowercase();
+            if !pk_hex.is_empty() {
+                guard
+                    .pubkey_pairing_watermarks_ms
+                    .entry(pk_hex)
+                    .and_modify(|cur| *cur = (*cur).max(wm))
+                    .or_insert(wm);
+            }
+        }
+    }
+    guard.state_version = guard.state_version.saturating_add(1);
+    guard.next_pairing_generation = max_prev_gen.saturating_add(1).max(guard.state_version);
+    cancel_all_pending_approvals_on_trust_invalidation_locked(guard, &invalidated);
+
+    if guard.persisted_load_error.is_none() {
+        let mesh_vault_dir = project_root.join(".selfware").join("mesh_vault");
+        let state_path = mesh_vault_dir.join(MESH_STATE_FILENAME);
+        if fs::symlink_metadata(&state_path).is_ok() {
+            let attest = guard.snapshot_attestation();
+            let snapshot = build_persisted_mesh_snapshot(
+                guard.state_version,
+                guard.next_pairing_generation,
+                &guard.paired_devices,
+                &attest,
+                guard.highest_consumed_totp_step,
+                &guard.vault_versions,
+                &guard.vault_digests,
+            );
+            let _ = persist_mesh_state_file(&mesh_vault_dir, &snapshot);
+        }
+    }
+
+    invalidated
+}
+
 #[derive(Clone, Default)]
 struct PersistedAttestationSnapshot {
     roots_p256: BTreeMap<String, [u8; 65]>,
@@ -7969,6 +9269,8 @@ struct HubState {
     approval_waiters: HashMap<String, oneshot::Sender<PermissionAnswer>>,
     toctou_revalidators: HashMap<String, ToctouRevalidatorFn>,
     workspace_file_revalidators: HashMap<String, WorkspaceFileRevalidator>,
+    pre_dispatch_revalidators: HashMap<String, PreDispatchRevalidatorFn>,
+    committed_execution_leases: HashMap<String, CommittedApprovalLease>,
     mutated_payload_hashes: HashMap<String, String>,
     vault_versions: BTreeMap<(String, String, String), u64>,
     vault_digests: BTreeMap<(String, String, String), String>,
@@ -8006,6 +9308,18 @@ fn verify_paired_device_attestation_still_trusted(
         return Err("trusted_roots_corrupt");
     }
 
+    let fmt = dev
+        .biometric_attestation_format
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    if (fmt.eq_ignore_ascii_case(ATTESTATION_FORMAT_ANDROID_KEY_X509_V1)
+        || fmt.eq_ignore_ascii_case(ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1))
+        && dev.biometric_attestation_chain_serials_hex.is_empty()
+    {
+        return Err("attestation_certificate_revoked");
+    }
+
     // Check serial revocation across all stored leaf/intermediate/root serials first so
     // serial-revoked devices report `"attestation_certificate_revoked"` even after downgrade.
     for ser in &dev.biometric_attestation_chain_serials_hex {
@@ -8035,7 +9349,11 @@ fn verify_paired_device_attestation_still_trusted(
 
     let parsed_spki_pin = match raw_spki {
         Some(spki_str) => {
-            Some(hex_decode_exact::<32>(spki_str).map_err(|_| "attestation_root_removed")?)
+            let pin = hex_decode_exact::<32>(spki_str).map_err(|_| "attestation_root_removed")?;
+            if ct_eq(&pin, &[0u8; 32]) {
+                return Err("attestation_root_removed");
+            }
+            Some(pin)
         }
         None => None,
     };
@@ -8091,10 +9409,15 @@ fn verify_paired_device_attestation_still_trusted(
             }
         }
         (None, Some(rpk)) => {
+            let derived_spki = sha256_bytes(&p256_spki_der_from_uncompressed(&rpk));
             let p256_still_trusted = guard
                 .trusted_attestation_roots_p256
                 .values()
-                .any(|t| ct_eq(t, &rpk));
+                .any(|t| ct_eq(t, &rpk))
+                || guard
+                    .trusted_attestation_roots_spki_sha256
+                    .values()
+                    .any(|t| ct_eq(t, &derived_spki));
             if !p256_still_trusted {
                 return Err("attestation_root_removed");
             }
@@ -8600,6 +9923,32 @@ impl DeviceMeshHub {
 
         let op_lock = process_mesh_op_lock(&root_path).unwrap_or_else(|_| Arc::new(Mutex::new(())));
 
+        let mut normalized_paired_devices = initial_persisted.paired_devices;
+        for dev in normalized_paired_devices.values_mut() {
+            let mut norm_serials =
+                Vec::with_capacity(dev.biometric_attestation_chain_serials_hex.len());
+            let mut serial_err = false;
+            for raw_ser in &dev.biometric_attestation_chain_serials_hex {
+                match normalize_attestation_serial_hex(raw_ser) {
+                    Ok(n) => {
+                        if !norm_serials.contains(&n) {
+                            norm_serials.push(n);
+                        }
+                    }
+                    Err(_) => {
+                        serial_err = true;
+                        break;
+                    }
+                }
+            }
+            if serial_err {
+                dev.revoked = true;
+                dev.biometric_hardware_attested = false;
+            } else {
+                dev.biometric_attestation_chain_serials_hex = norm_serials;
+            }
+        }
+
         let mut state = HubState {
             lan_mesh_enabled: true,
             upstream_endpoint: upstream_endpoint.into(),
@@ -8609,7 +9958,7 @@ impl DeviceMeshHub {
             identity_load_error,
             persisted_load_error,
             trusted_roots_load_error,
-            paired_devices: initial_persisted.paired_devices,
+            paired_devices: normalized_paired_devices,
             device_pairing_watermarks_ms,
             pubkey_pairing_watermarks_ms,
             trusted_attestation_roots_p256,
@@ -8631,6 +9980,8 @@ impl DeviceMeshHub {
             approval_waiters: HashMap::new(),
             toctou_revalidators: HashMap::new(),
             workspace_file_revalidators: HashMap::new(),
+            pre_dispatch_revalidators: HashMap::new(),
+            committed_execution_leases: HashMap::new(),
             mutated_payload_hashes: HashMap::new(),
             vault_versions,
             vault_digests,
@@ -8641,7 +9992,7 @@ impl DeviceMeshHub {
             toctou_blocks: 0,
             local_offload_handler: None,
         };
-        let _ = revalidate_existing_paired_devices_locked(&mut state);
+        let _ = revoke_invalidated_attested_devices_locked(&root_path, &mut state);
 
         let identity = std::sync::OnceLock::new();
         if let Some(mat) = initial_identity {
@@ -8805,7 +10156,7 @@ impl DeviceMeshHub {
     ) -> Result<(PendingApprovalCard, oneshot::Receiver<PermissionAnswer>), String> {
         let canonical_args = canonical_tool_call_args_bytes(tool_name, args);
         let expected_canonical_args_sha256 = sha256_hex(&canonical_args);
-        if let Some((target_paths, preimage_payload, _sha_hex)) =
+        if let Some((target_paths, preimage_payload, sha_hex)) =
             extract_and_snapshot_tool_call_targets(workspace_root, tool_name, args, risk_label)?
         {
             let ws = WorkspaceFileRevalidator {
@@ -8815,6 +10166,9 @@ impl DeviceMeshHub {
                 canonical_args,
                 expected_canonical_args_sha256: expected_canonical_args_sha256.clone(),
             };
+            let ws_for_pre = ws.clone();
+            let pre_fn: PreDispatchRevalidatorFn =
+                Arc::new(move || verify_workspace_revalidator_locked(&ws_for_pre, &sha_hex));
             self.stage_approval_internal(
                 ApprovalCardDraft {
                     approval_id: String::new(),
@@ -8829,6 +10183,7 @@ impl DeviceMeshHub {
                 Some(workspace_root.to_string_lossy().into_owned()),
                 Some(ws),
                 None,
+                Some(pre_fn),
             )
         } else {
             let expected_sha = sha256_hex(&canonical_args);
@@ -8914,7 +10269,14 @@ impl DeviceMeshHub {
     pub fn list_paired_devices(&self) -> Vec<PairedDevice> {
         self.state
             .lock()
-            .map(|guard| guard.paired_devices.values().cloned().collect())
+            .map(|guard| {
+                guard
+                    .paired_devices
+                    .values()
+                    .filter(|d| !d.revoked)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -9134,86 +10496,45 @@ impl DeviceMeshHub {
         Ok(spki_sha)
     }
 
-    fn persist_revalidated_state_to_disk_if_present(
-        &self,
-        bump_pairing_gen: bool,
-    ) -> Result<(), MeshError> {
-        let state_file = self
-            .project_root
-            .join(".selfware")
-            .join("mesh_vault")
-            .join(MESH_STATE_FILENAME);
-        if fs::symlink_metadata(&state_file).is_err() {
-            return Ok(());
-        }
-        self.with_exclusive_mesh_op(false, |hub_inner, disk_opt| {
-            let mut guard = hub_inner
-                .state
-                .lock()
-                .map_err(|_| MeshError::LockPoisoned("mesh lock poisoned".to_string()))?;
-            if guard.persisted_load_error.is_some() {
-                return Ok(());
-            }
-            let _ = revalidate_existing_paired_devices_locked(&mut guard);
-            let base_ver = guard
-                .state_version
-                .max(disk_opt.map_or(0, |d| d.state_version));
-            let next_ver = base_ver.checked_add(1).ok_or_else(|| {
-                MeshError::PersistenceFailed("mesh state_version overflow".to_string())
-            })?;
-            let next_gen = if bump_pairing_gen {
-                guard
-                    .next_pairing_generation
-                    .max(base_ver)
-                    .checked_add(1)
-                    .ok_or_else(|| {
-                        MeshError::PersistenceFailed("pairing_generation overflow".to_string())
-                    })?
-            } else {
-                guard.next_pairing_generation.max(base_ver)
-            };
-            let mesh_root = hub_inner.ensure_mesh_vault_root()?;
-            let snapshot = build_persisted_mesh_snapshot(
-                next_ver,
-                next_gen,
-                &guard.paired_devices,
-                &guard.snapshot_attestation(),
-                guard.highest_consumed_totp_step,
-                &guard.vault_versions,
-                &guard.vault_digests,
-            );
-            persist_mesh_state_file(&mesh_root, &snapshot)?;
-            guard.state_version = next_ver;
-            guard.next_pairing_generation = next_gen;
-            Ok(())
-        })
-    }
-
-    /// Remove an enrolled trusted attestation root by `root_label`, immediately sweeping and
-    /// revoking any already-paired devices whose root is no longer trusted (`P0 #3`).
+    /// Remove an enrolled trusted attestation root by `root_label`, immediately revoking any
+    /// paired devices anchored to that root and cancelling their pending approvals (`P0 #3`, `P1 #7c`).
     pub fn remove_trusted_attestation_root(&self, root_label: &str) -> Result<bool, String> {
         let label = root_label.trim();
-        let (removed, downgraded) = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| "mesh state lock poisoned".to_string())?;
-            let r1 = guard.trusted_attestation_roots_p256.remove(label).is_some();
-            let r2 = guard
-                .trusted_attestation_roots_spki_sha256
-                .remove(label)
-                .is_some();
-            let r3 = guard
-                .trusted_attestation_root_certs_der
-                .remove(label)
-                .is_some();
-            guard.in_memory_root_labels.remove(label);
-            guard.disk_backed_root_labels.remove(label);
-            let downgraded = revalidate_existing_paired_devices_locked(&mut guard);
-            (r1 || r2 || r3, downgraded)
-        };
-        if removed || downgraded > 0 {
-            let _ = self.persist_revalidated_state_to_disk_if_present(downgraded > 0);
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "mesh state lock poisoned".to_string())?;
+        let r1 = guard.trusted_attestation_roots_p256.remove(label).is_some();
+        let r2 = guard
+            .trusted_attestation_roots_spki_sha256
+            .remove(label)
+            .is_some();
+        let r3 = guard
+            .trusted_attestation_root_certs_der
+            .remove(label)
+            .is_some();
+        guard.in_memory_root_labels.remove(label);
+        guard.disk_backed_root_labels.remove(label);
+        let removed = r1 || r2 || r3;
+        let invalidated =
+            revoke_invalidated_attested_devices_locked(&self.project_root, &mut guard);
+        if removed && invalidated.is_empty() && guard.persisted_load_error.is_none() {
+            let mesh_vault_dir = self.project_root.join(".selfware").join("mesh_vault");
+            let state_path = mesh_vault_dir.join(MESH_STATE_FILENAME);
+            if fs::symlink_metadata(&state_path).is_ok() {
+                guard.state_version = guard.state_version.saturating_add(1);
+                let attest = guard.snapshot_attestation();
+                let snapshot = build_persisted_mesh_snapshot(
+                    guard.state_version,
+                    guard.next_pairing_generation,
+                    &guard.paired_devices,
+                    &attest,
+                    guard.highest_consumed_totp_step,
+                    &guard.vault_versions,
+                    &guard.vault_digests,
+                );
+                let _ = persist_mesh_state_file(&mesh_vault_dir, &snapshot);
+            }
         }
         Ok(removed)
     }
@@ -9221,28 +10542,41 @@ impl DeviceMeshHub {
     /// Clear all enrolled trusted attestation roots on this [`DeviceMeshHub`], immediately
     /// sweeping and revoking all hardware-attested paired devices (`P0 #3`).
     pub fn clear_trusted_attestation_roots(&self) -> Result<usize, String> {
-        let (cleared_roots, downgraded) = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| "mesh state lock poisoned".to_string())?;
-            let count = guard
-                .trusted_attestation_roots_spki_sha256
-                .len()
-                .max(guard.trusted_attestation_roots_p256.len())
-                .max(guard.trusted_attestation_root_certs_der.len());
-            guard.trusted_attestation_roots_p256.clear();
-            guard.trusted_attestation_roots_spki_sha256.clear();
-            guard.trusted_attestation_root_certs_der.clear();
-            guard.in_memory_root_labels.clear();
-            guard.disk_backed_root_labels.clear();
-            let downgraded = revalidate_existing_paired_devices_locked(&mut guard);
-            (count, downgraded)
-        };
-        if cleared_roots > 0 || downgraded > 0 {
-            let _ = self.persist_revalidated_state_to_disk_if_present(downgraded > 0);
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "mesh state lock poisoned".to_string())?;
+        let count = guard
+            .trusted_attestation_roots_spki_sha256
+            .len()
+            .max(guard.trusted_attestation_roots_p256.len())
+            .max(guard.trusted_attestation_root_certs_der.len());
+        guard.trusted_attestation_roots_p256.clear();
+        guard.trusted_attestation_roots_spki_sha256.clear();
+        guard.trusted_attestation_root_certs_der.clear();
+        guard.in_memory_root_labels.clear();
+        guard.disk_backed_root_labels.clear();
+        let invalidated =
+            revoke_invalidated_attested_devices_locked(&self.project_root, &mut guard);
+        if count > 0 && invalidated.is_empty() && guard.persisted_load_error.is_none() {
+            let mesh_vault_dir = self.project_root.join(".selfware").join("mesh_vault");
+            let state_path = mesh_vault_dir.join(MESH_STATE_FILENAME);
+            if fs::symlink_metadata(&state_path).is_ok() {
+                guard.state_version = guard.state_version.saturating_add(1);
+                let attest = guard.snapshot_attestation();
+                let snapshot = build_persisted_mesh_snapshot(
+                    guard.state_version,
+                    guard.next_pairing_generation,
+                    &guard.paired_devices,
+                    &attest,
+                    guard.highest_consumed_totp_step,
+                    &guard.vault_versions,
+                    &guard.vault_digests,
+                );
+                let _ = persist_mesh_state_file(&mesh_vault_dir, &snapshot);
+            }
         }
-        Ok(downgraded)
+        Ok(invalidated.len())
     }
 
     /// List enrolled trusted hardware attestation P-256 roots (`label -> 130-char uncompressed hex`).
@@ -9271,22 +10605,36 @@ impl DeviceMeshHub {
             .unwrap_or_default()
     }
 
-    /// Add a certificate serial number (hex) to `revoked_attestation_serials`, immediately
-    /// sweeping and revoking any already-paired devices whose attestation chain includes that serial (`P0 #3`).
+    /// Add a certificate serial number (hex or `dec:<decimal>`) to `revoked_attestation_serials`,
+    /// immediately revoking any paired devices whose attestation chain includes that serial and
+    /// cancelling pending approvals (`P0 #3`, `P1 #7c`).
     pub fn revoke_attestation_serial(&self, serial_hex: &str) -> Result<String, String> {
         let norm = normalize_attestation_serial_hex(serial_hex)?;
-        let (inserted, downgraded) = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| "mesh state lock poisoned".to_string())?;
-            let inserted = guard.revoked_attestation_serials.insert(norm.clone());
-            guard.in_memory_revoked_serials.insert(norm.clone());
-            let downgraded = revalidate_existing_paired_devices_locked(&mut guard);
-            (inserted, downgraded)
-        };
-        if inserted || downgraded > 0 {
-            let _ = self.persist_revalidated_state_to_disk_if_present(downgraded > 0);
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "mesh state lock poisoned".to_string())?;
+        guard.revoked_attestation_serials.insert(norm.clone());
+        guard.in_memory_revoked_serials.insert(norm.clone());
+        let invalidated =
+            revoke_invalidated_attested_devices_locked(&self.project_root, &mut guard);
+        if invalidated.is_empty() && guard.persisted_load_error.is_none() {
+            let mesh_vault_dir = self.project_root.join(".selfware").join("mesh_vault");
+            let state_path = mesh_vault_dir.join(MESH_STATE_FILENAME);
+            if fs::symlink_metadata(&state_path).is_ok() {
+                guard.state_version = guard.state_version.saturating_add(1);
+                let attest = guard.snapshot_attestation();
+                let snapshot = build_persisted_mesh_snapshot(
+                    guard.state_version,
+                    guard.next_pairing_generation,
+                    &guard.paired_devices,
+                    &attest,
+                    guard.highest_consumed_totp_step,
+                    &guard.vault_versions,
+                    &guard.vault_digests,
+                );
+                let _ = persist_mesh_state_file(&mesh_vault_dir, &snapshot);
+            }
         }
         Ok(norm)
     }
@@ -9476,7 +10824,7 @@ impl DeviceMeshHub {
                 return Err(err);
             }
         };
-        let downgraded = {
+        {
             let mut guard = self
                 .state
                 .lock()
@@ -9583,10 +10931,7 @@ impl DeviceMeshHub {
                     }
                 }
             }
-            revalidate_existing_paired_devices_locked(&mut guard)
-        };
-        if downgraded > 0 {
-            let _ = self.persist_revalidated_state_to_disk_if_present(true);
+            let _ = revoke_invalidated_attested_devices_locked(&self.project_root, &mut guard);
         }
         Ok(())
     }
@@ -9616,7 +10961,7 @@ impl DeviceMeshHub {
         if self.refresh_trusted_roots_from_disk_if_present().is_err() {
             return false;
         }
-        let Ok(guard) = self.state.lock() else {
+        let Ok(mut guard) = self.state.lock() else {
             return false;
         };
         if !guard.lan_mesh_enabled
@@ -9626,6 +10971,7 @@ impl DeviceMeshHub {
         {
             return false;
         }
+        let _ = revoke_invalidated_attested_devices_locked(&self.project_root, &mut guard);
         guard
             .paired_devices
             .values()
@@ -9711,6 +11057,8 @@ impl DeviceMeshHub {
         guard.approval_waiters.remove(id);
         guard.toctou_revalidators.remove(id);
         guard.workspace_file_revalidators.remove(id);
+        guard.pre_dispatch_revalidators.remove(id);
+        guard.committed_execution_leases.remove(id);
         guard.mutated_payload_hashes.remove(id);
         let cancelled = if let Some(card) = guard.approvals.get_mut(id) {
             if card.status == ApprovalCardStatus::Pending {
@@ -9726,6 +11074,61 @@ impl DeviceMeshHub {
         cancelled
     }
 
+    fn note_toctou_block(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+        }
+    }
+
+    fn arm_committed_execution_lease(&self, approval_id: &str) {
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(lease) = guard.committed_execution_leases.get_mut(approval_id.trim()) {
+                lease.armed_for_dispatch = true;
+            }
+        }
+    }
+
+    /// Consume the single-use armed [`ApprovedExecutionLease`] matching `(tool_name, args, workspace_root)`
+    /// right before `tool_dispatch` executes the approved tool call (`P1 #7a`).
+    pub fn take_armed_execution_lease_for_call(
+        self: &Arc<Self>,
+        tool_name: &str,
+        args: &Value,
+        workspace_root: &Path,
+    ) -> Option<ApprovedExecutionLease> {
+        let args_sha = sha256_hex(&canonicalize_json_bytes(args));
+        let canon_ws = resolve_workspace_root_nofollow(workspace_root)
+            .unwrap_or_else(|_| normalize_workspace_registry_key(workspace_root));
+        let mut guard = self.state.lock().ok()?;
+        let matched_id = guard
+            .committed_execution_leases
+            .iter()
+            .find(|(_, lease)| {
+                lease.armed_for_dispatch
+                    && lease.tool_name == tool_name.trim()
+                    && ct_eq(lease.canonical_args_sha256.as_bytes(), args_sha.as_bytes())
+                    && lease.workspace_root == canon_ws
+            })
+            .map(|(id, _)| id.clone())?;
+        let lease = guard.committed_execution_leases.remove(&matched_id)?;
+        Some(ApprovedExecutionLease {
+            hub: Arc::clone(self),
+            lease,
+        })
+    }
+
+    /// Discard any armed execution lease matching `(tool_name, args)` (e.g. when a `PreToolUse` hook skips execution).
+    pub fn discard_armed_execution_lease_for_call(&self, tool_name: &str, args: &Value) {
+        let args_sha = sha256_hex(&canonicalize_json_bytes(args));
+        if let Ok(mut guard) = self.state.lock() {
+            guard.committed_execution_leases.retain(|_, lease| {
+                !(lease.armed_for_dispatch
+                    && lease.tool_name == tool_name.trim()
+                    && ct_eq(lease.canonical_args_sha256.as_bytes(), args_sha.as_bytes()))
+            });
+        }
+    }
+
     fn stage_approval_internal(
         &self,
         draft: ApprovalCardDraft,
@@ -9733,6 +11136,7 @@ impl DeviceMeshHub {
         workspace_path: Option<String>,
         ws_revalidator: Option<WorkspaceFileRevalidator>,
         closure_revalidator: Option<ToctouRevalidatorFn>,
+        pre_dispatch_revalidator: Option<PreDispatchRevalidatorFn>,
     ) -> Result<(PendingApprovalCard, oneshot::Receiver<PermissionAnswer>), String> {
         let approval_id = if draft.approval_id.trim().is_empty() {
             let mut rnd = [0u8; 16];
@@ -9751,6 +11155,14 @@ impl DeviceMeshHub {
         let mut challenge_bytes = [0u8; 16];
         rand::rng().fill_bytes(&mut challenge_bytes);
         let biometric_challenge_nonce = hex::encode(challenge_bytes);
+
+        let initial_toctou_mode = if ws_revalidator.is_some() {
+            ApprovalToctouMode::WorkspaceFiles
+        } else if closure_revalidator.is_some() {
+            ApprovalToctouMode::Closure
+        } else {
+            ApprovalToctouMode::None
+        };
 
         let (tx, rx) = oneshot::channel();
         let mut guard = self
@@ -9776,6 +11188,7 @@ impl DeviceMeshHub {
             payload_sha256,
             canonical_args_sha256,
             workspace_path,
+            toctou_mode: initial_toctou_mode,
             biometric_challenge_nonce,
             created_at_ms,
             expires_at_ms: created_at_ms.saturating_add(ttl_ms),
@@ -9797,12 +11210,19 @@ impl DeviceMeshHub {
         guard.mutated_payload_hashes.remove(&approval_id);
         guard.toctou_revalidators.remove(&approval_id);
         guard.workspace_file_revalidators.remove(&approval_id);
+        guard.pre_dispatch_revalidators.remove(&approval_id);
+        guard.committed_execution_leases.remove(&approval_id);
         if let Some(ws) = ws_revalidator {
             guard
                 .workspace_file_revalidators
                 .insert(approval_id.clone(), ws);
         } else if let Some(cl) = closure_revalidator {
             guard.toctou_revalidators.insert(approval_id.clone(), cl);
+        }
+        if let Some(pre) = pre_dispatch_revalidator {
+            guard
+                .pre_dispatch_revalidators
+                .insert(approval_id.clone(), pre);
         }
         guard.approval_waiters.insert(approval_id.clone(), tx);
         guard.approvals.insert(approval_id, card.clone());
@@ -9819,7 +11239,7 @@ impl DeviceMeshHub {
         &self,
         draft: ApprovalCardDraft,
     ) -> Result<(PendingApprovalCard, oneshot::Receiver<PermissionAnswer>), String> {
-        self.stage_approval_internal(draft, None, None, None, None)
+        self.stage_approval_internal(draft, None, None, None, None, None)
     }
 
     /// Stage a remote [`PendingApprovalCard`] paired with a live decision-time TOCTOU revalidator callback.
@@ -9831,7 +11251,7 @@ impl DeviceMeshHub {
     where
         F: Fn() -> Result<String, String> + Send + Sync + 'static,
     {
-        self.stage_approval_internal(draft, None, None, None, Some(Arc::new(revalidator)))
+        self.stage_approval_internal(draft, None, None, None, Some(Arc::new(revalidator)), None)
     }
 
     /// Register a fallible live TOCTOU revalidator callback returning the current workspace `SHA-256` hex at decision time.
@@ -9843,6 +11263,11 @@ impl DeviceMeshHub {
             guard
                 .toctou_revalidators
                 .insert(approval_id.to_string(), Arc::new(revalidator));
+            if !guard.workspace_file_revalidators.contains_key(approval_id) {
+                if let Some(card) = guard.approvals.get_mut(approval_id) {
+                    card.toctou_mode = ApprovalToctouMode::Closure;
+                }
+            }
         }
     }
 
@@ -9883,6 +11308,9 @@ impl DeviceMeshHub {
             guard
                 .workspace_file_revalidators
                 .insert(approval_id.to_string(), ws);
+            if let Some(card) = guard.approvals.get_mut(approval_id) {
+                card.toctou_mode = ApprovalToctouMode::WorkspaceFiles;
+            }
         }
     }
 
@@ -9917,18 +11345,30 @@ impl DeviceMeshHub {
         guard
             .workspace_file_revalidators
             .insert(approval_id.to_string(), ws);
+        if let Some(card) = guard.approvals.get_mut(approval_id) {
+            card.toctou_mode = ApprovalToctouMode::WorkspaceFiles;
+        }
         Ok(entries)
     }
 
     /// Originate an end-to-end [`StagedAgentApproval`] from a live [`crate::agent::Agent`] permission
     /// confirmation prompt, atomically attaching multi-target `O_NOFOLLOW` workspace revalidation
-    /// for workspace-write tools or live workspace+args closure revalidation for non-file tools (`P0 #3`).
+    /// for workspace-write tools, shell target & directory snapshot baseline + execution lease for
+    /// shell tools (`P1 #7a`), or live workspace+args closure revalidation for non-file tools (`P0 #3`).
     pub fn originate_agent_tool_approval(
         self: &Arc<Self>,
         req: AgentToolApprovalRequest<'_>,
     ) -> Result<StagedAgentApproval, String> {
         Self::register_active_for_workspace(&self.project_root, self);
         self.sweep_expired_approvals(now_unix_ms());
+
+        // P1 #7c: Re-verify live trust-store root membership and chain serial non-revocation at staging preflight!
+        if !self.can_originate_remote_approvals() {
+            return Err(
+                "no active hardware-attested paired device passes live trust-store root and serial verification"
+                    .to_string(),
+            );
+        }
 
         let canonical_args = canonicalize_json_bytes(req.args);
         let expected_args_sha = sha256_hex(&canonical_args);
@@ -9953,7 +11393,7 @@ impl DeviceMeshHub {
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
 
-        let (canon_root, canonical_payload, ws_reval, cl_reval) =
+        let (canon_root, canonical_payload, ws_reval, cl_reval, pre_dispatch_reval) =
             if is_workspace_file_write_tool(tool_trimmed) || pip_freeze_writes_file {
                 let targets =
                     extract_workspace_write_targets(tool_trimmed, req.args, req.workspace_root)?;
@@ -9962,6 +11402,7 @@ impl DeviceMeshHub {
                     &targets,
                     &canonical_args,
                 )?;
+                let expected_sha = sha256_hex(&payload);
                 let ws = WorkspaceFileRevalidator {
                     mode: WorkspaceRevalidatorMode::MultiTarget {
                         workspace_root: canon_root.clone(),
@@ -9970,7 +11411,49 @@ impl DeviceMeshHub {
                     canonical_args,
                     expected_canonical_args_sha256: expected_args_sha.clone(),
                 };
-                (canon_root, payload, Some(ws), None)
+                let ws_for_pre = ws.clone();
+                let pre_fn: PreDispatchRevalidatorFn = Arc::new(move || {
+                    verify_workspace_revalidator_locked(&ws_for_pre, &expected_sha)
+                });
+                (canon_root, payload, Some(ws), None, Some(pre_fn))
+            } else if is_shell_execution_tool(tool_trimmed) {
+                let (canon_root, shell_snap, payload) = capture_shell_workspace_baseline(
+                    req.workspace_root,
+                    tool_trimmed,
+                    req.args,
+                    &canonical_args,
+                )?;
+                let expected_payload_sha = sha256_hex(&payload);
+                let snap_for_decide = shell_snap.clone();
+                let tool_for_decide = tool_trimmed.to_string();
+                let args_for_decide = canonical_args.clone();
+                let exp_args_for_decide = expected_args_sha.clone();
+                let closure: ToctouRevalidatorFn = Arc::new(move || {
+                    verify_shell_workspace_snapshot_live(
+                        &snap_for_decide,
+                        &tool_for_decide,
+                        &args_for_decide,
+                        &exp_args_for_decide,
+                    )
+                });
+
+                let tool_for_pre = tool_trimmed.to_string();
+                let args_for_pre = canonical_args;
+                let exp_args_for_pre = expected_args_sha.clone();
+                let pre_fn: PreDispatchRevalidatorFn = Arc::new(move || {
+                    let live_sha = verify_shell_workspace_snapshot_live(
+                        &shell_snap,
+                        &tool_for_pre,
+                        &args_for_pre,
+                        &exp_args_for_pre,
+                    )?;
+                    if !ct_eq(live_sha.as_bytes(), expected_payload_sha.as_bytes()) {
+                        return Err("shell workspace baseline digest drifted before shell spawn"
+                            .to_string());
+                    }
+                    Ok(())
+                });
+                (canon_root, payload, None, Some(closure), Some(pre_fn))
             } else {
                 let canon_root = resolve_workspace_root_nofollow(req.workspace_root)?;
                 let payload = encode_generic_tool_approval_payload(
@@ -9978,6 +11461,7 @@ impl DeviceMeshHub {
                     tool_trimmed,
                     &canonical_args,
                 );
+                let expected_payload_sha = sha256_hex(&payload);
                 let expected_root = canon_root.clone();
                 let tool_owned = tool_trimmed.to_string();
                 let args_clone = canonical_args;
@@ -9998,7 +11482,18 @@ impl DeviceMeshHub {
                         encode_generic_tool_approval_payload(&live_root, &tool_owned, &args_clone);
                     Ok(sha256_hex(&live_payload))
                 });
-                (canon_root, payload, None, Some(closure))
+                let closure_for_pre = Arc::clone(&closure);
+                let pre_fn: PreDispatchRevalidatorFn = Arc::new(move || {
+                    let live_sha = closure_for_pre()?;
+                    if !ct_eq(live_sha.as_bytes(), expected_payload_sha.as_bytes()) {
+                        return Err(
+                            "generic approval payload digest drifted before tool dispatch"
+                                .to_string(),
+                        );
+                    }
+                    Ok(())
+                });
+                (canon_root, payload, None, Some(closure), Some(pre_fn))
             };
 
         let redacted_ws_path =
@@ -10017,6 +11512,7 @@ impl DeviceMeshHub {
             Some(redacted_ws_path),
             ws_reval,
             cl_reval,
+            pre_dispatch_reval,
         )?;
 
         let execution_guard =
@@ -10034,7 +11530,7 @@ impl DeviceMeshHub {
     /// payload digest for `approval_id` (`P0 #2c`/`#2d`).
     pub fn verify_approval_target_baselines(&self, approval_id: &str) -> Result<(), String> {
         let id = approval_id.trim();
-        let (staged_sha, requires_ws, ws_reval_opt, closure_opt) = {
+        let (staged_sha, requires_ws, ws_reval_opt, closure_opt, pre_opt) = {
             let guard = self
                 .state
                 .lock()
@@ -10052,12 +11548,19 @@ impl DeviceMeshHub {
             }
             let ws_opt = guard.workspace_file_revalidators.get(id).cloned();
             let cl_opt = guard.toctou_revalidators.get(id).cloned();
+            let pre_opt = guard.pre_dispatch_revalidators.get(id).cloned();
             let requires_ws = ws_opt.is_some()
                 || card_requires_workspace_file_toctou(&card.tool_name, &card.risk_label);
-            (card.payload_sha256.clone(), requires_ws, ws_opt, cl_opt)
+            (
+                card.payload_sha256.clone(),
+                requires_ws,
+                ws_opt,
+                cl_opt,
+                pre_opt,
+            )
         };
 
-        if ws_reval_opt.is_none() && closure_opt.is_none() {
+        if ws_reval_opt.is_none() && closure_opt.is_none() && pre_opt.is_none() {
             return Err(format!(
                 "missing TOCTOU baseline revalidator for approval '{id}'"
             ));
@@ -10079,6 +11582,9 @@ impl DeviceMeshHub {
                         .to_string(),
                 );
             }
+        }
+        if let Some(pre_reval) = pre_opt {
+            pre_reval()?;
         }
         Ok(())
     }
@@ -10221,7 +11727,11 @@ impl DeviceMeshHub {
             Ok(mut guard) => {
                 sweep_expired_approvals_locked(&mut guard, now_unix_ms());
                 MeshTelemetrySnapshot {
-                    paired_device_count: guard.paired_devices.len(),
+                    paired_device_count: guard
+                        .paired_devices
+                        .values()
+                        .filter(|d| !d.revoked)
+                        .count(),
                     cloud_bytes_sent: 0,
                     lan_bytes_received: guard.lan_bytes_received,
                     lan_bytes_sent: guard.lan_bytes_sent,
@@ -13000,6 +14510,7 @@ async fn offload_handler(
                 "mesh lock poisoned",
             )
         })?;
+        let _ = revoke_invalidated_attested_devices_locked(&hub.project_root, &mut guard);
         let Some(device) = guard.paired_devices.get_mut(device_id) else {
             return Err(mesh_error(
                 StatusCode::UNAUTHORIZED,
@@ -13212,6 +14723,8 @@ async fn vault_sync_handler(
                     )));
                 }
                 let base_version = reconcile_monotonic_disk_state(&mut guard, disk_opt)?;
+                let _ =
+                    revoke_invalidated_attested_devices_locked(&hub_inner.project_root, &mut guard);
                 let Some(device) = guard.paired_devices.get(&dev_owned) else {
                     return Err(MeshError::Unauthorized {
                         code: "unpaired_device",
@@ -13434,6 +14947,7 @@ async fn list_approvals_handler(
                 "mesh lock poisoned",
             )
         })?;
+        let _ = revoke_invalidated_attested_devices_locked(&hub.project_root, &mut guard);
         let dev_snapshot = guard
             .paired_devices
             .get(device_id)
@@ -13688,6 +15202,7 @@ async fn decide_approval_handler(
         biometric_attestation_root_hex: Option<String>,
         biometric_attestation_root_spki_sha256_hex: Option<String>,
         app_attest_cred_p256_pubkey_hex: Option<String>,
+        biometric_attestation_chain_serials_hex: Vec<String>,
     }
 
     fn ct_opt_attestation_root_eq(a: Option<&str>, b: Option<&str>) -> bool {
@@ -13702,16 +15217,130 @@ async fn decide_approval_handler(
         }
     }
 
-    let (
-        staged_sha,
-        card_nonce,
-        pinned_bio_pk_hex,
-        bio_sig_hex,
-        closure_revalidator,
-        captured_device,
-        requires_workspace_toctou,
-        verified_app_attest_new_sign_count,
-    ) = {
+    fn build_decided_approval_response_json(
+        hub: &DeviceMeshHub,
+        approval_id: &str,
+        res: &VerifiedApprovalResolution,
+        idempotent_replay: bool,
+    ) -> Value {
+        let answer_str = match res.decision.to_permission_answer() {
+            PermissionAnswer::Deny => "deny",
+            PermissionAnswer::Once => "once",
+            _ => unreachable!("ApprovalDecision maps strictly to Deny | Once"),
+        };
+        let decide_ack_tx = build_decide_ack_transcript(
+            approval_id,
+            &res.decided_by_device_id,
+            res.decision.as_canonical_str(),
+            answer_str,
+            &res.payload_sha256,
+            res.toctou_verified,
+            res.biometric_verified,
+            res.server_commit_timestamp_ms,
+        );
+        let desktop_sig = ed25519_sign(hub.desktop_seed_bytes(), decide_ack_tx.as_bytes());
+        json!({
+            "status": "decided",
+            "idempotent_replay": idempotent_replay,
+            "approval_id": approval_id,
+            "decision": res.decision.as_canonical_str(),
+            "permission_answer": answer_str,
+            "payload_sha256": res.payload_sha256,
+            "toctou_mode": res.toctou_mode.as_str(),
+            "toctou_verified": res.toctou_verified,
+            "workspace_toctou_verified": res.workspace_toctou_verified,
+            "closure_toctou_verified": res.closure_toctou_verified,
+            "biometric_key_signature_valid": res.biometric_key_signature_valid,
+            "hardware_attestation_verified": res.biometric_verified,
+            "biometric_verified": res.biometric_verified,
+            "biometric_pubkey_hex": res.biometric_public_key_hex,
+            "biometric_challenge_nonce": res.biometric_challenge_nonce,
+            "decided_by_device_id": res.decided_by_device_id,
+            "biometric_modality": res.biometric_modality,
+            "client_timestamp_ms": res.client_timestamp_ms,
+            "server_commit_timestamp_ms": res.server_commit_timestamp_ms,
+            "decided_at_unix_ms": res.server_commit_timestamp_ms,
+            "decided_at_ms": res.decided_at_ms,
+            "desktop_public_key_hex": hub.public_key_hex(),
+            "desktop_fingerprint_hex": hub.fingerprint_hex(),
+            "desktop_signature_hex": hex::encode(desktop_sig),
+            "cloud_bytes_sent": 0,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_decided_card_idempotently(
+        hub: &DeviceMeshHub,
+        approval_id: &str,
+        prev_res: Option<&VerifiedApprovalResolution>,
+        device_id: &str,
+        live_pairing_generation: u64,
+        live_ed25519_pk_hex: &str,
+        live_bio_p256_pk_hex: &str,
+        supplied_payload_sha256: &str,
+        requested_decision: ApprovalDecision,
+    ) -> MeshApiResult<Value> {
+        let Some(res) = prev_res else {
+            return Err(mesh_toctou_error(
+                StatusCode::CONFLICT,
+                "approval_already_decided",
+                "approval card is in Decided state without a verified resolution record",
+            ));
+        };
+        let same_device = res.decided_by_device_id == device_id
+            && res.decided_by_pairing_generation == live_pairing_generation
+            && ct_eq(
+                res.decided_by_ed25519_public_key_hex.as_bytes(),
+                live_ed25519_pk_hex.as_bytes(),
+            )
+            && ct_eq(
+                res.biometric_public_key_hex.as_bytes(),
+                live_bio_p256_pk_hex.as_bytes(),
+            )
+            && ct_eq(
+                res.payload_sha256.as_bytes(),
+                supplied_payload_sha256.as_bytes(),
+            );
+        if !same_device {
+            return Err(mesh_toctou_error(
+                StatusCode::CONFLICT,
+                "approval_already_decided",
+                "approval card has already been decided by another device or pairing generation",
+            ));
+        }
+        if res.decision != requested_decision {
+            return Err(mesh_toctou_error(
+                StatusCode::CONFLICT,
+                "approval_decision_conflict",
+                "conflicting decision submitted for an already-decided approval card",
+            ));
+        }
+        Ok(build_decided_approval_response_json(
+            hub,
+            approval_id,
+            res,
+            true,
+        ))
+    }
+
+    struct PreflightCommitContext {
+        staged_sha: String,
+        card_nonce: String,
+        pinned_bio_pk_hex: String,
+        bio_sig_hex: String,
+        closure_revalidator: Option<ToctouRevalidatorFn>,
+        captured_device: CapturedDecisionDeviceSnapshot,
+        requires_workspace_toctou: bool,
+        card_workspace_path: Option<String>,
+        verified_app_attest_new_sign_count: Option<u32>,
+    }
+
+    enum PreflightOutcome {
+        ReconciledReplay(Value),
+        ProceedToCommit(Box<PreflightCommitContext>),
+    }
+
+    let preflight = {
         let mut guard = hub.state.lock().map_err(|_| {
             mesh_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -13719,6 +15348,8 @@ async fn decide_approval_handler(
                 "mesh lock poisoned",
             )
         })?;
+        // P1 #7c / P0 #3: Re-verify live trust-store root membership and chain serial non-revocation at `/decide` preflight!
+        let _ = revoke_invalidated_attested_devices_locked(&hub.project_root, &mut guard);
         let (
             transport_pk,
             enrolled_p256_pk,
@@ -13731,6 +15362,7 @@ async fn decide_approval_handler(
             dev_app_attest_cred_hex,
             dev_app_attest_rp_hex,
             dev_app_attest_sign_count,
+            captured_att_chain_serials,
             preflight_trust_check,
         ) = {
             let dev_ro = guard
@@ -13778,6 +15410,7 @@ async fn decide_approval_handler(
                 dev_ro.app_attest_cred_p256_pubkey_hex,
                 dev_ro.app_attest_rp_id_hash_hex,
                 dev_ro.app_attest_sign_count,
+                dev_ro.biometric_attestation_chain_serials_hex,
                 trust_res,
             )
         };
@@ -13785,7 +15418,15 @@ async fn decide_approval_handler(
 
         sweep_expired_approvals_locked(&mut guard, now_ms);
 
-        let (staged_sha, card_nonce, card_tool_name, card_risk_label) = {
+        let (
+            card_status,
+            card_prev_resolution,
+            staged_sha,
+            card_nonce,
+            card_tool_name,
+            card_risk_label,
+            card_workspace_path,
+        ) = {
             let Some(card) = guard.approvals.get_mut(approval_id) else {
                 return Err(mesh_error(
                     StatusCode::NOT_FOUND,
@@ -13793,13 +15434,6 @@ async fn decide_approval_handler(
                     "unknown approval_id",
                 ));
             };
-            if card.status == ApprovalCardStatus::Decided {
-                return Err(mesh_error(
-                    StatusCode::CONFLICT,
-                    "approval_already_decided",
-                    "approval card has already been decided",
-                ));
-            }
             if card.status == ApprovalCardStatus::Cancelled {
                 return Err(mesh_error(
                     StatusCode::GONE,
@@ -13807,7 +15441,9 @@ async fn decide_approval_handler(
                     "approval card was cancelled before decision arrived",
                 ));
             }
-            if card.status == ApprovalCardStatus::Expired || now_ms >= card.expires_at_ms {
+            if card.status != ApprovalCardStatus::Decided
+                && (card.status == ApprovalCardStatus::Expired || now_ms >= card.expires_at_ms)
+            {
                 card.status = ApprovalCardStatus::Expired;
                 return Err(mesh_error(
                     StatusCode::GONE,
@@ -13826,10 +15462,13 @@ async fn decide_approval_handler(
                 ));
             }
             (
+                card.status,
+                card.resolution.clone(),
                 card.payload_sha256.clone(),
                 card.biometric_challenge_nonce.clone(),
                 card.tool_name.clone(),
                 card.risk_label.clone(),
+                card.workspace_path.clone(),
             )
         };
 
@@ -13994,6 +15633,11 @@ async fn decide_approval_handler(
                 f.trim()
                     .eq_ignore_ascii_case(ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1)
             });
+        let baseline_sign_count = if card_status == ApprovalCardStatus::Decided {
+            dev_app_attest_sign_count.saturating_sub(1)
+        } else {
+            dev_app_attest_sign_count
+        };
         let verified_new_sign_count: Option<u32> = if requires_apple_app_attest {
             let cred_hex = dev_app_attest_cred_hex
                 .as_deref()
@@ -14023,7 +15667,7 @@ async fn decide_approval_handler(
                 cred_hex,
                 dev_app_attest_rp_hex.as_deref(),
                 guard.expected_apple_app_id.as_deref(),
-                dev_app_attest_sign_count,
+                baseline_sign_count,
                 &bio_transcript,
             )?)
         } else if body.app_attest_assertion_b64.is_some() {
@@ -14036,67 +15680,121 @@ async fn decide_approval_handler(
             None
         };
 
-        if parsed_decision == ApprovalDecision::Once
-            && guard
-                .mutated_payload_hashes
-                .get(approval_id)
-                .is_some_and(|mutated| !ct_eq(mutated.as_bytes(), staged_sha.as_bytes()))
-        {
-            guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
-            return Err(mesh_toctou_error(
-                StatusCode::CONFLICT,
-                "approval_workspace_toctou_mismatch",
-                "underlying workspace payload mutated after approval card was staged (TOCTOU blocked)",
-            ));
+        let pinned_bio_pk_hex = hex::encode(pinned_p256_pk);
+        let live_ed25519_pk_hex = hex::encode(transport_pk);
+        if card_status == ApprovalCardStatus::Decided {
+            let replay_payload = reconcile_decided_card_idempotently(
+                &hub,
+                approval_id,
+                card_prev_resolution.as_ref(),
+                device_id,
+                captured_pairing_gen,
+                &live_ed25519_pk_hex,
+                &pinned_bio_pk_hex,
+                &supplied_sha,
+                parsed_decision,
+            )?;
+            PreflightOutcome::ReconciledReplay(replay_payload)
+        } else {
+            if parsed_decision == ApprovalDecision::Once
+                && guard
+                    .mutated_payload_hashes
+                    .get(approval_id)
+                    .is_some_and(|mutated| !ct_eq(mutated.as_bytes(), staged_sha.as_bytes()))
+            {
+                guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+                return Err(mesh_toctou_error(
+                    StatusCode::CONFLICT,
+                    "approval_workspace_toctou_mismatch",
+                    "underlying workspace payload mutated after approval card was staged (TOCTOU blocked)",
+                ));
+            }
+
+            let has_ws_revalidator = guard.workspace_file_revalidators.contains_key(approval_id);
+            let closure_revalidator = guard.toctou_revalidators.get(approval_id).cloned();
+            let requires_ws_toctou = has_ws_revalidator
+                || card_requires_workspace_file_toctou(&card_tool_name, &card_risk_label);
+
+            if !has_ws_revalidator && closure_revalidator.is_none() {
+                guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+                return Err(mesh_toctou_error(
+                    StatusCode::CONFLICT,
+                    "approval_toctou_revalidator_missing",
+                    "no live decision-time TOCTOU workspace revalidator is registered for this approval card",
+                ));
+            }
+            if requires_ws_toctou && !has_ws_revalidator {
+                guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+                return Err(mesh_toctou_error(
+                    StatusCode::CONFLICT,
+                    "approval_workspace_toctou_required",
+                    "workspace-mutating approval requires a live O_NOFOLLOW WorkspaceFileRevalidator before committing decision",
+                ));
+            }
+
+            let captured = CapturedDecisionDeviceSnapshot {
+                device_id: device_id.to_string(),
+                pairing_generation: captured_pairing_gen,
+                paired_at_ms: captured_paired_at_ms,
+                ed25519_pubkey: transport_pk,
+                biometric_p256_pubkey: pinned_p256_pk,
+                biometric_hardware_attested: bio_hw_attested,
+                biometric_attestation_root_hex: captured_att_root_hex,
+                biometric_attestation_root_spki_sha256_hex: captured_att_root_spki_hex,
+                app_attest_cred_p256_pubkey_hex: dev_app_attest_cred_hex,
+                biometric_attestation_chain_serials_hex: captured_att_chain_serials,
+            };
+
+            PreflightOutcome::ProceedToCommit(Box::new(PreflightCommitContext {
+                staged_sha,
+                card_nonce,
+                pinned_bio_pk_hex,
+                bio_sig_hex: hex::encode(&bio_sig_bytes),
+                closure_revalidator,
+                captured_device: captured,
+                requires_workspace_toctou: requires_ws_toctou,
+                card_workspace_path,
+                verified_app_attest_new_sign_count: verified_new_sign_count,
+            }))
         }
-
-        let has_ws_revalidator = guard.workspace_file_revalidators.contains_key(approval_id);
-        let closure_revalidator = guard.toctou_revalidators.get(approval_id).cloned();
-        let requires_ws_toctou = has_ws_revalidator
-            || card_requires_workspace_file_toctou(&card_tool_name, &card_risk_label);
-
-        if !has_ws_revalidator && closure_revalidator.is_none() {
-            guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
-            return Err(mesh_toctou_error(
-                StatusCode::CONFLICT,
-                "approval_toctou_revalidator_missing",
-                "no live decision-time TOCTOU workspace revalidator is registered for this approval card",
-            ));
-        }
-        if requires_ws_toctou && !has_ws_revalidator {
-            guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
-            return Err(mesh_toctou_error(
-                StatusCode::CONFLICT,
-                "approval_workspace_toctou_required",
-                "workspace-mutating approval requires a live O_NOFOLLOW WorkspaceFileRevalidator before committing decision",
-            ));
-        }
-
-        let captured = CapturedDecisionDeviceSnapshot {
-            device_id: device_id.to_string(),
-            pairing_generation: captured_pairing_gen,
-            paired_at_ms: captured_paired_at_ms,
-            ed25519_pubkey: transport_pk,
-            biometric_p256_pubkey: pinned_p256_pk,
-            biometric_hardware_attested: bio_hw_attested,
-            biometric_attestation_root_hex: captured_att_root_hex,
-            biometric_attestation_root_spki_sha256_hex: captured_att_root_spki_hex,
-            app_attest_cred_p256_pubkey_hex: dev_app_attest_cred_hex,
-        };
-
-        (
-            staged_sha,
-            card_nonce,
-            hex::encode(pinned_p256_pk),
-            bio_sig_raw.to_ascii_lowercase(),
-            closure_revalidator,
-            captured,
-            requires_ws_toctou,
-            verified_new_sign_count,
-        )
     };
 
+    let PreflightCommitContext {
+        staged_sha,
+        card_nonce,
+        pinned_bio_pk_hex,
+        bio_sig_hex,
+        closure_revalidator,
+        captured_device,
+        requires_workspace_toctou,
+        card_workspace_path,
+        verified_app_attest_new_sign_count,
+    } = match preflight {
+        PreflightOutcome::ReconciledReplay(payload) => {
+            let resp_bytes = serde_json::to_vec(&payload)
+                .map(|v| v.len() as u64)
+                .unwrap_or(0);
+            if let Ok(mut guard) = hub.state.lock() {
+                guard.lan_bytes_sent = guard.lan_bytes_sent.saturating_add(resp_bytes);
+            }
+            return Ok(Json(payload));
+        }
+        PreflightOutcome::ProceedToCommit(ctx) => *ctx,
+    };
+
+    // P1 #7a: Serialize `/decide` TOCTOU recheck + commit against pre-dispatch execution recheck
+    // under the exclusive per-workspace commit-to-dispatch lock when `workspace_path` is bound.
+    let ws_lock_target = card_workspace_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let _ws_commit_guard = match ws_lock_target.as_deref() {
+        Some(ws) => Some(workspace_approval_dispatch_mutex(ws).lock_owned().await),
+        None => None,
+    };
     let _decision_commit_guard = hub.decision_commit_lock.lock().await;
+
     let had_closure_revalidator = closure_revalidator.is_some();
     let closure_reval_outcome = closure_revalidator.map(|f| f());
     hub.refresh_trusted_roots_from_disk_if_present()
@@ -14105,6 +15803,7 @@ async fn decide_approval_handler(
     struct CommitInputs {
         approval_id: String,
         device_id: String,
+        supplied_sha: String,
         parsed_decision: ApprovalDecision,
         modality: String,
         client_timestamp_ms: u64,
@@ -14120,11 +15819,23 @@ async fn decide_approval_handler(
         verified_app_attest_new_sign_count: Option<u32>,
     }
 
+    enum PreparedCommitOutcome {
+        ReconciledReplay(Value),
+        Ready {
+            toctou_mode: ApprovalToctouMode,
+            toctou_verified: bool,
+            workspace_toctou_verified: bool,
+            closure_toctou_verified: bool,
+            finish_ms: u64,
+        },
+    }
+
     #[allow(clippy::too_many_lines)]
     fn validate_and_prepare_commit(
+        hub: &DeviceMeshHub,
         guard: &mut HubState,
         inp: &CommitInputs,
-    ) -> MeshApiResult<(bool, bool, bool, u64)> {
+    ) -> MeshApiResult<PreparedCommitOutcome> {
         let Some(live_dev) = guard.paired_devices.get(&inp.captured_device.device_id) else {
             return Err(mesh_toctou_error(
                 StatusCode::CONFLICT,
@@ -14163,6 +15874,8 @@ async fn decide_approval_handler(
                     .app_attest_cred_p256_pubkey_hex
                     .as_deref(),
             )
+            || live_dev.biometric_attestation_chain_serials_hex
+                != inp.captured_device.biometric_attestation_chain_serials_hex
         {
             return Err(mesh_toctou_error(
                 StatusCode::CONFLICT,
@@ -14170,26 +15883,24 @@ async fn decide_approval_handler(
                 "paired device credentials or pairing generation changed before approval decision could commit",
             ));
         }
-        if let Err(reason_code) = verify_paired_device_attestation_still_trusted(guard, live_dev) {
-            return Err(mesh_toctou_error(
-                StatusCode::FORBIDDEN,
-                reason_code,
-                format!(
-                    "paired device failed continuous attestation/revocation verification before commit ({reason_code})"
-                ),
-            ));
-        }
+
+        // P0 #3 / P1 #7c: Re-verify under the final commit lock against the live trust store
+        // that the device is not revoked, its pinned attestation root is STILL enrolled, and
+        // NONE of the serials in its attestation chain (root, intermediate, leaf) are revoked!
         if live_dev.revoked
             || !live_dev.biometric_hardware_attested
             || live_dev.biometric_hardware_attested
                 != inp.captured_device.biometric_hardware_attested
+            || !paired_device_satisfies_live_attestation_trust(guard, live_dev)
         {
+            let _ = revoke_invalidated_attested_devices_locked(&hub.project_root, guard);
             return Err(mesh_toctou_error(
                 StatusCode::CONFLICT,
                 "device_revoked_or_repaired",
-                "paired device was revoked before approval decision could commit",
+                "paired device attestation root or certificate serial was revoked before approval decision could commit",
             ));
         }
+
         let live_requires_apple = live_dev
             .app_attest_cred_p256_pubkey_hex
             .as_deref()
@@ -14216,8 +15927,63 @@ async fn decide_approval_handler(
                 "Apple App Attest device missing verified decision assertion or credential key at commit",
             ));
         }
+        let live_dev_paired_at_ms = live_dev.paired_at_ms;
+        let live_dev_sign_count = live_dev.app_attest_sign_count;
+        let live_ed25519_pk_hex = hex::encode(inp.captured_device.ed25519_pubkey);
+        let finish_ms = now_unix_ms();
+
+        {
+            let Some(card) = guard.approvals.get_mut(&inp.approval_id) else {
+                return Err(mesh_error(
+                    StatusCode::NOT_FOUND,
+                    "approval_not_found",
+                    "unknown approval_id",
+                ));
+            };
+            if card.status == ApprovalCardStatus::Decided {
+                let replay_payload = reconcile_decided_card_idempotently(
+                    hub,
+                    &inp.approval_id,
+                    card.resolution.as_ref(),
+                    &inp.device_id,
+                    inp.captured_device.pairing_generation,
+                    &live_ed25519_pk_hex,
+                    &inp.pinned_bio_pk_hex,
+                    &inp.supplied_sha,
+                    inp.parsed_decision,
+                )?;
+                return Ok(PreparedCommitOutcome::ReconciledReplay(replay_payload));
+            }
+            if card.status == ApprovalCardStatus::Cancelled {
+                return Err(mesh_error(
+                    StatusCode::GONE,
+                    "approval_cancelled",
+                    "approval card was cancelled before decision completed",
+                ));
+            }
+            if card.status == ApprovalCardStatus::Expired || finish_ms >= card.expires_at_ms {
+                card.status = ApprovalCardStatus::Expired;
+                sweep_expired_approvals_locked(guard, finish_ms);
+                return Err(mesh_error(
+                    StatusCode::GONE,
+                    "approval_expired",
+                    "approval card expired before decision completed",
+                ));
+            }
+            if card.created_at_ms < live_dev_paired_at_ms
+                || inp.client_timestamp_ms < live_dev_paired_at_ms
+            {
+                guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
+                return Err(mesh_toctou_error(
+                    StatusCode::CONFLICT,
+                    "approval_stale_pairing_generation",
+                    "approval card or signed decision predates current device pairing generation",
+                ));
+            }
+        }
+
         if let Some(new_sc) = inp.verified_app_attest_new_sign_count {
-            if new_sc <= live_dev.app_attest_sign_count {
+            if new_sc <= live_dev_sign_count {
                 return Err(mesh_toctou_error(
                     StatusCode::CONFLICT,
                     "replay_detected",
@@ -14311,16 +16077,25 @@ async fn decide_approval_handler(
             ));
         }
 
-        let toctou_verified = if inp.requires_workspace_toctou {
-            !has_mutated_drift && live_workspace_toctou_verified
+        let (
+            resolved_toctou_mode,
+            resolved_toctou_verified,
+            resolved_ws_toctou_verified,
+            resolved_closure_toctou_verified,
+        ) = if inp.requires_workspace_toctou {
+            ApprovalToctouMode::evaluate(
+                !has_mutated_drift && live_workspace_toctou_verified,
+                false,
+            )
         } else {
-            !has_mutated_drift
-                && (live_workspace_toctou_verified
-                    || (inp.had_closure_revalidator && closure_payload_verified))
+            ApprovalToctouMode::evaluate(
+                !has_mutated_drift && live_workspace_toctou_verified,
+                !has_mutated_drift && inp.had_closure_revalidator && closure_payload_verified,
+            )
         };
 
         if inp.parsed_decision == ApprovalDecision::Once {
-            if inp.requires_workspace_toctou && !toctou_verified {
+            if inp.requires_workspace_toctou && !resolved_toctou_verified {
                 guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
                 return Err(mesh_toctou_error(
                     StatusCode::CONFLICT,
@@ -14328,7 +16103,7 @@ async fn decide_approval_handler(
                     "live O_NOFOLLOW workspace TOCTOU verification failed or missing; refusing to release 'once' approval",
                 ));
             }
-            if !toctou_verified {
+            if !resolved_toctou_verified {
                 guard.toctou_blocks = guard.toctou_blocks.saturating_add(1);
                 return Err(mesh_toctou_error(
                     StatusCode::CONFLICT,
@@ -14347,88 +16122,119 @@ async fn decide_approval_handler(
             ));
         }
 
-        let finish_ms = now_unix_ms();
-        let Some(card) = guard.approvals.get_mut(&inp.approval_id) else {
-            return Err(mesh_error(
-                StatusCode::NOT_FOUND,
-                "approval_not_found",
-                "unknown approval_id",
-            ));
-        };
-        if card.status == ApprovalCardStatus::Decided {
-            return Err(mesh_error(
-                StatusCode::CONFLICT,
-                "approval_already_decided",
-                "approval card has already been decided",
-            ));
+        let commit_ms = now_unix_ms().max(finish_ms);
+        if let Some(card) = guard.approvals.get_mut(&inp.approval_id) {
+            if commit_ms >= card.expires_at_ms {
+                card.status = ApprovalCardStatus::Expired;
+                sweep_expired_approvals_locked(guard, commit_ms);
+                return Err(mesh_error(
+                    StatusCode::GONE,
+                    "approval_expired",
+                    "approval card expired before decision completed",
+                ));
+            }
         }
-        if card.status == ApprovalCardStatus::Cancelled {
-            return Err(mesh_error(
-                StatusCode::GONE,
-                "approval_cancelled",
-                "approval card was cancelled before decision completed",
-            ));
-        }
-        if finish_ms >= card.expires_at_ms || card.status == ApprovalCardStatus::Expired {
-            card.status = ApprovalCardStatus::Expired;
-            sweep_expired_approvals_locked(guard, finish_ms);
-            return Err(mesh_error(
-                StatusCode::GONE,
-                "approval_expired",
-                "approval card expired before decision completed",
-            ));
-        }
-        Ok((
-            toctou_verified,
-            live_workspace_toctou_verified,
-            closure_payload_verified,
-            finish_ms,
-        ))
+
+        Ok(PreparedCommitOutcome::Ready {
+            toctou_mode: resolved_toctou_mode,
+            toctou_verified: resolved_toctou_verified,
+            workspace_toctou_verified: resolved_ws_toctou_verified,
+            closure_toctou_verified: resolved_closure_toctou_verified,
+            finish_ms: commit_ms,
+        })
     }
 
     fn apply_final_card_commit(
+        hub: &DeviceMeshHub,
         guard: &mut HubState,
         inp: &CommitInputs,
+        toctou_mode: ApprovalToctouMode,
         toctou_verified: bool,
+        workspace_toctou_verified: bool,
         closure_toctou_verified: bool,
         commit_ms: u64,
-    ) -> PermissionAnswer {
+    ) -> Value {
         let answer = inp.parsed_decision.to_permission_answer();
+        let pre_reval_opt = guard
+            .pre_dispatch_revalidators
+            .get(&inp.approval_id)
+            .cloned();
+        let mut lease_info = None;
+        let resolution = VerifiedApprovalResolution {
+            decision: inp.parsed_decision,
+            decided_by_device_id: inp.device_id.clone(),
+            decided_by_pairing_generation: inp.captured_device.pairing_generation,
+            decided_by_ed25519_public_key_hex: hex::encode(inp.captured_device.ed25519_pubkey),
+            biometric_modality: inp.modality.clone(),
+            biometric_public_key_hex: inp.pinned_bio_pk_hex.clone(),
+            biometric_challenge_nonce: inp.card_nonce.clone(),
+            biometric_assertion_sig_hex: inp.bio_sig_hex.clone(),
+            client_timestamp_ms: inp.client_timestamp_ms,
+            server_commit_timestamp_ms: commit_ms,
+            decided_at_ms: commit_ms,
+            payload_sha256: inp.staged_sha.clone(),
+            toctou_mode,
+            toctou_verified,
+            workspace_toctou_verified,
+            closure_toctou_verified,
+            biometric_key_signature_valid: true,
+            biometric_verified: true,
+            signature_hex: inp.sig_hex.clone(),
+        };
         if let Some(card) = guard.approvals.get_mut(&inp.approval_id) {
+            lease_info = Some((
+                card.tool_name.clone(),
+                card.canonical_args_sha256.clone(),
+                card.workspace_path.clone(),
+                card.expires_at_ms,
+            ));
+            card.toctou_mode = toctou_mode;
             card.status = ApprovalCardStatus::Decided;
-            card.resolution = Some(VerifiedApprovalResolution {
-                decision: inp.parsed_decision,
-                decided_by_device_id: inp.device_id.clone(),
-                biometric_modality: inp.modality.clone(),
-                biometric_public_key_hex: inp.pinned_bio_pk_hex.clone(),
-                biometric_challenge_nonce: inp.card_nonce.clone(),
-                biometric_assertion_sig_hex: inp.bio_sig_hex.clone(),
-                client_timestamp_ms: inp.client_timestamp_ms,
-                server_commit_timestamp_ms: commit_ms,
-                decided_at_ms: commit_ms,
-                payload_sha256: inp.staged_sha.clone(),
-                toctou_verified,
-                closure_toctou_verified,
-                biometric_key_signature_valid: true,
-                biometric_verified: true,
-                signature_hex: inp.sig_hex.clone(),
-            });
+            card.resolution = Some(resolution.clone());
         }
-        if inp.parsed_decision != ApprovalDecision::Once {
+        if inp.parsed_decision == ApprovalDecision::Once {
+            if let (
+                Some(pre_reval),
+                Some((card_tool_name, Some(args_sha), card_ws_path_opt, card_expires_at_ms)),
+            ) = (pre_reval_opt, lease_info)
+            {
+                let lease_ws_root = card_ws_path_opt
+                    .as_deref()
+                    .map(Path::new)
+                    .and_then(|p| resolve_workspace_root_nofollow(p).ok())
+                    .unwrap_or_else(|| normalize_workspace_registry_key(&hub.project_root));
+                guard.committed_execution_leases.insert(
+                    inp.approval_id.clone(),
+                    CommittedApprovalLease {
+                        approval_id: inp.approval_id.clone(),
+                        tool_name: card_tool_name,
+                        canonical_args_sha256: args_sha,
+                        workspace_root: lease_ws_root,
+                        decided_by_device_id: inp.device_id.clone(),
+                        decided_by_pairing_generation: inp.captured_device.pairing_generation,
+                        revalidator: pre_reval,
+                        expires_at_ms: commit_ms.saturating_add(120_000).max(card_expires_at_ms),
+                        armed_for_dispatch: false,
+                    },
+                );
+            }
+        } else {
             guard.toctou_revalidators.remove(&inp.approval_id);
             guard.workspace_file_revalidators.remove(&inp.approval_id);
+            guard.pre_dispatch_revalidators.remove(&inp.approval_id);
             guard.mutated_payload_hashes.remove(&inp.approval_id);
         }
         if let Some(tx) = guard.approval_waiters.remove(&inp.approval_id) {
             let _ = tx.send(answer);
         }
         sweep_expired_approvals_locked(guard, commit_ms);
-        answer
+        build_decided_approval_response_json(hub, &inp.approval_id, &resolution, false)
     }
 
     let commit_inputs = CommitInputs {
         approval_id: approval_id.to_string(),
         device_id: device_id.to_string(),
+        supplied_sha,
         parsed_decision,
         modality: modality.clone(),
         client_timestamp_ms: body.timestamp_ms,
@@ -14444,95 +16250,97 @@ async fn decide_approval_handler(
         verified_app_attest_new_sign_count,
     };
 
-    let (
-        permission_answer,
-        verified_sha,
-        toctou_verified,
-        live_workspace_toctou_verified,
-        closure_toctou_verified,
-        server_commit_timestamp_ms,
-    ) = if let Some(new_sc) = commit_inputs.verified_app_attest_new_sign_count {
+    let payload = if let Some(new_sc) = commit_inputs.verified_app_attest_new_sign_count {
         let hub_for_commit = hub.clone();
-        tokio::task::spawn_blocking(
-            move || -> MeshApiResult<(PermissionAnswer, String, bool, bool, bool, u64)> {
-                let mut api_err_slot: Option<(StatusCode, Json<Value>)> = None;
-                let op_res =
-                    hub_for_commit.with_exclusive_mesh_op(false, |hub_inner, disk_opt| {
-                        let mut guard = hub_inner.state.lock().map_err(|_| {
-                            MeshError::LockPoisoned("mesh lock poisoned".to_string())
-                        })?;
-                        if let Some(ref load_err) = guard.persisted_load_error {
-                            return Err(MeshError::PersistenceFailed(format!(
-                                "refusing decision commit while on-disk {MESH_STATE_FILENAME} is corrupt: {load_err}"
-                            )));
-                        }
-                        let base_version = reconcile_monotonic_disk_state(&mut guard, disk_opt)?;
-                        let (toctou_ok, ws_ok, cl_ok, finish_ms) =
-                            match validate_and_prepare_commit(&mut guard, &commit_inputs) {
-                                Ok(v) => v,
-                                Err(api_err) => {
-                                    api_err_slot = Some(api_err);
-                                    return Ok(None);
-                                }
-                            };
-                        let mut next_devices = guard.paired_devices.clone();
-                        if let Some(dev_mut) = next_devices.get_mut(&commit_inputs.device_id) {
-                            dev_mut.app_attest_sign_count = new_sc;
-                            dev_mut.last_seen_ms = finish_ms;
-                        }
-                        let next_version = base_version.checked_add(1).ok_or_else(|| {
-                            MeshError::PersistenceFailed("mesh state_version overflow".to_string())
-                        })?;
-                        if disk_opt.is_some()
-                            || hub_inner
-                                .project_root
-                                .join(".selfware")
-                                .join("mesh_vault")
-                                .exists()
-                        {
-                            let mesh_root = hub_inner.ensure_mesh_vault_root()?;
-                            let snapshot = build_persisted_mesh_snapshot(
-                                next_version,
-                                guard.next_pairing_generation,
-                                &next_devices,
-                                &guard.snapshot_attestation(),
-                                guard.highest_consumed_totp_step,
-                                &guard.vault_versions,
-                                &guard.vault_digests,
-                            );
-                            persist_mesh_state_file(&mesh_root, &snapshot)?;
-                        }
-                        guard.paired_devices = next_devices;
-                        guard.state_version = next_version;
-                        let answer = apply_final_card_commit(
-                            &mut guard,
-                            &commit_inputs,
-                            toctou_ok,
-                            cl_ok,
-                            finish_ms,
+        tokio::task::spawn_blocking(move || -> MeshApiResult<Value> {
+            let mut api_err_slot: Option<(StatusCode, Json<Value>)> = None;
+            let op_res =
+                hub_for_commit.with_exclusive_mesh_op(false, |hub_inner, disk_opt| {
+                    let mut guard = hub_inner.state.lock().map_err(|_| {
+                        MeshError::LockPoisoned("mesh lock poisoned".to_string())
+                    })?;
+                    if let Some(ref load_err) = guard.persisted_load_error {
+                        return Err(MeshError::PersistenceFailed(format!(
+                            "refusing decision commit while on-disk {MESH_STATE_FILENAME} is corrupt: {load_err}"
+                        )));
+                    }
+                    let base_version = reconcile_monotonic_disk_state(&mut guard, disk_opt)?;
+                    let (toctou_mode, toctou_ok, ws_ok, cl_ok, finish_ms) =
+                        match validate_and_prepare_commit(hub_inner, &mut guard, &commit_inputs) {
+                            Ok(PreparedCommitOutcome::ReconciledReplay(replay_val)) => {
+                                return Ok(Some(replay_val));
+                            }
+                            Ok(PreparedCommitOutcome::Ready {
+                                toctou_mode,
+                                toctou_verified,
+                                workspace_toctou_verified,
+                                closure_toctou_verified,
+                                finish_ms,
+                            }) => (
+                                toctou_mode,
+                                toctou_verified,
+                                workspace_toctou_verified,
+                                closure_toctou_verified,
+                                finish_ms,
+                            ),
+                            Err(api_err) => {
+                                api_err_slot = Some(api_err);
+                                return Ok(None);
+                            }
+                        };
+                    let mut next_devices = guard.paired_devices.clone();
+                    if let Some(dev_mut) = next_devices.get_mut(&commit_inputs.device_id) {
+                        dev_mut.app_attest_sign_count = new_sc;
+                        dev_mut.last_seen_ms = finish_ms;
+                    }
+                    let next_version = base_version.checked_add(1).ok_or_else(|| {
+                        MeshError::PersistenceFailed("mesh state_version overflow".to_string())
+                    })?;
+                    if disk_opt.is_some()
+                        || hub_inner
+                            .project_root
+                            .join(".selfware")
+                            .join("mesh_vault")
+                            .exists()
+                    {
+                        let mesh_root = hub_inner.ensure_mesh_vault_root()?;
+                        let snapshot = build_persisted_mesh_snapshot(
+                            next_version,
+                            guard.next_pairing_generation,
+                            &next_devices,
+                            &guard.snapshot_attestation(),
+                            guard.highest_consumed_totp_step,
+                            &guard.vault_versions,
+                            &guard.vault_digests,
                         );
-                        Ok(Some((
-                            answer,
-                            commit_inputs.staged_sha.clone(),
-                            toctou_ok,
-                            ws_ok,
-                            cl_ok,
-                            finish_ms,
-                        )))
-                    });
-                match op_res {
-                    Ok(Some(res)) => Ok(res),
-                    Ok(None) => Err(api_err_slot.unwrap_or_else(|| {
-                        mesh_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "mesh_persistence_failed",
-                            "decision commit aborted without error detail",
-                        )
-                    })),
-                    Err(mesh_err) => Err(mesh_err.into_api_error()),
-                }
-            },
-        )
+                        persist_mesh_state_file(&mesh_root, &snapshot)?;
+                    }
+                    guard.paired_devices = next_devices;
+                    guard.state_version = next_version;
+                    let resp_json = apply_final_card_commit(
+                        hub_inner,
+                        &mut guard,
+                        &commit_inputs,
+                        toctou_mode,
+                        toctou_ok,
+                        ws_ok,
+                        cl_ok,
+                        finish_ms,
+                    );
+                    Ok(Some(resp_json))
+                });
+            match op_res {
+                Ok(Some(res)) => Ok(res),
+                Ok(None) => Err(api_err_slot.unwrap_or_else(|| {
+                    mesh_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "mesh_persistence_failed",
+                        "decision commit aborted without error detail",
+                    )
+                })),
+                Err(mesh_err) => Err(mesh_err.into_api_error()),
+            }
+        })
         .await
         .map_err(|_| {
             mesh_error(
@@ -14549,61 +16357,26 @@ async fn decide_approval_handler(
                 "mesh lock poisoned",
             )
         })?;
-        let (toctou_ok, ws_ok, cl_ok, finish_ms) =
-            validate_and_prepare_commit(&mut guard, &commit_inputs)?;
-        let answer =
-            apply_final_card_commit(&mut guard, &commit_inputs, toctou_ok, cl_ok, finish_ms);
-        (
-            answer,
-            commit_inputs.staged_sha,
-            toctou_ok,
-            ws_ok,
-            cl_ok,
-            finish_ms,
-        )
+        match validate_and_prepare_commit(&hub, &mut guard, &commit_inputs)? {
+            PreparedCommitOutcome::ReconciledReplay(replay_val) => replay_val,
+            PreparedCommitOutcome::Ready {
+                toctou_mode,
+                toctou_verified,
+                workspace_toctou_verified,
+                closure_toctou_verified,
+                finish_ms,
+            } => apply_final_card_commit(
+                &hub,
+                &mut guard,
+                &commit_inputs,
+                toctou_mode,
+                toctou_verified,
+                workspace_toctou_verified,
+                closure_toctou_verified,
+                finish_ms,
+            ),
+        }
     };
-
-    let answer_str = match permission_answer {
-        PermissionAnswer::Deny => "deny",
-        PermissionAnswer::Once => "once",
-        _ => unreachable!("ApprovalDecision maps strictly to Deny | Once"),
-    };
-    let decide_ack_tx = build_decide_ack_transcript(
-        approval_id,
-        device_id,
-        parsed_decision.as_canonical_str(),
-        answer_str,
-        &verified_sha,
-        toctou_verified,
-        true,
-        server_commit_timestamp_ms,
-    );
-    let desktop_sig = ed25519_sign(hub.desktop_seed_bytes(), decide_ack_tx.as_bytes());
-    let payload = json!({
-        "status": "decided",
-        "approval_id": approval_id,
-        "decision": parsed_decision.as_canonical_str(),
-        "permission_answer": answer_str,
-        "payload_sha256": verified_sha,
-        "toctou_verified": toctou_verified,
-        "workspace_toctou_verified": live_workspace_toctou_verified,
-        "closure_toctou_verified": closure_toctou_verified,
-        "biometric_key_signature_valid": true,
-        "hardware_attestation_verified": true,
-        "biometric_verified": true,
-        "biometric_pubkey_hex": pinned_bio_pk_hex,
-        "biometric_challenge_nonce": card_nonce,
-        "decided_by_device_id": device_id,
-        "biometric_modality": modality,
-        "client_timestamp_ms": body.timestamp_ms,
-        "server_commit_timestamp_ms": server_commit_timestamp_ms,
-        "decided_at_unix_ms": server_commit_timestamp_ms,
-        "decided_at_ms": server_commit_timestamp_ms,
-        "desktop_public_key_hex": hub.public_key_hex(),
-        "desktop_fingerprint_hex": hub.fingerprint_hex(),
-        "desktop_signature_hex": hex::encode(desktop_sig),
-        "cloud_bytes_sent": 0,
-    });
     let resp_bytes = serde_json::to_vec(&payload)
         .map(|v| v.len() as u64)
         .unwrap_or(0);
@@ -15451,7 +17224,8 @@ mod tests {
         assert_eq!(rx2.await.expect("waiter"), PermissionAnswer::Once);
 
         // 3f. Generic static closure revalidator WITHOUT `register_workspace_file_revalidator`
-        //     keeps `toctou_verified == false`, while hardware-attested device still verifies biometrics.
+        //     reports explicit `toctou_mode == "closure"`, `toctou_verified == true`,
+        //     `workspace_toctou_verified == false`, and `closure_toctou_verified == true` (`P1 #7b`).
         let (card_closure, rx_closure) = hub
             .stage_approval_with_waiter(ApprovalCardDraft {
                 approval_id: "appr_closure_4".to_string(),
@@ -15505,9 +17279,11 @@ mod tests {
         )
         .await;
         assert_eq!(cl_st, StatusCode::OK, "{cl_body}");
+        assert_eq!(cl_body["toctou_mode"], "closure");
         assert_eq!(cl_body["toctou_verified"], true);
         assert_eq!(cl_body["workspace_toctou_verified"], false);
         assert_eq!(cl_body["closure_toctou_verified"], true);
+        assert_eq!(cl_body["idempotent_replay"], false);
         assert_eq!(cl_body["biometric_key_signature_valid"], true);
         assert_eq!(cl_body["hardware_attestation_verified"], true);
         assert_eq!(cl_body["biometric_verified"], true);
@@ -18055,9 +19831,11 @@ mod tests {
             let after_commit_ms = now_unix_ms();
             assert_eq!(st, StatusCode::OK, "{body}");
             assert_eq!(body["decision"], decision_str);
+            assert_eq!(body["toctou_mode"], "closure");
             assert_eq!(body["toctou_verified"], true);
             assert_eq!(body["workspace_toctou_verified"], false);
             assert_eq!(body["closure_toctou_verified"], true);
+            assert_eq!(body["idempotent_replay"], false);
             assert_eq!(body["client_timestamp_ms"].as_u64(), Some(client_ts));
             let srv_ts = body["server_commit_timestamp_ms"]
                 .as_u64()
@@ -18722,15 +20500,29 @@ mod tests {
             .is_none());
         assert!(!hub.can_originate_remote_approvals());
 
-        // Audit-04 #4: `patch_apply` ignores `workdir` / `working_dir` / `path` and resolves against `workspace_root`,
-        // and `file_write` preserves trailing whitespace in POSIX filenames (`"note.txt "`).
+        // P0 #5b: `patch_apply` explicitly rejects unsupported `workdir` / `working_dir` / `path` / `cwd` / `directory` / `root`,
+        // resolves clean unified diffs against `workspace_root`, and `file_write` preserves trailing whitespace in POSIX filenames (`"note.txt "`).
         fs::create_dir_all(ws_canon.join("subdir")).expect("mkdir subdir");
+        for forbidden_field in ["workdir", "working_dir", "path", "cwd", "directory", "root"] {
+            let mut bad_patch = serde_json::Map::new();
+            bad_patch.insert(forbidden_field.to_string(), json!("subdir"));
+            bad_patch.insert(
+                "diff".to_string(),
+                json!("--- a/root_target.rs\n+++ b/root_target.rs\n@@ -1 +1 @@\n-old\n+new\n"),
+            );
+            assert!(
+                extract_workspace_write_targets(
+                    "patch_apply",
+                    &Value::Object(bad_patch),
+                    &ws_canon
+                )
+                .is_err(),
+                "patch_apply must reject unsupported rebasing field '{forbidden_field}'"
+            );
+        }
         let patch_targets = extract_workspace_write_targets(
             "patch_apply",
             &json!({
-                "workdir": "subdir",
-                "working_dir": "subdir",
-                "path": "subdir",
                 "diff": "--- a/root_target.rs\n+++ b/root_target.rs\n@@ -1 +1 @@\n-old\n+new\n"
             }),
             &ws_canon,
@@ -21010,8 +22802,8 @@ new file mode 100644
             })),
         )
         .await;
-        assert_eq!(mid_st, StatusCode::FORBIDDEN, "{mid_body}");
-        assert_eq!(mid_body["error"], "attestation_root_removed");
+        assert_eq!(mid_st, StatusCode::CONFLICT, "{mid_body}");
+        assert_eq!(mid_body["error"], "device_revoked_or_repaired");
         assert!(rx_mid.try_recv().is_err());
 
         // On-disk `.selfware/mesh_trusted_roots.json` root removal picked up immediately!
@@ -21679,5 +23471,1005 @@ new file mode 100644
             "{drift_err}"
         );
         assert!(hub.telemetry().toctou_blocks > blocks_before);
+    }
+
+    #[tokio::test]
+    async fn p1_7a_shell_baseline_and_execution_lease_blocks_file_modification_and_symlink_swap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside_dir = tempfile::tempdir().expect("outside tempdir");
+        let outside_secret = outside_dir.path().join("outside_secret.txt");
+        fs::write(&outside_secret, b"DO_NOT_TOUCH\n").expect("write outside");
+
+        let ws_canon = fs::canonicalize(dir.path()).expect("canon ws");
+        fs::write(ws_canon.join("foo.txt"), b"original-foo\n").expect("write foo.txt");
+        fs::write(ws_canon.join("victim.txt"), b"original-victim\n").expect("write victim.txt");
+        fs::write(ws_canon.join("clean_src.txt"), b"clean-copy\n").expect("write clean_src.txt");
+
+        let hub = Arc::new(DeviceMeshHub::new(
+            &ws_canon,
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+        ));
+        let pairing_secret = *hub.pairing_secret_bytes();
+        let root_sk = [0x61u8; 32];
+        let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
+        hub.register_trusted_attestation_root_p256("p1_7a_root", &root_pk)
+            .expect("register root");
+
+        let app = standalone_router(hub.clone());
+        let peer: SocketAddr = "192.168.1.61:52000".parse().expect("peer");
+        let dev_seed = [0x62u8; 32];
+        let bio_sk = [0x63u8; 32];
+        let bio_pk = p256_public_key_uncompressed(&bio_sk).expect("bio pk");
+        let bio_pk_hex = hex::encode(bio_pk);
+
+        let pair_req = pair_test_device_with_p256_hardware_attestation(
+            &pairing_secret,
+            &dev_seed,
+            &root_sk,
+            &bio_sk,
+            "shell-lease-phone",
+            "ios",
+            "secure_enclave",
+            now_unix_ms(),
+        );
+        let (p_st, p_body) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&pair_req).unwrap()),
+        )
+        .await;
+        assert_eq!(p_st, StatusCode::OK, "{p_body}");
+
+        let approve_on_phone = |app_cl: Router, card: PendingApprovalCard| {
+            let bpk_hex = bio_pk_hex.clone();
+            async move {
+                let ts = now_unix_ms().max(card.created_at_ms);
+                let ed_sig = ed25519_sign(
+                    &dev_seed,
+                    build_approval_decision_transcript(
+                        &card.approval_id,
+                        &card.payload_sha256,
+                        "once",
+                        ts,
+                        "face_id",
+                    )
+                    .as_bytes(),
+                );
+                let bio_sig = sign_p256_biometric_assertion_der_hex(
+                    &bio_sk,
+                    "shell-lease-phone",
+                    &card.approval_id,
+                    &card.biometric_challenge_nonce,
+                    &card.payload_sha256,
+                    "once",
+                    ts,
+                    "face_id",
+                );
+                send_json(
+                    app_cl,
+                    "POST",
+                    &format!("/api/mesh/approvals/{}/decide", card.approval_id),
+                    Some(peer),
+                    Some(json!({
+                        "device_id": "shell-lease-phone",
+                        "payload_sha256": card.payload_sha256,
+                        "decision": "once",
+                        "timestamp_ms": ts,
+                        "biometric_modality": "face_id",
+                        "signature_hex": hex::encode(ed_sig),
+                        "biometric_pubkey_hex": bpk_hex,
+                        "biometric_challenge_nonce": card.biometric_challenge_nonce,
+                        "biometric_assertion_sig_hex": bio_sig,
+                    })),
+                )
+                .await
+            }
+        };
+
+        // Case 1: `sed -i` approved on mobile, then `foo.txt` modified BEFORE execution -> lease blocks!
+        let sed_args = json!({ "command": "sed -i 's/original/patched/' foo.txt" });
+        let mut staged_sed = hub
+            .originate_agent_tool_approval(AgentToolApprovalRequest {
+                tool_name: "shell_exec",
+                risk_label: "[runs command]",
+                summary: "sed -i foo.txt",
+                diff_preview: "sed -i 's/original/patched/' foo.txt",
+                args: &sed_args,
+                workspace_root: &ws_canon,
+                ttl: Some(Duration::from_secs(60)),
+            })
+            .expect("originate sed -i");
+        let sed_card = staged_sed.card().clone();
+        let (sed_st, sed_body) = approve_on_phone(app.clone(), sed_card).await;
+        assert_eq!(sed_st, StatusCode::OK, "{sed_body}");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert!(matches!(
+            staged_sed
+                .wait_for_resolution(&cancel, Some(Duration::from_secs(1)))
+                .await,
+            StagedApprovalWaitOutcome::Decided {
+                answer: PermissionAnswer::Once,
+                ..
+            }
+        ));
+        staged_sed.arm_execution_lease_for_dispatch();
+
+        // Modify `foo.txt` between mobile `/decide` commit and pre-dispatch execution recheck!
+        fs::write(ws_canon.join("foo.txt"), b"tampered-after-approval!\n").expect("tamper foo.txt");
+        let sed_lease = hub
+            .take_armed_execution_lease_for_call("shell_exec", &sed_args, &ws_canon)
+            .expect("armed sed lease");
+        let _ws_guard = sed_lease.acquire_workspace_lock().await;
+        let pre_err = sed_lease
+            .verify_before_execution("shell_exec", &sed_args, &ws_canon)
+            .expect_err("modified foo.txt after approval must fail pre-dispatch TOCTOU check");
+        assert!(
+            pre_err.contains("TOCTOU") || pre_err.contains("mutated"),
+            "{pre_err}"
+        );
+        drop(_ws_guard);
+
+        // Case 2: Redirection `> out.txt` (Absent baseline) approved, then `out.txt` swapped with symlink!
+        #[cfg(unix)]
+        {
+            let redir_args = json!({ "command": "echo safe > out.txt" });
+            let mut staged_redir = hub
+                .originate_agent_tool_approval(AgentToolApprovalRequest {
+                    tool_name: "shell_exec",
+                    risk_label: "[writes workspace]",
+                    summary: "echo safe > out.txt",
+                    diff_preview: "echo safe > out.txt",
+                    args: &redir_args,
+                    workspace_root: &ws_canon,
+                    ttl: Some(Duration::from_secs(60)),
+                })
+                .expect("originate redirect");
+            let redir_card = staged_redir.card().clone();
+            let (rst, rbody) = approve_on_phone(app.clone(), redir_card).await;
+            assert_eq!(rst, StatusCode::OK, "{rbody}");
+            let _ = staged_redir
+                .wait_for_resolution(&cancel, Some(Duration::from_secs(1)))
+                .await;
+            staged_redir.arm_execution_lease_for_dispatch();
+
+            std::os::unix::fs::symlink(&outside_secret, ws_canon.join("out.txt"))
+                .expect("symlink out.txt");
+            let redir_lease = hub
+                .take_armed_execution_lease_for_call("shell_exec", &redir_args, &ws_canon)
+                .expect("armed redirect lease");
+            let _ws_guard = redir_lease.acquire_workspace_lock().await;
+            let sym_err = redir_lease
+                .verify_before_execution("shell_exec", &redir_args, &ws_canon)
+                .expect_err("symlink created at Absent redirection target must fail closed");
+            assert!(
+                sym_err.contains("symlink") || sym_err.contains("TOCTOU"),
+                "{sym_err}"
+            );
+            drop(_ws_guard);
+            let _ = fs::remove_file(ws_canon.join("out.txt"));
+
+            // Case 3: `rm victim.txt` approved, then `victim.txt` replaced with a symlink before spawn!
+            let rm_args = json!({ "command": "rm victim.txt" });
+            let mut staged_rm = hub
+                .originate_agent_tool_approval(AgentToolApprovalRequest {
+                    tool_name: "shell_exec",
+                    risk_label: "[runs command]",
+                    summary: "rm victim.txt",
+                    diff_preview: "rm victim.txt",
+                    args: &rm_args,
+                    workspace_root: &ws_canon,
+                    ttl: Some(Duration::from_secs(60)),
+                })
+                .expect("originate rm");
+            let rm_card = staged_rm.card().clone();
+            let (rm_st, rm_body) = approve_on_phone(app.clone(), rm_card).await;
+            assert_eq!(rm_st, StatusCode::OK, "{rm_body}");
+            let _ = staged_rm
+                .wait_for_resolution(&cancel, Some(Duration::from_secs(1)))
+                .await;
+            staged_rm.arm_execution_lease_for_dispatch();
+
+            fs::remove_file(ws_canon.join("victim.txt")).expect("rm victim");
+            std::os::unix::fs::symlink(&outside_secret, ws_canon.join("victim.txt"))
+                .expect("symlink victim");
+            let rm_lease = hub
+                .take_armed_execution_lease_for_call("shell_exec", &rm_args, &ws_canon)
+                .expect("armed rm lease");
+            let _ws_guard = rm_lease.acquire_workspace_lock().await;
+            assert!(rm_lease
+                .verify_before_execution("shell_exec", &rm_args, &ws_canon)
+                .is_err());
+            drop(_ws_guard);
+            let _ = fs::remove_file(ws_canon.join("victim.txt"));
+        }
+
+        // Case 4: Unchanged `cp clean_src.txt clean_dst.txt` verifies cleanly under the lease!
+        let cp_args = json!({ "command": "cp clean_src.txt clean_dst.txt" });
+        let mut staged_cp = hub
+            .originate_agent_tool_approval(AgentToolApprovalRequest {
+                tool_name: "shell_exec",
+                risk_label: "[runs command]",
+                summary: "cp clean_src.txt clean_dst.txt",
+                diff_preview: "cp clean_src.txt clean_dst.txt",
+                args: &cp_args,
+                workspace_root: &ws_canon,
+                ttl: Some(Duration::from_secs(60)),
+            })
+            .expect("originate cp");
+        let cp_card = staged_cp.card().clone();
+        let (cp_st, cp_body) = approve_on_phone(app, cp_card).await;
+        assert_eq!(cp_st, StatusCode::OK, "{cp_body}");
+        let _ = staged_cp
+            .wait_for_resolution(&cancel, Some(Duration::from_secs(1)))
+            .await;
+        staged_cp.arm_execution_lease_for_dispatch();
+        let cp_lease = hub
+            .take_armed_execution_lease_for_call("shell_exec", &cp_args, &ws_canon)
+            .expect("armed cp lease");
+        let _ws_guard = cp_lease.acquire_workspace_lock().await;
+        cp_lease
+            .verify_before_execution("shell_exec", &cp_args, &ws_canon)
+            .expect("unchanged shell baseline must pass pre-dispatch verification");
+    }
+
+    #[tokio::test]
+    async fn p1_7b_explicit_toctou_modes_and_idempotent_decide_reconciliation() {
+        assert_eq!(
+            ApprovalToctouMode::evaluate(false, false),
+            (ApprovalToctouMode::None, false, false, false)
+        );
+        assert_eq!(
+            ApprovalToctouMode::evaluate(false, true),
+            (ApprovalToctouMode::Closure, true, false, true)
+        );
+        assert_eq!(
+            ApprovalToctouMode::evaluate(true, false),
+            (ApprovalToctouMode::WorkspaceFiles, true, true, false)
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws_canon = fs::canonicalize(dir.path()).expect("canon ws");
+        fs::write(ws_canon.join("editable.rs"), b"fn v1() {}\n").expect("write editable.rs");
+
+        let hub = Arc::new(DeviceMeshHub::new(
+            &ws_canon,
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+        ));
+        let pairing_secret = *hub.pairing_secret_bytes();
+        let root_sk = [0x71u8; 32];
+        let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
+        hub.register_trusted_attestation_root_p256("p1_7b_root", &root_pk)
+            .expect("register root");
+
+        let app = standalone_router(hub.clone());
+        let peer: SocketAddr = "192.168.1.71:52100".parse().expect("peer");
+
+        // Align away from TOTP boundary so phone-1 (step - 1) and phone-2 (step 0) can both pair cleanly.
+        let base_now = {
+            let cur = now_unix_ms();
+            if cur % 30_000 < 2_000 {
+                std::thread::sleep(Duration::from_millis(2_100));
+                now_unix_ms()
+            } else {
+                cur
+            }
+        };
+
+        let dev1_seed = [0x72u8; 32];
+        let bio1_sk = [0x73u8; 32];
+        let bio1_pk = p256_public_key_uncompressed(&bio1_sk).expect("bio1 pk");
+        let bio1_pk_hex = hex::encode(bio1_pk);
+        let mut pair1 = pair_test_device_with_p256_hardware_attestation(
+            &pairing_secret,
+            &dev1_seed,
+            &root_sk,
+            &bio1_sk,
+            "phone-1",
+            "ios",
+            "secure_enclave",
+            base_now.saturating_sub(30_000),
+        );
+        let step_prev_totp = totp_6digit(
+            &pairing_secret,
+            base_now.saturating_sub(30_000),
+            DEFAULT_TOTP_STEP_SECS,
+        );
+        let dev1_pk_hex = pair1.device_public_key_hex.clone();
+        let tx1 = build_pair_transcript("phone-1", &dev1_pk_hex, &step_prev_totp, base_now);
+        let bind1 =
+            build_biometric_key_bind_transcript("phone-1", &dev1_pk_hex, &bio1_pk_hex, base_now);
+        pair1.totp_code = step_prev_totp;
+        pair1.timestamp_ms = base_now;
+        pair1.hmac_hex = hex::encode(hmac_sha256(&pairing_secret, tx1.as_bytes()));
+        pair1.device_signature_hex = hex::encode(ed25519_sign(&dev1_seed, tx1.as_bytes()));
+        pair1.biometric_key_bind_sig_hex =
+            Some(hex::encode(ed25519_sign(&dev1_seed, bind1.as_bytes())));
+        let (p1_st, p1_body) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&pair1).unwrap()),
+        )
+        .await;
+        assert_eq!(p1_st, StatusCode::OK, "{p1_body}");
+
+        let dev2_seed = [0x74u8; 32];
+        let bio2_sk = [0x75u8; 32];
+        let bio2_pk = p256_public_key_uncompressed(&bio2_sk).expect("bio2 pk");
+        let bio2_pk_hex = hex::encode(bio2_pk);
+        let pair2 = pair_test_device_with_p256_hardware_attestation(
+            &pairing_secret,
+            &dev2_seed,
+            &root_sk,
+            &bio2_sk,
+            "phone-2",
+            "ios",
+            "secure_enclave",
+            now_unix_ms(),
+        );
+        let (p2_st, p2_body) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&pair2).unwrap()),
+        )
+        .await;
+        assert_eq!(p2_st, StatusCode::OK, "{p2_body}");
+
+        // 1. `"none"` mode card (no revalidator) advertises `toctou_mode: "none"` and rejects `/decide`
+        //    with `toctou_mode: "none"`, `toctou_verified: false`.
+        let (none_card, _none_rx) = hub
+            .stage_approval_with_waiter(ApprovalCardDraft {
+                approval_id: "appr_mode_none".to_string(),
+                tool_name: "custom_action".to_string(),
+                risk_label: "[runs command]".to_string(),
+                summary: "unverified".to_string(),
+                diff_or_preview: "unverified".to_string(),
+                canonical_payload: b"none-mode-payload".to_vec(),
+                ttl_ms: 60_000,
+            })
+            .expect("stage none card");
+        assert_eq!(none_card.toctou_mode, ApprovalToctouMode::None);
+        let ts_none = now_unix_ms().max(none_card.created_at_ms);
+        let sig_none = ed25519_sign(
+            &dev1_seed,
+            build_approval_decision_transcript(
+                "appr_mode_none",
+                &none_card.payload_sha256,
+                "once",
+                ts_none,
+                "face_id",
+            )
+            .as_bytes(),
+        );
+        let bio_none = sign_p256_biometric_assertion_der_hex(
+            &bio1_sk,
+            "phone-1",
+            "appr_mode_none",
+            &none_card.biometric_challenge_nonce,
+            &none_card.payload_sha256,
+            "once",
+            ts_none,
+            "face_id",
+        );
+        let (none_st, none_body) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/approvals/appr_mode_none/decide",
+            Some(peer),
+            Some(json!({
+                "device_id": "phone-1",
+                "payload_sha256": none_card.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": ts_none,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(sig_none),
+                "biometric_pubkey_hex": bio1_pk_hex,
+                "biometric_challenge_nonce": none_card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": bio_none,
+            })),
+        )
+        .await;
+        assert_eq!(none_st, StatusCode::CONFLICT, "{none_body}");
+        assert_eq!(none_body["toctou_mode"], "none");
+        assert_eq!(none_body["toctou_verified"], false);
+        assert_eq!(none_body["workspace_toctou_verified"], false);
+        assert_eq!(none_body["closure_toctou_verified"], false);
+
+        // 2. `"workspace_files"` mode card + idempotent `/decide` retry vs conflict / other-device rejection.
+        let edit_args = json!({
+            "path": "editable.rs",
+            "old_str": "fn v1() {}",
+            "new_str": "fn v2() {}"
+        });
+        let staged_ws = hub
+            .originate_agent_tool_approval(AgentToolApprovalRequest {
+                tool_name: "file_edit",
+                risk_label: "[writes workspace]",
+                summary: "editable.rs",
+                diff_preview: "+fn v2() {}",
+                args: &edit_args,
+                workspace_root: &ws_canon,
+                ttl: Some(Duration::from_secs(60)),
+            })
+            .expect("originate file_edit");
+        let ws_card = staged_ws.card().clone();
+        assert_eq!(ws_card.toctou_mode, ApprovalToctouMode::WorkspaceFiles);
+
+        let ts_ws = now_unix_ms().max(ws_card.created_at_ms);
+        let sig_ws = ed25519_sign(
+            &dev1_seed,
+            build_approval_decision_transcript(
+                &ws_card.approval_id,
+                &ws_card.payload_sha256,
+                "once",
+                ts_ws,
+                "face_id",
+            )
+            .as_bytes(),
+        );
+        let bio_ws = sign_p256_biometric_assertion_der_hex(
+            &bio1_sk,
+            "phone-1",
+            &ws_card.approval_id,
+            &ws_card.biometric_challenge_nonce,
+            &ws_card.payload_sha256,
+            "once",
+            ts_ws,
+            "face_id",
+        );
+        let first_req_json = json!({
+            "device_id": "phone-1",
+            "payload_sha256": ws_card.payload_sha256,
+            "decision": "once",
+            "timestamp_ms": ts_ws,
+            "biometric_modality": "face_id",
+            "signature_hex": hex::encode(sig_ws),
+            "biometric_pubkey_hex": bio1_pk_hex,
+            "biometric_challenge_nonce": ws_card.biometric_challenge_nonce,
+            "biometric_assertion_sig_hex": bio_ws,
+        });
+        let (ws_st1, ws_body1) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", ws_card.approval_id),
+            Some(peer),
+            Some(first_req_json.clone()),
+        )
+        .await;
+        assert_eq!(ws_st1, StatusCode::OK, "{ws_body1}");
+        assert_eq!(ws_body1["idempotent_replay"], false);
+        assert_eq!(ws_body1["toctou_mode"], "workspace_files");
+        assert_eq!(ws_body1["toctou_verified"], true);
+        assert_eq!(ws_body1["workspace_toctou_verified"], true);
+        assert_eq!(ws_body1["closure_toctou_verified"], false);
+        let orig_commit_ts = ws_body1["server_commit_timestamp_ms"]
+            .as_u64()
+            .expect("orig_commit_ts");
+
+        // Simulate the approved tool subsequently modifying `editable.rs`, then mobile retrying `/decide`
+        // due to a dropped HTTP response!
+        fs::write(ws_canon.join("editable.rs"), b"fn v2() {}\n").expect("apply edit");
+        std::thread::sleep(Duration::from_millis(5));
+
+        // 2a. Exact duplicate packet retry reconciles idempotently (`200 OK`, `idempotent_replay: true`)!
+        let (ws_st2, ws_body2) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", ws_card.approval_id),
+            Some(peer),
+            Some(first_req_json),
+        )
+        .await;
+        assert_eq!(ws_st2, StatusCode::OK, "{ws_body2}");
+        assert_eq!(ws_body2["idempotent_replay"], true);
+        assert_eq!(
+            ws_body2["server_commit_timestamp_ms"].as_u64(),
+            Some(orig_commit_ts)
+        );
+        assert_eq!(ws_body2["toctou_mode"], "workspace_files");
+        assert_eq!(ws_body2["toctou_verified"], true);
+        assert_eq!(ws_body2["workspace_toctou_verified"], true);
+        assert_eq!(ws_body2["closure_toctou_verified"], false);
+
+        // 2b. Re-signed retry with a newer timestamp from the same `phone-1` + same decision `"once"` also reconciles!
+        let retry_ts = now_unix_ms().max(ts_ws + 10);
+        let retry_ed = ed25519_sign(
+            &dev1_seed,
+            build_approval_decision_transcript(
+                &ws_card.approval_id,
+                &ws_card.payload_sha256,
+                "once",
+                retry_ts,
+                "face_id",
+            )
+            .as_bytes(),
+        );
+        let retry_bio = sign_p256_biometric_assertion_der_hex(
+            &bio1_sk,
+            "phone-1",
+            &ws_card.approval_id,
+            &ws_card.biometric_challenge_nonce,
+            &ws_card.payload_sha256,
+            "once",
+            retry_ts,
+            "face_id",
+        );
+        let (ws_st3, ws_body3) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", ws_card.approval_id),
+            Some(peer),
+            Some(json!({
+                "device_id": "phone-1",
+                "payload_sha256": ws_card.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": retry_ts,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(retry_ed),
+                "biometric_pubkey_hex": bio1_pk_hex,
+                "biometric_challenge_nonce": ws_card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": retry_bio,
+            })),
+        )
+        .await;
+        assert_eq!(ws_st3, StatusCode::OK, "{ws_body3}");
+        assert_eq!(ws_body3["idempotent_replay"], true);
+        assert_eq!(
+            ws_body3["server_commit_timestamp_ms"].as_u64(),
+            Some(orig_commit_ts)
+        );
+
+        // 2c. Conflicting decision (`"deny"` after `"once"`) from the same `phone-1` MUST fail `409 approval_decision_conflict`!
+        let conf_ed = ed25519_sign(
+            &dev1_seed,
+            build_approval_decision_transcript(
+                &ws_card.approval_id,
+                &ws_card.payload_sha256,
+                "deny",
+                retry_ts,
+                "face_id",
+            )
+            .as_bytes(),
+        );
+        let conf_bio = sign_p256_biometric_assertion_der_hex(
+            &bio1_sk,
+            "phone-1",
+            &ws_card.approval_id,
+            &ws_card.biometric_challenge_nonce,
+            &ws_card.payload_sha256,
+            "deny",
+            retry_ts,
+            "face_id",
+        );
+        let (conf_st, conf_body) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", ws_card.approval_id),
+            Some(peer),
+            Some(json!({
+                "device_id": "phone-1",
+                "payload_sha256": ws_card.payload_sha256,
+                "decision": "deny",
+                "timestamp_ms": retry_ts,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(conf_ed),
+                "biometric_pubkey_hex": bio1_pk_hex,
+                "biometric_challenge_nonce": ws_card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": conf_bio,
+            })),
+        )
+        .await;
+        assert_eq!(conf_st, StatusCode::CONFLICT, "{conf_body}");
+        assert_eq!(conf_body["error"], "approval_decision_conflict");
+
+        // 2d. Same decision (`"once"`) from DIFFERENT paired device `phone-2` MUST fail `409 approval_already_decided`!
+        let other_ts = now_unix_ms().max(ws_card.created_at_ms);
+        let other_ed = ed25519_sign(
+            &dev2_seed,
+            build_approval_decision_transcript(
+                &ws_card.approval_id,
+                &ws_card.payload_sha256,
+                "once",
+                other_ts,
+                "face_id",
+            )
+            .as_bytes(),
+        );
+        let other_bio = sign_p256_biometric_assertion_der_hex(
+            &bio2_sk,
+            "phone-2",
+            &ws_card.approval_id,
+            &ws_card.biometric_challenge_nonce,
+            &ws_card.payload_sha256,
+            "once",
+            other_ts,
+            "face_id",
+        );
+        let (other_st, other_body) = send_json(
+            app.clone(),
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", ws_card.approval_id),
+            Some(peer),
+            Some(json!({
+                "device_id": "phone-2",
+                "payload_sha256": ws_card.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": other_ts,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(other_ed),
+                "biometric_pubkey_hex": bio2_pk_hex,
+                "biometric_challenge_nonce": ws_card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": other_bio,
+            })),
+        )
+        .await;
+        assert_eq!(other_st, StatusCode::CONFLICT, "{other_body}");
+        assert_eq!(other_body["error"], "approval_already_decided");
+
+        // 2e. After revoking `phone-1`, retrying `/decide` MUST fail closed (`401 unpaired_device`)!
+        assert!(hub.revoke_device("phone-1"));
+        let (rev_st, rev_body) = send_json(
+            app,
+            "POST",
+            &format!("/api/mesh/approvals/{}/decide", ws_card.approval_id),
+            Some(peer),
+            Some(json!({
+                "device_id": "phone-1",
+                "payload_sha256": ws_card.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": retry_ts,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(retry_ed),
+                "biometric_pubkey_hex": bio1_pk_hex,
+                "biometric_challenge_nonce": ws_card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": retry_bio,
+            })),
+        )
+        .await;
+        assert_eq!(rev_st, StatusCode::UNAUTHORIZED, "{rev_body}");
+        assert_eq!(rev_body["error"], "unpaired_device");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p1_7c_root_removal_and_chain_serial_revocation_immediately_invalidate_paired_devices_and_inflight_decide(
+    ) {
+        let peer: SocketAddr = "192.168.1.81:53000".parse().expect("peer");
+
+        // Helper to build a P-256 Root CA -> P-256 Intermediate CA -> P-256 StrongBox Leaf X.509 chain.
+        let build_android_chain =
+            |device_id: &str, bio_sk: &[u8; 32], root_sk: &[u8; 32], leaf_serial: &[u8]| {
+                let root_pk = p256_public_key_uncompressed(root_sk).expect("root pk");
+                let root_spki = p256_spki_der_from_uncompressed(&root_pk);
+                let root_cert = test_build_x509_cert_der(
+                    &[0x10, 0x01],
+                    "Selfware Hardware Root CA",
+                    "Selfware Hardware Root CA",
+                    "20240101000000Z",
+                    "20360101000000Z",
+                    &root_spki,
+                    &[test_der_basic_constraints_ext(true)],
+                    TestCertSigner::P256(root_sk),
+                );
+                let inter_sk = [0x82u8; 32];
+                let inter_pk = p256_public_key_uncompressed(&inter_sk).expect("inter pk");
+                let inter_cert = test_build_x509_cert_der(
+                    &[0x20, 0x42],
+                    "Selfware Hardware Root CA",
+                    "Selfware StrongBox Intermediate CA",
+                    "20240101000000Z",
+                    "20350101000000Z",
+                    &p256_spki_der_from_uncompressed(&inter_pk),
+                    &[test_der_basic_constraints_ext(true)],
+                    TestCertSigner::P256(root_sk),
+                );
+                let bio_pk = p256_public_key_uncompressed(bio_sk).expect("bio pk");
+                let bio_hex = hex::encode(bio_pk);
+                let nonce_hex = "aabbccddeeff00112233445566778899";
+                let chal_tx = build_android_key_attestation_challenge_transcript(
+                    device_id, "android", nonce_hex,
+                );
+                let chal_sha = sha256_bytes(chal_tx.as_bytes());
+                let leaf_cert = test_build_x509_cert_der(
+                    leaf_serial,
+                    "Selfware StrongBox Intermediate CA",
+                    "Device StrongBox Biometric Key",
+                    "20250101000000Z",
+                    "20330101000000Z",
+                    &p256_spki_der_from_uncompressed(&bio_pk),
+                    &[test_der_android_key_desc_ext(2, 2, &chal_sha)],
+                    TestCertSigner::P256(&inter_sk),
+                );
+                let env = HardwareBiometricAttestationEnvelope {
+                    algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+                    biometric_pubkey_hex: bio_hex.clone(),
+                    key_provenance: "strongbox".to_string(),
+                    hardware_backed: true,
+                    attestation_format: Some(ATTESTATION_FORMAT_ANDROID_KEY_X509_V1.to_string()),
+                    x509_chain_der_hex: vec![
+                        hex::encode(&leaf_cert),
+                        hex::encode(&inter_cert),
+                        hex::encode(&root_cert),
+                    ],
+                    challenge_nonce_hex: Some(nonce_hex.to_string()),
+                    ..Default::default()
+                };
+                (root_cert, bio_pk, bio_hex, env)
+            };
+
+        // --- Part A: Intermediate serial revocation (via decimal string) immediately invalidates paired device,
+        //             cancels pending approvals, rejects in-flight `/decide`, and `unrevoke_attestation_serial`
+        //             NEVER silently resurrects the revoked pairing! ---
+        let dir_a = tempfile::tempdir().expect("dir_a");
+        let ws_a = fs::canonicalize(dir_a.path()).expect("canon ws_a");
+        let hub_a = Arc::new(DeviceMeshHub::new(
+            &ws_a,
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+        ));
+        let secret_a = *hub_a.pairing_secret_bytes();
+        let root_sk_a = [0x81u8; 32];
+        let dev_seed_a = [0x83u8; 32];
+        let bio_sk_a = [0x84u8; 32];
+        // Leaf serial = 0x3099 = 12441 decimal; Intermediate serial = 0x2042 = 8258 decimal; Root serial = 0x1001.
+        let (root_cert_a, bio_pk_a, bio_hex_a, env_a) =
+            build_android_chain("seeker-p1-7c", &bio_sk_a, &root_sk_a, &[0x30, 0x99]);
+        hub_a
+            .register_trusted_attestation_root_cert_der("hw_root_a", &root_cert_a)
+            .expect("register root cert");
+        let app_a = standalone_router(hub_a.clone());
+
+        let pair_req_a = test_build_signed_pair_request(
+            &secret_a,
+            &dev_seed_a,
+            "seeker-p1-7c",
+            "android",
+            now_unix_ms(),
+            &bio_hex_a,
+            env_a,
+        );
+        let (pa_st, pa_body) = send_json(
+            app_a.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&pair_req_a).unwrap()),
+        )
+        .await;
+        assert_eq!(pa_st, StatusCode::OK, "{pa_body}");
+
+        // Full chain serials (leaf `3099`, intermediate `2042`, root `1001`) and root SPKI pin must be persisted!
+        let paired_records = hub_a.list_paired_devices();
+        assert_eq!(paired_records.len(), 1);
+        assert_eq!(
+            paired_records[0].biometric_attestation_chain_serials_hex,
+            vec!["3099".to_string(), "2042".to_string(), "1001".to_string()]
+        );
+        assert!(paired_records[0]
+            .biometric_attestation_root_spki_sha256_hex
+            .is_some());
+
+        // Stage a pending background approval card AND an in-flight `/decide` card paused inside `closure_revalidator`.
+        let (_bg_card, mut bg_rx) = hub_a
+            .stage_approval_with_revalidator(
+                ApprovalCardDraft {
+                    approval_id: "appr_bg_pending".to_string(),
+                    tool_name: "shell_exec".to_string(),
+                    risk_label: "[runs command]".to_string(),
+                    summary: "echo bg".to_string(),
+                    diff_or_preview: "echo bg".to_string(),
+                    canonical_payload: b"bg-payload".to_vec(),
+                    ttl_ms: 60_000,
+                },
+                || Ok(sha256_hex(b"bg-payload")),
+            )
+            .expect("stage bg card");
+
+        let (inflight_card, mut inflight_rx) = hub_a
+            .stage_approval_with_waiter(ApprovalCardDraft {
+                approval_id: "appr_inflight_serial".to_string(),
+                tool_name: "shell_exec".to_string(),
+                risk_label: "[runs command]".to_string(),
+                summary: "echo inflight".to_string(),
+                diff_or_preview: "echo inflight".to_string(),
+                canonical_payload: b"inflight-serial-payload".to_vec(),
+                ttl_ms: 60_000,
+            })
+            .expect("stage inflight");
+        let inflight_sha = inflight_card.payload_sha256.clone();
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let sha_cl = inflight_sha.clone();
+        hub_a.register_toctou_revalidator("appr_inflight_serial", move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+            sha_cl.clone()
+        });
+
+        let ts_in = now_unix_ms().max(inflight_card.created_at_ms);
+        let ed_in = ed25519_sign(
+            &dev_seed_a,
+            build_approval_decision_transcript(
+                "appr_inflight_serial",
+                &inflight_sha,
+                "once",
+                ts_in,
+                "fingerprint_strongbox",
+            )
+            .as_bytes(),
+        );
+        let bio_in = sign_p256_biometric_assertion_der_hex(
+            &bio_sk_a,
+            "seeker-p1-7c",
+            "appr_inflight_serial",
+            &inflight_card.biometric_challenge_nonce,
+            &inflight_sha,
+            "once",
+            ts_in,
+            "fingerprint_strongbox",
+        );
+        let app_for_task = app_a.clone();
+        let bio_pk_a_hex = hex::encode(bio_pk_a);
+        let decide_fut = tokio::spawn(async move {
+            send_json(
+                app_for_task,
+                "POST",
+                "/api/mesh/approvals/appr_inflight_serial/decide",
+                Some(peer),
+                Some(json!({
+                    "device_id": "seeker-p1-7c",
+                    "payload_sha256": inflight_sha,
+                    "decision": "once",
+                    "timestamp_ms": ts_in,
+                    "biometric_modality": "fingerprint_strongbox",
+                    "signature_hex": hex::encode(ed_in),
+                    "biometric_pubkey_hex": bio_pk_a_hex,
+                    "biometric_challenge_nonce": inflight_card.biometric_challenge_nonce,
+                    "biometric_assertion_sig_hex": bio_in,
+                })),
+            )
+            .await
+        });
+
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("entered closure_revalidator");
+        })
+        .await
+        .unwrap();
+
+        // Revoke intermediate CA serial `0x2042` using decimal notation (`dec:8258`) while `/decide` is mid-flight!
+        let norm_revoked = hub_a
+            .revoke_attestation_serial("dec:8258")
+            .expect("revoke intermediate serial in decimal");
+        assert_eq!(norm_revoked, "2042");
+        assert!(
+            hub_a.list_paired_devices().is_empty(),
+            "revoking intermediate serial must immediately invalidate paired device"
+        );
+        assert!(!hub_a.can_originate_remote_approvals());
+        assert_eq!(
+            hub_a.get_approval_card("appr_bg_pending").map(|c| c.status),
+            Some(ApprovalCardStatus::Cancelled),
+            "pending approvals must be immediately cancelled on serial revocation"
+        );
+        assert!(bg_rx.try_recv().is_err());
+
+        let _ = release_tx.send(());
+        let (in_st, in_body) = decide_fut.await.expect("join inflight decide");
+        assert_eq!(in_st, StatusCode::CONFLICT, "{in_body}");
+        assert_eq!(in_body["error"], "device_revoked_or_repaired");
+        assert!(inflight_rx.try_recv().is_err());
+
+        // Unrevoking `0x2042` MUST NOT silently resurrect the revoked pairing without a fresh `/api/mesh/pair`!
+        assert!(hub_a
+            .unrevoke_attestation_serial("0x2042")
+            .expect("unrevoke"));
+        assert!(hub_a.list_paired_devices().is_empty());
+        assert!(!hub_a.can_originate_remote_approvals());
+
+        // --- Part B: Root removal immediately invalidates paired device, cancels pending approvals,
+        //             and persisted records missing required chain serials fail closed on reload! ---
+        let dir_b = tempfile::tempdir().expect("dir_b");
+        let ws_b = fs::canonicalize(dir_b.path()).expect("canon ws_b");
+        let hub_b = Arc::new(DeviceMeshHub::new(
+            &ws_b,
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+        ));
+        let secret_b = *hub_b.pairing_secret_bytes();
+        let (root_cert_b, _bio_pk_b, bio_hex_b, env_b) =
+            build_android_chain("seeker-root-rm", &bio_sk_a, &root_sk_a, &[0x44, 0x55]);
+        hub_b
+            .register_trusted_attestation_root_cert_der("hw_root_b", &root_cert_b)
+            .expect("register root_b");
+        let app_b = standalone_router(hub_b.clone());
+
+        let pair_req_b = test_build_signed_pair_request(
+            &secret_b,
+            &dev_seed_a,
+            "seeker-root-rm",
+            "android",
+            now_unix_ms(),
+            &bio_hex_b,
+            env_b,
+        );
+        let (pb_st, pb_body) = send_json(
+            app_b,
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&pair_req_b).unwrap()),
+        )
+        .await;
+        assert_eq!(pb_st, StatusCode::OK, "{pb_body}");
+        assert!(hub_b.can_originate_remote_approvals());
+
+        // Verify reload from disk fails closed if `biometric_attestation_chain_serials_hex` is stripped on an X.509 device!
+        let state_file = ws_b
+            .join(".selfware")
+            .join("mesh_vault")
+            .join(MESH_STATE_FILENAME);
+        let mut raw_state: Value =
+            serde_json::from_slice(&fs::read(&state_file).expect("read state")).expect("parse");
+        let orig_state_bytes = fs::read(&state_file).expect("orig state bytes");
+        raw_state["paired_devices"]["seeker-root-rm"]["biometric_attestation_chain_serials_hex"] =
+            json!([]);
+        fs::write(
+            &state_file,
+            serde_json::to_vec_pretty(&raw_state).expect("ser"),
+        )
+        .expect("overwrite stripped serials");
+        let reloaded_missing_serials = DeviceMeshHub::new(&ws_b, "", "");
+        assert!(
+            reloaded_missing_serials.list_paired_devices().is_empty()
+                && !reloaded_missing_serials.can_originate_remote_approvals(),
+            "X.509 attested device missing persisted chain serials must fail closed on load"
+        );
+        // Restore valid persisted state and test immediate root removal!
+        fs::write(&state_file, orig_state_bytes).expect("restore state");
+
+        let (_pending_b, mut rx_b) = hub_b
+            .stage_approval_with_revalidator(
+                ApprovalCardDraft {
+                    approval_id: "appr_root_rm_pending".to_string(),
+                    tool_name: "shell_exec".to_string(),
+                    risk_label: "[runs command]".to_string(),
+                    summary: "echo rm".to_string(),
+                    diff_or_preview: "echo rm".to_string(),
+                    canonical_payload: b"rm-root-payload".to_vec(),
+                    ttl_ms: 60_000,
+                },
+                || Ok(sha256_hex(b"rm-root-payload")),
+            )
+            .expect("stage pending_b");
+
+        assert!(hub_b
+            .remove_trusted_attestation_root("hw_root_b")
+            .expect("remove root_b"));
+        assert!(hub_b.list_paired_devices().is_empty());
+        assert!(!hub_b.can_originate_remote_approvals());
+        assert_eq!(
+            hub_b
+                .get_approval_card("appr_root_rm_pending")
+                .map(|c| c.status),
+            Some(ApprovalCardStatus::Cancelled)
+        );
+        assert!(rx_b.try_recv().is_err());
+
+        // Re-enrolling `hw_root_b` MUST NOT resurrect the invalidated pairing!
+        hub_b
+            .register_trusted_attestation_root_cert_der("hw_root_b", &root_cert_b)
+            .expect("re-register root_b");
+        assert!(hub_b.list_paired_devices().is_empty());
+        assert!(!hub_b.can_originate_remote_approvals());
     }
 }

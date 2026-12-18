@@ -22,11 +22,11 @@ and executed simulator/emulator/device receipts (`formal/MobileSubstrateP0P1Safe
      - Inspects `mobile/ios/SelfwareSubstrate/Package.swift` (`.iOS(.vN)`), reporting the
        exact `Package.swift` major version honestly and enforcing `N >= 17` whenever
        `require_package_swift_ios17=True` (`--require-package-swift-ios17`).
-  3. Release Version & SDK Minimum Alignment (`0.9.21` / `versionCode = 921` / `iOS >= 17.0` / `Android API 29+`):
-     - Verifies `version = "0.9.21"` in root `Cargo.toml` and `crates/selfware-mobile/Cargo.toml`,
-       `MARKETING_VERSION: "0.9.21"` in `mobile/ios/SelfwareSubstrateApp/project.yml`,
-       `versionName = "0.9.21"`, `versionCode = 921`, `minSdk = 29`, and `targetSdk = 35` in
-       `mobile/android/SelfwareSubstrate/app/build.gradle.kts`, and `v0.9.21` in `mobile/README.md`.
+  3. Release Version & SDK Minimum Alignment (`0.9.22` / `versionCode = 922` / `iOS >= 17.0` / `Android API 29+`):
+     - Verifies `version = "0.9.22"` in root `Cargo.toml` and `crates/selfware-mobile/Cargo.toml`,
+       `MARKETING_VERSION: "0.9.22"` in `mobile/ios/SelfwareSubstrateApp/project.yml`,
+       `versionName = "0.9.22"`, `versionCode = 922`, `minSdk = 29`, and `targetSdk = 35` in
+       `mobile/android/SelfwareSubstrate/app/build.gradle.kts`, and `v0.9.22` in `mobile/README.md`.
   4. `MS8` Artifact-Bound Receipt Verification & Outcome-Derived Emission (`verify_receipt_bound_to_artifacts`):
      - Derives suite outcomes directly from measured JSON evidence (`--derive-outcomes-from-json`),
        JUnit XML reports (`--derive-outcomes-from-junit`), and raw `am instrument -w -r` streams
@@ -57,8 +57,8 @@ SCHEMA_VERSION = "selfware.mobile_artifact_bound_evidence.v1"
 EXPECTED_C99_SYMBOL_COUNT = 146
 EXPECTED_JNI_SYMBOL_COUNT = 146
 EXPECTED_WIDGET_KIND_COUNT = 28
-EXPECTED_RELEASE_VERSION = "0.9.21"
-EXPECTED_ANDROID_VERSION_CODE = 921
+EXPECTED_RELEASE_VERSION = "0.9.22"
+EXPECTED_ANDROID_VERSION_CODE = 922
 EXPECTED_ANDROID_MIN_SDK = 29
 EXPECTED_ANDROID_TARGET_SDK = 35
 MIN_IOS_MAJOR_VERSION = 17
@@ -808,7 +808,7 @@ def verify_version_alignment(
     expected_android_min_sdk: int = EXPECTED_ANDROID_MIN_SDK,
     expected_android_target_sdk: int = EXPECTED_ANDROID_TARGET_SDK,
 ) -> Dict[str, Any]:
-    """Verify `0.9.21` (`versionCode = 921`) and Android `minSdk = 29` / `targetSdk = 35` alignment across root `Cargo.toml`, `crates/selfware-mobile/Cargo.toml`, `project.yml`, `build.gradle.kts`, `mobile/README.md`, and `mobile/store-submission/**`."""
+    """Verify `0.9.22` (`versionCode = 922`) and Android `minSdk = 29` / `targetSdk = 35` alignment across root `Cargo.toml`, `crates/selfware-mobile/Cargo.toml`, `project.yml`, `build.gradle.kts`, `mobile/README.md`, and `mobile/store-submission/**`."""
     cargo_path = repo_root / "Cargo.toml"
     mobile_crate_cargo_path = repo_root / "crates" / "selfware-mobile" / "Cargo.toml"
     project_yml_path = repo_root / "mobile" / "ios" / "SelfwareSubstrateApp" / "project.yml"
@@ -3260,7 +3260,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--check-repo-contracts",
         action="store_true",
-        help="Verify C99/Rust/JNI/README export parity, iOS 17.0+ targets, v0.9.21 version alignment, and .xcodeproj hygiene.",
+        help="Verify C99/Rust/JNI/README export parity, iOS 17.0+ targets, v0.9.22 version alignment, and .xcodeproj hygiene.",
     )
     ap.add_argument(
         "--require-package-swift-ios17",

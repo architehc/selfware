@@ -1261,6 +1261,7 @@ const MAX_PEM_CARRY_BYTES: usize = 64 * 1024;
 const MAX_SINGLE_SECRET_CARRY_BYTES: usize = 128 * 1024;
 
 const REDACTED_PEM_BLOCK: &str = "[REDACTED_PEM_BLOCK]";
+const REDACTED_URL_USERINFO: &str = "[REDACTED_URL_USERINFO]";
 
 static PEM_BEGIN_HEADER_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::RegexBuilder::new(r"-----BEGIN ([A-Za-z0-9 _-]{0,64})-----")
@@ -1481,6 +1482,64 @@ fn find_unclosed_sensitive_value_start(text: &str) -> Option<usize> {
     UNCLOSED_SENSITIVE_VALUE_RE.find(text).map(|m| m.start())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UnfinishedUrlAuthority {
+    scheme_start: usize,
+    scheme_end: usize,
+    has_colon: bool,
+}
+
+fn is_url_authority_non_slash_terminator(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '?' | '#' | '"' | '\'' | '<' | '>' | '`' | ')' | '[' | ']'
+        )
+}
+
+/// Detect any trailing unfinished URL authority token starting with
+/// `[A-Za-z][A-Za-z0-9+.-]*://` whose authority section (before the first `/`,
+/// `?`, `#`, whitespace, or closing delimiter `"'<>`)[]`) has not yet terminated (`P0 #5a`).
+fn find_unfinished_url_authority(text: &str) -> Option<UnfinishedUrlAuthority> {
+    if !text.contains("://") {
+        return None;
+    }
+    let token_floor = text
+        .rfind(is_url_authority_non_slash_terminator)
+        .map_or(0, |idx| {
+            idx + text[idx..].chars().next().map_or(1, char::len_utf8)
+        });
+    let tail = &text[token_floor..];
+    let rel_sep = tail.rfind("://")?;
+    let after_sep = &tail[rel_sep + 3..];
+    if after_sep.contains('/') {
+        return None;
+    }
+
+    let before_sep = &tail.as_bytes()[..rel_sep];
+    let mut scheme_rel_start = rel_sep;
+    while scheme_rel_start > 0 {
+        let b = before_sep[scheme_rel_start - 1];
+        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+            scheme_rel_start -= 1;
+        } else {
+            break;
+        }
+    }
+    while scheme_rel_start < rel_sep && !before_sep[scheme_rel_start].is_ascii_alphabetic() {
+        scheme_rel_start += 1;
+    }
+    if scheme_rel_start >= rel_sep {
+        return None;
+    }
+
+    Some(UnfinishedUrlAuthority {
+        scheme_start: token_floor + scheme_rel_start,
+        scheme_end: token_floor + rel_sep,
+        has_colon: after_sep.contains(':'),
+    })
+}
+
 fn find_oversized_pem_resume_offset(tail: &str, expected_norm_label: &str) -> Option<usize> {
     let next_begin = PEM_BEGIN_HEADER_RE.find(tail);
     let end_search_limit = next_begin.map_or(tail.len(), |m| m.start());
@@ -1595,6 +1654,20 @@ fn redact_stream_segment(text: &str, finalize_unterminated: bool) -> String {
                     .replace_all(&pre_scrubbed, "jwt=[REDACTED]")
                     .into_owned(),
             );
+        }
+    }
+
+    if finalize_unterminated {
+        if let Some(unfinished_url) = find_unfinished_url_authority(&pre_scrubbed) {
+            if unfinished_url.has_colon {
+                let mut rewritten = String::with_capacity(
+                    unfinished_url.scheme_start + 12 + REDACTED_URL_USERINFO.len(),
+                );
+                rewritten.push_str(&pre_scrubbed[..unfinished_url.scheme_end]);
+                rewritten.push_str("://");
+                rewritten.push_str(REDACTED_URL_USERINFO);
+                pre_scrubbed = std::borrow::Cow::Owned(rewritten);
+            }
         }
     }
 
@@ -1752,8 +1825,16 @@ impl StreamingOutputRedactor {
     fn flush_ready(&mut self, output: &mut String) {
         loop {
             let open_pem = find_open_pem_info(&self.raw_carry);
-            let unclosed_sec = if open_pem.is_none() {
-                find_unclosed_sensitive_value_start(&self.raw_carry)
+            let trailing_hold_start = if open_pem.is_none() {
+                match (
+                    find_unclosed_sensitive_value_start(&self.raw_carry),
+                    find_unfinished_url_authority(&self.raw_carry).map(|u| u.scheme_start),
+                ) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                }
             } else {
                 None
             };
@@ -1800,7 +1881,7 @@ impl StreamingOutputRedactor {
                     .floor_char_boundary(self.raw_carry.len() - STREAMING_REDACT_CARRY_BYTES)
             };
 
-            if let Some(sec_start) = unclosed_sec {
+            if let Some(sec_start) = trailing_hold_start {
                 max_cut = max_cut.min(sec_start);
             }
 
@@ -1854,7 +1935,7 @@ impl StreamingOutputRedactor {
             if let Some(ref pem_info) = open_pem {
                 push_unique_candidate(&mut candidates, pem_info.begin_start(), max_cut);
             }
-            if let Some(sec_start) = unclosed_sec {
+            if let Some(sec_start) = trailing_hold_start {
                 push_unique_candidate(&mut candidates, sec_start, max_cut);
             }
             {
@@ -1927,7 +2008,7 @@ impl StreamingOutputRedactor {
             let upper_after = open_pem
                 .as_ref()
                 .map(|p| p.begin_start())
-                .or(unclosed_sec)
+                .or(trailing_hold_start)
                 .unwrap_or(self.raw_carry.len());
             if max_cut < upper_after {
                 let tail = &self.raw_carry[max_cut..upper_after];
@@ -4047,5 +4128,218 @@ mod tests {
                 s.len()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn p0_5a_streaming_redactor_holds_and_redacts_split_url_userinfo_across_chunks_eof_carry_cap_and_max_output(
+    ) {
+        // 1. Multi-KiB `https://user:supersecret...` (~52 KiB, including `:`, `!`, `$`, `*` and inner `@`)
+        //    split across 8 KiB chunk boundaries BEFORE `@example.com/v1/push` arrives:
+        //    zero bytes of `supersecret` may flush prematurely before `@example.com` completes the authority!
+        let mut red_split = StreamingOutputRedactor::new();
+        let mut out_split = String::new();
+        let benign_head = "apply-progress-line-0123456789abcdef\n".repeat(1_200); // ~44.4 KiB
+        let secret_core = "SuperSecretUrlPass!$:Part*0123456789".repeat(1_450); // ~52.2 KiB
+        let full_cred_url = format!(
+            "{benign_head}remote=https://deploy_user:{secret_core}@example.com/v1/push\nAFTER_CRED_URL_OK\n"
+        );
+        for chunk in full_cred_url.as_bytes().chunks(PIPE_READ_CHUNK_BYTES) {
+            red_split.push_chunk(std::str::from_utf8(chunk).unwrap(), &mut out_split);
+            assert!(
+                !out_split.contains("SuperSecretUrlPass")
+                    && !out_split.contains("deploy_user:Super"),
+                "intermediate chunk flushed unresolved URL userinfo prefix in plaintext: {out_split}"
+            );
+        }
+        red_split.finish(&mut out_split);
+        assert!(out_split.contains("AFTER_CRED_URL_OK"), "{out_split}");
+        assert!(
+            out_split.contains("https://deploy_user:[REDACTED]@example.com/v1/push"),
+            "expected complete URL userinfo redaction once @example.com arrived: {out_split}"
+        );
+        assert!(!out_split.contains("SuperSecretUrlPass"), "{out_split}");
+
+        // 2. Unterminated URL authority containing `:` at `finish()` EOF (both multi-KiB across 8 KiB
+        //    chunks AND short `< 16`-char password AND trailing `@` without host) fails closed to
+        //    `scheme://[REDACTED_URL_USERINFO]`!
+        for (scheme, unterm_tail, forbidden_needle) in [
+            (
+                "https",
+                format!(
+                    "https://ci_bot:{}",
+                    "EofTruncatedUrlSecret987654!".repeat(1_800)
+                ),
+                "EofTruncatedUrlSecret",
+            ),
+            (
+                "https",
+                "https://admin:shortsec1!".to_string(),
+                "shortsec1!",
+            ),
+            (
+                "git+https",
+                "git+https://token_user:TrailingAtNoHostSecret99@".to_string(),
+                "TrailingAtNoHostSecret99",
+            ),
+        ] {
+            let mut red_eof = StreamingOutputRedactor::new();
+            let mut out_eof = String::new();
+            let stream = format!("{benign_head}fetching {unterm_tail}");
+            for chunk in stream.as_bytes().chunks(PIPE_READ_CHUNK_BYTES) {
+                red_eof.push_chunk(std::str::from_utf8(chunk).unwrap(), &mut out_eof);
+                assert!(
+                    !out_eof.contains(forbidden_needle),
+                    "unterminated URL secret leaked mid-stream: {out_eof}"
+                );
+            }
+            red_eof.finish(&mut out_eof);
+            let expected_marker = format!("{scheme}://{REDACTED_URL_USERINFO}");
+            assert!(
+                out_eof.contains(&expected_marker),
+                "expected `{expected_marker}` at finish() EOF, got: {out_eof}"
+            );
+            assert!(
+                !out_eof.contains(forbidden_needle) && !out_eof.contains("ci_bot:"),
+                "unterminated URL userinfo leaked at EOF: {out_eof}"
+            );
+        }
+
+        // 3. Single-token carry cap (`> MAX_SINGLE_SECRET_CARRY_BYTES` = 128 KiB): unterminated
+        //    URL authority containing `:` fails closed to `https://[REDACTED_URL_USERINFO]` and
+        //    discards remaining secret token bytes until the next delimiter!
+        let mut red_cap = StreamingOutputRedactor::new();
+        let mut out_cap = String::new();
+        let huge_pass = "CarryCapUrlSecretSegmentXYZ!".repeat(5_200); // ~145.6 KiB (> 128 KiB)
+        let cap_stream = format!(
+            "url=https://overflow_user:{huge_pass}@example.com/never_seen\nRESUMED_AFTER_URL_CAP\n"
+        );
+        for chunk in cap_stream.as_bytes().chunks(PIPE_READ_CHUNK_BYTES) {
+            red_cap.push_chunk(std::str::from_utf8(chunk).unwrap(), &mut out_cap);
+            assert!(
+                !out_cap.contains("CarryCapUrlSecretSegmentXYZ")
+                    && !out_cap.contains("overflow_user:"),
+                "oversized URL userinfo leaked at carry cap: {out_cap}"
+            );
+        }
+        red_cap.finish(&mut out_cap);
+        assert!(
+            out_cap.contains(&format!("https://{REDACTED_URL_USERINFO}")),
+            "expected https://{REDACTED_URL_USERINFO} on carry-cap overflow: {out_cap}"
+        );
+        assert!(out_cap.contains("RESUMED_AFTER_URL_CAP"), "{out_cap}");
+        assert!(
+            !out_cap.contains("CarryCapUrlSecretSegmentXYZ"),
+            "{out_cap}"
+        );
+
+        // 4. Multi-KiB URL userinfo straddling `MAX_OUTPUT` (`200_000` bytes) via real `pump_pipe`
+        //    (both resolved `@example.com` past `MAX_OUTPUT` AND unterminated at EOF past `MAX_OUTPUT`):
+        let log_line = "normal-apply-log-entry-0123456789abcdefghijklmno\n"; // 49 bytes
+        let prefix_196k = log_line.repeat(4_000); // 196,000 bytes (< MAX_OUTPUT)
+        assert!(prefix_196k.len() < MAX_OUTPUT);
+
+        // 4a. Resolved past `MAX_OUTPUT`: spans ~196,000..216,000 across 8 KiB pipe reads.
+        {
+            let registry = new_registry();
+            let run_id = "run-url-max-output-resolved".to_string();
+            registry.lock().await.insert(
+                run_id.clone(),
+                ApplyRun {
+                    id: run_id.clone(),
+                    prompt: "url max_output resolved".into(),
+                    status: ApplyStatus::Running,
+                    output: String::new(),
+                    exit_code: None,
+                    shadow_path: None,
+                    base_revision: None,
+                    diff: None,
+                },
+            );
+            let (mut tx, rx) = tokio::io::duplex(64 * 1024);
+            let pump = tokio::spawn(pump_pipe(Some(rx), registry.clone(), run_id.clone()));
+            let straddle_secret = "StraddleMaxOutResolvedSecret!".repeat(700); // ~20.3 KiB
+            let mut payload = prefix_196k.clone().into_bytes();
+            payload.extend_from_slice(
+                format!(
+                    "https://max_user:{straddle_secret}@example.com/hook\nPOST_STRADDLE_URL_OK\n"
+                )
+                .as_bytes(),
+            );
+            for part in payload.chunks(PIPE_READ_CHUNK_BYTES) {
+                tokio::io::AsyncWriteExt::write_all(&mut tx, part)
+                    .await
+                    .unwrap();
+            }
+            drop(tx);
+            pump.await.unwrap();
+            let out = get(&registry, &run_id).await.unwrap().output;
+            assert!(out.len() <= MAX_OUTPUT, "len={}", out.len());
+            assert!(out.contains("POST_STRADDLE_URL_OK"), "{out}");
+            assert!(
+                out.contains("https://max_user:[REDACTED]@example.com/hook"),
+                "{out}"
+            );
+            assert!(!out.contains("StraddleMaxOutResolvedSecret"), "{out}");
+        }
+
+        // 4b. Unterminated past `MAX_OUTPUT`: spans ~196,000..216,000 and hits EOF without `@host`.
+        {
+            let registry = new_registry();
+            let run_id = "run-url-max-output-unterm".to_string();
+            registry.lock().await.insert(
+                run_id.clone(),
+                ApplyRun {
+                    id: run_id.clone(),
+                    prompt: "url max_output unterm".into(),
+                    status: ApplyStatus::Running,
+                    output: String::new(),
+                    exit_code: None,
+                    shadow_path: None,
+                    base_revision: None,
+                    diff: None,
+                },
+            );
+            let (mut tx, rx) = tokio::io::duplex(64 * 1024);
+            let pump = tokio::spawn(pump_pipe(Some(rx), registry.clone(), run_id.clone()));
+            let unterm_secret = "StraddleMaxOutUntermSecret!".repeat(750); // ~20.25 KiB
+            let mut payload = prefix_196k.into_bytes();
+            payload.extend_from_slice(format!("https://max_unterm:{unterm_secret}").as_bytes());
+            for part in payload.chunks(PIPE_READ_CHUNK_BYTES) {
+                tokio::io::AsyncWriteExt::write_all(&mut tx, part)
+                    .await
+                    .unwrap();
+            }
+            drop(tx);
+            pump.await.unwrap();
+            let out = get(&registry, &run_id).await.unwrap().output;
+            assert!(out.len() <= MAX_OUTPUT, "len={}", out.len());
+            assert!(
+                out.contains(&format!("https://{REDACTED_URL_USERINFO}")),
+                "expected fail-closed https://{REDACTED_URL_USERINFO} straddling MAX_OUTPUT: {out}"
+            );
+            assert!(
+                !out.contains("StraddleMaxOutUntermSecret") && !out.contains("max_unterm:"),
+                "{out}"
+            );
+        }
+
+        // 5. Normal non-credential `https://example.com/long/path...` (> 72 KiB single-line path)
+        //    streams cleanly incrementally BEFORE `finish()` is called once `/` terminates authority!
+        let mut red_benign = StreamingOutputRedactor::new();
+        let mut out_benign = String::new();
+        let long_path = format!(
+            "https://example.com/{}",
+            "long/non_credential_path_segment/".repeat(2_400)
+        ); // ~81.6 KiB
+        for chunk in long_path.as_bytes().chunks(PIPE_READ_CHUNK_BYTES) {
+            red_benign.push_chunk(std::str::from_utf8(chunk).unwrap(), &mut out_benign);
+        }
+        assert!(
+            out_benign.starts_with("https://example.com/long/non_credential_path_segment/"),
+            "non-credential URL must stream incrementally once `/` arrives before finish(), got len={}",
+            out_benign.len()
+        );
+        red_benign.finish(&mut out_benign);
+        assert_eq!(out_benign, long_path);
     }
 }

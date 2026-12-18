@@ -33,7 +33,8 @@ use crate::ed25519_mesh::{
     build_poll_approvals_transcript, canonicalize_hardware_key_provenance, ct_eq,
     ed25519_fingerprint_hex, ed25519_public_key, ed25519_sign, ed25519_verify, hex_decode,
     hex_decode_exact, hex_encode, hmac_sha256, p256_normalize_uncompressed_pubkey,
-    p256_verify_sha256, totp_6digit, HardwareBiometricAttestationProof, MeshPairingUri,
+    p256_verify_sha256, parse_and_verify_mesh_decide_response, totp_6digit,
+    HardwareBiometricAttestationProof, MeshPairingUri, VerifiedMeshApprovalDecisionAck,
     BIOMETRIC_ALG_P256_ECDSA_SHA256, DEFAULT_TOTP_STEP_SECS,
 };
 use crate::endpoint_local_stack_enablement::{
@@ -4934,13 +4935,56 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
             }
         }
 
+        let mut verified_decide_ack: Option<VerifiedMeshApprovalDecisionAck> = None;
+        if let Some(ref raw_decide_resp) = input.decide_response_json {
+            let decide_str = match raw_decide_resp {
+                Value::String(s) => s.clone(),
+                other => serde_json::to_string(other)
+                    .map_err(|e| format!("failed serializing decide_response_json: {e}"))?,
+            };
+            let pinned_dev_id = input
+                .device_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    state
+                        .paired_mesh_session
+                        .as_ref()
+                        .map(|s| s.device_id.as_str())
+                })
+                .or_else(|| prev_vault_sess.as_ref().map(|s| s.device_id.as_str()));
+            match parse_and_verify_mesh_decide_response(
+                &decide_str,
+                input.expected_approval_id.as_deref(),
+                pinned_dev_id,
+                input.expected_decision.as_deref(),
+                input.expected_payload_sha256.as_deref(),
+            ) {
+                Ok(ack) => verified_decide_ack = Some(ack),
+                Err(detail) => {
+                    if let Err(persist_err) = state.vault.save_privacy_ledger(&state.ledger) {
+                        return Ok(handle_ledger_persist_failure(&mut state, persist_err));
+                    }
+                    return Ok(json!({
+                        "ok": false,
+                        "error": "approval_decide_response_unverified",
+                        "detail": detail,
+                        "decide_ack_verified": false,
+                        "toctou_verified": false,
+                        "ledger_degraded": state.ledger.ledger_degraded,
+                    }));
+                }
+            }
+        }
+
         if let Err(persist_err) = state.vault.save_privacy_ledger(&state.ledger) {
             return Ok(handle_ledger_persist_failure(&mut state, persist_err));
         }
 
         let strict_snapshot = StrictPrivacySnapshot::from_ledger(&state.ledger);
         let lan_offload_posture = state.lan_offload_posture(&op_guard.inner);
-        Ok(json!({
+        let mut resp = json!({
             "ok": true,
             "paired_ack_verified": paired_ack_verified,
             "offload_receipt_verified": offload_receipt_verified,
@@ -4954,7 +4998,31 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
             "tx_accounting_basis": state.ledger.tx_accounting_basis,
             "strict_snapshot": strict_snapshot,
             "ledger": state.ledger,
-        }))
+        });
+        if let (Some(ack), Some(obj)) = (verified_decide_ack, resp.as_object_mut()) {
+            obj.insert("decide_ack_verified".to_string(), json!(true));
+            obj.insert(
+                "idempotent_replay".to_string(),
+                json!(ack.idempotent_replay),
+            );
+            obj.insert("approval_id".to_string(), json!(ack.approval_id));
+            obj.insert("decision".to_string(), json!(ack.decision));
+            obj.insert("toctou_mode".to_string(), json!(ack.toctou_mode.as_str()));
+            obj.insert("toctou_verified".to_string(), json!(ack.toctou_verified));
+            obj.insert(
+                "workspace_toctou_verified".to_string(),
+                json!(ack.workspace_toctou_verified),
+            );
+            obj.insert(
+                "closure_toctou_verified".to_string(),
+                json!(ack.closure_toctou_verified),
+            );
+            obj.insert(
+                "server_commit_timestamp_ms".to_string(),
+                json!(ack.server_commit_timestamp_ms),
+            );
+        }
+        Ok(resp)
     })
 }
 
@@ -5433,6 +5501,14 @@ struct FfiNetworkOutcomeInput {
     desktop_fingerprint_hex: Option<String>,
     #[serde(default)]
     desktop_signature_hex: Option<String>,
+    #[serde(default, alias = "approval_decision_response")]
+    decide_response_json: Option<Value>,
+    #[serde(default)]
+    expected_approval_id: Option<String>,
+    #[serde(default)]
+    expected_decision: Option<String>,
+    #[serde(default)]
+    expected_payload_sha256: Option<String>,
 }
 
 fn classify_outcome_purpose(raw: Option<&str>) -> EgressPurpose {

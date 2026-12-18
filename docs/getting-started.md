@@ -24,7 +24,7 @@ Pinned, SHA-256-verified, or custom-directory options:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.sh | bash -s -- \
-  --version v0.9.21 \
+  --version v0.9.22 \
   --sha256 <64-hex-sha256> \
   --install-dir "$HOME/.local/share/selfware" \
   --dry-run
@@ -39,7 +39,7 @@ irm https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.ps
 Or run locally with explicit parameters (add `-AllowUnverifiedCosign` when `cosign.exe` v2+ is not installed on `PATH`):
 
 ```powershell
-.\scripts\install.ps1 -Version v0.9.21 -Sha256 <64-hex-sha256> -InstallDir "$env:LOCALAPPDATA\selfware" -DryRun
+.\scripts\install.ps1 -Version v0.9.22 -Sha256 <64-hex-sha256> -InstallDir "$env:LOCALAPPDATA\selfware" -DryRun
 ```
 
 ### Compile from source
@@ -261,7 +261,7 @@ This checks:
 | `selfware lsp` | | Start LSP server mode |
 | `selfware mcp-server` | | Run as MCP server (expose tools to other AI clients) |
 | `selfware workflow validate <file>` | `selfware w validate <file>` | Validate a workflow file |
-| `selfware workflow run <file>` | `selfware w run <file>` | Execute a workflow |
+| `selfware workflow run <file>` | `selfware w run <file>` | Execute a workflow (`--resume <run-id>` skips only completed steps whose definition, effective input/variable SHA-256 digest, and transitive upstream `depends_on` outputs are unchanged, while preserving cumulative token, tool-call, and wall-clock budgets) |
 | `selfware workflow list` | `selfware w list` | List workflows in the current directory |
 
 ## CLI Flags

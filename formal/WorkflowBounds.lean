@@ -12,7 +12,10 @@
      each body step of a `loop` iteration, `until` pass and condition branch —
      so the steps here are the flattened leaf steps (a sub-workflow call is one
      leaf) and a 1000-item loop overruns by at most one body step.
-  W4 a resumed run never re-executes a completed step.
+  W4 a resumed run skips a completed step iff its definition, effective workflow/step
+     input & referenced-variable SHA-256 digest, and transitive upstream `depends_on`
+     dependencies remain unchanged (`step_effective_resume_fingerprint`), while
+     preserving cumulative token, tool-call, and wall-clock budgets monotonically.
   W5 provider token-cap completeness & anti-0-token-stall latch (`TokenBudgetLatch`):
      all three wire fields must be reported with `prompt > 0`, `rawTotal > 0`,
      `rawTotal ≥ prompt + completion`, and `floorVerified = true`; incomplete or
@@ -125,9 +128,9 @@ theorem budget_overrun_at_most_one_step (dur : Nat → Nat) (budget T : Nat)
       have := hT i; omega
     · exact h
 
-/-! ## W4 — resume never re-runs a completed step -/
+/-! ## W4 — resume skips valid completed steps, invalidates changed inputs/upstream, and preserves cumulative budgets -/
 
-/-- Steps to execute on resume: those not recorded as completed. -/
+/-- Steps to execute on resume: those not recorded as valid-completed. -/
 def toRun (steps : List Nat) (completed : Nat → Bool) : List Nat :=
   steps.filter (fun s => !completed s)
 
@@ -140,6 +143,54 @@ theorem resume_skips_completed (steps : List Nat) (completed : Nat → Bool) :
 theorem resume_keeps_pending (steps : List Nat) (completed : Nat → Bool) (s : Nat)
     (hs : s ∈ steps) (hp : completed s = false) : s ∈ toRun steps completed := by
   simp [toRun, List.mem_filter, hs, hp]
+
+/-- Per-step effective resume validity (`try_skip_resumed_step` +
+    `step_effective_resume_fingerprint` in `src/orchestration/workflows/checkpoint.rs`):
+    a completed checkpoint step remains valid on `--resume` iff its step definition
+    hash matches, its effective workflow/step input & referenced-variable SHA-256
+    digest matches, and no transitive upstream dependency was invalidated. -/
+def stepValidOnResume
+    (completed defMatches inputHashMatches upstreamInvalidated : Bool) : Bool :=
+  completed && defMatches && inputHashMatches && !upstreamInvalidated
+
+/-- Cumulative budget ledger preserved across `--resume` segments
+    (`WorkflowCheckpoint` in `src/orchestration/workflows/checkpoint.rs`). -/
+structure ResumeBudgetLedger where
+  tokens : Nat
+  estimatedTokens : Nat
+  toolCalls : Nat
+  elapsedWallMs : Nat
+  unmeteredLatched : Bool
+  deriving DecidableEq, Repr
+
+def settleResumedSegmentBudget
+    (saved segment : ResumeBudgetLedger) : ResumeBudgetLedger :=
+  { tokens := saved.tokens + segment.tokens
+    estimatedTokens := saved.estimatedTokens + segment.estimatedTokens
+    toolCalls := saved.toolCalls + segment.toolCalls
+    elapsedWallMs := saved.elapsedWallMs + segment.elapsedWallMs
+    unmeteredLatched := saved.unmeteredLatched || segment.unmeteredLatched }
+
+theorem resume_invalidates_changed_input_or_upstream_and_preserves_cumulative_budget
+    (completed defMatch inputMatch upstreamInv : Bool)
+    (saved segment : ResumeBudgetLedger) :
+    (stepValidOnResume completed defMatch inputMatch upstreamInv = true ↔
+      (completed = true ∧ defMatch = true ∧ inputMatch = true ∧ upstreamInv = false)) ∧
+    stepValidOnResume completed defMatch false upstreamInv = false ∧
+    stepValidOnResume completed defMatch inputMatch true = false ∧
+    (settleResumedSegmentBudget saved segment).tokens ≥ saved.tokens ∧
+    (settleResumedSegmentBudget saved segment).toolCalls ≥ saved.toolCalls ∧
+    (settleResumedSegmentBudget saved segment).elapsedWallMs ≥ saved.elapsedWallMs ∧
+    (saved.unmeteredLatched = true →
+      (settleResumedSegmentBudget saved segment).unmeteredLatched = true) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · cases completed <;> cases defMatch <;> cases inputMatch <;> cases upstreamInv <;> decide
+  · cases completed <;> cases defMatch <;> cases upstreamInv <;> decide
+  · cases completed <;> cases defMatch <;> cases inputMatch <;> decide
+  · simp [settleResumedSegmentBudget]
+  · simp [settleResumedSegmentBudget]
+  · simp [settleResumedSegmentBudget]
+  · intro h; simp [settleResumedSegmentBudget, h]
 
 /-! ## W5 — Provider Token-Cap Completeness & Anti-0-Token-Stall Latch (`TokenBudgetLatch`) -/
 

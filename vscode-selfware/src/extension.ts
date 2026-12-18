@@ -1,11 +1,12 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import { ContextManager, CodeGraph } from './contextManager';
+import { ContextManager, type CodeGraph } from './contextManager';
 import { buildCsp, makeNonce, serializeForHtmlScript } from './htmlSafe';
 import { getWebviewContent } from './webview';
 
 const MAX_CODEGRAPH_BYTES = 32 * 1024 * 1024;
+const MAX_BINARY_SYMLINK_HOPS = 40;
 
 let contextManager: ContextManager;
 let codeMapPanel: vscode.WebviewPanel | undefined;
@@ -25,7 +26,16 @@ export function activate(context: vscode.ExtensionContext) {
     );
 
     // Try to load codegraph.json from workspace root (or .selfware/codegraph.json)
+    validateConfiguredBinarySettings();
     loadWorkspaceGraph();
+
+    context.subscriptions.push(
+        vscode.workspace.onDidChangeConfiguration(event => {
+            if (event.affectsConfiguration('selfware')) {
+                validateConfiguredBinarySettings();
+            }
+        })
+    );
 
     // Register commands
     context.subscriptions.push(
@@ -117,6 +127,217 @@ export function resolveContainedWorkspaceFile(workspaceRoot: string, candidatePa
     } catch {
         return null;
     }
+}
+
+function isPathInsideOrEqual(
+    candidatePath: string,
+    rootPath: string,
+    caseInsensitive: boolean = process.platform === 'darwin' || process.platform === 'win32'
+): boolean {
+    const normCandidate = caseInsensitive
+        ? path.resolve(candidatePath).toLowerCase()
+        : path.resolve(candidatePath);
+    const normRoot = caseInsensitive
+        ? path.resolve(rootPath).toLowerCase()
+        : path.resolve(rootPath);
+    const rel = path.relative(normRoot, normCandidate);
+    return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));
+}
+
+function hasRawDotSegments(rawPath: string): boolean {
+    return rawPath
+        .split(/[\\/]+/)
+        .some(seg => seg === '.' || seg === '..');
+}
+
+function isStrictPlatformAbsolute(rawPath: string): boolean {
+    if (!path.isAbsolute(rawPath)) {
+        return false;
+    }
+    if (process.platform === 'win32') {
+        // Reject drive-less rooted paths like `\evil\selfware.exe`; require `C:\...` or `\\server\share\...`.
+        return /^[A-Za-z]:[\\/]/.test(rawPath) || /^\\\\[^\\/]+[\\/][^\\/]+/.test(rawPath);
+    }
+    return rawPath.startsWith('/');
+}
+
+/**
+ * Validate and canonicalize an external `selfware` binary path against one or more opened
+ * workspace roots. Rejects bare names, relative paths, `.` / `..` segments, missing or
+ * non-file targets, broken symlinks, and any path (or intermediate symlink hop) that
+ * resolves inside or equal to an opened workspace root.
+ */
+export function resolveTrustedExternalBinary(
+    workspaceRootOrRoots: string | readonly string[],
+    candidateBinaryPath: string
+): string | null {
+    try {
+        if (
+            !candidateBinaryPath ||
+            candidateBinaryPath !== candidateBinaryPath.trim() ||
+            candidateBinaryPath.includes('\0') ||
+            candidateBinaryPath === 'selfware' ||
+            candidateBinaryPath.toLowerCase() === 'selfware.exe'
+        ) {
+            return null;
+        }
+        if (!isStrictPlatformAbsolute(candidateBinaryPath) || hasRawDotSegments(candidateBinaryPath)) {
+            return null;
+        }
+
+        const roots = typeof workspaceRootOrRoots === 'string'
+            ? [workspaceRootOrRoots]
+            : Array.from(workspaceRootOrRoots);
+        if (roots.length === 0) {
+            return null;
+        }
+
+        const forbiddenRoots: string[] = [];
+        for (const root of roots) {
+            if (!root || root !== root.trim() || root.includes('\0') || !isStrictPlatformAbsolute(root)) {
+                return null;
+            }
+            const rawRoot = path.resolve(root);
+            const rootReal = fs.realpathSync(rawRoot);
+            if (!fs.statSync(rootReal).isDirectory()) {
+                return null;
+            }
+            forbiddenRoots.push(rawRoot, rootReal);
+        }
+
+        const rawCandidate = path.resolve(candidateBinaryPath);
+        if (forbiddenRoots.some(root => isPathInsideOrEqual(rawCandidate, root))) {
+            return null;
+        }
+
+        // Follow every symlink component along the candidate path so any intermediate hop
+        // pointing into the workspace is rejected before final target resolution.
+        let current = rawCandidate;
+        let finishedHops = false;
+        for (let hop = 0; hop < MAX_BINARY_SYMLINK_HOPS; hop++) {
+            if (forbiddenRoots.some(root => isPathInsideOrEqual(current, root))) {
+                return null;
+            }
+
+            const parsed = path.parse(current);
+            const relAfterRoot = current.slice(parsed.root.length);
+            const segments = relAfterRoot.split(path.sep).filter(Boolean);
+            if (segments.length === 0) {
+                return null;
+            }
+
+            let prefix = parsed.root;
+            let nextCurrent: string | null = null;
+            for (let idx = 0; idx < segments.length; idx++) {
+                prefix = path.join(prefix, segments[idx]);
+                const st = fs.lstatSync(prefix);
+                if (st.isSymbolicLink()) {
+                    const linkTarget = fs.readlinkSync(prefix);
+                    const resolvedTarget = path.isAbsolute(linkTarget)
+                        ? linkTarget
+                        : path.resolve(path.dirname(prefix), linkTarget);
+                    const remaining = segments.slice(idx + 1);
+                    nextCurrent = remaining.length > 0
+                        ? path.resolve(resolvedTarget, ...remaining)
+                        : path.resolve(resolvedTarget);
+                    break;
+                }
+            }
+
+            if (nextCurrent !== null) {
+                current = nextCurrent;
+            } else {
+                finishedHops = true;
+                break;
+            }
+        }
+
+        if (!finishedHops) {
+            return null;
+        }
+
+        const candidateReal = fs.realpathSync(rawCandidate);
+        const targetStat = fs.statSync(candidateReal);
+        if (!targetStat.isFile()) {
+            return null;
+        }
+        if (forbiddenRoots.some(root => isPathInsideOrEqual(candidateReal, root))) {
+            return null;
+        }
+
+        return candidateReal;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Resolve a user-configured `selfware.binaryPath` while refusing `.vscode/settings.json`
+ * workspace/folder overrides, workspace self-authorization (`allowWorktreeBinary`),
+ * relative binary paths, or symlinks resolving inside any opened workspace folder.
+ */
+export function resolveConfiguredSelfwareBinary(): string | null {
+    const config = vscode.workspace.getConfiguration('selfware');
+    const allowInspect = config.inspect<boolean>('allowWorktreeBinary');
+    if (
+        allowInspect &&
+        (allowInspect.workspaceValue !== undefined ||
+            allowInspect.workspaceFolderValue !== undefined ||
+            allowInspect.globalValue === true)
+    ) {
+        vscode.window.showErrorMessage(
+            'Refusing selfware.allowWorktreeBinary: workspace settings cannot self-authorize worktree binaries.'
+        );
+        return null;
+    }
+
+    const binInspect = config.inspect<string>('binaryPath');
+    if (!binInspect) {
+        return null;
+    }
+    if (binInspect.workspaceValue !== undefined || binInspect.workspaceFolderValue !== undefined) {
+        vscode.window.showErrorMessage(
+            'Refusing workspace-configured selfware.binaryPath: configure an absolute binaryPath outside the workspace in User settings only.'
+        );
+        return null;
+    }
+
+    const globalBinary = binInspect.globalValue;
+    if (globalBinary === undefined || globalBinary === '') {
+        return null;
+    }
+
+    const workspaceFolders = vscode.workspace.workspaceFolders;
+    if (!workspaceFolders || workspaceFolders.length === 0) {
+        if (!isStrictPlatformAbsolute(globalBinary) || hasRawDotSegments(globalBinary)) {
+            vscode.window.showErrorMessage(
+                `Refusing untrusted selfware.binaryPath "${globalBinary}": expected a canonical absolute path.`
+            );
+            return null;
+        }
+        try {
+            const real = fs.realpathSync(globalBinary);
+            return fs.statSync(real).isFile() ? real : null;
+        } catch {
+            vscode.window.showErrorMessage(
+                `Refusing selfware.binaryPath "${globalBinary}": binary could not be verified.`
+            );
+            return null;
+        }
+    }
+
+    const roots = workspaceFolders.map(folder => folder.uri.fsPath);
+    const verified = resolveTrustedExternalBinary(roots, globalBinary);
+    if (!verified) {
+        vscode.window.showErrorMessage(
+            `Refusing untrusted selfware.binaryPath "${globalBinary}": binary must be an absolute file outside all opened workspace folders.`
+        );
+    }
+    return verified;
+}
+
+function validateConfiguredBinarySettings(): void {
+    resolveConfiguredSelfwareBinary();
 }
 
 function loadWorkspaceGraph(): void {

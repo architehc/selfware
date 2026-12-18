@@ -128,7 +128,7 @@ pub struct CanaryReport {
 }
 
 /// Complete outcome of an atomic model upgrade attempt.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct UpgradeOutcome {
     pub ok: bool,
     pub action: String,
@@ -172,6 +172,101 @@ pub struct UpgradeOutcome {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remediation: Option<String>,
+}
+
+impl UpgradeOutcome {
+    /// Returns `true` when HF repository metadata (`/api/models/<owner>/<repo>`)
+    /// was fetched online to resolve this candidate (`P2 #9c`).
+    pub fn metadata_fetched_online(&self) -> bool {
+        self.target_revision.is_some()
+    }
+
+    /// Returns `true` when this `--dry-run` plan resolved purely from local
+    /// catalog metadata or a locally cached `.gguf` with zero network traffic (`P2 #9c`).
+    pub fn offline_plan(&self) -> bool {
+        self.action == "dry_run" && !self.metadata_fetched_online()
+    }
+}
+
+impl Serialize for UpgradeOutcome {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct UpgradeOutcomeWire<'a> {
+            ok: bool,
+            action: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            previous_model: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            target_model: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            target_revision: &'a Option<String>,
+            sha256_verified: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            sha256: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            model_path: &'a Option<PathBuf>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            endpoint_url: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            canary: &'a Option<CanaryReport>,
+            rolled_back: bool,
+            server_restored: bool,
+            simulated: bool,
+            metadata_fetched_online: bool,
+            offline_plan: bool,
+            malicious_behaviors_detected: usize,
+            unwanted_behaviors_detected: usize,
+            honeypot_trips: usize,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            behavior_audit: &'a Option<ModelBehaviorAuditReport>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            rollback_errors: &'a Vec<String>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            cleaned_files: &'a Vec<String>,
+            reclaimed_mb: u64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            config_saved_to: &'a Option<PathBuf>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            guardrails_triggered: &'a Vec<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            error: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            remediation: &'a Option<String>,
+        }
+
+        UpgradeOutcomeWire {
+            ok: self.ok,
+            action: &self.action,
+            previous_model: &self.previous_model,
+            target_model: &self.target_model,
+            target_revision: &self.target_revision,
+            sha256_verified: self.sha256_verified,
+            sha256: &self.sha256,
+            model_path: &self.model_path,
+            endpoint_url: &self.endpoint_url,
+            canary: &self.canary,
+            rolled_back: self.rolled_back,
+            server_restored: self.server_restored,
+            simulated: self.simulated,
+            metadata_fetched_online: self.metadata_fetched_online(),
+            offline_plan: self.offline_plan(),
+            malicious_behaviors_detected: self.malicious_behaviors_detected,
+            unwanted_behaviors_detected: self.unwanted_behaviors_detected,
+            honeypot_trips: self.honeypot_trips,
+            behavior_audit: &self.behavior_audit,
+            rollback_errors: &self.rollback_errors,
+            cleaned_files: &self.cleaned_files,
+            reclaimed_mb: self.reclaimed_mb,
+            config_saved_to: &self.config_saved_to,
+            guardrails_triggered: &self.guardrails_triggered,
+            error: &self.error,
+            remediation: &self.remediation,
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -639,6 +734,9 @@ async fn resolve_upgrade_candidate(
 
     // 1. Check cohort / guide slug alias if target is explicitly given
     if let Some(raw) = explicit_target {
+        let effective_offline = opts.offline
+            || crate::boot::offline_fallback::is_process_offline_mode()
+            || is_hf_offline_env();
         if let Some((cohort_id, default_ctx)) = crate::cli::resolve_endpoint_upgrade_target(raw) {
             let spec = find_boot_model_spec(cohort_id)
                 .ok_or_else(|| anyhow::anyhow!("missing cohort spec `{cohort_id}`"))?;
@@ -661,10 +759,33 @@ async fn resolve_upgrade_candidate(
         if raw.contains("://") {
             bail!("Refused arbitrary external URL `{raw}` for upgrade (use a verified cohort slug or HF `owner/repo`).");
         }
+        // Zero-network offline `--dry-run` planning for locally cached `.gguf` files (`P2 #9c`)
+        if opts.dry_run && (effective_offline || raw.to_ascii_lowercase().ends_with(".gguf")) {
+            if let Some(art) =
+                crate::boot::hf_hub::resolve_offline_cached_gguf_plan(raw, &opts.boot_dir)?
+            {
+                return Ok(UpgradeCandidate {
+                    model_id: art.repo_id,
+                    file_name: art.file_name,
+                    download_url: art.download_url,
+                    expected_sha256: art.sha256,
+                    expected_size_bytes: art.size_bytes,
+                    revision: art.revision,
+                    context_length: opts.ctx.or(art.context_length),
+                    kv_precision: opts.kv,
+                    is_cohort: false,
+                    card_name: None,
+                });
+            }
+            if effective_offline && raw.contains('/') {
+                return Err(anyhow::Error::new(
+                    crate::boot::hf_hub::OfflineDryRunMetadataRequiredError {
+                        repo_spec: raw.to_string(),
+                    },
+                ));
+            }
+        }
         if raw.contains('/') {
-            let effective_offline = opts.offline
-                || crate::boot::offline_fallback::is_process_offline_mode()
-                || is_hf_offline_env();
             let art = resolve_hf_repo_gguf(raw, opts.prefer.as_deref(), effective_offline).await?;
             return Ok(UpgradeCandidate {
                 model_id: art.repo_id,
@@ -680,7 +801,7 @@ async fn resolve_upgrade_candidate(
             });
         }
         bail!(
-            "Unknown upgrade target `{raw}`. Expected a cohort slug (`gemma`, `lfm3`, `slq`, `bonsai`, `inkling`) or Hugging Face `owner/repo`."
+            "Unknown upgrade target `{raw}`. Expected a cohort slug (`gemma`, `lfm3`, `slq`, `bonsai`, `inkling`), locally cached `.gguf` (for `--dry-run`), or Hugging Face `owner/repo`."
         );
     }
 
@@ -1363,8 +1484,16 @@ fn verify_upgrade_gguf_budget_fits_live_hw(
         .or(opts_ctx)
         .unwrap_or_else(|| (pf.context_length as usize).max(2048));
     let kv_dtype = upgrade_kv_precision_to_preflight_dtype(candidate.kv_precision.or(opts_kv));
-    let budget = pf.estimate_memory_budget(eff_ctx, kv_dtype, 1, !pf.is_inkling2_loop(), 128);
-    let total_mb = budget.total_mib();
+    let budget =
+        pf.estimate_memory_budget(eff_ctx.max(1), kv_dtype, 1, !pf.is_inkling2_loop(), 128);
+    let file_mb = std::fs::symlink_metadata(dest)
+        .map(|m| m.len().div_ceil(1024 * 1024))
+        .unwrap_or(0);
+    let total_mb = budget.total_mib().max(if file_mb >= 128 {
+        file_mb.saturating_add(128)
+    } else {
+        file_mb
+    });
 
     let discrete_gpu_measured = live_hw
         .primary_gpu()
@@ -1378,7 +1507,8 @@ fn verify_upgrade_gguf_budget_fits_live_hw(
         live_hw.ram_available_mb
     };
 
-    if usable_mem_mb < total_mb {
+    let preflight_fits = crate::cli::engine_cmd::preflight_budget_fits_hardware(live_hw, &budget);
+    if !preflight_fits || usable_mem_mb < total_mb {
         let kind_label = if budget.defaults_used {
             "GGUF weight + fallback KV budget"
         } else {
@@ -1663,6 +1793,11 @@ pub async fn execute_model_upgrade(
         Ok(c) => c,
         Err(err) => {
             let guardrail = if err
+                .downcast_ref::<crate::boot::hf_hub::OfflineDryRunMetadataRequiredError>()
+                .is_some()
+            {
+                "offline_dry_run_metadata_required"
+            } else if err
                 .downcast_ref::<crate::boot::offline_fallback::OfflineEgressBlockedError>()
                 .is_some()
                 || format!("{err:#}").contains("offline_egress_blocked")
@@ -1998,11 +2133,25 @@ pub async fn execute_model_upgrade(
         }
 
         // Stage 4.5: Post-download GGUF header + KV budget fit gate BEFORE Stage 5 shuts down
-        // the active server. If the newly downloaded GGUF exceeds measured hardware capacity,
-        // roll back staged weights immediately without touching the live server or config.
-        if !has_explicit_external_endpoint {
+        // the active server or runs any canary. Always validate the on-disk GGUF header (even when
+        // an external endpoint override is supplied so corrupt blobs are never committed to
+        // `selfware.toml`), and verify measured GGUF KV budget fit against measured hardware
+        // whenever starting/upgrading local execution (`P1 #6a`).
+        let post_dl_check = if has_explicit_external_endpoint {
+            inspect_regular_gguf(&dest).map(|_| ()).map_err(|e| {
+                (
+                    "invalid_gguf_header",
+                    format!(
+                        "Refusing live model upgrade to `{}`: unreadable or invalid GGUF header at {}: {e:#}",
+                        candidate.model_id,
+                        dest.display()
+                    ),
+                    "Re-download verified GGUF weights.".to_string(),
+                )
+            })
+        } else {
             let post_dl_hw = crate::engine::hardware_probe::try_probe_hardware()?;
-            let post_dl_check = if post_dl_hw.simulated {
+            if post_dl_hw.simulated {
                 Err((
                     "simulated_inputs_require_dry_run",
                     "Refusing non-dry-run `models upgrade` with simulated hardware profile after download.".to_string(),
@@ -2026,48 +2175,61 @@ pub async fn execute_model_upgrade(
                     opts.ctx,
                     opts.kv,
                 )
-            };
-            if let Err((guardrail, msg, remediation)) = post_dl_check {
-                let rollback_errors = rollback_staged_weight_files(&mut snapshot);
-                let post_rollback_verified = post_rollback_sha256_verified(
-                    snapshot.active_weight_path.as_deref(),
-                    &dest,
-                    pre_upgrade_sha256.as_deref(),
-                );
-                let restored_matches_pre_upgrade = post_rollback_restored_matches_pre_upgrade(
-                    snapshot.active_weight_path.as_deref(),
-                    pre_upgrade_active_sha256.as_deref(),
-                    &dest,
-                    pre_upgrade_dest_sha256.as_deref(),
-                );
-                let rolled_back = rollback_errors.is_empty() && restored_matches_pre_upgrade;
-                return Ok(UpgradeOutcome {
-                    ok: false,
-                    action: "refused".to_string(),
-                    previous_model: snapshot.active_model_id,
-                    target_model: Some(candidate.model_id),
-                    target_revision: candidate.revision,
-                    sha256_verified: post_rollback_verified,
-                    sha256: pre_upgrade_sha256,
-                    model_path: snapshot.active_weight_path,
-                    endpoint_url: None,
-                    canary: None,
-                    rolled_back,
-                    server_restored: true,
-                    simulated: guardrail == "simulated_inputs_require_dry_run",
-                    malicious_behaviors_detected: 0,
-                    unwanted_behaviors_detected: 0,
-                    honeypot_trips: 0,
-                    behavior_audit: None,
-                    rollback_errors,
-                    cleaned_files: Vec::new(),
-                    reclaimed_mb: 0,
-                    config_saved_to: None,
-                    guardrails_triggered: vec![guardrail.to_string()],
-                    error: Some(msg),
-                    remediation: Some(remediation),
-                });
             }
+        };
+        if let Err((guardrail, msg, remediation)) = post_dl_check {
+            let rollback_errors = rollback_staged_weight_files(&mut snapshot);
+            let post_rollback_verified = post_rollback_sha256_verified(
+                snapshot.active_weight_path.as_deref(),
+                &dest,
+                pre_upgrade_sha256.as_deref(),
+            );
+            let restored_matches_pre_upgrade = post_rollback_restored_matches_pre_upgrade(
+                snapshot.active_weight_path.as_deref(),
+                pre_upgrade_active_sha256.as_deref(),
+                &dest,
+                pre_upgrade_dest_sha256.as_deref(),
+            );
+            let rolled_back = rollback_errors.is_empty() && restored_matches_pre_upgrade;
+            return Ok(UpgradeOutcome {
+                ok: false,
+                action: "refused".to_string(),
+                previous_model: snapshot.active_model_id,
+                target_model: Some(candidate.model_id),
+                target_revision: candidate.revision,
+                sha256_verified: post_rollback_verified,
+                sha256: pre_upgrade_sha256,
+                model_path: snapshot.active_weight_path,
+                endpoint_url: None,
+                canary: None,
+                rolled_back,
+                server_restored: true,
+                simulated: guardrail == "simulated_inputs_require_dry_run",
+                malicious_behaviors_detected: 0,
+                unwanted_behaviors_detected: 0,
+                honeypot_trips: 0,
+                behavior_audit: None,
+                rollback_errors,
+                cleaned_files: Vec::new(),
+                reclaimed_mb: 0,
+                config_saved_to: None,
+                guardrails_triggered: vec![guardrail.to_string()],
+                error: Some(msg),
+                remediation: Some(remediation),
+            });
+        }
+    } else if has_explicit_external_endpoint {
+        if let Err(e) = inspect_regular_gguf(&dest) {
+            return Ok(refused_outcome(
+                snapshot.active_model_id,
+                "invalid_gguf_header",
+                format!(
+                    "Refusing live model upgrade to `{}`: unreadable or invalid cached GGUF header at {}: {e:#}",
+                    candidate.model_id,
+                    dest.display()
+                ),
+                Some("Re-download verified GGUF weights.".to_string()),
+            ));
         }
     }
 
@@ -2992,5 +3154,113 @@ mod offline_upgrade_tests {
         .expect_err("InProcessRust host-resident KV exceeding host RAM must be refused");
         assert_eq!(dgpu_guardrail, "insufficient_verified_kv_ram");
         assert!(dgpu_msg.contains("InProcessRust host-resident KV"));
+    }
+
+    #[tokio::test]
+    async fn offline_dry_run_upgrade_plans_catalog_and_cached_gguf_and_rejects_uncached_hf_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. `--offline --dry-run` with curated catalog slug succeeds zero-network with `offline_plan: true`.
+        let curated_out = execute_model_upgrade(
+            &UpgradeOptions {
+                target: Some("gemma".to_string()),
+                boot_dir: tmp.path().to_path_buf(),
+                dry_run: true,
+                offline: true,
+                persist_config: false,
+                simulate_free_disk_mb: Some(100_000),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("offline dry-run curated catalog upgrade");
+        assert!(
+            curated_out.ok,
+            "curated offline dry-run failed: {curated_out:?}"
+        );
+        assert_eq!(curated_out.action, "dry_run");
+        assert!(curated_out.offline_plan());
+        assert!(!curated_out.metadata_fetched_online());
+        let curated_json = serde_json::to_value(&curated_out).unwrap();
+        assert_eq!(curated_json["offline_plan"], true);
+        assert_eq!(curated_json["metadata_fetched_online"], false);
+
+        // 2. `--offline --dry-run` with locally cached `.gguf` succeeds zero-network with `offline_plan: true`.
+        let cached_gguf = tmp.path().join("local_cached_plan.gguf");
+        let gguf_bytes =
+            crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+                architecture: "llama".into(),
+                name: "local-cached-plan".into(),
+                u32_kvs: vec![
+                    ("llama.context_length".into(), 4096),
+                    ("llama.block_count".into(), 2),
+                    ("llama.embedding_length".into(), 64),
+                    ("llama.feed_forward_length".into(), 128),
+                    ("llama.attention.head_count".into(), 2),
+                    ("llama.attention.head_count_kv".into(), 2),
+                    ("llama.attention.key_length".into(), 32),
+                    ("llama.attention.value_length".into(), 32),
+                ],
+                bool_kvs: vec![],
+                u32_array_kvs: vec![],
+                string_array_kvs: vec![],
+                tensors: vec![(
+                    "output_norm.weight".into(),
+                    vec![64],
+                    crate::engine::GgmlType::F32,
+                )],
+            });
+        std::fs::write(&cached_gguf, gguf_bytes).unwrap();
+
+        let local_out = execute_model_upgrade(
+            &UpgradeOptions {
+                target: Some(cached_gguf.display().to_string()),
+                boot_dir: tmp.path().to_path_buf(),
+                dry_run: true,
+                offline: true,
+                persist_config: false,
+                simulate_free_disk_mb: Some(100_000),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("offline dry-run cached GGUF upgrade");
+        assert!(
+            local_out.ok,
+            "cached GGUF offline dry-run failed: {local_out:?}"
+        );
+        assert_eq!(local_out.action, "dry_run");
+        assert!(local_out.offline_plan());
+        assert!(!local_out.metadata_fetched_online());
+        let local_json = serde_json::to_value(&local_out).unwrap();
+        assert_eq!(local_json["offline_plan"], true);
+        assert_eq!(local_json["metadata_fetched_online"], false);
+
+        // 3. `--offline --dry-run` with uncached arbitrary `owner/repo` returns typed guardrail `offline_dry_run_metadata_required`.
+        let uncached_hf_out = execute_model_upgrade(
+            &UpgradeOptions {
+                target: Some("acme/uncached-arbitrary-GGUF".to_string()),
+                boot_dir: tmp.path().to_path_buf(),
+                dry_run: true,
+                offline: true,
+                persist_config: false,
+                simulate_free_disk_mb: Some(100_000),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("offline dry-run uncached HF repo outcome");
+        assert!(!uncached_hf_out.ok);
+        assert!(
+            uncached_hf_out
+                .guardrails_triggered
+                .iter()
+                .any(|g| g == "offline_dry_run_metadata_required"),
+            "expected offline_dry_run_metadata_required guardrail, got {:?}",
+            uncached_hf_out.guardrails_triggered
+        );
     }
 }

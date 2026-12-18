@@ -7227,6 +7227,10 @@ impl NativeCausalModel for NativeLfm3Engine {
         NativeLfm3Engine::kv_stats(self)
     }
 
+    fn tokenizer(&self) -> Option<&GgufTokenizer> {
+        Some(&self.tokenizer)
+    }
+
     fn format_chat_prompt(
         &self,
         messages: &[NativeChatMessage],

@@ -3849,6 +3849,14 @@ static BACKGROUND_NATIVE_SERVER: std::sync::OnceLock<
 
 static BACKGROUND_NATIVE_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 
+static PENDING_NATIVE_SHUTDOWN_OUTCOME: std::sync::OnceLock<
+    std::sync::Mutex<Option<LlamaShutdownOutcome>>,
+> = std::sync::OnceLock::new();
+
+static LATCHED_DEGRADED_BOOT_SHUTDOWN: std::sync::OnceLock<
+    std::sync::Mutex<Option<LlamaShutdownOutcome>>,
+> = std::sync::OnceLock::new();
+
 static EMBEDDED_FUNCTIONGEMMA_PORT: std::sync::atomic::AtomicU16 =
     std::sync::atomic::AtomicU16::new(0);
 
@@ -3914,17 +3922,61 @@ fn take_native_boot_server() -> Option<NativeBootServerGuard> {
         .and_then(|mutex| mutex.lock().ok().and_then(|mut slot| slot.take()))
 }
 
-pub(crate) async fn shutdown_native_boot_server_async() {
-    if let Some(guard) = take_native_boot_server() {
-        let outcome = guard.handle.shutdown().await;
-        if !outcome.is_clean() {
-            tracing::warn!(
-                alias = %guard.alias,
-                ?outcome,
-                "background native boot server shutdown did not complete cleanly"
-            );
+fn pending_native_shutdown_slot() -> &'static std::sync::Mutex<Option<LlamaShutdownOutcome>> {
+    PENDING_NATIVE_SHUTDOWN_OUTCOME.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn latched_degraded_boot_shutdown_slot() -> &'static std::sync::Mutex<Option<LlamaShutdownOutcome>>
+{
+    LATCHED_DEGRADED_BOOT_SHUTDOWN.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn record_degraded_boot_shutdown_outcome(outcome: &LlamaShutdownOutcome) {
+    if outcome.is_clean() {
+        return;
+    }
+    if let Ok(mut slot) = latched_degraded_boot_shutdown_slot().lock() {
+        *slot = Some(match slot.take() {
+            Some(prev) => prev.aggregate_worst(outcome.clone()),
+            None => outcome.clone(),
+        });
+    }
+}
+
+#[cfg(test)]
+fn clear_latched_boot_shutdown_outcomes_for_tests() {
+    if let Ok(mut slot) = pending_native_shutdown_slot().lock() {
+        *slot = None;
+    }
+    if let Ok(mut slot) = latched_degraded_boot_shutdown_slot().lock() {
+        *slot = None;
+    }
+}
+
+pub(crate) async fn shutdown_native_boot_server_async() -> Option<LlamaShutdownOutcome> {
+    let guard = take_native_boot_server()?;
+    let native_outcome = guard
+        .handle
+        .shutdown_with_timeout(LLAMA_SERVER_SHUTDOWN_WAIT_TIMEOUT)
+        .await;
+    if !native_outcome.is_clean() {
+        tracing::warn!(
+            alias = %guard.alias,
+            ?native_outcome,
+            "background native boot server shutdown did not complete cleanly"
+        );
+    }
+    let mapped = LlamaShutdownOutcome::from_native(native_outcome);
+    record_degraded_boot_shutdown_outcome(&mapped);
+    if !mapped.is_clean() {
+        if let Ok(mut slot) = pending_native_shutdown_slot().lock() {
+            *slot = Some(match slot.take() {
+                Some(prev) => prev.aggregate_worst(mapped.clone()),
+                None => mapped.clone(),
+            });
         }
     }
+    Some(mapped)
 }
 
 fn embedded_init_lock() -> &'static tokio::sync::Mutex<()> {
@@ -4972,6 +5024,212 @@ impl Drop for ScopedEngineDeviceGuard {
     }
 }
 
+/// Verify on-disk GGUF v3 header + measured KV cache + weight memory budget
+/// against a measured [`crate::engine::HardwareProfile`] (`P1 #6a`,
+/// `AGENTS.md` Rules 3 & 4).
+///
+/// Refuses symlinks, non-regular files, corrupt/zero-tensor GGUF headers,
+/// simulated hardware profiles (`SELFWARE_SIMULATE_HARDWARE_JSON`), unmeasured
+/// host RAM/VRAM, and any model whose measured tensor bytes + KV cache +
+/// compute scratch exceed `preflight_budget_fits_hardware` (including discrete
+/// GPU host-resident KV + scratch RAM for `InProcessRust`).
+pub(crate) fn verify_measured_gguf_budget_fits_hardware_profile(
+    model_path: &Path,
+    alias: &str,
+    effective_ctx: usize,
+    kv_override: Option<crate::engine::KvPrecision>,
+    in_process_rust: bool,
+    hw: &crate::engine::HardwareProfile,
+) -> Result<crate::engine::GgufPreflight> {
+    if effective_ctx == 0 {
+        bail!(
+            "cannot launch `{alias}` ({}) with zero context window (`ctx_size == 0`)",
+            model_path.display()
+        );
+    }
+    let meta = std::fs::symlink_metadata(model_path)
+        .with_context(|| format!("stat GGUF model path {}", model_path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!(
+            "refusing symlinked GGUF model path at {}",
+            model_path.display()
+        );
+    }
+    if !meta.file_type().is_file() {
+        bail!(
+            "refusing non-regular GGUF model path at {}",
+            model_path.display()
+        );
+    }
+    if hw.simulated {
+        bail!(
+            "refusing live model startup for `{alias}` ({}) under simulated hardware profile (`SELFWARE_SIMULATE_HARDWARE_JSON`); unset `SELFWARE_SIMULATE_HARDWARE_JSON` to measure real host capacity",
+            model_path.display()
+        );
+    }
+    let pf = crate::engine::inspect_gguf_file(model_path)
+        .with_context(|| format!("inspecting on-disk GGUF header {}", model_path.display()))?;
+    if pf.tensor_count == 0 {
+        bail!(
+            "GGUF `{}` contains zero tensors and cannot be verified for live startup",
+            model_path.display()
+        );
+    }
+
+    let kv_dtype = match kv_override {
+        Some(crate::engine::KvPrecision::F32 | crate::engine::KvPrecision::F16) => {
+            crate::engine::KvCacheDtype::F16
+        }
+        Some(crate::engine::KvPrecision::Q8_0) => crate::engine::KvCacheDtype::Q8_0,
+        Some(
+            crate::engine::KvPrecision::GsqQ4_0
+            | crate::engine::KvPrecision::RotatedQ4_0
+            | crate::engine::KvPrecision::RotatedQ4K2V
+            | crate::engine::KvPrecision::TurboQuantK3V2
+            | crate::engine::KvPrecision::RotatedQ2_0,
+        ) => crate::engine::KvCacheDtype::Q4_0,
+        None => {
+            if pf.requires_prism_runtime() {
+                if effective_ctx > BONSAI_CTX_32K {
+                    crate::engine::KvCacheDtype::Q4_0
+                } else if effective_ctx > BONSAI_CTX_16K {
+                    crate::engine::KvCacheDtype::Q8_0
+                } else {
+                    crate::engine::KvCacheDtype::F16
+                }
+            } else if pf.is_inkling2_loop() {
+                if effective_ctx > INKLING_CTX_64K {
+                    crate::engine::KvCacheDtype::Q4_0
+                } else {
+                    crate::engine::KvCacheDtype::Q8_0
+                }
+            } else if effective_ctx > LFM3_CTX_128K {
+                crate::engine::KvCacheDtype::Q4_0
+            } else {
+                crate::engine::KvCacheDtype::Q8_0
+            }
+        }
+    };
+    let ubatch = if !in_process_rust && (pf.requires_prism_runtime() || pf.is_inkling2_loop()) {
+        512
+    } else {
+        128
+    };
+    let swa_full = !pf.is_inkling2_loop();
+    let budget = pf.estimate_memory_budget(effective_ctx, kv_dtype, 1, swa_full, ubatch);
+    if !crate::cli::engine_cmd::preflight_budget_fits_hardware(hw, &budget) {
+        let kv_mib = budget.kv_cache_bytes.div_ceil(1024 * 1024);
+        let weight_mib = budget.weights_bytes.div_ceil(1024 * 1024);
+        bail!(
+            "measured GGUF memory budget for `{alias}` ({}) at ctx={effective_ctx} ({} MiB total: {weight_mib} MiB weights + {kv_mib} MiB KV cache + scratch) does not fit measured host hardware (available RAM: {} MiB [measured={}], usable discrete VRAM: {} MiB)",
+            model_path.display(),
+            budget.total_mib(),
+            hw.ram_available_mb,
+            hw.ram_available_measured,
+            hw.usable_discrete_vram_mb()
+        );
+    }
+
+    let file_weight_mb = meta.len().div_ceil(1024 * 1024);
+    if file_weight_mb >= 128 {
+        let discrete_vram_mb = if hw.preferred_backend().is_gpu() {
+            hw.usable_discrete_vram_mb()
+        } else {
+            0
+        };
+        let usable_mem_mb = if hw.ram_available_measured {
+            hw.ram_available_mb.max(discrete_vram_mb)
+        } else {
+            discrete_vram_mb
+        };
+        let min_weight_budget_mb = file_weight_mb.saturating_add(128);
+        if usable_mem_mb < min_weight_budget_mb {
+            bail!(
+                "insufficient measured available RAM/VRAM to load `{alias}` ({}): measured weight bytes + runtime safety reserve ({min_weight_budget_mb} MiB) exceed available memory ({usable_mem_mb} MiB)",
+                model_path.display()
+            );
+        }
+    }
+
+    if in_process_rust
+        && hw.preferred_backend().is_gpu()
+        && hw.primary_gpu().is_some_and(|g| !g.unified_memory)
+    {
+        if !hw.ram_available_measured {
+            bail!(
+                "refusing in-process native startup for `{alias}` ({}): host available RAM is unmeasured for host-resident KV cache + scratch",
+                model_path.display()
+            );
+        }
+        let host_resident_mib = budget
+            .kv_cache_bytes
+            .saturating_add(budget.compute_scratch_bytes)
+            .div_ceil(1024 * 1024)
+            .saturating_add(256);
+        let safe_host_ram_mib = hw.ram_available_mb.saturating_mul(9) / 10;
+        if host_resident_mib > safe_host_ram_mib {
+            bail!(
+                "insufficient measured host RAM for in-process native KV cache + compute scratch of `{alias}` ({}) at ctx={effective_ctx}: requires {host_resident_mib} MiB host RAM, safe available limit is {safe_host_ram_mib} MiB ({} MiB measured)",
+                model_path.display(),
+                hw.ram_available_mb
+            );
+        }
+    }
+
+    Ok(pf)
+}
+
+pub(crate) fn verify_measured_gguf_budget_fits_live_hardware(
+    model_path: &Path,
+    alias: &str,
+    effective_ctx: usize,
+    kv_override: Option<crate::engine::KvPrecision>,
+    in_process_rust: bool,
+) -> Result<crate::engine::GgufPreflight> {
+    let hw = crate::engine::hardware_probe::try_probe_hardware()?;
+    verify_measured_gguf_budget_fits_hardware_profile(
+        model_path,
+        alias,
+        effective_ctx,
+        kv_override,
+        in_process_rust,
+        &hw,
+    )
+}
+
+/// Verify measured on-disk GGUF geometry against `hw`, unlinking `newly_staged_weight`
+/// if the newly downloaded `.gguf` fails verification (`P1 #6a` rollback guarantee).
+pub(crate) fn verify_and_rollback_staged_boot_gguf_with_profile(
+    model_path: &Path,
+    newly_staged_weight: Option<&Path>,
+    alias: &str,
+    effective_ctx: usize,
+    kv_override: Option<crate::engine::KvPrecision>,
+    in_process_rust: bool,
+    hw: &crate::engine::HardwareProfile,
+) -> Result<crate::engine::GgufPreflight> {
+    match verify_measured_gguf_budget_fits_hardware_profile(
+        model_path,
+        alias,
+        effective_ctx,
+        kv_override,
+        in_process_rust,
+        hw,
+    ) {
+        Ok(pf) => Ok(pf),
+        Err(err) => {
+            if let Some(staged) = newly_staged_weight {
+                if let Ok(meta) = std::fs::symlink_metadata(staged) {
+                    if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                        let _ = std::fs::remove_file(staged);
+                    }
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
 pub(crate) async fn spawn_native_boot_server_with_options(
     model_path: &Path,
     alias: &str,
@@ -4982,44 +5240,20 @@ pub(crate) async fn spawn_native_boot_server_with_options(
     explicit_device: Option<crate::engine::ComputeDevicePreference>,
 ) -> Result<String> {
     shutdown_native_boot_server_async().await;
-    // Live startup capacity gate (`P1 #6.2`): verify measured host RAM/VRAM can hold
-    // on-disk weight bytes + runtime reserve before opening weights (never relying
-    // on heuristic KV projections to authorize an oversize model).
-    if let Ok(meta) = std::fs::symlink_metadata(model_path) {
-        if meta.file_type().is_symlink() {
-            bail!(
-                "refusing symlinked GGUF model path at {}",
-                model_path.display()
-            );
-        }
-        let weight_mb = meta.len().div_ceil(1024 * 1024);
-        if weight_mb >= 128 {
-            let hw = crate::engine::hardware_probe::try_probe_hardware()?;
-            if !hw.simulated {
-                let discrete_vram_mb = if hw.preferred_backend().is_gpu() {
-                    hw.usable_discrete_vram_mb()
-                } else {
-                    0
-                };
-                let usable_mem_mb = if hw.ram_available_measured {
-                    hw.ram_available_mb.max(discrete_vram_mb)
-                } else {
-                    discrete_vram_mb
-                };
-                let min_weight_budget_mb = weight_mb.saturating_add(128);
-                if usable_mem_mb < min_weight_budget_mb {
-                    bail!(
-                        "insufficient measured available RAM/VRAM to load `{alias}` ({}): measured weight bytes + runtime safety reserve ({min_weight_budget_mb} MiB) exceed available memory ({usable_mem_mb} MiB)",
-                        model_path.display()
-                    );
-                }
-            }
-        }
-    }
-    let path_owned = model_path.to_path_buf();
     let env_kv = std::env::var("SELFWARE_KV_PRECISION").ok();
     let kv_override =
         resolve_boot_kv_override(alias, effective_ctx, explicit_kv, env_kv.as_deref());
+    // Live startup measured GGUF header + KV cache + weight capacity gate (`P1 #6a`):
+    // always inspect the real on-disk `.gguf` header and enforce `preflight_budget_fits_hardware`
+    // against measured host RAM/VRAM before opening model weights.
+    let _verified_preflight = verify_measured_gguf_budget_fits_live_hardware(
+        model_path,
+        alias,
+        effective_ctx,
+        kv_override,
+        true,
+    )?;
+    let path_owned = model_path.to_path_buf();
     let server_config = resolve_native_boot_server_config_from(|k| std::env::var(k).ok());
     let engine = tokio::task::spawn_blocking(move || -> Result<Box<dyn crate::engine::NativeCausalModel>> {
         let _dev_lock = explicit_device.map(|_| {
@@ -5137,21 +5371,32 @@ pub async fn ensure_background_boot_server_for_local_gguf(
         shutdown_embedded_functiongemma_server();
     }
 
-    let pf = crate::engine::inspect_gguf_file(model_path)
+    let pf_peek = crate::engine::inspect_gguf_file(model_path)
         .with_context(|| format!("inspecting GGUF {}", model_path.display()))?;
     let effective_ctx = ctx_size
         .filter(|&c| c > 0)
-        .unwrap_or_else(|| (pf.context_length as usize).clamp(2048, 65536));
+        .unwrap_or_else(|| (pf_peek.context_length as usize).clamp(2048, 65536));
     let target_port = find_available_boot_port().unwrap_or(SERVER_PORT);
-    let arch_supported = is_natively_supported_architecture(&pf.architecture);
+    let arch_supported = is_natively_supported_architecture(&pf_peek.architecture);
     let force_native = env_flag_enabled("SELFWARE_NATIVE_ENGINE");
 
     if force_native && !arch_supported {
         bail!(
             "SELFWARE_NATIVE_ENGINE=1 requested, but `{alias}` (architecture `{}`) is not yet supported by Selfware's pure-Rust in-process engine (supported: gemma3, lfm3, qwen35, inkling2_loop, llama, qwen2, qwen3, mistral)",
-            pf.architecture
+            pf_peek.architecture
         );
     }
+
+    let env_kv = std::env::var("SELFWARE_KV_PRECISION").ok();
+    let effective_kv =
+        resolve_boot_kv_override(alias, effective_ctx, kv_override, env_kv.as_deref());
+    let _pf = verify_measured_gguf_budget_fits_live_hardware(
+        model_path,
+        alias,
+        effective_ctx,
+        effective_kv,
+        arch_supported,
+    )?;
 
     if arch_supported {
         let base_url = spawn_native_boot_server_with_options(
@@ -5309,8 +5554,16 @@ pub async fn ensure_background_boot_server_for_model_with_context_provenance(
                 env_boot_model.as_deref().and_then(find_boot_model_spec)
             }
         });
+        let mut newly_staged_boot_weight: Option<PathBuf> = None;
         let (model_path, spec_id) = if let Some(spec) = effective_spec {
-            (ensure_model_spec(&boot_dir(), spec).await?, spec.id)
+            let boot_cache_dir = boot_dir();
+            let candidate_dest = boot_cache_dir.join(spec.file_name);
+            let existed_before = verify_model_file_spec(&candidate_dest, spec).unwrap_or(false);
+            let resolved = ensure_model_spec(&boot_cache_dir, spec).await?;
+            if !existed_before && resolved == candidate_dest {
+                newly_staged_boot_weight = Some(resolved.clone());
+            }
+            (resolved, spec.id)
         } else {
             let boot_cache_dir = boot_dir();
             let exe_dir = std::env::current_exe()
@@ -5342,19 +5595,37 @@ pub async fn ensure_background_boot_server_for_model_with_context_provenance(
                 (bundled, id)
             } else {
                 let spec = shipped_boot_model_spec();
-                (ensure_model_spec(&boot_cache_dir, spec).await?, spec.id)
+                let candidate_dest = boot_cache_dir.join(spec.file_name);
+                let existed_before = verify_model_file_spec(&candidate_dest, spec).unwrap_or(false);
+                let resolved = ensure_model_spec(&boot_cache_dir, spec).await?;
+                if !existed_before && resolved == candidate_dest {
+                    newly_staged_boot_weight = Some(resolved.clone());
+                }
+                (resolved, spec.id)
             }
         };
         let alias = requested_alias.unwrap_or(spec_id);
         let effective_ctx = resolve_boot_model_context(Some(alias), ctx_size);
         let target_port = find_available_boot_port().unwrap_or(SERVER_PORT);
 
-        let gguf_arch = crate::engine::inspect_gguf_file(&model_path)
-            .ok()
-            .map(|pf| pf.architecture);
-        let arch_supported = gguf_arch
-            .as_deref()
-            .is_some_and(is_natively_supported_architecture);
+        let inspected_pf = match crate::engine::inspect_gguf_file(&model_path) {
+            Ok(pf) => pf,
+            Err(err) => {
+                if let Some(ref staged) = newly_staged_boot_weight {
+                    if let Ok(meta) = std::fs::symlink_metadata(staged) {
+                        if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                            let _ = std::fs::remove_file(staged);
+                        }
+                    }
+                }
+                return Err(err.context(format!(
+                    "post-download GGUF header verification failed for `{alias}` ({})",
+                    model_path.display()
+                )));
+            }
+        };
+        let gguf_arch = Some(inspected_pf.architecture.clone());
+        let arch_supported = is_natively_supported_architecture(&inspected_pf.architecture);
 
         if force_native && !arch_supported {
             bail!(
@@ -5364,12 +5635,26 @@ pub async fn ensure_background_boot_server_for_model_with_context_provenance(
         }
 
         let has_external_llama = find_llama_server().is_some();
-        if should_use_in_process_rust_boot(
+        let use_in_process_rust = should_use_in_process_rust_boot(
             force_native,
             prefer_external_llama,
             has_external_llama,
             arch_supported,
-        ) {
+        );
+        let live_hw = crate::engine::hardware_probe::try_probe_hardware()?;
+        let env_kv = std::env::var("SELFWARE_KV_PRECISION").ok();
+        let kv_override = resolve_boot_kv_override(alias, effective_ctx, None, env_kv.as_deref());
+        verify_and_rollback_staged_boot_gguf_with_profile(
+            &model_path,
+            newly_staged_boot_weight.as_deref(),
+            alias,
+            effective_ctx,
+            kv_override,
+            use_in_process_rust,
+            &live_hw,
+        )?;
+
+        if use_in_process_rust {
             let base_url = spawn_native_boot_server_with_provenance(
                 &model_path,
                 alias,
@@ -5535,19 +5820,115 @@ pub async fn ensure_background_boot_server_for_model_with_context_provenance(
     }
 }
 
-/// Honest typed outcome of terminating and reaping a managed `llama-server`
-/// process group (`AGENTS.md` Rule 3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// Honest typed outcome of terminating managed boot inference servers
+/// (`LlamaServerGuard` process group and/or in-process `NativeBootServerGuard`,
+/// `AGENTS.md` Rule 3).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LlamaShutdownOutcome {
-    /// Leader was reaped and `killpg(pgid, None)` confirmed `ESRCH` (zero surviving members).
-    TerminatedCleanly,
-    /// Bounded wait expired while the leader remained unreaped or a descendant remained alive in `pgid`.
+    /// No managed neural boot server (`LlamaServerGuard` or `NativeBootServerGuard`) was active.
+    NoActiveServer,
+    /// In-process pure-Rust `NativeServerHandle` drained and joined cleanly.
+    NativeServerClean,
+    /// Process-group leader was reaped AND bounded post-reap `killpg(pgid, None)` confirmed
+    /// `ESRCH` (zero surviving processes remain in `pgid`).
+    GroupVerifiedEmpty,
+    /// Process-group leader was reaped, but OS-level empty-process-group verification is not
+    /// available on this platform (e.g. non-Unix without POSIX `killpg(pgid, 0)`).
+    LeaderReapedGroupUnverified,
+    /// In-process native model worker thread panicked or exited abnormally.
+    NativeWorkerFaulted { message: String },
+    /// Process-group leader was reaped, but bounded post-reap `killpg(pgid, None)` detected one
+    /// or more surviving members still holding `pgid` open.
+    GroupSurvivorsRemain { pgid: u32 },
+    /// In-process native server join timed out and detached its worker thread/listener.
+    NativeTimedOutDetached { timeout_ms: u64 },
+    /// Bounded wait expired before the `llama-server` process-group leader could be reaped.
     TimedOutDetached { pid: u32 },
 }
 
 impl LlamaShutdownOutcome {
-    pub const fn is_clean(self) -> bool {
-        matches!(self, Self::TerminatedCleanly)
+    /// Returns `true` ONLY when shutdown completed without fault/timeout AND
+    /// (for a Unix `llama-server` process group) post-reap `killpg(pgid, None)`
+    /// actually confirmed `ESRCH`. Never claims clean for unverified process groups!
+    pub const fn is_clean(&self) -> bool {
+        matches!(
+            self,
+            Self::NoActiveServer | Self::NativeServerClean | Self::GroupVerifiedEmpty
+        )
+    }
+
+    /// Returns `true` strictly when a Unix process group was actively checked
+    /// post-reap via `killpg(pgid, None)` and confirmed `ESRCH` (zero survivors).
+    pub const fn survivors_verified(&self) -> bool {
+        matches!(self, Self::GroupVerifiedEmpty)
+    }
+
+    /// Machine-readable snake_case status tag naming only what was verified (`AGENTS.md` Rule 3).
+    pub const fn status_str(&self) -> &'static str {
+        match self {
+            Self::NoActiveServer => "no_active_server",
+            Self::NativeServerClean => "native_server_clean",
+            Self::GroupVerifiedEmpty => "group_verified_empty",
+            Self::LeaderReapedGroupUnverified => "leader_reaped_group_unverified",
+            Self::NativeWorkerFaulted { .. } => "native_worker_faulted",
+            Self::GroupSurvivorsRemain { .. } => "group_survivors_remain",
+            Self::NativeTimedOutDetached { .. } => "native_timed_out_detached",
+            Self::TimedOutDetached { .. } => "timed_out_detached",
+        }
+    }
+
+    /// Monotonic severity rank for worst-outcome aggregation across boot server shutdowns.
+    pub const fn severity_rank(&self) -> u8 {
+        match self {
+            Self::NoActiveServer => 0,
+            Self::NativeServerClean => 1,
+            Self::GroupVerifiedEmpty => 2,
+            Self::LeaderReapedGroupUnverified => 3,
+            Self::NativeWorkerFaulted { .. } => 4,
+            Self::GroupSurvivorsRemain { .. } => 5,
+            Self::NativeTimedOutDetached { .. } => 6,
+            Self::TimedOutDetached { .. } => 7,
+        }
+    }
+
+    /// Return whichever shutdown outcome is more severe (`TimedOutDetached` >
+    /// `NativeTimedOutDetached` > `GroupSurvivorsRemain` > `NativeWorkerFaulted` >
+    /// `LeaderReapedGroupUnverified` > `GroupVerifiedEmpty` > `NativeServerClean` >
+    /// `NoActiveServer`).
+    pub fn aggregate_worst(self, other: Self) -> Self {
+        if other.severity_rank() > self.severity_rank() {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// Aggregate an iterator of [`LlamaShutdownOutcome`] values, preserving the
+    /// worst degraded outcome (`None` if no outcomes were supplied).
+    pub fn aggregate_outcomes<I: IntoIterator<Item = Self>>(outcomes: I) -> Option<Self> {
+        let mut acc: Option<Self> = None;
+        for item in outcomes {
+            acc = Some(match acc {
+                Some(prev) => prev.aggregate_worst(item),
+                None => item,
+            });
+        }
+        acc
+    }
+
+    /// Convert an in-process [`crate::engine::NativeServerShutdownOutcome`] into
+    /// the unified [`LlamaShutdownOutcome`] lattice without dropping degraded states.
+    pub fn from_native(outcome: crate::engine::NativeServerShutdownOutcome) -> Self {
+        match outcome {
+            crate::engine::NativeServerShutdownOutcome::Clean
+            | crate::engine::NativeServerShutdownOutcome::AlreadyStopped => Self::NativeServerClean,
+            crate::engine::NativeServerShutdownOutcome::WorkerFaulted { message } => {
+                Self::NativeWorkerFaulted { message }
+            }
+            crate::engine::NativeServerShutdownOutcome::TimedOutDetached { timeout_ms } => {
+                Self::NativeTimedOutDetached { timeout_ms }
+            }
+        }
     }
 }
 
@@ -5576,31 +5957,104 @@ pub fn probe_llama_binary_version_bounded(bin: &Path, timeout: Duration) -> Opti
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// Shut down any active managed background `llama-server` process group and
-/// return `Some(outcome)` when an external `llama-server` child was present, or
-/// `None` when no external `llama-server` child was active.
+fn shutdown_native_guard_blocking(guard: NativeBootServerGuard) -> LlamaShutdownOutcome {
+    let alias = guard.alias;
+    let handle = guard.handle;
+    let join_res = std::thread::Builder::new()
+        .name("selfware-boot-native-shutdown".to_string())
+        .spawn(move || {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => {
+                    rt.block_on(handle.shutdown_with_timeout(LLAMA_SERVER_SHUTDOWN_WAIT_TIMEOUT))
+                }
+                Err(err) => crate::engine::NativeServerShutdownOutcome::WorkerFaulted {
+                    message: format!(
+                        "failed to build tokio runtime for native boot server shutdown: {err}"
+                    ),
+                },
+            }
+        });
+    let native_outcome = match join_res {
+        Ok(th) => match th.join() {
+            Ok(outcome) => outcome,
+            Err(_) => crate::engine::NativeServerShutdownOutcome::WorkerFaulted {
+                message: "native boot server shutdown helper thread panicked".to_string(),
+            },
+        },
+        Err(err) => crate::engine::NativeServerShutdownOutcome::WorkerFaulted {
+            message: format!("failed to spawn native boot server shutdown thread: {err}"),
+        },
+    };
+    if !native_outcome.is_clean() {
+        tracing::warn!(
+            alias = %alias,
+            ?native_outcome,
+            "background native boot server shutdown did not complete cleanly"
+        );
+    }
+    LlamaShutdownOutcome::from_native(native_outcome)
+}
+
+/// Shut down any active managed background boot servers (`LlamaServerGuard` and/or
+/// in-process `NativeBootServerGuard`), aggregating the worst-severity outcome
+/// across all active or pending degraded shutdowns (`P1 #6d`).
 pub fn try_shutdown_background_boot_server() -> Option<LlamaShutdownOutcome> {
-    let mut llama_outcome = None;
+    let mut outcomes = Vec::new();
     if let Some(mutex) = BACKGROUND_BOOT_SERVER.get() {
         if let Ok(mut slot) = mutex.lock() {
             if let Some(guard) = slot.take() {
                 let outcome = guard.shutdown();
-                if let LlamaShutdownOutcome::TimedOutDetached { pid } = outcome {
-                    tracing::warn!(
-                        pid,
-                        "background llama-server process group timed out during shutdown and remains detached"
-                    );
+                match &outcome {
+                    LlamaShutdownOutcome::TimedOutDetached { pid } => {
+                        tracing::warn!(
+                            pid,
+                            "background llama-server process group timed out during shutdown and remains detached"
+                        );
+                    }
+                    LlamaShutdownOutcome::GroupSurvivorsRemain { pgid } => {
+                        tracing::warn!(
+                            pgid,
+                            "background llama-server leader reaped, but surviving process-group members remain"
+                        );
+                    }
+                    _ => {}
                 }
-                llama_outcome = Some(outcome);
+                record_degraded_boot_shutdown_outcome(&outcome);
+                outcomes.push(outcome);
             }
         }
     }
     if let Some(guard) = take_native_boot_server() {
-        drop(guard);
+        let native_outcome = shutdown_native_guard_blocking(guard);
+        record_degraded_boot_shutdown_outcome(&native_outcome);
+        outcomes.push(native_outcome);
+    }
+    if let Ok(mut pending) = pending_native_shutdown_slot().lock() {
+        if let Some(prev_degraded) = pending.take() {
+            outcomes.push(prev_degraded);
+        }
+    }
+    if let Ok(latched) = latched_degraded_boot_shutdown_slot().lock() {
+        if let Some(ref sticky_degraded) = *latched {
+            outcomes.push(sticky_degraded.clone());
+        }
     }
     shutdown_embedded_functiongemma_server();
     set_active_boot_server_kind(None);
-    llama_outcome
+    LlamaShutdownOutcome::aggregate_outcomes(outcomes)
+}
+
+/// Async counterpart to [`shutdown_background_boot_server`] that awaits native
+/// server drainage directly and aggregates worst-severity outcome across all
+/// managed boot servers (`P1 #6d`).
+pub async fn shutdown_all_boot_servers_async() -> LlamaShutdownOutcome {
+    let native_part = shutdown_native_boot_server_async().await;
+    let sync_part = try_shutdown_background_boot_server();
+    LlamaShutdownOutcome::aggregate_outcomes(native_part.into_iter().chain(sync_part))
+        .unwrap_or(LlamaShutdownOutcome::NoActiveServer)
 }
 
 /// Cleanly terminate any background `llama-server` child started by
@@ -5609,7 +6063,7 @@ pub fn try_shutdown_background_boot_server() -> Option<LlamaShutdownOutcome> {
 /// listener started by [`ensure_embedded_functiongemma_server`], resetting
 /// `EMBEDDED_FUNCTIONGEMMA_PORT` and `BACKGROUND_NATIVE_PORT` to `0`.
 pub fn shutdown_background_boot_server() -> LlamaShutdownOutcome {
-    try_shutdown_background_boot_server().unwrap_or(LlamaShutdownOutcome::TerminatedCleanly)
+    try_shutdown_background_boot_server().unwrap_or(LlamaShutdownOutcome::NoActiveServer)
 }
 
 /// Running llama-server child. Killing on drop means a Ctrl-C or early return
@@ -5626,6 +6080,7 @@ pub struct LlamaServerGuard {
     child: Child,
     terminated: bool,
     leader_reaped: bool,
+    terminal_shutdown_outcome: Option<LlamaShutdownOutcome>,
     killpg_signals_sent: std::sync::atomic::AtomicUsize,
     pub port: u16,
     pub alias: String,
@@ -5707,7 +6162,27 @@ fn terminate_and_reap_llama_child_with_counter(
         Ok(Some(_))
     );
     if reaped {
-        (LlamaShutdownOutcome::TerminatedCleanly, true)
+        // 5. Bounded post-reap `killpg(pgid, None)` (`kill(-pgid, 0)`) check (`P1 #6e`):
+        //    signal `0` sends zero OS signals while asking the kernel whether ANY process
+        //    remains in `pgid`. We report `GroupVerifiedEmpty` ONLY when `ESRCH` is confirmed!
+        let post_reap_window = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .clamp(Duration::from_millis(40), Duration::from_millis(250));
+        let outcome = match crate::tools::process_guard::verify_process_group_empty_bounded(
+            pid,
+            post_reap_window,
+        ) {
+            crate::tools::process_guard::ProcessGroupEmptyProbe::VerifiedEmpty => {
+                LlamaShutdownOutcome::GroupVerifiedEmpty
+            }
+            crate::tools::process_guard::ProcessGroupEmptyProbe::SurvivorsRemain { pgid } => {
+                LlamaShutdownOutcome::GroupSurvivorsRemain { pgid }
+            }
+            crate::tools::process_guard::ProcessGroupEmptyProbe::Unverified => {
+                LlamaShutdownOutcome::LeaderReapedGroupUnverified
+            }
+        };
+        (outcome, true)
     } else {
         (LlamaShutdownOutcome::TimedOutDetached { pid }, false)
     }
@@ -5751,13 +6226,24 @@ impl LlamaServerGuard {
         self.shutdown_ref_with_timeout(timeout)
     }
 
+    /// Return the latched terminal [`LlamaShutdownOutcome`] once `.shutdown*()`
+    /// has executed at least once (`None` while still active).
+    pub fn last_shutdown_outcome(&self) -> Option<&LlamaShutdownOutcome> {
+        self.terminal_shutdown_outcome.as_ref()
+    }
+
     /// Mutable-reference shutdown that kills the process group BEFORE reaping
-    /// the leader zombie, then latches `leader_reaped = true` so subsequent
-    /// calls or `Drop` issue zero `killpg` signals.
+    /// the leader zombie, verifies `killpg(pgid, None) == ESRCH` post-reap,
+    /// and latches the terminal outcome so subsequent calls or `Drop` issue
+    /// zero `killpg` signals and never lose degraded outcomes (`P1 #6d` / `#6e`).
     pub fn shutdown_ref_with_timeout(&mut self, timeout: Duration) -> LlamaShutdownOutcome {
+        if let Some(ref outcome) = self.terminal_shutdown_outcome {
+            self.terminated = true;
+            return outcome.clone();
+        }
         if self.leader_reaped {
             self.terminated = true;
-            return LlamaShutdownOutcome::TerminatedCleanly;
+            return LlamaShutdownOutcome::LeaderReapedGroupUnverified;
         }
         let (outcome, reaped) = terminate_and_reap_llama_child_with_counter(
             &mut self.child,
@@ -5768,6 +6254,7 @@ impl LlamaServerGuard {
         if reaped {
             self.leader_reaped = true;
         }
+        self.terminal_shutdown_outcome = Some(outcome.clone());
         outcome
     }
 
@@ -5805,6 +6292,21 @@ impl LlamaServerGuard {
             if status.is_some() {
                 self.leader_reaped = true;
                 self.terminated = true;
+                let probe = crate::tools::process_guard::verify_process_group_empty_bounded(
+                    pid,
+                    Duration::from_millis(50),
+                );
+                self.terminal_shutdown_outcome = Some(match probe {
+                    crate::tools::process_guard::ProcessGroupEmptyProbe::VerifiedEmpty => {
+                        LlamaShutdownOutcome::GroupVerifiedEmpty
+                    }
+                    crate::tools::process_guard::ProcessGroupEmptyProbe::SurvivorsRemain {
+                        pgid,
+                    } => LlamaShutdownOutcome::GroupSurvivorsRemain { pgid },
+                    crate::tools::process_guard::ProcessGroupEmptyProbe::Unverified => {
+                        LlamaShutdownOutcome::LeaderReapedGroupUnverified
+                    }
+                });
             }
             Ok(status)
         }
@@ -5814,6 +6316,8 @@ impl LlamaServerGuard {
             if status.is_some() {
                 self.leader_reaped = true;
                 self.terminated = true;
+                self.terminal_shutdown_outcome =
+                    Some(LlamaShutdownOutcome::LeaderReapedGroupUnverified);
             }
             Ok(status)
         }
@@ -6226,10 +6730,58 @@ pub(crate) async fn spawn_server_with_args_and_provenance_with_hardware(
         );
     }
     let launched_ctx = arg_ctx.unwrap_or(ctx_size).max(ctx_size);
-    let preflight = arg_model_path
-        .as_deref()
-        .and_then(|p| crate::engine::inspect_gguf_file(p).ok());
-    if let Some(ref mp) = arg_model_path {
+    let preflight = match arg_model_path.as_deref() {
+        Some(mp) => Some(crate::engine::inspect_gguf_file(mp).with_context(|| {
+            format!(
+                "inspecting on-disk GGUF header {} before launching llama-server for `{alias}`",
+                mp.display()
+            )
+        })?),
+        None => None,
+    };
+    if let (Some(ref mp), Some(ref pf)) = (&arg_model_path, &preflight) {
+        if hw.ram_available_measured && !hw.simulated {
+            let kv_dtype = if pf.requires_prism_runtime() {
+                if launched_ctx > BONSAI_CTX_32K {
+                    crate::engine::KvCacheDtype::Q4_0
+                } else if launched_ctx > BONSAI_CTX_16K {
+                    crate::engine::KvCacheDtype::Q8_0
+                } else {
+                    crate::engine::KvCacheDtype::F16
+                }
+            } else if pf.is_inkling2_loop() {
+                if launched_ctx > INKLING_CTX_64K {
+                    crate::engine::KvCacheDtype::Q4_0
+                } else {
+                    crate::engine::KvCacheDtype::Q8_0
+                }
+            } else if launched_ctx > LFM3_CTX_128K {
+                crate::engine::KvCacheDtype::Q4_0
+            } else {
+                crate::engine::KvCacheDtype::Q8_0
+            };
+            let ubatch = if pf.requires_prism_runtime() || pf.is_inkling2_loop() {
+                512
+            } else {
+                128
+            };
+            let budget = pf.estimate_memory_budget(
+                launched_ctx,
+                kv_dtype,
+                1,
+                !pf.is_inkling2_loop(),
+                ubatch,
+            );
+            if !crate::cli::engine_cmd::preflight_budget_fits_hardware(hw, &budget) {
+                bail!(
+                    "insufficient measured available RAM/VRAM to launch llama-server for `{alias}` ({}) at ctx={launched_ctx}: measured GGUF budget ({} MiB) exceeds safe hardware capacity (RAM {} MiB, discrete VRAM {} MiB)",
+                    mp.display(),
+                    budget.total_mib(),
+                    hw.ram_available_mb,
+                    hw.usable_discrete_vram_mb()
+                );
+            }
+        }
         if let Ok(meta) = std::fs::symlink_metadata(mp) {
             let file_mb = meta.len().div_ceil(1024 * 1024);
             if file_mb >= 128 && hw.ram_available_measured && !hw.simulated {
@@ -6294,6 +6846,7 @@ pub(crate) async fn spawn_server_with_args_and_provenance_with_hardware(
         child,
         terminated: false,
         leader_reaped: false,
+        terminal_shutdown_outcome: None,
         killpg_signals_sent: std::sync::atomic::AtomicUsize::new(0),
         port: actual_port,
         alias: alias.to_string(),
@@ -7010,8 +7563,12 @@ mod finetuned_boot_model_tests {
         );
 
         let outcome = terminate_and_reap_llama_child(&mut child, Duration::from_secs(3));
-        assert_eq!(outcome, LlamaShutdownOutcome::TerminatedCleanly);
+        // Mechanical honesty rename (`P1 #6e`, `AGENTS.md` Rule 2): `TerminatedCleanly`
+        // renamed to `GroupVerifiedEmpty` now that post-reap `killpg(pgid, None) == ESRCH`
+        // is genuinely executed and verified via `survivors_verified()`.
+        assert_eq!(outcome, LlamaShutdownOutcome::GroupVerifiedEmpty);
         assert!(outcome.is_clean());
+        assert!(outcome.survivors_verified());
 
         let gone_deadline = std::time::Instant::now() + Duration::from_secs(2);
         let desc_gone = loop {
@@ -7116,6 +7673,7 @@ mod finetuned_boot_model_tests {
             child,
             terminated: false,
             leader_reaped: false,
+            terminal_shutdown_outcome: None,
             killpg_signals_sent: std::sync::atomic::AtomicUsize::new(0),
             port: 18787,
             alias: "pgid-safety-test".to_string(),
@@ -7195,5 +7753,298 @@ mod finetuned_boot_model_tests {
             "subsequent shutdown after leader_reaped must issue zero killpg signals"
         );
         drop(guard);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn llama_server_guard_detects_lingering_pgid_grandchild_as_group_survivors_remain_and_latches_sticky_outcome(
+    ) {
+        use std::os::unix::process::CommandExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ready_file = dir.path().join("ready.flag");
+        let watcher_pf = dir.path().join("watcher.pid");
+        let survivor_pf = dir.path().join("survivor.pid");
+        let py_script = dir.path().join("pgid_survivor_harness.py");
+
+        let script_body = r#"import os, signal, sys, time
+
+ready_path, watcher_path, survivor_path = sys.argv[1], sys.argv[2], sys.argv[3]
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+leader_pgid = os.getpgrp()
+
+r_fd, w_fd = os.pipe()
+b_pid = os.fork()
+if b_pid == 0:
+    # Intermediate watcher B moves out of leader_pgid into its own pgid.
+    os.setpgid(0, 0)
+    with open(watcher_path, "w") as f:
+        f.write(str(os.getpid()))
+    pin_pid = os.fork()
+    if pin_pid == 0:
+        # C_pin stays in leader_pgid, ignores SIGTERM, and holds w_fd until SIGKILL.
+        os.close(r_fd)
+        os.setpgid(0, leader_pgid)
+        with open(ready_path, "w") as f:
+            f.write("1")
+        while True:
+            time.sleep(30)
+    os.close(w_fd)
+    # Wait for C_pin to die from Step 3 SIGKILL (while unreaped C_pin still pins leader_pgid).
+    os.read(r_fd, 1)
+    os.close(r_fd)
+    surv_pid = os.fork()
+    if surv_pid == 0:
+        os.setpgid(0, leader_pgid)
+        while True:
+            time.sleep(30)
+    try:
+        os.setpgid(surv_pid, leader_pgid)
+    except OSError:
+        pass
+    with open(survivor_path, "w") as f:
+        f.write(str(surv_pid))
+    while True:
+        time.sleep(30)
+
+os.close(r_fd)
+os.close(w_fd)
+while True:
+    time.sleep(30)
+"#;
+        std::fs::write(&py_script, script_body).unwrap();
+
+        let mut cmd = Command::new("python3");
+        cmd.arg(&py_script)
+            .arg(&ready_file)
+            .arg(&watcher_pf)
+            .arg(&survivor_pf)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let child = cmd.spawn().expect("spawn python3 pgid survivor harness");
+        let leader_pgid = child.id();
+
+        let mut guard = LlamaServerGuard {
+            child,
+            terminated: false,
+            leader_reaped: false,
+            terminal_shutdown_outcome: None,
+            killpg_signals_sent: std::sync::atomic::AtomicUsize::new(0),
+            port: 18788,
+            alias: "pgid-survivor-honesty-test".to_string(),
+            ctx_size: 4096,
+            model_path: None,
+        };
+
+        let ready_dl = std::time::Instant::now() + Duration::from_secs(5);
+        while !ready_file.exists() || !watcher_pf.exists() {
+            assert!(
+                std::time::Instant::now() < ready_dl,
+                "timed out waiting for pgid survivor harness readiness"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let outcome = guard.shutdown_ref_with_timeout(Duration::from_millis(600));
+        let watcher_pid: i32 = std::fs::read_to_string(&watcher_pf)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let survivor_pid: Option<i32> = std::fs::read_to_string(&survivor_pf)
+            .ok()
+            .and_then(|s| s.trim().parse().ok());
+
+        // Verify honest survivor detection (`P1 #6e`) and sticky repeat shutdown (`P1 #6d`).
+        assert_eq!(
+            outcome,
+            LlamaShutdownOutcome::GroupSurvivorsRemain { pgid: leader_pgid },
+            "must report GroupSurvivorsRemain when a grandchild keeps pgid open after leader reap"
+        );
+        assert!(!outcome.is_clean());
+        assert!(!outcome.survivors_verified());
+        assert_eq!(outcome.status_str(), "group_survivors_remain");
+
+        let signals_first = guard.killpg_signal_count();
+        let second = guard.shutdown_ref_with_timeout(Duration::from_millis(200));
+        assert_eq!(
+            second,
+            LlamaShutdownOutcome::GroupSurvivorsRemain { pgid: leader_pgid },
+            "repeated shutdown_ref_with_timeout must preserve sticky GroupSurvivorsRemain"
+        );
+        assert_eq!(guard.killpg_signal_count(), signals_first);
+
+        // Clean up watcher B and survivor grandchild so zero processes leak.
+        unsafe {
+            if let Some(sp) = survivor_pid {
+                let _ = libc::kill(sp, libc::SIGKILL);
+            }
+            let _ = libc::kill(watcher_pid, libc::SIGKILL);
+        }
+        assert_eq!(
+            crate::tools::process_guard::verify_process_group_empty_bounded(
+                leader_pgid,
+                Duration::from_secs(2),
+            ),
+            crate::tools::process_guard::ProcessGroupEmptyProbe::VerifiedEmpty
+        );
+    }
+
+    #[test]
+    fn boot_shutdown_aggregation_retains_worst_severity_degraded_outcomes() {
+        clear_latched_boot_shutdown_outcomes_for_tests();
+
+        // 1. Pure lattice ordering: worst severity always wins regardless of input order.
+        let clean = LlamaShutdownOutcome::GroupVerifiedEmpty;
+        let native_clean = LlamaShutdownOutcome::NativeServerClean;
+        let fault = LlamaShutdownOutcome::NativeWorkerFaulted {
+            message: "worker panic".to_string(),
+        };
+        let survivors = LlamaShutdownOutcome::GroupSurvivorsRemain { pgid: 4242 };
+        let native_detached = LlamaShutdownOutcome::NativeTimedOutDetached { timeout_ms: 150 };
+        let llama_detached = LlamaShutdownOutcome::TimedOutDetached { pid: 9999 };
+
+        assert_eq!(
+            LlamaShutdownOutcome::aggregate_outcomes(vec![
+                clean.clone(),
+                fault.clone(),
+                native_clean.clone(),
+            ]),
+            Some(fault.clone())
+        );
+        assert_eq!(
+            LlamaShutdownOutcome::aggregate_outcomes(vec![
+                native_clean.clone(),
+                survivors.clone(),
+                fault.clone(),
+            ]),
+            Some(survivors.clone())
+        );
+        assert_eq!(
+            LlamaShutdownOutcome::aggregate_outcomes(vec![
+                survivors.clone(),
+                native_detached.clone(),
+                clean.clone(),
+            ]),
+            Some(native_detached.clone())
+        );
+        assert_eq!(
+            LlamaShutdownOutcome::aggregate_outcomes(vec![
+                native_detached.clone(),
+                llama_detached.clone(),
+                clean,
+            ]),
+            Some(llama_detached)
+        );
+
+        // 2. Sticky degraded boot shutdown across repeated `shutdown_background_boot_server()` calls.
+        record_degraded_boot_shutdown_outcome(&native_detached);
+        assert_eq!(shutdown_background_boot_server(), native_detached);
+        assert_eq!(
+            shutdown_background_boot_server(),
+            native_detached,
+            "second shutdown_background_boot_server() call must retain sticky degraded outcome"
+        );
+
+        clear_latched_boot_shutdown_outcomes_for_tests();
+    }
+
+    #[test]
+    fn post_download_measured_gguf_budget_gate_refuses_oversize_kv_and_rolls_back_staged_weights() {
+        let dir = tempfile::tempdir().unwrap();
+        // Tiny on-disk weight file (< 4 KiB) whose real GGUF v3 header declares 64 layers,
+        // 32 KV heads, head_dim=128 (~2 GiB Q8_0 KV at 65,536 ctx), exceeding 1,024 MiB RAM!
+        let oversize_kv_bytes =
+            crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+                architecture: "llama".into(),
+                name: "tiny-weights-huge-kv".into(),
+                u32_kvs: vec![
+                    ("llama.context_length".into(), 65_536),
+                    ("llama.block_count".into(), 64),
+                    ("llama.embedding_length".into(), 4096),
+                    ("llama.feed_forward_length".into(), 11008),
+                    ("llama.attention.head_count".into(), 32),
+                    ("llama.attention.head_count_kv".into(), 32),
+                    ("llama.attention.key_length".into(), 128),
+                    ("llama.attention.value_length".into(), 128),
+                ],
+                bool_kvs: vec![],
+                u32_array_kvs: vec![],
+                string_array_kvs: vec![],
+                tensors: vec![(
+                    "output_norm.weight".into(),
+                    vec![64],
+                    crate::engine::GgmlType::F32,
+                )],
+            });
+
+        let staged_path = dir.path().join("newly_downloaded_oversize.gguf");
+        std::fs::write(&staged_path, &oversize_kv_bytes).unwrap();
+        assert!(staged_path.is_file());
+
+        let mut small_ram_hw = crate::engine::HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":2048,"ram_available_mb":1024,"ram_available_measured":true,"gpus":[]}"#,
+        )
+        .unwrap();
+        small_ram_hw.simulated = false;
+
+        let err = verify_and_rollback_staged_boot_gguf_with_profile(
+            &staged_path,
+            Some(&staged_path),
+            "oversize-kv-test",
+            65_536,
+            Some(crate::engine::KvPrecision::Q8_0),
+            true,
+            &small_ram_hw,
+        )
+        .expect_err("oversize measured GGUF KV geometry must be refused before startup");
+        assert!(
+            err.to_string().contains("measured GGUF memory budget")
+                && err
+                    .to_string()
+                    .contains("does not fit measured host hardware"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            !staged_path.exists(),
+            "newly staged .gguf must be unlinked/rolled back when post-download GGUF fit verification fails"
+        );
+
+        // Pre-existing user file (`newly_staged_weight == None`) is also refused, without deleting user's file.
+        let user_path = dir.path().join("user_supplied_oversize.gguf");
+        std::fs::write(&user_path, &oversize_kv_bytes).unwrap();
+        assert!(verify_and_rollback_staged_boot_gguf_with_profile(
+            &user_path,
+            None,
+            "user-oversize-kv",
+            65_536,
+            Some(crate::engine::KvPrecision::Q8_0),
+            true,
+            &small_ram_hw,
+        )
+        .is_err());
+        assert!(
+            user_path.is_file(),
+            "pre-existing user-supplied GGUF file must not be deleted on startup refusal"
+        );
+
+        // Simulated hardware profile is refused fail-closed for live startup.
+        let sim_hw = crate::engine::HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":131072,"ram_available_mb":98304,"ram_available_measured":true,"gpus":[]}"#,
+        )
+        .unwrap();
+        assert!(sim_hw.simulated);
+        let sim_err = verify_measured_gguf_budget_fits_hardware_profile(
+            &user_path,
+            "sim-refusal",
+            4096,
+            Some(crate::engine::KvPrecision::Q8_0),
+            true,
+            &sim_hw,
+        )
+        .expect_err("simulated hardware must never authorize live model startup");
+        assert!(sim_err.to_string().contains("simulated hardware profile"));
     }
 }

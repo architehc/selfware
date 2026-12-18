@@ -1367,6 +1367,9 @@ object SelfwareCoreJni {
             put("op_generation", opGeneration)
             if (!widgetKind.isNullOrBlank()) {
                 val cleanKind = widgetKind.trim()
+                if (!inputsJson.has("widget_kind")) {
+                    inputsJson.put("widget_kind", cleanKind)
+                }
                 put("widget_kind", cleanKind)
                 if (cleanKind.equals("FlashcardDeck", ignoreCase = true) ||
                     cleanKind.equals("flashcards", ignoreCase = true)

@@ -29,15 +29,15 @@ import verify_mobile_artifact_bound_evidence as vma  # noqa: E402
 
 
 def _make_synthetic_repo(root: pathlib.Path, *, pkg_ios_ver: int = 17) -> None:
-    """Populate a minimal synthetic repository tree matching all `v0.9.21` contracts."""
+    """Populate a minimal synthetic repository tree matching all `v0.9.22` contracts."""
     (root / "Cargo.toml").write_text(
-        '[package]\nname = "selfware"\nversion = "0.9.21"\nedition = "2021"\n',
+        '[package]\nname = "selfware"\nversion = "0.9.22"\nedition = "2021"\n',
         encoding="utf-8",
     )
     mobile_cargo = root / "crates" / "selfware-mobile" / "Cargo.toml"
     mobile_cargo.parent.mkdir(parents=True, exist_ok=True)
     mobile_cargo.write_text(
-        '[package]\nname = "selfware-mobile"\nversion = "0.9.21"\nedition = "2021"\n',
+        '[package]\nname = "selfware-mobile"\nversion = "0.9.22"\nedition = "2021"\n',
         encoding="utf-8",
     )
 
@@ -100,8 +100,8 @@ def _make_synthetic_repo(root: pathlib.Path, *, pkg_ios_ver: int = 17) -> None:
         '    defaultConfig {\n'
         '        minSdk = 29\n'
         '        targetSdk = 35\n'
-        '        versionCode = 921\n'
-        '        versionName = "0.9.21"\n'
+        '        versionCode = 922\n'
+        '        versionName = "0.9.22"\n'
         '    }\n'
         '}\n',
         encoding="utf-8",
@@ -117,7 +117,7 @@ def _make_synthetic_repo(root: pathlib.Path, *, pkg_ios_ver: int = 17) -> None:
         'settings:\n'
         '  base:\n'
         '    IPHONEOS_DEPLOYMENT_TARGET: "17.0"\n'
-        '    MARKETING_VERSION: "0.9.21"\n'
+        '    MARKETING_VERSION: "0.9.22"\n'
         'targets:\n'
         '  SelfwareSubstrate:\n'
         '    deploymentTarget: "17.0"\n'
@@ -136,7 +136,7 @@ def _make_synthetic_repo(root: pathlib.Path, *, pkg_ios_ver: int = 17) -> None:
     readme = root / "mobile" / "README.md"
     readme.parent.mkdir(parents=True, exist_ok=True)
     readme.write_text(
-        "# Selfware Mobile Substrate v0.9.21 (iOS 17.0+ & Android 10+)\n\n"
+        "# Selfware Mobile Substrate v0.9.22 (iOS 17.0+ & Android 10+)\n\n"
         "Binds to the `3`-symbol C99 ABI and `2` `JNIEXPORT` bridge functions across a 28-widget renderer.\n",
         encoding="utf-8",
     )
@@ -145,23 +145,23 @@ def _make_synthetic_repo(root: pathlib.Path, *, pkg_ios_ver: int = 17) -> None:
     (store_dir / "android").mkdir(parents=True, exist_ok=True)
     (store_dir / "ios").mkdir(parents=True, exist_ok=True)
     (store_dir / "README.md").write_text(
-        "# Store Submission v0.9.21 (`iOS 17.0+`)\n"
-        'MARKETING_VERSION = "0.9.21", IPHONEOS_DEPLOYMENT_TARGET = "17.0", versionCode = 921.\n'
+        "# Store Submission v0.9.22 (`iOS 17.0+`)\n"
+        'MARKETING_VERSION = "0.9.22", IPHONEOS_DEPLOYMENT_TARGET = "17.0", versionCode = 922.\n'
         "146-symbol C99 ABI (`146` JNI exports).\n",
         encoding="utf-8",
     )
     (store_dir / "android" / "play_store_metadata.md").write_text(
-        "> **Release Version:** `0.9.21` (`versionCode = 921`)\n"
+        "> **Release Version:** `0.9.22` (`versionCode = 922`)\n"
         "`146` C99 exports + `146` JNI exports.\n",
         encoding="utf-8",
     )
     (store_dir / "android" / "play_store_manifest_checklist.md").write_text(
-        '| `versionName` / `versionCode` | `"0.9.21"` / `921` | `MARKETING_VERSION = "0.9.21"` (`iOS 17.0+`) |\n'
+        '| `versionName` / `versionCode` | `"0.9.22"` / `922` | `MARKETING_VERSION = "0.9.22"` (`iOS 17.0+`) |\n'
         "`146` C99 exports / `146` JNI exports.\n",
         encoding="utf-8",
     )
     (store_dir / "ios" / "app_store_connect_metadata.md").write_text(
-        '> **Release Version:** `0.9.21` (`MARKETING_VERSION = "0.9.21"`)\n'
+        '> **Release Version:** `0.9.22` (`MARKETING_VERSION = "0.9.22"`)\n'
         "> **Minimum iOS:** `17.0`\n"
         "`146` C99 exports / `146` JNI exports.\n",
         encoding="utf-8",
@@ -174,9 +174,9 @@ def _make_four_artifacts(base_dir: pathlib.Path) -> Dict[str, pathlib.Path]:
     ipa = base_dir / "SelfwareSubstrate.ipa"
     xcfw = base_dir / "SelfwareCore.xcframework"
 
-    apk.write_bytes(b"PK\x03\x04-valid-arm64-debug-apk-payload-v0.9.21")
-    test_apk.write_bytes(b"PK\x03\x04-valid-arm64-androidTest-apk-payload-v0.9.21")
-    ipa.write_bytes(b"PK\x03\x04-valid-signed-ios-ipa-payload-v0.9.21")
+    apk.write_bytes(b"PK\x03\x04-valid-arm64-debug-apk-payload-v0.9.22")
+    test_apk.write_bytes(b"PK\x03\x04-valid-arm64-androidTest-apk-payload-v0.9.22")
+    ipa.write_bytes(b"PK\x03\x04-valid-signed-ios-ipa-payload-v0.9.22")
 
     (xcfw / "ios-arm64" / "Headers").mkdir(parents=True, exist_ok=True)
     (xcfw / "Info.plist").write_text("<plist version=\"1.0\"></plist>\n", encoding="utf-8")
@@ -213,12 +213,12 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
         self.assertFalse(hygiene["git_tracked"])
 
         ver = res["version_alignment"]
-        self.assertEqual(ver["cargo_toml_version"], "0.9.21")
-        self.assertEqual(ver["selfware_mobile_cargo_toml_version"], "0.9.21")
+        self.assertEqual(ver["cargo_toml_version"], "0.9.22")
+        self.assertEqual(ver["selfware_mobile_cargo_toml_version"], "0.9.22")
         self.assertTrue(ver["project_yml_marketing_versions"])
-        self.assertEqual(set(ver["project_yml_marketing_versions"]), {"0.9.21"})
-        self.assertEqual(ver["android_gradle_version_name"], "0.9.21")
-        self.assertEqual(ver["android_gradle_version_code"], 921)
+        self.assertEqual(set(ver["project_yml_marketing_versions"]), {"0.9.22"})
+        self.assertEqual(ver["android_gradle_version_name"], "0.9.22")
+        self.assertEqual(ver["android_gradle_version_code"], 922)
         self.assertEqual(ver["android_gradle_min_sdk"], 29)
         self.assertEqual(ver["android_gradle_target_sdk"], 35)
 
@@ -320,7 +320,7 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             # 3. Stale README C99 or JNI count fails closed
             readme = root / "mobile" / "README.md"
             readme.write_text(
-                "# Selfware Mobile Substrate v0.9.21 (iOS 17.0+)\n"
+                "# Selfware Mobile Substrate v0.9.22 (iOS 17.0+)\n"
                 "Binds to the 14-symbol C99 ABI and 13-symbol libselfware_mobile_jni.so.\n",
                 encoding="utf-8",
             )
@@ -363,7 +363,7 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             # Regressing MARKETING_VERSION to 0.10.0 fails closed
             _make_synthetic_repo(root, pkg_ios_ver=17)
             proj_yml.write_text(
-                proj_yml.read_text(encoding="utf-8").replace('MARKETING_VERSION: "0.9.21"', 'MARKETING_VERSION: "0.10.0"'),
+                proj_yml.read_text(encoding="utf-8").replace('MARKETING_VERSION: "0.9.22"', 'MARKETING_VERSION: "0.10.0"'),
                 encoding="utf-8",
             )
             bad_ver = vma.verify_version_alignment(root)
@@ -386,7 +386,7 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             # Android versionCode, minSdk, or targetSdk drift in app/build.gradle.kts fails closed
             gradle_kts = root / "mobile" / "android" / "SelfwareSubstrate" / "app" / "build.gradle.kts"
             for old_s, new_s, expected_err in (
-                ("versionCode = 921", "versionCode = 915", "android_gradle_versionCode_mismatch"),
+                ("versionCode = 922", "versionCode = 915", "android_gradle_versionCode_mismatch"),
                 ("minSdk = 29", "minSdk = 31", "android_gradle_minSdk_mismatch"),
                 ("targetSdk = 35", "targetSdk = 34", "android_gradle_targetSdk_mismatch"),
             ):
@@ -401,6 +401,21 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
                     any(expected_err in e for e in bad_gradle["errors"]),
                     msg=str(bad_gradle),
                 )
+
+            _make_synthetic_repo(root, pkg_ios_ver=17)
+            gradle_kts.write_text(
+                'android {\n    defaultConfig {\n        minSdk = 29\n        targetSdk = 35\n        versionCode = 922\n    }\n}\n',
+                encoding="utf-8",
+            )
+            missing_vname = vma.verify_version_alignment(root)
+            self.assertFalse(missing_vname["ok"])
+            self.assertTrue(any("android_gradle_missing_versionName" in e for e in missing_vname["errors"]))
+
+            # Missing build.gradle.kts fails closed
+            gradle_kts.unlink()
+            missing_gradle = vma.verify_version_alignment(root)
+            self.assertFalse(missing_gradle["ok"])
+            self.assertTrue(any("missing_required_file" in e for e in missing_gradle["errors"]))
 
     def test_ms8_receipt_bound_to_artifacts_positive_and_fail_closed_matrix(self) -> None:
         with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):

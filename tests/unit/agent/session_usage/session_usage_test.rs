@@ -418,3 +418,214 @@ fn openrouter_savings_suppresses_unmeasured_remote_and_tracks_provenance() {
         "any task without explicit provider cost must downgrade session provenance to Unreported"
     );
 }
+
+#[test]
+fn pinned_pricing_catalog_requires_exact_model_id_and_tracks_versioned_provenance() {
+    assert!(!PRICING_TABLE_VERSION.is_empty());
+
+    // (i) Exact versioned model IDs (canonical provider/model slug or exact canonical bare ID,
+    //     case- and outer-whitespace-normalized) record `PinnedCatalog { version, model_id }`.
+    let exact_cases = [
+        (
+            "deepseek/deepseek-v4.1-flash",
+            "deepseek/deepseek-v4.1-flash",
+        ),
+        ("  DeepSeek-V4.1-Flash  ", "deepseek/deepseek-v4.1-flash"),
+        ("deepseek/deepseek-r1", "deepseek/deepseek-r1"),
+        ("anthropic/claude-sonnet-4", "anthropic/claude-sonnet-4"),
+        ("claude-3-5-sonnet-20241022", "anthropic/claude-sonnet-4"),
+        ("anthropic/claude-opus-4", "anthropic/claude-opus-4"),
+        ("openai/gpt-4o", "openai/gpt-4o"),
+        ("qwen/qwen3-coder-next", "qwen/qwen3-coder-next"),
+        ("z-ai/glm-5.2", "z-ai/glm-5.2"),
+    ];
+    for (raw_model, expected_canonical) in exact_cases {
+        let (_pricing, prov) = OpenRouterReferencePricing::lookup(raw_model)
+            .unwrap_or_else(|| panic!("expected exact catalog match for `{raw_model}`"));
+        assert_eq!(
+            prov,
+            PricingProvenance::PinnedCatalog {
+                version: PRICING_TABLE_VERSION,
+                model_id: expected_canonical,
+            }
+        );
+        let (cost, complete, eval_prov) =
+            evaluate_call_pricing("https://openrouter.ai/api/v1", raw_model, None, false);
+        assert_eq!(cost, None);
+        assert!(
+            !complete,
+            "missing provider cost must keep cost_complete=false"
+        );
+        assert_eq!(
+            eval_prov,
+            PricingProvenance::PinnedCatalog {
+                version: PRICING_TABLE_VERSION,
+                model_id: expected_canonical,
+            }
+        );
+    }
+
+    let savings = OpenRouterSavings::compute(
+        "deepseek-v4.1-flash",
+        100_000,
+        40_000,
+        2_000,
+        CostProvenance::ProviderReported(0.0),
+        Some(50.0),
+    )
+    .expect("exact catalog ID computes savings");
+    assert_eq!(
+        savings.catalog_provenance,
+        PricingProvenance::PinnedCatalog {
+            version: PRICING_TABLE_VERSION,
+            model_id: "deepseek/deepseek-v4.1-flash",
+        }
+    );
+
+    // (ii) Near-miss substring names MUST stay `Unpriced` rather than inheriting substring rates.
+    for near_miss in [
+        "my-custom-claude-finetune",
+        "my-custom-claude-sonnet-finetune",
+        "my-custom-claude-opus-finetune",
+        "local-deepseek-lora",
+        "local-deepseek-r1-lora",
+        "deepseek-v4.1-flash-finetune",
+        "deepseek-v3-abliterated-q4",
+        "qwen3-custom-gguf-7b",
+        "glm-local-quant",
+        "gpt-4o-custom-finetune",
+    ] {
+        assert_eq!(
+            OpenRouterReferencePricing::lookup(near_miss),
+            None,
+            "near-miss model `{near_miss}` must NOT match substring rates"
+        );
+        assert_eq!(
+            OpenRouterReferencePricing::for_model(near_miss),
+            None,
+            "near-miss model `{near_miss}` must return None from for_model"
+        );
+        assert_eq!(
+            OpenRouterReferencePricing::provenance_for_model(near_miss),
+            PricingProvenance::Unpriced
+        );
+        let (cost, complete, prov) =
+            evaluate_call_pricing("https://openrouter.ai/api/v1", near_miss, None, false);
+        assert_eq!(cost, None);
+        assert!(!complete);
+        assert_eq!(prov, PricingProvenance::Unpriced);
+    }
+
+    // (iii) Loopback endpoints without explicit provider cost MUST stay `Unpriced`
+    //       (never inferring `$0.00` and never assuming remote catalog billing).
+    for loopback in [
+        "http://127.0.0.1:8000/v1",
+        "http://localhost:11434/v1",
+        "http://[::1]:8000/v1",
+    ] {
+        for model in ["deepseek/deepseek-v4.1-flash", "local-deepseek-lora"] {
+            let (cost, complete, prov) = evaluate_call_pricing(loopback, model, None, false);
+            assert_eq!(cost, None);
+            assert!(!complete);
+            assert_eq!(
+                prov,
+                PricingProvenance::Unpriced,
+                "loopback `{loopback}` without provider cost must remain Unpriced for `{model}`"
+            );
+            let unbilled_task = TaskUsage {
+                cost_usd: None,
+                cost_complete: false,
+                ..task(10_000, 500)
+            };
+            let session =
+                SessionUsage::default().with_task_and_endpoint(&unbilled_task, false, loopback);
+            assert!(!session.cost_complete);
+            assert_eq!(
+                session.pricing_provenance_for(loopback, model),
+                PricingProvenance::Unpriced
+            );
+        }
+
+        // Explicit provider cost on loopback records `ProviderReported`.
+        let (reported_cost, complete, prov) =
+            evaluate_call_pricing(loopback, "local-deepseek-lora", Some(0.0), true);
+        assert_eq!(reported_cost, Some(0.0));
+        assert!(complete);
+        assert_eq!(prov, PricingProvenance::ProviderReported);
+    }
+}
+
+#[test]
+fn missing_provider_total_tokens_marks_session_usage_incomplete_and_never_fabricates_measured_total(
+) {
+    // 1. Task with omitted/zero `total_tokens` alongside positive `prompt_tokens` + `completion_tokens`.
+    let partial_task = TaskUsage {
+        prompt_tokens: 1_200,
+        completion_tokens: 300,
+        total_tokens: 0,
+        cost_usd: None,
+        cost_complete: false,
+        unmetered_attempts: 1,
+    };
+    let partial_session = SessionUsage::default().with_task(&partial_task);
+    assert_eq!(partial_session.tasks, 1);
+    assert_eq!(partial_session.prompt_tokens, 1_200);
+    assert_eq!(partial_session.completion_tokens, 300);
+    assert_eq!(
+        partial_session.total_tokens, 0,
+        "must not fabricate a provider-reported total_tokens from prompt + completion"
+    );
+    assert!(!partial_session.usage_complete);
+    assert!(!partial_session.cost_complete);
+
+    let cost_body = partial_session.render_cost_lines(0).join("\n");
+    assert!(
+        !cost_body.contains("all model calls, measured"),
+        "missing total_tokens must withhold measured label: {cost_body}"
+    );
+    assert!(
+        cost_body.contains("partial provider token accounting"),
+        "{cost_body}"
+    );
+    let quit_line = partial_session
+        .render_quit_line(0)
+        .expect("non-zero prompt/completion tokens render quit line");
+    assert!(
+        quit_line.contains("partial provider token accounting — total_tokens unreported"),
+        "{quit_line}"
+    );
+
+    // 2. Attempt where internal budget ledger derived `total_tokens = 1500` from `1200 + 300`
+    //    while `reported_fields.total == false` MUST still mark `SessionUsage.usage_complete == false`.
+    let derived_budget_task = TaskUsage {
+        prompt_tokens: 1_200,
+        completion_tokens: 300,
+        total_tokens: 1_500,
+        cost_usd: None,
+        cost_complete: false,
+        unmetered_attempts: 1,
+    };
+    let mut missing_total_attempt =
+        completed_attempt_with_cache("deepseek-v4.1-flash", 1_200, None, 300);
+    missing_total_attempt.reported_fields.total = false;
+    missing_total_attempt.raw_usage = Some(crate::api::types::Usage {
+        prompt_tokens: 1_200,
+        completion_tokens: 300,
+        total_tokens: 0,
+        ..Default::default()
+    });
+    assert!(!missing_total_attempt.usage_complete());
+
+    let from_attempt = SessionUsage::default().with_task_and_attempts(
+        &derived_budget_task,
+        &[missing_total_attempt],
+        false,
+        "https://openrouter.ai/api/v1",
+    );
+    assert!(
+        !from_attempt.usage_complete,
+        "derived budget total without provider-reported total_tokens must keep usage_complete=false"
+    );
+    let attempt_lines = from_attempt.render_cost_lines(1_500).join("\n");
+    assert!(!attempt_lines.contains("all model calls, measured"));
+}
